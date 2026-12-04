@@ -1,0 +1,21 @@
+-- migrate: concurrent-index-per-partition attribution_record
+-- 0225: (teammate_id, ts_recorded) INCLUDE (ts_event, tool) on every partition.
+--
+-- The rollup gate (server/usage/rollup-gate.ts, through
+-- server/usage/source-writes.ts) asks, for one person or a set of people, for
+-- the writes recorded since a bound: the rollup lookback, or for My project the
+-- oldest day stamp of the last wide rollup run. The only index leading with
+-- teammate_id (attribution_record_teammate_t, 0055) orders by ts_event, so the
+-- read walks every row the person has in the window, which for a busy account
+-- is every row of the last days. Ordered by ts_recorded, the same read starts
+-- at the bound and reads only what was written since; ts_event and tool ride
+-- along so it is an index-only scan once the visibility map is set (0054).
+--
+-- The old index stays: other readers still use it, and dropping it is a
+-- separate decision.
+--
+-- Not a transaction: the runner builds it CONCURRENTLY on each partition in
+-- turn (drizzle/migrate.ts), so inserts carry on throughout. 0226 creates the
+-- parent index and attaches these, which makes it valid and gives every
+-- partition created later the index automatically.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS {partition}_teammate_rec ON {partition} (teammate_id, ts_recorded) INCLUDE (ts_event, tool);

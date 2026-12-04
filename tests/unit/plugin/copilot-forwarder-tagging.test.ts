@@ -1,23 +1,3 @@
-/*
- * copilot-forwarder — PER-PROJECT tagging + org stamp + .gitignore self-heal.
- *
- * The forwarder is now per PROJECT (cwd = project root), not per HOME, so there is
- * exactly ONE repo in play and the old cross-repo-bleed guard (boundRepo /
- * lastBatchRepos / F3-deferral) is OBSOLETE and removed. These tests pin the
- * re-architected behaviour:
- *   - repoFromSpan reads `github.copilot.git.repository` from BOTH span shapes
- *     (it rides invoke_agent ONLY — spike-verified; used only as the org fallback).
- *   - resolveProjectCodeHash derives the hash from the cwd `.tokenscope` via the
- *     SHARED resolver (Copilot + Claude hash identically), NOT cfg.otel_resource_attributes,
- *     and with NO cross-repo guard (per-project = one repo).
- *   - parseGithubOrg / resolveGithubOrg derive the org for F2 keying: git remote
- *     first, span repo fallback, null when neither.
- *   - ensureGitignored idempotently appends `.tokenscope.local/` to the project .gitignore.
- *   - readNewSpans captures the batch repo (org fallback) from invoke_agent spans it
- *     does NOT forward.
- *
- * No network, no Azure, no daemon spawn.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -28,8 +8,6 @@ const suiteDir = mkdtempSync(join(tmpdir(), 'ts-tag-suite-'))
 process.env.TOKENSCOPE_FWD_OFFSET_FILE = join(suiteDir, 'forwarder-offset')
 process.env.TOKENSCOPE_FWD_PID_FILE = join(suiteDir, 'forwarder.pid')
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const {
   repoFromSpan, resolveProjectCodeHash, parseGithubOrg, resolveGithubOrg,
   ensureGitignored, readNewSpans, _resetStateForTest, _getLastBatchRepo,
@@ -37,7 +15,6 @@ const {
 
 const HASH = (code: string) => createHash('sha256').update(code).digest('hex')
 
-// File-exporter shape span builders.
 function invokeAgentSpan(repo: string | null) {
   const attributes: Record<string, unknown> = { 'gen_ai.operation.name': 'invoke_agent' }
   if (repo != null) attributes['github.copilot.git.repository'] = repo
@@ -91,14 +68,11 @@ describe('resolveProjectCodeHash — F5 cwd .tokenscope derivation (per-project,
 
   it('IGNORES cfg.otel_resource_attributes (the legacy config-stamp is gone)', () => {
     const cfg = { otel_resource_attributes: 'project.code_hash=deadbeef,tool=copilot-cli' }
-    // No .tokenscope above the temp cwd → null, even though config has a hash.
     expect(resolveProjectCodeHash(cfg, { cwd: dir })).toBeNull()
   })
 
   it('per-project = one repo: the cwd hash always applies (no cross-repo guard inputs)', () => {
     writeFileSync(join(dir, '.tokenscope'), 'project:\n  code: TokenScope-MVP\n')
-    // The forwarder no longer threads any repo set / boundRepo — the cwd hash applies
-    // unconditionally because the daemon is scoped to one project root.
     expect(resolveProjectCodeHash({}, { cwd: dir })).toBe(HASH('TokenScope-MVP'))
   })
 })
@@ -151,8 +125,6 @@ describe('resolveGithubOrg — git remote first, span repo fallback, null otherw
 })
 
 describe('ensureGitignored — telemetry dir is never committed', () => {
-  // ensureGitignored only acts inside a real git work tree (never creates a .gitignore
-  // in a non-git dir like $HOME) — mark the temp dir as one.
   beforeEach(() => { mkdirSync(join(dir, '.git'), { recursive: true }) })
 
   it('skips a non-git dir (no .gitignore created)', () => {
@@ -195,10 +167,8 @@ describe('readNewSpans — captures the batch repo (org fallback) from invoke_ag
       JSON.stringify(invokeAgentSpan('Insight/A')) + '\n' +
       JSON.stringify(chatSpan('c1')) + '\n')
     const spans = readNewSpans(spanFile)
-    // Only the chat span is forwarded...
     expect(spans).toHaveLength(1)
     expect(spans[0].spanId).toBe('c1')
-    // ...but the repo was captured for the org-stamp fallback.
     expect(_getLastBatchRepo()).toBe('Insight/A')
   })
 

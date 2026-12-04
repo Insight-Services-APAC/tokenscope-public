@@ -1,24 +1,3 @@
-/*
- * GET /api/v1/admin/reconciliation/records — paginated reconciliation_record reader
- * + summary aggregates. The "what did the engine produce?" surface.
- *
- * RBAC: requireRole(admin). reconciliation_record has NO RLS policy, so
- * the in-query region filter is the SOLE clamp (test it as such):
- *   - admin -> AND rr.region_id = <home region>. This naturally EXCLUDES org-scope rows
- *     (region_id IS NULL), so a region admin sees teammate-scope records in their region
- *     only; org-grain (web/code-exec) records are visible to platform-admin only. The
- *     response carries regionScoped + scopeNote so the UI can label it.
- *   - platform-admin -> no clamp (full ledger incl org-grain).
- *
- * Summary is split on purpose (delta_usd is SIGNED: untagged/over positive, walk_back
- * negative): untaggedUsd = disposition='untagged' only; walkBackUsd = abs(walk_back);
- * netDeltaUsd = signed sum. Everything is scoped to the `status` filter (default
- * 'proposed' — the only state in propose-mode; labelled "awaiting application"). The
- * raw provider payload is NOT returned (it carries actor email / GitHub login).
- * 'matched' never produces a row, so it never appears in the breakdown (UI notes this).
- *
- * Pagination: limit (default 50, max 200) + offset.
- */
 import { defineEventHandler } from 'h3'
 import { getValidated } from '../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
@@ -97,8 +76,7 @@ export default defineEventHandler(async (event) => {
   const periodFromClause = query.periodFrom ? sql`AND rr.period_date >= ${query.periodFrom}::date` : sql``
   const periodToClause = query.periodTo ? sql`AND rr.period_date <= ${query.periodTo}::date` : sql``
   const teammateClause = query.teammateId ? sql`AND rr.teammate_id = ${query.teammateId}::uuid` : sql``
-  // Region clamp (sole gate — no RLS policy on this table). admin -> own region only,
-  // which excludes org-scope (region_id NULL) rows; platform-admin -> full ledger.
+  // why(rbac): reconciliation_record has no RLS policy; this region clamp is the only gate.
   const isRegionScoped = session.role === 'admin'
   const regionClause = isRegionScoped ? sql`AND rr.region_id = ${session.regionId}::uuid` : sql``
 

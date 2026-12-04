@@ -1,19 +1,16 @@
-/*
- * DELETE /api/v1/me/personal-subscription/{tool} — revoke my own declaration
- * for one tool (sets revoked_at; history retained, never deleted). Audited.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader, getRouterParam } from 'h3'
+import { defineEventHandler, createError, getHeader, getRouterParam } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
+import { clientAddress } from '../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   assertSameOrigin(event)
   const tool = getRouterParam(event, 'tool')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

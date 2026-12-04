@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Local-but-real spike runner: real `claude` → reshaped telemetry store →
-# real read-joiner → attribution_record, asserted by real-claude-spike.ts.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -12,8 +10,6 @@ bash scripts/dev-stack.sh up >/tmp/spike-devstack.log 2>&1 || true
 sleep 4
 
 echo "[spike] starting reshaped telemetry store on :4319…"
-# Kill any prior local store on the port (by port — never a pattern that
-# would match this script's own text).
 (lsof -ti tcp:4319 2>/dev/null | xargs -r kill -9) 2>/dev/null || true
 sleep 1
 PORT=4319 node tools/fake-azure-monitor/server.js >/tmp/spike-store.log 2>&1 &

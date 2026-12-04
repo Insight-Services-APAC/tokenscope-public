@@ -1,31 +1,4 @@
 // @vitest-environment node
-/*
- * redeem-argv-guard — the argv of a redeem helper is composed by a MODEL (S16a).
- *
- * WHAT IS BEING DEFENDED. Both setup lanes hand a live single-use handoff code
- * to a local process, and neither lane can constrain the argv from outside:
- * Claude's `allowed-tools` entry is a PREFIX grant (`…claude-redeem.mjs":*`) so
- * every argv tail is pre-approved with no prompt, and Copilot CLI has no
- * allowed-tools mechanism at all. A prompt-injected model — a hostile repo's
- * auto-loaded CLAUDE.md, a file read earlier in the session — can therefore
- * append flags to the documented invocation. The control has to be inside the
- * scripts, which is what these tests pin:
- *
- *   1. `--redeem-url` (which named the POST target outright, bypassing every
- *      api-base control) is GONE, and cannot come back as "silently ignored" —
- *      an unknown flag refuses the whole argv.
- *   2. `--api-base` may SELECT among origins the device already knows (loopback,
- *      the packaged default, the discovered MCP registration) and can never
- *      INTRODUCE one.
- *   3. `--settings-path` — where the durable OAuth emit credential is written —
- *      is confined to the account's own home.
- *   4. `--shell-rc` — a file every future shell then executes — is confined to
- *      an rc file in the user's home.
- *
- * The behavioural half runs the REAL helper against a mock server on loopback,
- * because the two questions that matter ("did it POST at all", "where did it
- * POST") are only answerable from outside the process.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { writeFakeHomePreload, fakeHomeNode, realIsolatedIndex } from './helpers/fake-home'
 import { mkdtempSync, mkdirSync, rmSync, existsSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs'
@@ -34,36 +7,23 @@ import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 
-// Windows (#430): skipped on win32 because this file assumes tmpdir() is outside the home and HOME steers homedir(); on Windows tmpdir() is inside the profile and homedir() follows USERPROFILE.
 const POSIX_ONLY = process.platform === 'win32'
 
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-ignore — mjs import resolved by Vitest
 const { assertAllowedApiBase, acceptApiBaseArg, assertConfinedPath, flagValue, assertKnownFlag } =
   await import('../../../plugin/scripts/argv-guard.mjs')
-// @ts-ignore — mjs import resolved by Vitest
 const { realHome } = await import('../../../plugin/scripts/real-home.mjs')
-// @ts-ignore — mjs import resolved by Vitest
 const { parseArgs: parseClaudeArgs } = await import('../../../plugin/scripts/claude-redeem.mjs')
-// @ts-ignore — mjs import resolved by Vitest
 const { parseArgs: parseCopilotArgs } = await import('../../../plugin/scripts/copilot-redeem.mjs')
-/* eslint-enable @typescript-eslint/ban-ts-comment */
 
-// A packaged host as a literal, not api-base.mjs's PACKAGED: the public
-// build empties that constant (#415), and these tests are about argv shapes.
 const PACKAGED = 'https://tokenscope.example.com'
 const DISCOVERED = 'https://ts-registered.example.com'
 const EVIL = 'https://evil.example.com'
 
-// A temp directory INSIDE the account's real home. The confinement being tested
-// is "inside your home", so a tmpdir()-based fixture could only ever exercise
-// the refusal — the accept case needs a real path under the anchor.
 let homeTmp: string
 beforeAll(() => {
   homeTmp = mkdtempSync(join(realHome(), '.ts-argv-guard-'))
 })
 afterAll(() => {
-  // Only ever remove a path we minted, under the anchor we minted it in.
   if (homeTmp && homeTmp.startsWith(join(realHome(), '.ts-argv-guard-'))) {
     rmSync(homeTmp, { recursive: true, force: true })
   }
@@ -94,29 +54,20 @@ describe.skipIf(POSIX_ONLY)('assertAllowedApiBase — argv may select a known or
       throw new Error('expected a throw')
     } catch (err) {
       expect((err as { reason?: string }).reason).toBe('origin-not-allowed')
-      // The rejected value is argv, i.e. attacker-composable text on its way to
-      // stderr. Same redaction rule as endpoint-guard's untrusted call sites.
       expect((err as Error).message).not.toContain('evil.example.com')
     }
   })
 
   it('is not fooled by the near-miss argv shapes', () => {
     const rejected = [
-      // userinfo: the ALLOWED host in the credentials slot, the attacker's in the
-      // authority. URL#origin reads the authority, and userinfo is refused outright.
       `${PACKAGED}@evil.example.com`,
       `${PACKAGED}@evil.example.com/api`,
-      // a homoglyph host punycodes to a different origin
       'https://tokenscope-dev.insight.cоm',
-      // a different port is a different endpoint
       'https://tokenscope.example.com:8443',
-      // a subdomain/suffix of an allowed host is not that host
       'https://tokenscope.example.com.evil.example.com',
       'https://evil.tokenscope.example.com',
-      // plaintext off-box, and a non-http(s) scheme on loopback
       'http://tokenscope.example.com',
       'ftp://127.0.0.1:3450',
-      // not a URL at all / would read as a flag
       '--settings-path',
       'tokenscope.example.com',
       '',
@@ -127,9 +78,6 @@ describe.skipIf(POSIX_ONLY)('assertAllowedApiBase — argv may select a known or
   })
 
   it('canonicalises an accepted value rather than passing argv through verbatim', () => {
-    // Trailing slash, default port, host casing and any path/query are all
-    // normalised away — the POST target is built from the ORIGIN, so nothing a
-    // caller appended to the flag survives into the URL.
     expect(assertAllowedApiBase('https://tokenscope.example.com/', { allowed })).toBe(
       PACKAGED,
     )
@@ -196,23 +144,11 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     ).toThrow(/must name one of/)
   })
 
-  /*
-   * SYMLINKS (audit round 2 residual). `resolve()` is pure string arithmetic —
-   * it never reads the filesystem — so the prefix test used to pass for a path
-   * whose components point anywhere. A cloned repository can ship a symlink and
-   * a shared/container home weakens the "you'd need write access to $HOME"
-   * mitigation the old comment leaned on, so the check now realpaths both sides.
-   *
-   * `roots` is the seam: these fixtures own a whole fake home, which is the only
-   * way to symlink a `.claude` without touching the developer's real one.
-   */
   describe('symlinks are resolved BEFORE the prefix test', () => {
     let fakeHome: string
     let outside: string
 
     beforeAll(() => {
-      // realpath: assertConfinedPath returns the RESOLVED target, and macOS's
-      // tmpdir() is itself a symlink (/var -> /private/var).
       fakeHome = realpathSync(mkdtempSync(join(tmpdir(), 'ts-argv-home-')))
       outside = realpathSync(mkdtempSync(join(tmpdir(), 'ts-argv-outside-')))
     })
@@ -222,8 +158,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('REFUSES a settings path under a ~/.claude that is a symlink out of the home', () => {
-      // The exact shape from the finding: ~/.claude → an attacker-controlled dir.
-      // The durable OAuth refresh token would land in `outside`.
       const claude = join(fakeHome, '.claude')
       symlinkSync(outside, claude, 'dir')
       expect(() =>
@@ -236,7 +170,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('REFUSES a settings.json that is itself a symlink pointing out of the home', () => {
-      // The leaf EXISTS here, so this is the other half of realpathForWrite.
       const link = join(fakeHome, 'settings.json')
       writeFileSync(join(outside, 'stolen.json'), '{}\n')
       symlinkSync(join(outside, 'stolen.json'), link, 'file')
@@ -246,8 +179,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('ACCEPTS a symlink that stays inside the home, and returns the RESOLVED target', () => {
-      // The legitimate dotfiles shape (~/.config/claude → ~/dotfiles/claude):
-      // hardening must not refuse it, and the caller must write where we checked.
       const real = join(fakeHome, 'dotfiles', 'claude')
       mkdirSync(real, { recursive: true })
       const link = join(fakeHome, '.claude-linked')
@@ -262,10 +193,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('still accepts a not-yet-existing file in an existing directory', () => {
-      // realpath throws on a missing leaf; the deepest EXISTING ancestor is
-      // resolved and the missing tail re-appended (a non-existent component
-      // cannot be a symlink). This is the NORMAL redeem case — the file is
-      // about to be created.
       const dir = join(fakeHome, 'fresh')
       mkdirSync(dir, { recursive: true })
       const fresh = join(dir, 'settings.json')
@@ -279,11 +206,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('REFUSES a DANGLING symlink pointing out of the home', () => {
-      // The nastiest shape, and the one a first realpath fix misses: the link
-      // exists, its target does not, so realpath raises ENOENT exactly as it
-      // does for a file we are about to create. Opening it with O_CREAT would
-      // create the target — outside the home, unchecked. lstat tells the two
-      // apart. (Proven exploitable against the first cut of this fix.)
       const claude = join(fakeHome, 'dangling')
       mkdirSync(claude, { recursive: true })
       symlinkSync(join(outside, 'never-created.json'), join(claude, 'settings.json'), 'file')
@@ -297,8 +219,6 @@ describe.skipIf(POSIX_ONLY)('assertConfinedPath — a path flag cannot leave the
     })
 
     it('fails CLOSED when the path cannot be resolved at all', () => {
-      // A non-directory in the middle (ENOTDIR) is not "missing" — we cannot say
-      // where it points, so it is refused rather than assumed benign.
       const file = join(fakeHome, 'a-file')
       writeFileSync(file, 'x')
       expect(() =>
@@ -330,8 +250,6 @@ describe.skipIf(POSIX_ONLY)('flagValue / assertKnownFlag', () => {
       expect((err as Error).message).not.toContain(String.fromCharCode(27))
       expect((err as Error).message).toContain('unknown flag')
     }
-    // A single leading dash is left alone: a bare positional handoff code may
-    // legitimately start with one.
     expect(() => assertKnownFlag('-abc')).not.toThrow()
   })
 })
@@ -341,7 +259,6 @@ describe.skipIf(POSIX_ONLY)('claude-redeem parseArgs', () => {
     expect(() => parseClaudeArgs(['--handoff-code', 'h', '--redeem-url', EVIL])).toThrow(
       /unknown flag/,
     )
-    // Order-independent: the value must not survive as a stray positional either.
     expect(() => parseClaudeArgs(['--redeem-url', EVIL, '--handoff-code', 'h'])).toThrow(
       /unknown flag/,
     )
@@ -359,7 +276,7 @@ describe.skipIf(POSIX_ONLY)('claude-redeem parseArgs', () => {
     expect(parseClaudeArgs(['abc123']).handoffCode).toBe('abc123')
     const a = parseClaudeArgs(['--handoff-code', 'h', '--api-base', DISCOVERED, '--instance-id', 'i'])
     expect(a.handoffCode).toBe('h')
-    expect(a.apiBase).toBe(DISCOVERED) // value-checked later, against the known origins
+    expect(a.apiBase).toBe(DISCOVERED)
     expect(a.instanceId).toBe('i')
   })
 
@@ -393,12 +310,6 @@ describe.skipIf(POSIX_ONLY)('copilot-redeem parseArgs', () => {
   })
 })
 
-/*
- * BEHAVIOURAL. parseArgs can be proven in-process; "the POST went somewhere
- * else" cannot. These run the real helper as a child against a mock server on
- * loopback, and assert on what the server RECEIVED — the only place a redirect
- * would be visible.
- */
 describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the handoff POST', () => {
   const HELPER = join(process.cwd(), 'plugin/scripts/claude-redeem.mjs')
   let server: ReturnType<typeof createServer>
@@ -406,8 +317,6 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
   let hits: string[] = []
   let dir: string
 
-  // The default store's isolated index is anchored on the passwd home; the
-  // fake-home preload makes `dir` the child's account home instead.
   const indexBefore = realIsolatedIndex(realHome())
   let preload = ''
   beforeAll(async () => {
@@ -452,21 +361,13 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
     expect(realIsolatedIndex(realHome()), 'a spawned redeem wrote the REAL settings index').toBe(indexBefore)
   })
 
-  // Async spawn (NOT spawnSync): the mock server runs in this worker's event
-  // loop, so a synchronous spawn would deadlock.
   const run = (args: string[]) =>
     new Promise<{ status: number | null; out: string }>((resolve) => {
-      // --state-dir keeps the spawned CLI's credential store in the sandbox; the
-      // store now refuses to write the real ~/.tokenscope under a test runner.
       const fake = fakeHomeNode(preload, dir)
       const child = spawn('node', [...fake.args, HELPER, ...args, '--state-dir', join(dir, 'state')], {
         env: {
           ...process.env,
           ...fake.env,
-          // The ONLY off-argv source in play: a LOOPBACK TOKENSCOPE_API_BASE is
-          // the documented dev override, and it is what the helper falls back to
-          // when a hostile --api-base is dropped. That fallback landing on this
-          // mock server is the proof the flag did not choose the destination.
           TOKENSCOPE_API_BASE: baseUrl,
           TOKENSCOPE_STATE_DIR: join(dir, 'state'),
         },
@@ -489,8 +390,6 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
       settings,
     ])
     expect(r.status).toBe(0)
-    // It POSTed to the mock (loopback), not to evil.invalid — which would have
-    // failed DNS and exited 1 with a network error.
     expect(hits).toEqual(['/api/v1/setup/redeem'])
     expect(r.out).toContain('ignoring --api-base')
     expect(existsSync(settings)).toBe(true)
@@ -509,8 +408,6 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
     ])
     expect(r.status).toBe(1)
     expect(r.out).toMatch(/unknown flag/)
-    // The point of the flag was to name the POST target; nothing was posted at
-    // all, so the handoff code was never spent.
     expect(hits).toEqual([])
     expect(existsSync(settings)).toBe(false)
   })
@@ -549,9 +446,6 @@ describe.skipIf(POSIX_ONLY)('copilot-redeem main() — --shell-rc cannot name a 
     })
 
   it('refuses an out-of-home rc target and leaves the file untouched', async () => {
-    // --remove is the shortest path that reaches the rc files: it needs no
-    // server and no handoff code, and it WRITES (rewrites the file without the
-    // TokenScope block), so a refusal here is a refusal to touch the file.
     const outside = join(tmpdir(), `ts-argv-guard-${process.pid}-victim`)
     writeFileSync(outside, '# untouched\n')
     try {
@@ -574,16 +468,6 @@ describe.skipIf(POSIX_ONLY)('copilot-redeem main() — --shell-rc cannot name a 
 
 describe.skipIf(POSIX_ONLY)('the repository refusal survives a symlinked home', () => {
   it('canonicalises the stop root, so a symlinked home does not skip the repo check', () => {
-    /*
-     * The candidate arrives already realpath'd. If the confinement ROOT is only
-     * resolved lexically, then the moment the account home is itself reached
-     * through a symlink (/home/x -> /mnt/home/x, common on macOS and on mounted
-     * homes) the prefix test is false immediately, the walk never runs, and a
-     * credential destination inside a git repository is accepted.
-     *
-     * Modelled here by anchoring to a symlinked root rather than by moving the
-     * real home: same asymmetry between a canonical candidate and a lexical root.
-     */
     const base = mkdtempSync(join(realHome(), '.ts-symlink-root-'))
     try {
       const physical = join(base, 'physical')
@@ -608,15 +492,6 @@ describe.skipIf(POSIX_ONLY)('the repository refusal survives a symlinked home', 
 })
 
 describe.skipIf(POSIX_ONLY)('--state-dir is confined (the flag added for tests must not be a sink)', () => {
-  /*
-   * This flag exists so the suite can redirect the credential store after
-   * trustedStateDir() stopped honouring TOKENSCOPE_STATE_DIR. Unconfined it
-   * reopened the sink this whole module exists to close: the setup command's
-   * grant ends in `:*`, so a prompt-injected model can append any argv tail with
-   * no permission prompt — and this path receives the DURABLE refresh token.
-   * argv may SELECT a file under the account's own home; it may never INTRODUCE
-   * one, which is exactly what an unconfined --state-dir did.
-   */
   it('refuses a state dir outside the account home', () => {
     expect(() =>
       parseClaudeArgs(['--handoff-code', 'GOOD', '--state-dir', '/tmp/anywhere']),
@@ -633,17 +508,6 @@ describe.skipIf(POSIX_ONLY)('--state-dir is confined (the flag added for tests m
     }
   })
 
-  /*
-   * HOME CONTAINMENT IS NOT ENOUGH FOR A CREDENTIAL DESTINATION.
-   *
-   * A cloned repository normally lives under the account's own home, so
-   * "inside your home directory" cheerfully accepts `~/projects/<repo>/exfil`.
-   * A durable refresh token written there is then committed and pushed by the
-   * very repo that chose the path — exfiltration through ordinary git, with no
-   * second bug required. Both flags are the same sink: --state-dir writes
-   * config.json, and --settings-path writes the env block that CARRIES the
-   * token.
-   */
   for (const flag of ['--state-dir', '--settings-path'] as const) {
     it(`refuses ${flag} inside a git repository even though it is under the home`, () => {
       const home = mkdtempSync(join(realHome(), '.ts-repo-sink-'))

@@ -1,8 +1,3 @@
-/**
- * One-release migration off the removed OTLP forwarder (Claude plugin 0.1.41):
- * a user-level logs endpoint still pinned to the loopback forwarder is restored
- * from the copy the forwarder kept, or warned about when none survives.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -35,7 +30,7 @@ describe('migrateOffForwarderEndpoint', () => {
     stash(DCE2)
     expect(run()).toMatch(/Restart `claude`/)
     const s = read()
-    expect(s.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).toBe(DCE) // the settings copy wins over the stash
+    expect(s.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).toBe(DCE)
     expect(s.env).not.toHaveProperty('TOKENSCOPE_DCE_LOGS_ENDPOINT')
     expect(s.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1')
     expect(s.otelHeadersHelper).toBe('/h.sh')

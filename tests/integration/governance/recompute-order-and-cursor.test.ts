@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * Governance recompute ordering and convergence (docs/design/scaling-to-1000-users.md
- * 0.6), against real Postgres:
- *   - `order: 'desc'` recomputes the newest rows first and its cursor walks down;
- *   - advisory locks stay in ASCENDING period order within a batch, and across the
- *     billing PATCH's whole newest-first transaction;
- *   - both billing PATCH routes stop at their budget with `complete: false`, having
- *     recomputed the newest rows, and report `complete: true` otherwise;
- *   - the worker resumes from its stored kv cursor across invocations and wraps to
- *     reach rows that sort before the cursor.
- *
- * Fixtures carry a stale verdict (exempt, no source); with governance activated
- * and the org/enterprise `billed`, a recompute rewrites each row it reaches to
- * `governance:billed`, so "was this row reached" is a column read.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import type { SQL } from 'drizzle-orm'
@@ -27,9 +12,6 @@ import { advisoryXactLock } from '../../../server/db/advisory-lock'
 import orgPatch from '../../../server/api/v1/admin/reconciliation/orgs/[id].patch'
 import entPatch from '../../../server/api/v1/admin/reconciliation/enterprises/[id].patch'
 
-// Budget/batch seam for the PATCH routes: the handlers call recomputeScopeNewestFirst
-// with production defaults; a test that sets `seam.patch` swaps in tiny ones.
-// vi.mock is hoisted above the imports, so the handlers see the wrapper.
 const seam = vi.hoisted(() => ({ patch: null as null | { budgetMs: number; batchSize: number } }))
 vi.mock('../../../server/governance/recompute', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../server/governance/recompute')>()
@@ -103,7 +85,6 @@ beforeEach(async () => {
   await t.client`UPDATE provider_enterprise SET billing = 'billed' WHERE id = ${entId}::uuid`
 })
 
-/** One anthropic row per date, stale verdict. Returns ids in the given date order. */
 async function seedOrgRows(dates: string[], teammateIdx = 0): Promise<string[]> {
   const ids: string[] = []
   for (const date of dates) {
@@ -148,21 +129,18 @@ async function seedEnterpriseRows(dates: string[]): Promise<string[]> {
   return ids
 }
 
-/** Dates of rows whose verdict a recompute has written, ascending. */
 async function recomputedDates(source: 'governance:billed' | 'governance:tracked' = 'governance:billed'): Promise<string[]> {
   const rows = await t.client<{ date: string }[]>`
     SELECT date::text AS date FROM actual_spend WHERE governance_verdict_source = ${source} ORDER BY date`
   return rows.map((r) => r.date)
 }
 
-/** Wraps a runner and records the period of every reportingSnapshot advisory lock, in call order. */
 function recordingRunner(inner: { execute: (q: SQL) => Promise<unknown> }) {
   const dialect = new PgDialect()
   const locked: string[] = []
   const runner = {
     execute(q: SQL) {
       const { sql: text, params } = dialect.sqlToQuery(q)
-      // Both the blocking form and the PATCH's up-front try-lock: same key space.
       if (/pg_(try_)?advisory_xact_lock/.test(text) && params[0] === 4) locked.push(String(params[1]))
       return inner.execute(q)
     },
@@ -219,8 +197,6 @@ describe('recomputeScopeNewestFirst (the billing PATCH loop)', () => {
       expect(res).toEqual({ complete: true })
       return rec.locked
     })
-    // First acquisition of each period is what can wait; re-acquiring a held
-    // xact lock cannot. Those first acquisitions must be ascending.
     const firstAcquired = [...new Set(locked)]
     expect(firstAcquired).toEqual(['2026-07-01', '2026-08-01', '2026-09-01'])
     expect(await recomputedDates()).toEqual(['2026-07-30', '2026-08-15', '2026-09-20'])
@@ -293,11 +269,6 @@ describe('PATCH /admin/reconciliation/orgs/{id} — billing edit', () => {
     expect(await recomputedDates('governance:tracked')).toEqual(dates)
   })
 
-  /*
-   * A month the edit touches is held by someone else (the worker's batch, a
-   * snapshot). The request must not wait for it: the billing edit commits, the
-   * in-request recompute is skipped, and the worker converges the rows.
-   */
   it('a month locked elsewhere: returns promptly with complete:false, and the billing edit is committed', async () => {
     await seedOrgRows(dates)
     let release!: () => void
@@ -369,8 +340,6 @@ describe('runGovernanceRecompute — persisted cursor', () => {
     expect(await storedCursor()).toEqual({ date: '2026-08-02', id: ids[1] })
     expect(await recomputedDates()).toEqual(['2026-08-01', '2026-08-02'])
 
-    // A row that sorts BEFORE the cursor (late-arriving history) is not reached
-    // until the sweep wraps.
     await seedOrgRows(['2026-07-15'], 1)
 
     const r2 = await runGovernanceRecompute(t.db, opts)

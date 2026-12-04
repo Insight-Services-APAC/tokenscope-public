@@ -58,8 +58,14 @@ var workers = [
   { name: 'reconciliation', cron: '0 */1 * * *' }
   { name: 'session-gc', cron: '0 2 * * *' }
   { name: 'soft-purge', cron: '0 3 * * *' }
+  // Issue 699 (performance.md P12): provider-lane retention, monthly. Off until
+  // PROVIDER_LANE_ARCHIVE_ENABLED=true on the web app; off, it only records which months are ready.
+  { name: 'archive-provider-lane', cron: '0 5 1 * *' }
   // Observability safety nets:
   { name: 'went-silent', cron: '0 */1 * * *' }
+  // Issue 693: the alert emails people opted into. A no-op that records "mail not configured"
+  // until the deployment sets NUXT_MAIL_ROUTE and its settings (server/alerts/mail/route.ts lists them).
+  { name: 'alert-mail', cron: '*/15 * * * *' }
   { name: 'reconciliation-gap', cron: '0 */6 * * *' }
   // Reconciliation engine (Phase 0 foundation). Clean no-op until adapters register
   // (no reconciled provider scope / no resolver) — safe to schedule now.
@@ -119,11 +125,26 @@ var workers = [
   // due, runs one pass, and once read checks every unit owner and region leader is
   // still in the directory. Off the hour, away from the :00 Graph callers.
   { name: 'placement-check', cron: '17 * * * *' }
+  // Microsoft 365 Copilot company view (#684), preview m365-copilot: does nothing
+  // until the switch is on and a tenant is connected. Off the hour, away from the
+  // :00 and :17 Graph callers.
+  { name: 'm365-credits-pull', cron: '20 * * * *' }
+  // Credits per person, sessions and spending limits (#709): hourly, after the company read.
+  { name: 'm365-people-pull', cron: '35 * * * *' }
+  // Its seats (#708): once a day; the roster's licences come from the daily directory read.
+  { name: 'm365-seats-read', cron: '40 2 * * *' }
+  // Agent run cost: reads the daily cloud cost export; does nothing until the export container address is set.
+  { name: 'agent-cost-pull', cron: '25 */6 * * *' }
   // ── Lifecycle and governance workers ──
   // Proactive "your project ends in N days — re-tag" warning (D3). Reachable via
   // the admin PATCH end_date API (a future value = a planned end); near-no-op
   // until a project has a future end_date set.
   { name: 'ending-soon', cron: '0 8 * * *' }
+  // Assignment timers (issue 676, Count everyone): lapse a waiting assignment
+  // after 30 days, ask the assigner of an open one to confirm it every 90, tell
+  // them a week before one stops. Near-no-op until assignments exist (the
+  // ai-budget preview). Hourly so a lapsed assignment stops holding its days soon.
+  { name: 'usage-assignments', cron: '35 * * * *' }
   // Owed-bill aging alarm (pending_placement un-placed past the grace window) —
   // the only detector for stuck/un-placed owed spend; reads the live table
   // analytics-poll feeds. Also emits sync-conflict (dormant: seed-only source).

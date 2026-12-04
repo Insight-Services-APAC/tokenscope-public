@@ -1,8 +1,3 @@
-/*
- * GET /api/v1/admin/project-managers — the PMO list (mig 0164): who may create
- * projects without approval. Platform-admin only (A3: the grant reaches every
- * region). Live grants only; revoked rows stay in the table and the audit log.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'

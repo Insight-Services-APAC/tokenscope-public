@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * PATCH /api/v1/admin/org-units/:id with `code` — a code change re-paths the unit and its whole
- * subtree in one statement, is refused for the region's `default` unit and holding node, and
- * refuses any code or path another unit (active or retired) already holds
- * (docs/design/org-setup/01-second-run-fixes.md, item 3).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -47,7 +41,6 @@ afterAll(async () => { if (t) await stopTestDb(t) }, 30_000)
 
 beforeEach(async () => {
   await t.client`DELETE FROM org_unit WHERE region_id = ${regionId}::uuid`
-  // default → eng → platform → sre ;  default → old-thing (retired) ;  holding node
   const mk = async (parent: string | null, p: string, code: string, opts: { type?: string; retired?: boolean } = {}) => {
     const [r] = await t.client<{ id: string }[]>`
       INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit, retired_at)
@@ -107,7 +100,6 @@ describe('org-unit code change (PATCH code)', () => {
   })
 
   it('409s a code whose path a RETIRED unit already holds', async () => {
-    // 'old_thing' folds to the label the retired 'old-thing' holds.
     await expect(handler(ev({ unitId: ids.eng!, body: { code: 'old_thing' } }))).rejects.toMatchObject({ statusCode: 409 })
     expect(await row(ids.eng!)).toEqual({ code: 'eng', path: 'rc.eng' })
   })

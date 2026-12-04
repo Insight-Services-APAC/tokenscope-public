@@ -1,19 +1,3 @@
-/*
- * T1 — the partial day renders PARTIAL, not zero.
- * T4 — the shaper is pure and clock-free.
- *
- * THE DEFECT THESE PIN. `padDays` and `StackedBars`' dense axis both zero-filled
- * a trailing window ending at the BROWSER's today, so the current day was
- * emitted with a genuine `0` — an assertion the server explicitly refuses to
- * make ("a FUTURE day is NOT emitted, because nothing has been measured there",
- * `usage-series.ts`). A three-hour-old day drawn at zero reads as a collapse.
- * NULL IS NOT 0, and this project's recurring defect class is exactly that
- * substitution.
- *
- * The clock-freedom assertions are not ceremony: the whole slice rests on the
- * shaper being a function of arguments only, so `vi.setSystemTime` moving a year
- * must not move a single output.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { dayAxis, denseDays, padOnto } from '../../../shared/reports/day-axis'
 
@@ -40,13 +24,10 @@ describe('denseDays — the settled run', () => {
 })
 
 describe('T1 — the still-filling day is never a fabricated zero', () => {
-  const endDay = '2026-08-04' // settledThrough
+  const endDay = '2026-08-04'
   const today = '2026-08-05'
 
   it('a today with NO data does not appear on the axis at all', () => {
-    // The morning dip, precisely: at 09:00 Sydney the current UTC day is three
-    // hours old and empty. Padding it to 0 draws a collapse; omitting it draws
-    // the truth, which is that the day is not finished.
     const axis = dayAxis({ endDay, days: 3, partialDay: today, presentDays: ['2026-08-03'] })
     expect(axis.days).toEqual(['2026-08-02', '2026-08-03', '2026-08-04'])
     expect(axis.days).not.toContain(today)
@@ -57,13 +38,10 @@ describe('T1 — the still-filling day is never a fabricated zero', () => {
     const axis = dayAxis({ endDay, days: 3, partialDay: today, presentDays: [today] })
     expect(axis.days).toEqual(['2026-08-02', '2026-08-03', '2026-08-04', '2026-08-05'])
     expect(axis.partialDay).toBe(today)
-    // Beyond, not instead of: the settled run is intact underneath it.
     expect(axis.days.slice(0, 3)).toEqual(denseDays(endDay, 3))
   })
 
   it('the partial marker echoes the SAME decision that shaped the axis', () => {
-    // A key that re-derives "is today on the axis" is how a legend ends up
-    // claiming a treatment the chart did not apply.
     const absent = dayAxis({ endDay, days: 3, partialDay: today, presentDays: [] })
     expect(absent.days.includes(absent.partialDay ?? '')).toBe(false)
     const present = dayAxis({ endDay, days: 3, partialDay: today, presentDays: [today] })
@@ -71,8 +49,6 @@ describe('T1 — the still-filling day is never a fabricated zero', () => {
   })
 
   it('a partialDay at or before the edge is not admitted twice', () => {
-    // It is already a settled day on the run; adding it again would duplicate a
-    // bar and mark a COMPLETE day as still accruing.
     const axis = dayAxis({ endDay, days: 3, partialDay: endDay, presentDays: [endDay] })
     expect(axis.days).toEqual(['2026-08-02', '2026-08-03', '2026-08-04'])
     expect(axis.partialDay).toBeNull()
@@ -116,13 +92,10 @@ describe('T4 — pure and clock-free', () => {
 
     expect(b).toEqual(a)
     expect(padB).toEqual(padA)
-    // …and the answer is the one the ARGUMENTS name, not the one the clock does.
     expect(a.days.at(-1)).toBe('2026-08-05')
   })
 
   it('takes no clock argument and reads no ambient day', () => {
-    // If a default sneaks back in, this is the assertion that catches it: the
-    // axis for a window in 2019 must be entirely in 2019.
     const { days } = dayAxis({ endDay: '2019-03-04', days: 3 })
     expect(days.every((d) => d.startsWith('2019-03'))).toBe(true)
   })

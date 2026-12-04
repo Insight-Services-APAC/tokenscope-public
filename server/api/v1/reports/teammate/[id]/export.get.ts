@@ -1,22 +1,3 @@
-/*
- * GET /api/v1/reports/teammate/{id}/export?src&month|from&to — the TokenSheet
- * as CSV (developer pages build fix 10 / D31 / D35).
- *
- * SAME gate, SAME frame, SAME refusal as the page composite beside it — this is
- * the identical audit-worthy read in a portable format, so a caller who is 403'd
- * on the page must be 403'd here, and a page that REFUSES on staleness must not
- * hand out a file of the figures it just withheld.
- *
- * TWO things differ from the page, both deliberate:
- *   - it writes its OWN audit event, `report-teammate-export` (r1-M1). A page
- *     view and a named-person dataset leaving the building are different
- *     forensic facts and the existing vocabulary already separates them
- *     (`report-export-teammate-axis`).
- *   - it is NEVER response-cached. A download is cheap to recompute and a cached
- *     one would be a second copy of a named-person dataset sitting in process
- *     memory. `Cache-Control: no-store` on the browser layer, as on the page
- *     (r1-H6/r2-M1 — T32 asserts it on a real export response, not just the page).
- */
 import { createError, defineEventHandler, getRouterParam, getValidatedQuery, setHeader } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../auth/rbac'
@@ -70,6 +51,7 @@ export default defineEventHandler(async (event) => {
   const now = new Date()
   const win = resolveReportWindow(query, { now })
 
+  // why(security): a downloaded named-person dataset is never cached.
   setHeader(event, 'cache-control', 'no-store')
 
   const { scope, identity, rows, stale } = await withRequestRls(event, async (tx) => {
@@ -83,11 +65,6 @@ export default defineEventHandler(async (event) => {
         id: identity?.id ?? null,
         hasInScopeWindowRow: hasRow,
         isActive: identity?.isActive === true,
-        // SAME gate as the page beside it (r3-H2): a caller 403'd there must be
-        // 403'd here, or the CSV becomes the way to get the withheld dataset.
-        // Passed through, NOT collapsed: `=== true` would turn a missing
-        // identity row into 'confirmed' and admit it. The rule refuses an
-        // unknown on its own (r7-H1).
         isProvisional: identity?.isProvisional,
       },
       { src: scope.token, held: true },
@@ -96,9 +73,6 @@ export default defineEventHandler(async (event) => {
     if (!decision.admit) forbidden()
 
     const freshness = await subjectFreshness(tx, scope.usage, subjectId, win, now)
-    // The refusal withholds the FIGURES; the file is the figures, so a stale
-    // window produces no file at all rather than an empty one (an empty CSV
-    // reads as "this person contributed nothing", which is a different claim).
     if (freshness.stale) return { scope, identity: identity!, rows: [], stale: freshness.stale }
 
     const rows = await fetchTeammateTokenSheet(tx, scope.usage, subjectId, win)
@@ -111,7 +85,6 @@ export default defineEventHandler(async (event) => {
     payload: {
       src: scope.token,
       window: { from: win.from, to: win.to },
-      // COUNTS only — how many rows left the building, never which.
       rows: rows.length,
       refused: stale != null,
     },

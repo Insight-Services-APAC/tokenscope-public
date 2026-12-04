@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * GitHub Copilot adapter — APP-MODE DB path against testcontainers Postgres.
- *
- * Exercises pull() with credential.kind='github-app' and a STUBBED App-shaped client
- * (getUserDailyCredits — no live calls). App mode is the enterprise-grain, read-only
- * METRICS path: one users-1-day report per day yields per-user ai_credits_used. Asserts:
- *   - login → teammate resolution via the directory-seeded identity map;
- *   - a resolved login emits ONE copilot_interactive line per (teammate, day) priced at
- *     the flat $0.01/credit, held `indicative` (chargeback-exempt for the NFR enterprise);
- *   - an unmatched login carries forward; a zero-credit row emits no line;
- *   - a per-day report failure is isolated (it doesn't starve the rest of the window).
- *
- * PAT-mode behaviour is unchanged and covered by github-adapter.test.ts (back-compat).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { createGithubAdapterWithClient } from '../../../server/reconciliation/adapters/github'
@@ -25,8 +11,6 @@ const ENT = 'acme-partner-demo'
 const RESOLVED_LOGIN = 'octocat'
 const UNMATCHED_LOGIN = 'ghost-seat'
 
-// App-mode credential: kind='github-app', value = (would be) base64 PEM, appId set. The
-// client is stubbed so the value/appId are never used to mint a real token.
 const appCredential: ResolvedCredential = {
   secretName: 'partner-demo',
   value: 'unused-in-stub',
@@ -79,8 +63,8 @@ describe('GithubAdapter.pull (App mode, metrics DB path)', () => {
     await linkLogin(RESOLVED_LOGIN)
     const getUserDailyCredits = vi.fn(async (_day: string) => [
       row(RESOLVED_LOGIN, 562.57),
-      row(UNMATCHED_LOGIN, 10), // no teammate → carry forward
-      row('zerocredits', 0), // 0 credits → no line (mirrors the billing path's gross<=0 skip)
+      row(UNMATCHED_LOGIN, 10),
+      row('zerocredits', 0),
     ])
     const adapter = createGithubAdapterWithClient(t.db, { externalRef: ENT, credential: appCredential }, { getUserDailyCredits })
 
@@ -90,22 +74,18 @@ describe('GithubAdapter.pull (App mode, metrics DB path)', () => {
     expect(lines[0]!.subject).toEqual({ kind: 'teammate', teammateId })
     expect(lines[0]!.category).toBe('copilot_interactive')
     expect(lines[0]!.unit).toEqual({ quantity: 562.57, unitType: 'ai-credits' })
-    expect(lines[0]!.amountUsd).toBe('5.625700') // 562.57 * $0.01
+    expect(lines[0]!.amountUsd).toBe('5.625700')
     expect(lines[0]!.rateUsdPerUnit).toBe('0.01000000')
     expect(lines[0]!.facets).toEqual({ gross: 562.57, discount: 0, net: 562.57 })
     expect(lines[0]!.spendClass).toBe('indicative')
-    // partner-demo is an NFR/demo enterprise → chargeback-exempt (keyed off the enterprise
-    // slug; the metrics record carries no per-user license org).
     expect(lines[0]!.indicativeReason).toBe('chargeback-exempt')
     expect(lines[0]!.licenseOrg).toBeNull()
 
-    // ONE report fetch for the single day; no seats, no org enumeration.
     expect(getUserDailyCredits).toHaveBeenCalledTimes(1)
     expect(getUserDailyCredits).toHaveBeenCalledWith('2026-06-29')
   })
 
   it('emits nothing when no report login resolves to a teammate (all carry forward)', async () => {
-    // No linkLogin → the roster is empty, so every report row carries forward.
     const getUserDailyCredits = vi.fn(async () => [row(RESOLVED_LOGIN, 50)])
     const adapter = createGithubAdapterWithClient(t.db, { externalRef: ENT, credential: appCredential }, { getUserDailyCredits })
     const lines = await adapter.pull({ startDate: '2026-06-29', endDate: '2026-06-29' })

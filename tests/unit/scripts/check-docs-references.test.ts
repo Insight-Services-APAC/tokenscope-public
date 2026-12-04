@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * scripts/check-docs-references.mjs — each drift class it exists for must be
- * reported, a deliberate exception must be honoured, and the CLI must exit
- * non-zero on a finding (CI and publish.sh key off the exit code).
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -36,8 +31,6 @@ afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 const messages = () => checkTree(root).map((p: { file: string; message: string }) => `${p.file}: ${p.message}`)
 
-// Fixture names avoid anything tools/publish/substitutions.txt rewrites, so this
-// suite passes in the public snapshot too (publish.sh runs it there).
 describe('check-docs-references', () => {
   it('passes a tree whose docs only reference things that exist', () => {
     expect(messages()).toEqual([])

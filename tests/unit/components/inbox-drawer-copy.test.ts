@@ -1,11 +1,3 @@
-/*
- * Every inbox alert says what happened and takes you to the fix (#573).
- *
- * The class gate: it reads KNOWN_INBOX_CATEGORIES (every kind the server
- * writes, itself checked against server/notifications/dispatch.ts by
- * tests/unit/shared/inbox-categories.test.ts) and fails if a kind has no body,
- * no destination, or a developer kind that points into /admin.
- */
 import { describe, expect, it } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -39,7 +31,7 @@ describe('every inbox kind has a body and a way forward', () => {
   it.each(KNOWN_INBOX_CATEGORIES.map((c) => [c]))('%s has a body', (category) => {
     expect(variantForCategory(category)).not.toBe('unknown')
     if (variantForCategory(category) === 'sections') {
-      expect(drawerCopy({ category, body: {} })?.sections.length ?? 0).toBeGreaterThanOrEqual(2)
+      expect(drawerCopy({ category, body: {} }, 'UTC')?.sections.length ?? 0).toBeGreaterThanOrEqual(2)
     }
   })
 
@@ -77,10 +69,9 @@ describe('every inbox kind has a body and a way forward', () => {
 describe('a missing field reads "not recorded on this alert", never blank or $0.00', () => {
   const sectionKinds = KNOWN_INBOX_CATEGORIES.filter((c) => variantForCategory(c) === 'sections')
   it.each(sectionKinds.map((c) => [c]))('%s with an empty body', (category) => {
-    const copy = drawerCopy({ category, body: {} })!
+    const copy = drawerCopy({ category, body: {} }, 'UTC')!
     const text = [...copy.sections.map((s) => s.text ?? s.steps?.map((x) => x.text).join(' ') ?? ''), copy.footnote ?? ''].join(' ')
     expect(text).not.toMatch(/\$0\.00|undefined|null|NaN|—/)
-    // Every kind's "What happened" quotes at least one figure or name.
     if (copy.sections[0]!.text!.includes('{')) throw new Error('unfilled placeholder')
   })
 
@@ -100,12 +91,12 @@ describe('a missing field reads "not recorded on this alert", never blank or $0.
   })
 
   it('the project-ending body shows the end date as a UTC day', () => {
-    const copy = drawerCopy({ category: 'project-ending-soon', body: { project: 'HERON', endDate: '2026-11-30 00:00:00+00', daysRemaining: 5 } })!
+    const copy = drawerCopy({ category: 'project-ending-soon', body: { project: 'HERON', endDate: '2026-11-30 00:00:00+00', daysRemaining: 5 } }, 'UTC')!
     expect(copy.sections[0]!.text).toBe('Project HERON ends on 30 Nov 2026 (UTC), 5 days from when this alert was sent.')
   })
 
   it('"Usage not recorded" says what its producer measures: provider spend no session accounts for, never "untagged" or "lost"', () => {
-    const copy = drawerCopy({ category: 'untagged-backlog', body: { anthropic_actual_usd: 200, otel_attributed_usd: 150, gap_pct: 0.25 } })!
+    const copy = drawerCopy({ category: 'untagged-backlog', body: { anthropic_actual_usd: 200, otel_attributed_usd: 150, gap_pct: 0.25 } }, 'UTC')!
     expect(copy.sections[0]!.text).toBe(
       'Anthropic reports $200.00 of Claude usage for you this month. Sessions from your devices account for $150.00 of it, so 25% is spend the provider reported that no session from your devices accounts for.',
     )
@@ -228,12 +219,12 @@ describe('the drawer footer (#573)', () => {
 
 describe('external review fixes: copy says only what the producer measured', () => {
   it('ops-alert does not claim ops-channel delivery; over-attribution does not claim admins are told', () => {
-    expect(JSON.stringify(drawerCopy({ category: 'ops-alert', body: { condition: 'worker:x', severity: 'warning' } }))).not.toMatch(/ops channel/)
-    expect(JSON.stringify(drawerCopy({ category: 'over-attribution', body: {} }))).not.toMatch(/[Aa]dmins are told/)
+    expect(JSON.stringify(drawerCopy({ category: 'ops-alert', body: { condition: 'worker:x', severity: 'warning' } }, 'UTC'))).not.toMatch(/ops channel/)
+    expect(JSON.stringify(drawerCopy({ category: 'over-attribution', body: {} }, 'UTC'))).not.toMatch(/[Aa]dmins are told/)
   })
 
   it('an org-name-mismatch Copilot alert says the names did not match, not that a licence charge is missing', () => {
-    const t = drawerCopy({ category: 'copilot-bill-unsettled', body: { kind: 'org-name-mismatch', enterprise: 'acme', month: '2026-10-01' } })!.sections[0]!.text!
+    const t = drawerCopy({ category: 'copilot-bill-unsettled', body: { kind: 'org-name-mismatch', enterprise: 'acme', month: '2026-10-01' } }, 'UTC')!.sections[0]!.text!
     expect(t).toContain('match an organisation registered in TokenScope')
     expect(t).not.toContain('licence charge')
   })
@@ -241,11 +232,11 @@ describe('external review fixes: copy says only what the producer measured', () 
   it('owed bills have no fix screen, and the copy says so', () => {
     expect(PRIMARY_DESTINATION['connector-health']).toBe('none')
     expect(primaryAction(withTargets('connector-health'))).toBeNull()
-    expect(drawerCopy({ category: 'connector-health', body: { count: 2, grace_days: 7 } })!.sections[1]!.text).toContain('No screen in TokenScope lists the waiting bills yet')
+    expect(drawerCopy({ category: 'connector-health', body: { count: 2, grace_days: 7 } }, 'UTC')!.sections[1]!.text).toContain('No screen in TokenScope lists the waiting bills yet')
   })
 
   it('the status steps name both tools', () => {
-    const steps = drawerCopy({ category: 'went-silent', body: {} })!.sections.find((x) => x.steps)!.steps!
+    const steps = drawerCopy({ category: 'went-silent', body: {} }, 'UTC')!.sections.find((x) => x.steps)!.steps!
     expect(steps.map((s) => `${s.text} ${s.after ?? ''}`).join(' ')).toMatch(/GitHub Copilot CLI/)
   })
 
@@ -256,7 +247,6 @@ describe('external review fixes: copy says only what the producer measured', () 
   })
 })
 
-/* #576: the silent-device alert names the device as its owner named it. */
 describe('the silent-device alert uses the device name (#576)', () => {
   const body = { instanceId: '7f3a91c2-0000-4000-8000-000000000001', detectedAt: '2026-11-06T04:20:00Z' }
   it('names the device when the recipient has named it', () => {
@@ -270,7 +260,6 @@ describe('the silent-device alert uses the device name (#576)', () => {
   })
 })
 
-/* #587: six copy fixes from the sprint 1 design check. */
 describe('inbox copy fixes (#587)', () => {
   it('Device behind: the gap reads as a rounded duration, with no raw id, runbook path or em dash', () => {
     const copy = drawerCopy({
@@ -281,10 +270,9 @@ describe('inbox copy fixes (#587)', () => {
         gap_hours: 78.74,
         hint: 'joiner fault (ours) — see docs/development/joiner-dead-zone-recovery.md; HTTP 204',
       },
-    })!
+    }, 'UTC')!
     const all = JSON.stringify(copy)
     expect(copy.sections[0]!.text).toContain('about 3 days older')
-    // A short id, so two devices can be told apart; no bracketed raw id.
     expect(copy.sections[0]!.text).toContain("Alex's device 7f3a91c2 took")
     expect(copy.sections[0]!.text).not.toContain('(7f3a91c2')
     expect(all).not.toContain('docs/development')
@@ -306,13 +294,11 @@ describe('inbox copy fixes (#587)', () => {
 
   it('Service alert: What it means says what the condition means, never only "where to start"', () => {
     for (const condition of ['telemetry-read', 'attribution-stall', 'worker-fleet', 'probe-network', 'worker-duration', 'telemetry-cap', 'worker:budget-alert']) {
-      const means = drawerCopy({ category: 'ops-alert', body: { condition, severity: 'warning' } })!.sections[1]!.text!
+      const means = drawerCopy({ category: 'ops-alert', body: { condition, severity: 'warning' } }, 'UTC')!.sections[1]!.text!
       expect(means).not.toMatch(/where to start/i)
       expect(means).toBe(opsConditionMeaning(condition))
     }
     expect(opsConditionMeaning('worker:budget-alert')).toContain('budget-alert')
-    // Only what each condition measures: a trigger wait is not a server deadline,
-    // and a stall can fire when arrivals could not be measured.
     expect(opsConditionMeaning('worker-duration')).toContain('can still finish')
     expect(opsConditionMeaning('attribution-stall')).toContain('cannot be measured')
     expect(opsConditionMeaning('attribution-stall')).not.toContain('still')
@@ -320,7 +306,7 @@ describe('inbox copy fixes (#587)', () => {
 
   it('GitHub coverage lost: the body states the same state as the title, with no "cost-owning-unit"', () => {
     for (const [state, words] of Object.entries(COVERAGE_STATE_WORDS)) {
-      const happened = drawerCopy({ category: 'github-coverage-gap', body: { org: 'acme', enterpriseExternalId: 'ent', state } })!.sections[0]!.text!
+      const happened = drawerCopy({ category: 'github-coverage-gap', body: { org: 'acme', enterpriseExternalId: 'ent', state } }, 'UTC')!.sections[0]!.text!
       expect(happened).toBe(`GitHub organisation acme in enterprise ent is ${words}.`)
       expect(happened).not.toMatch(/cost-owning/i)
     }
@@ -347,18 +333,43 @@ describe('inbox copy fixes (#587)', () => {
       },
     }
     expect(itemSubject(stored)).toBe("GitHub org 'acme' (ent) is installed, but has no Business Unit to bill to")
-    const copy = drawerCopy(stored)!
+    const copy = drawerCopy(stored, 'UTC')!
     expect(copy.detail).toBeUndefined()
     expect(copy.sections[1]!.text).toContain('Coverage column under Admin, Reconciliation, Providers')
     expect(JSON.stringify(copy)).not.toContain('->')
-    // Other items keep the subject the server stored.
     expect(itemSubject({ category: 'went-silent', subject: 'A device went silent', body: {} })).toBe('A device went silent')
-    // A capability-loss alert keeps its stored title (no state words in it).
     expect(itemSubject({ category: 'github-coverage-gap', subject: 'stored', body: { kind: 'capability-loss' } })).toBe('stored')
   })
 
   it('instants in drawer copy use the product format, not toLocaleString', () => {
-    const text = drawerCopy({ category: 'went-silent', body: { instanceId: 'x', detectedAt: '2026-11-06T04:20:00Z' } })!.sections[0]!.text!
+    const text = drawerCopy({ category: 'went-silent', body: { instanceId: 'x', detectedAt: '2026-11-06T04:20:00Z' } }, 'UTC')!.sections[0]!.text!
     expect(text).toMatch(/at \d{1,2} Nov 2026, \d{2}:\d{2}:/)
+  })
+})
+
+describe('an assignment about to end: its own last day, or one of its projects ending', () => {
+  const text = (body: Record<string, unknown>) =>
+    drawerCopy({ category: 'assignment-ending', body }, 'UTC')!.sections.map((s) => s.text!)
+
+  it('its own last day: give it a later end date', () => {
+    const [happened, means, todo] = text({ line: 'Ends on 2026-12-01: Project R, from 2026-10-01 to 2026-12-01', href: '/assignments?id=x' })
+    expect(happened).toContain('An assignment you made is about to end: Ends on 2026-12-01')
+    expect(means).toContain('After its last day')
+    expect(todo).toBe('If the work goes on, give the assignment a later end date.')
+  })
+
+  it('a project ending first: names the project and never offers the assignment\'s end date as the fix', () => {
+    const [happened, means, todo] = text({
+      line: 'Stops counting towards Project E on 2026-12-01, when that project ends: Project E 60%, Project R 40%, from 2026-10-01',
+      href: '/assignments?id=x',
+      endingProject: 'Project E',
+    })
+    expect(happened).toContain('A project in an assignment you made is about to end: Stops counting towards Project E')
+    expect(happened).not.toContain('An assignment you made is about to end')
+    expect(means).toContain('no longer counts towards Project E')
+    expect(means).toContain('The assignment itself does not end, and a project in it that ends later, or has no end date, keeps its share.')
+    expect(todo).toContain('A later end date on the assignment changes nothing here.')
+    expect(todo).toContain("the project's own end date has to move, or the assignment has to name another project")
+    expect([happened, means, todo].join(' ')).not.toMatch(/—|cost cent|platform admin/i)
   })
 })

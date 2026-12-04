@@ -1,16 +1,3 @@
-/*
- * createProject — the one way a project comes into existence
- * (docs/design/project-requests/00-spec.md §2, A14). Callers: POST
- * /admin/projects (admin), POST /projects (PMO-list holder), and approving a
- * project request. Each caller does its OWN authorisation first; this service
- * only validates the data and writes, inside the caller's transaction:
- *
- *   project → audit `project-created` → PM assignment → baseline allocation
- *
- * PM and budget are optional for the admin caller (its response shape predates
- * them); the PMO and approval callers always pass both. Without a budget the
- * project stays not-onboarded, exactly as before.
- */
 import { createHash } from 'node:crypto'
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
@@ -25,7 +12,6 @@ import type { BudgetInput } from './schemas'
 
 type Tx = PostgresJsDatabase<typeof schema>
 
-/** Recorded on the audit row: which door the project came through. */
 export type CreateProjectSource = 'admin' | 'pmo' | `request:${string}` | `connector:${string}`
 
 export interface CreateProjectInput {
@@ -38,7 +24,6 @@ export interface CreateProjectInput {
   end_date?: string | null
   pm_teammate_id?: string | null
   budget?: BudgetInput | null
-  /** Admin-only override for code-burn (D6); other callers never pass it. */
   allow_burned_code?: boolean
 }
 
@@ -73,7 +58,6 @@ function auditActor(actor: ProjectCreatorActor): AuditActor {
     : { actorSystem: `connector:${actor.connectorId}` }
 }
 
-/** The PM must be an existing, active, confirmed teammate (A2, A13). */
 async function assertAssignableTeammate(tx: Tx, teammateId: string): Promise<{ email: string }> {
   const rows = await tx.execute<{ email: string; is_active: boolean; provisional: boolean }>(sql`
     SELECT email, is_active, provisional FROM teammate WHERE id = ${teammateId}::uuid LIMIT 1
@@ -94,8 +78,6 @@ export async function createProject(
   const actorTeammateId = actor.kind === 'teammate' ? actor.teammateId : null
   const audit = { ...auditActor(actor), ipAddress: ctx.ipAddress ?? null, userAgent: ctx.userAgent ?? null }
 
-  // A retired or non-cost-owning unit is the "spend on a dead unit" hazard the
-  // project-edit path also blocks; the two paths must agree.
   await assertOrgUnitInRegion(tx, {
     orgUnitId: input.cost_owning_unit_id,
     regionId: input.region_id,
@@ -117,8 +99,6 @@ export async function createProject(
     throw createError({ statusCode: 409, statusMessage: `Project code '${input.code}' already exists` })
   }
 
-  // Code-burn (D6): a code that once carried attributed spend must not be reused
-  // silently, or the new project inherits the dead one's history.
   if (!input.allow_burned_code) {
     const burned = await tx.execute<{ id: string }>(sql`
       SELECT id::text AS id FROM audit_event
@@ -181,7 +161,6 @@ export async function createProject(
       source: ctx.source,
       ...(input.pm_teammate_id ? { pm_teammate_id: input.pm_teammate_id } : {}),
       ...(input.end_date ? { end_date: input.end_date } : {}),
-      // Forensic: a reused burned code is traceable to a decision.
       ...(input.allow_burned_code ? { allow_burned_code: true } : {}),
     },
   })
@@ -206,7 +185,6 @@ export async function createProject(
   let baseline: { id: string } | null = null
   if (input.budget) {
     const effective = `[${input.budget.from},${input.budget.to})`
-    // The allocation row carries its audit event id, so the audit row is written first.
     const evt = await recordAuditEvent(tx, {
       ...audit,
       eventType: 'allocation-created',

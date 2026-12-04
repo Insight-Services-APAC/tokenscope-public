@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * The placement-check routes (docs/design/placement-check/00-spec.md P4, P5, P8)
- * against real Postgres, with the directory stubbed: start a cycle, run passes
- * through the worker dispatch path, read verdicts, preview a rule.
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -12,16 +7,13 @@ import type { Session } from '../../../server/utils/auth'
 import type { DirectoryUser } from '../../../server/azure/directory'
 import type {
   PlacementApplyResponse,
+  PlacementApplySetResponse,
   PlacementCheckResponse,
   PlacementPassResponse,
   PlacementRulePreviewResponse,
 } from '../../../shared/placement/placement-check'
 import { makePlacementStore } from '../../../server/reconciliation/placement-store'
 
-/*
- * The fake directory: users by oid / email and each user's manager. `fail` makes a
- * person's own lookup throw a Graph 503.
- */
 const dir = vi.hoisted(() => ({
   users: new Map<string, { oid: string; email: string; displayName: string; country?: string }>(),
   managers: new Map<string, string>(),
@@ -62,6 +54,7 @@ const { default: postCycle } = await import('../../../server/api/v1/admin/placem
 const { default: postPass } = await import('../../../server/api/v1/admin/placement-check/pass.post')
 const { default: postPreview } = await import('../../../server/api/v1/admin/placement-check/preview.post')
 const { default: postApply } = await import('../../../server/api/v1/admin/placement-check/apply.post')
+const { default: postApplySet } = await import('../../../server/api/v1/admin/placement-check/apply-set.post')
 
 let t: TestDb
 let r1 = ''
@@ -74,16 +67,17 @@ let platformId = ''
 let regionAdminId = ''
 const ids: Record<string, string> = {}
 
-function ev(opts: { method: string; body?: unknown; session: Session }) {
+function ev(opts: { method: string; body?: unknown; session: Session; query?: Record<string, string> }) {
+  const url = opts.query ? `/x?${new URLSearchParams(opts.query).toString()}` : '/x'
   const headers: Record<string, string> = {
     host: 'localhost:3450', origin: 'http://localhost:3450', 'content-type': 'application/json', 'user-agent': 'vitest',
   }
   const e = {
     method: opts.method,
-    path: '/x',
+    path: url,
     context: { params: {} },
     node: {
-      req: { method: opts.method, url: '/x', body: opts.body, socket: { remoteAddress: '10.0.0.9' }, get headers() { return headers } },
+      req: { method: opts.method, url, body: opts.body, socket: { remoteAddress: '10.0.0.9' }, get headers() { return headers } },
       res: {
         _headers: {} as Record<string, string | string[]>, statusCode: 200,
         getHeader(n: string) { return this._headers[n.toLowerCase()] },
@@ -139,7 +133,6 @@ beforeAll(async () => {
   const [ra] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-pc-ra', email: 'pc-ra@x.test', role: 'admin', regionId: r1, orgUnitId: u1, isActive: false }).returning()
   regionAdminId = ra!.id
 
-  // boss owns Unit One; svp leads Region One; the directory chain tops out above them.
   const bossId = await person('boss', u1, r1)
   await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${u1}::uuid, ${bossId}::uuid)`
   await t.client`INSERT INTO region_leader (region_id, leader_oid, leader_email) VALUES (${r1}::uuid, 'oid-svp', 'svp@pc.test')`
@@ -147,27 +140,27 @@ beforeAll(async () => {
   user('svp')
   user('mgr', 'svp')
 
-  await person('alice', u1, r1) // ok, placed by the chain
+  await person('alice', u1, r1)
   await makePlacementStore(t.db).setPlacementProvenance(ids.alice!, { via: 'manager-chain', ownerOid: 'oid-boss' })
   user('alice', 'boss')
-  await person('bob', hold1, r1) // place
+  await person('bob', hold1, r1)
   user('bob', 'boss')
-  await person('cara', u2, r2) // move-region
+  await person('cara', u2, r2)
   user('cara', 'boss')
-  await person('dan', hold1, r1) // needs-owner
+  await person('dan', hold1, r1)
   user('dan', 'mgr')
-  await person('erin', hold1, r1) // lookup-failed
+  await person('erin', hold1, r1)
   user('erin', 'boss')
   dir.fail.add('oid-erin')
-  await person('gus', u1b, r1) // unit-unverified
+  await person('gus', u1b, r1)
   user('gus', 'svp', { country: 'Australia' })
-  await person('fay', u1b, r1) // manual
+  await person('fay', u1b, r1)
   user('fay', 'boss')
   await t.client`INSERT INTO audit_event (event_type, actor_teammate_id, subject_kind, subject_id, payload)
     VALUES ('teammate-org-unit-changed', ${platformId}::uuid, 'teammate', ${ids.fay}::uuid, '{}'::jsonb)`
-  await person('hal', hold1, r1, { oid: 'bill:9a1e0000-0000-4000-8000-000000000001', email: 'hal@pc.test' }) // place, by email
+  await person('hal', hold1, r1, { oid: 'bill:9a1e0000-0000-4000-8000-000000000001', email: 'hal@pc.test' })
   user('hal', 'boss')
-  await person('demo', hold1, r1, { email: 'demo-zed@pc.test' }) // excluded
+  await person('demo', hold1, r1, { email: 'demo-zed@pc.test' })
 
   await t.db.insert(schema.actualSpend).values([
     { teammateId: ids.bob!, date: utcDay(0), tool: 'claude-code', inputTokens: 0n, outputTokens: 0n, costUsd: '12.5', source: 'anthropic-analytics-api' },
@@ -177,8 +170,8 @@ beforeAll(async () => {
 
 afterAll(async () => { await stopTestDb(t) }, 30_000)
 
-// boss, alice, bob, cara, dan, erin, gus, fay, hal; the admins are inactive and demo is excluded.
 const POPULATION = 9
+const ALL = { verdict: 'all' }
 
 describe('placement-check routes', () => {
   it('a region admin gets 403 on every route', async () => {
@@ -202,7 +195,7 @@ describe('placement-check routes', () => {
 
     const first = (await postPass(ev({ method: 'POST', session: platform() }))) as PlacementPassResponse
     expect(first.checked).toBe(POPULATION)
-    expect(first.errors).toBe(1) // erin
+    expect(first.errors).toBe(1)
     expect(first.remaining).toBe(0)
     const runs = await t.client<{ status: string }[]>`SELECT status FROM worker_run WHERE worker_name = 'placement-check'`
     expect(runs.map((r) => r.status)).toEqual(['success'])
@@ -216,7 +209,6 @@ describe('placement-check routes', () => {
     expect(rows.find((r) => r.teammate_id === ids.alice)!.lookup).toBe('oid')
     expect(rows.find((r) => r.teammate_id === ids.demo)).toBeUndefined()
 
-    // Nothing remains: a further pass considers nobody.
     dir.lookups.length = 0
     const again = (await postPass(ev({ method: 'POST', session: platform() }))) as PlacementPassResponse
     expect(again).toEqual({ checked: 0, errors: 0, remaining: 0 })
@@ -233,7 +225,7 @@ describe('placement-check routes', () => {
   })
 
   it('GET classifies each person against the current config', async () => {
-    const res = (await getCheck(ev({ method: 'GET', session: platform() }))) as PlacementCheckResponse
+    const res = (await getCheck(ev({ method: 'GET', session: platform(), query: ALL }))) as PlacementCheckResponse
     const verdictOf = (key: string) => res.rows.find((r) => r.teammateId === ids[key])?.verdict
     expect({
       alice: verdictOf('alice'), bob: verdictOf('bob'), cara: verdictOf('cara'), dan: verdictOf('dan'),
@@ -244,24 +236,23 @@ describe('placement-check routes', () => {
     })
     expect(res.rows.find((r) => r.teammateId === ids.demo)).toBeUndefined()
     expect(res.remaining).toBe(0)
-    expect(res.failedThisCycle).toBe(1) // erin
+    expect(res.failedThisCycle).toBe(1)
     expect(res.cycle).not.toBeNull()
     expect(res.evidenceAge.oldest).not.toBeNull()
 
     const bob = res.rows.find((r) => r.teammateId === ids.bob)!
-    expect(bob.spend30d).toBeCloseTo(12.5) // the 40-day-old bill is outside the window
+    expect(bob.spend30d).toBeCloseTo(12.5)
     expect(bob.current).toMatchObject({ regionId: r1, regionName: 'Region One', orgUnitId: hold1, onHolding: true })
     expect(bob.derived).toMatchObject({ regionId: r1, orgUnitId: u1, orgUnitName: 'Unit One', onHolding: false, step: 'chain-unit' })
     expect(bob.why.owner).toEqual({ oid: 'oid-boss', name: 'BOSS' })
     expect(bob.why.chain.map((l) => l.oid)).toEqual(['oid-bob', 'oid-boss'])
     expect(bob.seen).toEqual({ regionId: r1, orgUnitId: hold1, provenance: null })
-    expect(res.rows[0]!.teammateId).toBe(ids.bob) // highest spend first
+    expect(res.rows[0]!.teammateId).toBe(ids.bob)
 
     const dan = res.rows.find((r) => r.teammateId === ids.dan)!
     expect(dan.derived).toMatchObject({ regionId: r1, orgUnitId: null, orgUnitName: null, onHolding: true, step: 'chain-region' })
     expect(dan.why.leader).toEqual({ oid: 'oid-svp', name: 'SVP' })
 
-    // seen.provenance is the exact strings Apply's compare-and-set reads back.
     const alice = res.rows.find((r) => r.teammateId === ids.alice)!
     const [meta] = await t.client<{ via: string; owner: string; at: string }[]>`
       SELECT metadata->>'placedVia' AS via, metadata->>'placedOwnerOid' AS owner, metadata->>'placedAt' AS at
@@ -282,12 +273,12 @@ describe('placement-check routes', () => {
       VALUES ('country', 'exact', 'australia', 'Australia', ${r2}::uuid)`
     const mgrId = await person('mgr', u1b, r1)
     await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${u1b}::uuid, ${mgrId}::uuid)`
-    const res = (await getCheck(ev({ method: 'GET', session: platform() }))) as PlacementCheckResponse
+    const res = (await getCheck(ev({ method: 'GET', session: platform(), query: ALL }))) as PlacementCheckResponse
     const gus = res.rows.find((r) => r.teammateId === ids.gus)!
     expect(gus.verdict).toBe('unit-unverified')
     expect(gus.why.overruledRule).toEqual({ attribute: 'country', value: 'australia' })
     expect(res.rows.find((r) => r.teammateId === ids.dan)!.verdict).toBe('place')
-    expect(res.remaining).toBe(1) // mgr is new and not gathered in this cycle
+    expect(res.remaining).toBe(1)
     await t.client`DELETE FROM cou_owner WHERE teammate_id = ${mgrId}::uuid`
     await t.client`UPDATE teammate SET is_active = false WHERE id = ${mgrId}::uuid`
     await t.client`DELETE FROM directory_region_rule WHERE match_value = 'australia'`
@@ -301,9 +292,9 @@ describe('placement-check routes', () => {
     expect(res.changes.map((c) => c.teammateId)).toEqual([ids.gus])
     expect(res.changes[0]!.from).toMatchObject({ regionId: r1, orgUnitId: null, onHolding: true })
     expect(res.changes[0]!.to).toMatchObject({ regionId: r1, orgUnitId: u1, orgUnitName: 'Unit One', onHolding: false })
-    expect(res.unchecked).toBe(1) // erin's failed lookup
+    expect(res.unchecked).toBe(1)
     const [rules] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM directory_region_rule`
-    expect(rules!.n).toBe(0) // preview writes nothing
+    expect(rules!.n).toBe(0)
   })
 
   it('preview validates like the rule upsert: a non-cost-owning unit target is 422, a bad body 400', async () => {
@@ -323,13 +314,56 @@ describe('placement-check routes', () => {
     const retry = (await postPass(ev({ method: 'POST', session: platform(), body: { retryFailed: true } }))) as PlacementPassResponse
     expect(retry).toEqual({ checked: 1, errors: 0, remaining: 0 })
     expect(dir.lookups).toEqual(['oid:oid-erin'])
-    const res = (await getCheck(ev({ method: 'GET', session: platform() }))) as PlacementCheckResponse
+    const res = (await getCheck(ev({ method: 'GET', session: platform(), query: ALL }))) as PlacementCheckResponse
     expect(res.rows.find((r) => r.teammateId === ids.erin)!.verdict).toBe('place')
     expect(res.failedThisCycle).toBe(0)
   })
 
+  it('GET pages everyone exactly once by cursor, searches on the server, and refuses a cursor it never wrote (issue 671)', async () => {
+    const first = (await getCheck(ev({ method: 'GET', session: platform(), query: { ...ALL, limit: '2' } }))) as PlacementCheckResponse
+    expect(first.rows).toHaveLength(2)
+    expect(first.people.total).toBe(first.summary.reduce((n, s) => n + s.count, 0))
+    const seen = first.rows.map((r) => r.teammateId)
+    let cursor = first.people.nextCursor
+    while (cursor) {
+      const next = (await getCheck(ev({ method: 'GET', session: platform(), query: { ...ALL, limit: '2', after: cursor } }))) as PlacementCheckResponse
+      expect(next.rows.length).toBeLessThanOrEqual(2)
+      seen.push(...next.rows.map((r) => r.teammateId))
+      cursor = next.people.nextCursor
+    }
+    expect(seen).toHaveLength(first.people.total)
+    expect(new Set(seen).size).toBe(first.people.total)
+
+    const cara = (await getCheck(ev({ method: 'GET', session: platform(), query: { ...ALL, q: 'CARA@' } }))) as PlacementCheckResponse
+    expect(cara.rows.map((r) => r.teammateId)).toEqual([ids.cara])
+    expect(cara.people).toMatchObject({ matched: 1, restUsd: null })
+
+    const r2Only = (await getCheck(ev({ method: 'GET', session: platform(), query: { ...ALL, current: r2 } }))) as PlacementCheckResponse
+    expect(r2Only.rows.map((r) => r.teammateId)).toEqual([ids.cara])
+    expect(r2Only.options.currentRegions.map((o) => o.name)).toEqual(['Region One', 'Region Two'])
+
+    await expect(getCheck(ev({ method: 'GET', session: platform(), query: { after: 'bm90LWEtY3Vyc29y' } }))).rejects.toMatchObject({ statusCode: 400 })
+  })
+
+  it('apply-set returns the live rows of the groups sent, plus ticked manual rows, and nobody else', async () => {
+    await expect(
+      postApplySet(ev({ method: 'POST', session: regionAdmin(), body: { groups: [] } })),
+    ).rejects.toMatchObject({ statusCode: 403 })
+    const body = {
+      groups: [{ verdict: 'place', from: { regionId: r1, orgUnitId: hold1 }, to: { regionId: r1, orgUnitId: u1 } }],
+      manualIds: [ids.fay!, ids.cara!],
+    }
+    const res = (await postApplySet(ev({ method: 'POST', session: platform(), body }))) as PlacementApplySetResponse
+    const got = new Set(res.rows.map((r) => r.teammateId))
+    expect(got).toEqual(new Set([ids.bob, ids.hal, ids.erin, ids.fay]))
+    expect(got.has(ids.cara!)).toBe(false)
+    await expect(
+      postApplySet(ev({ method: 'POST', session: platform(), body: { groups: [{ verdict: 'nope' }] } })),
+    ).rejects.toMatchObject({ statusCode: 400 })
+  })
+
   it('GET → Apply round trip: the rows the page received, sent back as-is, move', async () => {
-    const wire = JSON.parse(JSON.stringify(await getCheck(ev({ method: 'GET', session: platform() })))) as PlacementCheckResponse
+    const wire = JSON.parse(JSON.stringify(await getCheck(ev({ method: 'GET', session: platform(), query: ALL })))) as PlacementCheckResponse
     const picked = wire.rows.filter((r) => r.teammateId === ids.bob || r.teammateId === ids.cara)
     expect(picked.map((r) => r.verdict).sort()).toEqual(['move-region', 'place'])
     const items = picked.map((r) => ({
@@ -339,7 +373,7 @@ describe('placement-check routes', () => {
     }))
     const res = (await postApply(ev({ method: 'POST', session: platform(), body: { items } }))) as PlacementApplyResponse
     expect(res.results.map((r) => r.outcome)).toEqual(['moved', 'moved'])
-    const after = (await getCheck(ev({ method: 'GET', session: platform() }))) as PlacementCheckResponse
+    const after = (await getCheck(ev({ method: 'GET', session: platform(), query: ALL }))) as PlacementCheckResponse
     expect(after.rows.find((r) => r.teammateId === ids.bob)!.current).toMatchObject({ regionId: r1, orgUnitId: u1 })
     expect(after.rows.find((r) => r.teammateId === ids.cara)!.current).toMatchObject({ regionId: r1, orgUnitId: u1 })
     expect(after.rows.filter((r) => r.teammateId === ids.bob || r.teammateId === ids.cara).map((r) => r.verdict)).toEqual(['ok', 'ok'])
@@ -348,7 +382,7 @@ describe('placement-check routes', () => {
   it('failedThisCycle counts only the current cycle: a failure from an earlier cycle cannot be retried', async () => {
     await t.client`UPDATE placement_evidence SET walk_end = 'graph-error' WHERE teammate_id = ${ids.erin}::uuid`
     await postCycle(ev({ method: 'POST', session: platform() }))
-    const res = (await getCheck(ev({ method: 'GET', session: platform() }))) as PlacementCheckResponse
+    const res = (await getCheck(ev({ method: 'GET', session: platform(), query: ALL }))) as PlacementCheckResponse
     expect(res.rows.find((r) => r.teammateId === ids.erin)!.why.walkEnd).toBe('graph-error')
     expect(res.failedThisCycle).toBe(0)
     const retry = (await postPass(ev({ method: 'POST', session: platform(), body: { retryFailed: true } }))) as PlacementPassResponse

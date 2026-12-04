@@ -1,10 +1,3 @@
-/*
- * DrawerBodyBudgetRequest — the inbox side of budget requests (spec §5, A10).
- * A manager's item links to the project's Manage drawer; an item that fell
- * back to the region's admins (routing_scope stamped) says so and links there
- * too (the project page opens for an admin in scope); the requester's item
- * states the decision.
- */
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DrawerBodyBudgetRequest from '../../../app/components/inbox/DrawerBodyBudgetRequest.vue'

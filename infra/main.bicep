@@ -56,6 +56,14 @@ param workerJobPrefix string = 'caj-ts'
 @description('Anthropic analytics API base URL (NUXT_ANTHROPIC_API_ENDPOINT). Empty = reconciliation/poller no-op. Set to https://api.anthropic.com on envs with a reconciled Anthropic org.')
 param anthropicApiEndpoint string = ''
 
+@description('Preview features this deployment offers (NUXT_PREVIEW_FEATURES): a comma-separated list of switch keys. Empty (the default) = no preview exists here: no admin page, no switch, nothing shown. An offered preview is still off until a platform admin turns it on.')
+param previewFeatures string = ''
+
+@description('Install default for "Warn when a top-up is more than", in USD (NUXT_TOPUP_WARN_USD). A top-up above it is still allowed, after a red warning and an audit entry. A platform admin can change it in Admin, Settings. Whole dollars from 1 to 1000000; default 50000.')
+@minValue(1)
+@maxValue(1000000)
+param topupWarnUsd int = 50000
+
 // ── Database (secrets) ───────────────────────────────────────────────
 
 @description('PostgreSQL administrator login. URL-encoded inside keyvault-secrets when building database-url.')
@@ -190,6 +198,27 @@ param slowStatementLogMs string = '1000'
 @maxValue(5000)
 param postgresMaxConnections int = 0
 
+// Database size overrides for the on-demand performance run (issue 677). Empty
+// (0 for the size) by default = the environment's own size, so no parameter
+// file that leaves them out changes. See modules/postgresql.bicep.
+@description('Postgres SKU name override (e.g. Standard_D4ds_v5). Empty = the environment\'s own. Set with postgresSkuTier.')
+param postgresSkuName string = ''
+
+@description('Postgres SKU tier override: Burstable, GeneralPurpose or MemoryOptimized. Empty = the environment\'s own.')
+@allowed(['', 'Burstable', 'GeneralPurpose', 'MemoryOptimized'])
+param postgresSkuTier string = ''
+
+@description('Postgres storage size override in GB. 0 = the environment\'s own. Storage only grows.')
+@minValue(0)
+@maxValue(16384)
+param postgresStorageSizeGB int = 0
+
+@description('Postgres disk performance tier override (e.g. P20). Empty = the environment\'s own.')
+param postgresStorageTier string = ''
+
+@description('Postgres shared_preload_libraries, forwarded to the PG module. STATIC: a change restarts the server. Empty (default) = unmanaged, except dev, which the module manages itself.')
+param postgresSharedPreloadLibraries string = ''
+
 // ── GitHub credential slots (generic) ──
 // Three PAT slots and one GitHub App key slot, each read by the app under a fixed
 // credential name: register the GitHub enterprise under that name in Admin →
@@ -251,6 +280,57 @@ param githubAppKeyPartnerDemo string = ''
 @description('ntfy topic URL for operator push alerts (NUXT_OPS_ALERT_NTFY_URL). Supplied at apply time (e.g. from a CI secret OPS_ALERT_NTFY_URL). Empty = NO-OP: no KV write, no container ref, alerting disabled.')
 @secure()
 param opsAlertNtfyUrl string = ''
+
+// ── Alert email (issue 693; docs/CONFIGURATION.md, Alert email) ──────
+// Off unless mailRoute is set. Two routes: 'acs' (Azure Communication Services Email: the app's
+// managed identity sends, so give it a role that can send on that resource) and 'smtp' (any
+// mail relay over authenticated SMTP with TLS: host, port, user name, and the password as a Key
+// Vault secret). docs/DEPLOY-AZURE.md, Alert email.
+@description('Alert email route: \'acs\' (Azure Communication Services Email), \'smtp\' (a mail relay over authenticated SMTP), or empty for no email (the default: no setting is shown, nothing is sent).')
+@allowed(['', 'acs', 'smtp'])
+param mailRoute string = ''
+@description('The Communication Services endpoint: the resource\'s Keys page, Endpoint (mailRoute acs).')
+param mailAcsEndpoint string = ''
+@description('The sender address: the connected domain\'s MailFrom address, DoNotReply@... on a managed domain (mailRoute acs).')
+param mailFromAddress string = ''
+@description('The sender display name (mailRoute smtp). Empty = TokenScope.')
+param mailFromName string = ''
+@description('The SMTP relay host name (mailRoute smtp).')
+param mailSmtpHost string = ''
+@description('The SMTP relay port: 587 (STARTTLS) or 465 (implicit TLS). Empty = 587. Mail is never sent without TLS.')
+param mailSmtpPort string = ''
+@description('The SMTP relay user name (mailRoute smtp).')
+param mailSmtpUsername string = ''
+@description('SEED for the SMTP relay password (e.g. from a CI secret MAIL_SMTP_PASSWORD). Written to Key Vault as mail-smtp-password ONLY when that secret does not exist yet; a later value is ignored (set or rotate it in Admin). Empty = the secret is created as a placeholder that the app reports as not set.')
+@secure()
+param mailSmtpPassword string = ''
+@description('DEPRECATED and ignored (issue 737): the app reads mail-smtp-password from Key Vault itself. Kept so existing parameter files still compile; remove it from yours.')
+#disable-next-line no-unused-params
+param hasMailSmtpPassword bool = false
+@description('UTC hour (0-23) daily and weekly summaries go out at. Empty = 21.')
+param mailSummaryHourUtc string = ''
+@description('Day of the week (sunday..saturday) weekly summaries go out on. Empty = sunday.')
+param mailWeeklyDay string = ''
+@description('SEED for the secret that signs the "stop these emails" links (at least 32 characters; e.g. from a CI secret MAIL_STOP_LINK_SECRET). Used only when mail-stop-link-secret does not exist yet. Empty = a generated value (mailStopLinkSecretGenerated).')
+@secure()
+param mailStopLinkSecret string = ''
+@description('DEPRECATED and ignored (issue 737): the app reads mail-stop-link-secret from Key Vault itself. Kept so existing parameter files still compile; remove it from yours.')
+#disable-next-line no-unused-params
+param hasMailStopLinkSecret bool = false
+
+@description('Value mail-stop-link-secret takes on its FIRST creation when no mailStopLinkSecret seed is given. Generated per deployment, used only if the secret does not exist yet, and never an output. Leave the default.')
+@secure()
+param mailStopLinkSecretGenerated string = '${newGuid()}${newGuid()}'
+
+// ── Agent run cost (optional; docs/DEPLOY-AZURE.md, Agent run cost) ──
+// Off unless agentCostExportContainerUrl is set. The app reads a daily Cost Management export
+// (actual cost, CSV) from that blob container under its own identity.
+@description('Blob container holding the Cost Management export: https://<account>.blob.core.windows.net/<container>. Empty (the default) = agent run cost is off.')
+param agentCostExportContainerUrl string = ''
+@description('The directory inside that container holding one or more exports (each writes export name/month folder below it).')
+param agentCostExportPath string = ''
+@description('Full resource id of the export container: /subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<account>/blobServices/default/containers/<container>. It may be in another resource group or subscription. With deployRbac, the app identity gets Storage Blob Data Reader on that container, which must already exist. Empty = no grant is made here; grant the role yourself.')
+param agentCostExportContainerId string = ''
 
 @description('Nuxt session signing secret (NUXT_SESSION_SECRET). REQUIRED for the app to boot.')
 @secure()
@@ -387,9 +467,9 @@ param frontDoorSku string = 'Standard'
 @allowed(['Log', 'Block'])
 param frontDoorWafManagedRuleAction string = 'Log'
 
-@description('Front Door WAF: requests per client IP per 5 minutes before blocking (all paths). Raise it when many users share one NAT address.')
+@description('Front Door WAF: requests per client IP per 5 minutes before blocking (all paths, page assets included; a cold Home load is about 96). It stops floods; per-person limits are the app RATE_LIMIT_* settings. Everyone behind one NAT address shares it: raise it when many users reach TokenScope from one address.')
 @minValue(10)
-param frontDoorRateLimitPerIpPer5Min int = 100
+param frontDoorRateLimitPerIpPer5Min int = 6000
 
 @description('ISO-3166 alpha-2 country codes allowed through the AFD WAF. Empty array = no geo restriction (global access). Forwarded directly to `front-door.bicep`.')
 param wafGeoAllowedCountries array = []
@@ -443,6 +523,16 @@ var nameSuffix = '${projectName}-${env}-${regionShort}'
 // so the apply is refused before anything is created (a check inside a module's
 // inputs would only fire mid-deployment).
 var frontDoorTierAllowed = !(enablePrivateNetworking && enableFrontDoor && frontDoorSku == 'Standard')
+
+// The secret writer (issue 737): a second identity the web app uses ONLY to write a new version of
+// an allow-listed Key Vault secret from Admin. Its custom role is in keyvault-secrets.bicep. Exists
+// only with deployRbac, because without the role it could do nothing; the app then shows the mail
+// secrets as set at deploy only.
+resource secretWriterIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (deployRbac) {
+  name: 'id-${nameSuffix}-secretwriter'
+  location: location
+  tags: tags
+}
 
 resource appIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-${nameSuffix}'
@@ -570,6 +660,11 @@ module postgresql 'modules/postgresql.bicep' = {
     logAnalyticsId: monitoring.outputs.opsLogAnalyticsId
     slowStatementLogMs: slowStatementLogMs
     maxConnections: postgresMaxConnections
+    skuNameOverride: postgresSkuName
+    skuTierOverride: postgresSkuTier
+    storageSizeGBOverride: postgresStorageSizeGB
+    storageTierOverride: postgresStorageTier
+    sharedPreloadLibraries: postgresSharedPreloadLibraries
     tags: tags
   }
 }
@@ -618,6 +713,28 @@ resource acrPullRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-
   ]
 }
 
+// ── Agent run cost: read access to the export ──────────────────────
+// The export container's storage account can live in another resource group or subscription, so
+// the grant is its own module deployed at that scope. The role is scoped to the container itself,
+// which must exist when this applies (create it before the apply). An id that is not a container
+// id is ignored and no grant is made.
+var agentCostContainerParts = split(agentCostExportContainerId, '/')
+var agentCostContainerIdOk = length(agentCostContainerParts) == 13 && toLower(agentCostContainerParts[3]) == 'resourcegroups' && toLower(agentCostContainerParts[11]) == 'containers'
+var agentCostContainerSubscription = agentCostContainerIdOk ? agentCostContainerParts[2] : subscription().subscriptionId
+var agentCostContainerResourceGroup = agentCostContainerIdOk ? agentCostContainerParts[4] : resourceGroup().name
+var agentCostContainerAccount = agentCostContainerIdOk ? agentCostContainerParts[8] : ''
+var agentCostContainerName = agentCostContainerIdOk ? agentCostContainerParts[12] : ''
+
+module agentCostExportAccess 'modules/agent-cost-export-access.bicep' = if (deployRbac && agentCostContainerIdOk) {
+  name: 'agent-cost-export-access'
+  scope: resourceGroup(agentCostContainerSubscription, agentCostContainerResourceGroup)
+  params: {
+    storageAccountName: agentCostContainerAccount
+    containerName: agentCostContainerName
+    principalId: appIdentity.properties.principalId
+  }
+}
+
 // ── Key Vault Secrets ───────────────────────────────────────────────
 // Writes-only module. Implicit dependsOn keyVault (via
 // keyVault.outputs.keyVaultName), postgresql (serverFqdn), and redis
@@ -660,6 +777,11 @@ module kvSecrets 'modules/keyvault-secrets.bicep' = {
     githubAppKeyPartnerDemo: githubAppKeyPartnerDemo
     // Ops alerting channel (§A1; empty = NO-OP — never clobbers a stored topic).
     opsAlertNtfyUrl: opsAlertNtfyUrl
+    mailStopLinkSecret: mailStopLinkSecret
+    mailStopLinkSecretGenerated: mailStopLinkSecretGenerated
+    mailSmtpPassword: mailSmtpPassword
+    deployRbac: deployRbac
+    writerPrincipalId: deployRbac ? secretWriterIdentity!.properties.principalId : ''
     entraClientSecret: entraIdClientSecret
     oidcSessionSecret: oidcSessionSecret
     oidcAuthSessionSecret: oidcAuthSessionSecret
@@ -734,6 +856,21 @@ module containerApp 'modules/container-app.bicep' = {
     // the ref/env is emitted only on an apply that also wrote the KV secret,
     // so a KV ref to a missing secret (an ACA deploy failure) is unreachable.
     hasOpsAlertNtfyUrl: !empty(opsAlertNtfyUrl)
+    // Alert email: the two secrets are read from Key Vault by the app itself (no secret refs).
+    // The writer identity is attached to this app only (never the worker jobs).
+    writerIdentityId: deployRbac ? secretWriterIdentity!.id : ''
+    writerClientId: deployRbac ? secretWriterIdentity!.properties.clientId : ''
+    mailRoute: mailRoute
+    mailAcsEndpoint: mailAcsEndpoint
+    mailFromAddress: mailFromAddress
+    mailFromName: mailFromName
+    mailSmtpHost: mailSmtpHost
+    mailSmtpPort: mailSmtpPort
+    mailSmtpUsername: mailSmtpUsername
+    mailSummaryHourUtc: mailSummaryHourUtc
+    mailWeeklyDay: mailWeeklyDay
+    agentCostExportContainerUrl: agentCostExportContainerUrl
+    agentCostExportPath: agentCostExportPath
     // RLS enforcement (§9). Every consumer is AND-ed with hasAppRoleSecrets so
     // a flag set out of order narrows to a no-op instead of emitting a KV
     // reference to a secret that was never written (which ACA rejects at deploy
@@ -777,6 +914,8 @@ module containerApp 'modules/container-app.bicep' = {
     azureFrontDoorId: frontDoorId
     gitCommitSha: gitCommitSha
     anthropicApiEndpoint: anthropicApiEndpoint
+    previewFeatures: previewFeatures
+    topupWarnUsd: topupWarnUsd
     tags: tags
   }
   dependsOn: [
@@ -874,6 +1013,9 @@ output containerAppUrl string = containerApp.outputs.fqdn
 
 @description('Container App resource name (e.g. ca-tokenscope-sandbox-aue).')
 output containerAppName string = containerApp.outputs.appName
+
+@description('Principal id of the app\'s user-assigned identity: give it a role on anything it must reach on its own, such as the Communication Services resource for alert email (docs/DEPLOY-AZURE.md, Alert email).')
+output identityPrincipalId string = appIdentity.properties.principalId
 
 @description('ACR login server FQDN.')
 output acrLoginServer string = containerRegistry.outputs.loginServer

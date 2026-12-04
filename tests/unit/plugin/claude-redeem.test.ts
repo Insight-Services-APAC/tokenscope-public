@@ -1,31 +1,3 @@
-/**
- * claude-redeem — device-enrolment unit tests
- *
- * claude-redeem.mjs is the Claude-Code analogue of copilot-redeem.mjs. It redeems
- * the emit handoff and writes the device's OTel plumbing + durable OAuth emit
- * credential into ~/.claude/settings.json. These tests pin the invariants the
- * emit path depends on:
- *
- *   1. The env block carries the three keys otel-headers-helper.sh REQUIRES
- *      (TOKENSCOPE_OAUTH_REFRESH_TOKEN/_TOKEN_ENDPOINT/_CLIENT_ID) — all or none,
- *      so a partial response never writes a half-configured (silently ignored)
- *      credential.
- *   2. The bearer endpoint is mapped from the bundle's otel_headers_helper_url.
- *   3. No TOKENSCOPE_READ_* keys are written (redeem is emit-only; read came from
- *      the MCP OAuth grant).
- *   4. writeClaudeSettings MERGES additively on a same-environment re-run — a
- *      developer's pre-existing permissions + unrelated env keys survive — and
- *      refuses to clobber an unparseable existing file.
- *   5. Cross-environment transition robustness: when the redeem points at a
- *      DIFFERENT deployment (the bearer-endpoint host changed), the env block is
- *      REPLACED wholesale so stale credentials/endpoints from the OLD environment
- *      (legacy TOKENSCOPE_SESSION_TOKEN / TOKENSCOPE_READ_*, the old bearer +
- *      OTLP endpoints) cannot survive at rest — while top-level non-env keys
- *      (permissions, statusLine) are still preserved. The change is detected from
- *      the bearer host and is silent on a same-host re-run.
- *   6. The refresh token lands in the 0600 device store only, never in
- *      settings.json, whose env block every child process inherits.
- */
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, chmodSync, readFileSync, writeFileSync, rmSync, statSync, readdirSync, existsSync, realpathSync } from 'node:fs'
 import { tmpdir, platform } from 'node:os'
@@ -35,19 +7,13 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { writeFakeHomePreload, fakeHomeNode, realIsolatedIndex } from './helpers/fake-home'
 
-// Windows (#430): skipped on win32 because this file expects EACCES on an unwritable path; Windows reports EPERM (claude-redeem-ps1 covers the Windows redeem).
 const POSIX_ONLY = process.platform === 'win32'
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { buildClaudeDeviceEnv, assertClaudeRedeemResponse, writeClaudeSettings, writeSharedCredentialStore, parseArgs } = await import(
   '../../../plugin/scripts/claude-redeem.mjs'
 )
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { realHome } = await import('../../../plugin/scripts/real-home.mjs')
 
-// A complete, valid /setup/redeem response for the claude-code path.
 const FAKE_REDEEM_RESPONSE = {
   instance_id: 'f825e796-ef29-4aa0-9a35-4aa2a5b8059c',
   tool: 'claude-code',
@@ -84,13 +50,6 @@ let dir: string
 const savedStateDir = process.env.TOKENSCOPE_STATE_DIR
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ts-claude-redeem-'))
-  // The credential store is pinned by ARGUMENT at every call site below, not by
-  // this variable. writeClaudeSettings resolves it with trustedStateDir(), which
-  // deliberately ignores TOKENSCOPE_STATE_DIR — that is what stops a hostile repo
-  // choosing where the durable credential lands, and it also means this env var
-  // no longer redirects the write. It stayed set for the rest of the suite, but
-  // the store path is now explicit: without that, every run here writes the
-  // fixture credential into the REAL ~/.tokenscope on whatever machine runs it.
   process.env.TOKENSCOPE_STATE_DIR = join(dir, 'state')
 })
 afterEach(() => {
@@ -108,9 +67,7 @@ describe.skipIf(POSIX_ONLY)('buildClaudeDeviceEnv', () => {
     expect(env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).toBe('https://ts.example.com/v1/logs')
     expect(env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL).toBe('http/protobuf')
     expect(env.OTEL_RESOURCE_ATTRIBUTES).toBe('tokenscope.instance_id=abc,tool=claude-code')
-    // The bearer endpoint comes from the bundle's otel_headers_helper_url.
     expect(env.TOKENSCOPE_BEARER_ENDPOINT).toBe(FAKE_CLAUDE_BUNDLE.otel_headers_helper_url)
-    // The durable emit credential — all three present.
     expect(env.TOKENSCOPE_OAUTH_REFRESH_TOKEN).toBe('rt_super_secret')
     expect(env.TOKENSCOPE_OAUTH_TOKEN_ENDPOINT).toBe(FAKE_OAUTH.token_endpoint)
     expect(env.TOKENSCOPE_OAUTH_CLIENT_ID).toBe('client-abc')
@@ -123,7 +80,7 @@ describe.skipIf(POSIX_ONLY)('buildClaudeDeviceEnv', () => {
   })
 
   it('omits ALL OAuth keys when the credential block is incomplete (no half-config)', () => {
-    const env = buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, { refresh_token: 'rt', client_id: 'c' }) // no token_endpoint
+    const env = buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, { refresh_token: 'rt', client_id: 'c' })
     expect(env).not.toHaveProperty('TOKENSCOPE_OAUTH_REFRESH_TOKEN')
     expect(env).not.toHaveProperty('TOKENSCOPE_OAUTH_TOKEN_ENDPOINT')
     expect(env).not.toHaveProperty('TOKENSCOPE_OAUTH_CLIENT_ID')
@@ -189,10 +146,6 @@ describe.skipIf(POSIX_ONLY)('assertClaudeRedeemResponse', () => {
     expect(() => assertClaudeRedeemResponse(bad)).toThrow(/oauth_token_endpoint/)
   })
 
-  // S1 fix 3 — validate BEFORE persisting a server-supplied bundle: a
-  // compromised/MITM'd redeem response must not be able to plant a plaintext
-  // endpoint that every subsequent bearer mint would then send the durable
-  // credential to.
   it('rejects a bundle whose otel_headers_helper_url downgrades to plaintext http (off-box)', () => {
     const bad = {
       ...FAKE_REDEEM_RESPONSE,
@@ -231,8 +184,6 @@ describe.skipIf(POSIX_ONLY)('assertClaudeRedeemResponse', () => {
 })
 
 describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
-  // The helper RECORD the command is built from (buildHelperCommand), plus the
-  // install it runs from. HELPER_CMD is what lands in settings.json.
   const HELPER = { record: { tool: 'claude-code', platform: 'linux' }, scriptsDir: '/plugin/scripts' }
   const HELPER_CMD = '"/plugin/scripts/otel-headers-helper.sh" --tool claude-code'
 
@@ -251,7 +202,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     const written = JSON.parse(readFileSync(path, 'utf8'))
     expect(written.env).not.toHaveProperty('TOKENSCOPE_OAUTH_REFRESH_TOKEN')
     expect(readFileSync(path, 'utf8')).not.toContain('rt_super_secret')
-    // The helper still has everything it needs: the store, and the endpoints beside it.
     expect(JSON.parse(readFileSync(join(dir, 'state', 'config.claude-code.json'), 'utf8')).oauth_refresh_token).toBe('rt_super_secret')
     expect(written.env.TOKENSCOPE_OAUTH_TOKEN_ENDPOINT).toBe(FAKE_OAUTH.token_endpoint)
     expect(written.env.TOKENSCOPE_OAUTH_CLIENT_ID).toBe(FAKE_OAUTH.client_id)
@@ -274,9 +224,9 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     )
     writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
     const written = JSON.parse(readFileSync(path, 'utf8'))
-    expect(written.permissions).toEqual({ allow: ['Bash(node:*)'] }) // top-level key preserved
-    expect(written.env.MY_VAR).toBe('keep') // unrelated env key preserved (additive merge)
-    expect(written.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1') // ours merged in
+    expect(written.permissions).toEqual({ allow: ['Bash(node:*)'] })
+    expect(written.env.MY_VAR).toBe('keep')
+    expect(written.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1')
   })
 
   it('rotates the credential in place on re-run (overwrites the same keys)', () => {
@@ -286,10 +236,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     expect(JSON.parse(readFileSync(join(dir, 'state', 'config.claude-code.json'), 'utf8')).oauth_refresh_token).toBe('rt_rotated')
   })
 
-  // ── cross-environment transition robustness ───────────────────────────────────
-  // A "stale OLD environment" settings.json: a pre-cutover Sandbox enrolment that
-  // still carries a legacy TOKENSCOPE_SESSION_TOKEN + TOKENSCOPE_READ_* and the old
-  // deployment's bearer/OTLP endpoints — plus a developer's own top-level keys.
   const SANDBOX_BEARER = 'https://ep-tokenscope-sandbox-aue.example.com/api/v1/instances/old/bearer'
   const SANDBOX_OTLP = 'https://dce-tokenscope-otlp.example.com/v1/logs'
   const writeStaleSandboxSettings = (path: string) =>
@@ -304,7 +250,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
           TOKENSCOPE_BEARER_ENDPOINT: SANDBOX_BEARER,
           OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: SANDBOX_OTLP,
           OTEL_RESOURCE_ATTRIBUTES: 'tokenscope.instance_id=sandboxinst,tool=claude-code',
-          // Stale credentials from the OLD environment that must NOT survive.
           TOKENSCOPE_SESSION_TOKEN: 'legacy_session_tok',
           TOKENSCOPE_READ_REFRESH_TOKEN: 'legacy_read_rt',
           TOKENSCOPE_READ_CLIENT_ID: 'legacy_read_client',
@@ -313,8 +258,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
       }),
     )
 
-  // A Dev bundle — a DIFFERENT deployment (bearer host differs from FAKE_CLAUDE_BUNDLE
-  // / the stale Sandbox host above).
   const DEV_BUNDLE = {
     ...FAKE_CLAUDE_BUNDLE,
     OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'https://dce-tokenscope-dev.example.com/v1/logs',
@@ -327,18 +270,14 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     writeStaleSandboxSettings(path)
     const change = writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(DEV_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
     const written = JSON.parse(readFileSync(path, 'utf8'))
-    // Env-change was detected (Sandbox host → Dev host).
     expect(change.changed).toBe(true)
-    // Stale OLD-environment credentials are wiped.
     expect(written.env).not.toHaveProperty('TOKENSCOPE_SESSION_TOKEN')
     expect(written.env).not.toHaveProperty('TOKENSCOPE_READ_REFRESH_TOKEN')
     expect(written.env).not.toHaveProperty('TOKENSCOPE_READ_CLIENT_ID')
-    // The OLD deployment's endpoints are replaced with the new environment's.
     expect(written.env.TOKENSCOPE_BEARER_ENDPOINT).toBe(DEV_BUNDLE.otel_headers_helper_url)
     expect(written.env.TOKENSCOPE_BEARER_ENDPOINT).not.toBe(SANDBOX_BEARER)
     expect(written.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).toBe(DEV_BUNDLE.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)
     expect(written.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).not.toBe(SANDBOX_OTLP)
-    // The old environment's credential is gone; the new one is in the store only.
     expect(written.env).not.toHaveProperty('TOKENSCOPE_OAUTH_REFRESH_TOKEN')
     expect(JSON.parse(readFileSync(join(dir, 'state', 'config.claude-code.json'), 'utf8')).oauth_refresh_token).toBe('rt_super_secret')
     expect(written.env.OTEL_RESOURCE_ATTRIBUTES).toBe('tokenscope.instance_id=devinst,tool=claude-code')
@@ -351,7 +290,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     const written = JSON.parse(readFileSync(path, 'utf8'))
     expect(written.permissions).toEqual({ allow: ['Bash(node:*)'] })
     expect(written.statusLine).toEqual({ type: 'command', command: 'node /some/statusline.mjs', padding: 0 })
-    // otelHeadersHelper is rebuilt from the record (a top-level key, restated).
     expect(written.otelHeadersHelper).toBe(HELPER_CMD)
   })
 
@@ -360,29 +298,23 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     writeStaleSandboxSettings(path)
     const change = writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(DEV_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
     expect(change.changed).toBe(true)
-    expect(change.oldLabel).toBe('Sandbox') // derived from the old bearer host
-    expect(change.newLabel).toBe('Dev') // derived from the new bearer host
+    expect(change.oldLabel).toBe('Sandbox')
+    expect(change.newLabel).toBe('Dev')
   })
 
   it('is SILENT (no env change) on a same-host re-run — additive merge keeps unrelated keys', () => {
     const path = join(dir, 'settings.json')
-    // First enrol on FAKE_CLAUDE_BUNDLE (ts.example.com), then re-run on the SAME host.
     writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
-    // A developer hand-set an unrelated env key between runs — it must survive the
-    // same-host (additive) re-run.
     const between = JSON.parse(readFileSync(path, 'utf8'))
     between.env.MY_VAR = 'keep'
-    // A pre-OAuth/legacy enrolment also left a retired credential at rest.
     between.env.TOKENSCOPE_SESSION_TOKEN = 'legacy_session_tok'
     between.env.TOKENSCOPE_READ_REFRESH_TOKEN = 'legacy_read_rt'
     writeFileSync(path, JSON.stringify(between))
     const change = writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, { ...FAKE_OAUTH, refresh_token: 'rt_rotated' }), join(dir, 'state'))
     expect(change.changed).toBe(false)
     const written = JSON.parse(readFileSync(path, 'utf8'))
-    expect(written.env.MY_VAR).toBe('keep') // additive merge preserved a real custom key
+    expect(written.env.MY_VAR).toBe('keep')
     expect(JSON.parse(readFileSync(join(dir, 'state', 'config.claude-code.json'), 'utf8')).oauth_refresh_token).toBe('rt_rotated')
-    // F1: retired creds are stripped even on a SAME-env additive re-run — the
-    // additive merge must NOT leave a legacy credential at rest.
     expect(written.env).not.toHaveProperty('TOKENSCOPE_SESSION_TOKEN')
     expect(written.env).not.toHaveProperty('TOKENSCOPE_READ_REFRESH_TOKEN')
   })
@@ -393,12 +325,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     expect(change.changed).toBe(false)
   })
 
-  /*
-   * The tuple is validated BEFORE settings.json is touched. Round-10 review
-   * reproduced the opposite: a fresh device, a bundle whose attributes named the
-   * wrong lane, settings written, the store write's validation error swallowed
-   * as best-effort, and success reported with the bad attributes persisted.
-   */
   it.each([
     ['attributes name the other lane', { OTEL_RESOURCE_ATTRIBUTES: 'tokenscope.instance_id=abc,tool=copilot-cli' }],
     ['attributes name another instance', { OTEL_RESOURCE_ATTRIBUTES: 'tokenscope.instance_id=zzz,tool=claude-code' }],
@@ -413,19 +339,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     expect(existsSync(join(state, 'config.claude-code.json'))).toBe(false)
   })
 
-  /*
-   * settings.json has other writers (session-start's two self-heals, the
-   * status-line toggle), all through casWriteFile. This one was the last blind
-   * read/merge/rename; a concurrent write between its read and its rename was
-   * silently overwritten.
-   */
-  /*
-   * The concurrent write is triggered from INSIDE casWriteFile's render, between
-   * its read and its compare: mergeClaudeSettings spreads the env block there,
-   * and a spread invokes getters. OTEL_METRICS_EXPORTER is a key the up-front
-   * validation never reads, so the getter fires only in the render. No mock and
-   * no test-only seam; vitest cannot mock node:fs inside plugin-runtime.mjs.
-   */
   const withRenderSideEffect = (onRender: () => void) => {
     const env = buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH)
     const value = env.OTEL_METRICS_EXPORTER
@@ -451,8 +364,8 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     writeClaudeSettings(path, HELPER, env, join(dir, 'state'))
     const written = JSON.parse(readFileSync(path, 'utf8'))
     expect(landed).toBe(true)
-    expect(written.env.LANDED_MEANWHILE).toBe('yes') // the winner's bytes survived
-    expect(written.env.TOKENSCOPE_BEARER_ENDPOINT).toBe(FAKE_CLAUDE_BUNDLE.otel_headers_helper_url) // and ours landed on top
+    expect(written.env.LANDED_MEANWHILE).toBe('yes')
+    expect(written.env.TOKENSCOPE_BEARER_ENDPOINT).toBe(FAKE_CLAUDE_BUNDLE.otel_headers_helper_url)
     expect(written.permissions).toEqual({ allow: ['x'] })
   })
 
@@ -491,7 +404,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     expect(() =>
       writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH), join(dir, 'state')),
     ).toThrow(/not valid JSON/)
-    // The bad file is left untouched, not overwritten.
     expect(readFileSync(path, 'utf8')).toBe('{ this is not json')
   })
 
@@ -503,18 +415,12 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
   })
 
   it('writes the settings file with 0600 perms (POSIX only)', () => {
-    if (platform() === 'win32') return // chmod is a no-op on Windows
+    if (platform() === 'win32') return
     const path = join(dir, 'settings.json')
     writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
     expect(statSync(path).mode & 0o777).toBe(0o600)
   })
 
-  // ── S1 fix 4: the shared device credential store ─────────────────────────
-  // tag-repo.mjs now strips TOKENSCOPE_OAUTH_REFRESH_TOKEN from every repo
-  // tag it writes; otel-headers-helper.sh falls back to
-  // ${STATE_DIR}/config.json → .oauth_refresh_token. writeClaudeSettings must
-  // populate that store on every successful redeem, or the fallback has
-  // nothing to fall back TO and a tagged repo's emission bricks.
   it('mirrors the refresh token into the shared state-dir credential store on redeem', () => {
     const path = join(dir, 'settings.json')
     writeClaudeSettings(path, HELPER, buildClaudeDeviceEnv(FAKE_CLAUDE_BUNDLE, FAKE_OAUTH), join(dir, 'state'))
@@ -540,17 +446,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     expect(JSON.parse(readFileSync(cfgPath, 'utf8')).oauth_refresh_token).toBe('rt_rotated')
   })
 
-  /*
-   * THE INVERSE OF THE OLD ASSERTION, DELIBERATELY.
-   *
-   * This test used to require that a Claude redeem PRESERVE an `instance_id`
-   * the Copilot lane had written into the shared config.json. That merge is the
-   * 2026-09-09 outage: the two lanes have different instances, so preserving
-   * one lane's field across the other's redeem left Claude's credential paired
-   * with Copilot's bearer endpoint and every mint 401'd. Each lane now owns one
-   * file, and the requirement is that a Claude redeem cannot reach the Copilot
-   * lane's file at all.
-   */
   it('a Claude redeem does not touch the Copilot lane store', () => {
     const path = join(dir, 'settings.json')
     const stateDirPath = process.env.TOKENSCOPE_STATE_DIR!
@@ -574,8 +469,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
   })
 
   it('a store write failure with NO store on disk fails the redeem loudly', () => {
-    // settings.json no longer carries the credential, so a store that did not
-    // land leaves the device with nothing to emit with.
     const blocker = join(dir, 'blocked-state')
     writeFileSync(blocker, 'not a directory')
     const path = join(dir, 'settings.json')
@@ -585,19 +478,9 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
   })
 
   it('a store write failure that leaves an EXISTING store behind fails the redeem loudly', () => {
-    /*
-     * The bricking case, and the reason this is no longer unconditionally
-     * best-effort. The helper PREFERS a stored credential over the environment
-     * and refuses to pair one with an environment destination — so a stale
-     * token-only store that we failed to update does not degrade to the env
-     * path, it stops emission permanently. Reporting a successful enrolment
-     * over that is silence plus a success message.
-     */
     const stateDirPath = join(dir, 'occupied-state')
     mkdirSync(stateDirPath, { recursive: true, mode: 0o700 })
-    // A legacy token-only store: exactly what the helper refuses to pair.
     writeFileSync(join(stateDirPath, 'config.json'), JSON.stringify({ oauth_refresh_token: 'rt_old' }))
-    // Make the directory unwritable so the update cannot land.
     chmodSync(stateDirPath, 0o500)
     try {
       expect(() =>
@@ -609,14 +492,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
   })
 
   it('a write failure over an existing V2 store fails the redeem loudly too', () => {
-    /*
-     * The same bricking case one filename along, and the reason it needs its own
-     * test: the shadowing probe used to name `config.json`, which after the
-     * per-tool split is no longer the file this writer produces. A failed update
-     * over a stale `config.claude-code.json` therefore looked like "nothing left
-     * behind", and the redeem reported success while the helper kept preferring
-     * the stale store.
-     */
     const stateDirPath = join(dir, 'occupied-v2-state')
     mkdirSync(stateDirPath, { recursive: true, mode: 0o700 })
     writeFileSync(
@@ -638,12 +513,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     }
   })
 
-  /*
-   * #410. The command must carry the state dir the store was written to, or the
-   * helper mints from the DEFAULT store: another enrolment's identity, sent to
-   * this enrolment's destination. The store keeps the record, so session start
-   * and the repo pin rebuild the same command later.
-   */
   it('a record with a state dir writes --state-dir into the command and the record into the store', () => {
     const path = join(dir, 'settings.json')
     const state = join(dir, 'state with space')
@@ -681,7 +550,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     writeClaudeSettings(scoped, HELPER, env, state, { sessionScoped: true, indexDir: state })
     const list = JSON.parse(readFileSync(join(state, 'settings-files.claude-code.json'), 'utf8'))
     expect(list.files).toEqual([scoped])
-    // Its state dir IS the index dir: the list there already covers it.
     expect(existsSync(join(state, 'isolated-settings-files.claude-code.json'))).toBe(false)
   })
 
@@ -694,7 +562,6 @@ describe.skipIf(POSIX_ONLY)('writeClaudeSettings', () => {
     writeClaudeSettings(scoped, HELPER, env, state, { sessionScoped: true, indexDir: index })
     const doc = JSON.parse(readFileSync(join(index, 'isolated-settings-files.claude-code.json'), 'utf8'))
     expect(doc).toEqual({ version: 1, tool: 'claude-code', entries: [{ file: scoped, stateDir: state }] })
-    // Paths only: no credential material in the index.
     expect(readFileSync(join(index, 'isolated-settings-files.claude-code.json'), 'utf8')).not.toContain(FAKE_OAUTH.refresh_token)
   })
 
@@ -718,10 +585,6 @@ describe.skipIf(POSIX_ONLY)('parseArgs', () => {
   })
 
   it('accepts flags and does not treat a flag value as the positional code', () => {
-    // --settings-path is deliberately absent here: it is now confined to the
-    // account's own home (S16a), so a fixture path like '/s' is refused. Its
-    // accept + refuse cases live in redeem-argv-guard.test.ts, which anchors a
-    // temp dir under realHome() to exercise both.
     const a = parseArgs(['--handoff-code', 'h', '--api-base', 'https://x', '--instance-id', 'i'])
     expect(a.handoffCode).toBe('h')
     expect(a.apiBase).toBe('https://x')
@@ -729,27 +592,15 @@ describe.skipIf(POSIX_ONLY)('parseArgs', () => {
   })
 })
 
-// End-to-end: spawn the real helper (main()) against a mock /setup/redeem server.
-// Covers the orchestration unit tests can't reach: URL resolution, the POST,
-// instance_id binding, exit codes, and the on-disk write.
 describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
-  // Vitest runs with cwd at the repo root; resolve the helper from there.
   const HELPER = join(process.cwd(), 'plugin/scripts/claude-redeem.mjs')
   let server: ReturnType<typeof createServer>
   let baseUrl: string
   let lastBody: { handoff_code?: string; instance_id?: string } = {}
   let lastSetupMode: string | string[] | undefined
 
-  // --settings-path is confined to the account's own home (S16a: it names where a
-  // durable OAuth emit credential is written, and this process's argv is composed
-  // by a model). So the fixture has to live there — a tmpdir() path is refused,
-  // which redeem-argv-guard.test.ts pins as behaviour in its own right. One dir
-  // for the whole describe, a distinct SUBdirectory per case, because the
-  // basename must stay `settings.json`.
   let homeDir: string
   let preload: string
-  // The default store's isolated index is anchored on the passwd home, which no
-  // argv moves; the fake-home preload makes homeDir the child's account home.
   const indexBefore = realIsolatedIndex(realHome())
   const settingsIn = (name: string) => join(homeDir, name, 'settings.json')
   beforeAll(() => {
@@ -808,20 +659,11 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
   })
   afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())))
 
-  // Async spawn (NOT spawnSync): the mock server runs in this same worker's event
-  // loop, so a synchronous spawn would deadlock — the child's POST could never be
-  // served while spawnSync blocked the loop.
   const run = (code: string, settingsPath: string, extra: string[] = []) =>
     new Promise<{ status: number | null; stdout: string }>((resolve) => {
       const fake = fakeHomeNode(preload, homeDir)
       const child = spawn(
         'node',
-        // --state-dir keeps the spawned CLI's credential store inside this
-        // test's sandbox — without it the subprocess writes the fixture refresh
-        // token into the REAL ~/.tokenscope, which is exactly what happened once.
-        // It must be under homeDir, not a /tmp dir: the flag is confined by
-        // assertConfinedPath, because unconfined it reopened the model-controlled
-        // path sink argv-guard exists to close.
         [...fake.args, HELPER, '--handoff-code', code, '--api-base', baseUrl, '--settings-path', settingsPath, '--state-dir', join(homeDir, 'state'), ...extra],
         { encoding: 'utf8', env: { ...process.env, ...fake.env } } as never,
       )
@@ -840,12 +682,8 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
       'rt_DURABLE_SECRET',
     )
     expect(written.env.OTEL_RESOURCE_ATTRIBUTES).toContain('tokenscope.instance_id=f825e796')
-    // --instance-id was forwarded to the server for the bound-instance check.
     expect(lastBody.instance_id).toBe('f825e796-ef29-4aa0-9a35-4aa2a5b8059c')
-    // The Node redeem states it is the FULL setup (mig 0150, diagnostic only);
-    // the PowerShell redeem for Windows devices without Node says emit-only.
     expect(lastSetupMode).toBe('full')
-    // The durable secret must never appear on stdout.
     expect(r.stdout).not.toContain('rt_DURABLE_SECRET')
   })
 
@@ -856,9 +694,6 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
     expect(existsSync(path)).toBe(false)
   })
 
-  // #410 acceptance, end to end through main(). On 8f5d8293 the command was the
-  // bare helper path, so this session-scoped enrolment minted from the default
-  // store.
   it('--state-dir X lands in otelHeadersHelper as --state-dir X, and the file is listed in X', async () => {
     const path = settingsIn('state-dir-410')
     const r = await run('GOOD', path)
@@ -869,15 +704,10 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
     expect([`--state-dir ${state}`, `--state-dir "${state}"`].some((t) => helper.endsWith(t))).toBe(true)
     const list = JSON.parse(readFileSync(join(state, 'settings-files.claude-code.json'), 'utf8'))
     expect(list.files).toContain(realpathSync(path))
-    // X is not the default store, so the default store indexes the pairing too.
     const index = JSON.parse(readFileSync(join(homeDir, '.tokenscope', 'isolated-settings-files.claude-code.json'), 'utf8'))
     expect(index.entries).toContainEqual({ file: realpathSync(path), stateDir: state })
   })
 
-  // No --settings-path: the default destination is the config folder of the
-  // install running setup. On 2026-10-10 a Claude Desktop with its own folder
-  // (CLAUDE_CONFIG_DIR=~/.claude-desktop) had its credential written into the
-  // CLI's ~/.claude/settings.json and sent nothing.
   const runDefault = (code: string, extraEnv: Record<string, string>) =>
     new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
       const fake = fakeHomeNode(preload, homeDir)
@@ -905,9 +735,6 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
     expect(r.stdout).toContain(`Saved to ${join(realpathSync(cfg), 'settings.json')}`)
   })
 
-  // #449: Claude Desktop (its own CLAUDE_CONFIG_DIR) and the CLI on one machine
-  // shared ONE store keyed by tool, so the last setup supplied both installs'
-  // credential. No --state-dir here: the default destination is under test.
   const runNoStateDir = (code: string, extraEnv: Record<string, string>) =>
     new Promise<{ status: number | null; stderr: string }>((resolve) => {
       const fake = fakeHomeNode(preload, homeDir)
@@ -948,8 +775,6 @@ describe.skipIf(POSIX_ONLY)('main() against a mock redeem server', () => {
     expect(helper).toMatch(/otel-headers-helper\.sh" --tool claude-code$/)
   })
 
-  // Linux only: on macOS the Desktop step would run the real launchctl. Under the
-  // fake home its environment.d file lands inside homeDir.
   it.skipIf(platform() !== 'linux')('in the Claude app on Linux, setup gives ONE next step: log out, not restart', async () => {
     const r = await runDefault('GOOD', { CLAUDE_CONFIG_DIR: join(homeDir, '.claude-desktop-linux'), CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
     expect(r.status).toBe(0)

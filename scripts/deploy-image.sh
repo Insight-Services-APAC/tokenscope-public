@@ -1,41 +1,4 @@
 #!/usr/bin/env bash
-#
-# deploy-image.sh — local image-roll to a TokenScope environment.
-#
-# A from-the-laptop image roll: build → push → roll → verify → rollback. For
-# CI/CD, see the copy-in workflow examples/github-actions/tokenscope-deploy.yml.
-#
-# NO DOCKER REQUIRED: the image builds inside ACR via `az acr build`
-# (server-side). The only prerequisite is an authenticated Azure CLI:
-#     az login            # interactive (device code / browser)
-#     az account set --subscription "<subscription id or name>"
-#
-# Migrations: drizzle/migrate.ts runs on container boot (entrypoint.sh),
-# idempotently (tracked in _drizzle_migrations) — so this image roll
-# applies any new migrations automatically on start.
-#
-# SCOPE: image roll ONLY. It does NOT apply infra/Bicep changes (env vars,
-# scaling, networking). A change to, say, an env var in
-# infra/modules/container-app.bicep needs an infrastructure apply
-# (`az deployment group create --template-file infra/main.bicep --parameters
-# infra/parameters/<your>.bicepparam`, or examples/github-actions/
-# tokenscope-infra.yml) — see docs/DEPLOY-AZURE.md.
-#
-# Resource names: it assumes rg-/ca-tokenscope-<env>-aue and crtokenscope<env>aue
-# (the template's naming in Australia East, with a matching resource group
-# name). Edit RG / APP / ACR below if your deployment differs.
-#
-# Usage:
-#   scripts/deploy-image.sh [sandbox|staging|production] [tag]
-#     env  — default: sandbox
-#     tag  — default: short git SHA of HEAD
-#   DEPLOY_YES=1 scripts/deploy-image.sh sandbox   # skip the confirm prompt
-#
-# Naming convention (from infra/main.bicep):
-#   RG  = rg-tokenscope-{env}-aue
-#   APP = ca-tokenscope-{env}-aue
-#   ACR = crtokenscope{env}aue   (no hyphens — ACR rule)
-#   IMG = tokenscope
 set -euo pipefail
 
 ENVIRONMENT="${1:-sandbox}"
@@ -46,7 +9,6 @@ case "$ENVIRONMENT" in
   *) echo "::error:: invalid environment '$ENVIRONMENT' (sandbox|staging|production)"; exit 1 ;;
 esac
 
-# Resolve + validate the tag (charset-locked to avoid injection).
 TAG="$TAG_INPUT"
 if [ -z "$TAG" ]; then TAG="$(git rev-parse --short HEAD)"; fi
 if ! printf '%s' "$TAG" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
@@ -59,7 +21,6 @@ ACR="crtokenscope${ENVIRONMENT}aue"
 IMG="tokenscope"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# ── Preflight: authenticated az + the right subscription ──
 if ! az account show >/dev/null 2>&1; then
   echo "Not logged in. Run:  az login   (then: az account set --subscription <sub>)" >&2
   exit 1
@@ -81,12 +42,10 @@ if [ "${DEPLOY_YES:-}" != "1" ]; then
   case "$ans" in y|Y|yes|YES) ;; *) echo "aborted."; exit 0 ;; esac
 fi
 
-# ── Capture the current healthy revision so a bad roll can be wound back ──
 PREV_REVISION="$(az containerapp show --name "$APP" --resource-group "$RG" \
   --query "properties.latestReadyRevisionName" -o tsv 2>/dev/null || echo "")"
 echo "Previous healthy revision: ${PREV_REVISION:-none (first deploy)}"
 
-# ── Build + push inside ACR (no local docker needed) ──
 echo "▶ az acr build (server-side)…"
 az acr build --registry "$ACR" \
   --image "${IMG}:${TAG}" \
@@ -94,12 +53,10 @@ az acr build --registry "$ACR" \
   --file "${REPO_ROOT}/Dockerfile" \
   "${REPO_ROOT}"
 
-# ── Roll the container app to the new image ──
 echo "▶ rolling ${APP} → ${IMG}:${TAG}…"
 az containerapp update --name "$APP" --resource-group "$RG" \
   --image "${ACR}.azurecr.io/${IMG}:${TAG}" >/dev/null
 
-# ── Verify health, rolling back on failure ──
 FQDN="$(az containerapp show --name "$APP" --resource-group "$RG" \
   --query "properties.configuration.ingress.fqdn" -o tsv)"
 echo "▶ verifying https://${FQDN}/api/health …"

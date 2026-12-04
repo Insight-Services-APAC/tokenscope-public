@@ -1,34 +1,4 @@
-/*
- * POST /api/v1/admin/teammates — provision a teammate from the Entra directory.
- *
- * The admin picks a person from GET /admin/directory/search, then POSTs their
- * oid + placement (region / org-unit / role). We re-resolve the oid against the
- * directory SERVER-SIDE (canonical email + display name) rather than trusting
- * the client-supplied identity, then create the teammate with the real
- * entra_oid + source='directory'. On that person's first Entra sign-in the JIT
- * resolver's fast path matches the oid — no pending-claim step.
- *
- * Gates:
- *   - requireRole admin / platform-admin (platform-admin passes)
- *   - canAssignRole: a region admin cannot mint an org-wide role
- *   - requireRegionScope: a region admin can only place into their own region
- *   - org_unit must be an ACTIVE unit in the target region
- *   - duplicate oid → 409 (already a teammate)
- *
- * Duplicate-identity handling (issue #121, same classes as
- * provisionDirectoryTeammate):
- *   - a SECONDARY (CLD) identity pick → 422 naming the primary (pre-tx guard)
- *   - a `bill:` placeholder holding the email → ADOPTED in place with the
- *     admin's explicit placement (safe: a bill placeholder has never
- *     authenticated and has no live sessions/enrolment, so re-homing it does
- *     not need the region-PATCH revoke cascade — same rationale as the
- *     region-reenrichment worker's safety contract). A placeholder that was
- *     PLACED (placement provenance or a placement audit event) is region-scoped
- *     like any other teammate; one still on its minted default may be adopted
- *     from another region, or billed people could not be onboarded.
- *   - the email held by another REAL identity → clean 409, never a raw 23505
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { createError, getHeader } from 'h3'
 import { readValidated } from '../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -53,9 +23,12 @@ import {
   TEAMMATE_PROVISIONED_EVENT,
 } from '../../../reconciliation/placement-manual'
 import { followPlacement } from '../../../utils/device-lifecycle'
+import { findRemovedByOid, restoreOrRefuse, restoreRemovedByEmail } from '../../../identity/removed-person'
+import { defineDecisionWritingHandler } from '../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../utils/client-address'
 
-// Postgres unique-violation; drizzle wraps the postgres-js error, real `.code`
-// on `.cause` (jit-teammate.ts pattern).
+const TEAMMATE_RESTORED_EVENT = 'teammate-personal-fields-restored'
+
 function isUniqueViolation(err: unknown): boolean {
   for (let e: unknown = err, i = 0; e != null && i < 5; e = (e as { cause?: unknown }).cause, i++) {
     if (typeof e === 'object' && 'code' in e && (e as { code?: string }).code === '23505') return true
@@ -70,13 +43,12 @@ const Body = z.object({
   role: z.enum(ROLES),
 })
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
 
-  // Privilege-escalation guard before any region work — a region admin must
-  // not be able to mint platform-admin.
+  // why(rbac): checked before any region work so a region admin cannot mint a role above their own.
   if (!canAssignRole(caller.role, body.role)) {
     throw createError({
       statusCode: 403,
@@ -94,8 +66,6 @@ export default defineEventHandler(async (event) => {
 
   await requireRegionScope(event, body.region_id)
 
-  // Source of truth for identity: re-resolve the oid against the directory.
-  // Never trust a client-supplied email/display name (spoofable).
   const dir = await getDirectoryUserByOid(body.oid)
   if (!dir) {
     throw createError({
@@ -110,18 +80,12 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
-    // Excluded (privileged/service) identity picks are refused FIRST (issue
-    // #121), before any write — inside the tx now, because the pattern read was
-    // the one residual platform-pool read in this otherwise converted handler
-    // (docs/design/rls-enforcement.md, the pattern-load class). Patterns are
-    // admin-config; a fresh install excludes nobody.
     assertDirectoryIdentityPickable(dir, await loadDirectoryExclusionPatterns(tx))
 
-    // The org unit must exist, be ACTIVE, and belong to the requested region.
     await assertOrgUnitInRegion(tx, {
       orgUnitId: body.org_unit_id,
       regionId: body.region_id,
@@ -129,12 +93,36 @@ export default defineEventHandler(async (event) => {
       statusMessage: 'org_unit_id is not an active org unit in this region',
     })
 
-    // A `bill:` placeholder already holding this email is ADOPTED with the
-    // admin's explicit placement — the pick confirms the identity, and the
-    // explicit region/unit/role is a stronger signal than the bill-derived
-    // placement. Savepoint-wrapped: setting entra_oid can race a concurrent
-    // JIT sign-in / provision onto teammate_entra_oid_key, and that 23505 must
-    // not abort this RLS tx (25P02).
+    const returning = { email: dir.email, displayName: dir.displayName }
+    const removed = await findRemovedByOid(tx, dir.oid)
+    if (removed) {
+      // why(rbac): the returning person's row keeps its own region, so the caller must hold that region, not only the one in the request
+      await requireRegionScope(event, removed.regionId)
+      await restoreOrRefuse(tx, removed.id, returning)
+      await recordAuditEvent(tx, {
+        eventType: TEAMMATE_RESTORED_EVENT,
+        actorTeammateId: caller.teammateId,
+        subjectKind: 'teammate',
+        subjectId: removed.id,
+        payload: { oid: dir.oid, email: dir.email, via: 'admin-teammates-post' },
+        ipAddress: ip,
+        userAgent: ua,
+      })
+      return {
+        id: removed.id,
+        oid: dir.oid,
+        email: dir.email,
+        display_name: dir.displayName,
+        role: removed.role,
+        region_id: removed.regionId,
+        org_unit_id: removed.orgUnitId,
+        created: false,
+        adopted: false,
+        restored: true,
+      }
+    }
+    await restoreRemovedByEmail(tx, returning, 'placeholder-only')
+
     let adopteeId: string | undefined
     let previous: { region_id: string; org_unit_id: string; role: string } | undefined
     try {
@@ -169,14 +157,11 @@ export default defineEventHandler(async (event) => {
         `)
         adopteeId = [...adopted][0]?.id
         previous = placeholder
-        // A `bill:` placeholder has no device by construction (only a real
-        // sign-in provisions one); followed anyway so the rule holds on every
-        // path that sets a placement (#417).
         if (adopteeId) await followPlacement(sp as never, adopteeId)
       })
     } catch (err) {
       if (!isUniqueViolation(err)) throw err
-      adopteeId = undefined // oid race — the oid-conflict 409 below reports it
+      adopteeId = undefined
     }
     if (adopteeId) {
       await recordAuditEvent(tx, {
@@ -211,11 +196,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Insert; ON CONFLICT (entra_oid) DO NOTHING distinguishes "already a
-    // teammate" (empty return) from a fresh provision. Savepoint-wrapped so an
-    // email-unique 23505 (the person's email is held by ANOTHER identity —
-    // their dual-identity twin or a stale binding) surfaces as a clean 409,
-    // not a raw 500 that aborts the tx.
     let inserted: { id: string }[]
     try {
       inserted = await tx.transaction(async (sp) =>
@@ -229,6 +209,7 @@ export default defineEventHandler(async (event) => {
             regionId: body.region_id,
             orgUnitId: body.org_unit_id,
             source: 'directory',
+            signedInAt: null,
           })
           .onConflictDoNothing({ target: teammate.entraOid })
           .returning({ id: teammate.id }),

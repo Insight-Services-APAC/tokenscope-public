@@ -1,15 +1,3 @@
-/*
- * tag-repo self-heal (ADR-0006) — the repo pin must NOT freeze upgrade-able
- * client state.
- *
- * Direct unit tests pin writeRepoTag's change-detection (idempotent no-op,
- * removal of copied keys, instance heal). Child-process tests
- * exercise the SessionStart hook end-to-end against a fake global enrolment to
- * prove it (a) REWRITES on a copied helper or an instance change even when the
- * project.code_hash is unchanged, (b) is a TRUE no-op (stable mtime) when the
- * repo already matches current-global, and (c) fails OPEN (swallows a throw,
- * exits 0) so a hook can never break the session.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, chmodSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -19,26 +7,11 @@ import { writeRepoTag, computeCodeHash } from '../../../plugin/scripts/tag-repo.
 import { buildHelperCommand } from '../../../plugin/scripts/env-builder.mjs'
 import { materialiseSandboxedPlugin } from './helpers/sandboxed-plugin.js'
 
-// Windows (#430): skipped on win32 because this file expects the .sh helper; on win32 the helper is the .ps1.
 const POSIX_ONLY = process.platform === 'win32'
-
-// --- fixtures ------------------------------------------------------------
 
 const CODE = 'TokenScope-MVP'
 const CODE_HASH = computeCodeHash(CODE)
 
-/** A global enrolment shaped like readDeviceEnrolment()'s output. */
-/*
- * An IN-INSTALL pinned helper path.
- *
- * A pinned path from the global enrolment is confined now (MDASH F6: the
- * settings file that supplies it is choosable by a moved HOME), so a fixture
- * using an absolute path like /plugins/tokenscope/0.1.1/... tests a shape
- * production never produces — the real cache puts every version under one
- * parent. In-process tests resolve the confinement root from THIS module, which
- * is the repo, so the sibling versions live under node_modules/.cache: inside
- * the root, gitignored, and cleaned up with the rest of it.
- */
 const PINNED_ROOT = resolve(__dirname, '../../../node_modules/.cache/ts-pinned-versions')
 
 function pinnedUnder(root: string, version: string) {
@@ -49,10 +22,8 @@ function pinnedUnder(root: string, version: string) {
   return f
 }
 
-/** In-process tests: the confinement root resolves from THIS module, the repo. */
 const pinned = (version: string) => pinnedUnder(PINNED_ROOT, version)
 
-/** Spawned-hook tests: the hook runs from its own materialised install. */
 const pinnedInstalled = (version: string) => pinnedUnder(versionsDir, version)
 
 function enrolment({ instance = 'inst-A', helper = pinned('0.1.3'), env } = {}) {
@@ -60,7 +31,6 @@ function enrolment({ instance = 'inst-A', helper = pinned('0.1.3'), env } = {}) 
     sessionId: instance,
     helperCommand: helper,
     env: env ?? {
-      // The real redeem env (claude-redeem.mjs buildClaudeDeviceEnv).
       CLAUDE_CODE_ENABLE_TELEMETRY: '1',
       OTEL_LOGS_EXPORTER: 'otlp',
       OTEL_METRICS_EXPORTER: 'none',
@@ -75,7 +45,6 @@ function enrolment({ instance = 'inst-A', helper = pinned('0.1.3'), env } = {}) 
   }
 }
 
-/** The helper command for `script` on the running platform, as setup writes it. */
 const helperCmd = (script: string) =>
   buildHelperCommand({ tool: 'claude-code', platform: process.platform }, { scriptsDir: dirname(script) })
 
@@ -87,19 +56,12 @@ let cwd: string
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'ts-selfheal-'))
-  // S1 fix 4c: writeRepoTag now anchors to the repo ROOT (resolveRepoRoot) and
-  // refuses to write when it can't be resolved — give every fixture a `.git`
-  // marker so `cwd` itself resolves as the root (the common case these tests
-  // exercise). The cwd-below-root and worktree cases get their own tests below.
   mkdirSync(join(cwd, '.git'), { recursive: true })
 })
 afterEach(() => {
   rmSync(cwd, { recursive: true, force: true })
 })
 
-// --- writeRepoTag: change-detection -------------------------------------
-
-// Literal, not the module's own list: trimming that list must fail these tests.
 const REFUSED = [
   'CLAUDE_CODE_ENABLE_TELEMETRY',
   'OTEL_LOGS_EXPORTER',
@@ -117,7 +79,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
   })
 
   it('a narrowed rewrite evicts the refused keys an earlier full copy left in the repo file', () => {
-    // A repo file written by an earlier plugin, with the full env copy.
     mkdirSync(join(cwd, '.claude'), { recursive: true })
     writeFileSync(join(cwd, '.claude', 'settings.local.json'), JSON.stringify({ env: { ...enrolment().env } }))
     expect(readRepo(cwd).env.OTEL_LOGS_EXPORTER).toBe('otlp')
@@ -134,10 +95,7 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     expect(s.env.OTEL_RESOURCE_ATTRIBUTES).toBe(
       `tokenscope.instance_id=inst-A,project.code_hash=${CODE_HASH},tool=claude-code`,
     )
-    // SS-CP-2: the env block is an allowlist; every other key applies from the
-    // user-level file (per-key merge), and the helper reads its own store.
     expect(Object.keys(s.env)).toEqual(['OTEL_RESOURCE_ATTRIBUTES'])
-    // Each install runs its own global helper: a repo value would override it.
     expect(s).not.toHaveProperty('otelHeadersHelper')
   })
 
@@ -147,7 +105,7 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     const r = writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     const after = statSync(join(cwd, '.claude', 'settings.local.json')).mtimeMs
     expect(r.changed).toBe(false)
-    expect(after).toBe(before) // file untouched
+    expect(after).toBe(before)
   })
 
   it("removes the helper an earlier tag pinned: healed, but no instance drift", () => {
@@ -162,7 +120,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     const r = writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     expect(r.changed).toBe(true)
     expect(r.healed).toBe(true)
-    // Which helper runs does not change which instance records land against.
     expect(r.instanceDrifted).toBe(false)
     expect(readRepo(cwd)).not.toHaveProperty('otelHeadersHelper')
   })
@@ -172,16 +129,11 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     const r = writeRepoTag({ cwd, enrolment: enrolment({ instance: 'inst-NEW' }), codeHash: CODE_HASH })
     expect(r.changed).toBe(true)
     expect(r.healed).toBe(true)
-    // THE signal (2026-09-01): the repo pinned a different instance than the device's
-    // current enrolment, so the RUNNING session — whose resource attrs froze before
-    // this rewrite — is emitting under the superseded one. SessionStart warns on this.
     expect(r.instanceDrifted).toBe(true)
     expect(readRepo(cwd).env.OTEL_RESOURCE_ATTRIBUTES).toContain('tokenscope.instance_id=inst-NEW')
   })
 
   it('a FIRST tag (no previous repo env to compare) is not instance drift', () => {
-    // Nothing was superseded — there was no prior pin. Warning here would fire on
-    // every first-ever tag of a repo, which is the normal path.
     const r = writeRepoTag({ cwd, enrolment: enrolment({ instance: 'inst-A' }), codeHash: CODE_HASH })
     expect(r.changed).toBe(true)
     expect(r.instanceDrifted).toBe(false)
@@ -217,8 +169,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
   })
 
   it('S1 fix 4 — a PRE-EXISTING repo file carrying TOKENSCOPE_OAUTH_REFRESH_TOKEN is rewritten WITHOUT it (self-healing for the key it removes)', () => {
-    // Simulate a repo tagged BEFORE this fix landed: the refresh token sits at
-    // rest in the repo file already.
     mkdirSync(join(cwd, '.claude'), { recursive: true })
     writeFileSync(
       join(cwd, '.claude', 'settings.local.json'),
@@ -237,12 +187,10 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
         2,
       ) + '\n',
     )
-    // The NEXT SessionStart in every tagged repo on every enrolled device drops
-    // the copied keys — this is that rewrite.
     const r = writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     expect(r.changed).toBe(true)
     const s = readRepo(cwd)
-    expect(s.env.TOKENSCOPE_OAUTH_REFRESH_TOKEN).toBeUndefined() // removed at rest
+    expect(s.env.TOKENSCOPE_OAUTH_REFRESH_TOKEN).toBeUndefined()
     expect(Object.keys(s.env)).toEqual(['OTEL_RESOURCE_ATTRIBUTES'])
   })
 
@@ -250,8 +198,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     const gi1 = readFileSync(join(cwd, '.gitignore'), 'utf8')
     expect(gi1).toMatch(/\.claude\/settings\.local\.json/)
-    // A second call (a true no-op for the settings file) must not duplicate
-    // the .gitignore entry.
     writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     const gi2 = readFileSync(join(cwd, '.gitignore'), 'utf8')
     const occurrences = gi2.split('\n').filter((l) => l.trim() === '.claude/settings.local.json').length
@@ -277,8 +223,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
   })
 
   it('S1 fix 4c — a git WORKTREE (.git is a FILE, not a dir) still resolves and tags at the worktree root', () => {
-    // A real worktree's `.git` is a plain file containing `gitdir: <path>`,
-    // not a directory. resolveRepoRoot must not assume a directory.
     rmSync(join(cwd, '.git'), { recursive: true, force: true })
     writeFileSync(join(cwd, '.git'), 'gitdir: /some/other/repo/.git/worktrees/x\n')
     const r = writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
@@ -287,8 +231,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
   })
 
   it('S1 fix 4c — no resolvable repo root (no .git anywhere) → refuses to write, never throws', () => {
-    // A dir with no .git ancestor at all (mkdtempSync roots are not inside a
-    // git work tree once the fixture .git marker is removed).
     rmSync(join(cwd, '.git'), { recursive: true, force: true })
     let r
     expect(() => {
@@ -306,34 +248,22 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
     )
     writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
     const s = readRepo(cwd)
-    expect(s.permissions.allow).toEqual(['Bash(ls:*)']) // unrelated key kept
+    expect(s.permissions.allow).toEqual(['Bash(ls:*)'])
     const mode = statSync(join(cwd, '.claude', 'settings.local.json')).mode & 0o777
     expect(mode).toBe(0o600)
   })
 })
 
-// --- SessionStart hook end-to-end (child process) -----------------------
-
 const BUNDLE_SRC = resolve(__dirname, '../../../plugin')
 
-/*
- * A REALISTIC INSTALL LAYOUT (see the same note in
- * session-start-repo-state-dir.test.ts). CLAUDE_PLUGIN_ROOT is confined to the
- * running bundle's own install, so a stub under a bare temp dir is correctly
- * refused. Copy the bundle to `<versions>/0.1.0` and install stubs as SIBLING
- * versions under the same parent — the upgrade case the confinement admits.
- */
 let versionsDir: string
 let installedHook: string
 
 function materialiseInstall(home: string): void {
   versionsDir = join(home, 'versions')
-  // Stubs the emit helper and the store migration, which anchor on the passwd
-  // home and would otherwise run against the developer's real device.
   installedHook = materialiseSandboxedPlugin(BUNDLE_SRC, join(versionsDir, '0.1.0'))
 }
 
-/** Write a fake global ~/.claude/settings.json under `home`. */
 function writeGlobal(home: string, { instance = 'inst-A', helper = pinned('0.1.3') } = {}) {
   mkdirSync(join(home, '.claude'), { recursive: true })
   const e = enrolment({ instance, helper })
@@ -343,12 +273,6 @@ function writeGlobal(home: string, { instance = 'inst-A', helper = pinned('0.1.3
   )
 }
 
-/**
- * Run the hook with HOME=home and cwd=repo. Returns its stdout.
- * CLAUDE_PLUGIN_ROOT points at a dir with NO helper so the emission-health probe
- * is a no-op in the self-heal tests (it runs the REAL emit path otherwise); the
- * dedicated health-warning tests below drive that path via the sentinel instead.
- */
 describe.skipIf(POSIX_ONLY)('writeRepoTag — refuses a git-tracked settings.local.json (SS-CP-2)', () => {
   const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT
   beforeEach(() => {
@@ -391,9 +315,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag — refuses a git-tracked settings.loc
 })
 
 function runHook(home: string, repo: string, pluginRoot: string = join(home, 'no-plugin')) {
-  // Pin the plugin state dir explicitly to the sandbox home. stateDir() is now
-  // anchored on the passwd home (HOME-leak-proof), so a HOME override alone no
-  // longer redirects ~/.tokenscope — TOKENSCOPE_STATE_DIR is the supported seam.
   const env: Record<string, string | undefined> = {
     ...process.env,
     HOME: home,
@@ -401,8 +322,6 @@ function runHook(home: string, repo: string, pluginRoot: string = join(home, 'no
     TOKENSCOPE_STATE_DIR: join(home, '.tokenscope'),
     CLAUDE_PLUGIN_ROOT: pluginRoot,
   }
-  // These emission-health tests assert a SILENT hook: run it without the host
-  // CLI's version signals, so nothing version-dependent reaches its output.
   delete env.CLAUDE_CODE_EXECPATH
   delete env.AI_AGENT
   return execFileSync(process.execPath, [installedHook], {
@@ -412,9 +331,7 @@ function runHook(home: string, repo: string, pluginRoot: string = join(home, 'no
   })
 }
 
-/** Write a stub otel-headers-helper.sh under <dir>/scripts and return <dir>. */
 function stubHelperRoot(_unusedDir: string, body: string): string {
-  // Sibling version under the installed bundle's parent, not an arbitrary dir.
   const dir = join(versionsDir, '0.1.1')
   mkdirSync(join(dir, 'scripts'), { recursive: true })
   writeFileSync(join(dir, 'scripts', 'otel-headers-helper.sh'), body)
@@ -429,7 +346,7 @@ describe.skipIf(POSIX_ONLY)('session-start hook (end-to-end)', () => {
     home = mkdtempSync(join(tmpdir(), 'ts-home-'))
     materialiseInstall(home)
     repo = mkdtempSync(join(tmpdir(), 'ts-repo-'))
-    mkdirSync(join(repo, '.git'), { recursive: true }) // S1 fix 4c: repo-root anchor
+    mkdirSync(join(repo, '.git'), { recursive: true })
     writeFileSync(join(repo, '.tokenscope'), `project:\n  code: ${CODE}\n`)
   })
   afterEach(() => {
@@ -504,21 +421,15 @@ describe.skipIf(POSIX_ONLY)('session-start hook (end-to-end)', () => {
   })
 
   it('fails OPEN: a throw inside is swallowed and the hook exits 0', () => {
-    // Make the repo's .claude path un-writable so writeRepoTag throws: create
-    // .claude as a FILE (mkdirSync inside the hook then fails), proving the
-    // top-level catch swallows it and process.exit(0) still runs.
     writeGlobal(home)
     writeFileSync(join(repo, '.claude'), 'not-a-dir')
-    // execFileSync throws if exit code != 0; a clean return proves exit 0.
     expect(() => runHook(home, repo)).not.toThrow()
-    // And it really did fail (no settings written under the file-path).
     expect(() => readRepo(repo)).toThrow()
-    chmodSync(join(repo, '.claude'), 0o600) // make cleanup easy
+    chmodSync(join(repo, '.claude'), 0o600)
   })
 
   it('emission-health: warns (systemMessage) on a LIVE helper failure (exit 1 → 401 sentinel)', () => {
-    writeGlobal(home) // enrolled → the health check runs
-    // Stub helper that genuinely fails: writes a 401 sentinel + exits 1.
+    writeGlobal(home)
     const stub = stubHelperRoot(
       join(home, 'fail-plugin'),
       `mkdir -p "$HOME/.tokenscope"
@@ -534,7 +445,6 @@ exit 1
   })
 
   it('emission-health: a device whose refresh token is only in the store is still probed and warned for', () => {
-    // The current redeem shape: settings carries the endpoints, the store the credential.
     mkdirSync(join(home, '.claude'), { recursive: true })
     const e = enrolment({})
     const { TOKENSCOPE_OAUTH_REFRESH_TOKEN: rt, ...settingsEnv } = e.env as Record<string, string>
@@ -566,11 +476,8 @@ exit 1
 
   it('emission-health: does NOT warn from a STALE sentinel — runs the live (self-healing) helper instead', () => {
     writeGlobal(home)
-    // A pre-existing 401 sentinel (stale)…
     mkdirSync(join(home, '.tokenscope'), { recursive: true })
     writeFileSync(join(home, '.tokenscope', 'emit-failure.claude-code.json'), JSON.stringify({ ts: 't', http_status: 401, message: 'stale' }))
-    // …but a HEALTHY helper that does NOT clear the sentinel → the hook must stay
-    // SILENT via the exit-0 status gate, NOT by reading (and ignoring) the sentinel.
     const stub = stubHelperRoot(
       join(home, 'ok-plugin'),
       `printf '{"Authorization":"Bearer x"}'
@@ -585,18 +492,12 @@ exit 0
     writeGlobal(home)
     mkdirSync(join(home, '.tokenscope'), { recursive: true })
     writeFileSync(join(home, '.tokenscope', 'emit-failure.claude-code.json'), JSON.stringify({ ts: 't', http_status: 401, message: 'stale' }))
-    // Degenerate helper: exits 0 but prints no Authorization and does NOT clear the
-    // sentinel. The hook treats exit-0 as healthy and never reads the stale sentinel
-    // (adversarial R MEDIUM-1 — would warn under the old `status===0 && hasAuth` gate).
     const stub = stubHelperRoot(join(home, 'exit0-noauth-plugin'), `printf 'not-a-bearer'\nexit 0\n`)
     const out = runHook(home, repo, stub)
     expect(out.trim()).toBe('')
   })
 
   it('emission-health: stays SILENT (fail-open) when the probe helper is unavailable', () => {
-    // CLAUDE_PLUGIN_ROOT points at a no-helper dir (runHook), so runEmitHelper
-    // returns ran=false → no warning, no crash, exit 0. Proves the probe path
-    // fails open when it cannot run.
     writeGlobal(home)
     const out = runHook(home, repo)
     expect(out.trim()).toBe('')

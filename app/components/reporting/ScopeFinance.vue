@@ -1,24 +1,4 @@
 <script setup lang="ts">
-/*
- * ScopeFinance — the DATA CONTAINER + persistent header for the FINANCE (§B
- * chargeback / bill-reconciliation) scope. Owns the fetches
- * (`/reports/finance{,/[couId]}`), the URL state (via useReportState), and the
- * header (title + DateRangeControl + the ONE consolidated settling chip), then hands
- * the pure body props to ScopeFinanceView. Keeping the header here (not in the view)
- * is deliberate: the view stays bare-mountable / unit-testable, while the header —
- * which self-wires the useReportState-bound DateRangeControl — lives where the router
- * is always present.
- *
- * WINDOW: a custom `[from, to]` range wins when the DateRangeControl set one; else
- * Finance DEFAULTS to the LAST COMPLETE month (you cannot charge back a month in
- * progress). The bill/chargeback surfaces are month-grained, so a custom range picks
- * up the whole `period_month`s it spans (server side). The per-CoU DRILL windows on the
- * SAME period as the index (the full range in quarter mode), so the drill's Chargeable
- * foots to the index's per-CoU total — never to just the range's first month.
- *
- * The CoU drill reuses the shared `cc` URL key (a CoU IS a cost-owning unit); a tab
- * switch already clears `cc`, so no stale drill survives a scope change.
- */
 import { computed, ref, watch } from 'vue'
 import ScopeFinanceView from './ScopeFinanceView.vue'
 import FinancePeriodControl from './FinancePeriodControl.vue'
@@ -28,47 +8,28 @@ import { useReportState } from '../../composables/useReportState'
 import { useDrillGrants } from '../../composables/useDrillContract'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import type { DrillFrame } from './drill-contract'
-import type { FinanceReport, FinanceDrill } from './finance-report-types'
-import type { SettlingState } from '#shared/reports/types'
+import type { FinanceReport, FinanceDrill, AnthropicCharge } from './finance-report-types'
+import { usePagedPeople, type PagedList } from '../../composables/usePagedPeople'
+import type { DriverRow, SettlingState } from '#shared/reports/types'
 import { monthLabel, quarterLabel } from './window-labels'
 import { lastCompleteMonth } from './period-presets'
+import M365FinancePanel from '../m365/FinancePanel.vue'
+import FinanceTrust from './finance/FinanceTrust.vue'
 
 
 
 const rs = useReportState()
 
-/*
- * "Last complete month" — the finance default — comes from the SERVER's clock
- * (F1/D3). This file held a BYTE-IDENTICAL copy of FinancePeriodControl's own
- * `lastCompleteMonth(now = new Date())`: the control and the scope that consumes
- * it each computed the default month separately and agreed by luck. One
- * definition now, shared, and pure (`period-presets.ts`).
- */
 const { today } = useServerClock()
 const financeDefaultMonth = computed(() =>
   today.value ? lastCompleteMonth(today.value) : null,
 )
 
-/*
- * THE DRILL CONTRACT's two container-level reads (D29/D30). They live HERE, with
- * every other fetch and URL read on this scope, and travel down as props — the
- * presentational view stays mountable without a Nuxt context, which is the same
- * split every other prop on it already follows.
- */
 const drillGrants = useDrillGrants()
 
-// Active window: a custom range wins when BOTH bounds are set; else the finance
-// month default (last complete month — an in-progress month cannot be charged back).
 const isRange = computed(() => Boolean(rs.from.value && rs.to.value))
-/**
-  * The month the figures are actually for. `null` until the clock lands AND no
-  * explicit `?month` is set — the fetches below hold rather than requesting a
-  * month nobody resolved.
-  */
 const effectiveMonth = computed<string | null>(() => rs.month.value ?? financeDefaultMonth.value)
 
-// The window params both the index AND the drill bind on — a custom `[from, to]` range
-// in quarter mode, else the finance month default (region is index-only, added below).
 const windowQuery = computed<Record<string, string>>(() => {
   const q: Record<string, string> = {}
   if (isRange.value) {
@@ -80,20 +41,7 @@ const windowQuery = computed<Record<string, string>>(() => {
   return q
 })
 
-/*
- * THE DRILL WINDOW IS THE EFFECTIVE WINDOW, not the raw URL keys (r3-M6).
- *
- * `useDrillWindow()` reads `useReportState` verbatim, which is right on every
- * scope whose default window IS the current month. Finance is the ONE surface
- * with a different default (last complete month), so a bare `/reporting?scope=
- * finance` has `rs.month === null` while its figures are July's: a teammate link
- * built from the raw keys carried no `month` at all, and the drill opened on
- * AUGUST — different data than the row that was clicked, or a 403 when the
- * subject has no August row in the frame. The window is therefore derived from
- * the SAME `windowQuery` the two fetches bind on, so a link can never carry a
- * window different from the figures beside it.
- */
-// "Fix org homing →" opens /admin, which bounces non-admins: show it to admins only.
+// why(rbac): /admin bounces non-admins, so the org-homing fix link is shown to admins only.
 const { isAdmin: canFixHoming } = useAdminAccess()
 
 const drillWindow = computed<Omit<DrillFrame, 'src'>>(() =>
@@ -108,22 +56,8 @@ const indexQuery = computed<Record<string, string>>(() => {
   return q
 })
 
-/*
- * ── THE FETCH ACTUALLY HOLDS NOW (external review) ───────────────────────────
- *
- * `effectiveMonth` is null until the clock lands, and the comment on it said the
- * fetches "hold rather than requesting a month nobody resolved". They did not:
- * `useFetch` fired immediately with an EMPTY query, so the first paint of a cold
- * `/reporting?scope=finance` asked the server to pick its own window — which is
- * a second clock, the exact thing F1/D3 removes — and then replaced it a moment
- * later once the real month arrived. Two windows, one screen, and the header
- * label belonged to only one of them.
- *
- * `immediate: false` plus the guard below is what honours the claim. Once the
- * window resolves, `useFetch`'s own watch on the reactive `query` keeps every
- * later change refetching exactly as before.
- */
 const windowResolved = computed(() => isRange.value || effectiveMonth.value != null)
+const m365Month = computed<string | null>(() => (isRange.value ? String(rs.to.value).slice(0, 7) : effectiveMonth.value))
 const {
   data: report,
   pending,
@@ -135,7 +69,6 @@ const {
   lazy: true,
   server: false,
   immediate: false,
-  // No auto-retry on 5xx (plan D9) — every report fetch on this page opts out.
   retry: false,
 })
 watch(
@@ -146,17 +79,14 @@ watch(
   { immediate: true },
 )
 
-// The drill is a per-`cc` (CoU) resource — fetch imperatively so a null `cc` never
-// fires a request, and a missing CoU surfaces its 404 here.
 const drill = ref<FinanceDrill | null>(null)
+const drillWindowQuery = ref<Record<string, string>>({})
 const drillPending = ref(false)
 const drillError = ref<unknown>(null)
 watch(
   [() => rs.cc.value, windowQuery, windowResolved],
   async () => {
     const cc = rs.cc.value
-    // The drill holds for the SAME reason the index does: a drill fetched on an
-    // unresolved window is a different period than the row that was clicked.
     if (!cc || !windowResolved.value) {
       drill.value = null
       drillError.value = null
@@ -166,10 +96,13 @@ watch(
     drillPending.value = true
     drillError.value = null
     try {
-      drill.value = await $fetch<FinanceDrill>(`/api/v1/reports/finance/${cc}`, {
-        query: windowQuery.value,
+      const q = { ...windowQuery.value }
+      const res = await $fetch<FinanceDrill>(`/api/v1/reports/finance/${cc}`, {
+        query: q,
         retry: false,
       })
+      drillWindowQuery.value = q
+      drill.value = res
     } catch (e) {
       drillError.value = e
       drill.value = null
@@ -180,11 +113,30 @@ watch(
   { immediate: true },
 )
 
-// ── Header meta ──────────────────────────────────────────────────────────────
-// A range produced by the period control is always a whole quarter — label it as
-// such ("Q2 2026"); fall back to the raw span for any hand-crafted URL range.
-// quarterLabel checks BOTH bounds (window-labels.ts): naming a period from its
-// start alone labelled a three-quarter span "Q2 2026".
+function financePeopleFetch<R>(list: 'anthropic' | 'overage') {
+  return (p: { limit: number; after?: string; q?: string }) => {
+    const cou = drill.value?.cou.id
+    if (!cou) return Promise.reject(new Error('no Business Unit open'))
+    return $fetch<PagedList<R>>(`/api/v1/reports/finance/${cou}/people`, {
+      query: { ...drillWindowQuery.value, list, ...p },
+      retry: false,
+    })
+  }
+}
+const pagedFinancePeople = {
+  anthropic: usePagedPeople<PagedList<AnthropicCharge>, AnthropicCharge>({
+    first: computed(() =>
+      drill.value ? { rows: drill.value.anthropicCharges, people: drill.value.anthropicPeople } : null,
+    ),
+    fetchPage: financePeopleFetch<AnthropicCharge>('anthropic'),
+    keyOf: (r) => r.teammateId,
+  }),
+  overage: usePagedPeople<PagedList<DriverRow>, DriverRow>({
+    first: computed(() => drill.value?.overageDrivers ?? null),
+    fetchPage: financePeopleFetch<DriverRow>('overage'),
+  }),
+}
+
 const windowLabel = computed(() => {
   if (isRange.value) {
     return (
@@ -194,7 +146,6 @@ const windowLabel = computed(() => {
   }
   return effectiveMonth.value ? monthLabel(effectiveMonth.value) : ''
 })
-// Show the "defaults to last complete month" note only in that default state.
 const isDefaultMonth = computed(
   () =>
     !isRange.value &&
@@ -202,8 +153,6 @@ const isDefaultMonth = computed(
     effectiveMonth.value === financeDefaultMonth.value,
 )
 
-// ONE consolidated settling chip: the honest whole-lane state is the LEAST settled of
-// the month's provider states (never overclaim). estimated < settling < settled.
 const RANK: Record<SettlingState, number> = { estimated: 0, settling: 1, settled: 2 }
 const consolidatedState = computed(() => {
   const ps = report.value?.meta.providerStates ?? []
@@ -213,8 +162,6 @@ const consolidatedState = computed(() => {
 })
 const coverage = computed(() => report.value?.meta.coverage ?? null)
 
-// Export (ledger CSV) is month-grained (D-Q8 grain cost-centre × provider × month) —
-// anchor to the window's representative (start) month in range mode.
 const exportMonth = computed<string | null>(() =>
   isRange.value ? (rs.from.value as string).slice(0, 7) : effectiveMonth.value,
 )
@@ -229,7 +176,6 @@ const exportFilename = computed(() => `tokenscope-finance-ledger-${exportMonth.v
 
 <template>
   <div data-testid="scope-finance-container">
-    <!-- ── Header (persists across index / drill and every fetch state) ──────── -->
     <header class="flex items-start justify-between gap-4 flex-wrap mb-6">
       <div class="min-w-0">
         <div class="text-[11px] font-bold uppercase tracking-[1.4px] text-brand-harmony">
@@ -257,6 +203,8 @@ const exportFilename = computed(() => `tokenscope-finance-ledger-${exportMonth.v
       <FinancePeriodControl class="shrink-0" />
     </header>
 
+    <FinanceTrust v-if="!rs.cc.value && !isRange" :query="windowQuery" :enabled="windowResolved" />
+
     <ScopeFinanceView
       :report="report ?? null"
       :drill="drill"
@@ -270,9 +218,12 @@ const exportFilename = computed(() => `tokenscope-finance-ledger-${exportMonth.v
       :ledger-month-only="isRange"
       :drill-grants="drillGrants"
       :drill-window="drillWindow"
+      :paged-people="pagedFinancePeople"
       :can-fix-homing="canFixHoming"
       @drill="rs.patch({ cc: $event })"
       @clear-drill="rs.patch({ cc: null })"
     />
+
+    <M365FinancePanel v-if="!rs.cc.value && m365Month" :month="m365Month" />
   </div>
 </template>

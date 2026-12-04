@@ -1,40 +1,20 @@
-/**
- * copilot-forwarder — unit tests for readNewSpans + offset tracking (L5)
- *
- * These tests guard the core file-tail + offset-persistence logic:
- *   - readNewSpans reads only new data (correct offset advancing)
- *   - persistOffset + loadPersistedOffset round-trip (M3 guard)
- *   - File shrink resets offset (L2 guard — prevents silent "skip forever")
- *   - Inode change resets offset (L2 guard — handles file recreation)
- *
- * All tests use temp files; no network, no Azure, no daemon spawning.
- * The forwarder exports these functions specifically to make this suite possible.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs, { mkdtempSync, mkdirSync, writeFileSync, rmSync, writeSync, openSync, closeSync, symlinkSync, readdirSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-// Windows (#430): skipped on win32 because this file the span-file owner check compares uids; Windows has none, so isForeignOwned is a deliberate no-op there (copilot-forwarder.mjs) and the uid-mismatch cases cannot hold. The git-tracked half of the guard is platform-neutral.
 const POSIX_ONLY = process.platform === 'win32'
 
-// The forwarder reads TOKENSCOPE_FWD_OFFSET_FILE ONCE at module load, so the
-// override must be in place BEFORE the dynamic import — setting it in beforeEach
-// (the old shape) was too late and the suite silently round-tripped through the
-// developer's real ~/.tokenscope/forwarder-offset.
 const suiteDir = mkdtempSync(join(tmpdir(), 'ts-fwd-suite-'))
 const offsetFile = join(suiteDir, 'forwarder-offset')
 process.env.TOKENSCOPE_FWD_OFFSET_FILE = offsetFile
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const {
   readNewSpans, loadPersistedOffset, persistOffset, _resetStateForTest, clampForwardIntervalMs,
   isForeignOwned, isGitTracked, readAndForward, projectLocalDirRedirected,
 } = await import('../../../plugin/scripts/copilot-forwarder.mjs')
 
-// ── Shared span line builders ─────────────────────────────────────────────────
 function chatSpanLine(overrides: Record<string, unknown> = {}) {
   return JSON.stringify({
     type: 'span',
@@ -66,19 +46,17 @@ function invokeAgentSpanLine() {
   })
 }
 
-/** Initialise `root` as a real git work tree (no identity config needed for `git add`). */
 function initGitRepo(root: string) {
   execFileSync('git', ['init', '-q'], { cwd: root })
 }
 
-// ── Test setup ────────────────────────────────────────────────────────────────
 let dir: string
 let spanFile: string
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ts-fwd-'))
   spanFile = join(dir, 'copilot-otel.ndjson')
-  rmSync(offsetFile, { force: true }) // fresh persisted-offset state per test
+  rmSync(offsetFile, { force: true })
   _resetStateForTest()
 })
 
@@ -86,8 +64,6 @@ afterEach(() => {
   vi.restoreAllMocks()
   rmSync(dir, { recursive: true, force: true })
 })
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe.skipIf(POSIX_ONLY)('clampForwardIntervalMs — PLG-7 garbage-interval guard', () => {
   it('passes a sane numeric interval through (number or numeric string)', () => {
@@ -97,7 +73,7 @@ describe.skipIf(POSIX_ONLY)('clampForwardIntervalMs — PLG-7 garbage-interval g
   it('clamps NaN/garbage to 60s (was: setInterval(fn, NaN) → 1ms hot loop)', () => {
     expect(clampForwardIntervalMs('bogus')).toBe(60_000)
     expect(clampForwardIntervalMs(NaN)).toBe(60_000)
-    expect(clampForwardIntervalMs('')).toBe(60_000) // Number('') === 0 → not > 0
+    expect(clampForwardIntervalMs('')).toBe(60_000)
   })
   it('clamps zero/negative/Infinity (a non-positive interval breaks the heartbeat math)', () => {
     expect(clampForwardIntervalMs(0)).toBe(60_000)
@@ -113,8 +89,6 @@ describe.skipIf(POSIX_ONLY)('clampForwardIntervalMs — PLG-7 garbage-interval g
     expect(clampForwardIntervalMs(undefined)).toBe(60_000)
   })
   it('a clamped value keeps HEARTBEAT_STALE_MS finite (singleton guard intact)', () => {
-    // HEARTBEAT_STALE_MS = max(2.5 * interval, 150_000); with the old NaN this
-    // was NaN → isAlreadyRunning() never true → daemon-per-session spawn storm.
     const stale = Math.max(2.5 * clampForwardIntervalMs('garbage'), 150_000)
     expect(Number.isFinite(stale)).toBe(true)
   })
@@ -144,7 +118,6 @@ describe.skipIf(POSIX_ONLY)('readNewSpans — basic tailing', () => {
     const first = readNewSpans(spanFile)
     expect(first).toHaveLength(1)
 
-    // Append another span
     const fd = openSync(spanFile, 'a')
     writeSync(fd, chatSpanLine({ spanId: 'span-2' }) + '\n')
     closeSync(fd)
@@ -156,20 +129,18 @@ describe.skipIf(POSIX_ONLY)('readNewSpans — basic tailing', () => {
 
   it('returns empty array when no new data', () => {
     writeFileSync(spanFile, chatSpanLine() + '\n')
-    readNewSpans(spanFile) // consume
+    readNewSpans(spanFile)
     const second = readNewSpans(spanFile)
     expect(second).toHaveLength(0)
   })
 
   it('handles partial lines (buffers incomplete JSON until next read)', () => {
     const line = chatSpanLine() + '\n'
-    // Write only half the line
     const half = line.slice(0, Math.floor(line.length / 2))
     writeFileSync(spanFile, half)
     const partial = readNewSpans(spanFile)
-    expect(partial).toHaveLength(0) // no complete line yet
+    expect(partial).toHaveLength(0)
 
-    // Write the rest
     const fd = openSync(spanFile, 'a')
     writeSync(fd, line.slice(Math.floor(line.length / 2)))
     closeSync(fd)
@@ -181,14 +152,12 @@ describe.skipIf(POSIX_ONLY)('readNewSpans — basic tailing', () => {
 describe.skipIf(POSIX_ONLY)('offset persistence — M3 + L2 guards', () => {
   it('persistOffset + loadPersistedOffset round-trip restores offset', () => {
     writeFileSync(spanFile, chatSpanLine() + '\n')
-    readNewSpans(spanFile) // advances offset
+    readNewSpans(spanFile)
     persistOffset(spanFile)
 
-    // Reset state and reload
     _resetStateForTest()
     loadPersistedOffset(spanFile)
 
-    // Should have no new spans (offset restored to end of file)
     const spans = readNewSpans(spanFile)
     expect(spans).toHaveLength(0)
   })
@@ -198,11 +167,9 @@ describe.skipIf(POSIX_ONLY)('offset persistence — M3 + L2 guards', () => {
     readNewSpans(spanFile)
     persistOffset(spanFile)
 
-    // Simulate a new process loading the offset
     _resetStateForTest()
     loadPersistedOffset(spanFile)
 
-    // Append a new span
     const fd = openSync(spanFile, 'a')
     writeSync(fd, chatSpanLine({ spanId: 'new-span' }) + '\n')
     closeSync(fd)
@@ -213,67 +180,42 @@ describe.skipIf(POSIX_ONLY)('offset persistence — M3 + L2 guards', () => {
   })
 
   it('L2: file shrink resets offset (never skip-forever on truncation)', () => {
-    // Write and consume spans to advance offset
     writeFileSync(spanFile, chatSpanLine({ spanId: 'old' }) + '\n')
-    readNewSpans(spanFile) // offset now at end (e.g. 200 bytes)
+    readNewSpans(spanFile)
 
-    // Simulate file truncation/recreation (smaller file)
     writeFileSync(spanFile, chatSpanLine({ spanId: 'new' }) + '\n')
-    // File is recreated at a small size (triggers shrink detection)
-    // Force the file to be smaller by rewriting with a short line
     writeFileSync(spanFile, JSON.stringify({ type: 'span', name: 'chat', spanId: 'small',
       attributes: { 'gen_ai.operation.name': 'chat' }, resource: {} }) + '\n')
 
-    // If the new file is smaller than our module offset, the shrink guard fires.
-    // In this test the new file's content was written fresh so its size may vary.
-    // We test by explicitly checking that readNewSpans doesn't return empty forever:
-    // reset offset to a value larger than the file to simulate shrink scenario.
-    // (The shrink guard runs: if st.size < offset → reset)
     _resetStateForTest()
-    // Manually simulate a large stale offset by reading a bigger file first
-    const bigContent = (chatSpanLine() + '\n').repeat(50) // ~10KB
+    const bigContent = (chatSpanLine() + '\n').repeat(50)
     writeFileSync(spanFile, bigContent)
-    readNewSpans(spanFile) // offset now ~10KB
+    readNewSpans(spanFile)
 
-    // Now write a much smaller file (simulate truncation to new session)
     writeFileSync(spanFile, chatSpanLine({ spanId: 'after-truncate' }) + '\n')
 
-    // readNewSpans must detect shrink, reset offset, and return the new span
     const spans = readNewSpans(spanFile)
     expect(spans).toHaveLength(1)
     expect(spans[0].spanId).toBe('after-truncate')
   })
 
   it('L2: stale offset with different inode does not restore (file recreated)', () => {
-    // Write and consume, then persist offset (records spanFile's inode)
     writeFileSync(spanFile, chatSpanLine({ spanId: 'original' }) + '\n')
     readNewSpans(spanFile)
     persistOffset(spanFile)
 
-    // Simulate recreation under a DIFFERENT inode with a coexisting file: two
-    // files that exist simultaneously are guaranteed distinct inodes, whereas
-    // unlink+recreate at the same path is NOT — ext4/tmpfs routinely hand the
-    // freed inode straight back, which made this test flaky.
     const recreated = join(dir, 'copilot-otel-recreated.ndjson')
     writeFileSync(recreated, chatSpanLine({ spanId: 'recreated' }) + '\n')
 
-    // Load persisted offset against the recreated file — must NOT restore
-    // (stored ino belongs to the old file).
     _resetStateForTest()
     loadPersistedOffset(recreated)
 
-    // Should read from start (offset=0) since the inode differs
     const spans = readNewSpans(recreated)
     expect(spans).toHaveLength(1)
     expect(spans[0].spanId).toBe('recreated')
   })
 })
 
-// ── S2: span-file provenance (the committed-file vector) ──────────────────────
-// Root cause: on the FIRST run in a fresh clone the offset starts at 0, so a span
-// file COMMITTED INTO THE REPOSITORY is read from byte 0 and POSTed to ingest
-// under the developer's own emit bearer. readNewSpans now refuses (1) a file not
-// owned by this process's uid and (2) a file git tracks, BEFORE doing any read.
 describe.skipIf(POSIX_ONLY)('isForeignOwned — pure uid check', () => {
   it('false when the stat uid matches this process', () => {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 0
@@ -281,7 +223,7 @@ describe.skipIf(POSIX_ONLY)('isForeignOwned — pure uid check', () => {
   })
 
   it('true when the stat uid differs from this process', () => {
-    if (typeof process.getuid !== 'function') return // no uid concept (Windows) — guard is a no-op there
+    if (typeof process.getuid !== 'function') return
     expect(isForeignOwned({ uid: process.getuid() + 1 })).toBe(true)
   })
 
@@ -293,7 +235,7 @@ describe.skipIf(POSIX_ONLY)('isForeignOwned — pure uid check', () => {
 
 describe.skipIf(POSIX_ONLY)('isGitTracked — pure git-tracked check', () => {
   it('false for a path outside any git repository', () => {
-    expect(isGitTracked(spanFile)).toBe(false) // spanFile lives under a bare tmpdir, never a repo
+    expect(isGitTracked(spanFile)).toBe(false)
   })
 
   it('false for a file that EXISTS in a repo but was never git add-ed (the healthy case)', () => {
@@ -313,8 +255,6 @@ describe.skipIf(POSIX_ONLY)('isGitTracked — pure git-tracked check', () => {
 describe.skipIf(POSIX_ONLY)('readNewSpans / readAndForward — provenance guard integration', () => {
   it('refuses a git-tracked span file (root-cause scenario): readNewSpans returns nothing', () => {
     initGitRepo(dir)
-    // Simulate a span file planted/committed into the repo — the exact vector a
-    // fresh clone's offset-starts-at-0 behaviour exploits.
     writeFileSync(spanFile, chatSpanLine({ spanId: 'planted-in-repo' }) + '\n')
     execFileSync('git', ['add', 'copilot-otel.ndjson'], { cwd: dir })
 
@@ -334,8 +274,6 @@ describe.skipIf(POSIX_ONLY)('readNewSpans / readAndForward — provenance guard 
 
   it('a legitimately-appended span in an UNTRACKED file inside a git repo still forwards (no over-refusal)', () => {
     initGitRepo(dir)
-    // The file exists inside a git work tree but is never staged — the healthy
-    // steady state ensureGitignored maintains (.tokenscope.local/ stays ignored).
     writeFileSync(spanFile, chatSpanLine({ spanId: 'span-1' }) + '\n')
     const first = readNewSpans(spanFile)
     expect(first).toHaveLength(1)
@@ -368,9 +306,6 @@ describe.skipIf(POSIX_ONLY)('readNewSpans / readAndForward — provenance guard 
   })
 })
 
-// client-plugins:idor:0001 — a committed symlink `.tokenscope.local -> evil/` slips
-// past the git-tracked check (git refuses a pathspec beyond a symlink) and the uid
-// check (the victim owns the checkout). The directory itself is refused.
 describe.skipIf(POSIX_ONLY)('symlinked .tokenscope.local — refused before any read or write', () => {
   const savedCwd = process.cwd()
   afterEach(() => process.chdir(savedCwd))

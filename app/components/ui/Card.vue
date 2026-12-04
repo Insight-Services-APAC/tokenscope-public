@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * UiCard — base card primitive.
- *
- * Ported from docs/archive/ux-pilot/tokenscope-pilot-design/project/src/chrome.jsx::Card. Accent variant
- * adds a 3px brand-coloured top border per the prototype's design-notes.md
- * (same folder). Hover variant
- * lifts the card 1px on hover.
- */
-
 defineProps<{
   accent?: 'harmony' | 'hunger' | 'vision' | 'zeal'
   hover?: boolean

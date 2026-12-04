@@ -1,8 +1,3 @@
-/*
- * GET /api/v1/admin/regions/:id/project-lifecycle — a region's
- * project-lifecycle cadence (D9): its override (or null = inherits), the
- * platform default, and the effective resolved values.
- */
 import { defineEventHandler, getRouterParam, createError } from 'h3'
 import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'

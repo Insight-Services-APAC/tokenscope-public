@@ -1,8 +1,3 @@
-/*
- * The Org setup overview's "For you to decide" cards (docs/design/org-setup/
- * 00-spec.md, Screens 5). Pure: built at read time from the same judged evidence
- * the placement check shows, under the live config.
- */
 import {
   DECISION_KINDS,
   DISMISSIBLE_KINDS,
@@ -14,16 +9,12 @@ import type { OrgSetupRow, OrgTree } from './org-setup-tree'
 import { EMPTY_PROPOSAL, previewOrgSetup, judgeRows } from './org-setup-preview'
 import type { PlacementConfig } from './region-derivation'
 
-/** Fewest reports under a manager before they are suggested as a new team. */
 export const NEW_TEAM_MIN_REPORTS = 3
 
-/** An owner or leader as the cards name them, with the ids a replacement revokes. */
 export interface OrgSetupPrincipal {
   name: string | null
   email: string | null
-  /** The teammate holding the oid (an owner's cou_owner row is keyed on it). */
   teammateId?: string
-  /** Their active region_leader row. */
   leaderId?: string
 }
 
@@ -33,15 +24,10 @@ export interface OrgSetupDecisionInput {
   names: Names
   tree: OrgTree
   top: { oid: string; name: string | null; email: string | null } | null
-  /** Regions an Admin can pick: everything but the system-wide unassigned bucket. */
   realRegions: ReadonlySet<string>
-  /** Owners and leaders the current cycle's directory check did not find. */
   notFound: ReadonlySet<string>
-  /** Owners and leaders, who may have no evidence of their own. */
   principals: ReadonlyMap<string, OrgSetupPrincipal>
-  /** `${kind}:${subjectKey}` dismissed in the current cycle. */
   dismissed: ReadonlySet<string>
-  /** Each region's `default` unit id: where a new unit with no owned unit above it sits. */
   defaultUnits: ReadonlyMap<string, string>
 }
 
@@ -68,7 +54,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
   const regionName = (id: string) => names.region.get(id) ?? 'another region'
   const unitName = (id: string) => names.unit.get(id) ?? 'a Business Unit'
 
-  // Moves waiting.
   const preview = previewOrgSetup(rows, config, EMPTY_PROPOSAL, names)
   const waiting = preview.groups.reduce((s, g) => s + g.count, 0)
   if (waiting > 0) {
@@ -81,10 +66,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     })
   }
 
-  // New team: the highest manager whose whole branch sits on ONE region's holding
-  // node (the system-wide unassigned bucket counts as one), with no owner at or
-  // above them. A branch split across regions is not one team to create a unit
-  // for; its people show under moves waiting or no placement as their verdicts say.
   const nodeByOid = new Map(tree.nodes.map((n) => [n.oid, n]))
   const hasChildren = new Set(tree.nodes.map((n) => n.parentOid).filter((p): p is string => p !== null))
   const qualifies = (oid: string): boolean => {
@@ -101,9 +82,7 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     if (!qualifies(n.oid) || (n.parentOid && qualifies(n.parentOid))) continue
     const reports = n.users - (tree.meta.get(n.oid)!.isUser ? 1 : 0)
     const holdingRegion = Object.keys(n.regionCounts)[0]!
-    // The unassigned bucket is not a region the unit can be created in.
     const regionId = input.realRegions.has(holdingRegion) ? holdingRegion : null
-    // No owner above them means no owned unit above them: the unit sits in the region's default.
     const parentUnitId = (regionId && input.defaultUnits.get(regionId)) || null
     out.push({
       kind: 'new-team',
@@ -125,10 +104,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     })
   }
 
-  // New head: someone with no leader at or above them who is above two or more
-  // leaders of ONE region and of no other, e.g. a head hired while the region's line
-  // leaders stood in as its leaders. Only the highest such person in a branch; never
-  // the top person, who sits above the regions.
   const leadersBelow = new Map<string, Map<string, number>>()
   for (const [leaderOid, regionId] of config.leaderMap) {
     for (const above of tree.meta.get(leaderOid)?.chainUp.slice(1) ?? []) {
@@ -153,7 +128,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     newHeads.set(n.oid, head)
   }
 
-  // Owner left / leader left.
   for (const oid of input.notFound) {
     const p = who(oid)
     const ids = input.principals.get(oid)
@@ -165,7 +139,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
         subjectKey: oid,
         title: `${label(oid)} owns ${unitList} but was not found in the directory.`,
         detail: 'The latest directory read could not find them. Choose a new owner, or open the Business Unit.',
-        // One unit per owner is the rule; the list covers legacy multi-owners.
         data: {
           oid,
           ...p,
@@ -195,24 +168,19 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     }
   }
 
-  // No placement, grouped by the highest manager under the top. A no-signal person
-  // has no leader anywhere in their chain.
   const judged = judgeRows(rows, config)
   const noSignal = new Map<string, number>()
-  /** Heads who are themselves among their count (chain index 0 is the person). */
   const headCounted = new Set<string>()
   let lookupFailed = 0
   let walkIncomplete = 0
   for (const j of judged) {
     if (j.verdict === 'lookup-failed') lookupFailed++
     if (j.verdict === 'walk-incomplete') walkIncomplete++
-    // Someone an Admin placed by hand is settled; Review still lists them.
     if (j.verdict !== 'no-signal' || j.row.manual) continue
     const chain = j.row.evidence.chain
     const k = top ? chain.findIndex((l) => l.oid === top.oid) : chain.length - 1
-    if (k < 0) continue // outside the top: its own card
+    if (k < 0) continue
     const head = chain[Math.max(0, k - 1)]?.oid
-    // The top person sits above the regions, so having none is not a decision.
     if (head === top?.oid) continue
     if (head) noSignal.set(head, (noSignal.get(head) ?? 0) + 1)
     if (head && head === chain[0]?.oid) headCounted.add(head)
@@ -222,8 +190,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
   for (const [oid, head] of newHeads) {
     const region = regionName(head.regionId)
     const unplaced = noSignal.get(oid) ?? 0
-    // Both cards open the Regions step at the same person, so the head card says
-    // what the no-placement one would have, and replaces it unless it was set aside.
     if (!isDismissed('new-head', oid)) noSignal.delete(oid)
     out.push({
       kind: 'new-head',
@@ -238,7 +204,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
 
   for (const [oid, count] of [...noSignal].sort((a, b) => b[1] - a[1])) {
     const p = who(oid)
-    // "Under them" never includes them, so a head counted in their own group is named.
     const under = headCounted.has(oid) ? count - 1 : count
     out.push({
       kind: 'no-placement',
@@ -278,7 +243,6 @@ export function buildOrgSetupDecisions(input: OrgSetupDecisionInput): OrgSetupDe
     })
   }
 
-  // Unit under another region's leader: the owner's nearest leader, themself included.
   const ownRow = new Map(rows.map((r) => [r.evidence.chain[0]?.oid, r]))
   for (const [oid, units] of config.unitOwnerMap) {
     const chain = ownRow.get(oid)?.evidence.chain

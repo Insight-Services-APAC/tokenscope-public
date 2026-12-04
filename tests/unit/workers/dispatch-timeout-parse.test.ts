@@ -1,11 +1,3 @@
-/*
- * resolveTimeoutMs — the env parse in front of the cron trigger's abort timer.
- *
- * `setTimeout(fn, NaN)` fires on the next tick. So a bare `Number(env)` on a
- * malformed CRON_TRIGGER_TIMEOUT_MS would abort the fetch instantly and report a
- * FAILED execution for a worker that never got to run -- recreating the exact
- * false-failure this change removes, from a typo in the bicep.
- */
 import { describe, expect, it, vi } from 'vitest'
 import { resolveTimeoutMs } from '../../../scripts/lib/dispatch-timeout.mjs'
 
@@ -34,7 +26,6 @@ describe('resolveTimeoutMs', () => {
   })
 
   it('warns loudly when it rejects, naming the offending value', () => {
-    // A silently-ignored override is how a deliberate config change goes missing.
     const warn = vi.fn()
     resolveTimeoutMs('oops', FALLBACK, warn)
     expect(warn.mock.calls[0]![0]).toContain('oops')

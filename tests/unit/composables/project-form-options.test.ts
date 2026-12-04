@@ -1,7 +1,3 @@
-/*
- * The default budget period on the project forms is the server's current UTC
- * month, as [first day, first day of next month).
- */
 import { describe, it, expect } from 'vitest'
 import { defaultBudgetPeriod, utcMidnight } from '../../../app/composables/useProjectFormOptions'
 

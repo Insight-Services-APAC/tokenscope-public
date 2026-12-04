@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * infra/scripts/approve-front-door-private-link.sh approves Front Door
- * Premium's Private Link request on the Container Apps environment. Anyone who
- * knows the environment's resource id can file a private endpoint request with
- * any description, from a resource group they name eafd-*, and the message is
- * derivable from public outputs. Front Door files ONE request per origin, so the
- * script approves a Pending request carrying this deployment's message from a
- * Front Door managed endpoint only when it is the only one, it was not already
- * Pending when the script started, and none is Approved with the message (old or
- * new); otherwise it approves nothing, lists them with the hand-approval command,
- * and stops. Its re-approval pass never resurrects a Rejected connection, and
- * still counts one approved under the old message.
- *
- * Runs the real script with `az`, `curl` and `sleep` stubbed on PATH. The stub
- * answers the connection listing from a fixture (the first listing, taken when
- * the script starts, from a separate one) and records every PUT.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -35,41 +18,31 @@ const AFD_PE = '/subscriptions/9a1e0000-0000-4000-8000-0000000000ff/resourceGrou
 const LOOKALIKE_PE = '/subscriptions/9a1e0000-0000-4000-8000-0000000000aa/resourceGroups/eafd-Prod-australiaeast/providers/Microsoft.Network/privateEndpoints/pe-y'
 const FOREIGN_PE ='/subscriptions/9a1e0000-0000-4000-8000-0000000000aa/resourceGroups/rg-other/providers/Microsoft.Network/privateEndpoints/pe-x'
 
-// name, status, private endpoint id, description — the shape the script queries.
 const tsv = (rows: string[][]) => (rows.length ? `${rows.map((r) => r.join('\t')).join('\n')}\n` : '')
 const FIXTURES: Record<string, string[][]> = {
-  // A first apply: Front Door's request, plus ones the script must ignore.
   'first.tsv': [
     ['pec-afd-pending', 'Pending', AFD_PE, MESSAGE],
     ['pec-foreign-pending', 'Pending', FOREIGN_PE, MESSAGE],
     ['pec-guessable-pending', 'Pending', AFD_PE, GUESSABLE],
     ['pec-rejected', 'Rejected', AFD_PE, MESSAGE],
   ],
-  // A re-apply: Front Door's connection is already approved.
   'reapply.tsv': [
     ['pec-afd-approved', 'Approved', AFD_PE, MESSAGE],
     ['pec-rejected', 'Rejected', AFD_PE, MESSAGE],
   ],
-  // An outsider's look-alike request beside Front Door's.
   'two-pending.tsv': [
     ['pec-afd-pending', 'Pending', AFD_PE, MESSAGE],
     ['pec-lookalike-pending', 'Pending', LOOKALIKE_PE, MESSAGE],
   ],
-  // A look-alike filed before the apply started, alone when the script polls.
   'prefiled.tsv': [['pec-lookalike-pending', 'Pending', LOOKALIKE_PE, MESSAGE]],
-  // An upgraded deployment (old message on Front Door's connection) and a
-  // look-alike on the new message.
   'legacy-lookalike.tsv': [
     ['pec-old-approved', 'Approved', AFD_PE, GUESSABLE],
     ['pec-lookalike-pending', 'Pending', LOOKALIKE_PE, MESSAGE],
   ],
-  // A look-alike filed after Front Door's was approved.
   'late-lookalike.tsv': [
     ['pec-afd-approved', 'Approved', AFD_PE, MESSAGE],
     ['pec-lookalike-pending', 'Pending', LOOKALIKE_PE, MESSAGE],
   ],
-  // A deployment approved before the message changed: its only connection
-  // carries the old message.
   'upgrade.tsv': [['pec-old-approved', 'Approved', AFD_PE, GUESSABLE]],
   'empty.tsv': [],
 }
@@ -118,7 +91,6 @@ let dir = ''
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'ts-afd-approve-'))
   await writeFile(join(dir, 'az'), AZ_STUB)
-  // STUB_HTTP: what the Front Door endpoint answers (200 unless set).
   await writeFile(join(dir, 'curl'), '#!/usr/bin/env bash\nprintf "${STUB_HTTP:-200}"\n')
   await writeFile(join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n')
   for (const f of ['az', 'curl', 'sleep']) await chmod(join(dir, f), 0o755)
@@ -243,9 +215,7 @@ describe('approve-front-door-private-link.sh', () => {
     expect(r.out).toContain("Failed operations (resource type, name, Azure's message):")
     expect(r.out).toContain('Microsoft.Cdn/profiles/afdEndpoints/routes\tfd-ts/ep-ts/route-ts')
     expect(r.out).toContain('The origin group is not ready.')
-    // az's warning on a successful read is not listed as a failed operation.
     expect(r.out).not.toContain('WARNING: this command is in preview')
-    // BadRequest names the request: not a platform error, so no retry.
     expect(r.out).not.toContain('the same apply can be run again')
   })
 
@@ -299,7 +269,6 @@ describe('approve-front-door-private-link.sh', () => {
     })
     expect(first.code).toBe(4)
     expect((await readFile(carryFile, 'utf8')).trim()).toBe('pec-afd-pending')
-    // The retry: the same request is now Pending from the start.
     const retry = await run('first.tsv', 'first.tsv', '', { APPROVE_CARRY: carryFile })
     expect(retry.code, retry.out).toBe(0)
     expect(retry.out).toContain('Retry: pec-afd-pending was filed by Front Door during the previous attempt')
@@ -321,8 +290,6 @@ describe('approve-front-door-private-link.sh', () => {
   it('keeps the carried request when the retry also exits 4', async () => {
     const carryFile = join(dir, `carry-keep-${Date.now()}.txt`)
     await writeFile(carryFile, 'pec-afd-pending\n')
-    // The retry fails on Azure's side again; whatever it approved, the next
-    // attempt still knows which request was Front Door's.
     const r = await run('first.tsv', 'first.tsv', '', {
       STUB_STATE: 'Failed', STUB_FD_ROWS: row('InternalError'), APPROVE_CARRY: carryFile,
     })

@@ -1,9 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * PlacementRulePreview: posts the draft rule, lists who would derive a
- * different placement (from → to), states evidence age and the unchecked
- * count, and drops a result once the draft changes.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import PlacementRulePreview from '../../../app/components/admin/PlacementRulePreview.vue'

@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * O1 driver-wrapper CONTRACT tests (dr-H2,
- * docs/design/performance-observability-baseline.md §O1) against a real
- * testcontainers Postgres — the wrapper is API-PRESERVING or it is wrong:
- *   - `.values()` passthrough: drizzle chains it SYNCHRONOUSLY on the lazy
- *     PendingQuery (drizzle-orm/postgres-js/session.js), so mapped selects
- *     must return drizzle-shaped rows through the wrapper;
- *   - nested (savepoint) transaction statements are counted — drizzle's
- *     nested tx runs on the savepoint handle postgres.js mints for the
- *     callback (postgres/src/index.js scope());
- *   - two interleaved ALS contexts attribute separately (store read AT CALL
- *     TIME);
- *   - no store = pure pass-through (boot / off-request work is unaffected);
- *   - a rejected statement still settles the timer and the rejection still
- *     reaches the caller.
- * Plus the validation-plan header shape: a bound event whose handler ran real
- * statements carries `db;dur`/`stmts`/`app;dur` on the beforeResponse write.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { sql, eq } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
@@ -37,8 +19,6 @@ let db: TestDb['db']
 
 beforeAll(async () => {
   t = await startTestDb()
-  // Production wiring, in miniature (server/db/index.ts): wrap the client,
-  // then let drizzle wrap the proxy.
   wrapped = instrumentRequestClient(t.client)
   db = drizzle(wrapped, { schema })
 })
@@ -48,7 +28,6 @@ afterAll(async () => {
 })
 
 afterEach(() => {
-  // Sever any enterWith binding so no store bleeds across tests.
   requestTimingStorage.disable()
 })
 
@@ -59,12 +38,8 @@ describe('.values() passthrough (dr-H2)', () => {
       await db
         .insert(schema.region)
         .values({ code: 'obs-contract', displayName: 'Observability Contract' })
-      // Awaited INSIDE the context: drizzle queries are lazy (execution starts
-      // at .then), and the wrapper reads the store at the unsafe() call.
       return await db.select().from(schema.region).where(eq(schema.region.code, 'obs-contract'))
     })
-    // Drizzle-shaped: mapped column objects, not raw value arrays — proof the
-    // wrapper returned the ORIGINAL PendingQuery for the synchronous .values().
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ code: 'obs-contract', displayName: 'Observability Contract' })
     expect(typeof rows[0].id).toBe('string')
@@ -104,9 +79,6 @@ describe('transaction handles (dr-H2: begin AND savepoint)', () => {
       }),
     )
     expect(answer).toBe(42)
-    // Exactly the two application statements: postgres.js's own
-    // BEGIN/SAVEPOINT/COMMIT bookkeeping bypasses `unsafe` and is uncounted
-    // by design (§O1 — the header describes the app's statements).
     expect(store.stmts).toBe(2)
     expect(store.dbMs).toBeGreaterThan(0)
   })
@@ -177,7 +149,6 @@ describe('the header, end to end over real statements (validation plan §O1)', (
     await wrapAppHandlerWithTiming(async () => {
       await db.execute(sql`select 1`)
       await db.select().from(schema.region).limit(1)
-      // h3 fires beforeResponse INSIDE app.handler, i.e. inside this wrap.
       writeServerTiming(event)
     })(event)
 

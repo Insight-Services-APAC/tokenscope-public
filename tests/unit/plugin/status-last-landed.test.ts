@@ -1,8 +1,3 @@
-/**
- * #457: /tokenscope:status says when this device's usage last ARRIVED, not only
- * that the credential works. landedReport() picks the live /health answer, else
- * the status line's landing record for this instance, else says it is unknown.
- */
 import { describe, it, expect } from 'vitest'
 import { landedReport, interpretEmissionProbe, workReport } from '../../../plugin/scripts/status.mjs'
 
@@ -47,7 +42,6 @@ describe('the OK verdict no longer claims delivery is invisible', () => {
   })
 })
 
-// #475: status says what the work is tagged with, and where each part came from.
 describe('workReport', () => {
   it('a tag set this session wins over the folder', () => {
     expect(

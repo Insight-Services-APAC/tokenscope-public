@@ -1,10 +1,4 @@
 <script setup lang="ts">
-/*
- * AdminTabs — 6-tab switcher for the admin region page.
- *
- * Tab keys are encoded in the URL as `?tab=...` so deep-linking
- * works and reload restores the active tab.
- */
 
 export interface AdminTab {
   key: string

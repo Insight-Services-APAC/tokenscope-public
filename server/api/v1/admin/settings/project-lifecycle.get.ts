@@ -1,8 +1,3 @@
-/*
- * GET /api/v1/admin/settings/project-lifecycle — the platform-default
- * project-lifecycle cadence (grace_hours / warn_days, D9). Readable by any
- * admin so region screens can show the inherited default they'd override.
- */
 import { defineEventHandler } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'

@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * The two behaviour CSVs — the columns 04-prototype-delta.md §7 asks for, and
- * the two places a CSV can lie by writing a number where there is none.
- */
 import { describe, it, expect } from 'vitest'
 import { tierExposureToCsv, perDeveloperToCsv } from '../../../../server/reporting/behaviour-csv'
 import { buildTierExposure } from '../../../../server/reporting/engine/tier-exposure'
@@ -50,17 +46,12 @@ describe('tierExposureToCsv', () => {
   })
 
   it('leaves consumption EMPTY, never 0, for a band nothing counted', () => {
-    // gpt-5-mini has money and no token row. `0` would put it in the volume
-    // column and assert the work moved no tokens.
     const row = lines.find((l) => l.startsWith('Economy,anthropic,10.00'))!
     expect(row).toBe('Economy,anthropic,10.00,,tokens,2026-06-01')
-    // The counted band writes its real figure.
     expect(lines).toContain('Frontier,anthropic,90.00,300,tokens,2026-06-01')
   })
 
   it('names a `no-data-yet` provider rather than emitting zero rows for it', () => {
-    // Six $0.00 rows would read as "Copilot spent nothing", which is a claim
-    // about spending rather than about an adapter that has not been written.
     const github = lines.filter((l) => l.includes(',github,'))
     expect(github).toEqual(['(no data yet),github,,,interactions,2026-06-01'])
   })
@@ -74,7 +65,6 @@ describe('tierExposureToCsv', () => {
     )
     const out = tierExposureToCsv(mixed, META).trim().split('\n')
     expect(out).toContain('(unbanded — day grain),github,250.00,,interactions,2026-06-01')
-    // …and never inside a band.
     expect(out.filter((l) => /^(Frontier|Mid|Economy),github,(?!0\.00)/.test(l))).toEqual([])
   })
 })
@@ -91,8 +81,6 @@ describe('perDeveloperToCsv', () => {
     const lines = perDeveloperToCsv(series, META).trim().split('\n')
     expect(lines).toContain('day,spend_usd,active_developers,per_developer_usd')
     expect(lines).toContain('2026-06-01,300.00,12,25.00')
-    // The gap the line draws — NOT `0.00`, which would assert a per-head figure
-    // for a day that had no heads.
     expect(lines).toContain('2026-06-02,0.00,0,')
   })
 

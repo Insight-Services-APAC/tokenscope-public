@@ -1,12 +1,3 @@
-/*
- * The scripts that read Claude Code's OWN files follow the config folder of the
- * install running them (claude-config-dir.mjs), not a hard-coded ~/.claude.
- * On 2026-10-10 a Claude Desktop with CLAUDE_CONFIG_DIR=~/.claude-desktop was
- * judged by the CLI's credential and the CLI's sign-in: status said green while
- * the desktop sent nothing.
- *
- * Fixtures live under the passwd home, where the gate confines the folder.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -25,7 +16,6 @@ beforeEach(() => {
   writeFileSync(join(cfg, 'settings.json'), JSON.stringify({ env: { TOKENSCOPE_BEARER_ENDPOINT: 'https://desktop.example/b' } }))
   writeFileSync(join(cfg, '.credentials.json'), JSON.stringify({ mcpOAuth: { 'plugin:tokenscope:tokenscope|abc': {} } }))
   vi.stubEnv('CLAUDE_CONFIG_DIR', cfg)
-  // homedir() follows HOME: pin it to the passwd home so both readers agree.
   vi.stubEnv('HOME', realHome())
 })
 afterEach(() => {

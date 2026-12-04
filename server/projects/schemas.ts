@@ -1,8 +1,3 @@
-/*
- * Request-body pieces shared by the project create, PMO create and project
- * request routes. The project-code and WBS rules are the admin create path's
- * (POST /admin/projects), so every create path validates a code the same way.
- */
 import { z } from 'zod'
 import { displayText, PROJECT_NAME_MAX } from '#shared/schemas/display-text'
 import { BudgetUsdSchema } from '../utils/allocation-validation'
@@ -13,7 +8,6 @@ export const ProjectCodeSchema = z
   .max(120)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/, 'invalid project code')
 
-// '' is accepted and stored as NULL ("not set").
 export const WbsCodeSchema = z.union([
   z.string().trim().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/, 'invalid WBS code'),
   z.literal(''),
@@ -25,12 +19,10 @@ export const ProjectNameSchema = displayText(PROJECT_NAME_MAX)
 
 export const IsoInstantSchema = z.string().datetime({ offset: true })
 
-/** A positive NUMERIC(14,2) USD amount. */
 export const PositiveBudgetUsdSchema = BudgetUsdSchema.refine((v) => Number(v) > 0, {
   message: 'budget must be greater than zero',
 })
 
-/** A baseline budget: amount plus the `[from, to)` period it covers. */
 export const BudgetInputSchema = z
   .object({
     amount_usd: PositiveBudgetUsdSchema,
@@ -44,14 +36,8 @@ export const BudgetInputSchema = z
 
 export type BudgetInput = z.infer<typeof BudgetInputSchema>
 
-/** Free prose (a justification or a decision note): newlines allowed. */
 export const NoteSchema = z.string().trim().min(1).max(2000)
 
-/**
- * POST /me/project-requests. The PM defaults to the requester. `idempotency_key`
- * is optional (older clients send none): a resend with the same key returns the
- * request already filed (mig 0170).
- */
 export const ProjectRequestBody = z
   .object({
     idempotency_key: z.string().uuid().optional(),
@@ -68,11 +54,6 @@ export const ProjectRequestBody = z
   })
   .strict()
 
-/**
- * POST /admin/project-requests/{id}/approve. The admin sets the final code and
- * may override any proposed field; an omitted field keeps the proposal.
- * `end_date: null` clears a proposed end date.
- */
 export const ApproveProjectRequestBody = z
   .object({
     code: ProjectCodeSchema,

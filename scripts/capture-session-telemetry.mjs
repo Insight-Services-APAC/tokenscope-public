@@ -1,31 +1,4 @@
 #!/usr/bin/env node
-/*
- * capture-session-telemetry.mjs — STOPGAP "future-self" emit.
- *
- * Manually emit ONE `api_request` OTLP-logs record (the exact shape the future Copilot
- * transcode-forward unit will write — see docs/build/copilot-client-support.md §4) to the
- * sandbox Log Analytics Workspace, so a session's spend is captured in TokenScope BEFORE the
- * Copilot client/forwarder exists. Use it to bank the design session, the Sonnet build
- * session, etc. — they join once the project/instance are in place (the read joiner rescans
- * OTelLogs). DELETE this script once the real Copilot forwarder (Slice 3) ships.
- *
- * It reuses the production pieces: the plugin's OTLP-logs protobuf encoder + the
- * otel-headers-helper.sh bearer mint (refresh + 401 self-heal). NO secrets live here — creds
- * + endpoints are read from the enrolled device config (~/.claude/settings.json today,
- * ~/.tokenscope when Copilot enrol lands).
- *
- * Usage:
- *   node scripts/capture-session-telemetry.mjs --credits 5015 \
- *     [--model claude-opus-4.8] [--session <conversation-id>] [--project TokenScope-MVP] \
- *     [--instance <uuid>] [--tool copilot-cli] [--note "..."] \
- *     [--input N --output N --cache-read N --cache-creation N] [--dry-run]
- *
- * Required: --credits (the AI credits; cost_usd = credits × $0.01 once Slice-4 pricing lands).
- * Defaults: model=claude-opus-4.8, project=TokenScope-MVP, tool=copilot-cli, session=random,
- *   instance=auto-detected from the enrolled device. Token counts default to a representative
- *   split scaled from credits (so the record shows a plausible cost under today's token-based
- *   joiner too); pass explicit --input/--output/etc. if you know them.
- */
 import fs from 'node:fs'
 import https from 'node:https'
 import { execFileSync } from 'node:child_process'
@@ -34,7 +7,6 @@ import { fileURLToPath } from 'node:url'
 import { join, dirname } from 'node:path'
 import { encodeExportLogsServiceRequest } from '../plugin/scripts/backfill.mjs'
 
-// ── args ──────────────────────────────────────────────────────────────────────
 function parseArgs(argv) {
   const a = {}
   for (let i = 0; i < argv.length; i++) {
@@ -58,10 +30,8 @@ const sessionId = args.session ?? randomUUID()
 const note = args.note ?? `TokenScope session capture (${projectCode})`
 const dryRun = args['dry-run'] === 'true'
 
-// ── enrolled-device config (no secrets in this file) ────────────────────────────
 const HOME = process.env.HOME
 function loadEnrolment() {
-  // Prefer the Copilot-native ~/.tokenscope (future); fall back to ~/.claude/settings.json.
   const claude = join(HOME, '.claude', 'settings.json')
   if (fs.existsSync(claude)) {
     const env = JSON.parse(fs.readFileSync(claude, 'utf8')).env ?? {}
@@ -80,8 +50,7 @@ if (!instanceId) {
 }
 
 const projectHash = createHash('sha256').update(projectCode).digest('hex')
-const nanoAiu = String(Math.round(credits * 1_000_000_000)) // credits → nano_aiu
-// representative token split scaled from credits (≈ agentic mix), unless overridden.
+const nanoAiu = String(Math.round(credits * 1_000_000_000))
 const tok = {
   input_tokens: Number(args.input ?? Math.round(credits * 660)),
   output_tokens: Number(args.output ?? Math.round(credits * 133)),
@@ -157,7 +126,6 @@ if (dryRun) {
   console.log('\n[dry-run] protobuf bytes =', proto.length, '— NOT emitted.')
   process.exit(0)
 }
-// mint the Azure ingest bearer via the real helper (refresh + 401 self-heal)
 const here = dirname(fileURLToPath(import.meta.url))
 const helper = join(here, '..', 'plugin', 'scripts', 'otel-headers-helper.sh')
 const az = JSON.parse(

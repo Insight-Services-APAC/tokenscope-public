@@ -1,35 +1,19 @@
 // @vitest-environment node
-/*
- * runConnectorHealth — pending sync_conflict rows → sync-conflict inbox
- * items.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 9 + the MVP-Lite convergence
- * Wave 1 plan: the dispatch.ts category set declares sync-conflict and
- * a `sync_conflict` source table exists, but no producer was wired
- * through the MVP-Final epics. This test pins the contract for the
- * new producer (Wave 1c).
- *
- * We use direct DB inserts against testcontainers Postgres (per Epic 4
- * worker-test pattern in tests/integration/sessions/workers.test.ts).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runConnectorHealth } from '../../../server/workers/connector-health'
 import * as schema from '../../../drizzle/schema'
+import { countsForViewer } from '../../../server/alerts'
+import { withRlsContext, type RlsContext } from '../../../server/db/rls'
 
 let t: TestDb
 let lenaId: string
 let projId: string
-// A cross-region role (platform-admin) — receives the region-less owed-bill aging
-// alert. A region 'admin' (lena) does NOT, because that alert carries no related
-// entity, so resolveAdmins routes to cross-region roles only (dispatch.ts).
 let platformAdminId: string
 
 beforeAll(async () => {
   t = await startTestDb()
 
-  // Seed: APAC region + BU + admin (lena, the sync-conflict routing
-  // target per dispatch.ts resolveAdmins) + project.
   const [region] = await t.db
     .insert(schema.region)
     .values({ code: 'apac-c', displayName: 'APAC' })
@@ -49,7 +33,7 @@ beforeAll(async () => {
     .values({
       entraOid: 'oid-lena-c',
       email: 'lena.park@example.com',
-      role: 'admin', // resolveAdmins routes by durable role now, not email
+      role: 'admin',
       regionId: region!.id,
       orgUnitId: bu!.id,
     })
@@ -71,7 +55,7 @@ beforeAll(async () => {
     .values({
       entraOid: 'oid-pa-c',
       email: 'platform.admin@example.com',
-      role: 'platform-admin', // cross-region role — receives region-less ops alerts
+      role: 'platform-admin',
       regionId: region!.id,
       orgUnitId: bu!.id,
     })
@@ -88,14 +72,32 @@ afterAll(async () => {
 
 async function clearInbox(): Promise<void> {
   await t.client.unsafe(`DELETE FROM inbox_item`)
+  await t.client.unsafe(`DELETE FROM alert_condition WHERE kind IN ('sync-conflict', 'connector-health')`)
 }
 
 async function clearSyncConflicts(): Promise<void> {
   await t.client.unsafe(`DELETE FROM sync_conflict`)
 }
 
+async function openConditions(kind: string) {
+  return t.client<{ subject_key: string; region_id: string | null; project_id: string | null; facts: Record<string, unknown> }[]>`
+    SELECT subject_key, region_id::text AS region_id, project_id::text AS project_id, facts
+      FROM alert_condition WHERE kind = ${kind} AND cleared_at IS NULL ORDER BY opened_at`
+}
+
+async function countsFor(teammateId: string, role: RlsContext['userRole']) {
+  return withRlsContext(t.db, { userTeammateId: teammateId, userRole: role, userRegionId: '', userOrgPath: '' }, (tx) =>
+    countsForViewer(tx),
+  )
+}
+
+async function inboxItems(category: string): Promise<number> {
+  const [r] = await t.client<{ n: string }[]>`SELECT COUNT(*)::text AS n FROM inbox_item WHERE category = ${category}`
+  return Number(r!.n)
+}
+
 describe('runConnectorHealth (sync-conflict producer)', () => {
-  it('emits one sync-conflict inbox_item from a pending sync_conflict row', async () => {
+  it('a pending conflict is one condition with the facts, counted for the region admin and the platform admin', async () => {
     await clearInbox()
     await clearSyncConflicts()
 
@@ -113,60 +115,47 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
     expect(result.alertsDispatched).toBe(1)
     expect(result.skippedExisting).toBe(0)
 
-    const rows = await t.client<{
-      category: string
-      severity: string
-      subject: string
-      body: Record<string, unknown>
-      related_entity_kind: string | null
-      related_entity_id: string | null
-    }[]>`
-      SELECT category, severity, subject, body::jsonb AS body,
-             related_entity_kind, related_entity_id::text AS related_entity_id
-      FROM inbox_item
-      WHERE recipient_teammate_id = ${lenaId}::uuid
-    `
-    expect(rows.length).toBe(1)
+    const rows = await openConditions('sync-conflict')
+    expect(rows).toHaveLength(1)
     const row = rows[0]!
-    expect(row.category).toBe('sync-conflict')
-    expect(row.severity).toBe('info')
-    expect(row.subject).toContain('Pathway · APAC')
-    expect(row.subject).toContain('Connector Health Test')
-    expect(row.related_entity_kind).toBe('project')
-    expect(row.related_entity_id).toBe(projId)
-    // Drawer body contract (DrawerBodySyncConflict.vue): field/manual/sync/source.
-    expect(row.body.field).toBe('Cost owning unit')
-    expect(row.body.manual).toBe('MED · Retail risk')
-    expect(row.body.sync).toBe('MED · Risk Analytics')
-    expect(row.body.source).toBe('Pathway · APAC')
-    // Traceability marker for idempotency:
-    expect(typeof row.body.sync_conflict_id).toBe('string')
+    expect(row.project_id).toBe(projId)
+    expect(row.facts.line).toContain('Pathway · APAC')
+    expect(row.facts.line).toContain('Connector Health Test')
+    expect(row.facts.field).toBe('Cost owning unit')
+    expect(row.facts.manual).toBe('MED · Retail risk')
+    expect(row.facts.sync).toBe('MED · Risk Analytics')
+    expect(row.facts.source).toBe('Pathway · APAC')
+    expect(typeof row.facts.sync_conflict_id).toBe('string')
+
+    expect((await countsFor(lenaId, 'admin'))['admin-reconciliation']).toBe(1)
+    expect((await countsFor(platformAdminId, 'global-finops'))['admin-reconciliation']).toBe(1)
+    expect(await inboxItems('sync-conflict')).toBe(0)
   })
 
-  it('skips resolved rows (resolution != pending)', async () => {
+  it('skips resolved rows (resolution != pending), and a conflict resolved since the last run clears', async () => {
     await clearInbox()
     await clearSyncConflicts()
 
-    await t.db.insert(schema.syncConflict).values({
+    const [c] = await t.db.insert(schema.syncConflict).values({
       connectorId: 'Pathway · APAC',
       targetTable: 'project',
       targetPk: projId,
       manualRowSnapshot: { costOwningUnit: 'A' },
       syncRowPayload: { costOwningUnit: 'B' },
-      resolution: 'accepted',
-    })
+      resolution: 'pending',
+    }).returning()
+    await runConnectorHealth(t.db)
+    expect(await openConditions('sync-conflict')).toHaveLength(1)
 
+    await t.client`UPDATE sync_conflict SET resolution = 'accepted' WHERE id = ${c!.id}::uuid`
     const result = await runConnectorHealth(t.db)
     expect(result.pendingConflictsScanned).toBe(0)
     expect(result.alertsDispatched).toBe(0)
-
-    const inboxCount = await t.client<{ count: string }[]>`
-      SELECT COUNT(*)::text AS count FROM inbox_item
-    `
-    expect(Number(inboxCount[0]!.count)).toBe(0)
+    expect(await openConditions('sync-conflict')).toHaveLength(0)
+    expect((await countsFor(lenaId, 'admin'))['admin-reconciliation']).toBeUndefined()
   })
 
-  it('is idempotent: a second run does not re-dispatch the same conflict', async () => {
+  it('is idempotent: a second run keeps the same one condition', async () => {
     await clearInbox()
     await clearSyncConflicts()
 
@@ -185,22 +174,14 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
     const second = await runConnectorHealth(t.db)
     expect(second.alertsDispatched).toBe(0)
     expect(second.skippedExisting).toBe(1)
-
-    // Scope to lena (the region admin): sync-conflict now also fans out to the
-    // seeded cross-region platform-admin, so a global count double-counts. The
-    // test's intent is "one item per conflict per recipient".
-    const count = await t.client<{ count: string }[]>`
-      SELECT COUNT(*)::text AS count FROM inbox_item
-      WHERE category = 'sync-conflict' AND recipient_teammate_id = ${lenaId}::uuid
-    `
-    expect(Number(count[0]!.count)).toBe(1)
+    expect(await openConditions('sync-conflict')).toHaveLength(1)
+    expect((await countsFor(lenaId, 'admin'))['admin-reconciliation']).toBe(1)
   })
 
-  it('emits one inbox item per pending conflict (multiple conflicts)', async () => {
+  it('one condition per pending conflict, and every one is counted (no per-run cap)', async () => {
     await clearInbox()
     await clearSyncConflicts()
 
-    // Second project for the second conflict so we can distinguish them.
     const [proj2] = await t.db
       .insert(schema.project)
       .values({
@@ -209,10 +190,10 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
         displayName: 'Connector Health Test 2',
         type: 'billable',
         regionId: (
-          await t.client<{ id: string }[]>`SELECT id::text AS id FROM region LIMIT 1`
+          await t.client<{ id: string }[]>`SELECT region_id::text AS id FROM project WHERE id = ${projId}::uuid`
         )[0]!.id,
         costOwningUnitId: (
-          await t.client<{ id: string }[]>`SELECT id::text AS id FROM org_unit LIMIT 1`
+          await t.client<{ id: string }[]>`SELECT cost_owning_unit_id::text AS id FROM project WHERE id = ${projId}::uuid`
         )[0]!.id,
       })
       .returning()
@@ -235,21 +216,19 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
         resolution: 'pending',
       },
     ])
+    await t.client`
+      INSERT INTO sync_conflict (connector_id, target_table, target_pk, manual_row_snapshot, sync_row_payload, resolution)
+      SELECT 'Bulk', 'teammate', gen_random_uuid(), '{"a":1}'::jsonb, '{"a":2}'::jsonb, 'pending' FROM generate_series(1, 250)`
 
     const result = await runConnectorHealth(t.db)
-    expect(result.pendingConflictsScanned).toBe(2)
-    expect(result.alertsDispatched).toBe(2)
+    expect(result.pendingConflictsScanned).toBe(252)
+    expect(result.alertsDispatched).toBe(252)
 
-    // Scope to lena: the seeded cross-region platform-admin also receives a copy of
-    // each, so a global subject list would carry 4 rows (2 conflicts × 2 admins).
-    const rows = await t.client<{ subject: string }[]>`
-      SELECT subject FROM inbox_item
-      WHERE category = 'sync-conflict' AND recipient_teammate_id = ${lenaId}::uuid
-      ORDER BY subject
-    `
-    expect(rows.length).toBe(2)
-    expect(rows.some((r) => r.subject.includes('Pathway · APAC'))).toBe(true)
-    expect(rows.some((r) => r.subject.includes('Workday'))).toBe(true)
+    const lines = (await openConditions('sync-conflict')).map((r) => String(r.facts.line))
+    expect(lines.some((l) => l.includes('Pathway · APAC'))).toBe(true)
+    expect(lines.some((l) => l.includes('Workday'))).toBe(true)
+    expect((await countsFor(lenaId, 'admin'))['admin-reconciliation']).toBe(2)
+    expect((await countsFor(platformAdminId, 'global-finops'))['admin-reconciliation']).toBe(252)
   })
 })
 
@@ -258,9 +237,6 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
     await t.client.unsafe(`DELETE FROM pending_placement`)
   }
 
-  // Insert a pending_placement row with an explicit first_seen_at / placed_at so we
-  // can age it past the 7-day grace (enqueueOwedBill always stamps now()). placed_at
-  // is now() when placed, NULL otherwise — bound as a nullable timestamptz literal.
   async function seedPending(
     email: string,
     ageDays: number,
@@ -276,46 +252,38 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
               ${placedAt}::timestamptz)`
   }
 
-  it('dispatches ONE attention item to a cross-region admin when an owed bill ages past the grace', async () => {
+  it('ONE condition for the deployment when an owed bill ages past the grace, counted for platform admins only', async () => {
     await clearInbox()
     await clearSyncConflicts()
     await clearPending()
-    await seedPending('aged@example.com', 10, false) // 10d old, un-placed → aged
+    await seedPending('aged@example.com', 10, false)
 
     const result = await runConnectorHealth(t.db)
     expect(result.agedOwedBills).toBe(1)
 
-    const rows = await t.client<{ severity: string; subject: string; body: Record<string, unknown> }[]>`
-      SELECT severity, subject, body::jsonb AS body
-      FROM inbox_item
-      WHERE category = 'connector-health' AND recipient_teammate_id = ${platformAdminId}::uuid`
-    expect(rows.length).toBe(1)
-    expect(rows[0]!.severity).toBe('attention')
-    expect(rows[0]!.subject).toContain('owed bill')
-    expect(rows[0]!.body.aged_owed_bills).toBe(true)
-    expect(rows[0]!.body.count).toBe(1)
-    expect(rows[0]!.body.grace_days).toBe(7)
-    // The region 'admin' (lena) gets nothing — the alert is region-less → cross-region only.
-    const lenaRows = await t.client<{ count: string }[]>`
-      SELECT COUNT(*)::text AS count FROM inbox_item
-      WHERE category = 'connector-health' AND recipient_teammate_id = ${lenaId}::uuid`
-    expect(Number(lenaRows[0]!.count)).toBe(0)
+    const rows = await openConditions('connector-health')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.facts.line).toContain('owed bill')
+    expect(rows[0]!.facts.aged_owed_bills).toBe(true)
+    expect(rows[0]!.facts.count).toBe(1)
+    expect(rows[0]!.facts.grace_days).toBe(7)
+    expect((await countsFor(platformAdminId, 'global-finops'))['admin-reconciliation']).toBe(1)
+    expect((await countsFor(lenaId, 'admin'))['admin-reconciliation']).toBeUndefined()
+    expect(await inboxItems('connector-health')).toBe(0)
   })
 
-  it('does not alert on recent un-placed or old-but-placed rows', async () => {
+  it('does not count recent un-placed or old-but-placed rows', async () => {
     await clearInbox()
     await clearPending()
-    await seedPending('recent@example.com', 2, false) // within grace
-    await seedPending('placed-old@example.com', 30, true) // old but already replaced
+    await seedPending('recent@example.com', 2, false)
+    await seedPending('placed-old@example.com', 30, true)
 
     const result = await runConnectorHealth(t.db)
     expect(result.agedOwedBills).toBe(0)
-    const count = await t.client<{ count: string }[]>`
-      SELECT COUNT(*)::text AS count FROM inbox_item WHERE category = 'connector-health'`
-    expect(Number(count[0]!.count)).toBe(0)
+    expect(await openConditions('connector-health')).toHaveLength(0)
   })
 
-  it('is idempotent: a second tick does not pile a duplicate aging item', async () => {
+  it('is idempotent while aged, and clears once nothing is past the grace', async () => {
     await clearInbox()
     await clearPending()
     await seedPending('aged2@example.com', 14, false)
@@ -323,10 +291,11 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
     const first = await runConnectorHealth(t.db)
     expect(first.agedOwedBills).toBe(1)
     const second = await runConnectorHealth(t.db)
-    expect(second.agedOwedBills).toBe(1) // still aged…
+    expect(second.agedOwedBills).toBe(1)
+    expect(await openConditions('connector-health')).toHaveLength(1)
 
-    const count = await t.client<{ count: string }[]>`
-      SELECT COUNT(*)::text AS count FROM inbox_item WHERE category = 'connector-health'`
-    expect(Number(count[0]!.count)).toBe(1) // …but only one inbox item
+    await t.client`UPDATE pending_placement SET placed_at = now()`
+    await runConnectorHealth(t.db)
+    expect(await openConditions('connector-health')).toHaveLength(0)
   })
 })

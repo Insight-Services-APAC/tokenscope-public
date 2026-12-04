@@ -1,22 +1,9 @@
 // @vitest-environment node
-/*
- * copilot landed-check — unit tests for the Copilot device's "did my telemetry
- * LAND?" probe (copilot-plugin/scripts/landed-check.mjs).
- *
- * Pins the fail-open contract: any missing config / missing token / network /
- * non-2xx / bad-json returns a typed { ok:false, reason } and NEVER throws — so a
- * status read can degrade to "unconfirmed" rather than red. On a real 200 it writes
- * the last-landed.json cache.
- *
- * All state is in a temp dir; fetch is stubbed (no network).
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { refreshLanded, healthUrlFromBearer } = await import('../../../copilot-plugin/scripts/landed-check.mjs')
 
 const INSTANCE = '203d6725-f9f9-46d5-987b-571adfbb0857'
@@ -31,8 +18,6 @@ function writeConfig(over: Record<string, unknown> = {}) {
   )
 }
 function writeAccess(token: string | null = 'tok') {
-  // BOUND to the destination it was minted for, as every cache reader now
-  // requires: a record naming a different endpoint is discarded, not presented.
   writeFileSync(
     join(dir, 'oauth-access.copilot-cli.json'),
     JSON.stringify(token ? { access_token: token, bearer_endpoint: BEARER } : {}),
@@ -67,11 +52,6 @@ describe('healthUrlFromBearer', () => {
     expect(healthUrlFromBearer(null as never)).toBeNull()
   })
 
-  // S2 — closes the Copilot leg of client-plugins:mitm:0003: refreshLanded's
-  // fetch(healthUrl, ...) picks whatever scheme the URL carries with no
-  // complaint, so an off-box http:// bearer endpoint (a poisoned config.json, or
-  // a MITM'd redeem/enroll response) would otherwise be GET'd in plaintext
-  // carrying the cached emit access token.
   it('returns null for an off-box http:// bearer endpoint (never downgrade to plaintext)', () => {
     expect(healthUrlFromBearer('http://attacker.example.com/api/v1/instances/x/bearer')).toBeNull()
   })
@@ -103,9 +83,6 @@ describe('refreshLanded — fail-open guards', () => {
     expect(r).toEqual({ ok: false, reason: 'bad-endpoint' })
   })
 
-  // S2 — proves the refusal happens BEFORE any network call: an off-box
-  // http:// bearer_endpoint (a poisoned config.json) must never reach fetch()
-  // carrying the cached emit access token.
   it('http:// off-box bearer_endpoint → bad-endpoint, and fetch is NEVER called', async () => {
     writeConfig({ bearer_endpoint: 'http://attacker.example.com/api/v1/instances/x/bearer' })
     writeAccess()

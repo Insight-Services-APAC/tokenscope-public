@@ -1,12 +1,3 @@
-/*
- * model_catalog (mig 0046) — the ANALYTICS authority for model tier
- * classification (frontier | workhorse | lightweight | specialised).
- * Resolution: SUBSTRING match of model_pattern against lower(model), first
- * match by sort_order ASC. Unmatched models stay UNCLASSIFIED — detectors
- * guard on classified_ratio so unknown models never fabricate a finding.
- * Display naming remains the UI's useModelDisplay; this drives the
- * frontier-share detector and swap rationale (brief §6.2).
- */
 import { sql } from 'drizzle-orm'
 import { pgTable, uuid, text, integer, boolean, timestamp, jsonb } from 'drizzle-orm/pg-core'
 

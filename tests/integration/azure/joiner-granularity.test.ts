@@ -1,24 +1,3 @@
-/*
- * Mig 0045 capture — query_source + law-cost belt-and-braces through the
- * read joiner (design: docs/design/session-granularity-sprint.md WS-1).
- *
- *   - query_source lands on attribution_record (NULL = legacy/unknown,
- *     never defaulted to 'main')
- *   - lawCostUsd lands in metadata.law_cost_usd, MERGED with the backfill
- *     flag (not clobbering it)
- *   - v_cost_drift compares SUM(our cost) vs MAX(law cost) per span
- *     (the KQL mv-expand duplicates the per-event cost onto all four
- *     token-type rows — the view must not 4× it)
- *   - dedup/idempotency is byte-identical to pre-0045 behaviour
- *
- * UPDATED for docs/design/provider-cost-precedence.md. The "never 4× the law
- * cost" property this file has always pinned is now MORE load-bearing, not
- * less: the law cost is no longer a belt-and-braces cross-check, it IS the
- * cost. So the span-level assertion is tightened from "the view does not
- * multiply it" to "SUM(cost_usd) equals the provider figure EXACTLY, and the
- * drift is exactly zero" — which is only true if the joiner takes MAX per span
- * (never SUM) and groups spans the same way v_cost_drift does.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -39,9 +18,6 @@ class StubReader {
 const INSTANCE = 'aaaa1045-0000-0000-0000-000000000001'
 const CONV = 'conv-granularity-1'
 
-// One full api_request span: four token types, identical span identity
-// (tsEvent + sourceRunId), law cost duplicated onto each row — exactly the
-// shape the sandbox KQL mv-expand produces.
 const SPAN_TS = '2026-05-24T09:10:00Z'
 const LAW_COST = 0.0123
 const fullSpan: UsageRecord[] = (
@@ -103,8 +79,6 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     const reader = new StubReader(new Map([[INSTANCE, fullSpan]])) as unknown as TelemetryReader
     const result = await runReadJoiner(t.db, reader, { sessionIds: [INSTANCE] })
     expect(result.attributionRowsWritten).toBe(4)
-    // ONE span (four token-type rows of the same api_request), priced by the
-    // provider and sliced by the rate card.
     expect(result.costingRungs).toEqual({ provider: 1, rateCard: 0, carrier: 0, skipped: 0 })
 
     const rows = await t.client<
@@ -129,18 +103,12 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
   })
 
   it('the span total is the PROVIDER figure, exactly — sliced across the 4 rows, never 4× it', async () => {
-    // The whole point of provider-cost-precedence: the four rows of one span
-    // carry the provider's single figure between them. Asserted as an EXACT
-    // string comparison on the numeric column, not toBeCloseTo — "close" is
-    // precisely what this design exists to stop being good enough.
     const [sum] = await t.client<{ total: string }[]>`
       SELECT SUM(cost_usd)::text AS total FROM attribution_record
       WHERE instance_id = ${INSTANCE}::uuid AND source_run_id = 'req_gran_1'
     `
     expect(sum!.total).toBe(LAW_COST.toFixed(6))
 
-    // Provenance: the provider priced it, so the rate card is NOT pinned (mig
-    // 0036 semantics) and cost_basis names the rung.
     const rows = await t.client<
       { cost_basis: string; rate_card_id: string | null; rate_card_version: number | null }[]
     >`
@@ -157,10 +125,6 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
   })
 
   it('never 1-4× the law cost: it appears ONCE per span (MAX), not once per token-type row', async () => {
-    // The property this file has always pinned, restated on the axis that now
-    // matters. The provider's figure is duplicated onto all four rows by the KQL
-    // mv-expand; the span-level view must MAX it, and the joiner must take MAX
-    // when it costs the span. If either summed, this would read 4 × LAW_COST.
     const drift = await t.client<{ span_key: string; model: string; law_cost_usd: string }[]>`
       SELECT span_key, model, law_cost_usd
       FROM v_cost_drift
@@ -170,9 +134,6 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     expect(drift[0]!.model).toBe('claude-fable-5')
     expect(Number(drift[0]!.law_cost_usd)).toBeCloseTo(LAW_COST, 9)
 
-    // …and the ledger side of the same property, asserted EXACTLY. This is what
-    // catches a slicing-residue bug: a lost or duplicated micro-dollar in the
-    // largest-remainder allocation shows up here and nowhere else.
     const [sum] = await t.client<{ total: string }[]>`
       SELECT SUM(cost_usd)::text AS total FROM attribution_record
       WHERE instance_id = ${INSTANCE}::uuid AND source_run_id = 'req_gran_1'
@@ -187,14 +148,7 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
   })
 
   it('the displaced rate-card estimate is persisted PER ROW as metadata.rate_card_cost_usd', async () => {
-    // rate_card_id is NULL on a provider-priced row, so nothing can re-derive
-    // the estimate afterwards; if the joiner did not persist it, the cost-drift
-    // diagnostic would compare the provider against itself and print ~0 forever
-    // — going green exactly when the rate card is most wrong.
     //
-    // claude-fable-5 has no model-specific lines (mig 0061 covers opus/sonnet/
-    // haiku), so it falls back to the seeded wildcard placeholders: input $3,
-    // output $15, cache-read $0.30, cache-write $3.75 per 1M.
     const rows = await t.client<{ token_type: string; est: string | null }[]>`
       SELECT token_type, metadata->>'rate_card_cost_usd' AS est
       FROM attribution_record
@@ -207,18 +161,12 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
       ['input', '0.003000'], //        1,000 × $3.00/1M
       ['output', '0.003000'], //         200 × $15.00/1M
     ])
-    // PER ROW, SUMmed — the mirror image of law_cost_usd, which is span-
-    // duplicated and MAXed. Writing a span total into this key would 4× the
-    // estimate and manufacture drift out of nothing.
     const [est] = await t.client<{ total: string }[]>`
       SELECT SUM((metadata->>'rate_card_cost_usd')::numeric)::text AS total
       FROM attribution_record
       WHERE instance_id = ${INSTANCE}::uuid AND source_run_id = 'req_gran_1'
     `
     expect(est!.total).toBe('0.036000')
-    // The estimate and the provider figure genuinely differ (here the card
-    // over-prices ~3×), which is the whole point: the diagnostic stays a
-    // diagnostic instead of collapsing to a tautological zero.
     expect(Number(est!.total)).toBeGreaterThan(LAW_COST)
   })
 
@@ -237,8 +185,6 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     const reader = new StubReader(new Map([[INSTANCE, legacy]])) as unknown as TelemetryReader
     const result = await runReadJoiner(t.db, reader, { sessionIds: [INSTANCE] })
     expect(result.attributionRowsWritten).toBe(1)
-    // No provider cost → rung 2. This is the case the design ALERTS on, and the
-    // counter is what makes the alert possible.
     expect(result.costingRungs).toEqual({ provider: 0, rateCard: 1, carrier: 0, skipped: 0 })
 
     const [row] = await t.client<
@@ -250,8 +196,6 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     `
     expect(row!.query_source).toBeNull()
     expect(row!.metadata).toBeNull()
-    // Rate-card-priced rows keep 'estimated' and the pinned card, exactly as
-    // before the design — history keeps behaving as it always has.
     expect(row!.cost_basis).toBe('estimated')
     expect(row!.rate_card_id).not.toBeNull()
 
@@ -297,13 +241,7 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     `
     expect(row!.backfill).toBe('true')
     expect(Number(row!.law_cost)).toBeCloseTo(0.002, 9)
-    // The provider still priced it (single-row span → the whole figure).
     expect(row!.cost_usd).toBe('0.002000')
-    // Backfill provenance class unchanged by the merge — and it OUTRANKS the
-    // rung literal. 'telemetry-only' answers "is this reconcilable?" (no), which
-    // every reconciliation query keys on; 'provider-reported' only answers "which
-    // rung priced it?". Promoting this row would walk a non-reconcilable
-    // re-emission into the reconcilable lane.
     expect(row!.fidelity_tier).toBe('tier-2')
     expect(row!.cost_basis).toBe('telemetry-only')
   })

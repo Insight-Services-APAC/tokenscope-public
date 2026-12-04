@@ -1,11 +1,3 @@
-/*
- * reporting/params — the date-range + unified-window resolution (the reporting
- * endpoints' shared param heart). Pure: no DB, no router, `now` injected.
- *
- * Covers: resolveReportRange (from/to parse → half-open UTC range, inclusive `to`,
- * partial/invalid → 400) and resolveReportWindow (default-to-month back-compat +
- * range branch + month↔range discriminator).
- */
 import { describe, it, expect } from 'vitest'
 import {
   resolveReportRange,
@@ -13,7 +5,6 @@ import {
   resolveReportMonth,
 } from '../../../../server/reporting/params'
 
-/** Run `fn`, returning the thrown error's `statusCode` (or `undefined` if it did not throw). */
 function statusOf(fn: () => unknown): number | undefined {
   try {
     fn()
@@ -35,7 +26,6 @@ describe('resolveReportRange', () => {
     expect(r!.from).toBe('2026-07-05')
     expect(r!.to).toBe('2026-07-20')
     expect(r!.startIso).toBe('2026-07-05T00:00:00.000Z')
-    // inclusive 20th → exclusive end is the 21st at 00:00Z
     expect(r!.endIso).toBe('2026-07-21T00:00:00.000Z')
   })
 
@@ -67,9 +57,7 @@ describe('resolveReportRange', () => {
   })
 
   it('a span beyond the max (MAX_RANGE_DAYS) is a 400, but the cap itself is allowed', () => {
-    // A pathological range (full-history scan / unusable heatmap axis) is rejected.
     expect(statusOf(() => resolveReportRange({ from: '2000-01-01', to: '2100-01-01' }))).toBe(400)
-    // Exactly the cap (400 inclusive days from a fixed start) is fine.
     expect(resolveReportRange({ from: '2026-01-01', to: '2027-02-04' })).not.toBeNull()
   })
 })
@@ -94,7 +82,7 @@ describe('resolveReportWindow — default-to-month back-compat', () => {
     expect(win.startIso).toBe('2026-02-01T00:00:00.000Z')
     expect(win.endIso).toBe('2026-03-01T00:00:00.000Z')
     expect(win.from).toBe('2026-02-01')
-    expect(win.to).toBe('2026-02-28') // inclusive last day of Feb 2026
+    expect(win.to).toBe('2026-02-28')
   })
 })
 

@@ -1,18 +1,7 @@
-/*
- * The placement check's Read directory loop, shared by /admin/placement-check and
- * /admin/org-setup. Passes run until nothing remains, Stop is pressed, the page is
- * left, or a pass reads nobody. Retry runs one pass over the cycle's failed lookups.
- *
- * Progress comes from `refresh()` + `remaining()`, never from summed replies: a pass
- * cut off by a 504 still read people.
- */
 import { onUnmounted, ref } from 'vue'
 import { apiErrorDetail } from './useApiError'
 import type { PlacementPassResponse } from '#shared/placement/placement-check'
 
-// A pass that outlived the gateway (504, or a dropped connection) keeps running on the
-// server and holds the worker, so the next request gets 409 worker-already-running.
-// Both mean "wait for it", not "failed".
 export const STILL_RUNNING_WAIT_MS = 15_000
 const STILL_RUNNING_MAX_WAITS = 8
 
@@ -26,9 +15,7 @@ export function usePlacementRead(opts: { refresh: () => Promise<void>; remaining
   const busy = ref<'pass' | 'retry' | null>(null)
   const error = ref<string | null>(null)
   const stopRequested = ref(false)
-  /** `remaining` when the current read run started; null for a retry or before any run. */
   const runStartRemaining = ref<number | null>(null)
-  /** A retry re-reads people already counted as read, so it reports its own result. */
   const retryResult = ref<PlacementPassResponse | null>(null)
 
   onUnmounted(() => (stopRequested.value = true))

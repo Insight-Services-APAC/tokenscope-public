@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * drizzle/migrate.ts runs on every replica at boot. Two replicas booting
- * together must not both apply the same migration (the loser used to abort its
- * boot on a duplicate), and a migration whose DDL queues behind a long query on
- * the serving revision must give up instead of holding an ACCESS EXCLUSIVE
- * request that blocks that revision's traffic.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -14,7 +7,8 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 
 const ROOT = resolve(__dirname, '../../..')
 const DB_NAME = 'tokenscope_migrate_lock'
-const REWRITTEN_VIEW_MIGRATION = '0159_quarantine_conversation_key.sql'
+const REWRITTEN_VIEW_MIGRATION = '0163_bill_region_from_teammate.sql'
+const REWRITTEN_VIEW = 'v_finance_bill_chargeback'
 
 let t: TestDb
 let url = ''
@@ -60,6 +54,12 @@ describe('migrate.ts across replicas', () => {
     const [a, b] = await Promise.all([runMigrate(170_000), runMigrate(170_000)])
     expect(a.code, a.out).toBe(0)
     expect(b.code, b.out).toBe(0)
+    const applying = (out: string) => [...out.matchAll(/^Applying (\S+)\.\.\.$/gm)].map((m) => m[1])
+    const timed = (out: string) =>
+      [...out.matchAll(/^migrate: timing (\{.*\})$/gm)].map((m) => (JSON.parse(m[1]!) as { file: string }).file)
+    expect(timed(a.out)).toEqual(applying(a.out))
+    expect(timed(b.out)).toEqual(applying(b.out))
+    expect(applying(a.out).length + applying(b.out).length).toBeGreaterThan(0)
     const db = postgres(url, { max: 1 })
     try {
       const dupes = await db`SELECT name FROM _drizzle_migrations GROUP BY name HAVING COUNT(*) > 1`
@@ -77,10 +77,8 @@ describe('migrate.ts across replicas', () => {
       await db`DELETE FROM _drizzle_migrations WHERE name = ${REWRITTEN_VIEW_MIGRATION}`
       const reader = await db.reserve()
       try {
-        // A long-running read on the serving revision: holds ACCESS SHARE on the
-        // view that migration rewrites (CREATE OR REPLACE VIEW needs ACCESS EXCLUSIVE).
         await reader`BEGIN`
-        await reader`SELECT 1 FROM v_complete_usage LIMIT 0`
+        await reader.unsafe(`SELECT 1 FROM ${REWRITTEN_VIEW} LIMIT 0`)
         const started = Date.now()
         const run = await runMigrate(90_000)
         expect(run.timedOut, 'migrate hung behind the lock').toBe(false)
@@ -105,7 +103,7 @@ describe('migrate.ts across replicas', () => {
       await db`DELETE FROM _drizzle_migrations WHERE name = ${REWRITTEN_VIEW_MIGRATION}`
       const reader = await db.reserve()
       await reader`BEGIN`
-      await reader`SELECT 1 FROM v_complete_usage LIMIT 0`
+      await reader.unsafe(`SELECT 1 FROM ${REWRITTEN_VIEW} LIMIT 0`)
       const release = setTimeout(() => {
         void reader`ROLLBACK`.finally(() => reader.release())
       }, 8_000)
@@ -113,6 +111,12 @@ describe('migrate.ts across replicas', () => {
       clearTimeout(release)
       expect(run.code, run.out).toBe(0)
       expect(run.out).toMatch(/lock timeout, retry 1\//)
+      const timing = run.out.match(/^migrate: timing (\{.*\})$/m)
+      expect(timing, run.out).not.toBeNull()
+      const line = JSON.parse(timing![1]!) as { file: string; ms: number; lockTimeouts: number }
+      expect(line.file).toBe(REWRITTEN_VIEW_MIGRATION)
+      expect(line.lockTimeouts).toBeGreaterThanOrEqual(1)
+      expect(line.ms).toBeGreaterThanOrEqual(5_000)
       const [row] = await db<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM _drizzle_migrations WHERE name = ${REWRITTEN_VIEW_MIGRATION}`
       expect(row!.n).toBe(1)
     } finally {

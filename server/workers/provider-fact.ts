@@ -191,10 +191,18 @@ export function accumulate(facts: Map<string, FactRow>, f: FactRow, merge: (into
  */
 export const PROVIDER_FACT_UPSERT_BATCH = 1000
 
-export async function upsertProviderUsageFacts(db: Db, facts: readonly FactRow[]): Promise<void> {
+/**
+ * Returns how many rows were actually written: inserted, or changed. A fact
+ * that is already stored as asserted is not rewritten (see the guard on the
+ * statement).
+ *
+ */
+export async function upsertProviderUsageFacts(db: Db, facts: readonly FactRow[]): Promise<number> {
+  let written = 0
   for (let i = 0; i < facts.length; i += PROVIDER_FACT_UPSERT_BATCH) {
-    await upsertChunk(db, facts.slice(i, i + PROVIDER_FACT_UPSERT_BATCH))
+    written += await upsertChunk(db, facts.slice(i, i + PROVIDER_FACT_UPSERT_BATCH))
   }
+  return written
 }
 
 export async function upsertProviderUsageFact(db: Db, f: FactRow): Promise<void> {
@@ -208,7 +216,10 @@ export async function upsertProviderUsageFact(db: Db, f: FactRow): Promise<void>
  */
 const bigintText = (n: number | null): string | null => (n === null ? null : String(n))
 
-async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<void> {
+const PROVIDER_ARCHIVE_FLOOR = sql`COALESCE(
+  (SELECT archived_through FROM provider_usage_archive_state WHERE id = 'singleton'), '-infinity'::date)`
+
+async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<number> {
   const records = JSON.stringify(
     chunk.map((f) => ({
       source: f.source,
@@ -240,8 +251,28 @@ async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<void> {
    * resolved.
    */
   const dims = teammateDimensionSnapshotSql(sql`v.teammate_id`)
-  await db.execute(
+  // why(invariant): the lane lock comes first, in its own statement, so the floor the write reads is the one a finished retirement left (a retirement holds the lane exclusively).
+  const rows = await db.transaction(async (tx) => {
+    await tx.execute(sql`LOCK TABLE provider_usage_fact IN ROW EXCLUSIVE MODE`)
+    return tx.execute<{ n: string }>(
     sql`
+      WITH src AS (
+        SELECT * FROM jsonb_to_recordset(${records}::jsonb) AS r(
+         source text, provider text, provider_org_id uuid, provider_enterprise_id uuid,
+         teammate_id uuid, actor_ref text, date date, tool text, model text, cost_type text,
+         context_window text, cost_usd text, currency text,
+         input_tokens text, output_tokens text, cache_read_tokens text,
+         cache_creation_tokens text, requests text, web_search_requests text)
+      ), v AS (
+       SELECT * FROM src WHERE src.date >= ${PROVIDER_ARCHIVE_FLOOR}
+      ), late AS (
+        INSERT INTO provider_usage_late_arrival (source, date, provider, first_seen_at, last_seen_at, passes)
+       SELECT src.source, src.date, MIN(src.provider), now(), now(), 1
+         FROM src WHERE src.date < ${PROVIDER_ARCHIVE_FLOOR}
+        GROUP BY src.source, src.date
+       ON CONFLICT (source, date) DO UPDATE SET last_seen_at = now(), passes = provider_usage_late_arrival.passes + 1
+       RETURNING 1
+      ), written AS (
       INSERT INTO provider_usage_fact
         (source, provider, provider_org_id, provider_enterprise_id,
          teammate_id, actor_ref, date, tool, model, cost_type, context_window,
@@ -256,12 +287,7 @@ async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<void> {
          v.input_tokens::bigint, v.output_tokens::bigint,
          v.cache_read_tokens::bigint, v.cache_creation_tokens::bigint, v.requests::bigint,
          v.web_search_requests::bigint
-      FROM jsonb_to_recordset(${records}::jsonb) AS v(
-         source text, provider text, provider_org_id uuid, provider_enterprise_id uuid,
-         teammate_id uuid, actor_ref text, date date, tool text, model text, cost_type text,
-         context_window text, cost_usd text, currency text,
-         input_tokens text, output_tokens text, cache_read_tokens text,
-         cache_creation_tokens text, requests text, web_search_requests text)
+      FROM v
       ON CONFLICT (source, COALESCE(teammate_id::text, 'actor:' || lower(actor_ref)),
                    date, tool, COALESCE(model, ''), COALESCE(cost_type, ''), COALESCE(context_window, ''))
       DO UPDATE SET
@@ -278,6 +304,32 @@ async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<void> {
         provider_enterprise_id = EXCLUDED.provider_enterprise_id,
         actor_ref = EXCLUDED.actor_ref,
         pulled_at = now()
+      /*
+       * ONLY WHEN SOMETHING CHANGED (issue 672, rule P4). A re-pull re-asserts
+       * every fact in its window; nearly all of them are what is already
+       * stored. Rewriting them stamped a fresh pulled_at on every row of every
+       * day in the window, and pulled_at is what tells the usage rollup a day
+       * needs rebuilding: an unchanged re-pull made the rollup rebuild the whole
+       * window for everyone. With this guard an unchanged fact is not written,
+       * keeps its pulled_at, and dirties nothing.
+       *
+       * The prune can therefore no longer be "rows whose pulled_at predates this
+       * run" (an unchanged row's does). It is "rows this run did not assert":
+       * pruneUnassertedProviderFacts, from the facts themselves.
+       */
+      WHERE (provider_usage_fact.cost_usd, provider_usage_fact.currency,
+             provider_usage_fact.input_tokens, provider_usage_fact.output_tokens,
+             provider_usage_fact.cache_read_tokens, provider_usage_fact.cache_creation_tokens,
+             provider_usage_fact.requests, provider_usage_fact.web_search_requests,
+             provider_usage_fact.provider, provider_usage_fact.provider_org_id,
+             provider_usage_fact.provider_enterprise_id, provider_usage_fact.actor_ref)
+        IS DISTINCT FROM
+            (EXCLUDED.cost_usd, EXCLUDED.currency,
+             EXCLUDED.input_tokens, EXCLUDED.output_tokens,
+             EXCLUDED.cache_read_tokens, EXCLUDED.cache_creation_tokens,
+             EXCLUDED.requests, EXCLUDED.web_search_requests,
+             EXCLUDED.provider, EXCLUDED.provider_org_id,
+             EXCLUDED.provider_enterprise_id, EXCLUDED.actor_ref)
       /*
        * raw_batch_id and data_refreshed_at are absent from BOTH lists on
        * purpose. Neither arm's source (actual_spend.raw_payload /
@@ -299,6 +351,76 @@ async function upsertChunk(db: Db, chunk: readonly FactRow[]): Promise<void> {
        * actor RESOLVES the key changes, which makes that a fresh INSERT — the
        * first stamp of homing, not a refresh of it.
        */
+      RETURNING 1
+      )
+      SELECT (SELECT COUNT(*) FROM written)::text AS n
     `,
-  )
+    )
+  })
+  return Number([...rows][0]?.n ?? 0)
+}
+
+/**
+ * Delete the facts of one source and window that this run did not assert: what
+ * the provider revised away. Returns the people and days that lost a row, for
+ * the caller to tell the rollup and the reconciliation (a deleted row leaves no
+ * write instant behind for either to notice).
+ *
+ * `facts` is EVERYTHING the run asserted for the source and window, written or
+ * not. The comparison is the grain key itself, member by member, as the unique
+ * index spells it, and the identity is computed in SQL from the same two
+ * fields the index uses, so the two cannot disagree about case.
+ *
+ * DAY BY DAY: one statement per day of the window, each given only that day's
+ * keys. The keys of a whole window for a large estate are millions; a day's are
+ * tens of thousands. A day the run asserted nothing for is emptied.
+ */
+export async function pruneUnassertedProviderFacts(
+  db: Db,
+  scope: { source: string; days: readonly string[] },
+  facts: readonly FactRow[],
+): Promise<{ teammateId: string | null; date: string; tool: string }[]> {
+  const byDay = new Map<string, FactRow[]>()
+  for (const f of facts) {
+    const day = byDay.get(f.date)
+    if (day) day.push(f)
+    else byDay.set(f.date, [f])
+  }
+  const removed: { teammateId: string | null; date: string; tool: string }[] = []
+  const [floorRow] = [
+    ...(await db.execute<{ floor: string | null }>(sql`
+      SELECT archived_through::text AS floor FROM provider_usage_archive_state WHERE id = 'singleton'`)),
+  ]
+  const floor = floorRow?.floor ?? null
+  for (const day of scope.days) {
+    if (floor !== null && day < floor) continue
+    const asserted = JSON.stringify(
+      (byDay.get(day) ?? []).map((f) => ({
+        teammate_id: f.teammateId,
+        actor_ref: f.actorRef,
+        tool: f.tool,
+        model: f.model,
+        cost_type: f.costType,
+        context_window: f.contextWindow,
+      })),
+    )
+    const rows = await db.execute<{ teammate_id: string | null; date: string; tool: string }>(sql`
+      DELETE FROM provider_usage_fact f
+       WHERE f.source = ${scope.source}
+         AND f.date = ${day}::date
+         AND NOT EXISTS (
+           SELECT 1
+             FROM jsonb_to_recordset(${asserted}::jsonb) AS a(
+               teammate_id uuid, actor_ref text, tool text, model text, cost_type text, context_window text)
+            WHERE COALESCE(a.teammate_id::text, 'actor:' || lower(a.actor_ref))
+                  = COALESCE(f.teammate_id::text, 'actor:' || lower(f.actor_ref))
+              AND a.tool = f.tool
+              AND COALESCE(a.model, '') = COALESCE(f.model, '')
+              AND COALESCE(a.cost_type, '') = COALESCE(f.cost_type, '')
+              AND COALESCE(a.context_window, '') = COALESCE(f.context_window, '')
+         )
+      RETURNING f.teammate_id::text AS teammate_id, f.date::text AS date, f.tool AS tool`)
+    for (const r of rows) removed.push({ teammateId: r.teammate_id, date: r.date, tool: r.tool })
+  }
+  return removed
 }

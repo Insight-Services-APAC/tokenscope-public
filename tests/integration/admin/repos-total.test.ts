@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/repos — `total` must be a real COUNT(*) over the
- * region's mappings, not the page size (API-8: with >limit mappings the
- * UI saw total=limit and never paged). Handler-level against
- * testcontainers Postgres (lifecycle-policy.test.ts harness pattern).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -105,7 +99,7 @@ describe('admin/repos total (API-8)', () => {
       offset: number
     }
     expect(res.repos.length).toBe(2)
-    expect(res.total).toBe(3) // was 2 (the page size) before the fix
+    expect(res.total).toBe(3)
   })
 
   it('pages past the first page and total stays the full count', async () => {

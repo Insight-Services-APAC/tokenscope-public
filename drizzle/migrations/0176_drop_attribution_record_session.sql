@@ -1,0 +1,36 @@
+-- 0176: drop attribution_record_session, the (instance_id) index on
+-- attribution_record (#626).
+--
+-- 0173/0174 added attribution_record_instance_ts (instance_id, ts_event)
+-- INCLUDE (cost_usd). It leads with the same column, so every read or
+-- foreign-key check on instance_id alone uses it instead (the readers are
+-- listed on #626, most of them served better). The old index only costs a
+-- write on every insert, and its space. PO agreed on #626 after its insert
+-- reading on dev (13 Nov).
+--
+-- Why not concurrently: DROP INDEX CONCURRENTLY refuses an index on a
+-- partitioned table, and an attached partition index cannot be dropped on its
+-- own. So this is a plain DROP INDEX on the parent, which removes the
+-- partition indexes with it.
+--
+-- LOCK WINDOW: the drop takes ACCESS EXCLUSIVE on attribution_record, then on
+-- each partition in turn, and keeps every lock it has until it commits. The
+-- change itself is a catalog update and a file removal (milliseconds). While it
+-- waits for a running read or write to finish, new reads and writes of the
+-- tables it already holds queue behind it. lock_timeout (500 ms) bounds EACH of
+-- those waits, not the whole drop: a partition that is busy can add up to
+-- 500 ms. In practice only the current month's partition takes writes, so most
+-- partitions lock at once. On a lock timeout the transaction rolls back,
+-- releasing everything, and the runner retries (6 attempts with a growing
+-- back-off, drizzle/migrate.ts).
+--
+-- IF EVERY ATTEMPT TIMES OUT: this transaction rolls back and nothing is left
+-- half done (the index is still there, whole, and 0176 is not recorded as
+-- applied). The booting container stops (entrypoint.sh); on Container Apps the
+-- revision already serving keeps serving, and the next start tries again. A
+-- busy self-hosted database is no worse off than before the upgrade: it keeps
+-- the old index until a start gets the lock. IF EXISTS makes a re-run after a
+-- partial manual fix harmless.
+SET LOCAL lock_timeout = '500ms';
+
+DROP INDEX IF EXISTS attribution_record_session;

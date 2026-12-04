@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * placeTeammateIfStillSelected — the re-enrichment worker's compare-and-set
- * placement (scaling plan Phase 1 item 3). The worker selects a candidate, then
- * awaits Graph; everything the selection relied on can change in that window.
- * Each refusal case below is a fact changed AFTER selection; the write must see
- * it and write nothing. The success case must land placement, provenance and the
- * audit row together or not at all.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { makePlacementStore } from '../../../server/reconciliation/placement-store'
@@ -59,7 +51,6 @@ async function auditRowsFor(id: string) {
 }
 
 async function signIn(teammateId: string): Promise<void> {
-  // A live emit instance — the teammate is no longer rehome-safe.
   await t.client`INSERT INTO instance_attestation
       (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
     SELECT gen_random_uuid(), 'oid-live', t.id, 'claude-code', t.region_id, t.org_unit_id, 'h-test', 'TEST'
@@ -182,8 +173,6 @@ describe('placeTeammateIfStillSelected — a derived unit target', () => {
     const holding = await store.unplacedOrgUnitIdForRegion(emeaId)
     const target = await mkUnit(emeaId)
     const tm = await mkBill(holding)
-    // A deferred constraint trigger fires at COMMIT, after the audit insert: the
-    // audit row must roll back with the move, not survive it.
     await t.client.unsafe(`
       CREATE FUNCTION cas_test_fail_commit() RETURNS trigger AS $$
       BEGIN
@@ -305,8 +294,6 @@ describe('placeTeammateIfStillSelected — the provenance-only branch (target = 
     const elsewhere = await mkUnit(emeaId)
     const tm = await mkBill(unit)
     await store.setPlacementProvenance(tm, { via: 'manager-chain', ownerOid: 'owner-old' })
-    // Two manual placements during the await, each stripping provenance as
-    // place-teammate.ts does. The unit ends where it was selected.
     for (const to of [elsewhere, unit]) {
       await t.client`UPDATE teammate SET org_unit_id = ${to}::uuid,
           metadata = coalesce(metadata,'{}'::jsonb) - 'placedVia' - 'placedOwnerOid' - 'placedAttribute' - 'placedAt'
@@ -316,7 +303,7 @@ describe('placeTeammateIfStillSelected — the provenance-only branch (target = 
     expect(await store.placeTeammateIfStillSelected(restamp(tm, unit))).toBe('refused')
     const s = await stateOf(tm)
     expect(s.org_unit_id).toBe(unit)
-    expect(s.via).toBeNull() // the admin's assertion is not re-marked as derived
+    expect(s.via).toBeNull()
     expect(await auditRowsFor(tm)).toHaveLength(0)
   })
 
@@ -337,7 +324,6 @@ describe('placeTeammateIfStillSelected — the provenance-only branch (target = 
     const adminChoice = await mkUnit(emeaId)
     const tm = await mkBill(unit)
     await store.setPlacementProvenance(tm, { via: 'manager-chain', ownerOid: 'owner-old' })
-    // What place-teammate.ts does: move, and strip the provenance.
     await t.client`UPDATE teammate SET org_unit_id = ${adminChoice}::uuid,
         metadata = coalesce(metadata,'{}'::jsonb) - 'placedVia' - 'placedOwnerOid' - 'placedAttribute' - 'placedAt'
       WHERE id = ${tm}::uuid`

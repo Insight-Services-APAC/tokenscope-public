@@ -43,6 +43,8 @@ bucket — not static quotas.
 - **[Data Model](Data-Model.md)** — the as-built Postgres schema, by domain.
 - **[Reporting](Reporting.md)** — showback vs chargeback, the three axes (provenance, billing status, lane), the per-metered-lane §A ≥ §B invariant, and the contract every report is built against.
 - **[API Reference](API-Reference.md)** — the `/api/v1` endpoints clients and operators use, their auth gates and purpose.
+- **[Project Cost Feed](Project-Cost-Feed.md)**: the read-only interface a timesheet or project system pulls AI cost per project from, and how an admin creates its system identity.
+- **[Agent Run Cost](Agent-Run-Cost.md)**: optional: what Foundry agents cost to run, per project, read from a daily Azure Cost Management export.
 - **[Background Workers](Background-Workers.md)** — the external-cron scheduler + the 33 workers.
 - **[Claude Code Client](Claude-Code-Client.md)** — the plugin, provisioning flow, and the OTel telemetry contract.
 - **[Copilot CLI Client](Copilot-CLI-Client.md)** — the GitHub Copilot plugin, its usage extension, and the Copilot spend model.

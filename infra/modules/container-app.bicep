@@ -141,6 +141,35 @@ param hasGithubAppKeyPartnerDemo bool = false
 @description('Whether the ops-alert-ntfy-url KV secret exists (the operator push channel, read as NUXT_OPS_ALERT_NTFY_URL). Default false = no KV ref emitted (ACA rejects a ref to a missing secret); alerting disabled.')
 param hasOpsAlertNtfyUrl bool = false
 
+// ── Alert email (issue 693) ──
+@description('Alert email route (NUXT_MAIL_ROUTE): \'acs\', \'smtp\' or empty (no email).')
+param mailRoute string = ''
+@description('Communication Services endpoint (NUXT_MAIL_ACS_ENDPOINT).')
+param mailAcsEndpoint string = ''
+@description('Sender address (NUXT_MAIL_FROM_ADDRESS).')
+param mailFromAddress string = ''
+@description('Sender display name (NUXT_MAIL_FROM_NAME, mailRoute smtp); empty = the app default TokenScope.')
+param mailFromName string = ''
+@description('SMTP relay host (NUXT_MAIL_SMTP_HOST, mailRoute smtp).')
+param mailSmtpHost string = ''
+@description('SMTP relay port (NUXT_MAIL_SMTP_PORT): 587 for STARTTLS, 465 for implicit TLS; empty = 587.')
+param mailSmtpPort string = ''
+@description('SMTP relay user name (NUXT_MAIL_SMTP_USERNAME, mailRoute smtp).')
+param mailSmtpUsername string = ''
+@description('UTC hour summaries go out at (NUXT_MAIL_SUMMARY_HOUR_UTC); empty = the app default 21.')
+param mailSummaryHourUtc string = ''
+@description('Weekly summary day (NUXT_MAIL_WEEKLY_DAY); empty = the app default sunday.')
+param mailWeeklyDay string = ''
+// ── Agent run cost (optional) ──
+@description('Blob container holding the Cost Management export (NUXT_AGENT_COST_EXPORT_CONTAINER_URL): https://<account>.blob.core.windows.net/<container>. Empty = agent run cost is off: no setting is set and the app makes no call.')
+param agentCostExportContainerUrl string = ''
+@description('The directory inside the container holding one or more exports (NUXT_AGENT_COST_EXPORT_PATH).')
+param agentCostExportPath string = ''
+@description('Resource id of the secret-writer user-assigned identity (issue 737). Empty = none attached (no deployRbac): Admin then shows the mail secrets as set at deploy only.')
+param writerIdentityId string = ''
+@description('Client id of the secret-writer identity (NUXT_SECRET_WRITER_CLIENT_ID). Empty = none.')
+param writerClientId string = ''
+
 // ── RLS enforcement: the non-owner app role ──
 // FOUR FLAGS, FOUR SEPARATE DECISIONS, ALL DEFAULT FALSE (a fifth,
 // rotateAppDbPassword, is a rare deliberate act — see below). They are not one
@@ -221,6 +250,14 @@ param gitCommitSha string = ''
 
 @description('Anthropic analytics API base URL (NUXT_ANTHROPIC_API_ENDPOINT). Empty = reconciliation + analytics-poller no-op. Set to https://api.anthropic.com on envs with a reconciled Anthropic org. Non-secret config.')
 param anthropicApiEndpoint string = ''
+
+@description('Preview features this deployment offers (NUXT_PREVIEW_FEATURES), comma-separated. Empty = none: no admin page or switch exists. Non-secret config.')
+param previewFeatures string = ''
+
+@description('Install default for "Warn when a top-up is more than", in USD (NUXT_TOPUP_WARN_USD). Non-secret config.')
+@minValue(1)
+@maxValue(1000000)
+param topupWarnUsd int = 50000
 
 @description('Tags applied to every resource.')
 param tags object = {}
@@ -466,6 +503,13 @@ var baseEnvVars = [
   // no-op (adapter/poller return early). Real api.anthropic.com where a reconciled
   // Anthropic org exists. Non-secret config.
   { name: 'NUXT_ANTHROPIC_API_ENDPOINT', value: anthropicApiEndpoint }
+  // Preview features the deployment OFFERS (shared/preview-features.ts). Empty =>
+  // none: the Preview features page, its routes and every switch are absent. An
+  // offered preview is still off until a platform admin turns it on. Non-secret.
+  { name: 'NUXT_PREVIEW_FEATURES', value: previewFeatures }
+  // Install default for the top-up warning amount (server/db/topup-warning.ts). A platform admin's
+  // saved value in Admin, Settings wins over it. Non-secret.
+  { name: 'NUXT_TOPUP_WARN_USD', value: string(topupWarnUsd) }
   // Entra directory people-picker (Region Leaders / Add-teammate): 'graph' = real
   // Microsoft Graph (User.Read.All, app-only via the OIDC app reg); unset/other =
   // the 6-person mock roster. ALL deployed envs use real Graph — the mock is for
@@ -653,6 +697,36 @@ var opsAlertEnvVars = hasOpsAlertNtfyUrl ? [
   { name: 'NUXT_OPS_ALERT_NTFY_URL', secretRef: 'ops-alert-ntfy-url' }
 ] : []
 
+// Alert email (issues 693, 723, 737; server/alerts/mail/route.ts). Absent unless mailRoute is set.
+// These are the DEPLOYMENT SEED for the settings an admin can later change in the app. The two
+// secrets (mail-smtp-password, mail-stop-link-secret) are NOT passed here: the app reads them from
+// Key Vault itself (AZURE_CLIENT_ID + AZURE_KEYVAULT_URL above), fresh, so a rotation needs no
+// restart and no Container Apps secret reference (which can lag about 30 minutes).
+// acs: the app's user-assigned identity sends (AZURE_CLIENT_ID above selects it).
+var mailEnvVars = !empty(mailRoute) ? [
+    { name: 'NUXT_MAIL_ROUTE', value: mailRoute }
+    { name: 'NUXT_MAIL_ACS_ENDPOINT', value: mailAcsEndpoint }
+    { name: 'NUXT_MAIL_FROM_ADDRESS', value: mailFromAddress }
+    { name: 'NUXT_MAIL_FROM_NAME', value: mailFromName }
+    { name: 'NUXT_MAIL_SMTP_HOST', value: mailSmtpHost }
+    { name: 'NUXT_MAIL_SMTP_PORT', value: mailSmtpPort }
+    { name: 'NUXT_MAIL_SMTP_USERNAME', value: mailSmtpUsername }
+    { name: 'NUXT_MAIL_SUMMARY_HOUR_UTC', value: mailSummaryHourUtc }
+    { name: 'NUXT_MAIL_WEEKLY_DAY', value: mailWeeklyDay }
+  ] : []
+
+// Agent run cost: the app reads a Cost Management export from a blob container. Web app only; the
+// app's identity (AZURE_CLIENT_ID above) is the reader. The role grant is in main.bicep.
+var agentCostEnvVars = !empty(agentCostExportContainerUrl) ? concat(
+  [{ name: 'NUXT_AGENT_COST_EXPORT_CONTAINER_URL', value: agentCostExportContainerUrl }],
+  !empty(agentCostExportPath) ? [{ name: 'NUXT_AGENT_COST_EXPORT_PATH', value: agentCostExportPath }] : []
+) : []
+
+// The secret-writer identity (issue 737): the app selects it explicitly, and only to write.
+var secretWriterEnvVars = !empty(writerClientId) ? [
+  { name: 'NUXT_SECRET_WRITER_CLIENT_ID', value: writerClientId }
+] : []
+
 var entraEnvVars = hasEntraClientSecret ? [
   { name: 'NUXT_OIDC_PROVIDERS_ENTRA_CLIENT_SECRET', secretRef: 'entra-client-secret' }
 ] : []
@@ -701,9 +775,11 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   tags: tags
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
+    userAssignedIdentities: union({
       '${identityId}': {}
-    }
+    }, !empty(writerIdentityId) ? {
+      '${writerIdentityId}': {}
+    } : {})
   }
   properties: {
     managedEnvironmentId: containerAppEnv.id
@@ -732,7 +808,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             cpu: json(appCpu ?? (environment == 'production' ? '1.0' : '0.5'))
             memory: appMemory ?? (environment == 'production' ? '2Gi' : '1Gi')
           }
-          env: concat(baseEnvVars, anthropicEnvVars, githubPatEnvVars, githubAppKeyEnvVars, appRoleEnvVars, opsAlertEnvVars, entraEnvVars, oidcModuleEnvVars, aiFoundryEnvVars, gitCommitShaEnvVars, telemetryReaderEnvVars)
+          env: concat(baseEnvVars, anthropicEnvVars, githubPatEnvVars, githubAppKeyEnvVars, appRoleEnvVars, opsAlertEnvVars, entraEnvVars, oidcModuleEnvVars, aiFoundryEnvVars, gitCommitShaEnvVars, telemetryReaderEnvVars, mailEnvVars, agentCostEnvVars, secretWriterEnvVars)
           probes: [
             // Startup probe: gives the Nuxt server time to bind and run
             // any first-touch DB / Redis warmups. 5s initial delay +

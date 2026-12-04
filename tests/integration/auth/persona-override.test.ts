@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * Wave-V persona-override triple-gate + JIT teammate + stop-impersonating.
- *
- * The gate is a pure function (server/auth/persona-override.ts) — tested
- * directly. The end-to-end handler invocations exercise the audit-row
- * shape, session impersonator stamps, and the stop-impersonating restore
- * flow against a testcontainers Postgres.
- *
- * Pattern follows tests/integration/inbox/endpoints.test.ts: direct
- * handler invocation against a mocked h3 event, with a real DB. Avoids
- * the cost of booting full Nitro.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -33,14 +21,8 @@ beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
 
-  // Reset getDb()'s module-level cache so it reconnects to our
-  // testcontainer rather than a previously-cached postgres client. The
-  // getDb() module is a singleton; we use vi.resetModules() so the
-  // next import is fresh and respects DATABASE_URL set above.
   vi.resetModules()
 
-  // Seed: APAC region + BU + lena (admin via bootstrap email later) +
-  // priya (developer).
   const [region] = await t.db
     .insert(schema.region)
     .values({ code: 'apac-v', displayName: 'APAC' })
@@ -58,11 +40,6 @@ beforeAll(async () => {
     .returning()
   orgUnitId = bu!.id
 
-  // Personas referenced by DEMO_PERSONAS — the dev-login handler resolves
-  // by email, so they must exist in the test DB. Each persona's role is
-  // pinned to mirror the PERSONAS table in shared/auth/roles.ts so the
-  // stop-impersonating restore (which now reads adminRow.role per
-  // migration 0005) returns the right value.
   for (const seed of [
     { email: 'demo-priya.iyer@example.com', oid: PRIYA_OID, name: 'Priya Iyer', role: 'developer' },
     { email: 'demo-anil.verma@example.com', oid: 'oid-anil-wave-v', name: 'Anil Verma', role: 'manager' },
@@ -89,12 +66,6 @@ beforeAll(async () => {
     if (seed.email === 'demo-priya.iyer@example.com') priyaId = row!.id
   }
 
-  // A regular, NON-demo teammate — the DEMO_PERSONAS target check's
-  // negative case. The dev-login handler can never mint an override
-  // naming this teammate (getPersona() only accepts DEMO_PERSONAS keys),
-  // so a cookie naming it can only exist via a hand-mint (HMAC secret
-  // exfiltration or a future code path bug) — resolvePersonaTarget must
-  // refuse it regardless of which caller reaches it.
   const [nonDemoRow] = await t.db
     .insert(schema.teammate)
     .values({
@@ -114,18 +85,13 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(() => {
-  // Each test owns its env-var matrix — clear between cases so a
-  // previous test's setting doesn't leak through.
   delete process.env.NUXT_OIDC_AUTH_DEV_MODE
   delete process.env.NUXT_ALLOW_PERSONA_OVERRIDE
   delete process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL
-  // R1 F1 (Dev bicep): the gate now reads NUXT_DEPLOY_ENV, not NODE_ENV.
-  // Tests clear it per-case; individual "in production" tests set it.
   delete process.env.NUXT_DEPLOY_ENV
   process.env.NODE_ENV = 'test'
 })
 
-// ── Pure-gate decisions (allowlist) ──────────────────────────────
 describe('evaluatePersonaGate — allowlist decisions', () => {
   it('dev-mode (a), no caller, demo-capable → allowed/dev', () => {
     const v = evaluatePersonaGate(
@@ -143,9 +109,6 @@ describe('evaluatePersonaGate — allowlist decisions', () => {
     expect(v).toEqual({ allowed: true, mode: 'dev' })
   })
 
-  // THE headline security property: the structural floor refuses BEFORE any flag
-  // or caller role — even with devMode AND override AND an admin caller, a
-  // non-demo-capable env (dev/staging/prod/unknown) cannot impersonate.
   it('env NOT demo-capable → refused 404 even with devMode+override+admin (structural floor)', () => {
     const v = evaluatePersonaGate(
       { devMode: true, allowOverride: true, demoCapable: false },
@@ -209,10 +172,6 @@ describe('evaluatePersonaGate — allowlist decisions', () => {
   })
 })
 
-// ── The SECOND enforcement point: tryAuth/resolveSession READS the override cookie
-//    ONLY on a demo-capable env. A valid, correctly-signed cookie is INERT on
-//    dev/staging/production/unknown even with NUXT_ALLOW_PERSONA_OVERRIDE=true. This
-//    guards the exact regression channel the security review flagged. ─────────────
 describe('persona-override cookie READ is env-gated (the cookie-read enforcement point)', () => {
   function overrideEvent() {
     const cookies = new Map<string, string>()
@@ -249,38 +208,22 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
     }
   }
 
-  /** Build an event carrying a VALID override cookie that targets priya. */
   async function eventWithValidOverrideCookie() {
     return eventWithOverrideCookieFor(priyaId)
   }
 
-  /** Build an event carrying a VALID (properly HMAC-signed) override cookie
-   *  naming an ARBITRARY target teammate — used to probe resolvePersonaTarget's
-   *  DEMO_PERSONAS check independent of the cookie's own tamper-detection. */
   async function eventWithOverrideCookieFor(targetTeammateId: string) {
     const ev = overrideEvent()
     const { setPersonaOverrideCookie } = await import('../../../server/utils/persona-override-cookie')
     setPersonaOverrideCookie(ev as unknown as Parameters<typeof setPersonaOverrideCookie>[0], {
       targetTeammateId,
-      issuedAt: '2026-05-25T00:00:00Z',
+      issuedAt: new Date().toISOString(),
       impersonatorOid: LENA_OID,
       impersonatorEmail: 'demo-lena.park@example.com',
     })
     return ev
   }
 
-  /**
-   * Run `fn` with getUserSession (nuxt-oidc-auth's session reader) mocked to
-   * return a fabricated OIDC session carrying `claims` — the ONLY way to
-   * reach `resolveSession`'s "Normal path" (server/utils/auth.ts:155-211)
-   * and therefore `applyPersonaOverride`. Every OTHER integration test in
-   * this repo bypasses OIDC entirely via injectTestSession(), which
-   * pre-populates tryAuth's per-event cache before resolveSession ever
-   * runs — so applyPersonaOverride has no prior test coverage at all.
-   * Restores the project's default stub (tests/helpers/nuxt-oidc-auth-stub.ts,
-   * aliased in vitest.config.ts) afterwards so later tests keep the
-   * "no OIDC session" baseline they're written against.
-   */
   async function withMockedOidcSession<T>(
     claims: { oid: string; email: string; name?: string },
     fn: (authModule: typeof import('../../../server/utils/auth')) => Promise<T>,
@@ -304,7 +247,6 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
   it('demo-capable (local) + dev-mode + override flag → cookie IS honored (the seam still works)', async () => {
     process.env.NUXT_OIDC_AUTH_DEV_MODE = 'true'
     process.env.NUXT_ALLOW_PERSONA_OVERRIDE = 'true'
-    // No NUXT_DEPLOY_ENV + NODE_ENV=test → 'local' → demo-capable.
     const { tryAuth } = await import('../../../server/utils/auth')
     const ev = await eventWithValidOverrideCookie()
     const session = await tryAuth(ev as never)
@@ -324,7 +266,7 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
       try {
         session = (await tryAuth(ev as never)) as { teammateId?: string } | null
       } catch {
-        // No OIDC fallback in the harness → unauthenticated (correct); `session` stays null.
+        // why(security): fail closed, a thrown auth leaves the session unauthenticated.
       }
       expect(session?.teammateId).not.toBe(priyaId)
     },
@@ -341,13 +283,11 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
     try {
       session = (await tryAuth(ev as never)) as { teammateId?: string } | null
     } catch {
-      // Fail-closed: unauthenticated on error; `session` stays null.
+      // why(security): fail closed, a thrown auth leaves the session unauthenticated.
     }
     expect(session?.teammateId).not.toBe(priyaId)
   })
 
-  // ── The "missing DEMO_PERSONAS target check" defect (resolvePersonaTarget
-  //    extraction, server/utils/auth.ts) — assert BOTH callers ────────────
   it('demo-capable (local) + dev-mode + override flag → a hand-minted cookie naming a NON-demo teammate resolves to null (resolveFromOverrideOnly caller)', async () => {
     process.env.NUXT_OIDC_AUTH_DEV_MODE = 'true'
     process.env.NUXT_ALLOW_PERSONA_OVERRIDE = 'true'
@@ -368,10 +308,6 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
 
   it('non-dev-mode (real OIDC) + override flag → a hand-minted cookie naming a NON-demo teammate resolves to null (applyPersonaOverride caller: the impersonator falls back to their own identity, no impersonation stamp)', async () => {
     process.env.NUXT_ALLOW_PERSONA_OVERRIDE = 'true'
-    // NUXT_OIDC_AUTH_DEV_MODE stays unset (beforeEach clears it) → devMode
-    // is false → resolveSession takes the "Normal path" (real OIDC
-    // required), which is what reaches applyPersonaOverride rather than
-    // resolveFromOverrideOnly.
     const session = await withMockedOidcSession(
       { oid: LENA_OID, email: 'demo-lena.park@example.com', name: 'Lena Park' },
       async ({ tryAuth }) => {
@@ -397,10 +333,7 @@ describe('persona-override cookie READ is env-gated (the cookie-read enforcement
   })
 })
 
-// ── End-to-end audit + session shape ──────────────────────────────
 describe('persona override — audit + session impersonator stamp', () => {
-  // We invoke the handler directly. The handler imports getDb() — vi.resetModules()
-  // in beforeAll ensures the next `await import(...)` reads our env vars.
   async function loadHandler() {
     return (
       await import('../../../server/api/v1/auth/dev-login.post')
@@ -409,26 +342,15 @@ describe('persona override — audit + session impersonator stamp', () => {
 
   function makeEvent(initialSession?: Session, body: Record<string, unknown> = { persona: 'developer' }) {
     const cookies = new Map<string, string>()
-    // No Origin / Referer header — checkOriginPolicy treats this as a
-    // CLI / server-to-server call (allowed). The pure CSRF logic is
-    // covered by tests/integration/auth/csrf.test.ts; this test focuses
-    // on the gate + audit + session shape.
     const headers: Record<string, string> = { host: 'localhost:3450' }
     const ev = {
       cookies,
       method: 'POST',
       path: '/api/v1/auth/dev-login',
-      // h3 helpers reach into node.req.headers / node.res — copy the
-      // shape used in tests/integration/auth/session.test.ts.
       node: {
         req: {
           method: 'POST',
           url: '/api/v1/auth/dev-login',
-          // h3's readRawBody picks up `body` on the node req when it
-          // looks like a plain Object (line ~401 in h3/dist/index.mjs:
-          // `if (_resolved.constructor === Object) return Buffer.from(
-          // JSON.stringify(_resolved))`. We thread the test body
-          // through that path so the handler's readValidatedBody resolves.
           body,
           get headers() {
             const cookieHeader = Array.from(cookies.entries())
@@ -490,7 +412,6 @@ describe('persona override — audit + session impersonator stamp', () => {
   }
 
   beforeEach(() => {
-    // Wipe audit rows between cases — assertions count rows by event_type.
     return t.db.execute(sql`TRUNCATE TABLE audit_event RESTART IDENTITY CASCADE`)
   })
 
@@ -558,14 +479,13 @@ describe('persona override — audit + session impersonator stamp', () => {
     const handler = await loadHandler()
     const MARA_OID = 'oid-mara-wave-v'
     const financeSession: Session = {
-      teammateId: '', // resolved below
+      teammateId: '',
       email: 'demo-mara.holloway@example.com',
       displayName: 'Mara Holloway',
       role: 'platform-admin',
       regionId,
       orgPath: 'apac.svc',
     }
-    // Look up Mara's teammate id.
     const maraRows = await t.client<{ id: string }[]>`
       SELECT id::text AS id FROM teammate WHERE entra_oid = ${MARA_OID}
     `
@@ -575,13 +495,6 @@ describe('persona override — audit + session impersonator stamp', () => {
     const result = (await handler(ev as never)) as { authenticated: boolean; role: string }
     expect(result).toMatchObject({ authenticated: true, role: 'developer' })
 
-    // The sidecar override cookie now carries the platform-admin admin's
-    // impersonator stamp. R1 F6 (real-admin role inferred, not hardcoded
-    // 'admin') is now enforced at the OIDC layer — when stop-impersonating
-    // clears the sidecar, tryAuth() falls back to the OIDC identity, and
-    // tryAuth resolves the admin's actual role from the teammate row.
-    // We verify (a) the audit row carries the platform-admin stamp, and
-    // (b) the sidecar cookie was cleared (Set-Cookie Max-Age=0).
     const {
       readPersonaOverrideCookie,
     } = await import('../../../server/utils/persona-override-cookie')
@@ -593,8 +506,6 @@ describe('persona override — audit + session impersonator stamp', () => {
     const { default: stopHandler } = await import(
       '../../../server/api/v1/auth/stop-impersonating.post'
     )
-    // Reconstruct event for the stop call carrying the just-minted
-    // impersonation session so tryAuth() picks it up via context.
     const stopEv = makeEvent(
       {
         teammateId: priyaId,
@@ -616,7 +527,6 @@ describe('persona override — audit + session impersonator stamp', () => {
     `
     expect(auditEnd.length).toBe(1)
     expect(auditEnd[0]!.payload.actualEmail).toBe('demo-mara.holloway@example.com')
-    // Sidecar cookie cleared (Max-Age=0 captured by the mock setHeader).
     expect(stopEv.cookies.has('ts_persona_override')).toBe(false)
   })
 
@@ -645,7 +555,6 @@ describe('persona override — audit + session impersonator stamp', () => {
   })
 
   it('override flag off, admin caller → /dev-login refused 404', async () => {
-    // NUXT_ALLOW_PERSONA_OVERRIDE unset (= false equivalent)
     const handler = await loadHandler()
     const adminSession: Session = {
       teammateId: lenaId,
@@ -660,7 +569,6 @@ describe('persona override — audit + session impersonator stamp', () => {
     await expect(handler(ev as never)).rejects.toMatchObject({ statusCode: 404 })
   })
 
-  // ── Allowlist floor at the handler: a DEPLOYED env refuses regardless of flags ──
   it('deployed env (NUXT_DEPLOY_ENV=dev) + override flag ON + admin caller → refused 404 (structural floor)', async () => {
     process.env.NUXT_DEPLOY_ENV = 'dev'
     process.env.NUXT_ALLOW_PERSONA_OVERRIDE = 'true'
@@ -703,7 +611,6 @@ describe('persona override — audit + session impersonator stamp', () => {
   })
 })
 
-// ── stop-impersonating ────────────────────────────────────────────
 describe('POST /api/v1/auth/stop-impersonating', () => {
   async function loadStopHandler() {
     return (
@@ -800,7 +707,6 @@ describe('POST /api/v1/auth/stop-impersonating', () => {
       issuedAt: '2026-05-25T00:00:00Z',
     }
     const ev = makeEvent(impersonatingSession)
-    // Seed the override sidecar so the handler has something to clear.
     const {
       setPersonaOverrideCookie,
       readPersonaOverrideCookie,
@@ -818,15 +724,12 @@ describe('POST /api/v1/auth/stop-impersonating', () => {
     expect(result.ok).toBe(true)
     expect(result.landing).toBe('/admin')
 
-    // Audit row records the stop event with the real admin's identity.
     const rows = await t.client<{ event_type: string; payload: { actualEmail?: string } }[]>`
       SELECT event_type, payload FROM audit_event WHERE event_type = 'persona-impersonation-end'
     `
     expect(rows.length).toBe(1)
     expect(rows[0]!.payload.actualEmail).toBe('demo-lena.park@example.com')
 
-    // Sidecar cookie cleared — Option C: tryAuth() falls back to the OIDC
-    // identity on the next request, which IS the real admin.
     expect(
       readPersonaOverrideCookie(
         ev as unknown as Parameters<typeof readPersonaOverrideCookie>[0],
@@ -855,7 +758,6 @@ describe('POST /api/v1/auth/stop-impersonating', () => {
   })
 })
 
-// ── JIT teammate creator ──────────────────────────────────────────
 describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
   beforeEach(async () => {
     delete process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL
@@ -890,9 +792,6 @@ describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
     `
     expect(auditRows.length).toBe(1)
     expect(auditRows[0]!.payload.bootstrapMatch).toBe(false)
-    // Note: we leave the JIT'd teammate row in place. Each JIT test
-    // uses a unique entra_oid, so we avoid the audit_event → teammate
-    // FK constraint that would block a cleanup DELETE.
   })
 
   it('JIT-creates with `platform-admin` role when email matches NUXT_BOOTSTRAP_ADMIN_EMAIL', async () => {
@@ -900,9 +799,9 @@ describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
     const { resolveOrCreateTeammate } = await import('../../../server/auth/jit-teammate')
     const result = await resolveOrCreateTeammate(t.db, {
       oid: 'oid-bootstrap-wave-v',
-      email: 'bootstrap.admin@example.com', // case-insensitive match
+      email: 'bootstrap.admin@example.com',
       name: 'Bootstrap Admin',
-    })
+    }, {}, async () => ({ oid: 'oid-bootstrap-wave-v' }) as never)
     expect(result.created).toBe(true)
     expect(result.role).toBe('platform-admin')
 
@@ -939,9 +838,39 @@ describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
         email: 'priv.admin@contoso.onmicrosoft.com',
         upn: 'priv.admin@contoso.onmicrosoft.com',
       }),
-    ).rejects.toMatchObject({ statusCode: 403 }) // never reaches the platform-admin mint
+    ).rejects.toMatchObject({ statusCode: 403 })
     const [n] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM teammate WHERE entra_oid = 'oid-priv-bootstrap'`
     expect(n!.n).toBe('0')
+  })
+
+  it('refuses a first sign-in with no UPN claim when exclusion patterns exist', async () => {
+    await t.client`INSERT INTO directory_exclusion_pattern (pattern) VALUES ('*@contoso.onmicrosoft.com')`
+    const { resolveOrCreateTeammate } = await import('../../../server/auth/jit-teammate')
+    await expect(
+      resolveOrCreateTeammate(t.db, { oid: 'oid-no-upn-pat', email: 'no.upn@example.com' }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      statusMessage: 'Excluded identity',
+      data: { detail: expect.stringContaining('carries no user principal name') },
+    })
+    const [n] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM teammate WHERE entra_oid = 'oid-no-upn-pat'`
+    expect(n!.n).toBe('0')
+    const [audit] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM audit_event WHERE event_type = 'teammate-jit-no-upn'`
+    expect(audit!.n).toBe('1')
+  })
+
+  it('treats a whitespace-only UPN claim as missing when exclusion patterns exist', async () => {
+    await t.client`INSERT INTO directory_exclusion_pattern (pattern) VALUES ('*@contoso.onmicrosoft.com')`
+    const { resolveOrCreateTeammate } = await import('../../../server/auth/jit-teammate')
+    await expect(
+      resolveOrCreateTeammate(t.db, { oid: 'oid-blank-upn', email: 'blank.upn@example.com', upn: '   ' }),
+    ).rejects.toMatchObject({ statusCode: 403 })
+  })
+
+  it('signs a first sign-in with no UPN claim in when no exclusion patterns exist', async () => {
+    const { resolveOrCreateTeammate } = await import('../../../server/auth/jit-teammate')
+    const result = await resolveOrCreateTeammate(t.db, { oid: 'oid-no-upn-nopat', email: 'no.upn2@example.com' })
+    expect(result.created).toBe(true)
   })
 
   it('#121: FAIL-OPEN — with no pattern, an onmicrosoft account still JIT-creates', async () => {
@@ -955,8 +884,6 @@ describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
   })
 
   it('#121: the hot fast-path is NOT gated — an existing teammate whose UPN would match still signs in', async () => {
-    // A legacy privileged row not yet retired by the cleanup worker keeps working
-    // until is_active is flipped; the guard only blocks NEW teammate creation.
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, source)
       VALUES ('oid-legacy-cld', 'legacy-cld@contoso.onmicrosoft.com', 'Legacy', ${regionId}::uuid, ${orgUnitId}::uuid, 'developer', 'directory')`
     await t.client`INSERT INTO directory_exclusion_pattern (pattern) VALUES ('*@contoso.onmicrosoft.com')`
@@ -966,25 +893,15 @@ describe('JIT teammate creator (resolveOrCreateTeammate)', () => {
       email: 'legacy-cld@contoso.onmicrosoft.com',
       upn: 'legacy-cld@contoso.onmicrosoft.com',
     })
-    expect(result.created).toBe(false) // fast-path returned it, no exclusion query
+    expect(result.created).toBe(false)
   })
 })
 
 describe('POST /api/v1/oauth/authorize refuses an assumed identity', () => {
-  // An OAuth consent mints a teammate-bound auth code that a client exchanges
-  // for a durable access/refresh token. Granting one while impersonating would
-  // hand the impersonator a credential that outlives the impersonation and
-  // carries the impersonated teammate's identity. This is a GUARD-RAIL: the
-  // persona override is double-gated ({local, sandbox} + NUXT_ALLOW_PERSONA_
-  // OVERRIDE) and cannot fire on dev, the only environment that authenticates.
-  // These assertions hold the property if that ever changes.
   const REDIRECT_URI = 'http://127.0.0.1:57621/callback'
   let clientId: string
 
   beforeAll(async () => {
-    // Only the APPROVE path needs this (issueAuthCode HMACs the code). The
-    // refusal tests below pass without it — which is itself evidence the guard
-    // short-circuits before any code is minted.
     process.env.NUXT_HMAC_SESSION_KEY = 'persona-guard-hmac-key-padded-well-beyond-32-chars'
     const [row] = await t.db
       .insert(schema.oauthClient)
@@ -1003,15 +920,11 @@ describe('POST /api/v1/oauth/authorize refuses an assumed identity', () => {
     ).default as (event: unknown) => Promise<unknown>
   }
 
-  // No Origin header → assertSameOrigin treats this as a non-browser call and
-  // allows it, so these assertions isolate the impersonation guard. CSRF is
-  // covered by tests/integration/auth/csrf.test.ts.
   function oauthEvent(session: Session) {
     const body = {
       response_type: 'code',
       client_id: clientId,
       redirect_uri: REDIRECT_URI,
-      // A real S256 challenge shape (43-128 chars, base64url charset).
       code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
       code_challenge_method: 'S256',
       scope: 'tokenscope.read',
@@ -1069,12 +982,9 @@ describe('POST /api/v1/oauth/authorize refuses an assumed identity', () => {
     const e = oauthEvent(assumedSession())
     const out = (await handler(e)) as { error: string; error_description: string }
 
-    // 403, not 500 and not a redirect — a refusal the consent page can render.
     expect(e.node.res.statusCode).toBe(403)
     expect(out.error).toBe('access_denied')
     expect(out.error_description).toMatch(/acting as another user/i)
-    // Fail-CLOSED: no redirect was issued, so no code can have leaked to the
-    // client's redirect_uri.
     expect(e.node.res._headers['location']).toBeUndefined()
   })
 
@@ -1091,8 +1001,6 @@ describe('POST /api/v1/oauth/authorize refuses an assumed identity', () => {
     const e = oauthEvent(normalSession())
     await handler(e)
 
-    // 302 to the registered redirect_uri carrying a code — the guard is
-    // specific to assumed identities and does not break the real flow.
     expect(e.node.res.statusCode).toBe(302)
     const loc = e.node.res._headers['location'] as string
     expect(loc).toBeTruthy()

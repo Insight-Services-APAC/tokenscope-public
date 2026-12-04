@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * Intent: ADR-0010 rules 3 & 5 (mig 0073) + reporting-consolidation Wave 0 (mig 0081).
- *
- * SHOWBACK shows ALL genuine cost (incl. NFR/exempt); CHARGEBACK excludes it. TWO exclusions
- * apply to v_finance_bill_chargeback now:
- *   1. chargeback_exempt rows (the per-row flag) — the single place exempt cost is excluded.
- *   2. tool='copilot-cli' rows (Wave 0 / canonical §B) — the per-seat Copilot showback rows are
- *      display-only; the Copilot CHARGEBACK is POOLED and lives in copilot_pool_bill, so NO
- *      copilot actual_spend row is a chargeback figure. v_finance_bill_showback keeps them.
- *
- * If a future change re-hides exempt cost from showback, leaks exempt cost into chargeback, or
- * lets a per-seat copilot row back into the chargeback lane, THIS test fails.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -81,25 +68,25 @@ describe('ADR-0010 showback vs chargeback split', () => {
     const tm = await mkTeammate('chargeable')
     await bill(tm, '39.00', { source: 'copilot-seat:acme', exempt: false })
     const l = await lanes(tm)
-    expect(l.showback).toBe(39) // showback (display) keeps the per-seat row
-    expect(l.chargeback).toBe(0) // Wave 0: copilot-cli is NOT a chargeback operand
+    expect(l.showback).toBe(39)
+    expect(l.chargeback).toBe(0)
   })
 
   it('an EXEMPT copilot row appears in showback but is EXCLUDED from chargeback (doubly, now)', async () => {
     const tm = await mkTeammate('exempt')
     await bill(tm, '39.00', { source: 'copilot-seat:demo-co', exempt: true })
     const l = await lanes(tm)
-    expect(l.showback).toBe(39) // rule 3: showback shows ALL genuine cost
-    expect(l.chargeback).toBe(0) // excluded (exempt AND copilot-cli)
+    expect(l.showback).toBe(39)
+    expect(l.chargeback).toBe(0)
   })
 
   it('a teammate with copilot in BOTH a billed and an exempt org: showback sees both, chargeback sees none', async () => {
     const tm = await mkTeammate('mixed')
-    await bill(tm, '39.00', { source: 'copilot-seat:acme', exempt: false }) // billed org
-    await bill(tm, '39.00', { source: 'copilot-seat:demo-co', exempt: true }) // exempt org
+    await bill(tm, '39.00', { source: 'copilot-seat:acme', exempt: false })
+    await bill(tm, '39.00', { source: 'copilot-seat:demo-co', exempt: true })
     const l = await lanes(tm)
-    expect(l.showback).toBe(78) // sees both orgs' cost
-    expect(l.chargeback).toBe(0) // copilot per-seat rows never charge (pooled → copilot_pool_bill)
+    expect(l.showback).toBe(78)
+    expect(l.chargeback).toBe(0)
   })
 
   it('Anthropic-style rows (claude-code, exempt=false) are unchanged: both lanes equal', async () => {

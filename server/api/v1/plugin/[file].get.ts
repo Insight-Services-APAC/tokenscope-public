@@ -1,13 +1,3 @@
-/*
- * GET /api/v1/plugin/<tokenscope-<version>-<sha8>.zip> — the plugin archive
- * that marketplace.json pins (docs/design/self-served-marketplace.md).
- *
- * Only the exact name this replica builds is served. During a rollout a
- * marketplace.json from the new image can reach an old replica, and handing
- * it different bytes would fail Claude Code's sha256 check with a confusing
- * error. A 404 is honest, and the name changes with the bytes, so the
- * immutable cache header can never pin stale bytes.
- */
 import { createError, defineEventHandler, getRouterParam, setHeader } from 'h3'
 import { trustedPublicOrigin } from '../../../utils/public-url'
 import { PluginArchiveError, pluginArchiveFor } from '../../../utils/plugin-marketplace'

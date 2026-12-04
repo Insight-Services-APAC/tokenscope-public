@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Session-to-instance reports through the read joiner (#494), and a project tag
- * committed mid-join (#497).
- *
- * #494: a tagged repo's settings carry the whole resource attribute string, so
- * Claude Code CLI and Claude Desktop opening one repo both emit naming whichever
- * install wrote the file last. Each install's SessionStart hook reports its own
- * instance for the session; the joiner books the session's rows to it when it is
- * the same teammate's, and nothing else.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -43,7 +33,6 @@ const PROJ = '9a1e0000-0000-4000-8000-000000005a07'
 const COPILOT = '9a1e0000-0000-4000-8000-000000005a08'
 const PURGED = '9a1e0000-0000-4000-8000-000000005a09'
 
-/** Claude session ids are UUIDs; the report route holds them to that shape. */
 const conv = (n: number) => `9a1e0000-0000-4000-8000-0000000c${String(n).padStart(4, '0')}`
 
 function span(o: { conv: string; runId: string; ts: string; email?: string }): UsageRecord {
@@ -175,13 +164,6 @@ describe('session-to-instance reports (#494)', () => {
     expect(await rowsOf('r12')).toEqual([{ instance_id: CLI, emitted_instance_id: null, project_id: null }])
   })
 
-  /*
-   * THE DEDUP. A resumed session reports late: its early records were booked to
-   * the instance they named, and the next read (the watermark overlap, or a
-   * deep rescan) returns them again, now with a report. Keyed on the booked
-   * instance, the re-read would insert each a second time under the reported
-   * one. The index keys on the emitted instance (mig 0166), so it cannot.
-   */
   it('a report that arrives after some rows were booked never books them twice', async () => {
     const early = span({ conv: conv(5), runId: 'r5-early', ts: '2026-07-03T09:00:00Z' })
     await join(CLI, [early])
@@ -193,8 +175,6 @@ describe('session-to-instance reports (#494)', () => {
     expect(result.attributionRowsWritten).toBe(1)
   })
 
-  // The fill-only enrichment matches the row on the same key as the index: a
-  // row booked as named, re-read after its session reported, is still enriched.
   it('a row booked before its session reported is still enriched on a re-read', async () => {
     const bare = span({ conv: conv(13), runId: 'r13', ts: '2026-07-04T09:00:00Z' })
     await join(CLI, [bare])
@@ -206,8 +186,6 @@ describe('session-to-instance reports (#494)', () => {
   })
 
   it('rows re-pointed away still move the named instance’s watermark', async () => {
-    // Its only rows in this window went to DESKTOP: without the moved-rows
-    // watermark the next read would get none and re-read the whole window.
     await report(conv(6), DESKTOP)
     const rec = span({ conv: conv(6), runId: 'r6', ts: '2026-07-20T09:00:00Z' })
     await join(CLI, [rec])
@@ -217,20 +195,8 @@ describe('session-to-instance reports (#494)', () => {
 })
 
 describe('a project tag committed mid-join (#497)', () => {
-  /*
-   * The tag's transaction is held open after tagSessionTx (lock held, project
-   * set on the session's existing rows, not committed) while the joiner runs.
-   * The joiner has already grouped the new record with the session's project
-   * fallback as it was (none) when it reaches the write and waits on the lock.
-   *   - WITH the fix it re-reads the fallback under the lock, finds the tag,
-   *     rolls the unit back and groups again: the row gets the project.
-   *   - WITHOUT it the row is written untagged after the tag's UPDATE ran, and
-   *     stays untagged.
-   */
   it('the joined rows carry the project the tag set', async () => {
     const c = conv(7)
-    // After every earlier test's events: CLI's watermark is the latest of them
-    // (2026-07-20), and the reader returns nothing older than it.
     await join(CLI, [span({ conv: c, runId: 'r7-first', ts: '2026-07-25T09:00:00Z' })])
     expect(await rowsOf('r7-first')).toHaveLength(1)
 
@@ -249,7 +215,6 @@ describe('a project tag committed mid-join (#497)', () => {
       tagged()
       await released
     })
-    // A refused tag must fail the test, not leave it waiting on tagApplied.
     await Promise.race([tagApplied, tagTx])
 
     const joinDone = join(CLI, [span({ conv: c, runId: 'r7-second', ts: '2026-07-25T09:10:00Z' })])
@@ -267,7 +232,6 @@ describe('a project tag committed mid-join (#497)', () => {
   })
 })
 
-/** Resolves 'blocked' once some backend in this database waits on an advisory lock. */
 async function waitForAdvisoryWaiter(poll: { stop: boolean }): Promise<'blocked' | 'timed-out'> {
   const deadline = Date.now() + 10_000
   while (!poll.stop && Date.now() < deadline) {

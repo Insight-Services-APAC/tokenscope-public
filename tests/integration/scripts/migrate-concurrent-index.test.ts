@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * #619 / #611: the runner's concurrent-index-per-partition migration (0173) and
- * the parent index that attaches its indexes (0174). The index must end valid
- * on every partition and on the parent, a build cut short must be rebuilt
- * rather than kept invalid, and the devices read must be able to use it.
- *
- * The database is migrated by drizzle/migrate.ts itself (not the suite's
- * helper), so _drizzle_migrations is real and a second run applies only what a
- * test un-records.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -43,7 +33,6 @@ function runMigrate(timeoutMs: number): Promise<{ code: number | null; out: stri
   })
 }
 
-/** Every leaf partition, with its _instance_ts index's state (null: no index). */
 async function partitionIndexes() {
   return db<{ part: string; valid: boolean | null; attached: boolean | null }[]>`
     SELECT c.relname AS part,
@@ -105,15 +94,22 @@ describe('attribution_record (instance_id, ts_event) INCLUDE (cost_usd)', () => 
     const reserved = await db.reserve()
     try {
       await reserved`BEGIN`
-      // Empty test tables would otherwise be scanned whatever the indexes. This
-      // shows the index fits the predicates; the plan on real data is checked on dev.
       await reserved`SET LOCAL enable_seqscan = off`
       await reserved`SET LOCAL enable_bitmapscan = off`
-      // On empty tables the (instance_id) index ties with this one on cost (no
-      // statistics say the ts_event range is narrow), so the planner may take
-      // either. Taken away inside this rolled-back transaction, it shows whether
-      // the new index can serve the query by itself.
-      await reserved`DROP INDEX attribution_record_session`
+      const [old] = await reserved<{ n: number }[]>`
+        SELECT COUNT(*)::int AS n FROM pg_class WHERE relname = 'attribution_record_session'`
+      expect(old!.n).toBe(0)
+      // why(perf): on an empty table every index costs the same and the planner may pick any; one person's many devices with real statistics is the shape the devices read must win on
+      await reserved`SET LOCAL session_replication_role = 'replica'`
+      await reserved`
+        INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model,
+           token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+        SELECT ('9a1e0000-0000-4000-8000-' || lpad(d::text, 12, '0'))::uuid, '9a1e0000-0000-4000-8000-00000000f001'::uuid,
+               gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), NULL, 'claude-code', 'claude-sonnet-4-6',
+               'input', 100, 0.01, 'tier-1', 'estimated', now() - (n || ' minutes')::interval, 'conv-' || d
+          FROM generate_series(1, 40) d, generate_series(1, 200) n`
+      await reserved`ANALYZE attribution_record`
       const plan = async (q: string) =>
         (await reserved.unsafe(q)).map((r) => String((r as Record<string, unknown>)['QUERY PLAN'])).join('\n')
       const latest = await plan(`EXPLAIN SELECT MAX(ts_event) FROM attribution_record
@@ -121,8 +117,6 @@ describe('attribution_record (instance_id, ts_event) INCLUDE (cost_usd)', () => 
       expect(latest).toMatch(/using \S+_instance_ts/)
       const spend = await plan(`EXPLAIN SELECT SUM(cost_usd) FROM attribution_record
         WHERE instance_id = '9a1e0000-0000-4000-8000-000000000001' AND ts_event >= date_trunc('month', now())`)
-      // An index-only scan once the visibility map is set; an empty test table
-      // has none, so either scan type on this index is the right plan here.
       expect(spend).toMatch(/using \S+_instance_ts/)
     } finally {
       await reserved`ROLLBACK`.catch(() => undefined)
@@ -136,7 +130,6 @@ describe('attribution_record (instance_id, ts_event) INCLUDE (cost_usd)', () => 
       await holder`SELECT pg_advisory_lock(${RLS_PROVISION_LOCK_CLASS}::int, ${MIGRATE_LOCK_KEY}::int)`
       await db`DELETE FROM _drizzle_migrations WHERE name = ${PARENT_MIGRATION}`
       const run = runMigrate(90_000)
-      // While it waits, no backend sits blocked on that advisory lock.
       await new Promise((r) => setTimeout(r, 3_000))
       const [blocked] = await db<{ n: number }[]>`
         SELECT COUNT(*)::int AS n FROM pg_locks
@@ -157,10 +150,8 @@ describe('attribution_record (instance_id, ts_event) INCLUDE (cost_usd)', () => 
   it('a build cut short is rebuilt concurrently, and 0174 builds any partition index still missing', async () => {
     const rows = await partitionIndexes()
     const victim = rows[0]!.part
-    // Undo both migrations: dropping the parent index drops every attached one.
     await db.unsafe(`DROP INDEX ${PARENT_INDEX}`)
     await db`DELETE FROM _drizzle_migrations WHERE name IN (${PARTS_MIGRATION}, ${PARENT_MIGRATION})`
-    // What a timed-out CREATE INDEX CONCURRENTLY leaves behind: an INVALID index.
     await db.unsafe(`CREATE INDEX "${victim}_instance_ts" ON "${victim}" (instance_id, ts_event) INCLUDE (cost_usd)`)
     await db`
       UPDATE pg_index SET indisvalid = false
@@ -173,9 +164,6 @@ describe('attribution_record (instance_id, ts_event) INCLUDE (cost_usd)', () => 
     expectAllValidAndAttached(await partitionIndexes())
     expect(await parentValid()).toBe(true)
 
-    // 0174 alone. Dropping the parent index drops every partition's too, so
-    // here 0174 builds them all (in its transaction), including one partition
-    // 0173 never saw.
     await db.unsafe(`DROP INDEX ${PARENT_INDEX}`)
     await db`DELETE FROM _drizzle_migrations WHERE name = ${PARENT_MIGRATION}`
     await db.unsafe(`CREATE TABLE attribution_record_2099_01 PARTITION OF attribution_record

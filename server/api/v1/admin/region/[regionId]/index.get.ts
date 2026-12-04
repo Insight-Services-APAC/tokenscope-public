@@ -1,20 +1,10 @@
-/*
- * GET /api/v1/admin/region/{regionId} — Region-scoped admin landing
- * payload. Mirrors the existing /api/v1/admin/region shape but
- * scopes to the requested region. Used by the Epic 13 6-tab admin
- * page.
- *
- * Region access: caller must either be a platform-admin / admin with
- * matching region OR be assigned to the region (RLS enforced
- * downstream). The same-region constraint is enforced here so an
- * APAC admin querying region=EMEA gets a 403, not empty rows.
- */
 import { defineEventHandler, createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { HOLDING_UNIT_TYPE } from '../../../../../../shared/placement/holding-nodes'
+import { listedPersonSql } from '../../../../../db/person-facts'
 
 interface CountRow extends Record<string, unknown> {
   entity: string
@@ -43,20 +33,15 @@ export default defineEventHandler(async (event) => {
     }
 
     const counts = await tx.execute<CountRow>(sql`
-      SELECT 'org_units' AS entity, COUNT(*)::text AS count FROM org_unit WHERE region_id = ${regionId}::uuid
+      SELECT 'org_units' AS entity, COUNT(*)::text AS count FROM org_unit WHERE region_id = ${regionId}::uuid AND retired_at IS NULL
       UNION ALL
-      SELECT 'bus' AS entity, COUNT(*)::text AS count FROM org_unit WHERE region_id = ${regionId}::uuid AND unit_type = 'bu'
+      SELECT 'bus' AS entity, COUNT(*)::text AS count FROM org_unit WHERE region_id = ${regionId}::uuid AND unit_type = 'bu' AND retired_at IS NULL
       UNION ALL
-      SELECT 'teammates' AS entity, COUNT(*)::text AS count FROM teammate WHERE region_id = ${regionId}::uuid AND is_active = TRUE
+      SELECT 'teammates' AS entity, COUNT(*)::text AS count FROM teammate WHERE region_id = ${regionId}::uuid AND is_active = TRUE AND ${listedPersonSql(sql`teammate`)}
       UNION ALL
-      -- C6: teammates still on a HOLDING node — region known, cost centre not, so
-      -- their spend reaches the region and stops there. Keyed on unit_type, not on
-      -- the holding-node CODE, per shared/placement/holding-nodes.ts: a holding
-      -- node is defined by BEING one, and a second holding node under a different
-      -- code must still count.
       SELECT 'teammates_unplaced' AS entity, COUNT(*)::text AS count
         FROM teammate t JOIN org_unit ou ON ou.id = t.org_unit_id
-       WHERE t.region_id = ${regionId}::uuid AND t.is_active = TRUE
+       WHERE t.region_id = ${regionId}::uuid AND t.is_active = TRUE AND ${listedPersonSql(sql`t`)}
          AND ou.unit_type = ${HOLDING_UNIT_TYPE}
       UNION ALL
       SELECT 'projects' AS entity, COUNT(*)::text AS count FROM project WHERE region_id = ${regionId}::uuid
@@ -84,15 +69,8 @@ export default defineEventHandler(async (event) => {
     const counters: Record<string, number> = {}
     for (const r of counts) counters[r.entity] = Number(r.count)
 
-    // Connector status. No finance- or HR-system connector exists, for any
-    // region, so every region reports 'none'. This used to return design-time
-    // pilot defaults (APAC "planned"), which the Connectors tab rendered as if
-    // they were real state. When a connector table exists, read it here.
     const connector: { label: string; status: 'configured' | 'none' } = { label: 'None', status: 'none' }
 
-    // Checklist computed from real counts (API-16 — the repos / admin-roles
-    // rows previously carried fabricated literals; every figure below now
-    // comes from the counts query above).
     const reposMapped = counters.repos_mapped ?? 0
     const adminCount = counters.admins ?? 0
     const totalTeammates = counters.teammates ?? 0
@@ -128,8 +106,6 @@ export default defineEventHandler(async (event) => {
         status: adminCount > 0 ? 'done' : 'todo',
         sub: `${adminCount} admin${adminCount === 1 ? '' : 's'} assigned`,
       },
-      // J4 (mig 0048): the org-setup journey's two relationship steps —
-      // every cost-owning unit gets a P&L owner; every project gets a PM.
       {
         key: 'cou-owners',
         label: 'Assign Business Unit owners',
@@ -141,21 +117,6 @@ export default defineEventHandler(async (event) => {
               : 'todo',
         sub: `${counters.cous_with_owner ?? 0} of ${counters.cous ?? 0} Business Units have an owner`,
       },
-      /*
-       * C6 — the largest attribution defect in the product, stated as a checklist
-       * item because the Cost centres tab shows the count and offers no action
-       * that changes it.
-       *
-       * The three states are about PEOPLE, not about whether the tree exists:
-       *   done        — nobody is on the holding node. Includes a region with no
-       *                 teammates at all: there is nothing to place, which is
-       *                 genuinely done, not "todo".
-       *   in_progress — some placed, some not.
-       *   todo        — every teammate in the region is unplaced. Nothing has
-       *                 started.
-       * The sub-label carries both counts because "290" alone does not say
-       * whether that is most of the region or a handful.
-       */
       {
         key: 'teammates-placed',
         label: 'Place teammates in Business Units',
@@ -184,11 +145,6 @@ export default defineEventHandler(async (event) => {
         sub: `${counters.projects_with_pm ?? 0} of ${counters.projects ?? 0} projects have a PM`,
       },
     ]
-    // Progress is computed as item-count fraction; items are NOT
-    // weighted (adding teammates is harder than confirming admin
-    // roles, but the macro bar reads "% of items done" — a coarser,
-    // honest measure). Per-item weights land in a later slice if
-    // operators ask for a more nuanced bar.
     const doneCount = checklist.filter((c) => c.status === 'done').length
     const inProgress = checklist.filter((c) => c.status === 'in_progress').length
     const todoCount = checklist.filter((c) => c.status === 'todo').length

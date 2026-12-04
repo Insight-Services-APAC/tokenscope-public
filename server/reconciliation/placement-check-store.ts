@@ -1,8 +1,3 @@
-/*
- * Storage for the placement check (docs/design/placement-check/00-spec.md P4):
- * cycles, the per-pass queue, and the evidence rows. The worker writes through the
- * worker lane; the routes read and start cycles on the request lane.
- */
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -14,17 +9,12 @@ import { MAX_CHAIN_HOPS, directoryAttributesOf, type PlacementConfig, type Place
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** People one pass considers at most. */
 export const PLACEMENT_CHECK_PASS_LIMIT = 150
 
-/** Seeded demo teammates (drizzle/seed.ts, DEMO_PERSONAS) carry this email prefix and
- *  exist in no directory. */
 const DEMO_EMAIL_PREFIX = 'demo-'
 
 const FAILED_WALK_ENDS: readonly WalkEnd[] = ['graph-error', 'not-in-directory']
 
-/** Who the check covers: active, real (not a provisional shadow), not demo data.
- *  `t` is the teammate alias. Shared by the queue, `remaining` and the read side. */
 export function placementCheckPopulationSql(t: SQL): SQL {
   return sql`(${t}.is_active AND NOT ${t}.provisional
     AND ${t}.entra_oid NOT LIKE 'provisional:%'
@@ -54,17 +44,6 @@ export async function startPlacementCycle(db: Pick<Db, 'execute'>, startedBy: st
   return { id: r.id, startedAt: r.started_at }
 }
 
-/**
- * Start a system cycle unless one started at or after `since` already exists; null
- * when one does. The check and the insert are one statement under a SHARE ROW
- * EXCLUSIVE table lock, which an admin's plain INSERT (cycle.post.ts) conflicts
- * with: a cycle the admin is committing is waited for and then seen, and an admin
- * starting one while this runs waits for it, so neither side supersedes the other.
- *
- * The `placement-check-started` audit row is written in the same transaction as the
- * cycle (as cycle.post.ts does for an admin's): an audit failure rolls the cycle
- * back, so the next run starts it again rather than leaving one with no record.
- */
 export async function startPlacementCycleIfNoneSince(
   db: Pick<Db, 'transaction'>,
   since: Date,
@@ -96,11 +75,6 @@ export interface PlacementCheckQueueRow {
   email: string
 }
 
-/**
- * The next people to gather, oldest evidence first. Normally: everyone not yet
- * gathered in `cycleId`. With `retryFailed`: only people whose evidence in `cycleId`
- * is a failed lookup.
- */
 export async function selectPlacementCheckQueue(
   db: Pick<Db, 'execute'>,
   opts: { cycleId: string; retryFailed: boolean; limit: number },
@@ -118,12 +92,10 @@ export async function selectPlacementCheckQueue(
   return [...rows].map((r) => ({ id: r.id, entraOid: r.entra_oid, email: r.email }))
 }
 
-/** Evidence alias `pe` failed in `cycleId`: what "Retry failed" re-gathers. */
 function failedInCycleSql(cycleId: string): SQL {
   return sql`(pe.cycle_id = ${cycleId}::uuid AND pe.walk_end IN ${[...FAILED_WALK_ENDS]})`
 }
 
-/** Population members a retry pass would re-gather; 0 when no check has started. */
 export async function countPlacementCheckFailed(db: Pick<Db, 'execute'>, cycleId: string | null): Promise<number> {
   if (!cycleId) return 0
   const rows = await db.execute<{ n: number }>(sql`
@@ -133,7 +105,6 @@ export async function countPlacementCheckFailed(db: Pick<Db, 'execute'>, cycleId
   return Number([...rows][0]?.n ?? 0)
 }
 
-/** Population members with no evidence in `cycleId`; 0 when no check has started. */
 export async function countPlacementCheckRemaining(db: Pick<Db, 'execute'>, cycleId: string | null): Promise<number> {
   if (!cycleId) return 0
   const rows = await db.execute<{ n: number }>(sql`
@@ -160,7 +131,31 @@ export async function upsertPlacementEvidence(
       attributes = EXCLUDED.attributes, chain = EXCLUDED.chain, walk_end = EXCLUDED.walk_end`)
 }
 
-/** The live rules, region leaders and unit owners, as every placement lane loads them. */
+export const PLACEMENT_EVIDENCE_BATCH = 500
+
+export async function upsertPlacementEvidenceBatch(
+  db: Pick<Db, 'execute'>,
+  cycleId: string,
+  rows: readonly { teammateId: string; lookup: 'oid' | 'email'; evidence: PlacementEvidence }[],
+): Promise<void> {
+  if (rows.length === 0) return
+  const payload = rows.map((r) => ({
+    teammate_id: r.teammateId,
+    lookup: r.lookup,
+    attributes: r.evidence.attributes,
+    chain: r.evidence.chain,
+    walk_end: r.evidence.walkEnd,
+  }))
+  await db.execute(sql`
+    INSERT INTO placement_evidence (teammate_id, gathered_at, cycle_id, lookup, attributes, chain, walk_end)
+    SELECT e.teammate_id, clock_timestamp(), ${cycleId}::uuid, e.lookup, e.attributes, e.chain, e.walk_end
+      FROM jsonb_to_recordset(${JSON.stringify(payload)}::jsonb)
+           AS e(teammate_id uuid, lookup text, attributes jsonb, chain jsonb, walk_end text)
+    ON CONFLICT (teammate_id) DO UPDATE SET
+      gathered_at = EXCLUDED.gathered_at, cycle_id = EXCLUDED.cycle_id, lookup = EXCLUDED.lookup,
+      attributes = EXCLUDED.attributes, chain = EXCLUDED.chain, walk_end = EXCLUDED.walk_end`)
+}
+
 export async function loadPlacementConfig(db: Db): Promise<PlacementConfig> {
   const store = makePlacementStore(db)
   const rules = await store.loadDirectoryRegionRules()
@@ -169,8 +164,6 @@ export async function loadPlacementConfig(db: Db): Promise<PlacementConfig> {
   return { rules, leaderMap, unitOwnerMap, maxHops: MAX_CHAIN_HOPS }
 }
 
-/** Stored jsonb back to evidence. Unknown attribute keys are dropped; missing ones
- *  read as null. */
 export function evidenceFromRow(row: { attributes: unknown; chain: unknown; walk_end: string }): PlacementEvidence {
   const attrs = (row.attributes ?? {}) as Record<string, string | null | undefined>
   const base = directoryAttributesOf(null)

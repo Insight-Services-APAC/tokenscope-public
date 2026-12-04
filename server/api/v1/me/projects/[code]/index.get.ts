@@ -1,73 +1,11 @@
-/*
- * GET /api/v1/me/projects/{code} — the project dashboard payload (brief §5,
- * rebuilt by developer-pages W3 D27) in ONE fetch, for PM and project team
- * alike (PO decision: full project transparency for current members; no role
- * asymmetry).
- *
- * Gate: current project_assignment membership (or a cou_owner row), or an admin
- * in scope of the project's region (platform-admin, or that region's admin):
- * budget requests on a project with no PM go to those admins, and the queue
- * they decide from is this page's Manage section. An admin who is not a member
- * sees aggregates only, like a cou-owner. Anyone else is indistinguishable from
- * a missing project (404, the [sid] posture).
- *
- * ── ONE WINDOW FOR EVERY FIGURE (W3 D16/D27, r1-H9) ──────────────────────────
- * The endpoint windows on the REPORT vocabulary — `?month=YYYY-MM` XOR
- * `?from&to`, resolved by `resolveReportWindow` — and EVERY figure follows it:
- * headline, hero deltas, model mix, team table, activity mix, untagged
- * pressure, lane-excluded bucket.
- *
- * ── …AND EXACTLY ONE FIGURE THAT DOES NOT (fix sprint D28) ───────────────────
- * `burn` is a TRAILING 30/90-day block, on the `?window=30|90` parameter
- * `shared/schemas/usage.ts::WindowQuery` already documents and `/usage` already
- * serves. #237 retired it on the argument that "a trailing breakdown beside a
- * month hero was two windows on one page"; the owner restored it (R5), and the
- * restoration is safe for the reason the retirement missed: **two windows on one
- * page is only a defect when one of them is silent.** The card carries the same
- * 30/90 control and the same "rolls with the days — independent of the month
- * presets above" sentence as `/usage`'s Daily spend, so no figure is left
- * without its period. Nothing else moves: the hero, the model mix and the team
- * table all decompose `budget.window_cost_usd` and stay on the page window.
- *
- * A trailing window does not reset on the 1st, which is the whole point of
- * having one beside a month hero — on day 1 a month-to-date burn chart is one
- * column, and this one still reads.
- *
- * THE TRAILING WINDOW IS RESOLVED FROM THE REQUEST CLOCK, never from SQL's
- * `now()`. `requestClock(event)` is the one instant this request may read
- * (F1/D1), so the series, the advisory footer and the axis the browser draws are
- * provably the same days.
- *
- * ── ONE LANE FOR THE WINDOW FIGURES ──────────────────────────────────────────
- * The headline, the team-contribution table, the model mix/series and the
- * activity mix all come from `server/usage/complete-spend.ts` over
- * `v_complete_usage`, with the same window and the same `excludeProvisional`
- * option — so the headline can no longer disagree with the table 400px below
- * it, and neither can disagree with the budget editor "Manage budget →" links
- * to, or with the alert that paged the PM.
- *
- * The only aggregate read left is the velocity flag (the series perf
- * contract); its rollup age rides `page_freshness` so the page's (i) can say
- * that ONE figure ticks on a cron while everything else is live.
- *
- * ── HERO DELTAS (fix 2) ──────────────────────────────────────────────────────
- * Same-elapsed-window MoM, paced on the DATA FRONTIER via `momPaceWindow`
- * (never `now` — the settling-window lesson). Custom ranges and windows under
- * three elapsed days ship a named `empty_reason` instead of a delta — the two
- * reasons the reporting hero already names (`ScopeHero.vue`).
- *
- * ── WHAT THE PROJECT TOTAL CANNOT CARRY ──────────────────────────────────────
- * `lane_coverage.member_ingest_only_usd` is arm-3 spend by this project's
- * MEMBERS (mig 0101: untaggable BY CONSTRUCTION). It is never added to any
- * figure here and is rendered as its own labelled bucket. It is also NOT
- * ADDITIVE across projects — the `member_` prefix is the warning.
- */
 import { createError, defineEventHandler, getRouterParam, getValidatedQuery } from 'h3'
 import { sql as sqlRaw } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../auth/rbac'
 import { isProjectAdmin } from '../../../../../auth/project-authority'
 import { withRequestRls } from '../../../../../db/request-rls'
+import { batchedReads } from '../../../../../db/batched-reads'
+import { timePhase } from '../../../../../observability/request-timing'
 import {
   fetchAdvisorySpend,
   fetchProjectAllocation,
@@ -76,13 +14,21 @@ import {
   requireProjectMembership,
 } from '../../../../../usage/consumption'
 import { fetchUntaggedPressure } from '../../../../../usage/project-detail'
+import { projectAssignedLines } from '../../../../../assignments/read'
+import { peopleGrant } from '../../../../../assignments/http'
+import { resolveProjectOwnGate } from '../../../../../usage/rollup-gate'
 import {
+  ONE_PROJECT_PAGE,
+  type OneProjectReadOptions,
   completeOneProjectSpend,
   completeProjectMemberLaneExclusions,
   completeProjectModelMix,
-  completeProjectModelSeries,
+  completeProjectModelSeriesPair,
+  completeProjectTaggedDays,
   completeProjectSpendByActivity,
+  completeProjectPeople,
   completeProjectSpendByMember,
+  projectAssignedFreshness,
   type SpendWindow,
 } from '../../../../../usage/complete-spend'
 import { aggregateFreshnessMinutes } from '../../../../../usage/freshness'
@@ -94,25 +40,22 @@ import { momPaceWindow, resolveReportWindow } from '../../../../../reporting/par
 import { providerStatesForWindow } from '../../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../../reports/coverage-meta'
 import { MONTH_REGEX } from '../../../../../utils/period'
+import { compareWindows, loadTeamChange } from '../../../../../projects/team-change'
 import { requestClock } from '../../../../../utils/request-clock'
 import { shiftUtcDay } from '../../../../../../shared/reports/clock'
 import { WindowQuery } from '../../../../../../shared/schemas/usage'
 import { parseSpendLens } from '../../../../../../shared/usage/lens'
+import { m365IncompleteNote } from '../../../../../../shared/usage/microsoft-surface'
+import { combinedIncompleteNote } from '../../../../../../shared/agent-cost/incomplete-words'
+import { fetchAgentTotalsForProjects } from '../../../../../agent-cost/project-agent-totals'
+import { agentCostThrough, projectAgentChart } from '../../../../../agent-cost/project-agent-chart'
+import { m365ProjectSessions } from '../../../../../usage/m365-project-sessions'
 import type { MeProjectChargebackResponse } from '../../../../../../shared/reports/project-chargeback'
 import {
   fetchProjectChargebackContributors,
   fetchProjectChargebackSeries,
 } from '../../../../../reporting/project-chargeback'
 
-/** Manager-facing project figures drop unconfirmed identity bindings. */
-const PROJECT_SPEND_OPTS = { excludeProvisional: true } as const
-
-/**
- * The report window vocabulary (D16) — month XOR from/to — PLUS the trailing
- * `?window=30|90` the burn card owns (D28). Merged rather than re-declared:
- * `WindowQuery` is the documented parameter `/usage` already serves, and a
- * second spelling of "30 or 90" is a second contract.
- */
 const ProjectWindowQuery = z
   .object({
     month: z.string().regex(MONTH_REGEX).optional(),
@@ -130,22 +73,16 @@ const ProjectWindowQuery = z
 
 const DAY_MS = 86_400_000
 
-/**
- * What `burn.advisory_cost_usd` is a sum OVER — shipped, not left to be inferred
- * from the fact that it sits under the burn chart.
- *
- * The chart is the §A lane with `excludeProvisional`; the advisory figure is
- * `attribution_aggregate`, which carries no identity dimension at all (so it
- * spans provisional identities), is OTel-only (no arm 2, no arm 3) and applies
- * none of `v_complete_usage` arm 1's exclusions. The two populations CANNOT be
- * made to agree — the dimension the filter would need is not in the table — so
- * the payload names the basis and the footer states it. A figure that quietly
- * counts a wider population than the chart it annotates is the "footer describes
- * a different thing than the picture" defect; naming it is the fix available.
- */
 const ADVISORY_BASIS = 'otel-aggregate-all-identities' as const
 
-/** % change (fraction) vs a prior operand, or null when the prior is 0/absent. */
+// why(invariant): the agent read covers the window's days up to today, never beyond (the server owns the clock via the caller's `today`).
+function agentThroughFor(today: string) {
+  return (endIso: string): string => {
+    const last = new Date(Date.parse(endIso) - 1).toISOString().slice(0, 10)
+    return last < today ? last : today
+  }
+}
+
 function pctDelta(cur: number, prev: number): number | null {
   if (!(prev > 0)) return null
   return Number(((cur - prev) / prev).toFixed(4))
@@ -163,20 +100,12 @@ export default defineEventHandler(async (event) => {
   }
   const query = await getValidatedQuery(event, (d) => ProjectWindowQuery.parse(d))
   const lane = parseSpendLens(query.lane)
-  // The ONE instant this request may read (F1/D1). Pre-seeded by a test — or by
-  // the dev-only clock pin the parity capture uses to shoot a real day 1.
   const clock = requestClock(event)
+  const agentThrough = agentThroughFor(clock.today)
   const now = new Date(clock.now)
   const win = resolveReportWindow(query, { now })
   const window: SpendWindow = { startIso: win.startIso, endIso: win.endIso }
 
-  /*
-   * The burn card's own TRAILING window (D28): `window` settled days ending at
-   * `settledThrough`, plus the still-filling `today` — exactly the axis
-   * `ChartsStackedBars` draws from (`dayAxis`: N settled days back from
-   * `endDay`, then the partial day beyond it). Half-open on the day after
-   * today, so today's rows are included and tomorrow's cannot be.
-   */
   const burnDays = query.window
   const burnFrom = shiftUtcDay(clock.settledThrough, -(burnDays - 1))
   const burnWindow: SpendWindow = {
@@ -184,20 +113,17 @@ export default defineEventHandler(async (event) => {
     endIso: `${shiftUtcDay(clock.today, 1)}T00:00:00.000Z`,
   }
 
-  // How far through the window the clock has got: whole-or-partial days begun,
-  // clamped into the window's own span. Current month → day of month; a past
-  // month → its full length (the projection degenerates to the actual); a
-  // custom range → its elapsed share.
   const spanDays = Math.round((Date.parse(win.endIso) - Date.parse(win.startIso)) / DAY_MS)
   const elapsedDays = Math.max(
     0,
     Math.min(Math.ceil((now.getTime() - Date.parse(win.startIso)) / DAY_MS), spanDays),
   )
 
-  return await withRequestRls(event, async (tx) => {
-    let project = await requireProjectMembership(tx, session.teammateId, codeParsed.data)
+  return await withRequestRls(event, async (rtx) => {
+    const tx = batchedReads(rtx)
+    let project = await timePhase('mp-project', () => requireProjectMembership(tx, session.teammateId, codeParsed.data))
     if (!project) {
-      const asAdmin = await findProjectForAdmin(tx, codeParsed.data)
+      const asAdmin = await timePhase('mp-project-admin', () => findProjectForAdmin(tx, codeParsed.data))
       if (asAdmin && isProjectAdmin(session, asAdmin.region_id)) project = asAdmin
     }
     if (!project) {
@@ -213,39 +139,34 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // J5: the PM's budget entry point — role from the caller's own assignment.
-    // budget_allocation_id is the pool baseline in effect now: the row the
-    // allocation editor changes and splits. A project can also be budgeted by
-    // top-ups alone (the rows fetchProjectAllocation sums for
-    // `budget.allocation_usd` are baseline AND top-up), so when there is no
-    // baseline budget_topup_allocation_id names its latest top-up, which a
-    // top-up can be added from, and Manage says the budget exists instead of
-    // offering to create one (#513). Neither is set: no budget in effect.
-    const viewerRows = await tx.execute<{ role: string }>(sqlRaw`
+    const projectId = project.id
+    const viewerRowsQ = timePhase('mp-viewer', () => tx.execute<{ role: string }>(sqlRaw`
       SELECT role FROM project_assignment
-      WHERE project_id = ${project.id}::uuid
+      WHERE project_id = ${projectId}::uuid
         AND teammate_id = ${session.teammateId}::uuid
         AND effective @> now()
       LIMIT 1
-    `)
-    const viewerRole = [...viewerRows][0]?.role ?? 'member'
-    const poolRows = await tx.execute<{ id: string; kind: string }>(sqlRaw`
+    `))
+    const poolRowsQ = timePhase('mp-pool', () => tx.execute<{ id: string; kind: string }>(sqlRaw`
       SELECT id::text AS id, allocation_kind AS kind FROM allocation
-      WHERE scope_type = 'project' AND scope_id = ${project.id}::uuid
+      WHERE scope_type = 'project' AND scope_id = ${projectId}::uuid
         AND teammate_id IS NULL AND allocation_kind IN ('baseline', 'top-up')
         AND effective @> now()
       ORDER BY (allocation_kind = 'baseline') DESC, lower(effective) DESC, id
       LIMIT 1
-    `)
-    const pool = [...poolRows][0]
-    const viewer = {
-      role: viewerRole,
-      access: project.access,
-      budget_allocation_id: pool?.kind === 'baseline' ? pool.id : null,
-      budget_topup_allocation_id: pool?.kind === 'top-up' ? pool.id : null,
-      // The Manage section (spec §4): the project's current PM, or an admin in
-      // scope. The same two answers the PM routes gate on.
-      can_manage: viewerRole === 'manager' || isProjectAdmin(session, project.region_id),
+    `))
+    const viewerReads = Promise.all([viewerRowsQ, poolRowsQ])
+    const found = project
+    const viewerFrom = ([viewerRows, poolRows]: [Iterable<{ role: string }>, Iterable<{ id: string; kind: string }>]) => {
+      const viewerRole = [...viewerRows][0]?.role ?? 'member'
+      const pool = [...poolRows][0]
+      return {
+        role: viewerRole,
+        access: found.access,
+        budget_allocation_id: pool?.kind === 'baseline' ? pool.id : null,
+        budget_topup_allocation_id: pool?.kind === 'top-up' ? pool.id : null,
+        can_manage: viewerRole === 'manager' || isProjectAdmin(session, found.region_id),
+      }
     }
     const projectBlock = {
       id: project.id,
@@ -264,16 +185,16 @@ export default defineEventHandler(async (event) => {
       days_elapsed: elapsedDays,
       days_in_window: spanDays,
     }
-    // R2 F1: a cou-owner viewer is NOT a member — aggregates only, never the
-    // NAMED per-developer contribution rows.
+    // why(rbac): a cou-owner viewer is not a member: aggregates only, never the named per-developer rows.
     const namedMembersVisible = project.access === 'member'
 
-    // Chargeback lens: bill dollars only, so none of the §A reads below run.
     if (lane === 'chargeback') {
-      const [cb, contributors] = await Promise.all([
-        fetchProjectChargebackSeries(tx, project.id, window),
-        fetchProjectChargebackContributors(tx, project.id, window),
+      const [viewerRead, cb, contributors] = await Promise.all([
+        viewerReads,
+        timePhase('mp-cb-series', () => fetchProjectChargebackSeries(tx, project.id, window)),
+        timePhase('mp-cb-contributors', () => fetchProjectChargebackContributors(tx, project.id, window)),
       ])
+      const viewer = viewerFrom(viewerRead)
       const anthropic = providerStatesForWindow(
         { monthStr: win.monthStr, endIso: win.endIso },
         now,
@@ -303,21 +224,31 @@ export default defineEventHandler(async (event) => {
       return body
     }
 
-    // Spike-threshold dial (mig 0049): resolved for the PROJECT's region
-    // (R1 F2 — subject's region, never the viewer's).
-    const velocityThreshold = await resolveGovernanceSetting(
-      tx,
-      GOV_VELOCITY_SPIKE_THRESHOLD,
-      project.region_id,
+    const velocityThresholdP = timePhase('mp-dial', () =>
+      resolveGovernanceSetting(tx, GOV_VELOCITY_SPIKE_THRESHOLD, project.region_id),
     )
+    const velocityP = velocityThresholdP.then((t) => timePhase('mp-velocity', () => fetchProjectVelocity(tx, projectId, t)))
+    velocityP.catch(() => undefined)
 
+    const ownGate = await timePhase('mp-gate-members', () =>
+      resolveProjectOwnGate(tx, clock.now, project.id, [
+        window.startIso,
+        burnWindow.startIso,
+        ...(win.isMonth && win.monthRange ? [momPaceWindow(win.monthRange, now).startIso] : []),
+      ]),
+    )
+    const page: OneProjectReadOptions = { ...ONE_PROJECT_PAGE, own: ownGate }
+    const seriesPair = timePhase('mp-series', () =>
+      completeProjectModelSeriesPair(tx, project.id, window, burnWindow, page),
+    )
     const [
+      viewerRead,
+      m365Sessions,
       spend,
       allocation,
-      velocity,
       seriesByModel,
       modelMix,
-      members,
+      people,
       activityMix,
       untagged,
       laneExclusions,
@@ -325,121 +256,125 @@ export default defineEventHandler(async (event) => {
       coverage,
       assignedRows,
       burnSeriesByModel,
+      burnTaggedDays,
       burnAdvisory,
+      assignedFreshness,
+      agentTotals,
+      teamChange,
     ] = await Promise.all([
-      completeOneProjectSpend(tx, project.id, window, PROJECT_SPEND_OPTS),
-      fetchProjectAllocation(tx, project.id),
-      fetchProjectVelocity(tx, project.id, velocityThreshold),
-      // Model axis on the §A lane (arms 1+2), windowed to the PAGE window
-      // (r1-H9) — a tagged fill day's models must appear in the mix its
-      // money is in, and the mix must never sit beside a differently-
-      // windowed headline.
-      //
-      // …and on the SAME identity option as the headline (r4-H2). Both of these
-      // DECOMPOSE `budget.window_cost_usd`: the mix is what the panel divides by
-      // its own Σ, and the series is the same money per day. Counting
-      // provisional spend on one side of that identity is the exact
-      // headline-vs-rows mismatch the reports depth just closed, one depth down.
-      completeProjectModelSeries(tx, project.id, window, PROJECT_SPEND_OPTS),
-      completeProjectModelMix(tx, project.id, window, PROJECT_SPEND_OPTS),
-      completeProjectSpendByMember(tx, project.id, window, PROJECT_SPEND_OPTS),
-      completeProjectSpendByActivity(tx, project.id, window, PROJECT_SPEND_OPTS),
-      fetchUntaggedPressure(tx, project.id, window),
-      completeProjectMemberLaneExclusions(tx, project.id, window),
-      // The velocity flag's rollup clock — the ONE cron-fed figure left on
-      // this page; disclosed via the §A pill's (i), not a prose paragraph.
-      aggregateFreshnessMinutes(tx, 'project', project.id),
-      // W0c D11: the reporting COVERAGE operand for the W1 chip row.
-      reportCoverageMeta(tx),
-      // "N of M members emitted" needs M = CURRENT assignments (the team
-      // table's member_count is contributors-in-window, a different set).
-      tx.execute<{ n: string }>(sqlRaw`
+      viewerReads,
+      timePhase('mp-m365-sessions', () => m365ProjectSessions(tx, projectId, window)),
+      timePhase('mp-spend', () => completeOneProjectSpend(tx, project.id, window, page)),
+      timePhase('mp-allocation', () => fetchProjectAllocation(tx, project.id)),
+      seriesPair.then(([page]) => page),
+      timePhase('mp-model-mix', () => completeProjectModelMix(tx, project.id, window, page)),
+      timePhase('mp-people', () => completeProjectPeople(tx, project.id, window, page)),
+      timePhase('mp-activity', () => completeProjectSpendByActivity(tx, project.id, window, page)),
+      timePhase('mp-untagged', () => fetchUntaggedPressure(tx, project.id, window)),
+      timePhase('mp-exclusions', () => completeProjectMemberLaneExclusions(tx, project.id, window)),
+      timePhase('mp-aggregate-fresh', () => aggregateFreshnessMinutes(tx, 'project', project.id)),
+      timePhase('mp-coverage', () => reportCoverageMeta(tx)),
+      timePhase('mp-assigned-count', () => tx.execute<{ n: string }>(sqlRaw`
         SELECT COUNT(DISTINCT pa.teammate_id)::text AS n
         FROM project_assignment pa
         WHERE pa.project_id = ${project.id}::uuid AND pa.effective @> now()
-      `),
-      /*
-       * The burn card's trailing series (D28) — the SAME §A lane and the SAME
-       * identity option as the page-windowed one, so switching 30↔90 changes the
-       * period and nothing else. Read separately from `series_by_model` rather
-       * than sliced from it: a trailing 30 days reaches BACK into the previous
-       * month, which is the whole point, and the page window cannot supply it.
-       */
-      completeProjectModelSeries(tx, project.id, burnWindow, PROJECT_SPEND_OPTS),
-      /*
-       * D27: advisory (telemetry-only) spend over THAT window — the chart's own,
-       * not the page's. `attribution_aggregate` is where the tier-1/tier-2
-       * fidelity split lives; `v_complete_usage` carries no fidelity dimension,
-       * so this is the same source `/usage` discloses from, on explicit bounds.
-       *
-       * SAME WINDOW, DIFFERENT POPULATION — and the payload says so rather than
-       * letting adjacency imply otherwise. The aggregate has no identity axis,
-       * so `PROJECT_SPEND_OPTS` cannot be applied to it; see `ADVISORY_BASIS`.
-       */
-      fetchAdvisorySpend(tx, 'project', project.id, burnWindow),
+      `)),
+      seriesPair.then(([, burn]) => burn),
+      timePhase('mp-tagged-days', () => completeProjectTaggedDays(tx, project.id, burnWindow, page)),
+      timePhase('mp-advisory', () => fetchAdvisorySpend(tx, 'project', project.id, burnWindow)),
+      timePhase('mp-assigned-fresh', () => projectAssignedFreshness(tx, project.id, window)),
+      timePhase('mp-agents', () => fetchAgentTotalsForProjects(tx, [project.id], win.startIso.slice(0, 10), agentThrough(win.endIso), clock.settledThrough)),
+      namedMembersVisible && win.isMonth ? loadTeamChange(tx, project.id, win, clock.settledThrough, page) : Promise.resolve(null),
     ])
-    const windowUsd = spend.costUsd
+    const members = people.members
+    const viewer = viewerFrom(viewerRead)
+    const assignedLinesP = timePhase('mp-assigned-lines', () =>
+      projectAssignedLines(tx, people.assigned, clock.today, () => peopleGrant(event, tx, session)),
+    )
+    assignedLinesP.catch(() => undefined)
+    const agentTotal = agentTotals.get(project.id)
+    const agentChart = agentTotal
+      ? projectAgentChart(agentTotal, { fromDay: win.startIso.slice(0, 10), throughDay: agentThrough(win.endIso), today: clock.today })
+      : null
+    const windowUsd = spend.costUsd + (agentTotal?.costUsd ?? 0)
+    const m365Incomplete = combinedIncompleteNote(m365IncompleteNote(spend.m365?.unpricedMonths), agentTotal?.incomplete ?? [])
     const assignedMembers = Number([...assignedRows][0]?.n ?? 0)
 
-    /*
-     * DOES THE ADVISORY FIGURE ACTUALLY COVER THE BURN WINDOW? (external review r2.)
-     *
-     * `advisory_cost_usd` is `null` when the rollup holds NOTHING for this scope
-     * and window — but a window missing only SOME days came back as a confident
-     * 30-day total, so a partially materialised rollup read exactly like a
-     * complete one. That is the same unknown, one step in.
-     *
-     * The detector is a set difference, not an estimate. `burnSeriesByModel` is
-     * the LEDGER's own days over this same window, and the aggregate's
-     * population is a SUPERSET of it (the ledger read applies
-     * `PROJECT_SPEND_OPTS`; `attribution_aggregate` has no identity axis to
-     * filter on at all). So a day the ledger says carried project spend and the
-     * aggregate holds NO row for cannot be a quiet day — the rollup has not
-     * covered it. Days with no ledger spend are not counted as gaps: absence
-     * there is genuinely ambiguous, and guessing would be the estimate this must
-     * not invent.
-     *
-     * A non-zero count means the client must NOT present the figure as the
-     * window's total.
-     */
     const advisoryUncoveredDays =
       burnAdvisory === null
         ? 0
-        : [...new Set(burnSeriesByModel.map((r) => r.day))].filter(
-            (d) => !burnAdvisory.materialisedDays.has(d),
-          ).length
+        : [...burnTaggedDays].filter((d) => !burnAdvisory.materialisedDays.has(d)).length
 
-    // ── Hero deltas (fix 2): same-elapsed-window MoM on the data frontier ────
     let emptyReason: string | null = null
     let spendPct: number | null = null
     let burnPct: number | null = null
     let activeMembersAbs: number | null = null
     let untaggedPct: number | null = null
-    const frontierMs = members.reduce((a, m) => {
+    const frontierMs = [...members, ...people.assigned].reduce((a, m) => {
       const t = m.lastEvent ? Date.parse(m.lastEvent) : NaN
       return Number.isFinite(t) && t > a ? t : a
     }, 0)
+    // why(invariant): spend, agents, active people and untagged spend all compare on the settled-day window when there is one, each side read over its own window; only without one (no settled day yet) do people and untagged fall back to the month-to-date pace window, whose current side is the page's own read.
+    const readPrevious = (prevWindow: SpendWindow, paceWindow: SpendWindow) =>
+      Promise.all([
+        timePhase('mp-prev-spend', () => completeOneProjectSpend(tx, projectId, prevWindow, page)),
+        timePhase('mp-prev-members', () => completeProjectSpendByMember(tx, projectId, paceWindow, page)),
+        timePhase('mp-prev-untagged', () => fetchUntaggedPressure(tx, projectId, paceWindow)),
+        // why(invariant): the tile shows people's spend plus the agents' run cost, so last month's side adds the agents' run cost the same way; with the source off this runs no statement.
+        timePhase('mp-prev-agents', () => fetchAgentTotalsForProjects(tx, [projectId], prevWindow.startIso.slice(0, 10), agentThrough(prevWindow.endIso), clock.settledThrough)),
+      ])
+    let prevReads: ReturnType<typeof readPrevious> | null = null
+    let curSettledRead: ReturnType<typeof completeOneProjectSpend> | null = null
+    let curMembersRead: ReturnType<typeof completeProjectSpendByMember> | null = null
+    let curUntaggedRead: ReturnType<typeof fetchUntaggedPressure> | null = null
+    let asOf = new Date(0)
+    let prevDays = 0
+    // why(invariant): the tiles compare the same settled days as the team table's "vs last month" (compareWindows): the first N whole settled UTC days of each month, never the still-filling day, so the page has one rule and the tile and the table agree. The current side is the daily series cut at the last settled day (the series foots to the spend total), so no extra read.
+    const cmp = win.isMonth && win.monthRange ? compareWindows(win, clock.settledThrough) : null
+    let compareDays: number | null = null
+    let paceDays: number | null = null
+    const daysOf = (w: SpendWindow) => Math.round((Date.parse(w.endIso) - Date.parse(w.startIso)) / DAY_MS)
     if (!win.isMonth || !win.monthRange) {
       emptyReason = 'no month-on-month for a custom range'
     } else if (elapsedDays < 3 || frontierMs === 0) {
       emptyReason = 'too early to compare'
+    } else if (cmp) {
+      compareDays = cmp.days
+      prevDays = cmp.days
+      asOf = new Date(Date.parse(cmp.current.endIso) - DAY_MS)
+      prevReads = readPrevious(cmp.previous, cmp.previous)
+      if (cmp.current.endIso !== window.endIso) {
+        curMembersRead = timePhase('mp-cur-members', () => completeProjectSpendByMember(tx, projectId, cmp.current, page))
+        curUntaggedRead = timePhase('mp-cur-untagged', () => fetchUntaggedPressure(tx, projectId, cmp.current))
+      }
+      curSettledRead = timePhase('mp-cur-settled-spend', () => completeOneProjectSpend(tx, projectId, cmp.current, page))
     } else {
-      const asOf = new Date(frontierMs)
+      asOf = new Date(frontierMs)
       const prevWindow = momPaceWindow(win.monthRange, asOf)
-      const prevDays = Math.round(
-        (Date.parse(prevWindow.endIso) - Date.parse(prevWindow.startIso)) / DAY_MS,
-      )
-      const [prevSpend, prevMembers, prevUntagged] = await Promise.all([
-        completeOneProjectSpend(tx, project.id, prevWindow, PROJECT_SPEND_OPTS),
-        completeProjectSpendByMember(tx, project.id, prevWindow, PROJECT_SPEND_OPTS),
-        fetchUntaggedPressure(tx, project.id, prevWindow),
-      ])
-      spendPct = pctDelta(windowUsd, prevSpend.costUsd)
-      const frontierDay = Math.max(1, asOf.getUTCDate())
-      burnPct = pctDelta(windowUsd / frontierDay, prevDays > 0 ? prevSpend.costUsd / prevDays : 0)
-      // A COUNT delta is absolute ("↑2", not "↑13% of a headcount").
-      activeMembersAbs = members.length - prevMembers.length
-      untaggedPct = pctDelta(Number(untagged.cost_usd), Number(prevUntagged.cost_usd))
+      prevDays = daysOf(prevWindow)
+      paceDays = prevDays
+      prevReads = readPrevious(prevWindow, prevWindow)
+    }
+    const [velocity, { lines: assignedLines, other: assignedOther }, prev, curSettled, curMembers, curUntagged] = await Promise.all([
+      velocityP,
+      assignedLinesP,
+      prevReads,
+      curSettledRead,
+      curMembersRead,
+      curUntaggedRead,
+    ])
+    if (prev) {
+      const [prevSpend, prevMembers, prevUntagged, prevAgents] = prev
+      const prevUsd = prevSpend.costUsd + (prevAgents.get(projectId)?.costUsd ?? 0)
+      // why(invariant): the current side counts people and agents through the same last day as the previous side; days after it have no counterpart and would read as growth. On the settled-day rule people's side is read exactly over the settled window, as the previous side is, so no rounded row is subtracted from an exact total.
+      const throughDay = asOf.toISOString().slice(0, 10)
+      const peopleUsd = curSettled ? curSettled.costUsd : spend.costUsd
+      const likeForLikeUsd = peopleUsd + agentCostThrough(agentTotal?.daily ?? new Map<string, number>(), throughDay)
+      spendPct = pctDelta(likeForLikeUsd, prevUsd)
+      const frontierDay = compareDays ?? Math.max(1, asOf.getUTCDate())
+      burnPct = pctDelta(likeForLikeUsd / frontierDay, prevDays > 0 ? prevUsd / prevDays : 0)
+      activeMembersAbs = (curMembers ?? members).length - prevMembers.length
+      untaggedPct = pctDelta(Number((curUntagged ?? untagged).cost_usd), Number(prevUntagged.cost_usd))
     }
 
     const memberTotal = members.reduce((a, m) => a + m.costUsd, 0)
@@ -448,40 +383,34 @@ export default defineEventHandler(async (event) => {
     return {
       viewer,
       project: projectBlock,
-      /*
-       * The window every figure below shares (D16). `days_elapsed` /
-       * `days_in_window` are the pace operands the client's budgetPace /
-       * projectedMonthEnd vocabulary consumes (D15) — computed HERE so the
-       * pill and the figures cannot window two different ways.
-       */
       window: windowBlock,
       lane,
       budget: {
         window_cost_usd: windowUsd.toFixed(2),
         allocation_usd: allocation.toFixed(2),
+        ...(m365Incomplete ? { dollars_incomplete: m365Incomplete } : {}),
+        ...((agentTotal?.incomplete.length ?? 0) > 0 ? { agent_incomplete: true } : {}),
+        // why(invariant): window_cost_usd stays the budget total; the agents' part rides beside it so the placement bar gives agent charges their own segment instead of calling them the people's own placing.
+        ...(agentChart ? { agent_cost_usd: agentChart.cost_usd } : {}),
       },
-      /*
-       * Where the headline came from and what it deliberately leaves out. All
-       * four are about the SAME number in `budget.window_cost_usd` — never a
-       * second total to add up.
-       */
+      ...(agentChart ? { agent: agentChart } : {}),
+      ...(m365Sessions.length ? { m365_sessions: m365Sessions } : {}),
       lane_coverage: {
         otel_usd: spend.otelUsd.toFixed(2),
         reconciled_usd: spend.reconciledUsd.toFixed(2),
-        provisional_withheld_usd: spend.provisionalUsd.toFixed(2),
+        assigned_usd: spend.assignedUsd.toFixed(2),
+        assigned_people: spend.assignedPeople,
         member_ingest_only_usd: laneExclusions.memberIngestOnlyUsd.toFixed(2),
         member_ingest_only_tools: laneExclusions.memberIngestOnlyTools,
       },
       velocity,
-      /*
-       * Hero-tile operands (fix 2): contributors in window, the assignment
-       * denominator, and per-tile deltas with the named reason when withheld.
-       */
       hero: {
         active_members: members.length,
         assigned_members: assignedMembers,
         deltas: {
           basis: 'vs last month',
+          compare_days: compareDays,
+          pace_days: paceDays,
           empty_reason: emptyReason,
           spend_pct: spendPct,
           burn_pct: burnPct,
@@ -490,29 +419,6 @@ export default defineEventHandler(async (event) => {
         },
       },
       series_by_model: seriesByModel,
-      /*
-       * D28/D27 — the ONE block on this payload that does not follow the page
-       * window, and it says so in its own operands rather than leaving the
-       * client to infer them. `advisory_cost_usd` is a STRING like every other
-       * money field here; "renders nothing at zero" is the client's call and it
-       * has the number to make it.
-       *
-       * THE SPAN, SPELLED OUT. `from`…`to` is `window_days` SETTLED days plus
-       * the still-filling `today` beyond them — 31 calendar dates for a "30d"
-       * card, deliberately, because those are exactly the dates the axis draws
-       * (`dayAxis`: N settled days back from `settledThrough`, then the partial
-       * day beyond the edge). Trimming the window to 30 calendar dates would
-       * leave the chart's leftmost bar outside the data window and pad it with a
-       * fabricated zero — the defect `shared/reports/day-axis.ts` exists to
-       * prevent. So the payload ships `settled_to` as well: the client can name
-       * the settled span honestly instead of inferring "30" from a range that
-       * spans 31 dates, and the "today partial" key has a server-side operand.
-       *
-       * `advisory_cost_usd` is `null`, NOT "0.00", when the aggregate holds no
-       * row for this scope and window — an un-materialised rollup is not a
-       * measured zero (NULL IS NOT 0). `advisory_basis` names the population it
-       * sums over, which is NOT the chart's (see ADVISORY_BASIS).
-       */
       burn: {
         window_days: burnDays,
         from: burnFrom,
@@ -524,8 +430,6 @@ export default defineEventHandler(async (event) => {
         advisory_basis: ADVISORY_BASIS,
       },
       mix: {
-        // Reason-typed rows for ModelSplitPanel (fix 3): named models rank,
-        // `__`-sentinel remainders land in the coverage footer, priced.
         by_model: modelMix,
         by_activity: activityMix.map((a) => ({
           activity: a.activity,
@@ -547,29 +451,45 @@ export default defineEventHandler(async (event) => {
             }))
           : [],
         member_count: members.length,
+        // why(rbac): the change column and the mover sentence name people, so they exist only where the named rows do; asking is for a manager and never about oneself.
+        ...(teamChange
+          ? {
+              change: {
+                ...teamChange.change,
+                can_ask: viewer.can_manage && teamChange.change.mover_teammate_id !== null && teamChange.change.mover_teammate_id !== session.teammateId,
+              },
+            }
+          : {}),
         concentration_top2_share:
           memberTotal > 0 ? Number((top2 / memberTotal).toFixed(4)) : null,
+        assigned: assignedLines.map((a) => ({
+          assignment_id: a.id,
+          units: a.units,
+          named_count: a.namedCount,
+          covered_count: a.coveredCount,
+          from_day: a.fromDay,
+          to_day: a.toDay,
+          people: a.people,
+          cost_usd: a.amountShown ? a.costUsd.toFixed(2) : null,
+        })),
+        assigned_other: assignedOther
+          ? { assignments: assignedOther.assignments, cost_usd: assignedOther.costUsd.toFixed(2) }
+          : null,
+        assigned_usd: spend.assignedUsd.toFixed(2),
+        assigned_people: spend.assignedPeople,
+        assigned_freshness: assignedFreshness
+          ? { state: assignedFreshness.state, as_of: assignedFreshness.asOf }
+          : null,
       },
       untagged_pressure: untagged,
-      /*
-       * The velocity flag is the ONE cron-fed figure left on this page (its
-       * series perf contract); its rollup age rides here so the §A pill's (i)
-       * can disclose the two clocks. The worst-of-sources prose paragraph this
-       * used to feed retired with the chip row (D14/D41).
-       */
       page_freshness: {
         aggregate_minutes_ago: aggregateMinutes,
       },
-      /*
-       * D11: the chip-row operands (D14) — the settling clock for the WINDOW
-       * this payload describes (least-settled month it spans) + the persisted
-       * GitHub org-coverage marker.
-       */
       providerStates: providerStatesForWindow(
         { monthStr: win.monthStr, endIso: win.endIso },
         now,
       ),
       coverage,
     }
-  })
+  }, { isolationLevel: 'repeatable read' })
 })

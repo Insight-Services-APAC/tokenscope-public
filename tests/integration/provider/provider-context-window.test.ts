@@ -1,36 +1,4 @@
 // @vitest-environment node
-/*
- * W0a — `context_window` on the provider facts
- * (docs/design/developer-pages-consolidation/01-build-design.md D1-D4, T1-T4).
- *
- * Written against the REAL paths, the provider-server-tool-use.test.ts
- * discipline: runEnterpriseAnalyticsPoll produces the `actual_spend.raw_payload`
- * that runProviderTransform reads, and the assertions are made on the rows those
- * two actually wrote. No hand-built INSERT except where the upsert statement
- * ITSELF is under test (T4).
- *
- * THE FAKE CLIENT MODELS THE PROVIDER'S group_by CONTRACT. The wire evidence
- * (provider-wire-captures/README.md, capture 2026-08-02) is that `context_window`
- * is in the contract and arrives NULL only because it is not in `group_by`.
- * The fake client therefore holds ONE canonical BANDED dataset per day and
- * serves it AS the provider would: grouped by `context_window` when the caller
- * asks for it, collapsed over the hidden dimension (key present, NULL) when it
- * does not. That is what makes T1 a real before/after: the same provider truth,
- * two revisions of the asking code.
- *
- * T1 GOLDEN (07-r1-M3 technique): one test run cannot compare two revisions of
- * the code, so the per-(date, tool, model, cost_type) rollup was serialized on
- * this fixture BEFORE the W0a change
- * (`WRITE_GOLDEN=1 npx vitest run tests/integration/provider/provider-context-window.test.ts -t conservation`)
- * and committed at tests/fixtures/context-window-conservation.golden.json.
- * Post-change, banded rows must PARTITION the old rows exactly — the rollup
- * over the new dimension is byte-equal to the pre-change rollup. Regenerating
- * is a deliberate act: only rerun WRITE_GOLDEN=1 when the billed lane's
- * figures are MEANT to move, and say so in the same commit.
- *
- * Each assertion was verified to FAIL with its fix reverted; the mutation is
- * recorded above it.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -67,8 +35,6 @@ const OLD_DAY = '2026-07-08'
 
 const actor = () => ({ type: 'user_actor', email: EMAIL, deleted: false })
 
-/* ── the canonical BANDED provider truth ──────────────────────────────────── */
-
 interface BandedUsageRow {
   product: string
   model: string
@@ -90,8 +56,6 @@ interface BandedCostRow {
   cents: number
 }
 
-/** Two bands on one (product, model) grain — the partition T1 turns on — plus a
- *  second model and a second product so tool/model dimensions are exercised. */
 const USAGE_TRUTH: BandedUsageRow[] = [
   { product: 'claude_code', model: 'claude-opus-5', context_window: '0-200k', in: 100, out: 50, cacheRead: 10, cache5m: 3, cache1h: 2, requests: 4, web: 2 },
   { product: 'claude_code', model: 'claude-opus-5', context_window: '200k+', in: 40, out: 20, cacheRead: 5, requests: 1, web: 1 },
@@ -134,9 +98,6 @@ const wireCostRow = (r: BandedCostRow, contextWindow: string | null) => ({
   requests: null,
 })
 
-/** Collapse the banded truth over the hidden dimension — what the provider
- *  returns when `context_window` is NOT in group_by: the key is present and
- *  NULL, and the measures are summed (capture 2026-08-02: "sent, and NULL"). */
 function collapseUsage(rows: BandedUsageRow[]): BandedUsageRow[] {
   const byKey = new Map<string, BandedUsageRow>()
   for (const r of rows) {
@@ -176,12 +137,6 @@ interface DayTruth {
   cost: BandedCostRow[]
 }
 
-/**
- * The provider double. `mode: 'grouped'` honours the caller's group_by exactly
- * (banded rows iff `context_window` is asked for); `mode: 'never-banded'`
- * always collapses, whatever is asked — a pre-collection provider state, used
- * to seed the NULL-band history T2 heals.
- */
 function fakeClient(
   byDay: Record<string, DayTruth>,
   mode: 'grouped' | 'never-banded' = 'grouped',
@@ -218,8 +173,6 @@ async function poll(
 const transform = (startingAt = DAY, endingAt = DAY) =>
   runProviderTransform(t.db, { startingAt, endingAt, source: SOURCE })
 
-/** The T1 rollup — the fact grain WITHOUT the new dimension. Identical before
- *  and after the change iff banded rows partition the old rows exactly. */
 async function grainRollup(): Promise<unknown[]> {
   return [
     ...(await t.client`
@@ -281,11 +234,6 @@ afterAll(async () => {
 beforeEach(reset)
 
 describe('T1 — conservation across the grain change', () => {
-  /*
-   * MUTATION: make the transform drop or double a banded row (e.g. skip the
-   * '200k+' usage row, or add the band's cost into another band's fact) — the
-   * rollup diverges from the golden on the exact grain that moved.
-   */
   it('the per-(date, tool, model, cost_type) rollup equals the committed pre-change golden', async () => {
     await poll({ [DAY]: { usage: USAGE_TRUTH, cost: COST_TRUTH } })
     await transform()
@@ -299,13 +247,10 @@ describe('T1 — conservation across the grain change', () => {
     }
 
     const golden = JSON.parse(readFileSync(GOLDEN_PATH, 'utf8')) as unknown[]
-    // Non-vacuous: the fixture really carries money and tokens to conserve.
     expect(JSON.stringify(golden)).toContain('18.01')
     expect(golden.length).toBeGreaterThan(0)
     expect(rollup).toEqual(golden)
 
-    // And the partition is REAL, not a rollup of unbanded rows: the two-band
-    // grain occupies two fact rows, one per band.
     const rows = await factRows()
     const opusCost = rows.filter(
       (r) => r.tool === 'claude-code' && r.model === 'claude-opus-5' && r.cost_type === 'tokens',
@@ -316,13 +261,7 @@ describe('T1 — conservation across the grain change', () => {
 })
 
 describe('T2 — the windowed prune heals NULL-band history', () => {
-  /*
-   * MUTATION: scope the transform's guarded prune to `context_window IS NOT
-   * NULL` (or skip the prune) — the in-window NULL-band rows survive beside the
-   * banded ones and the no-NULL assertion goes red (a $X grain would read $2X).
-   */
   it('re-polled days replace NULL-band rows wholesale; out-of-window days keep theirs', async () => {
-    // Pre-collection history: the provider was never asked for the dimension.
     await poll(
       {
         [OLD_DAY]: { usage: USAGE_TRUTH, cost: COST_TRUTH },
@@ -336,8 +275,6 @@ describe('T2 — the windowed prune heals NULL-band history', () => {
     expect(before.length).toBeGreaterThan(0)
     expect(before.every((r) => r.context_window === null)).toBe(true)
 
-    // The poll window rolls forward: DAY is re-polled (now banded), OLD_DAY is
-    // outside the window and cannot heal (raw holds only what group_by asked).
     await poll({ [DAY]: { usage: USAGE_TRUTH, cost: COST_TRUTH } })
     await transform(DAY, DAY)
 
@@ -345,26 +282,16 @@ describe('T2 — the windowed prune heals NULL-band history', () => {
     const dayRows = after.filter((r) => r.date === DAY)
     const oldRows = after.filter((r) => r.date === OLD_DAY)
 
-    // The re-polled day is banded wholesale — no NULL-band survivor doubles it.
     expect(dayRows.length).toBeGreaterThan(0)
     expect(dayRows.every((r) => r.context_window !== null)).toBe(true)
     expect(dayRows.some((r) => r.context_window === '200k+')).toBe(true)
 
-    // The out-of-window day keeps its NULL-band rows — history does not lie,
-    // it stays reason-typed as un-banded (the D5 remainder's population).
     expect(oldRows.length).toBeGreaterThan(0)
     expect(oldRows.every((r) => r.context_window === null)).toBe(true)
   })
 })
 
 describe('T3 — band tolerance (the no-enum rationale, at rest)', () => {
-  /*
-   * The band vocabulary is the PROVIDER'S to extend. An unknown band must ride
-   * through verbatim, never 500 and never be normalised away.
-   *
-   * MUTATION: normalise unknown bands in the transform (e.g. map anything
-   * outside {'0-200k','200k+'} to null) — the '1m+' expectation goes red.
-   */
   it('an unrecognised band string lands verbatim in the fact column', async () => {
     await poll({
       [DAY]: {
@@ -379,15 +306,6 @@ describe('T3 — band tolerance (the no-enum rationale, at rest)', () => {
     expect(rows.every((r) => r.context_window === '1m+')).toBe(true)
   })
 
-  /*
-   * The derive is null- and garbage-tolerant: an explicit null stays NULL and a
-   * whitespace-only band is NOT a band (the modelOf trim-only discipline —
-   * trimming is the ONLY normalisation).
-   *
-   * MUTATION: land the raw string unconditionally (drop the trim/empty guard in
-   * contextWindowOf) — the whitespace row keys as a distinct blank band, the
-   * shape CHECK rejects it, and the transform throws instead of writing NULL.
-   */
   it('an explicit null and a whitespace-only value both land as NULL; a padded band is trimmed', async () => {
     await poll({
       [DAY]: {
@@ -434,21 +352,11 @@ describe('T4 — grainKey and the unique index agree on the extended grain', () 
     ...over,
   })
 
-  /*
-   * MUTATION: drop `contextWindow` from grainKey() — the two keys collide and
-   * the inequality goes red (in-run dedup would silently merge two bands).
-   */
   it('two facts differing only in context_window have distinct grain keys', () => {
     expect(grainKey(fact({}))).not.toBe(grainKey(fact({ contextWindow: '200k+' })))
-    // NULL keys as '' — same nullable-member treatment as model/cost_type.
     expect(grainKey(fact({ contextWindow: null }))).not.toBe(grainKey(fact({})))
   })
 
-  /*
-   * MUTATION: drop `COALESCE(context_window, '')` from the 0127 index (or from
-   * the upsert's ON CONFLICT target) — the second band CONFLICTS with the first
-   * and overwrites it, so the two-row expectation goes red.
-   */
   it('two bands occupy two rows; re-upserting one updates in place', async () => {
     await upsertProviderUsageFact(t.db, fact({}))
     await upsertProviderUsageFact(t.db, fact({ contextWindow: '200k+', costUsd: 7 }))
@@ -459,7 +367,6 @@ describe('T4 — grainKey and the unique index agree on the extended grain', () 
       ['200k+', '7.000000'],
     ])
 
-    // The extended key still DEDUPES: same band → in-place measure refresh.
     await upsertProviderUsageFact(t.db, fact({ costUsd: 9 }))
     rows = await factRows()
     expect(rows.map((r) => [r.context_window, r.cost_usd])).toEqual([

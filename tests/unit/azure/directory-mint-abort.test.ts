@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * The shared token mint honours each caller's signal: a caller that gives up
- * stops waiting at once, and the mint request is cancelled only when no caller
- * is still waiting on it.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { getUserManager, _resetGraphTokenCache } from '../../../server/azure/directory'
 

@@ -1,30 +1,3 @@
-/*
- * governance-key-backfill — bounded, resumable worker resolving
- * (provider_org_id, provider_enterprise_id) on historical actual_spend /
- * reconciliation_record / pending_placement rows the ingest-time writers
- * could not stamp (predates this PR's writer changes, or the org/enterprise
- * was not yet registered at write time). Design §8.4: "Governance-key and
- * dimension-snapshot backfills operate in fixed-size batches, expose progress
- * in worker_run, and leave unresolvable rows in explicit operator buckets.
- * Creating or linking an org triggers a targeted re-sweep; exception buckets
- * are states to resolve, not permanent sinks."
- *
- * TWO ENTRY POINTS:
- *   - runGovernanceKeyBackfill — the registered worker (cron/HMAC-only, like
- *     reconciliation-backfill and other money-adjacent workers — NOT in
- *     UI_TRIGGERABLE_WORKER_NAMES). Sweeps rows with governance_key_status
- *     IS NULL (never attempted) in bounded batches; parks a row it truly
- *     cannot resolve as 'unresolved' so it is not rescanned every run.
- *   - resweepProviderOrgReferences — a TARGETED resweep scoped to one
- *     newly-created/linked provider_org's external id, called INLINE (not via
- *     the worker) by the org create/patch admin endpoints, so linking an org
- *     immediately un-parks any matching previously-unresolved rows rather than
- *     waiting for the next cron tick.
- *
- * Both share the SAME per-table resolution SQL (a deterministic join against
- * the source-string convention — server/reconciliation/source-org-ref.ts) so
- * the "how do we resolve a historical row" logic exists in exactly one place.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -42,26 +15,12 @@ export interface GovernanceKeyBackfillResult extends Record<string, unknown> {
   hasMore: boolean
 }
 
-/**
- * One bounded pass over all three tables' `governance_key_status IS NULL`
- * backlog. A row this pass cannot resolve is stamped 'unresolved' (parked —
- * skipped by future sweeps until an explicit recheck, never rescanned
- * forever). Resumable: the next call naturally continues because resolved AND
- * parked rows both drop out of the `IS NULL` filter.
- */
 export async function runGovernanceKeyBackfill(
   db: SqlRunner,
   opts?: { batchSize?: number },
 ): Promise<GovernanceKeyBackfillResult> {
   const limit = opts?.batchSize ?? GOVERNANCE_KEY_BACKFILL_BATCH
 
-  // ONE fixed candidate batch per table, selected ONCE — every subsequent
-  // statement in this call operates on exactly this set. Re-selecting
-  // `IS NULL ORDER BY id LIMIT` after the resolve pass would pick up a
-  // DIFFERENT window (rows the resolve pass never attempted, because they
-  // fell outside its batch) and wrongly park them as unresolved before they
-  // ever got a chance to resolve on a later call — the exact bug a bounded/
-  // resumable sweep must not have.
   const actualSpendCandidates = await db.execute<{ id: string }>(sql`
     SELECT id::text AS id FROM actual_spend WHERE governance_key_status IS NULL ORDER BY id LIMIT ${limit}
   `)
@@ -86,8 +45,6 @@ export async function runGovernanceKeyBackfill(
         )
       RETURNING a.id::text AS id
     `)
-    // Park only whatever from THIS SAME candidate set is still unresolved —
-    // never a fresh scan (see the comment above).
     actualSpendParked = await db.execute<{ id: string }>(sql`
       UPDATE actual_spend
       SET governance_key_status = 'unresolved'
@@ -145,9 +102,6 @@ export async function runGovernanceKeyBackfill(
     `)
   }
 
-  // pending_placement has no governance_key_status column (it is a small,
-  // transient queue drained by placement-sync — see mig 0103's comment); a
-  // best-effort resolve on the still-unplaced rows is enough, no parking needed.
   const pendingPlacementResolved = await db.execute<{ id: string }>(sql`
     UPDATE pending_placement p
     SET provider_org_id = po.id, provider_enterprise_id = po.provider_enterprise_id
@@ -172,13 +126,6 @@ export async function runGovernanceKeyBackfill(
   }
 }
 
-/**
- * Targeted resweep for ONE newly-created/linked provider_org — un-parks any
- * 'unresolved' rows whose source string matches this org, so linking an org
- * takes effect immediately rather than waiting for the next cron tick.
- * Bounded (single org's backlog is realistically small); safe to call inline
- * from an admin request.
- */
 export async function resweepProviderOrgReferences(
   db: SqlRunner,
   args: { providerOrgId: string; provider: 'anthropic' | 'github'; externalOrgId: string; providerEnterpriseId: string | null },
@@ -207,10 +154,6 @@ export async function resweepProviderOrgReferences(
   return { actualSpendResolved: actualSpendResolved.length, reconciliationRecordResolved: reconciliationRecordResolved.length }
 }
 
-/**
- * Targeted resweep for a newly-linked/created provider_enterprise (github) —
- * un-parks reconciliation_record rows keyed by its enterprise_ref slug.
- */
 export async function resweepProviderEnterpriseReferences(
   db: SqlRunner,
   args: { providerEnterpriseId: string; externalId: string },

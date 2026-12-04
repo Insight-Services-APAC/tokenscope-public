@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm'
+import { clearUnseen, startRun } from '../alerts'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 
@@ -28,14 +29,7 @@ export async function resolvePersonalSubscriptionPrompts(
   db: Db,
   args: { teammateId: string; tool: string },
 ): Promise<number> {
-  const rows = await db.execute<{ id: string }>(sql`
-    UPDATE inbox_item
-    SET ack_state = 'resolved', ack_at = now(), ack_by = ${args.teammateId}::uuid
-    WHERE recipient_teammate_id = ${args.teammateId}::uuid
-      AND category = 'personal-subscription-prompt'
-      AND body ->> 'tool' = ${args.tool}
-      AND ack_state IN ('unread', 'read', 'acknowledged')
-    RETURNING id::text AS id
-  `)
-  return rows.length
+  return clearUnseen(db, 'personal-subscription-prompt', await startRun(db), {
+    prefix: `teammate-tool-month:${args.teammateId}:${args.tool}:`,
+  })
 }

@@ -1,9 +1,3 @@
-/*
- * writeRepoTag looks for local enrolments under the TRUSTED state dir by
- * default, never under `TOKENSCOPE_STATE_DIR`: a repository's settings env can
- * set that variable, and a store planted there would decide which instance the
- * repo tag keeps.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

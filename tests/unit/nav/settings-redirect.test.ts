@@ -1,9 +1,3 @@
-/*
- * settings-redirect — the retired /admin/settings junk drawer's redirect map.
- * Guards that old fragment deep-links resolve to their new policy pages and
- * unknown/empty anchors fall back to System info, so bookmarks/doc links can't
- * silently 404.
- */
 import { describe, it, expect } from 'vitest'
 import {
   settingsRedirectFor,

@@ -1,14 +1,4 @@
 <script setup lang="ts">
-/*
- * ChartDonut — composition donut with a centre total (ECharts, SVG).
- *
- * The centre carries the headline (`centerValue` over `centerLabel`); the ring
- * is the composition. Slice colours default to the DATAVIZ provider split when
- * the slice name is a tool (Claude=hunger, Copilot=vision, Other=carbon-3) and
- * honour an explicit `color` otherwise. A 2px surface ring between segments is
- * the gap (dataviz marks-and-anatomy). Identity also lives in the HTML legend
- * beside the ring, so it is never colour-alone.
- */
 import { computed, ref } from 'vue'
 import { useChartTheme } from './useChartTheme'
 import { useChartPrintFit, type PrintFitChart } from './useChartPrintFit'
@@ -17,10 +7,7 @@ import { escapeHtml } from './chart-utils'
 export interface DonutSlice {
   name: string
   value: number
-  /** Colour key (a registry lane id / laned tool) — preferred over fuzzy-matching
-   *  the display `name` (lane-visuals V1: one colour system app-wide). */
   key?: string
-  /** Explicit slice colour; when absent, resolved from `key` (else the name). */
   color?: string
 }
 
@@ -29,14 +16,8 @@ const props = withDefaults(
     slices: DonutSlice[]
     centerLabel?: string
     centerValue?: string
-    /** Tooltip value formatter. Defaults to a plain number. */
     valueFormat?: (v: number) => string
     height?: number
-    /**
-     * Render the per-card HTML legend (default). Pages that carry ONE page-level
-     * LaneLegend (lane-visuals V1 item 5 — cards render NO legends there) pass
-     * false; identity then lives in the page legend + tooltips.
-     */
     legend?: boolean
   }>(),
   {
@@ -60,7 +41,6 @@ function sliceColor(s: DonutSlice): string {
   return s.color || colorForKey(s.key ?? s.name)
 }
 
-// HTML legend rows (text tokens; the swatch carries identity, never the text).
 const legendRows = computed(() =>
   shown.value.map((s) => ({
     name: s.name,
@@ -78,10 +58,6 @@ const option = computed<ECOption>(() => {
   return {
     ...baseOption({ tooltipTrigger: 'item' }),
     grid: undefined,
-    // Centre total via the GraphicComponent (TitleComponent is deliberately not
-    // registered — the config ships `graphic` for exactly this overlay). Two
-    // stacked text nodes: the value on the ring's centre line, the label just
-    // below it.
     ...(props.centerValue || props.centerLabel
       ? {
           graphic: [

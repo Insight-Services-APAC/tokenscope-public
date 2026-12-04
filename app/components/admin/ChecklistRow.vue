@@ -1,21 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-/*
- * ChecklistRow — single row of the Setup checklist (design-notes
- * §Screen 5 Setup-checklist tab).
- *
- * Numbered badge:
- *   done         → green + check icon
- *   in_progress  → Hunger-pink with the index number
- *   todo         → grey-empty with the index number
- *
- * CTA: when the parent supplies an `actionLabel`, the button is a live
- * deep-link — clicking it emits `action` so the page can switch to the
- * relevant tab / open the right dialog (the whole point of the checklist:
- * each row links to the thing it's asking you to do). Without an
- * `actionLabel` the button falls back to the old disabled-with-tooltip
- * placeholder (for items whose flow hasn't shipped yet).
- */
 
 export type ChecklistStatus = 'done' | 'in_progress' | 'todo'
 
@@ -24,13 +8,11 @@ const props = defineProps<{
   label: string
   sub: string
   status: ChecklistStatus
-  /** When set, the CTA becomes a live deep-link emitting `action`. */
   actionLabel?: string
 }>()
 
 const emit = defineEmits<{ action: [] }>()
 
-// Fallback label used when no actionLabel is supplied (placeholder mode).
 const fallbackLabel =
   props.status === 'done' ? 'Done' : props.status === 'in_progress' ? 'Continue' : 'Start'
 

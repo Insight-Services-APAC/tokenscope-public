@@ -1,15 +1,4 @@
 <script setup lang="ts">
-/*
- * ActivityDetailDrawer — the tag/activity drill-down: "how much did this
- * activity cost me, on which models, across which sessions." A right-anchored
- * slide-over opened by clicking an activity chip (My usage tagged-spend card,
- * My consumption composition). Consumes GET /api/v1/me/activity/{activity}.
- *
- * Rolling-window (7/30/90d) deep-dive — deliberately its OWN window, labelled
- * as such, not a mirror of the MTD card it may open from. Each session row
- * hands off to the session drill-down via `open-session` (the parent owns that
- * drawer), so model detail lives exactly one hop deeper.
- */
 import { ref, computed, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtUsd, fmtTokens, fmtTimeAgo } from '../../composables/useFormat'
@@ -22,7 +11,6 @@ import type { PeriodOption } from '../ui/PeriodSwitch.vue'
 import { TOKEN_TYPES, type ActivityDetail } from '#shared/schemas/usage'
 
 const props = defineProps<{
-  /** Activity label to drill into; null = drawer closed. */
   activity: string | null
 }>()
 const emit = defineEmits<{ close: []; 'open-session': [sessionId: string] }>()
@@ -57,8 +45,6 @@ async function load(activity: string, window: string) {
   }
 }
 
-// Fetch on open AND on window change (SSR-null-guarded, testable — see the
-// SessionDetailDrawer note on why this is a plain watch, not useModalA11y.onOpen).
 watch(
   [() => props.activity, windowKey],
   ([activity, window]) => {
@@ -66,7 +52,7 @@ watch(
     else {
       detail.value = null
       error.value = null
-      windowKey.value = '30' // reset to the default window for the next open
+      windowKey.value = '30'
     }
   },
   { immediate: true },
@@ -75,8 +61,6 @@ watch(
 useModalA11y({
   isOpen: () => !!props.activity,
   dialogEl,
-  // UiButton is a COMPONENT, so this ref holds its instance; useModalA11y
-  // resolves that to its root element. No cast — the cast was the bug.
   firstField: closeBtn,
   onClose: () => emit('close'),
 })
@@ -120,7 +104,6 @@ const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd 
       aria-modal="true"
       :aria-labelledby="titleId"
     >
-      <!-- Header -->
       <div class="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-calm-2 px-6 py-4 flex items-start justify-between gap-4">
         <div class="min-w-0">
           <p class="text-xs font-bold uppercase tracking-[1.4px] text-brand-harmony">Activity detail</p>
@@ -144,7 +127,6 @@ const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd 
       </div>
 
       <div v-else-if="detail" class="px-6 pb-6 space-y-6">
-        <!-- Summary tiles -->
         <div class="grid grid-cols-3 gap-3" data-testid="activity-detail-summary">
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Spend · {{ windowDays }}d</div>
@@ -161,10 +143,9 @@ const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd 
         </div>
         <p v-if="advisoryUsd > 0" class="text-[11px] text-rag-amber -mt-3">
           {{ advisorySentence(fmtUsd(detail.fidelity.tier2_cost_usd), `the last ${windowDays} days`) }}
-          <InfoDot label="About indicative usage">{{ ADVISORY_INFO }}</InfoDot>
+          <InfoDot label="About indicative usage">{{ ADVISORY_INFO }} <NuxtLink to="/help#estimated-figures" class="underline" data-testid="help-link-estimated">How estimated figures work</NuxtLink></InfoDot>
         </p>
 
-        <!-- Model mix -->
         <section data-testid="activity-detail-models">
           <UiEyebrow>Model mix</UiEyebrow>
           <div class="mt-3">
@@ -172,7 +153,6 @@ const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd 
           </div>
         </section>
 
-        <!-- Token lanes -->
         <section v-if="laneRows.length" data-testid="activity-detail-lanes">
           <UiEyebrow>Where the tokens went</UiEyebrow>
           <ul class="mt-3 space-y-2">
@@ -188,11 +168,8 @@ const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd 
           </ul>
         </section>
 
-        <!-- Sessions carrying this tag -->
         <section data-testid="activity-detail-sessions">
           <UiEyebrow>Sessions ({{ detail.sessions.length }})</UiEyebrow>
-          <!-- The server caps the session list at 100 (by cost) — surface it rather
-               than silently truncate. -->
           <p v-if="detail.sessions.length >= 100" class="text-[11px] text-carbon-3 mt-0.5" data-testid="activity-detail-session-cap">
             Showing the top 100 sessions by cost.
           </p>

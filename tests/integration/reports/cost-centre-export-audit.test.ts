@@ -1,66 +1,24 @@
 // @vitest-environment node
-/*
- * The Cost-Centre scope's two TEAMMATE-GRAINED exports: they return the whole
- * authorised population, and each one writes a provenance record.
- *
- * THE TWO EXPORTS:
- *
- *   - `report=drivers&axis=teammate` — COALESCE(display_name, email) per row
- *     (`fetchCostCentreBurnDrivers`).
- *   - `report=over-soft-cap` — a column literally named `teammate`.
- *
- * WHAT IS BEING PINNED. Two properties, and they are separate:
- *
- *   1. COMPLETENESS. Every row the caller's scope authorises reaches the file —
- *      no top-N, no folded tail. Which rows a caller may see at all is decided
- *      upstream by the ownership gate (`resolveCostCentreDrill`), and that gate
- *      has its own tests; these assertions are about what happens AFTER it says
- *      yes.
- *
- *   2. PROVENANCE. One `report-export-teammate-axis` row per export, carrying
- *      counts and ids, so an operator can later answer "who pulled this, when,
- *      at what scope". It is a record of the act, NOT a disclosure control.
- *
- * WHY BOTH EXPORTS SHARE ONE FIXTURE AND ONE FILE. They are the same population
- * read two ways: the same 105 placed teammates, each with one untagged §A row
- * homed to this cost centre, are the burn drill's ranking AND the over-soft-cap
- * list.
- *
- * `ccSmall` (3 teammates) is here for the provenance half specifically: a SMALL
- * export is audited exactly like a large one, because the record is "who
- * exported a roster", not "who exported a big one". An implementation that only
- * recorded exports past some size passes every assertion on `ccBig` and fails
- * here.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import { grantReportAccess } from '../helpers/report-access'
+import { buildUsageRollup } from '../helpers/usage-rollup'
 import type { Session } from '../../../server/utils/auth'
 import type { OverSoftCap } from '#shared/reports/types'
 import drillHandler from '../../../server/api/v1/reports/cost-centres/[ccId].get'
 import exportHandler from '../../../server/api/v1/reports/export.get'
+import oscPageHandler from '../../../server/api/v1/reports/cost-centres/[ccId]/over-soft-cap.get'
 
 let t: TestDb
 let region = ''
-let ccBig = '' // 105 placed teammates
-let ccSmall = '' // 3 placed teammates
+let ccBig = ''
+let ccSmall = ''
 
-/**
- * Distinct teammates on `ccBig`. Deliberately a three-figure population: a
- * truncation defect is invisible on a fixture too small to truncate.
- */
 const N = 105
-/** The soft cap in force (`NUXT_BASE_ALLOWANCE_USD`), pinned in beforeAll. */
 const SOFT_CAP = 100
 
-/*
- * Teammate i (0…N-1) burns 100 + i, untagged, homed to ccBig. Every figure is
- * DISTINCT, so each name maps to exactly one row and a dropped row cannot hide
- * behind a duplicate figure. Every row is over SOFT_CAP too, so the same 105
- * people are the over-soft-cap population — one fixture, both exports.
- */
-const BIG_TOTAL = Array.from({ length: N }, (_, i) => 100 + i).reduce((a, b) => a + b, 0) // 15960
+const BIG_TOTAL = Array.from({ length: N }, (_, i) => 100 + i).reduce((a, b) => a + b, 0)
 const name = (i: number) => `cap${String(i).padStart(3, '0')}@ccx.test`
 
 const MONTH = '2026-03'
@@ -90,12 +48,12 @@ const exportCsv = async (query: string): Promise<string> =>
 interface DrillResp {
   headlineUsd: number
   rows: { key: string; label: string; usd: number }[]
+  people: { people?: { total: number; totalUsd: number } }
   overSoftCap: OverSoftCap
 }
 const drill = async (ccId: string, query = `month=${MONTH}&axis=teammate`): Promise<DrillResp> =>
   (await drillHandler(ev(gfo(), query, { ccId }))) as unknown as DrillResp
 
-/** Audit rows this suite's exports wrote, newest first. */
 const auditRows = async (report: string, ccId: string) =>
   await t.client<{ payload: Record<string, unknown> }[]>`
     SELECT payload FROM audit_event
@@ -107,7 +65,6 @@ const auditRows = async (report: string, ccId: string) =>
 beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
-  // The over-soft-cap policy input, pinned so the assertions are about the code.
   process.env.NUXT_BASE_ALLOWANCE_USD = String(SOFT_CAP)
 
   await t.client`INSERT INTO region (code, display_name) VALUES ('ccx', 'Export Audit Region')`
@@ -124,23 +81,10 @@ beforeAll(async () => {
   ccBig = await mkUnit('ccx.big', 'big', true, root)
   ccSmall = await mkUnit('ccx.small', 'small', true, root)
 
-  // The caller is a real teammate: audit_event.actor_teammate_id REFERENCES teammate(id),
-  // so a synthetic session id would make every audit write a FK violation.
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role, is_active)
     VALUES (${CALLER}::uuid, 'oid-ccx-caller', 'caller@ccx.test', 'Caller', ${region}::uuid, ${root}::uuid, 'platform-admin', true)`
-  // mig 0129: CALLER is the file's ONLY persona (grepped — `gfo()` is the sole
-  // session builder), so a direct grant is safe. Needed for the drill gate
-  // (`resolveCostCentreDrill` + `costCentreScopeOpts`) — an ungranted platform-admin
-  // holds no ownership on ccBig/ccSmall and would 403 on ownerOnly=false's own
-  // subtree/ownership disjunction.
   await grantReportAccess(t.client, CALLER)
 
-  /*
-   * N teammates + one instance + one UNTAGGED attribution row each, in three
-   * generate_series statements rather than N round trips. `cost_owning_unit_id`
-   * is set (so the burn drill sees them) while `project_id` stays NULL (so the
-   * over-soft-cap card sees the same money as unallocated).
-   */
   await t.client`
     INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, is_active)
     SELECT 'oid-ccx-' || i, 'cap' || lpad(i::text, 3, '0') || '@ccx.test',
@@ -162,8 +106,6 @@ beforeAll(async () => {
     FROM instance_attestation ia JOIN teammate tm ON tm.id = ia.teammate_id
     WHERE ia.org_unit_id = ${ccBig}::uuid`
 
-  // ccSmall — 3 people, every one of them over the soft cap, so BOTH reports have
-  // rows and NEITHER is capped.
   await t.client`
     INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, is_active)
     SELECT 'oid-ccxs-' || i, 'sml' || i::text || '@ccx.test', 'sml' || i::text || '@ccx.test',
@@ -182,30 +124,35 @@ beforeAll(async () => {
            'tier-1', 'estimated', '2026-03-15T00:00:00Z'::timestamptz
     FROM instance_attestation ia JOIN teammate tm ON tm.id = ia.teammate_id
     WHERE ia.org_unit_id = ${ccSmall}::uuid`
+  await buildUsageRollup(t.db)
 }, 180_000)
 
 afterAll(async () => {
   await stopTestDb(t)
 })
 
-/** The fixture's own arithmetic, before any export is asserted against it. */
 describe('the fixture is a three-figure population on both reports', () => {
   it('the screen reports all 105 on both the drill and the over-soft-cap card', async () => {
     const d = await drill(ccBig)
-    expect(d.rows.length).toBe(N)
+    expect(d.rows.length).toBe(25)
+    expect(d.people.people?.total).toBe(N)
+    expect(d.people.people?.totalUsd).toBeCloseTo(BIG_TOTAL, 2)
     expect(d.headlineUsd).toBeCloseTo(BIG_TOTAL, 2)
-    expect(d.overSoftCap.over.length).toBe(N)
+    expect(d.overSoftCap.over.length).toBe(25)
+    expect(d.overSoftCap.overCount).toBe(N)
+    expect(d.overSoftCap.groups['on-no-project'].total).toBe(N)
+    expect(d.overSoftCap.maxUnallocatedUsd).toBeCloseTo(204, 6)
+    expect(d.overSoftCap.overUsd).toBeCloseTo(BIG_TOTAL, 2)
+    expect(d.overSoftCap.groups['on-no-project'].restUsd).toBeCloseTo(
+      BIG_TOTAL - d.overSoftCap.over.reduce((a, r) => a + r.unallocatedUsd, 0), 2)
     expect(d.overSoftCap.rosterCount).toBe(N)
   })
 })
 
-// ── report=drivers&axis=teammate ─────────────────────────────────────────────
 describe('report=drivers&axis=teammate exports the whole population, and is audited', () => {
   it(`writes one row per teammate — all ${N}, footing to the drill headline`, async () => {
     const csv = await exportCsv(`scope=cost-centre&report=drivers&cc=${ccBig}&axis=teammate&month=${MONTH}`)
     const dataRows = csv.trim().split('\n').slice(2)
-    // The COUNT is the assertion that matters: a folded tail would still foot to
-    // the headline while being short of the population.
     expect(dataRows.length).toBe(N)
     expect(csv).not.toContain('all other')
 
@@ -214,8 +161,6 @@ describe('report=drivers&axis=teammate exports the whole population, and is audi
   })
 
   it('names every teammate, the smallest spender included', async () => {
-    // The lowest spenders are what a top-N would drop first, so they are what is
-    // asserted — the top spender alone would survive any truncation.
     const csv = await exportCsv(`scope=cost-centre&report=drivers&cc=${ccBig}&axis=teammate&month=${MONTH}`)
     for (let i = 0; i < N; i += 1) expect(csv).toContain(name(i))
   })
@@ -237,8 +182,6 @@ describe('report=drivers&axis=teammate exports the whole population, and is audi
   })
 
   it('a non-teammate axis writes NO audit row', async () => {
-    // project / model / surface label things, not people — there is no teammate
-    // grain to record.
     await exportCsv(`scope=cost-centre&report=drivers&cc=${ccBig}&axis=model&month=${MONTH}`)
     const rows = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM audit_event
@@ -247,7 +190,6 @@ describe('report=drivers&axis=teammate exports the whole population, and is audi
   })
 })
 
-// ── report=over-soft-cap ─────────────────────────────────────────────────────
 describe('report=over-soft-cap exports the whole population, and is audited', () => {
   it(`writes one row per teammate — all ${N}, footing to the card's own total`, async () => {
     const csv = await exportCsv(`scope=cost-centre&report=over-soft-cap&cc=${ccBig}&month=${MONTH}`)
@@ -258,10 +200,9 @@ describe('report=over-soft-cap exports the whole population, and is audited', ()
     expect(dataRows.length).toBe(N)
     expect(csv).not.toContain('all other')
 
-    // SUM(unallocated_usd) foots to the card's own unallocated total.
     const total = dataRows.reduce((a, line) => a + Number(line.split(',')[1]), 0)
     const d = await drill(ccBig)
-    expect(total).toBeCloseTo(d.overSoftCap.over.reduce((a, r) => a + r.unallocatedUsd, 0), 2)
+    expect(total).toBeCloseTo(d.overSoftCap.overUsd, 2)
   })
 
   it('names every teammate, the smallest unallocated sum included', async () => {
@@ -286,12 +227,6 @@ describe('report=over-soft-cap exports the whole population, and is audited', ()
   })
 })
 
-/*
- * ── SIZE IS NOT WHAT TRIGGERS THE RECORD ─────────────────────────────────────
- * A three-person export is audited exactly like a 105-person one: the record is
- * "who exported a roster", not "who exported a LARGE roster". An implementation
- * that only recorded exports past some threshold passes everything above.
- */
 describe('a three-person cost centre is exported whole, and still audited', () => {
   it('drivers: three names, and a provenance row', async () => {
     const csv = await exportCsv(`scope=cost-centre&report=drivers&cc=${ccSmall}&axis=teammate&month=${MONTH}`)
@@ -307,5 +242,48 @@ describe('a three-person cost centre is exported whole, and still audited', () =
     const rows = await auditRows('over-soft-cap', ccSmall)
     expect(rows.length).toBe(1)
     expect(rows[0]!.payload).toMatchObject({ costCentreId: ccSmall, rowCount: 3 })
+  })
+})
+
+describe('over-soft-cap: each group is paged, searched and footed by the server', () => {
+  interface GroupPage {
+    group: string
+    rows: { teammateId: string; teammate: string; unallocatedUsd: number }[]
+    people: { total: number; totalUsd: number; matched: number; restUsd: number | null; nextCursor: string | null }
+  }
+  const groupPage = async (query: string): Promise<GroupPage> =>
+    (await oscPageHandler(ev(gfo(), `month=${MONTH}&${query}`, { ccId: ccBig }))) as unknown as GroupPage
+
+  it('"Show 50 more" walks the whole group once, most unallocated first, and foots at every step', async () => {
+    const seen: string[] = []
+    let cursor: string | null = null
+    for (let i = 0; i < 4; i++) {
+      const p = await groupPage(`group=on-no-project&limit=${i === 0 ? 25 : 50}` + (cursor ? `&after=${encodeURIComponent(cursor)}` : ''))
+      seen.push(...p.rows.map((r) => r.teammate))
+      const loaded = p.rows.length ? seen.reduce((a, n) => a + 100 + Number(n.slice(3, 6)), 0) : 0
+      expect(loaded + p.people.restUsd!).toBeCloseTo(BIG_TOTAL, 2)
+      cursor = p.people.nextCursor
+      if (!cursor) break
+    }
+    expect(seen).toEqual(Array.from({ length: N }, (_, i) => name(N - 1 - i)))
+  })
+
+  it('the other group is empty, and says so in its figures', async () => {
+    const p = await groupPage('group=on-projects')
+    expect(p.rows).toEqual([])
+    expect(p.people).toMatchObject({ total: 0, totalUsd: 0, nextCursor: null })
+  })
+
+  it('"Find a person" searches the group on the server, and does not foot', async () => {
+    const p = await groupPage(`group=on-no-project&q=${encodeURIComponent('cap007')}`)
+    expect(p.rows.map((r) => r.teammate)).toEqual([name(7)])
+    expect(p.people).toMatchObject({ total: N, matched: 1, restUsd: null, nextCursor: null })
+  })
+
+  it('a group that is not one of the two, a malformed cursor and a page over 50 are 400s', async () => {
+    await expect(groupPage('group=everyone')).rejects.toMatchObject({ statusCode: 400 })
+    await expect(groupPage('limit=25')).rejects.toMatchObject({ statusCode: 400 })
+    await expect(groupPage('group=on-no-project&after=bm90LWEtY3Vyc29y')).rejects.toMatchObject({ statusCode: 400 })
+    await expect(groupPage('group=on-no-project&limit=51')).rejects.toMatchObject({ statusCode: 400 })
   })
 })

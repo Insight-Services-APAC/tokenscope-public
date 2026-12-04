@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Strict vs lenient directory lookups (scaling plan Phase 1 item 3).
- *
- * The strict variants are what the workers use: null ONLY for a real absence
- * (404, or a 200 with zero / ambiguous / guest-only matches) and a THROW for any
- * other HTTP status or a network failure / timeout — so a throttled Graph can
- * never read as "not in the directory". The lenient functions are wrappers over
- * the same decision and keep returning null on every failure (request handlers,
- * sign-in). Real-mode Graph with a stubbed fetch.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { DeadlinePassedError } from '../../../server/utils/resilient-fetch'
 import {
@@ -139,7 +129,6 @@ describe('getDirectoryUserByMailOrUpn — strict vs lenient', () => {
     expect(graphCalls).toHaveLength(2)
     expect(graphCalls[0]!.url).toContain('employeeOrgData')
     expect(graphCalls[1]!.url).not.toContain('employeeOrgData')
-    // Latched: the oid lookup starts on the base select and a 400 now throws.
     graphAnswers = [{ status: 400 }]
     await expect(getDirectoryUserByOidStrict(OID)).rejects.toThrow()
     expect(graphCalls[2]!.url).not.toContain('employeeOrgData')
@@ -149,7 +138,6 @@ describe('getDirectoryUserByMailOrUpn — strict vs lenient', () => {
     graphAnswers = [{ status: 400 }, { status: 400 }]
     await expect(getDirectoryUserByMailOrUpnStrict(EMAIL)).rejects.toThrow('(400)')
     expect(graphCalls).toHaveLength(2)
-    // Not latched: the next lookup still asks for employeeOrgData first.
     graphAnswers = [{ status: 200, body: { value: [user(OID, EMAIL)] } }]
     expect((await getDirectoryUserByMailOrUpnStrict(EMAIL))?.oid).toBe(OID)
     expect(graphCalls[2]!.url).toContain('employeeOrgData')

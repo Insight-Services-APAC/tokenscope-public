@@ -1,21 +1,4 @@
 #!/usr/bin/env node
-/*
- * check-plugin-version-bump.mjs — CI guard.
- *
- * Claude Code / Copilot CLI only auto-reinstall a plugin when its
- * MARKETPLACE-entry version increases (tests/unit/plugin/version-sync.test.ts
- * enforces that plugin.json and the marketplace entry agree with each
- * other — it does NOT enforce that either one actually goes UP). A
- * same-version code edit is invisible to that test and strands the whole
- * fleet on the old code silently: 0.1.25 (#174) and #115 both shipped this
- * way. This check closes that gap: if a diff touches plugin code, the
- * plugin's version AND its marketplace entry must be a STRICTLY GREATER
- * semver than origin/main's — not merely present and self-consistent.
- *
- * Run: npm run check:plugin-version-bump
- * Override the base ref (e.g. for local testing against a scratch branch):
- *   VERSION_BUMP_BASE_REF=main node scripts/check-plugin-version-bump.mjs
- */
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
@@ -24,9 +7,6 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MARKETPLACE_PATH = '.claude-plugin/marketplace.json'
 
-// Path prefixes that constitute a "plugin code change" for each distributed
-// plugin. `docOnly` entries are exact-path carve-outs so doc-only edits
-// (e.g. plugin/README.md) don't trip the gate.
 export const SURFACES = [
   {
     label: 'tokenscope (Claude plugin)',
@@ -34,6 +14,7 @@ export const SURFACES = [
     docOnly: ['plugin/README.md'],
     pluginJsonPath: 'plugin/.claude-plugin/plugin.json',
     marketplaceEntryName: 'tokenscope',
+    changelogPath: 'CHANGELOG.md',
   },
   {
     label: 'tokenscope-copilot (Copilot plugin)',
@@ -41,17 +22,16 @@ export const SURFACES = [
     docOnly: [],
     pluginJsonPath: 'copilot-plugin/plugin.json',
     marketplaceEntryName: 'tokenscope-copilot',
+    changelogPath: 'CHANGELOG.md',
   },
 ]
 
-/** Parse "x.y.z" into [x, y, z]. Throws on anything else — no silent coercion. */
 function parseSemver(v) {
   const m = typeof v === 'string' && v.match(/^(\d+)\.(\d+)\.(\d+)$/)
   if (!m) throw new Error(`not a well-formed x.y.z semver: ${JSON.stringify(v)}`)
   return [Number(m[1]), Number(m[2]), Number(m[3])]
 }
 
-/** -1 / 0 / 1 as `a` compares to `b`. Exported for the unit test. */
 export function compareSemver(a, b) {
   const [a1, a2, a3] = parseSemver(a)
   const [b1, b2, b3] = parseSemver(b)
@@ -61,7 +41,6 @@ export function compareSemver(a, b) {
   return 0
 }
 
-/** True if any changed file falls under one of `surface`'s prefixes and isn't doc-only-exempt. */
 export function touchesSurface(changedFiles, surface) {
   return changedFiles.some((f) => {
     if (surface.docOnly.includes(f)) return false
@@ -69,19 +48,34 @@ export function touchesSurface(changedFiles, surface) {
   })
 }
 
-/**
- * Pure comparator: given the changed-files list and a surface's old/new
- * versions, decide whether a bump was required and whether it happened.
- * Exported for the unit test — this is the function the five scenarios
- * (same / lower / higher / no plugin files touched / docs-only touched)
- * drive directly, without shelling out to git.
- */
 export function evaluateBump({ changedFiles, surface, oldVersion, newVersion }) {
   if (!touchesSurface(changedFiles, surface)) {
     return { required: false, ok: true, cmp: null }
   }
   const cmp = compareSemver(newVersion, oldVersion)
   return { required: true, ok: cmp > 0, cmp }
+}
+
+export function unreleasedEntryAdded(diffText, headText) {
+  const lines = String(headText).split('\n')
+  const start = lines.findIndex((l) => /^##\s+Unreleased\b/i.test(l))
+  if (start < 0) return { ok: false, reason: 'the changelog has no "## Unreleased" heading' }
+  let end = lines.findIndex((l, i) => i > start && /^## /.test(l))
+  if (end < 0) end = lines.length
+  const first = start + 2
+  const last = end
+  let at = 0
+  for (const line of String(diffText).split('\n')) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (h) {
+      at = Number(h[1])
+      continue
+    }
+    if (!at || !line.startsWith('+') || line.startsWith('+++')) continue
+    if (at >= first && at <= last && line.slice(1).trim()) return { ok: true }
+    at++
+  }
+  return { ok: false, reason: 'no line with text was added under "## Unreleased"' }
 }
 
 function git(args) {
@@ -95,11 +89,11 @@ function changedFilesAgainst(baseRef) {
     .filter(Boolean)
 }
 
-/** Read a JSON file as it existed at `ref`, or null if the path didn't exist there. */
 function readJsonAtRef(ref, relPath) {
   try {
     return JSON.parse(git(['show', `${ref}:${relPath}`]))
   } catch {
+    // absent-ok: a path new on this branch has no old version; the caller reports a null version as a failure.
     return null
   }
 }
@@ -156,6 +150,20 @@ function main() {
         newVersion: marketplaceEntryVersion(marketplaceNow, surface.marketplaceEntryName),
       },
     ]
+
+    const entry = unreleasedEntryAdded(
+      git(['diff', '-U0', `${baseRef}...HEAD`, '--', surface.changelogPath]),
+      readFileSync(resolve(root, surface.changelogPath), 'utf8'),
+    )
+    if (!entry.ok) {
+      console.error(
+        `✗ ${surface.label}: plugin surface changed but ${surface.changelogPath} has no new entry: ${entry.reason}. ` +
+          `Add a one-line entry under "## Unreleased" saying what changed for the user, naming the new plugin version.`,
+      )
+      failed = true
+    } else {
+      console.log(`✓ ${surface.label}: ${surface.changelogPath} has an Unreleased entry`)
+    }
 
     for (const { what, oldVersion, newVersion } of checks) {
       if (!oldVersion || !newVersion) {

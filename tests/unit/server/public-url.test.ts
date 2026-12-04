@@ -1,12 +1,3 @@
-/*
- * getPublicRequestURL — resolves the PUBLIC origin the client used, honouring
- * X-Forwarded-Host ONLY behind Front Door (AZURE_FRONT_DOOR_ID set). This is
- * what makes the baked bearer/OTLP endpoints reachable: behind FD the default
- * Host is the 403-blocked CA FQDN, so we must use the forwarded host.
- *
- * Pure function over env + headers — mock an h3 event (same pattern as
- * tests/integration/middleware/require-front-door.test.ts).
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import { createEvent, type H3Event } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'
@@ -25,9 +16,6 @@ function makeEvent(headers: Record<string, string>): H3Event {
   return createEvent(req, new ServerResponse(req))
 }
 
-// defineEventHandler wraps the handler in an object with a `.handler`
-// property AND makes the object itself callable via h3's runtime. Same
-// unwrap pattern as tests/integration/middleware/require-front-door.test.ts.
 type CallableHandler = (event: H3Event) => unknown
 type WrappedHandler = CallableHandler & { handler?: CallableHandler }
 function unwrap(h: unknown): CallableHandler {
@@ -60,21 +48,11 @@ describe('getPublicRequestURL', () => {
     delete process.env.AZURE_FRONT_DOOR_ID
     delete process.env.APP_PUBLIC_ORIGIN
     const url = getPublicRequestURL(makeEvent({ 'x-forwarded-host': 'evil.attacker.example' }))
-    // Full origin (not just .host) — the scheme was previously untested here,
-    // which hid the xForwardedProto-gated-on-behindFrontDoor bug (public-url.ts).
-    // https, not http: TLS terminates upstream so the container's own scheme is
-    // always http, and that cleartext origin used to be baked into durable emit
-    // credentials. The anti-spoof property under test is the HOST, unchanged.
     expect(url.origin).toBe('https://ca-tokenscope-sandbox-aue.example.azurecontainerapps.io')
     expect(url.origin).not.toContain('evil.attacker.example')
   })
 
   it('non-AFD, no APP_PUBLIC_ORIGIN, but a real X-Forwarded-Proto: https header (platform ingress terminates TLS even pre-Front-Door) → origin scheme is https', () => {
-    // Regression test for the xForwardedProto bug: the OLD code gated
-    // `xForwardedProto` on `behindFrontDoor`, so this header was silently
-    // ignored whenever AZURE_FRONT_DOOR_ID was unset — even though TLS
-    // genuinely terminates upstream of the container in every deployed
-    // environment (connection.encrypted is structurally false here).
     delete process.env.AZURE_FRONT_DOOR_ID
     delete process.env.APP_PUBLIC_ORIGIN
     const url = getPublicRequestURL(makeEvent({ 'x-forwarded-proto': 'https' }))
@@ -83,10 +61,6 @@ describe('getPublicRequestURL', () => {
   })
 
   it('behind Front Door, a multi-hop X-Forwarded-Host resolves to the TRUSTED (last) hop, never hop 1', () => {
-    // An attacker-supplied X-Forwarded-Host arrives first in the chain;
-    // Front Door appends its own value after it. h3's own xForwardedHost
-    // option takes hop 1 (`.split(',').shift()`) — public-url.ts must not
-    // delegate to it for this reason.
     process.env.AZURE_FRONT_DOOR_ID = 'b0f4f6c8-1a2b-4c3d-9e8f-abcdef012345'
     const url = getPublicRequestURL(
       makeEvent({
@@ -104,13 +78,12 @@ describe('getPublicRequestURL', () => {
       process.env.APP_PUBLIC_ORIGIN = 'https://tokenscope.example.com'
       const url = getPublicRequestURL(makeEvent({}))
       expect(url.origin).toBe('https://tokenscope.example.com')
-      expect(url.pathname).toBe('/api/v1/setup/redeem') // path from the request
+      expect(url.pathname).toBe('/api/v1/setup/redeem')
     })
 
     it('wins over a REWRITTEN Host header (proxy that rewrites Host still resolves the public origin)', () => {
       delete process.env.AZURE_FRONT_DOOR_ID
       process.env.APP_PUBLIC_ORIGIN = 'https://tokenscope.example.com'
-      // The internal CA FQDN arrives in Host (proxy rewrote it) — ignored.
       const url = getPublicRequestURL(
         makeEvent({ host: 'ca-tokenscope-example.internal.azurecontainerapps.io' }),
       )
@@ -133,10 +106,6 @@ describe('getPublicRequestURL', () => {
       delete process.env.AZURE_FRONT_DOOR_ID
       process.env.APP_PUBLIC_ORIGIN = 'not a url'
       const url = getPublicRequestURL(makeEvent({}))
-      // Full origin (not just .host) — see the note on the non-AFD test above.
-      // https, not http: TLS terminates upstream so the container's own scheme is
-      // always http, and that cleartext origin used to be baked into durable emit
-      // credentials. The anti-spoof property under test is the HOST, unchanged.
       expect(url.origin).toBe('https://ca-tokenscope-sandbox-aue.example.azurecontainerapps.io')
     })
   })
@@ -185,12 +154,9 @@ describe('.well-known OAuth metadata handlers — Vary + Cache-Control (cache-po
 })
 
 describe('X-Forwarded-Proto is honoured ONLY behind a trusted proxy chain (PR #204 review)', () => {
-  // The file-level afterEach restores AZURE_FRONT_DOOR_ID / APP_PUBLIC_ORIGIN.
   it('a spoofed http X-Forwarded-Proto cannot DOWNGRADE the origin off the trusted chain', () => {
     delete process.env.AZURE_FRONT_DOOR_ID
     delete process.env.APP_PUBLIC_ORIGIN
-    // The dangerous direction: csrf.ts derives expectedOrigin from this, so a
-    // spoofed `http` would let a plaintext origin satisfy same-origin.
     const url = getPublicRequestURL(
       makeEvent({ host: 'tokenscope.example.com', 'x-forwarded-proto': 'http' }),
     )
@@ -200,10 +166,6 @@ describe('X-Forwarded-Proto is honoured ONLY behind a trusted proxy chain (PR #2
   it('a non-loopback host with no proxy config still resolves https, not the container scheme', () => {
     delete process.env.AZURE_FRONT_DOOR_ID
     delete process.env.APP_PUBLIC_ORIGIN
-    // TLS terminates upstream, so the request's OWN scheme is always http in a
-    // container — that is what baked a cleartext origin into durable emit
-    // credentials. Absent a trusted chain we assume https rather than trusting
-    // either the header or connection.encrypted.
     const url = getPublicRequestURL(makeEvent({ host: 'tokenscope.example.com' }))
     expect(url.protocol).toBe('https:')
   })
@@ -218,11 +180,6 @@ describe('X-Forwarded-Proto is honoured ONLY behind a trusted proxy chain (PR #2
 })
 
 describe('isPublicOriginTrusted — may this origin be handed to a client as a secret destination?', () => {
-  // getPublicRequestURL always returns SOMETHING; this decides whether that
-  // something is operator-controlled or merely what the caller asked to be
-  // called. The distinction matters because the origin becomes the host a
-  // developer machine POSTs a one-time emit-handoff code to, and gets baked
-  // into durable emit credentials.
 
   it('trusts a pinned APP_PUBLIC_ORIGIN regardless of the Host header', () => {
     delete process.env.AZURE_FRONT_DOOR_ID
@@ -239,21 +196,10 @@ describe('isPublicOriginTrusted — may this origin be handed to a client as a s
   })
 
   it('does NOT trust a Front-Door deployment when the request carries no forwarded host', () => {
-    // AZURE_FRONT_DOOR_ID says the DEPLOYMENT is configured to sit behind Front
-    // Door. It does not say THIS request came from there. Without the header,
-    // getPublicRequestURL falls back to the request's own Host, so answering
-    // "trusted" here would bake whatever the caller asked to be called — the
-    // precise thing this function exists to refuse.
     //
-    // require-front-door rejects such a request today, so this is defence in
-    // depth rather than a live hole; the point is that the guard holds on its
-    // own instead of inheriting a middleware's path coverage.
     delete process.env.APP_PUBLIC_ORIGIN
     process.env.AZURE_FRONT_DOOR_ID = 'b0f4f6c8-1a2b-4c3d-9e8f-abcdef012345'
     expect(isPublicOriginTrusted(makeEvent({ host: 'attacker.example' }))).toBe(false)
-    // And the honest-but-useless case it also covers: the internal CA FQDN,
-    // which is what Host actually holds on that deployment. Baking it produces
-    // an enrolment that reports success and never emits.
     expect(
       isPublicOriginTrusted(
         makeEvent({ host: 'ca-tokenscope-sandbox-aue.internal.azurecontainerapps.io' }),
@@ -275,9 +221,6 @@ describe('isPublicOriginTrusted — may this origin be handed to a client as a s
   })
 
   it('does NOT trust the internal Container Apps FQDN', () => {
-    // The realistic case, and the one that motivated the gate: CA ingress
-    // rewrites Host to an internal FQDN no developer machine can resolve, so
-    // trusting it bakes an unreachable endpoint and emission dies silently.
     delete process.env.APP_PUBLIC_ORIGIN
     delete process.env.AZURE_FRONT_DOOR_ID
     expect(
@@ -289,26 +232,22 @@ describe('isPublicOriginTrusted — may this origin be handed to a client as a s
 })
 
 describe('the trusted-origin gate is actually applied at its call sites', () => {
-  // The provision-emit suite constructs createMcpServer directly with an
-  // origin, so it cannot notice if the ROUTE stops consulting the gate. A
-  // policy that is correct and unused is indistinguishable from one that is
-  // absent, so pin the wiring at the source, the same way the endpoint
-  // redaction guard is pinned.
   const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\s+/g, ' ')
 
-  it('the MCP route passes the origin to createMcpServer only when trusted', () => {
-    // BOTH arms, in order. Matching only up to the `?` accepted the inverted
-    // guard -- `isPublicOriginTrusted(event) ? undefined : publicUrl.origin`
-    // names the host precisely when it is untrusted, which is the bug this pin
-    // exists to catch, and it satisfied the old pattern exactly.
+  it('the MCP route hands the public origin to the server factory only when trusted', () => {
     const src = read('../../../server/api/v1/mcp/[...].ts')
-    expect(src).toMatch(
-      /createMcpServer\(\s*undefined,\s*isPublicOriginTrusted\(event\)\s*\?\s*publicUrl\.origin\s*:\s*undefined\s*,?\s*\)/,
-    )
+    // why(invariant): the origin travels in authInfo.extra and the factory reads it back, so the gate sits where the extra is built.
+    expect(src).toMatch(/\.\.\.\(isPublicOriginTrusted\(event\) \? \{ publicOrigin: publicUrl\.origin \} : \{\}\)/)
+    expect(src).toMatch(/createMcpServer\( undefined, typeof ctx\.authInfo\?\.extra\?\.publicOrigin === 'string'/)
   })
 
   it('no route hands getPublicRequestURL(...).origin to createMcpServer unguarded', () => {
     const src = read('../../../server/api/v1/mcp/[...].ts')
     expect(src).not.toMatch(/createMcpServer\(\s*undefined,\s*publicUrl\.origin\s*\)/)
+    const setsAnyOrigin = src.match(/[{,]\s*publicOrigin\s*:/g) ?? []
+    const gated = src.match(/isPublicOriginTrusted\(event\) \? \{ publicOrigin: publicUrl\.origin \}/g) ?? []
+    expect(gated).toHaveLength(1)
+    expect(setsAnyOrigin).toHaveLength(1)
+    expect(src).not.toMatch(/extra\.publicOrigin\s*=|\[['"]publicOrigin['"]\]\s*=/)
   })
 })

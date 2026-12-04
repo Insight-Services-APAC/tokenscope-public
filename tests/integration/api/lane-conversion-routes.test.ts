@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * ROUTE tests for the handlers the RLS lane conversion changed that had NO
- * route test at all (CLAUDE.md rule 10 — "a module test is not a route test";
- * the engine test cannot see the boundary).
- *
- * These are not RLS assertions — tests/integration/db/rls-force-lanes.test.ts
- * owns that, under a real non-owner with FORCE on. What these cover is the
- * BEHAVIOUR the conversion moved: several handlers had a mutation and its audit
- * row on two separate handles, so a 404 or a conflict could commit half the
- * work. Folding both into one withRequestRls transaction made them atomic, and
- * atomicity is observable without RLS: the negative paths must leave NO
- * audit_event row behind.
- *
- * Covered here (each previously had zero tests importing it):
- *   PATCH  /api/v1/me/inbox/{id}
- *   POST   /api/v1/me/identities        GET /api/v1/me/identities
- *   DELETE /api/v1/me/identities/{id}
- *   GET    /api/v1/me/projects
- *   GET    /api/v1/admin/regions
- *   POST   /api/v1/auth/logout
- *   GET    /api/v1/admin/reconciliation/anthropic/health
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -47,23 +25,18 @@ let projectId = ''
 let myInboxItemId = ''
 let peerInboxItemId = ''
 
-// Real uuid (CLAUDE.md rule 18 — z.string().uuid() enforces the version and
-// variant nibbles, so 00000000-…-0001 400s before reaching the behaviour).
 const UNKNOWN_ID = '9a1e0000-0000-4000-8000-0000000000a1'
 
 beforeAll(async () => {
   t = await startTestDb()
+  await t.client.unsafe('DROP INDEX IF EXISTS inbox_item_one_live_per_kind')
   process.env.DATABASE_URL = t.url
   process.env.NUXT_SESSION_SECRET = 'lane-routes-secret-padded-to-thirty-two!!'
   process.env.NUXT_HMAC_SESSION_KEY = 'lane-routes-hmac-key-padded-well-beyond-32-chars'
-  // The anthropic health route folds an unset endpoint into an amber
-  // 'endpoint-unset' verdict WITHOUT any outbound call — that is what keeps
-  // this suite hermetic.
   delete process.env.NUXT_ANTHROPIC_API_ENDPOINT
 
   const [r] = await t.db.insert(schema.region).values({ code: 'lr1', displayName: 'LR One' }).returning()
   regionId = r!.id
-  // A second region so /admin/regions has more than one row to return.
   await t.db.insert(schema.region).values({ code: 'lr2', displayName: 'LR Two' })
 
   const [ou] = await t.db
@@ -93,9 +66,6 @@ beforeAll(async () => {
     .values({ code: 'LR-A', codeHash: 'h-lr-a', displayName: 'LR A', type: 'billable', regionId, costOwningUnitId: ouId })
     .returning({ id: schema.project.id })
   projectId = proj!.id
-  // `effective` is a NOT NULL tstzrange — getMyProjects filters on it containing
-  // now(), so an open-ended range starting in the past is what "current member"
-  // means here.
   await t.db.insert(schema.projectAssignment).values({
     projectId,
     teammateId: devId,
@@ -199,31 +169,14 @@ describe('PATCH /me/inbox/{id} — the ack and its audit row are now one transac
       ),
     ).rejects.toMatchObject({ statusCode: 404 })
 
-    // The peer's row is untouched and nothing was audited. (This direction held
-    // before the conversion too — the throw preceded the audit write. The
-    // direction that did NOT hold is the next test.)
     expect(await auditCount('inbox-acked')).toBe(before)
     const rows = await t.client<{ ack_state: string }[]>`
       SELECT ack_state FROM inbox_item WHERE id = ${peerInboxItemId}::uuid
     `
-    expect(rows[0]!.ack_state).toBe('unread') // the schema default; untouched
+    expect(rows[0]!.ack_state).toBe('unread')
   })
 
   it('THE ATOMICITY THE CONVERSION BOUGHT: a failing audit write now rolls the ack back', async () => {
-    /*
-     * The direction that did not hold before. The audit row used to be written
-     * on a second, context-less handle AFTER the ack's own transaction had
-     * already committed, so an audit failure left an acked item with no record
-     * of who acked it — the forensic hole recordAuditEvent exists to close.
-     *
-     * Injected with a throwing BEFORE INSERT trigger rather than by RLS: this
-     * suite connects as the test database's owner/superuser, for whom even
-     * FORCE is inert (a superuser bypasses row security outright). Reaching for
-     * RLS here would produce a test that passes for the wrong reason — it did,
-     * on the first run, because the audit INSERT simply succeeded. The
-     * non-owner path is proven in tests/integration/db/rls-force-lanes.test.ts,
-     * which builds a real non-owner login for exactly this reason.
-     */
     const [fresh] = await t.db
       .insert(schema.inboxItem)
       .values({ recipientTeammateId: devId, category: 'budget', severity: 'info', subject: 'Rollback probe', body: {} })
@@ -243,7 +196,6 @@ describe('PATCH /me/inbox/{id} — the ack and its audit row are now one transac
         ),
       ).rejects.toThrow()
 
-      // THE assertion: the ack did not survive the failed audit.
       const rows = await t.client<{ ack_state: string; ack_by: string | null }[]>`
         SELECT ack_state, ack_by::text AS ack_by FROM inbox_item WHERE id = ${fresh!.id}::uuid
       `
@@ -289,7 +241,7 @@ describe('/me/identities — link, list, unlink', () => {
         ev({ session: sessionFor(devId, 'developer'), body: { system: 'github', identifier: 'lr-dev-gh', identifier_kind: 'username' } }) as never,
       ),
     ).rejects.toMatchObject({ statusCode: 409 })
-    expect(await auditCount('identity-linked')).toBe(1) // no second audit row
+    expect(await auditCount('identity-linked')).toBe(1)
   })
 
   it("claiming another teammate's PRIMARY email 409s", async () => {
@@ -433,9 +385,6 @@ describe('POST /auth/logout', () => {
     const before = await auditCount('logout')
     const out = (await logoutHandler(ev({}) as never)) as { ok: boolean }
     expect(out.ok).toBe(true)
-    // The audit write lives inside `if (session)`; withRequestRls would 401 if
-    // it were reached without one, so "no row" is the assertion that the guard
-    // still short-circuits BEFORE the lane.
     expect(await auditCount('logout')).toBe(before)
   })
 })
@@ -456,7 +405,6 @@ describe('GET /admin/reconciliation/anthropic/health', () => {
     expect(out.endpointConfigured).toBe(false)
     expect(out.total).toBe(1)
     expect(out.orgs[0]!.externalOrgId).toBe('lr-org')
-    // No key + no endpoint — the verdict is a config gap, never a red auth error.
     expect(['amber', 'red']).toContain(out.orgs[0]!.color)
   })
 

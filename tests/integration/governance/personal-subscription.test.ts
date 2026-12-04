@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Personal subscription declaration (ADR-0011 D3/D4, design §4.3, Required
- * outcome 6). Covers the ADR-0010 rule-2 corroboration carve-out and pins the
- * invariant that teammate declarations never alter provider-backed chargeback.
- */
 import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -12,6 +7,7 @@ import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import { recomputeGovernanceVerdicts } from '../../../server/governance/recompute'
 import { detectOverEmission } from '../../../server/usage/over-emission-detection'
+import { reportCondition } from '../../../server/alerts'
 
 import getHandler from '../../../server/api/v1/me/personal-subscription.get'
 import putHandler from '../../../server/api/v1/me/personal-subscription.put'
@@ -58,6 +54,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await t.client`DELETE FROM inbox_item WHERE category = 'personal-subscription-prompt'`
+  await t.client`DELETE FROM alert_condition WHERE kind = 'personal-subscription-prompt'`
   await t.client`DELETE FROM personal_subscription_declaration`
   await t.client`DELETE FROM actual_spend`
   await t.client`DELETE FROM provider_org WHERE external_org_id LIKE 'ps-authority-%'`
@@ -128,7 +125,6 @@ describe('self-service declare / list / revoke', () => {
     expect(list.declarations[0]!.subscriptionType).toBe('Claude Max')
     expect(list.declarations[0]!.monthlyCostUsd).toBe(100)
 
-    // PUT again for the SAME tool updates in place (does not duplicate).
     const updated = (await putHandler(
       ev({ method: 'PUT', session: dev(), body: { tool: 'claude-code', subscriptionType: 'Claude Max (annual)', monthlyCostUsd: 90 } }),
     )) as { updated: boolean }
@@ -274,13 +270,10 @@ describe('corroboration carve-out (ADR-0010 rule 2) — never weakened globally'
 
   it('a declared tool with no corroborating bill is NOT flagged in the no-bill lane; an undeclared tool with the same shape IS', async () => {
     await putHandler(ev({ method: 'PUT', session: dev(), body: { tool: 'claude-code', subscriptionType: 'Claude Max', monthlyCostUsd: 100 } }))
-    // No `actual_spend` bill row for either tool — both are "no bill to corroborate".
-    await otelSession('sess-declared', 'claude-code', '300.00') // above the $250 floor
-    await otelSession('sess-undeclared', 'claude-ai', '300.00') // same shape, DIFFERENT (undeclared) tool
+    await otelSession('sess-declared', 'claude-code', '300.00')
+    await otelSession('sess-undeclared', 'claude-ai', '300.00')
 
     const res = await detectOverEmission(t.db, WINDOW)
-    // Exactly one of the two (claude-ai) should be caught by the no-bill lane —
-    // the declared claude-code day must NOT contribute to it.
     expect(res.noBillFlagged).toBe(1)
     expect(res.totalNoBillUsd).toBeCloseTo(300, 2)
   })
@@ -308,6 +301,16 @@ describe('corroboration carve-out (ADR-0010 rule 2) — never weakened globally'
       usageUsd: 300,
       actionHref: '/account#personal-subscription',
     })
+    const [subj] = await t.client<{ subject: string }[]>`
+      SELECT subject FROM inbox_item WHERE category = 'personal-subscription-prompt'`
+    expect(subj!.subject).toBe('Could your claude-code usage be from a personal subscription?')
+    const openKeys = async () =>
+      (
+        await t.client<{ subject_key: string }[]>`
+          SELECT subject_key FROM alert_condition
+           WHERE kind = 'personal-subscription-prompt' AND cleared_at IS NULL ORDER BY subject_key`
+      ).map((r) => r.subject_key)
+    expect(await openKeys()).toEqual([`teammate-tool-month:${teammateId}:claude-code:2026-06`])
 
     const declarationsBefore = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM personal_subscription_declaration`
@@ -319,6 +322,14 @@ describe('corroboration carve-out (ADR-0010 rule 2) — never weakened globally'
       SELECT COUNT(*)::text AS n FROM inbox_item WHERE category = 'personal-subscription-prompt'`
     expect(promptCount[0]!.n).toBe('1')
 
+    await reportCondition(
+      t.db,
+      'personal-subscription-prompt',
+      { key: `teammate-tool-month:${teammateId}:claude-code:2026-05`, teammateId },
+      { line: 'Could your claude-code usage be from a personal subscription?', tool: 'claude-code', signalMonth: '2026-05' },
+    )
+    expect(await openKeys()).toHaveLength(2)
+
     await putHandler(
       ev({
         method: 'PUT',
@@ -326,8 +337,10 @@ describe('corroboration carve-out (ADR-0010 rule 2) — never weakened globally'
         body: { tool: 'claude-code', subscriptionType: 'Claude Max', monthlyCostUsd: 100 },
       }),
     )
+    expect(await openKeys()).toEqual([])
     const resolved = await t.client<{ ack_state: string }[]>`
       SELECT ack_state FROM inbox_item WHERE category = 'personal-subscription-prompt'`
+    expect(resolved).toHaveLength(1)
     expect(resolved[0]!.ack_state).toBe('resolved')
   })
 

@@ -1,10 +1,3 @@
-/*
- * useRagState.ragOf — RAG threshold pure function unit test.
- *
- * Pins the green / amber / red thresholds shared across UiPbar and
- * UiKpi. Edge cases on the boundaries matter — design-notes
- * §Screen 2 says amber at "≥ 75%" and red at "≥ 90%".
- */
 import { describe, it, expect } from 'vitest'
 import { ragOf, ragLabel } from '../../../app/composables/useRagState'
 
@@ -36,10 +29,9 @@ describe('ragLabel', () => {
   it('labels "Over" ONLY when budget is actually exceeded (pct > 1)', () => {
     expect(ragLabel(1.01)).toBe('Over')
     expect(ragLabel(2)).toBe('Over')
-    // The reported bug: 90–100% is red but NOT over — must NOT say "Over".
     expect(ragLabel(0.9096)).toBe('Critical')
     expect(ragLabel(0.9)).toBe('Critical')
-    expect(ragLabel(1.0)).toBe('Critical') // exactly at budget is not yet over
+    expect(ragLabel(1.0)).toBe('Critical')
   })
 
   it('labels Watch / Healthy below the red band', () => {

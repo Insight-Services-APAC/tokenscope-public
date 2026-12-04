@@ -1,36 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /usage (app/pages/usage/index.vue) — the ADR 0012 page contract, on the
- * W2-rebuilt page (developer-pages build).
- *
- * The rules this file pins are UNCHANGED by the rebuild:
- *
- *   D1 — the headline is ATTRIBUTED USAGE by default, on every surface that
- *        claims to show your usage;
- *   D3 — the headline names its lens in the copy the reader sees;
- *   D4 — the quota tile's operands ARE the headline figures beside it, and the
- *        provider-reported figure never renders as a competing month total;
- *   D2 — the billing figure is reachable, but only through a selected lens;
- *   D5 — a declared personal subscription is disclosed, not alarmed about.
- *
- * What CHANGED under them (W2 D17): the month band's quota BAR and pace column
- * became the four-tile hero — the quota tile carries the same operands (the
- * run-rate value, the quota denominators, the exhaustion states) through the
- * SAME server-built headline, so decision 4 still holds by construction. The
- * old `util-bar`/`pace-figure` assertions are re-pinned on the tile.
- *
- * What changed AGAIN (owner ruling 2026-08-05): the two cards this file used to
- * mount for real — "What is and is not chargeable" (MeLensDisclosure's card
- * variant) and "What kind of AI work drove this" (ConsumptionHeroCard) — are
- * RETIRED. The rules above are about HONESTY, not about those cards existing,
- * so every one of them is re-pinned on the surface that now carries the
- * meaning: D5 on the (i) that the disclosure became, D1's provider-reported
- * rule strengthened to "renders nowhere", and the last describe in this file
- * proving both cards are actually gone (re-mount either → it fails).
- *
- * Same mounting idiom as reporting-shell.test.ts: stub the Nuxt auto-import
- * globals, register pass-through stubs for the UI kit, wrap in <Suspense>.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { PERSONAL_LENS_COPY } from '../../../shared/usage/lens'
 import { defineComponent, ref, computed } from 'vue'
@@ -39,12 +7,11 @@ import { stubServerClock } from '../../helpers/server-clock'
 import ConsumptionPage from '../../../app/pages/usage/index.vue'
 import LensDisclosure from '../../../app/components/me/LensDisclosure.vue'
 
-/** The developer's real July: attributed usage over a $3,100 quota = 221%. */
+vi.mock('../../../app/composables/useActivityFirstPage', () => ({ useActivityFirstPage: () => ({}) }))
+
 const ATTRIBUTED_MONTH = '6846.35'
 const QUOTA = '3100.00'
-/** What Anthropic + GitHub reported — the reconciliation reference, not a headline. */
 const PROVIDER_TRUTH = '1449.70'
-/** What actually cross-charges. */
 const CHARGEABLE = '6.12'
 
 const runRate = (mtd: string, isProjection = true) => ({
@@ -85,7 +52,6 @@ const heroWindow = {
   days_in_month: 31,
 }
 
-/** The W2 hero tiles for each lane — the lead tile carries the band figure. */
 const usageTiles = [
   { key: 'attributed', value_usd: ATTRIBUTED_MONTH, delta_pct: 0.12, delta_empty_reason: null },
   {
@@ -170,7 +136,6 @@ const fixture = (over: Record<string, unknown> = {}) => ({
   ...over,
 })
 
-/** The chargeback-lane fixture: headline AND tiles move together. */
 const chargebackFixture = () =>
   fixture({
     headline: chargebackHeadline(),
@@ -191,7 +156,7 @@ const STUBS = {
   ChartsStackedBars: true,
   ChartsTrendArea: true,
   ChartRankedBar: true,
-  MeLensDisclosure: LensDisclosure, // the REAL disclosure (its `dot` variant)
+  MeLensDisclosure: LensDisclosure,
   ReportingLaneToggle: {
     props: ['modelValue', 'captions'],
     template:
@@ -203,7 +168,6 @@ const STUBS = {
   DateRangeControl: { template: '<div data-testid="date-range-stub" />' },
   CcHeaderNotes: true,
   SessionDetailDrawer: true,
-  // §F4: Activity owns its own keyset fetch; pinned in its own component test.
   ActivityCard: { template: '<div data-testid="activity-card-stub" />' },
   ActivityDetailDrawer: { props: ['activity'], template: '<div data-testid="act-drawer" :data-activity="activity ?? \'\'" />' },
   HomeNeedsTaggingPanel: true,
@@ -214,10 +178,6 @@ const STUBS = {
   Icon: true,
 }
 
-// The page's TEMPLATE references the auto-imported formatters, which compile
-// to `_ctx.fmtUsd` — resolved through the instance proxy, so they are provided
-// as global MOCKS (not globalThis stubs). Mirrors the app's fmtUsd formatting
-// (thousands separators) so text assertions are realistic.
 const FORMAT_MOCKS = {
   fmtUsd: (n: number | string | null | undefined) =>
     n == null || n === '' || !Number.isFinite(Number(n))
@@ -228,17 +188,9 @@ const FORMAT_MOCKS = {
   clientMeta: () => ({ name: 'Claude Code', icon: 'x' }),
 }
 
-/** The lane the page asked the server for, captured off the ME-USAGE fetch only. */
 let requestedLane = ''
 
-/**
- * `askedLane` is what the URL ref holds; the fixture's `headline.lane` is what
- * the server answered with. They are the SAME on a settled page and DIFFER for
- * the whole of a lens switch, which is the state this file pins below.
- */
 async function mountPage(data = fixture(), askedLane?: 'usage' | 'chargeback') {
-  // Script-scope references (inside computed()s) resolve via globalThis;
-  // template references via the instance proxy (mocks). Provide both.
   for (const [k, v] of Object.entries(FORMAT_MOCKS)) vi.stubGlobal(k, v)
   vi.stubGlobal('useSession', () => ({
     session: ref({ teammateId: 't1', displayName: 'Priya' }),
@@ -255,6 +207,7 @@ async function mountPage(data = fixture(), askedLane?: 'usage' | 'chargeback') {
   }))
   requestedLane = ''
   stubServerClock()
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: { value?: Record<string, unknown> } }) => {
     const q = computed(() => opts?.query?.value ?? {})
     const isMain = url.startsWith('/api/v1/me/usage')
@@ -298,24 +251,13 @@ describe('/usage — one quantity, labelled (ADR 0012 D1/D3)', () => {
   it('the headline names its lens in the copy the reader sees (D3)', async () => {
     const { w } = await mountPage()
     expect(w.find('[data-testid="mtd-basis"]').text()).toContain('attributed usage')
-    // ...and the month it belongs to, from the SERVER-resolved window.
     expect(w.find('[data-testid="month-band"]').text()).toContain('July 2026')
   })
 
   it('the provider-reported figure never renders as a competing month total', async () => {
-    /*
-     * RE-PINNED, and STRICTER than before. This used to allow the figure inside
-     * the "What is and is not chargeable" card's three-scalar row and assert it
-     * appeared nowhere else. That card is retired (owner ruling 2026-08-05) and
-     * the compressed (i) that replaced it does not reprint the figure, so the
-     * honest pin is now absolute: $1,449.70 is a reconciliation reference the
-     * server compares against, and it renders on this page nowhere at all.
-     */
     const { w } = await mountPage()
     expect(w.text()).not.toContain('1,449.70')
     expect(w.find('[data-testid="mtd-scalar"]').text()).not.toContain('1,449.70')
-    // Guard the guard: the fixture really does carry it, so this cannot pass by
-    // the payload simply not having the operand.
     expect(fixture().disclosure.provider_reported_usd).toBe(PROVIDER_TRUTH)
   })
 })
@@ -324,20 +266,17 @@ describe('/usage — the quota tile and the figure beside it share operands (D4)
   it("the quota tile's value is the headline's OWN run rate, never the other lane's", async () => {
     const { w } = await mountPage()
     const tile = w.find('[data-testid="me-tile-quota"]')
-    // The fixture's run rate is 2x its own MTD; the tile must therefore show
-    // 2 x 6,846.35 and never 2 x 1,449.70.
     expect(tile.text()).toContain('13,692.70')
     expect(tile.text()).not.toContain('2,899.40')
-    // And the operand it divides by is on screen beside it.
     expect(w.find('[data-testid="mtd-scalar"]').text()).toContain('6,846.35')
   })
 
   it('spells the quota operands out on the tile, so the quotient can be checked', async () => {
     const { w } = await mountPage()
     const tile = w.find('[data-testid="me-tile-quota"]').text()
-    expect(tile).toContain('3,100.00') // the quota
-    expect(tile).toContain('100.00') // the allowance
-    expect(tile).toContain('3,000.00') // the allocations
+    expect(tile).toContain('3,100.00')
+    expect(tile).toContain('100.00')
+    expect(tile).toContain('3,000.00')
   })
 })
 
@@ -377,7 +316,6 @@ describe('/usage — the quota tile on the last day of the month (defect 4)', ()
       fixture({ headline: usageHeadline({ isProjection: false, quotaState: { state: 'not-at-this-pace' } }) }),
     )
     const tile = w.find('[data-testid="me-tile-quota"]')
-    // The MTD figure, not a scaled forecast (~2x) — and not the "~" prefix.
     expect(tile.text()).toContain('6,846.35')
     expect(tile.text()).not.toContain('13,692.70')
     expect(tile.text()).toContain('so far')
@@ -423,11 +361,6 @@ describe('/usage — the lens is selectable and says so (D2)', () => {
   })
 
   it('the quota tile is "—" under the chargeback lens, WITH the reason (T15)', async () => {
-    /*
-     * The defect in one sentence: a percentage whose numerator comes from the
-     * other lane. Under §B there is no §A numerator to put over the quota, so
-     * the tile says WHY instead of drawing one — never a silently empty tile.
-     */
     const { w } = await mountPage(chargebackFixture())
     const tile = w.find('[data-testid="me-tile-quota"]')
     expect(tile.text()).toContain('—')
@@ -438,22 +371,12 @@ describe('/usage — the lens is selectable and says so (D2)', () => {
 
 describe('/usage — a lens switch in flight keeps the label with the figure (D4)', () => {
   it('keeps the control, its caption and the basis on the lane the FIGURE is in', async () => {
-    /*
-     * `useFetch` holds the previous body for the whole of a refetch — it only
-     * assigns `data.value` when the new promise resolves. So between the click
-     * and the response the URL says chargeback while the figures are still the
-     * usage ones. Binding the control straight to the URL ref put a Chargeback
-     * label and caption above a usage number: decision 4 broken in the one
-     * interaction the lens exists for.
-     */
     const { w, laneRef, returnedLane } = await mountPage(fixture(), 'chargeback')
-    // Guard the guard: this pins nothing unless the two genuinely differ.
     expect(returnedLane).toBe('usage')
     expect(laneRef.value).toBe('chargeback')
     expect(laneRef.value).not.toBe(returnedLane)
 
     expect(w.find('[data-testid="lane-toggle"]').attributes('data-lane')).toBe('usage')
-    // The USAGE caption, read from its own definition rather than quoted.
     expect(w.find('[data-testid="lane-caption"]').text()).toContain(
       PERSONAL_LENS_COPY.usage.caption,
     )
@@ -485,23 +408,12 @@ describe('/usage — a lens switch in flight keeps the label with the figure (D4
     const { w, laneRef } = await mountPage()
     await w.find('[data-testid="lane-chargeback"]').trigger('click')
     expect(laneRef.value).toBe('chargeback')
-    // The response has not moved, so the card reads as provisional rather than
-    // as a control that did nothing.
     expect(w.find('[data-testid="lane-toggle"]').attributes('data-lane')).toBe('usage')
     expect(w.find('[data-testid="month-band-figures"]').attributes('aria-busy')).toBe('true')
   })
 })
 
 describe('/usage — declared personal subscription is disclosed, not alarmed (D5)', () => {
-  /*
-   * SAME INVARIANT, NEW SURFACE. D5 is answered on this page by the (i) on the
-   * lane toggle (MeLensDisclosure `dot`), not by the retired "What is and is
-   * not chargeable" card. What D5 requires — how much of the figure is
-   * declared-personal, and what the declaration does and does not do — is
-   * pinned below on the popover. The DECLARED-AT DATE is the one operand that
-   * did not come with it: it is on /account, which this popover links to, and
-   * a reader asking why their usage does not cross-charge does not need it.
-   */
   it('names the tool, the plan, the price and the usage behind it', async () => {
     const { w } = await mountPage()
     const line = w.find('[data-testid="declared-personal-claude-code"]').text()
@@ -509,10 +421,7 @@ describe('/usage — declared personal subscription is disclosed, not alarmed (D
     expect(line).toContain('Claude Max 20')
     expect(line).toContain('$200.00')
     expect(line).toContain('6,800.00')
-    // NOT "never charged back" — migration 0105:16-19 says a declaration never
-    // changes a chargeback verdict. See the LensDisclosure header.
     expect(line).toContain('does not by itself change what is charged back')
-    // …and it sits behind the (i), not in the page body (D12, owner ruling).
     expect(w.find('[data-testid="lens-disclosure-dot"]').exists()).toBe(true)
     expect(
       w.find('[data-testid="lens-disclosure-dot"]').find('[data-testid="info-dot-trigger"]').exists(),
@@ -520,12 +429,6 @@ describe('/usage — declared personal subscription is disclosed, not alarmed (D
   })
 
   it('keeps the chargeback-follows-the-bill sentence and the account-page route', async () => {
-    /*
-     * The four-line paragraph is gone; the two things a reader needs at the
-     * moment they ask are not. The lead sentence is the NARROW true one (mig
-     * 0105:16-19 — chargeback follows the bill, the declaration does not confer
-     * the escape), and the manage-declarations link still reaches /account.
-     */
     const { w } = await mountPage()
     const lead = w.find('[data-testid="lens-disclosure-lead"]').text()
     expect(lead).toContain('Chargeback follows the provider bill')
@@ -543,18 +446,10 @@ describe('/usage — declared personal subscription is disclosed, not alarmed (D
     ]) {
       expect(caption).not.toContain(hedge)
     }
-    // And the positive: it says what the figure IS, in the present tense.
     expect(caption).toContain('spent')
   })
 
   it('with NO declaration and a material gap, points at the review flow instead', async () => {
-    /*
-     * Re-pinned per TOOL. The card wrapped these branches in
-     * `lens-disclosure-declared` / `lens-disclosure-undeclared` group divs; the
-     * (i) renders one sentence per tool with no group wrapper, so the pin moves
-     * to the sentences themselves — which is where the per-tool rule (a Claude
-     * declaration must not swallow a Copilot gap) actually lives.
-     */
     const { w } = await mountPage(fixture({ disclosure: disclosure(false) }))
     expect(w.find('[data-testid="undeclared-gap-claude-code"]').exists()).toBe(true)
     expect(w.find('[data-testid="declared-personal-claude-code"]').exists()).toBe(false)
@@ -564,13 +459,6 @@ describe('/usage — declared personal subscription is disclosed, not alarmed (D
   })
 
   it('says nothing per-tool when there is nothing to disclose — but still explains the lens', async () => {
-    /*
-     * The CARD was gated on "is there a declaration, a gap, or a missing
-     * record", because a page-body block with nothing to say is noise. The (i)
-     * is not gated: it costs a reader nothing until they open it, and "why
-     * doesn't my usage cross-charge?" is asked at the toggle in every month.
-     * So the per-tool sentences still disappear; the lead sentence does not.
-     */
     const { w } = await mountPage(
       fixture({ disclosure: { ...disclosure(false), tool_gaps: [] } }),
     )
@@ -593,7 +481,6 @@ describe('/usage — the parts this rebuild did not change', () => {
     const chip = w.find('[data-testid="activity-chip-research"]')
     expect(chip.exists()).toBe(true)
     expect(chip.text()).toContain('research')
-    // Drawer starts closed, opens with the clicked activity.
     expect(w.find('[data-testid="act-drawer"]').attributes('data-activity')).toBe('')
     await chip.trigger('click')
     expect(w.find('[data-testid="act-drawer"]').attributes('data-activity')).toBe('research')
@@ -601,42 +488,16 @@ describe('/usage — the parts this rebuild did not change', () => {
 })
 
 describe('/usage — the two retired cards (owner ruling 2026-08-05)', () => {
-  /*
-   * MUTATION PROOF. Re-mount either card on the page and exactly one of these
-   * fails, because each keys on the retired component's OWN root testid rather
-   * than on a string that some other card might also carry.
-   */
   it('"What is and is not chargeable" is gone — the card, its three scalars and its paragraph', async () => {
-    /*
-     * WHERE ITS MEANING WENT, assertion by assertion:
-     *   - attributed usage / chargeable  → the lane toggle + the hero tiles
-     *     (the lead tile becomes Chargeable in the billed lane with Attributed
-     *     usage beside it — pinned by the D2 describe above);
-     *   - providers reported             → nowhere, deliberately: it is a
-     *     server-side reconciliation operand, pinned absent by the D1 describe;
-     *   - the declaration paragraph      → the (i) on the lane toggle, pinned
-     *     by the D5 describe above;
-     *   - "you are viewing the chargeback lens, budgets measure attributed
-     *     usage" → the quota tile's stated reason (the D2 describe's last test).
-     */
     const { w } = await mountPage()
     expect(w.find('[data-testid="lens-disclosure"]').exists()).toBe(false)
     expect(w.find('[data-testid="lens-disclosure-figures"]').exists()).toBe(false)
     expect(w.text()).not.toContain('What is and is not chargeable')
     expect(w.text()).not.toContain('providers reported')
-    // The paragraph's own giveaway clause, which the compressed (i) drops.
     expect(w.text()).not.toContain('chargeback follows the provider bill, so usage with no Insight')
   })
 
   it('"What kind of AI work drove this" is gone — card, groups, chips and basis caption', async () => {
-    /*
-     * WHERE ITS MEANING WENT: "what drove this" is answered by Daily spend (the
-     * trend card), the Claude/Copilot engagement pair (each provider in its own
-     * vocabulary), Top models with its coverage footer, and Where it went. The
-     * card's own r1-F1 invariant — never sum across bases — is not lost either:
-     * with no card there is no cross-basis surface to violate it, and the
-     * one-scalar-per-basis rule is pinned on the band above (D1).
-     */
     const { w } = await mountPage()
     expect(w.find('[data-testid="consumption-hero"]').exists()).toBe(false)
     expect(w.find('[data-testid="hero-group-telemetry"]').exists()).toBe(false)
@@ -644,19 +505,13 @@ describe('/usage — the two retired cards (owner ruling 2026-08-05)', () => {
     expect(w.findAll('[data-testid^="hero-chip-"]')).toHaveLength(0)
     expect(w.text()).not.toContain('What kind of AI work drove this')
     expect(w.text()).not.toContain('never summed across groups')
-    // The surfaces that DO answer it are on the page — the retirement is a
-    // replacement, not a deletion.
     expect(w.find('[data-testid="trend-card"]').exists()).toBe(true)
     expect(w.find('[data-testid="top-models-card"]').exists()).toBe(true)
-    // (Where it went rides its own leg, which this ADR fixture does not seed —
-    // usage-rebuild.test.ts is where that card's contract is pinned.)
     expect(w.find('[data-testid="engagement-claude"]').exists()).toBe(true)
     expect(w.find('[data-testid="engagement-copilot"]').exists()).toBe(true)
   })
 
   it('the ONE-SCALAR rule still holds with both cards gone', async () => {
-    // The band is the page's only MTD-shaped scalar, in the resolved lane —
-    // the invariant the retired hero's chips were the other risk to.
     const { w } = await mountPage()
     expect(w.findAll('[data-mtd-scalar]')).toHaveLength(1)
     expect(w.find('[data-mtd-scalar]').attributes('data-mtd-scalar')).toBe('usage')

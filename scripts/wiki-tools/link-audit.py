@@ -20,12 +20,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WIKI = REPO_ROOT / "docs" / "wiki"
-# Reports go OUTSIDE docs/wiki/ so the wiki-publish workflow doesn't ship them to GH wiki.
 REPORT_DIR = REPO_ROOT / "scripts" / "wiki-tools" / "reports"
 REPORT = REPORT_DIR / "link-audit-latest.md"
 
-# Match markdown links but not images (no leading !) and not reference style.
-# Group 1 = label, group 2 = target (may include #anchor and trailing space+title which we strip).
 LINK_RE = re.compile(r"(?<!\!)\[([^\]]+)\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
 
@@ -69,7 +66,6 @@ def build_namespace():
         slug = source_to_flat(rel)
         flat_slugs.add(slug)
         slug_to_source[slug] = rel
-        # Fuzzy index: basename without .md, lowercase
         base = p.stem
         by_basename[base.lower()].append((rel, slug))
     return flat_slugs, slug_to_source, by_basename
@@ -90,23 +86,17 @@ def transform_link(target, src_rel, known_prefixes):
     Returns (transformed, anchor): the transformed slug + optional anchor.
     """
     t = target.strip()
-    # Strip optional title: [x](path "title") or 'title'
     t = t.split(' "', 1)[0].split(" '", 1)[0].strip()
-    # Pure anchor — caller handles
     if t.startswith("#"):
         return None, t.lstrip("#")
-    # Split target + anchor
     if "#" in t:
         path_part, anchor = t.split("#", 1)
     else:
         path_part, anchor = t, ""
 
-    # Normalize leading "./" — same-dir explicit form.
     if path_part.startswith("./"):
         path_part = path_part[2:]
 
-    # Step 1: same-dir bare reference inside a subdir-sourced file.
-    # If src is in a subdir AND path_part has no '/' AND no '../', rewrite to <prefix>-<name>
     src_parts = src_rel.parts
     in_subdir = len(src_parts) > 1
     if in_subdir and "/" not in path_part and ".." not in path_part:
@@ -115,22 +105,16 @@ def transform_link(target, src_rel, known_prefixes):
             path_part = f"{prefix}-Overview.md"
         elif path_part.endswith(".md"):
             path_part = f"{prefix}-{path_part}"
-        # else: not a .md target (probably image, code etc.) — skip rewrite
 
-    # Step 2: cross-subdir prefixed forms: (P/...) and (../P/...) -> P-...
     for p in known_prefixes:
-        # (P/README.md...) -> (P-Overview.md...)
         path_part = re.sub(rf"^{re.escape(p)}/README\.md$", f"{p}-Overview.md", path_part)
         path_part = re.sub(rf"^\.\./{re.escape(p)}/README\.md$", f"{p}-Overview.md", path_part)
-        # (P/Foo.md) -> (P-Foo.md)
         path_part = re.sub(rf"^{re.escape(p)}/", f"{p}-", path_part)
         path_part = re.sub(rf"^\.\./{re.escape(p)}/", f"{p}-", path_part)
 
-    # Step 3: bare ../ collapse to root
     if path_part.startswith("../"):
         path_part = path_part[3:]
 
-    # Step 4: strip .md extension
     if path_part.endswith(".md"):
         path_part = path_part[:-3]
 
@@ -156,7 +140,6 @@ def main():
     flat_slugs, slug_to_source, by_basename = build_namespace()
     known_prefixes = sorted({p.parts[0] for p in (slug_to_source.values()) if len(p.parts) > 1})
 
-    # Anchor cache by flat slug
     heading_cache = {}
 
     def get_headings_for_slug(slug):
@@ -178,7 +161,6 @@ def main():
 
     for p in sorted(WIKI.rglob("*.md")):
         rel = p.relative_to(WIKI)
-        # Skip the audit report itself
         if p.name.startswith("_link-audit-"):
             continue
         try:
@@ -192,11 +174,9 @@ def main():
             raw_target = m.group(2)
             transformed, anchor = transform_link(raw_target, rel, known_prefixes)
 
-            # External -> skip
             stripped = raw_target.strip().split(' "', 1)[0].split(" '", 1)[0]
             if is_external(stripped):
                 continue
-            # Anchor-only — verify in own slug headings
             if transformed is None:
                 hs = get_headings_for_slug(own_slug)
                 if anchor and slugify_anchor(anchor) not in hs:
@@ -211,13 +191,9 @@ def main():
                     broken_count += 1
                 continue
 
-            # Skip image-like or non-md targets that don't end in something we resolve
             if transformed == "" or transformed.endswith("/"):
                 continue
-            # Heuristic: skip targets that look like raw repo paths (e.g., ../../lib/content/README.md)
-            # — those don't apply to the wiki namespace at all and can't be auto-fixed.
             if transformed.startswith("../") or "/" in transformed:
-                # Still note as broken-on-wiki
                 findings.append({
                     "source": str(rel),
                     "label": label,
@@ -229,9 +205,7 @@ def main():
                 broken_count += 1
                 continue
 
-            # Match against flat slugs
             if transformed in flat_slugs:
-                # Verify anchor if any
                 if anchor:
                     hs = get_headings_for_slug(transformed)
                     if slugify_anchor(anchor) not in hs:
@@ -246,23 +220,12 @@ def main():
                         broken_count += 1
                 continue
 
-            # Broken on wiki
             broken_count += 1
             sugs = fuzzy_suggestions(transformed, by_basename)
-            # Filter out the broken one itself
             sugs = [s for s in sugs if s != transformed]
             if len(sugs) == 1:
-                # HIGH confidence — propose source rewrite that survives the publish transform
                 target_slug = sugs[0]
-                # Find the source path for the suggested slug
                 target_src = slug_to_source[target_slug]
-                # Compute the source-side link we should write so that publish produces target_slug.
-                # Strategy: write a path that matches the workflow's expected forms.
-                # If src is in subdir P and target is in subdir P (same): write "Sibling.md"
-                # If src is in subdir P and target is in subdir Q (different): write "../Q/File.md"
-                # If src is in root and target is in subdir Q: write "Q/File.md"
-                # If src is in subdir and target is in root: write "../File.md"
-                # If src is in root and target is in root: write "File.md"
                 src_dir = rel.parts[0] if len(rel.parts) > 1 else None
                 tgt_dir = target_src.parts[0] if len(target_src.parts) > 1 else None
                 tgt_name = target_src.parts[-1]
@@ -297,7 +260,6 @@ def main():
                     "suggestion": sugs if sugs else None,
                 })
 
-    # Apply fixes
     if not args.dry_run:
         for p, edits in file_edits.items():
             text = p.read_text(errors="replace")
@@ -319,7 +281,6 @@ def main():
     for f in findings:
         by_kind[f["kind"]] += 1
 
-    # Report
     lines = []
     lines.append("---")
     lines.append("title: Wiki Link Audit (publish-transform aware)")

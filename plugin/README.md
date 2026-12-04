@@ -481,9 +481,10 @@ Claude-specific surface.
 
 ## What this plugin does NOT do
 
-- Block Claude — TokenScope never enforces. Going over budget raises an item in
-  your TokenScope inbox (in the web app), not a hard stop. TokenScope does not
-  send Teams messages or email.
+- Block Claude — TokenScope never enforces. Going over budget shows on the
+  project and to its managers and Business Unit owners in the web app, not as a
+  hard stop. TokenScope only emails people who turn email on, and only where the
+  deployment can send mail.
 - Send your project name to any AI coach — the project name/code is not
   emitted; the hash is a stable identifier, not a secret.
 - The durable OAuth emit **refresh token** lives in `~/.claude/settings.json` on

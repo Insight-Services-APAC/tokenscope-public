@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/me/sessions/{sid}/assign — the universal tag/re-tag/correction
- * primitive (mig 0021). Verifies, against a real DB + the actual handler:
- *   - assign to a project (re-point): AR rows get project_id + COU
- *   - un-assign (project_id: null): AR rows go back to project_id NULL (unallocated)
- *   - set/clear activity
- *   - membership gate (403) when assigning to a project you're not a member of
- *   - ownership: a conversation with no AR rows for you → 403
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -22,7 +13,6 @@ let regionId: string
 let ouId: string
 let projAId: string
 let projBId: string
-// Claude's session.id is a uuid in practice (audit_event.subject_id is uuid).
 const CONV = '0a111111-2222-4333-8444-555566667777'
 
 beforeAll(async () => {
@@ -41,11 +31,8 @@ beforeAll(async () => {
   projAId = pa!.id
   const [pb] = await t.db.insert(schema.project).values({ code: 'AS-B', codeHash: 'h-as-b', displayName: 'B', type: 'billable', regionId, costOwningUnitId: ouId }).returning()
   projBId = pb!.id
-  // dev is a member of A only.
   await t.client.unsafe(`INSERT INTO project_assignment (project_id, teammate_id, effective) VALUES ('${projAId}','${devId}','[2026-01-01,2099-01-01)'::tstzrange)`)
 
-  // An UNALLOCATED conversation already in the ledger (project_id NULL), as the
-  // joiner would itemise it.
   const inst = randomUUID()
   await t.client.unsafe(`
     INSERT INTO instance_attestation (instance_id, principal_oid, principal_email, teammate_id, tool, session_token_hash, ts_start, region_id, org_unit_id, attestation_state)
@@ -111,7 +98,7 @@ describe('assign — tag / re-tag / un-assign corrections', () => {
   it('tags an activity (orthogonal, preserves the project)', async () => {
     await assignHandler(ev({ sid: CONV, body: { activity: 'research' }, session: devSession() }) as unknown as Parameters<typeof assignHandler>[0])
     const s = await arState()
-    expect(s.project_id).toBe(projAId) // preserved
+    expect(s.project_id).toBe(projAId)
     expect(s.activity).toBe('research')
   })
 
@@ -119,8 +106,8 @@ describe('assign — tag / re-tag / un-assign corrections', () => {
     const out = await assignHandler(ev({ sid: CONV, body: { project_id: null }, session: devSession() }) as unknown as Parameters<typeof assignHandler>[0])
     expect(out.project_id).toBeNull()
     const s = await arState()
-    expect(s.project_id).toBeNull() // unallocated again
-    expect(s.activity).toBe('research') // activity untouched
+    expect(s.project_id).toBeNull()
+    expect(s.activity).toBe('research')
   })
 
   it('clears the activity (activity: null)', async () => {

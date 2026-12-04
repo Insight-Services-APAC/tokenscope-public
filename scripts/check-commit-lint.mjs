@@ -1,29 +1,12 @@
 #!/usr/bin/env node
-/*
- * PreToolUse gate (Bash matcher, .claude/settings.json): before `git commit`,
- * eslint the files the commit can include, and refuse on errors.
- *
- * Why a gate and not a habit: on 2026-10-08 a commit was made straight after a
- * lint run had printed a failure, because the commit was chained after the
- * check instead of conditioned on it. Lint on a handful of files takes a few
- * seconds; typecheck and tests stay with CI and the integrator (CLAUDE.md 4b).
- *
- * The files: what is staged, plus unstaged and untracked files when the same
- * command stages them (`git add … && git commit`, `git commit -a`). A dirty
- * file the commit cannot include never blocks it. Commands are recognised by
- * the backlink gate's parser (newlines, wrappers, git's global options).
- * Fails OPEN when it cannot start (no eslint, no git, unreadable input); once
- * eslint runs, any failure to finish cleanly refuses the commit.
- */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { gitOrGh, simpleCommands, unmodelledForm } from './check-no-upstream-backlinks.mjs'
+import { currentBranch, gitOrGh, mayRunGit, pushConfigRedirects, simpleCommands, unmodelledForm } from './check-no-upstream-backlinks.mjs'
 
 const LINTABLE = /\.(m?js|cjs|ts|mts|vue)$/
 
-/** `{ commit, stages }`: does the command commit, and does it stage first? */
 export function commitShape(command) {
   let commit = false
   let stages = false
@@ -43,6 +26,15 @@ export function isCommit(command) {
   return commitShape(command).commit
 }
 
+export function lintDecision(command, { branch = null, pushRedirected = false, aliasOf } = {}) {
+  const shape = commitShape(command)
+  if (shape.commit || mayRunGit(command)) {
+    const why = unmodelledForm(command, branch, pushRedirected, aliasOf)
+    if (why) return { refused: why }
+  }
+  return shape.commit ? { lint: true, stages: shape.stages } : null
+}
+
 export function changedFiles(stages, git = (args) => execFileSync('git', args, { encoding: 'utf8' })) {
   const names = git(['diff', '--cached', '--name-only', '--diff-filter=ACMR']).split('\n')
   if (stages) {
@@ -58,7 +50,6 @@ function deny(reason) {
   )
 }
 
-/** ESLint's own JS entry point, launched with process.execPath on every platform. */
 export function eslintEntry() {
   return join('node_modules', 'eslint', 'bin', 'eslint.js')
 }
@@ -70,19 +61,12 @@ function main() {
   } catch {
     return
   }
-  const shape = commitShape(command)
-  // The files to lint are found in this directory, so a commit the gate cannot
-  // model (another checkout, a wrapper, an alias…) is refused rather than waved through.
-  if (shape.commit || /\bgit\b/.test(command)) {
-    const why = unmodelledForm(command)
-    if (why) {
-      deny(`Lint gate: cannot check this commit: ${why}.`)
-      return
-    }
+  const shape = lintDecision(command, { branch: currentBranch(), pushRedirected: pushConfigRedirects() })
+  if (shape?.refused) {
+    deny(`Lint gate: cannot check this commit: ${shape.refused}.`)
+    return
   }
-  if (!shape.commit) return
-  // ESLint's JS entry run by this Node: the .bin shim is eslint.cmd on Windows,
-  // which Node will not spawn without a shell.
+  if (!shape) return
   const eslint = eslintEntry()
   if (!existsSync(eslint)) return
   let files

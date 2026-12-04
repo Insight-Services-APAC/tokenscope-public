@@ -1,8 +1,3 @@
-/*
- * project_manager_grant + project_request (migs 0164, 0170,
- * docs/design/project-requests/00-spec.md). CHECKs, the partial unique index and
- * the RLS policies live in the migration — never ship drizzle-kit output for these.
- */
 import { sql } from 'drizzle-orm'
 import { pgTable, uuid, text, timestamp, numeric } from 'drizzle-orm/pg-core'
 import { teammate, region, orgUnit } from './identity'
@@ -25,9 +20,7 @@ export const projectRequest = pgTable('project_request', {
   requesterTeammateId: uuid('requester_teammate_id')
     .notNull()
     .references(() => teammate.id),
-  // 'pending' | 'approved' | 'rejected' | 'withdrawn'
   status: text('status').notNull().default('pending'),
-  // 'person' | 'connector' (reserved; no v1 writer)
   source: text('source').notNull().default('person'),
   suggestedCode: text('suggested_code'),
   displayName: text('display_name').notNull(),
@@ -52,6 +45,5 @@ export const projectRequest = pgTable('project_request', {
   decidedAt: timestamp('decided_at', { withTimezone: true }),
   decisionNote: text('decision_note'),
   createdProjectId: uuid('created_project_id').references(() => project.id, { onDelete: 'set null' }),
-  // mig 0170: client-generated, unique per requester (partial index in the migration).
   idempotencyKey: uuid('idempotency_key'),
 })

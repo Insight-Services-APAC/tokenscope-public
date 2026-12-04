@@ -140,6 +140,7 @@ same `path`.
 | `unit_type` | TEXT NOT NULL | `bu` / `team` / `practice` — region-variable |
 | `is_cost_owning_unit` | BOOL NOT NULL = false | designable at any level |
 | `retired_at` | TIMESTAMPTZ | soft-retire (mig 0022); NULL = active. Set when a cost centre that still has history (referencing projects/teammates) is retired — a hard DELETE is only allowed when the unit is empty |
+| `finance_code` | TEXT | the code a finance system uses for the unit (mig 0234); NULL = not set. Free text set by an admin, trimmed, at most 64 characters (enforced by the admin write, not the table), not unique. Printed in the finance ledger download |
 | `metadata` | JSONB | |
 | `source` / `is_pinned` / `last_sync_at` | provenance triple | |
 
@@ -593,6 +594,14 @@ the money is right — but those zeros were never prices.
   is also NULL, because it is derived by repricing cached tokens at the model's
   effective input rate, which does not exist here. Token counts are measured on
   every provider and are unaffected.
+- **Rate-card repricing (issue 801):** `priced_per_lane` stays the ledger's fact. When
+  it is `false` for a Claude Code session, the route reprices the lanes at read time
+  from the active `anthropic:claude-code` rate card, but only when EVERY (model, lane)
+  has a line for that exact model (the wildcard line is a placeholder and never prices
+  a model nobody listed). The response then says `lane_pricing: 'rate-card'` and the
+  lanes are indicative: they need not add up to `cost_usd`. Otherwise Copilot sessions
+  say `credits` and everything else says `whole-session`, each with the wording in
+  `lane_pricing_note`.
 - **Residual bound:** a span that DID have a card, but whose card could not slice
   it (an unknown token type, or a card pricing the span at <= 0), also lands on a
   carrier (`server/usage/span-costing.ts`) while still carrying a `rate_card_id`,
@@ -685,9 +694,13 @@ The day-grain §A rollup the region reporting endpoints read — and, for its
 settled days, `/api/v1/me/usage` — (mig 0136), written
 by the `usage-rollup` registry worker (see
 [Background Workers](Background-Workers.md)) every 15 minutes. Each row is an
-aggregate of `v_complete_usage` — the worker aggregates the view itself, so
+aggregate of `v_resolved_usage` (mig 0200): `v_complete_usage` with each row's
+project decided by the ladder described under
+[Where a person's usage goes](#where-a-persons-usage-goes-preview), and
+provisional sessions left out. The worker aggregates the view itself, so
 quarantine exclusion, fill arms and remainder rows always match the lane's own
-definition. The two rollups are different lanes: `spend_rollup_daily` is the
+definition. With no default project and no assignment anywhere, the resolved
+view is the complete view row for row. The two rollups are different lanes: `spend_rollup_daily` is the
 raw-ledger lane (archival / finance-cold fallback — reads `attribution_record`
 raw, no quarantine predicate); `usage_rollup_daily` is the §A lane for the
 region reports — quarantine-aware and arm-complete (arms 1+2+3). `teammate_id`
@@ -708,6 +721,8 @@ vector.
 | `usage_provenance` | TEXT NOT NULL | |
 | `model_gap_reason` / `activity` | TEXT | nullable dims |
 | `identity_state` | TEXT | in the grain (mig 0138) — `'provisional'`/`'confirmed'` from arm 1 (NULL when unstamped); arms 2/3 always `'confirmed'`. Lets rollup readers apply the seam's provisional-exclusion filter; a mixed day splits into separate cells |
+| `basis` | TEXT NOT NULL = `'before-basis'` | in the grain (mig 0200/0201). How the usage got its project: `own-tag` (the person, including "not on a project"), `before-basis` (tagged before the basis was recorded), `own-default`, `assigned`, `none` (not broken down yet) |
+| `assignment_id` | UUID | in the grain. The assignment that placed the usage on `assigned` rows; NULL otherwise |
 | `cost_usd` | NUMERIC(14,6) NOT NULL | |
 | `tokens` | BIGINT NOT NULL | |
 | `record_count` | INTEGER NOT NULL | |
@@ -916,7 +931,7 @@ Two views consume this table on the two sides of the §A/§B line
   reader and the floor is scoped to what that caller can see.
 - **`v_finance_bill_chargeback`** (migs 0059, 0081, 0085) — the §B chargeback
   lane, with the Copilot chargeback lane split out (mig 0085). It carries `tool`
-  in its grain; its consumers (finance/practice rollups, CSV export, the
+  in its grain; its consumers (finance rollups, CSV export, the
   reporting UI) group by `tool` to render each Claude surface as its own
   chargeback lane.
 - **`v_finance_project_overlay`** (mig 0059, redefined mig 0146) — the chargeable bill
@@ -1021,7 +1036,8 @@ cost-owning unit via the `provider_org` → CoU map.
 
 ### provider_usage_fact
 
-The normalised provider lane (migrations 0118, 0120, 0121, 0122, 0127):
+The normalised provider lane (migrations 0118, 0120, 0121, 0122, 0127; monthly
+partitions since 0189):
 per-(teammate, day, tool, **model**, cost_type, **context_window**) facts
 derived from the provider APIs' own captured payloads — the Anthropic arm by the hourly `provider-transform` worker
 from `actual_spend.raw_payload`, the GitHub arm by `provider-transform-github`
@@ -1039,7 +1055,7 @@ Discriminate on `provider` before summing `cost_usd`.
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | UUID PK | |
+| `id` | UUID | with `date`, the primary key `(id, date)` (mig 0189: a partitioned table's keys hold its partition key); a fresh uuid per row |
 | `raw_batch_id` | UUID | lineage to the raw capture batch; plain nullable uuid, **deliberately unreferenced** until `raw_provider_batch` (mig 0117, unmerged branch) lands |
 | `source` | TEXT NOT NULL | the ownership domain the transform's advisory lock + guarded prune key on: `anthropic-analytics-api[:<orgId>]` (mirrors `actual_spend.source`) or `copilot-consumption:<enterpriseRef>` |
 | `provider` | TEXT NOT NULL | `anthropic` / `github` — the measure discriminator |
@@ -1103,9 +1119,43 @@ Constraints and indexes:
   on, and the expression `((date::timestamp AT TIME ZONE 'UTC'))` serving
   `v_complete_usage` arm 3 / `v_usage_month_floor`'s `MIN` (the same
   expression-index shape mig 0126 gave the other fill-arm tables).
-- `REVOKE ALL FROM PUBLIC` (mig 0118). Retention is unresolved pending #41
-  (de-facto permanent); the table is derived and rebuildable only while its
-  source payloads survive.
+- `REVOKE ALL FROM PUBLIC` (mig 0118). Retention: every row is kept today. The
+  policy is 13 months of person-level detail on the archive floor (performance
+  P12), switched on by issue 699 (below); the table is derived and
+  rebuildable only while its source payloads survive (#41).
+
+**Partitioning and retention** (mig 0189 to 0191, issue 675). The table is
+monthly `RANGE`-partitioned on `date`, like `attribution_record`: a partitioned
+parent, one leaf per month and a `DEFAULT` catch-all, so a windowed read touches
+only its months. The usage-rollup worker creates each coming month's partition
+ahead of time through `ensure_monthly_partitions()` (mig 0190, as the owner; it
+does the same for `attribution_record`) and reports any rows that reach a
+`DEFAULT` partition; once a day it refreshes the parents' statistics through
+`analyze_partitioned_lanes()`, which autovacuum never does for a partitioned
+parent. Retention on the archive-floor pattern is **off by default**: the `archive-provider-lane`
+worker (monthly) always checks the months past the window and records each verdict in
+`provider_lane_month_check` (mig 0215; the admin Workers page shows ready, or the refusal).
+With `PROVIDER_LANE_ARCHIVE_ENABLED=true` it detaches and removes a ready month's partition,
+and moves `provider_usage_archive_state.archived_through` (mig 0191) past it, in one transaction.
+A month is ready only when three proofs pass. Each reader of the lane is listed in
+`server/usage/provider-lane-readers.ts` (a grep test fails when code reads the lane and is not
+listed). The per-person and per-project readers run on a named sample (the largest spenders plus
+a window of the rest that rotates each month; recorded in `provider_usage_retired_month.sample`),
+every person's amounts are compared at person and day grain, to the cent, by one grouped query
+of the live view against the rollup, and every company, region, Business Unit, project and bill
+aggregate reader is proven in full, at that reader's own grain, money to the cent and tokens
+exactly: the usage rollup, the unaccounted split, the per-unit usage and
+billed totals and the month floor are compared; the billed drivers axis and tier exposure stop at
+the floor with a note; the writers are clamped. No lane row is matched to a rollup row. The check is
+repeated under locks on the rollup, per-unit usage and unaccounted tables and the lane, with a digest
+of everything it read, so a write between check and removal keeps the month. Only the month's date
+range is removed, also from the `DEFAULT` partition. Each retired month leaves a row in
+`provider_usage_retired_month` (mig 0215: row count, cost and the readers proven), read by no report.
+Below the floor nothing writes: the rollup never rewrites rows, the lane transform never writes, and
+the unaccounted reconciliation stops at it. Provider data that arrives for a retired day is counted
+in `provider_usage_late_arrival` and shown to admins as "arrived after archive", never applied. Unit,
+region and provider totals for retired months stay, in `usage_unit_daily` and `billed_unit_daily`,
+and archived months follow a person who moves Business Unit.
 
 ### unaccounted_usage
 
@@ -1225,6 +1275,11 @@ per month, once recorded (mig 0128).
 | `attributed_usd` | NUMERIC(14,6) | §A — `v_complete_usage` for the month |
 | `chargeable_usd` | NUMERIC(14,6) | §B — `v_finance_chargeback_month` minus `copilot-unclassified` |
 | `exempt_usd` | NUMERIC(14,6) | `actual_spend` rows flagged `chargeback_exempt` |
+| `units_recorded` | BOOLEAN NOT NULL = false | true when the month also has `reporting_snapshot_charge` rows (mig 0233). A month recorded before that has none, and their absence is not "every unit read zero" |
+
+#### reporting_snapshot_charge
+
+What each Business Unit and lane read when the month was recorded (mig 0233), at the grain of `v_finance_chargeback_month`: one row per (`period_month` → reporting_snapshot, `cost_owning_unit_id`, `region_id`, `tool`) with `charge_usd` NUMERIC(14,6). Written once in the same transaction as the month's record and never updated; deleted with its snapshot (`ON DELETE CASCADE`). The Finance scope compares it with the live view to show "Changed since recorded". The unique index treats a NULL unit, region or tool as one value.
 
 **A snapshot is not a lock.** It writes nothing to `actual_spend`, holds no
 trigger and refuses no later write — the bill lands after the month is reported,
@@ -1515,6 +1570,13 @@ a default. Keys (`server/utils/governance-settings.ts`):
 `reconciliation.epsilon_usd`, `reconciliation.lag_buffer_hours`,
 `placement.default_unit_warn_threshold`, and `projects.pm_own_region_only`.
 
+Only `velocity.spike_threshold` and `placement.default_unit_warn_threshold` take
+a region row. The three `reconciliation.*` dials are company-wide: no worker
+reads a region value for them, so the PUT refuses one and the editor offers
+company scope only. A region row saved for them before that rule stays in the
+table, inert: find them with
+`SELECT key, scope_id, value_numeric FROM governance_setting WHERE scope_type = 'region' AND key LIKE 'reconciliation.%'`.
+
 `projects.pm_own_region_only` (mig 0164, seeded 0) is a switch: the PUT accepts
 only 0 or 1, and only at platform scope. 0 lets a Project managers list holder
 create projects in any region; 1 limits them to the region they are placed in
@@ -1578,6 +1640,101 @@ manual; placeholder for future Workday-tier sync).
 
 Constraint: `EXCLUDE USING gist (teammate_id WITH =, effective WITH &&)` — no
 overlapping tier assignments per teammate.
+
+## Where a person's usage goes (preview)
+
+**Count everyone** (migrations 0198 to 0201; the screens and routes are behind
+the `ai-budget` preview). The tables are created on upgrade and stay empty
+while the preview is off. They belong to the usage lens only: no bill,
+chargeback homing or Business Unit total reads them, and they are not
+`project_assignment`, which is project membership.
+
+A person's usage goes, highest first, to: their own choice (a tag, or "not on a
+project"), their own default project, a manager's assignment, else "not broken
+down yet". Days are UTC calendar days.
+
+### usage_assignment
+
+One assignment: the usage of some people on one to five projects for a period.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID PK | |
+| `status` | TEXT NOT NULL = `'waiting'` | `waiting` (a project's manager must accept before anything moves), `active`, `declined`, `lapsed` (30 days unanswered), `deleted`. The last three move nothing and are kept for the audit trail and the person's notice |
+| `created_by` | UUID NOT NULL → teammate | the assigner |
+| `replaces_id` | UUID → usage_assignment | set on a *waiting change*: the whole assignment as it would be, beside the accepted one, which stays in force meanwhile. One waiting change per assignment |
+| `from_day` / `to_day` | DATE | `to_day` NULL = open; an open assignment asks its assigner every 90 days |
+| `tools` | TEXT[] | NULL = every tool, including tools connected later |
+| `activity` / `note` | TEXT | kind of work (used only where a row carries none), and the assigner's note |
+| `accepted_by` / `accepted_at` / `decided_by` / `decided_at` / `lapse_at` | | acceptance and its 30-day limit |
+| `confirm_due` / `end_notice_sent_at` / `end_notice_day` | | timers kept by the `usage-assignments` worker |
+| `version` | INT NOT NULL = 1 | raised by every saved change; an edit and a decision carry the version they saw |
+
+### usage_assignment_share, usage_assignment_target
+
+`usage_assignment_share` `(assignment_id, project_id)` holds one project at 100
+or a split of two to five whole percents, each accepted separately
+(`accepted_by`, `accepted_at`). `usage_assignment_target` holds who it was made
+for: a named person (`teammate_id`) or a whole unit with its sub-units
+(`org_unit_id`), exactly one of the two per row.
+
+### usage_assignment_member
+
+Who an assignment covers, person by person, each with their own days inside it
+(`from_day`, `to_day`), the unit that brings them in (`via_unit_id`, NULL when
+named) and a `rank` (a named person beats any unit; a nearer unit beats one
+further up). For a unit: the people in it when saved, joiners from their join
+day, leavers until the day before they move. It only runs forward: a
+reorganisation never rewrites a past month.
+
+### usage_assignment_leave
+
+`(assignment_id, teammate_id, left_at)`: the person chose "Leave this
+assignment". Their usage comes off it, past and future, except days on a
+project that has ended and days below the retention floor.
+
+### usage_assignment_claim
+
+The overlap guard. Two assignments at the same level (the same named person, or
+the same unit) that overlap in days and tool cannot both exist: an exclusion
+constraint over `(target_key, tool, period)` refuses the second, and the route
+answers "already covered by". "All tools" is one claim per row of `usage_tool`,
+the list of tools an all-tools choice covers.
+
+### person_default_project, person_default_share
+
+A person's own default project, from the day it is saved and never backwards,
+for every tool (`tool = '*'`) or one. `person_default_share` holds one project
+or a split of two to five. A change ends the current default the day before.
+
+### usage_effective
+
+The answer after precedence: one row per person, tool and date range saying
+which project(s) apply and why (`basis`: `own-default` or `assigned`;
+`source_id`; `shares` as JSON, each share with its project, percent, source and
+basis). Written only by the database function `usage_resolve_person` (mig
+0199), in the transaction of the change that caused it. A project's end is
+never stored here: `v_resolved_usage` reads the current end, so shortening a
+project shortens what it receives.
+
+### Columns on existing tables
+
+- `attribution_record.project_basis` and `unaccounted_usage.project_basis`: how
+  the row got its project (`person-tag`, `repo-claim`, `session-fallback`,
+  `person-none`, `dropped-by-gate`), written where the project is written. NULL
+  on rows written before the column existed; nothing is guessed.
+- `session_assignment.no_project`: the person's own "not on a project" for a
+  session. It excludes a project and a dismissal. No default or assignment
+  places such usage.
+
+### v_resolved_usage, v_resolved_usage_current
+
+`v_complete_usage` with the ladder applied: a row the person placed (or
+answered) keeps their choice; any other row takes the shares of the person's
+`usage_effective` row for that day and tool, and what the shares leave is "not
+broken down yet". The shares of a row add back to the row exactly.
+`v_resolved_usage_current` adds each person's current placement, as the other
+`_current` views do.
 
 ## Cross-cutting surfaces
 

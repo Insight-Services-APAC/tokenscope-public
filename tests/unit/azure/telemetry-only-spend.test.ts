@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * S10 (C) — the measurement half of the audit's "count telemetry-only spend
- * as a first-class unreconcilable-spend metric per (region, day)" fix. This
- * proves runReadJoiner actually ACCUMULATES per-(region,day) telemetry-only
- * totals from newly-written rows and surfaces them on JoinResult
- * .telemetryOnlySpend — not just that the field exists (join-result-parse-
- * counters.test.ts already proves the empty case), but that real spend
- * flows into it correctly.
- *
- * Copilot is the simplest real write path to drive without testcontainers:
- * EVERY Copilot record is costBasis='telemetry-only' by construction (no
- * billing-API reconciliation in v1 — server/workers/azure-monitor-reader.ts:
- * `costBasis = isCopilot ? 'telemetry-only' : 'estimated'`), and an UNTAGGED
- * record (no project.code_hash, no claudeSessionId) skips the project/
- * membership resolution branch entirely, and a single-row Copilot unit takes
- * the non-transactional fast path (`pending.length === 1 && !needsReconcile`)
- * — so this is exercisable with a minimal hand-built fake db (chainable
- * insert stub), no testcontainers.
- */
 import { describe, it, expect, vi } from 'vitest'
 import type { TelemetryReader, UsageRecord, SessionSummary, ReaderHealth } from '../../../server/azure/reader'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -38,9 +19,6 @@ function makeCopilotSessionRow() {
   }
 }
 
-/** A chainable `db.insert(table).values(v).onConflictDoNothing().returning(r)`
- *  stub — every insert this scenario makes "succeeds" (a fresh row, not a
- *  dedup conflict), returning one id. */
 function makeInsertChain(returnRows: unknown[]) {
   const chain = {
     values: vi.fn(() => chain),
@@ -52,14 +30,7 @@ function makeInsertChain(returnRows: unknown[]) {
 
 function makeFakeDb() {
   const execute = vi.fn()
-  execute.mockResolvedValueOnce([makeCopilotSessionRow()]) // 1st call: sessions query
-  // Every subsequent call — watermark batch, loadLifecyclePolicyResolver,
-  // the Copilot "already priced?" probe, sweepStaleDismissals' two queries —
-  // returns []. None of those need real data for this scenario: no
-  // watermark means a full-window read (fine, the reader ignores it), no
-  // lifecycle policy means the default (irrelevant — this record is
-  // UNTAGGED, so lifecycle/spill logic never runs), and an empty
-  // "already priced" probe correctly means "not yet priced".
+  execute.mockResolvedValueOnce([makeCopilotSessionRow()])
   execute.mockResolvedValue([])
   const insert = vi.fn(() => makeInsertChain([{ id: 'attr-row-1' }]))
   const transaction = vi.fn(async (cb: (tx: { execute: typeof execute; insert: typeof insert }) => Promise<unknown>) =>
@@ -76,8 +47,6 @@ class UntaggedCopilotReader implements TelemetryReader {
         tokenType: 'input',
         model: 'gpt-4o',
         tsEvent: '2026-07-01T12:00:00.000Z',
-        // 1e9 nano_aiu = 1 AI credit = $0.01 (COPILOT_AI_CREDIT_USD) — a
-        // round number so the expected totalUsd is easy to eyeball.
         nanoAiu: 1_000_000_000,
       },
     ]

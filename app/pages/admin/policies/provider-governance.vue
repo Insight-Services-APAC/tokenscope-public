@@ -1,40 +1,21 @@
 <script setup lang="ts">
-/*
- * Admin → Policies → Provider governance (Workstream B + C). The operator
- * surfaces the design's rollout/rollback runbook depends on:
- *   1. Governance cutover — preflight / activate / rollback the GitHub
- *      heuristic → governance-data switch (ADR-0011 D1/D2/D11).
- *   2. Reporting snapshots — record what a calendar month's
- *      chargeback verdict freeze.
- *   3. Governance-unresolved — the operator diagnostic for money rows whose
- *      governance key could not be resolved, with a recheck action.
- *   4. Copilot rate plans + overage allocation (Workstream C) — effective-
- *      dated seat price / included allowance history (ADR-0011 D9) and an
- *      audited historical bill re-pull for one enterprise + month
- *      (design §5.3/§5.4/§8.4).
- *
- * platform-admin ONLY (org-wide access) — mirrors the
- * server-side RBAC on every endpoint this page calls.
- */
 import { ref, computed, watch, nextTick } from 'vue'
 import { useAdminAccess } from '../../../composables/useAdminAccess'
 import { apiErrorDetail } from '../../../composables/useApiError'
 import ConfirmActionDialog from '../../../components/admin/ConfirmActionDialog.vue'
-import { cutoverStatusLabel, type CutoverStatusKey } from '#shared/governance/cutover-status'
+import { cutoverPreview, cutoverStatusLabel, type CutoverStatusKey } from '#shared/governance/cutover-status'
 import { toolLabel } from '#shared/usage/surface'
 import { unmatchedSourceLabel } from '#shared/governance/unmatched-source'
 import { focusIfLost } from '../../../utils/focus-fallback'
 import { fmtInstant } from '../../../composables/useFormat'
+import { useViewerZone } from '../../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
-// The root is v-if="isOrgWide": the nav hides this page from region admins
-// (shared/nav/admin-nav.ts, access: 'org-wide') but a typed URL lands here, and
-// every read below is gated on isOrgWide — rendering the cards would show
-// loading states that never resolve.
 const { isOrgWide } = useAdminAccess()
 
-// ── Governance cutover ──────────────────────────────────────────────────
 interface CutoverState {
   status: CutoverStatusKey
   preflightSnapshot: unknown
@@ -42,13 +23,13 @@ interface CutoverState {
   activatedAt: string | null
   rolledBackAt: string | null
 }
-// Every read on this page is DECLARED, never awaited (admin-nav-responsiveness
-// D1): lazy, client-only, `null` until it lands; each card renders skeleton /
-// error / data keyed on the ABSENCE of data, never on `pending` (D2).
 const { data: cutover, error: cutoverFetchError, refresh: refreshCutover } = useLazyFetch<CutoverState | null>(
   '/api/v1/admin/governance-cutover',
   { server: false, default: () => null, immediate: isOrgWide.value },
 )
+const preview = computed(() => cutoverPreview(cutover.value?.preflightSnapshot))
+const previewBilled = computed(() => preview.value.filter((u) => u.verdict === 'billed'))
+const previewTracked = computed(() => preview.value.filter((u) => u.verdict === 'tracked'))
 const cutoverBusy = ref(false)
 const cutoverError = ref<string | null>(null)
 const rollbackReason = ref('')
@@ -78,11 +59,8 @@ async function runPreflight() {
     cutoverBusy.value = false
   }
 }
-/* Activate and Record this month ask first (#543): Cancel sends nothing. */
 const confirmActivate = ref(false)
 const confirmRecord = ref(false)
-// Both buttons are disabled once their action has run, so focus would fall to
-// the page body: it goes to the card's status line instead.
 async function onConfirmActivate() {
   confirmActivate.value = false
   await activate()
@@ -123,25 +101,12 @@ async function rollback() {
   }
 }
 
-// ── Reporting snapshots ─────────────────────────────────────────────────
-/*
- * RECORD A MONTH. There is no reopen and no restate: mig 0128 demoted the close
- * from a freeze to a snapshot, and this card still called
- * `/admin/finance-periods/{month}/{close,reopen,restate}` — four endpoints that
- * no longer exist. Every button here 404'd.
- *
- * What replaces them is one action and one question. Recording a month writes
- * down what it read; asking for it again returns that plus what the month reads
- * NOW and the movement between them, because the bill lands after the month is
- * reported and the product's job is to surface that, not to refuse it.
- */
 function lastCompleteMonth(): string {
   const now = new Date()
   const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0))
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
 }
 const periodMonth = ref(lastCompleteMonth())
-/** "October 2026" for the confirm dialog. A month bucket is a UTC fact: never converted. */
 const periodMonthLabel = computed(() => {
   const m = /^(\d{4})-(\d{2})$/.exec(periodMonth.value)
   if (!m) return periodMonth.value
@@ -152,9 +117,6 @@ const periodMonthLabel = computed(() => {
   })
 })
 interface SnapshotDelta {
-  // `periodMonth`, `closedAt` and `basis` are TOP-LEVEL on the delta; `snapshot`
-  // carries only the three figures. Reading `snapshot.closedAt` rendered
-  // "Recorded Invalid Date" on every recorded month.
   periodMonth: string
   closedAt: string
   snapshotVersion: number
@@ -165,13 +127,6 @@ interface SnapshotDelta {
   chargeableUnchanged: boolean
   attributedMoved: boolean
 }
-/*
- * The snapshot read owns its data/error/refresh like every other read (D1).
- * The route answers `null` for a month never recorded — a real answer, not
- * "not loaded" — so the payload is wrapped: `periodData == null` means the
- * read has not landed; `periodData.delta == null` means never recorded.
- * `watch: [periodMonth]` is what refetches when the month changes.
- */
 const {
   data: periodData,
   error: periodFetchError,
@@ -184,8 +139,6 @@ const {
   }),
   { server: false, default: () => null, immediate: isOrgWide.value, watch: [periodMonth] },
 )
-/** null = never recorded, or not yet loaded (the template tells them apart via
- *  periodData). Distinct from recorded-and-unchanged. */
 const period = computed(() => periodData.value?.delta ?? null)
 const periodBusy = ref(false)
 const periodError = ref<string | null>(null)
@@ -194,24 +147,12 @@ async function closePeriod() {
   periodBusy.value = true
   periodError.value = null
   try {
-    // `loadPeriod()` re-reads `periodMonth`, so the month input is disabled
-    // while `periodBusy` (template): the confirmation the operator sees is
-    // always for the month that was written. Disabling the one control beats
-    // threading a captured month through the read's own handler.
     await $fetch(`/api/v1/admin/reporting-snapshots/${periodMonth.value}/close`, { method: 'POST', body: {} })
   } catch (e: unknown) {
-    // A second close is refused on purpose — replacing what was reported the
-    // first time is the one thing a snapshot exists to prevent.
     periodError.value = apiErrorDetail(e, 'Could not record the month')
     periodBusy.value = false
     return
   }
-  /*
-   * PAST THIS LINE THE MONTH IS RECORDED. The reload is outside the write's
-   * catch so a read failure can never render as a failed record. Nuxt's
-   * `refresh()` resolves on failure (it reports into `periodFetchError`, which
-   * the banner above renders), so this catch is the belt-and-braces path.
-   */
   try {
     await loadPeriod()
   } catch (e: unknown) {
@@ -221,7 +162,6 @@ async function closePeriod() {
   }
 }
 
-/* Why a recording cannot be compared, in words (the server sends a key). */
 const INCOMPARABLE_REASON_LABELS: Record<string, string> = {
   'version-changed': 'recorded by an earlier version of TokenScope',
   'basis-changed': 'recorded when spend was assigned to Business Units a different way (by person or by project)',
@@ -231,7 +171,6 @@ const incomparableReasonLabel = (r: string) => INCOMPARABLE_REASON_LABELS[r] ?? 
 const money = (n: number) =>
   n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 
-// ── Governance-unresolved diagnostics ────────────────────────────────────
 interface UnresolvedDiagnostics {
   reachable: boolean
   actualSpend?: { pendingBackfill: number; parkedUnresolved: number }
@@ -254,13 +193,6 @@ async function recheck() {
   }
 }
 
-// ── Personal subscription declarations (design §4.3) ────────────────────────
-// The only governance input a teammate creates for themselves, and it exempts
-// the declared (teammate, tool) from chargeback. Until this card the only
-// surface that listed one was the declaring teammate's own /account page — an
-// exemption visible to nobody but its beneficiary is not a reviewable control.
-// Read-only by design: 0105 says a declaration is only ever created by an
-// explicit teammate action, and withdrawing one should work the same way.
 interface PersonalSubscriptionDecl {
   id: string
   email: string
@@ -296,11 +228,10 @@ const { data: personalSubs, error: psError, refresh: refreshPersonalSubs } = use
   { query: { month: psMonth }, server: false, default: () => null, immediate: isOrgWide.value },
 )
 function psUsd(v: string | undefined): string {
-  if (v === undefined) return '—'
-  return `$${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  if (v === undefined) return ''
+  return `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-// ── Copilot rate plans + overage policy + historical bill re-pull (Workstream C) ─────
 interface EnterpriseOption {
   id: string
   provider: 'anthropic' | 'github'
@@ -311,8 +242,6 @@ const { data: enterprisesData, error: enterprisesError, refresh: refreshEnterpri
   '/api/v1/admin/reconciliation/enterprises',
   { server: false, default: () => null, immediate: isOrgWide.value },
 )
-// Copilot money-model surfaces apply to github enterprises only (ADR-0011 D9/D10/D11 —
-// GitHub is the Copilot billing unit; Anthropic is pure metered).
 const githubEnterprises = computed(() => (enterprisesData.value?.enterprises ?? []).filter((e) => e.provider === 'github'))
 const selectedEnterpriseId = ref('')
 
@@ -324,28 +253,16 @@ interface CopilotRatePlan {
   includedAllowanceUsd: number | null
   notes: string | null
   retiredAt: string | null
-  /** Judged by the server for the current UTC month: the same test billing uses. */
   status: 'in-effect' | 'starts-later' | 'ended' | 'never-billed' | 'retired'
 }
 const RATE_PLAN_STATUS_LABEL: Record<CopilotRatePlan['status'], string> = {
   'in-effect': 'In effect this month',
-  // Billing picks the plan that covers the 1st, so a plan starting mid-month is billed from the next month.
+  // why(provider): billing picks the plan that covers the 1st, so a mid-month start bills from the next month
   'starts-later': 'Applies from a later month',
   ended: 'Ended',
-  // Its dates hold no 1st of a month, so billing never picks it.
   'never-billed': 'Never billed (no 1st of a month in its dates)',
   retired: 'Retired',
 }
-/*
- * The rate-plan history owns its data/error/refresh like every other read (D1).
- * `null` until the read lands; a resolved `[]` is the real "no plan recorded"
- * answer, so the template never shows the empty row for an unloaded list (D2).
- * With no enterprise selected the handler resolves `null` without a request.
- * Nuxt keeps the previous `data` while a `watch`-triggered refetch is in
- * flight, so the payload carries the enterprise it was read for and
- * `ratePlans` is `null` (skeleton) whenever that is not the current selection —
- * the previous enterprise's plans are never shown under the new one.
- */
 const {
   data: ratePlansData,
   error: ratePlansFetchError,
@@ -378,9 +295,6 @@ async function createRatePlan() {
   ratePlansBusy.value = true
   ratePlansError.value = null
   try {
-    // `refreshRatePlans()` re-reads `selectedEnterpriseId`, so the enterprise
-    // select is disabled while `ratePlansBusy` (template): the history the
-    // operator sees refreshed is always the enterprise that was written to.
     await $fetch(`/api/v1/admin/reconciliation/enterprises/${selectedEnterpriseId.value}/copilot-rate-plans`, {
       method: 'POST',
       body: {
@@ -395,14 +309,6 @@ async function createRatePlan() {
     ratePlansBusy.value = false
     return
   }
-  /*
-   * PAST THIS LINE THE PLAN EXISTS. Clearing the form and reloading the history
-   * are after-effects of a committed write, so they sit outside its catch — the
-   * form is cleared because the create succeeded, and a read failure can never
-   * render as "Failed to create rate plan". Nuxt's `refresh()` resolves on
-   * failure (it reports into `ratePlansFetchError`, which the banner renders),
-   * so this catch is the belt-and-braces path.
-   */
   newPlanValidFrom.value = ''
   newPlanFlat.value = ''
   newPlanAllowance.value = ''
@@ -416,8 +322,6 @@ async function createRatePlan() {
   }
 }
 
-// Historical bill re-pull (design §5.4/§8.4) — an audited, bounded, one-month re-pull that
-// refuses a CLOSED finance period outright (reopen/restate first).
 const repullMonth = ref(lastCompleteMonth())
 const repullReason = ref('')
 const repullBusy = ref(false)
@@ -434,12 +338,6 @@ interface RepullResponse {
 }
 const repullResult = ref<RepullResponse | null>(null)
 
-/*
- * A rate-plan error, a re-pull error and a re-pull result all belong to the
- * enterprise they were produced for, and all three render inside the block
- * keyed on `selectedEnterpriseId`. Selecting another enterprise clears them —
- * the locked selector closes the in-flight window, this closes the one after it.
- */
 watch(selectedEnterpriseId, () => {
   ratePlansError.value = null
   repullError.value = null
@@ -473,24 +371,36 @@ async function triggerRepull() {
     data-admin-page="/admin/policies/provider-governance"
   >
     <UiPageHead
-      eyebrow="Policies"
+      eyebrow="Data"
       title="Provider governance"
       sub="How GitHub spend is judged chargeable, monthly snapshots, spend we could not match, personal subscriptions and Copilot rate plans."
     />
 
     <UiCard data-testid="governance-cutover-card">
-      <UiEyebrow>Governance cutover</UiEyebrow>
-      <p class="text-sm text-carbon-2 mt-1">
-        Before activation, GitHub spend is judged chargeable by its organisation and enterprise
-        names, and all Anthropic spend is chargeable. After activation, both follow the billing
-        setting (billed or tracked) of each registered GitHub enterprise and Anthropic
-        organisation, set on the Reconciliation page, and the name rule is no longer used.
-        Preflight fills those settings from today's rules, and activation re-checks them before
-        it switches. That checks the settings, not every figure: some spend can be judged
-        differently after activation, for example spend we could not match to a registered
-        enterprise or organisation (see Spend we could not match, below), and spend already
-        recorded is re-judged by a background job over the following runs, not at the moment of
-        activation. You can roll back until a month has been recorded under the new rule.
+      <UiEyebrow>Switch to the bill</UiEyebrow>
+      <p class="text-sm text-carbon-2 mt-1" data-testid="cutover-state-line">
+        <template v-if="cutover?.status === 'activated'">
+          <strong>Now:</strong> the bill counts. Each registered GitHub enterprise and Anthropic
+          organisation is charged, or only tracked, by its own billing setting.
+        </template>
+        <template v-else>
+          <strong>Today:</strong> device usage counts. GitHub spend is charged by organisation and
+          enterprise name, and all Anthropic spend is charged.
+          <strong>After the switch:</strong> the bill counts. Each registered GitHub enterprise and
+          Anthropic organisation is charged, or only tracked, by the billing setting you chose for
+          it on the Providers &amp; reconciliation page.
+        </template>
+      </p>
+      <ul class="mt-2 text-xs text-carbon-2 list-disc pl-5 space-y-1" data-testid="cutover-button-help">
+        <li><strong>Check the switch</strong> fills in each account's billing setting from today's rules and confirms nothing would change. It does not switch anything.</li>
+        <li><strong>Switch to the bill</strong> starts using those settings. You see who is affected before you confirm.</li>
+        <li><strong>Go back</strong> returns to today's rules. It is possible until a month has been recorded under the new rule.</li>
+      </ul>
+      <p class="text-xs text-carbon-3 mt-2">
+        That checks the settings, not every figure: some spend can be judged differently after the
+        switch, for example spend we could not match to a registered account (see below). Spend
+        already recorded is re-judged by a background job over the following runs, not at the
+        moment of the switch.
       </p>
       <UiFetchErrorBanner :error="cutoverFetchError" label="the cutover state" class="mt-3" @retry="refreshCutover()" />
       <div class="mt-3 flex items-center gap-2 rounded" tabindex="-1" data-testid="cutover-status-line">
@@ -505,11 +415,6 @@ async function triggerRepull() {
         <UiBadge v-else-if="cutover" :kind="cutoverBadgeKind" data-testid="cutover-status-badge">{{ cutoverStatusLabel(cutover.status) }}</UiBadge>
       </div>
       <div class="mt-4 flex flex-wrap gap-2">
-        <!-- `activated` is the ONLY status the server refuses a preflight in
-             (server/governance/cutover.ts:244 → 409 wrong-state). `rolled_back`
-             is NOT terminal here: the state machine re-runs preflight from
-             not_started / preflight_verified / rolled_back by design, so
-             disabling it there would break the documented recovery path. -->
         <UiButton
           kind="secondary"
           size="sm"
@@ -517,7 +422,7 @@ async function triggerRepull() {
           data-testid="run-preflight"
           @click="runPreflight"
         >
-          Run preflight
+          Check the switch
         </UiButton>
         <UiButton
           kind="primary"
@@ -526,18 +431,18 @@ async function triggerRepull() {
           data-testid="activate-governance"
           @click="confirmActivate = true"
         >
-          Activate
+          Switch to the bill
         </UiButton>
         <p
           v-if="cutover?.status === 'activated'"
           class="text-[11px] text-carbon-3 basis-full"
           data-testid="preflight-blocked-note"
         >
-          Preflight cannot run while governance data is active. Roll back first.
+          The check cannot run while the switch is on. Go back first.
         </p>
       </div>
       <div v-if="cutover?.status === 'activated'" class="mt-4 pt-4 border-t border-calm-2">
-        <label for="rollback-reason" class="text-[12px] font-semibold text-carbon">Rollback reason</label>
+        <label for="rollback-reason" class="text-[12px] font-semibold text-carbon">Why are you going back?</label>
         <textarea
           id="rollback-reason"
           v-model="rollbackReason"
@@ -553,9 +458,9 @@ async function triggerRepull() {
           data-testid="rollback-governance"
           @click="rollback"
         >
-          Roll back
+          Go back to today's rules
         </UiButton>
-        <p class="text-[11px] text-carbon-3 mt-1">Only allowed before any month has been recorded under the new rule.</p>
+        <p class="text-[11px] text-carbon-3 mt-1">Only possible before any month has been recorded under the new rule.</p>
       </div>
       <p v-if="cutoverError" class="text-xs text-rag-red mt-2" data-testid="cutover-error">{{ cutoverError }}</p>
     </UiCard>
@@ -570,9 +475,6 @@ async function triggerRepull() {
       </p>
       <div class="mt-3 flex items-center gap-2 rounded" tabindex="-1" data-testid="period-status-line">
         <label for="period-month" class="text-[12px] font-semibold text-carbon">Month</label>
-        <!-- Locked while a record is in flight: `closePeriod`'s reload re-reads
-             this month, so letting it move mid-write would confirm a month the
-             operator did not just record. -->
         <input
           id="period-month"
           v-model="periodMonth"
@@ -596,21 +498,15 @@ async function triggerRepull() {
       <UiFetchErrorBanner :error="periodFetchError" label="the reporting snapshot" class="mt-3" @retry="loadPeriod()" />
 
       <div v-if="period" class="mt-3 text-[12px] text-carbon" data-testid="period-delta">
-        <!-- Version 0 = closed under the old machinery, which stored a state and
-             no figures. Rendering its zero defaults as "attributed $0.00" would
-             be a fabricated number rather than a missing one. -->
         <p v-if="period.snapshotVersion === 0">
-          Recorded {{ fmtInstant(period.closedAt) }}, without figures (recorded
+          Recorded {{ fmtInstant(period.closedAt, viewerZone) }}, without figures (recorded
           before TokenScope kept them).
         </p>
         <p v-else>
-          Recorded {{ fmtInstant(period.closedAt) }}:
+          Recorded {{ fmtInstant(period.closedAt, viewerZone) }}:
           attributed {{ money(period.snapshot.attributedUsd) }} ·
           chargeable {{ money(period.snapshot.chargeableUsd) }}
         </p>
-        <!-- The reason the snapshot exists. A month that has not moved says so;
-             one that has says by how much, and one that cannot be compared says
-             why instead of showing a difference that is not movement. -->
         <p v-if="period.incomparableReason" class="mt-1 text-rag-amber">
           Not comparable ({{ incomparableReasonLabel(period.incomparableReason) }}). The month now reads
           {{ money(period.current.chargeableUsd) }} chargeable, but because it is counted a
@@ -681,13 +577,6 @@ async function triggerRepull() {
       </UiButton>
     </UiCard>
 
-    <!--
-      Personal subscription declarations. Read-only on purpose — there is no
-      admin revoke, because a declaration is a teammate's own statement and
-      withdrawing it should be too. An admin who thinks one is wrong has a
-      conversation; a button here would make it silently revocable, which is
-      the failure this card exists to fix.
-    -->
     <UiCard class="mt-5" data-testid="personal-subscriptions-card">
       <div class="flex items-start justify-between gap-4">
         <div>
@@ -794,9 +683,6 @@ async function triggerRepull() {
       <UiFetchErrorBanner :error="enterprisesError" label="the enterprise list" class="mt-3" @retry="refreshEnterprises()" />
       <div class="mt-3">
         <label for="copilot-ent-select" class="text-[12px] font-semibold text-carbon">GitHub enterprise</label>
-        <!-- Locked while a rate-plan create or a bill re-pull is in flight: both
-             capture this enterprise, and both report their outcome (refreshed
-             history / re-pull counts) under whatever is selected when they land. -->
         <select
           id="copilot-ent-select"
           v-model="selectedEnterpriseId"
@@ -896,9 +782,9 @@ async function triggerRepull() {
 
     <ConfirmActionDialog
       :open="confirmActivate"
-      eyebrow="Confirm activation"
-      title="Judge spend by each account's billing setting?"
-      confirm-label="Activate"
+      eyebrow="Confirm the switch"
+      title="Switch to the bill?"
+      confirm-label="Switch to the bill"
       testid="governance-activate"
       @cancel="confirmActivate = false"
       @confirm="onConfirmActivate"
@@ -908,7 +794,16 @@ async function triggerRepull() {
         registered enterprise or organisation, and the name rule is no longer used. Spend we
         cannot match to a registered account is then never charged.
       </p>
-      <p class="text-carbon-2">You can roll back until a month has been recorded under the new rule.</p>
+      <div v-if="preview.length > 0" data-testid="activate-preview">
+        <p class="font-semibold text-carbon">Who is affected</p>
+        <p class="text-carbon-2 text-xs">
+          {{ previewBilled.length }} charged, {{ previewTracked.length }} tracked only. Each keeps the result it has today.
+        </p>
+        <ul class="mt-1 text-xs text-carbon-2 list-disc pl-5 max-h-40 overflow-y-auto">
+          <li v-for="u in preview" :key="u.name">{{ u.name }}: {{ u.verdict === 'billed' ? 'charged' : 'tracked only' }}</li>
+        </ul>
+      </div>
+      <p class="text-carbon-2">You can go back until a month has been recorded under the new rule.</p>
     </ConfirmActionDialog>
 
     <ConfirmActionDialog

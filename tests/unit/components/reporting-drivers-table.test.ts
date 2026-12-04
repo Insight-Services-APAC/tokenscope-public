@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * DriversTable — the spend-class-aware breakdown. The load-bearing invariants:
- *  - the sum-back check row goes RED when Σ(rows) ≠ headline (drivers must
- *    reconcile in the same lane);
- *  - any `pooled-usage` row FORCES the informational footer (Copilot per-seat
- *    share is never a charge, owner-decisions D-Q6);
- *  - `drill` / `update:axis` emit contracts.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DriversTable from '../../../app/components/reporting/DriversTable.vue'
@@ -80,33 +72,23 @@ describe('DriversTable pooled-usage footer', () => {
 
 describe('DriversTable estimated spend-class treatment', () => {
   it('mutes + badges estimated rows (advisory, not a billed charge — shared/reports/types)', () => {
-    // The default rows are both spendClass 'estimated'.
     const w = mountTable()
-    // Each estimated spend cell is muted (italic / carbon-3) and titled as informational —
-    // it must NOT render identical to a hard billed charge.
     const informational = w.findAll('td[title="informational — not a charge"]')
     expect(informational.length).toBe(2)
     for (const c of informational) {
       expect(c.classes()).toContain('italic')
       expect(c.classes()).toContain('text-carbon-3')
     }
-    // Each estimated row carries an "estimated" badge.
     expect(w.find('tbody').text()).toContain('estimated')
   })
 
   it('does NOT force the pooled footer for estimated rows (only pooled-usage does)', () => {
-    const w = mountTable() // estimated rows, no pooledFooter
+    const w = mountTable()
     expect(w.find('[data-testid="drivers-pooled-footer"]').exists()).toBe(false)
   })
 })
 
 describe('DriversTable emits', () => {
-  /*
-   * THE DRILL CONTRACT (developer pages D29, fix 7): a row is a LINK, an
-   * in-page ACTION, or PLAIN TEXT — never a button that does nothing. The
-   * `drill` emit survives only for the `action` kind (the regional practice
-   * pivot), and only when the caller says so.
-   */
   it('emits drill only for a row the caller declares an ACTION', async () => {
     const w = mountTable({ drillable: () => ({ kind: 'action' as const }) })
     await w.findAll('[data-testid="drivers-drill"]')[0]!.trigger('click')
@@ -121,12 +103,6 @@ describe('DriversTable emits', () => {
     expect(w.emitted('drill')).toBeUndefined()
   })
 
-  /*
-   * The pivot is CHIPS, not a dropdown (prototype.html lines 783-785): every axis
-   * a reader may ask for is on screen, so switching is one click. Asserted as a
-   * BUTTON press — `setValue` on the old <select> is exactly what stops working
-   * if the control regresses to one.
-   */
   it('emits update:axis when a pivot chip is pressed', async () => {
     const w = mountTable()
     await w.find('[data-testid="drivers-axis-model"]').trigger('click')
@@ -149,7 +125,6 @@ describe('DriversTable emits', () => {
   })
 })
 
-// ── Surface mix (requirement 3 — "teammate drivers discard client/tool") ─────
 describe('DriversTable surface mix column', () => {
   function rowsWithBreakdown(): DriverRow[] {
     return [
@@ -164,15 +139,13 @@ describe('DriversTable surface mix column', () => {
           { lane: 'copilot', label: 'Copilot', usd: 20 },
         ],
       },
-      { key: 'b', label: 'Grace', usd: 40, sharePct: 0.4, spendClass: 'indicative' }, // no breakdown
+      { key: 'b', label: 'Grace', usd: 40, sharePct: 0.4, spendClass: 'indicative' },
     ]
   }
 
   it('is ABSENT when no row carries a surfaceBreakdown (practice/model axes, unchanged layout)', () => {
     const w = mountTable()
     expect(w.text()).not.toContain('Surface mix')
-    // Base layout: label + share-of-spend bar + value + one right-hand column, so
-    // the sum-back row's label cell spans the two non-numeric ones.
     const sumbackFirstCell = w.find('[data-testid="drivers-sumback"] td')
     expect(sumbackFirstCell.attributes('colspan')).toBe('2')
   })
@@ -185,7 +158,6 @@ describe('DriversTable surface mix column', () => {
     expect(adaMix.attributes('aria-label')).toContain('Claude Code')
     expect(adaMix.attributes('aria-label')).toContain('Copilot')
     expect(adaMix.findAll('div[title]')).toHaveLength(2)
-    // Grace (no breakdown) gets the muted em-dash placeholder, not a fabricated bar.
     expect(w.find('[data-testid="drivers-surface-mix-b"]').exists()).toBe(false)
   })
 
@@ -197,7 +169,6 @@ describe('DriversTable surface mix column', () => {
   })
 })
 
-// ── Usage provenance (requirement 4) ──────────────────────────────────────────
 describe('DriversTable usage provenance tooltip', () => {
   it('a single-provenance row names it plainly', () => {
     const single: DriverRow[] = [
@@ -211,8 +182,6 @@ describe('DriversTable usage provenance tooltip', () => {
       },
     ]
     const w = mountTable({ rows: single, headlineUsd: 40 })
-    // The tooltip rides the NAME in whichever state the drill contract renders
-    // it; with no drillable prop that is the plain-text span.
     const btn = w.find('[data-testid="drivers-plain"]')
     expect(btn.attributes('title')).toContain('OTel-emitted')
   })
@@ -245,18 +214,14 @@ describe('DriversTable usage provenance tooltip', () => {
   })
 })
 
-// ── Against budget (04-prototype-delta.md §5b — the cost-centre Budgets hero) ─
 describe('DriversTable against-budget column', () => {
   function budgetRows(): DriverRow[] {
     return [
-      // 87% of $6,024 — the shape the design names verbatim.
       { key: 'p1', label: 'Apollo', usd: 5240.88, sharePct: 0.7, spendClass: 'indicative', budgetUsd: 6024 },
-      // A real budget row with NO allocation set: a missing decision, not $0 spent.
       { key: 'p2', label: 'Borealis', usd: 2246.09, sharePct: 0.3, spendClass: 'indicative', budgetUsd: null },
     ]
   }
 
-  /** The header cells, in order — the columns a reader is told they are reading. */
   const headers = (w: ReturnType<typeof mountTable>) =>
     w.findAll('thead th').map((th) => th.text())
 
@@ -273,10 +238,6 @@ describe('DriversTable against-budget column', () => {
     const apollo = w.find('[data-testid="drivers-budget-p1"]').text().replace(/\s+/g, ' ')
     expect(apollo).toContain('87%')
     expect(apollo).toContain('$6,024.00')
-    // The % column is REPLACED, not joined: two competing right-hand numbers is
-    // exactly what the budget column exists to remove. Asserted on the LAST header
-    // cell rather than on the whole header's text, because the magnitude bar's own
-    // column is legitimately called "Share of spend" and is not a second number.
     expect(headers(w).at(-1)).toBe('Against budget')
     expect(headers(w)).not.toContain('%')
   })
@@ -290,7 +251,6 @@ describe('DriversTable against-budget column', () => {
   })
 
   it('a ZERO allocation reads as no budget, never as an infinite consumption', () => {
-    // usd / 0 is Infinity; "∞% of $0.00" is noise where "no budget set" is true.
     const w = mountTable({
       rows: [{ key: 'z', label: 'Zed', usd: 40, sharePct: 1, spendClass: 'indicative', budgetUsd: 0 }],
       headlineUsd: 40,
@@ -302,9 +262,6 @@ describe('DriversTable against-budget column', () => {
   })
 
   it('the column appears even when EVERY row is unbudgeted — that is the finding', () => {
-    // Presence is keyed on the field EXISTING, not on it being truthy: a cost
-    // centre whose every budget is unset must look like unset budgets, not like
-    // an axis that has no budgets at all.
     const w = mountTable({
       rows: [
         { key: 'p1', label: 'Apollo', usd: 60, sharePct: 0.6, spendClass: 'indicative', budgetUsd: null },
@@ -316,7 +273,6 @@ describe('DriversTable against-budget column', () => {
   })
 })
 
-// ── Model tier mix — Track D's banding, rendered here (04-prototype-delta §5) ─
 describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
   function tierRows(): DriverRow[] {
     return [
@@ -337,8 +293,6 @@ describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
   }
 
   it('is ABSENT until the banding primitive populates it — absence is "not available"', () => {
-    // The seam ships unwired. A column rendering empty bars would read as "no
-    // frontier usage", which is a claim the data does not make.
     const w = mountTable()
     expect(w.text()).not.toContain('Model tier')
     expect(w.find('[data-testid="drivers-tier-legend"]').exists()).toBe(false)
@@ -352,7 +306,6 @@ describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
     expect(mix.findAll('div[title]')).toHaveLength(3)
     expect(mix.attributes('aria-label')).toContain('Frontier')
     expect(mix.attributes('aria-label')).toContain('Economy')
-    // A row without the field gets the muted placeholder, never a fabricated bar.
     expect(w.find('[data-testid="drivers-tier-mix-ah"]').exists()).toBe(false)
   })
 
@@ -365,7 +318,6 @@ describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
           usd: 100,
           sharePct: 1,
           spendClass: 'indicative',
-          // Deliberately economy-first on the wire.
           tierBreakdown: [
             { band: 'lightweight', label: 'Economy', usd: 50 },
             { band: 'frontier', label: 'Frontier', usd: 50 },
@@ -381,8 +333,6 @@ describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
   })
 
   it('the sum-back row still spans every non-numeric column with the mix present', () => {
-    // A colspan that forgot a new column silently misaligns the reconciliation
-    // figures under the wrong headers — the one row a reader trusts to add up.
     const w = mountTable({ rows: tierRows(), headlineUsd: 160 })
     expect(w.find('[data-testid="drivers-sumback"] td').attributes('colspan')).toBe('3')
     const headerCells = w.findAll('thead th').length
@@ -392,29 +342,16 @@ describe('DriversTable model-tier column (the fetchTierExposure seam)', () => {
   })
 })
 
-// ── No selector: the cost-centre heroes render two fixed lists ────────────────
 describe('DriversTable with no axis options', () => {
   it('renders no pivot control at all', () => {
     const w = mountTable({ axisOptions: [] })
     expect(w.find('[data-testid="drivers-axis"]').exists()).toBe(false)
     expect(w.text()).not.toContain('Break down by')
-    // …and the rest of the table is untouched.
     expect(w.find('[data-testid="drivers-sumback"]').attributes('data-mismatch')).toBe('false')
     expect(w.find('tbody').text()).toContain('Ada')
   })
 })
 
-/*
- * prototype.html lines 812-817: "Two bars on one row read as two data series
- * unless the columns are named. They were not, and the second one was
- * unreadable."
- *
- * So every column carries a word, and two of those words are NOT this component's
- * to choose: the label column is the ACTIVE PIVOT's word (a chip reading
- * "Teammate" over a column headed "Driver" makes the reader do the join), and the
- * value column is the CALLER's, because only the caller knows which period its
- * rows cover.
- */
 describe('DriversTable names every column', () => {
   const headers = (w: ReturnType<typeof mountTable>) =>
     w.findAll('thead th').map((th) => th.text())
@@ -425,7 +362,6 @@ describe('DriversTable names every column', () => {
   })
 
   it('falls back to the caller’s word when there is no axis to name it', () => {
-    // The heroes: one fixed axis each, no chips, so the column word is a prop.
     expect(headers(mountTable({ axisOptions: [], axis: '' })).at(0)).toBe('Driver')
     expect(
       headers(mountTable({ axisOptions: [], axis: '', labelColumnLabel: 'Budget' })).at(0),
@@ -440,8 +376,6 @@ describe('DriversTable names every column', () => {
   it('names the magnitude bar column and renders one bar per row', () => {
     const w = mountTable()
     expect(headers(w)).toContain('Share of spend')
-    // Scaled against the LARGEST row (60), not the headline (100): the leader is
-    // full width and the second row is 40/60.
     expect(w.find('[data-testid="drivers-bar-a"] span').attributes('style')).toContain('width: 100.0%')
     expect(w.find('[data-testid="drivers-bar-b"] span').attributes('style')).toContain('width: 66.7%')
     expect(w.find('[data-testid="drivers-bar-a"]').attributes('aria-label')).toBe(
@@ -459,21 +393,12 @@ describe('DriversTable names every column', () => {
   })
 })
 
-/*
- * The budget column has THREE states, and the two absences are different facts.
- * `budgetUsd: null` is "no budget set" — a decision nobody has made about a row
- * that could hold one. The field being ABSENT means the row has no budget concept
- * at all (the untagged bucket; the folded "(all other — N projects)" remainder,
- * whose several allocations cannot be one percentage). Rendering the second as the
- * first states something false about it.
- */
 describe('DriversTable distinguishes "no budget set" from "no budget to set"', () => {
   const mixed = () =>
     mountTable({
       rows: [
         { key: 'p1', label: 'Apollo', usd: 60, sharePct: 0.4, spendClass: 'indicative' as const, budgetUsd: 100 },
         { key: 'p2', label: 'Borealis', usd: 30, sharePct: 0.2, spendClass: 'indicative' as const, budgetUsd: null },
-        // No `budgetUsd` key at all — the untagged bucket.
         { key: '__null_project', label: 'Untagged', usd: 60, sharePct: 0.4, spendClass: 'indicative' as const },
       ],
       headlineUsd: 150,
@@ -488,5 +413,51 @@ describe('DriversTable distinguishes "no budget set" from "no budget to set"', (
     expect(cell.text()).not.toContain('no budget set')
     expect(cell.text()).not.toContain('%')
     expect(cell.text()).toContain('—')
+  })
+})
+
+describe('DriversTable marks the assigned part of a project row', () => {
+  const projectRows = (): DriverRow[] => [
+    {
+      key: 'p1', label: 'Q3 Results Briefing', usd: 200, sharePct: 0.8, spendClass: 'indicative',
+      assignedUsd: 150, assignedPeople: 227, assignedOtherUnitPeople: 12,
+    },
+    { key: 'p2', label: 'Board updates', usd: 50, sharePct: 0.2, spendClass: 'indicative' },
+    {
+      key: 'p3', label: 'One helper', usd: 10, sharePct: 0.04, spendClass: 'indicative',
+      assignedUsd: 10, assignedPeople: 1, assignedOtherUnitPeople: 0,
+    },
+  ]
+  const table = () => mountTable({ rows: projectRows(), headlineUsd: 260, axisOptions: [], axis: '' })
+
+  it('says how much was assigned, from how many people, and how many sit in other units', () => {
+    const note = table().find('[data-testid="drivers-assigned-p1"]').text().replace(/\s+/g, ' ')
+    expect(note).toBe('$150.00 assigned by a manager, 227 people; includes 12 people from other units')
+  })
+
+  it('one person is "1 person", and nobody from elsewhere adds no second clause', () => {
+    const note = table().find('[data-testid="drivers-assigned-p3"]').text().replace(/\s+/g, ' ')
+    expect(note).toBe('$10.00 assigned by a manager, 1 person')
+  })
+
+  it('draws the assigned part as the end of the row\'s own bar, as a share of that row', () => {
+    const w = table()
+    expect(w.find('[data-testid="drivers-bar-p1"] span').attributes('style')).toContain('width: 100.0%')
+    expect(w.find('[data-testid="drivers-bar-assigned-p1"]').attributes('style')).toContain('width: 75.0%')
+    expect(w.find('[data-testid="drivers-bar-assigned-p3"]').attributes('style')).toContain('width: 100.0%')
+  })
+
+  it('a row with nothing assigned carries no mark, and no row without the fields changes', () => {
+    const w = table()
+    expect(w.find('[data-testid="drivers-assigned-p2"]').exists()).toBe(false)
+    expect(w.find('[data-testid="drivers-bar-assigned-p2"]').exists()).toBe(false)
+    expect(mountTable().html()).not.toContain('assigned by a manager')
+  })
+
+  it('the row keeps the project\'s full amount: the assigned part is inside it, not beside it', () => {
+    const w = table()
+    expect(w.text()).toContain('$200.00')
+    expect(w.text()).not.toContain('$350.00')
+    expect(w.text()).not.toContain('$50.00 assigned')
   })
 })

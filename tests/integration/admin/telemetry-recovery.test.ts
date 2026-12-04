@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * The widened-read recovery lever (mig 0093, 0148): admin enqueues, or the worker
- * queues the daily pass → the telemetry-recovery worker drains it one
- * instance-day at a time.
- *
- * WHAT MUST NOT REGRESS, in order of consequence:
- *   1. the widened window actually REACHES the reader. A recovery that silently
- *      applies 7 days while reporting success is the exact failure this feature
- *      exists to remove, and it is invisible from row counts alone.
- *   2. deepRescan is always paired with it. Without it the per-instance watermark
- *      bounds the widened read to almost nothing while every progress field reads
- *      green.
- *   3. the drain RESUMES rather than restarting or stalling — a 90-day read
- *      cannot be served inside one dispatch, so resumability is the whole reason
- *      this is a queue.
- *   4. RBAC + same-origin + audit on the enqueue.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -36,9 +19,6 @@ let devId: string
 
 function ev(opts: { method: string; body?: unknown; session: Session; query?: Record<string, string>; origin?: string }) {
   const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : ''
-  // Origin is baked in at construction: the headers getter below returns a fresh
-  // object per read, so mutating a returned copy would silently do nothing and the
-  // CSRF test would pass vacuously against a same-origin request.
   const headers: Record<string, string> = {
     host: 'localhost:3450',
     origin: opts.origin ?? 'http://localhost:3450',
@@ -74,12 +54,6 @@ const finops = (): Session => ({ teammateId: finopsId, email: 'tr-fin@x.test', d
 const admin = (): Session => ({ teammateId: adminId, email: 'tr-admin@x.test', displayName: 'Admin', role: 'admin', regionId, orgPath: 'tr.svc' })
 const dev = (): Session => ({ teammateId: devId, email: 'tr-dev@x.test', displayName: 'Dev', role: 'developer', regionId, orgPath: 'tr.svc' })
 
-/**
- * Records what the worker asked for. `appliedLookbackDays` mirrors the real
- * reader's contract (the window it ACTUALLY applies), so the test can distinguish
- * "asked for 60" from "applied 60" — which is precisely the distinction a silent
- * narrowing destroys.
- */
 class SpyReader implements TelemetryReader {
   calls: Array<{ instanceId: string; since: Date | undefined; window: EventWindow | undefined }> = []
   constructor(readonly appliedLookbackDays: number) {}
@@ -160,15 +134,9 @@ describe('enqueue endpoint — RBAC and validation', () => {
         FROM telemetry_recovery_request`
     expect(row!.lookback_days).toBe(60)
     expect(row!.reason).toBe('dead-zone backlog')
-    // The row records WHO asked and for WHICH devices. A recovery spends real
-    // query budget and rewrites the ledger; an unattributed one, or one whose
-    // recorded scope differs from what was asked for, is not auditable afterwards.
     expect(row!.requested_by).toBe(finopsId)
     expect(row!.instance_ids).toEqual([id])
-    // The caller is handed the id it must poll, not just a 2xx.
     expect(res.id).toBe(row!.id)
-    // And the response must not let 'accepted' be read as 'recovered' — the whole
-    // bug class this feature removes is a 2xx taken for completed work.
     expect((res as unknown as { note: string }).note).toMatch(/not mean recovered/i)
   })
 
@@ -195,7 +163,6 @@ describe('enqueue endpoint — RBAC and validation', () => {
       body: { instanceIds: [id], lookbackDays: 30 },
     })
     await expect(recoveryPost(e)).rejects.toMatchObject({ statusCode: 403 })
-    // …and nothing was enqueued by the rejected request.
     expect(await t.client`SELECT id FROM telemetry_recovery_request`).toHaveLength(0)
   })
 
@@ -213,8 +180,6 @@ describe('enqueue endpoint — RBAC and validation', () => {
   })
 
   it('rejects unknown instance ids instead of accepting a request that can recover nothing', async () => {
-    // The joiner silently skips ids it cannot resolve, so a typo would run to
-    // 'succeeded' having read nothing — the false-green this feature removes.
     const good = await enrol()
     await expect(
       recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [good, randomUUID()], lookbackDays: 30 } })),
@@ -240,10 +205,6 @@ describe('enqueue endpoint — RBAC and validation', () => {
   })
 
   it('the DB backstop for that check actually exists (the pre-check alone is a TOCTOU)', async () => {
-    // The endpoint's SELECT-then-INSERT is racy by construction, and the handler
-    // says the partial unique index is the real guard. That claim is only worth
-    // making if the constraint fires — asserted directly, since two concurrent
-    // POSTs cannot be reliably staged from a test.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 30 } }))
     await expect(
@@ -253,9 +214,6 @@ describe('enqueue endpoint — RBAC and validation', () => {
   })
 
   it('a FINISHED recovery does not block the next one', async () => {
-    // The partial predicate is what stops one campaign wedging recovery forever.
-    // If it ever widened to all statuses, the first successful run would be the
-    // last recovery this deployment could ever perform.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 30 } }))
     await t.client`UPDATE telemetry_recovery_request SET status = 'succeeded', finished_at = now()`
@@ -276,10 +234,7 @@ describe('enqueue endpoint — RBAC and validation', () => {
     expect(audit!.payload.lookback_days).toBe(45)
     expect(audit!.payload.instance_count).toBe(1)
     expect(audit!.payload.reason).toBe('why')
-    // The SCOPE, not just its size: "someone re-read 1 device at 45 days" is not
-    // an audit trail — which device is the whole question afterwards.
     expect(audit!.payload.instance_ids).toEqual([id])
-    // And the row it refers to, so the audit event and the request are joinable.
     const [req] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM telemetry_recovery_request`
     expect(audit!.subject_kind).toBe('telemetry-recovery')
     expect(audit!.subject_id).toBe(req!.id)
@@ -288,10 +243,6 @@ describe('enqueue endpoint — RBAC and validation', () => {
 
 describe('the drain worker', () => {
   it('is a clean no-op when the queue is empty', async () => {
-    // The WHOLE shape, not just claimed/status: this result lands in
-    // worker_run.result and a consumer reading rowsWritten must get 0, not
-    // undefined. It runs every 5 minutes with an empty queue, so it is by far the
-    // most common result this worker produces.
     const res = await runTelemetryRecovery(t.db, { readerFor: spyFactory(), scheduled: false })
     expect(res).toEqual({
       claimed: 0,
@@ -310,23 +261,15 @@ describe('the drain worker', () => {
   })
 
   it('applies the REQUESTED window — not the reader default', async () => {
-    // The single most important assertion in this file. A run that quietly used 7
-    // days would still process every instance, still return 'succeeded', and still
-    // look identical in every count.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 60 } }))
     const res = await runTelemetryRecovery(t.db, { readerFor: spyFactory(), scheduled: false })
     expect(res.status).toBe('succeeded')
     expect(readers.every((r) => r.appliedLookbackDays === 60)).toBe(true)
-    // Reported from the reader, so a future drift between asked and applied
-    // surfaces here rather than being restated from the request row.
     expect(res.lookbackDaysApplied).toBe(60)
   })
 
   it('always pairs the widened read with a deep re-scan (no watermark)', async () => {
-    // Without deepRescan the per-instance watermark bounds the read to events
-    // newer than the last attributed one — post-deploy that is already fresh, so
-    // a 90-day query returns almost nothing while every field reads green.
     const id = await enrol()
     await t.db.insert(schema.attributionRecord).values({
       instanceId: id,
@@ -341,7 +284,7 @@ describe('the drain worker', () => {
       costUsd: '0.01',
       fidelityTier: 'tier-2',
       costBasis: 'telemetry-only',
-      tsEvent: new Date(), // a FRESH watermark — the trap
+      tsEvent: new Date(),
     })
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 90 } }))
     await runTelemetryRecovery(t.db, { readerFor: spyFactory(), scheduled: false })
@@ -351,14 +294,9 @@ describe('the drain worker', () => {
   })
 
   it('RESUMES from (instance, day) when the budget runs out, reading each instance-day once', async () => {
-    // The reason this is a queue at all: a widened read across a set of instances
-    // cannot be served inside one dispatch.
     const ids = [await enrol(), await enrol()]
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: ids, lookbackDays: 2 } }))
 
-    // budgetMs 0 → the check after each instance-day trips immediately, so exactly
-    // ONE instance-day runs per invocation. (The check is AFTER the work by design:
-    // a claim must always make progress, or a slow claim livelocks.)
     const statuses: string[] = []
     let requestId: string | null = null
     for (let i = 0; i < 4; i++) {
@@ -366,11 +304,10 @@ describe('the drain worker', () => {
       statuses.push(r.status ?? 'none')
       expect(r.daysProcessed).toBe(1)
       requestId ??= r.requestId
-      expect(r.requestId).toBe(requestId) // continued, not a new claim
+      expect(r.requestId).toBe(requestId)
     }
     expect(statuses).toEqual(['running', 'running', 'running', 'succeeded'])
 
-    // Every instance-day read exactly once, in order: no restart, no skip.
     const calls = readers.flatMap((r) => r.calls)
     expect(calls.map((c) => c.instanceId)).toEqual([ids[0], ids[0], ids[1], ids[1]])
     expect(calls[0]!.window).toEqual(calls[2]!.window)
@@ -379,8 +316,6 @@ describe('the drain worker', () => {
   })
 
   it('reads day windows that tile the lookback without a gap, anchored at the request', async () => {
-    // Anchored at requested_at, not at the tick's clock: a request resumed hours
-    // later must not leave its first day's early hours unread.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 3 } }))
     const [{ requested_at_ms }] = await t.client<{ requested_at_ms: string }[]>`
@@ -396,8 +331,6 @@ describe('the drain worker', () => {
   })
 
   it('counts a failed instance-day and still reads the rest of the window', async () => {
-    // The joiner isolates a failed read into `errors`; the pass moves on and the
-    // next daily pass re-reads those days. What must not happen is a silent zero.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 3 } }))
     class FlakyReader extends SpyReader {
@@ -416,8 +349,6 @@ describe('the drain worker', () => {
   })
 
   it('counts a failed signal read as an error for the instance-day', async () => {
-    // The joiner keeps signal failures out of `errors` so they cannot disturb
-    // billing; the recovery outcome must still show the day was not recovered.
     const id = await enrol()
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 1 } }))
     class SignalFailReader extends SpyReader {
@@ -432,9 +363,6 @@ describe('the drain worker', () => {
   })
 
   it('advances the cursor past an instance the joiner SKIPS, so a campaign always terminates', async () => {
-    // The joiner applies its own gates (purged, revoked teammate). Advancing by
-    // sessionsProcessed rather than by slice size would park the cursor on a
-    // skipped id forever — a campaign that never finishes.
     const skipped = await enrol()
     await t.client.unsafe(`UPDATE instance_attestation SET ts_actual_end = NOW(), ts_purged = NOW() WHERE instance_id = '${skipped}'`)
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [skipped], lookbackDays: 30 } }))
@@ -457,7 +385,6 @@ describe('the drain worker', () => {
       SELECT status, error FROM telemetry_recovery_request`
     expect(row!.status).toBe('failed')
     expect(row!.error).toContain('reader exploded')
-    // A failed request must free the queue, or one bad run wedges recovery forever.
     const again = await recoveryPost(
       ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 30 } }),
     )
@@ -467,12 +394,9 @@ describe('the drain worker', () => {
   it('a crashed "running" claim is re-claimed and continued on the next tick', async () => {
     const ids = [await enrol(), await enrol()]
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: ids, lookbackDays: 30 } }))
-    // Simulate a hard crash mid-campaign: status left 'running', cursor at
-    // instance 1, day 28 of 30.
     await t.client`UPDATE telemetry_recovery_request SET status = 'running', cursor_index = 1, cursor_day = 28`
     const res = await runTelemetryRecovery(t.db, { readerFor: spyFactory(), scheduled: false })
     expect(res.status).toBe('succeeded')
-    // Only the REMAINING instance-days were re-read — both cursors were honoured.
     expect(readers.flatMap((r) => r.calls).map((c) => c.instanceId)).toEqual([ids[1], ids[1]])
   })
 })
@@ -490,14 +414,12 @@ describe('the scheduled daily pass', () => {
     expect(row!.instance_ids).toContain(id)
     expect(row!.requested_by).toBeNull()
 
-    // In flight → not queued again; finished within 24 h → still not queued again.
     const second = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory() })
     expect(second.scheduledQueued).toBeNull()
     await t.client`UPDATE telemetry_recovery_request SET status = 'succeeded', finished_at = now()`
     const third = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory() })
     expect(third.scheduledQueued).toBeNull()
 
-    // A day later it is due again.
     await t.client`UPDATE telemetry_recovery_request SET requested_at = now() - INTERVAL '25 hours'`
     const fourth = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory() })
     expect(fourth.scheduledQueued).toBeTruthy()
@@ -506,7 +428,7 @@ describe('the scheduled daily pass', () => {
   it('does not block an operator recovery, and yields to it at claim time', async () => {
     const id = await enrol()
     const tick = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory() })
-    expect(tick.kind).toBe('scheduled') // claimed and left running
+    expect(tick.kind).toBe('scheduled')
     const status = (await recoveryGet(ev({ method: 'GET', session: finops() }))) as { inFlight: boolean }
     expect(status.inFlight, 'the daily pass must not grey out the operator button').toBe(false)
 
@@ -536,9 +458,7 @@ describe('the scheduled daily pass', () => {
     const id = await enrol()
     const tick = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory() })
     await recoveryPost(ev({ method: 'POST', session: finops(), body: { instanceIds: [id], lookbackDays: 30 } }))
-    // Operator first while the scheduled pass was touched recently …
     expect((await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory(), scheduled: false })).kind).toBe('operator')
-    // … but once it has waited past STARVE_MINUTES it gets the tick.
     await t.client`UPDATE telemetry_recovery_request SET claimed_at = now() - INTERVAL '40 minutes' WHERE id = ${tick.requestId!}::uuid`
     const starved = await runTelemetryRecovery(t.db, { budgetMs: 0, readerFor: spyFactory(), scheduled: false })
     expect(starved.requestId).toBe(tick.requestId)
@@ -584,7 +504,7 @@ describe('status endpoint', () => {
     }
     expect(res.requests[0]!.status).toBe('succeeded')
     expect(res.requests[0]!.percentComplete).toBe(100)
-    expect(res.requests[0]!.rowsWritten).toBe(0) // the stub reader returned no usage
+    expect(res.requests[0]!.rowsWritten).toBe(0)
     expect(res.inFlight).toBe(false)
   })
 
@@ -616,8 +536,6 @@ describe('status endpoint', () => {
   })
 })
 
-// Current-org lens (§3.2): a region admin sees recoveries of devices whose teammate sits in
-// their region NOW, whatever region the attestation was stamped with.
 describe('status endpoint — region clamp follows the teammate', () => {
   it('a recovery of a device stamped region A whose teammate moved to B is listed for B, not A', async () => {
     const [rb] = await t.db.insert(schema.region).values({ code: 'tr-r-b', displayName: 'TR B' }).returning()

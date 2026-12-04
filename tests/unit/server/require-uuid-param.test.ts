@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * requireUuidParam — the SYS-1 shared router-param validator.
- *
- * The regression this pins down: the legacy /^[0-9a-f-]{36}$/i regex
- * accepted 36 hex-and-dash chars that are NOT a canonical UUID, which then
- * 500'd on the PG ::uuid cast (API-5); bare Schema.parse() threw a raw
- * ZodError → 500 (API-7). The helper must 400 (an H3Error with an RFC-9457
- * body) on every malformed shape and pass canonical UUIDs through.
- */
 import { describe, it, expect } from 'vitest'
 import { createEvent, isError, type H3Event } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'

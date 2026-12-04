@@ -1,19 +1,4 @@
-/*
- * POST /api/v1/admin/rate-cards/{id}/retire — set retired_at on a card
- * (PRD COST-5, safe half).
- *
- * Retire is the ONLY removal primitive: there is deliberately no DELETE and
- * no line mutation. Costed attribution records pin (rate_card_id,
- * rate_card_version) — COST-7 — so a card that ever priced spend must stay
- * readable forever; retiring merely takes it out of resolveRateCard's
- * candidate set for FUTURE events.
- *
- * Authority mirrors the create path: a region admin retires their own
- * region's cards; a GLOBAL card (region_id null) is platform-admin /
- * platform-admin only. Already-retired → 409 (the operation is one-shot;
- * the 409 tells a concurrent admin somebody beat them to it).
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
@@ -21,6 +6,7 @@ import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
 import { isPlatformAdmin } from '../../../../../../shared/auth/roles'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
+import { clientAddress } from '../../../../../utils/client-address'
 
 interface CardRow extends Record<string, unknown> {
   id: string
@@ -36,7 +22,7 @@ export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'rate-card id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -66,8 +52,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Scope authority — same split as create: own region for region admins,
-    // global cards only for the org-wide roles.
     if (card.region_id === null) {
       if (!(isPlatformAdmin(caller.role))) {
         throw createError({
@@ -98,9 +82,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // retired_at IS NULL guard: a concurrent retire between the read above
-    // and this UPDATE loses cleanly (zero rows → 409) instead of silently
-    // re-stamping a later timestamp.
     const updated = await tx.execute<{ retired_at: string }>(sql`
       UPDATE rate_card SET retired_at = now()
        WHERE id = ${id}::uuid AND retired_at IS NULL

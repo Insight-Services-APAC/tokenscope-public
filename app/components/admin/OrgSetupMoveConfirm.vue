@@ -1,17 +1,12 @@
 <script setup lang="ts">
-/*
- * The one confirmation before Org setup moves people. It shows the rows the caller
- * read from the live placement check a moment ago, which are exactly the rows the
- * caller then applies: nothing is re-selected between the question and the move.
- */
 import { computed, ref, type ComponentPublicInstance } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
-import type { PlacementCheckRow } from '#shared/placement/placement-check'
+import type { PlacementApplyRow } from '#shared/placement/placement-check'
 import { movesRegion } from '../../utils/placement-check-view'
 import { plural } from '../../utils/org-setup-view'
 
-const props = defineProps<{ open: boolean; rows: PlacementCheckRow[]; busy: boolean }>()
+const props = defineProps<{ open: boolean; rows: PlacementApplyRow[]; busy: boolean }>()
 const emit = defineEmits<{ confirm: []; close: [] }>()
 
 const dialogEl = ref<HTMLElement | null>(null)

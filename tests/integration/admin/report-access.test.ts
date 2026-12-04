@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * Admin report-access grants (mig 0129) — replaces the retired
- * admin/report-visibility.test.ts (three-mode admin dial, task #19).
- *
- * Covers: GET (org-wide only per A4 — a region admin now 403s on READ too,
- * not just write), POST (grant + audit, region-admin 403, CSRF, validation,
- * duplicate 409, ineligible target), DELETE (revoke + audit, second revoke
- * 404, developer 403), the post-revoke re-grant (partial unique index
- * respects a revoked row), the A5 expiry-supersede lifecycle (an expired
- * grant shows `status: 'expired'` on GET rather than vanishing, and a POST
- * for the SAME (teammate, permission) supersedes it instead of 409-ing
- * forever), and that an expired-but-not-yet-superseded grant does NOT
- * elevate `resolveReportGrants`. Plus a light pass over the new
- * teammate-search typeahead (A7).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -127,14 +112,6 @@ afterAll(async () => {
   if (t) await stopTestDb(t)
 }, 30_000)
 
-/*
- * `report_access_grant` is a plain table (freely DELETEable between tests).
- * `audit_event` is trigger-enforced APPEND-ONLY (AGENTS.md §Audit events) —
- * DELETE raises, so it is NEVER cleared. Every audit assertion below scopes
- * its query to a key unique to the row(s) that TEST created (a grant id, or
- * `ORDER BY ts_recorded DESC LIMIT 1` for "the audit row my last write just
- * made") rather than asserting a bare COUNT(*) across the whole file.
- */
 beforeEach(async () => {
   await t.client`DELETE FROM report_access_grant`
 })
@@ -194,9 +171,6 @@ describe('POST /api/v1/admin/report-access', () => {
     expect(created.teammate_id).toBe(targetId)
     expect(created.permission).toBe('finance')
 
-    // `audit_event` is append-only (never cleared between tests) — take the
-    // MOST RECENT 'report-access-granted' row for this subject, which is the
-    // one the POST just above wrote.
     const [audit] = await t.client<{ subject_id: string; payload: { before: unknown; after: Record<string, unknown>; context: Record<string, unknown> } }[]>`
       SELECT subject_id::text AS subject_id, payload::jsonb AS payload
       FROM audit_event
@@ -311,8 +285,6 @@ describe('DELETE /api/v1/admin/report-access/{id}', () => {
       SELECT revoked_at::text AS revoked_at FROM report_access_grant WHERE id = ${created.id}::uuid`
     expect(rows[0]!.revoked_at).not.toBeNull()
 
-    // Scoped by grant id — unique to THIS test's grant, so it is exact even
-    // though `audit_event` is append-only and never cleared between tests.
     const audits = await t.client<{ payload: { before: Record<string, unknown>; after: Record<string, unknown>; context: Record<string, unknown> } }[]>`
       SELECT payload::jsonb AS payload FROM audit_event
       WHERE event_type = 'report-access-revoked'
@@ -398,8 +370,6 @@ describe('A5: expiry lifecycle — GET shows status, POST supersedes, resolveRep
       { userRegionId: regionId, userOrgPath: 'ra', userRole: 'developer', userTeammateId: targetId },
       async (tx) => resolveReportGrants({ context: {} } as never, tx as never, targetSession),
     )
-    // Baseline for a plain developer with no ownership: finance false, no elevation
-    // from the expired-but-not-yet-superseded row.
     expect(grants.finance).toBe(false)
     expect(grants.across).toBe(false)
   })
@@ -420,8 +390,6 @@ describe('A5: expiry lifecycle — GET shows status, POST supersedes, resolveRep
       SELECT revoked_at::text AS revoked_at FROM report_access_grant WHERE id = ${expired!.id}::uuid`
     expect(supersededRow[0]!.revoked_at).not.toBeNull()
 
-    // Scoped by the superseded grant's own id — exact even though
-    // `audit_event` is append-only and never cleared between tests.
     const supersedeAudit = await t.client<{ payload: { context: Record<string, unknown> } }[]>`
       SELECT payload::jsonb AS payload FROM audit_event
       WHERE event_type = 'report-access-revoked'

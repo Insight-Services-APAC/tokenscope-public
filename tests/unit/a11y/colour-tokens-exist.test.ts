@@ -1,20 +1,3 @@
-/*
- * Every Tailwind colour class in app/ names a colour the theme defines.
- *
- * Tailwind generates nothing for a class whose colour token does not exist, and
- * says nothing either: `border-carbon-6` drew the default border colour and
- * `bg-carbon-8` drew no background at all, on 49 sites in 8 files, for months
- * (#490, REMAINING A10). Nothing type-checks a class string, so this walks
- * every .vue and .ts under app/ and fails on any colour utility whose colour is
- * neither a token bound in main.css `@theme` (`--color-*`) nor a step of a
- * Tailwind default palette.
- *
- * What counts as a colour class: a colour utility prefix (`text-`, `bg-`,
- * `border-`, `divide-`, `ring-`, `fill-`, ...) followed by a name whose first
- * word is one of this project's palette families or a Tailwind default family.
- * Size and layout values that share a prefix (`text-sm`, `border-2`,
- * `ring-offset-2`) are not colour names and are not matched.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
@@ -22,22 +5,18 @@ import { join, relative, resolve } from 'node:path'
 const ROOT = resolve(__dirname, '../../..')
 const APP = join(ROOT, 'app')
 
-/** `--color-<name>` bindings inside main.css's @theme block. */
 function themeColours(): Set<string> {
   const css = readFileSync(join(APP, 'assets/css/main.css'), 'utf8')
   const theme = /@theme\s*\{([\s\S]*?)\n\}/.exec(css)?.[1] ?? ''
   return new Set([...theme.matchAll(/--color-([a-z0-9-]+)\s*:/g)].map((m) => m[1]!))
 }
 
-// Tailwind 4's default palette: each family has these steps.
 const DEFAULT_FAMILIES = [
   'red', 'orange', 'amber', 'yellow', 'lime', 'green', 'emerald', 'teal', 'cyan', 'sky', 'blue',
   'indigo', 'violet', 'purple', 'fuchsia', 'pink', 'rose', 'slate', 'gray', 'zinc', 'neutral', 'stone',
 ]
 const DEFAULT_STEPS = ['50', '100', '200', '300', '400', '500', '600', '700', '800', '900', '950']
 
-// This project's own palette families (brand-tokens.css). Any class naming one
-// of these must resolve to a bound token.
 const PROJECT_FAMILIES = ['carbon', 'calm', 'cloud', 'paper', 'clarity', 'brand', 'rag', 'lane']
 
 const PREFIXES = [
@@ -47,8 +26,6 @@ const PREFIXES = [
 ]
 
 const FAMILIES = [...PROJECT_FAMILIES, ...DEFAULT_FAMILIES]
-// prefix-<family>[-rest][/opacity], not preceded by a class-name character.
-// Longest prefixes first so `border-t-carbon` is not read as `border-` + `t-…`.
 const CLASS_RE = new RegExp(
   `(?<![\\w-])(?:${[...PREFIXES].sort((a, b) => b.length - a.length).join('|')})-((?:${FAMILIES.join('|')})(?:-[a-z0-9]+)*)(?:\\/\\d+)?(?![\\w-])`,
   'g',

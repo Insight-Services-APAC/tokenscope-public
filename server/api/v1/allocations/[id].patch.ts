@@ -1,22 +1,5 @@
-/*
- * PATCH /api/v1/allocations/{id} — focused allocation row write.
- *
- * Writes both the allocation row update AND an audit_event row in
- * one transaction (per AGENTS.md §Audit events: every write produces
- * an event). CSRF guarded by assertSameOrigin().
- *
- * Spec — design-notes §Screen 4 + mvp-final-epic.md §Epic 12:
- *   - Editable: budget_usd, effective (tstzrange)
- *   - Read-only: scope_type, scope_id, allocation_kind
- *   - Save writes both rows atomically; "Saved · audit logged"
- *     flash on the client
- *
- * Gate (spec A1): manager / admin / platform-admin through the allocation scope
- * predicate, OR a current PM of the allocation's project — the same two arms,
- * and the same 404 on a miss, as the editor GET and the topups POST.
- */
 import { requestClock } from '../../../utils/request-clock'
-import { defineEventHandler, createError, readValidatedBody, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, readValidatedBody, getHeader } from 'h3'
 import { sql, eq, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../auth/rbac'
@@ -36,6 +19,7 @@ import { lockProjectRowAt } from '../../../projects/last-manager'
 import { translatePgConstraintError } from '../../../utils/pg-constraint-error'
 import { allocation } from '../../../../drizzle/schema'
 import { recordAuditEvent } from '../../../db/audit'
+import { clientAddress } from '../../../utils/client-address'
 
 const PatchBody = z.object({
   budget_usd: BudgetUsdSchema,
@@ -43,8 +27,6 @@ const PatchBody = z.object({
 })
 
 export default defineEventHandler(async (event) => {
-  // The SERVER owns `now`, once per request (CLAUDE.md §The clock); SQL's own
-  // now() is a second clock that a pinned request would not move.
   const at = requestClock(event).now
   assertSameOrigin(event)
   const session = await requireAuth(event)
@@ -54,15 +36,10 @@ export default defineEventHandler(async (event) => {
   const id = requireUuidParam(event, 'id', 'allocation id')
 
   const body = await readValidatedBody(event, (data) => PatchBody.parse(data))
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
-    // A project allocation: lock the project first (the last-PM rule's lock,
-    // server/projects/last-manager.ts), so the row and the caller's PM standing
-    // below are read under it — a budget-request approval or a split on this
-    // project waits for us. PM standing is judged at the post-lock instant, so a
-    // PM removed through the remove route while we waited is read as removed.
     const [scope] = await tx.execute<{ project_id: string }>(sql`
       SELECT scope_id::text AS project_id FROM allocation
       WHERE id = ${id}::uuid AND scope_type = 'project'
@@ -87,7 +64,6 @@ export default defineEventHandler(async (event) => {
           AND ${predicate}
         LIMIT 1
       `)
-    // PM arm: only rows of a project the caller currently manages.
     const pmPredicate = sql`
       allocation.scope_type = 'project'
       AND EXISTS (
@@ -104,13 +80,9 @@ export default defineEventHandler(async (event) => {
     if (beforeRow) via = 'role'
     else beforeRow = [...(await selectBefore(pmPredicate))][0]
     if (!beforeRow) {
-      // Out-of-scope or non-existent — same 404, and we never reach the
-      // UPDATE below, so a manager cannot mutate another org's allocation.
+      // why(security): out-of-scope and missing ids both answer 404 so the id space is not an existence oracle.
       throw createError({ statusCode: 404, statusMessage: 'Allocation not found' })
     }
-    // Per-developer caps are written only through /split, which checks that
-    // they stay within the pool and share its period; a pool edit below moves
-    // them with it.
     if (beforeRow.teammate_id !== null) {
       throw createError({
         statusCode: 400,
@@ -118,9 +90,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // A top-up keeps its own limits on edit, not only on create (H32): the
-    // per-top-up ceiling, and the per-project live cap when this edit makes it
-    // live, counted under the same project-keyed lock topups.post.ts takes.
     if (beforeRow.allocation_kind === 'top-up') {
       const amount = TopUpBudgetUsdSchema.safeParse(body.budget_usd)
       if (!amount.success) {
@@ -142,10 +111,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // 1) Record audit_event first so we have its id for the FK on the
-    //    updated row. Insert is the side-effect that we cannot reverse
-    //    if the subsequent UPDATE fails, so we run it inside the same
-    //    transaction; rollback wipes both on error.
     const evt = await recordAuditEvent(tx, {
       eventType: 'allocation-updated',
       actorTeammateId: session.teammateId,
@@ -166,10 +131,6 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    // 2) Update the focused allocation row. A new `effective` range can
-    //    collide with a sibling row on the gist EXCLUDE
-    //    (allocation_scope_dev_kind_eff_excl) — translate 23P01 into the
-    //    same clean 409 the POST pre-check gives, instead of a raw 500.
     try {
       await tx
         .update(allocation)
@@ -179,11 +140,6 @@ export default defineEventHandler(async (event) => {
           auditEventId: evt.id,
         })
         .where(eq(allocation.id, id))
-      // A pool's per-developer caps share its period (split.post.ts writes them
-      // that way, and the editor, the split and budget-request approval all find
-      // them by that equal range). Move them with the pool, or they are stranded
-      // on the old period: hidden from the editor, missed by approval, and in the
-      // way of the next split.
       if (beforeRow.scope_type === 'project' && beforeRow.allocation_kind === 'baseline') {
         await tx.execute(sql`
           UPDATE allocation

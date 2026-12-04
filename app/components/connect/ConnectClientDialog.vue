@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * ConnectClientDialog — the homepage pop-up shell around ConnectClientGuide.
- * Opened by the "Connect Claude" / "Connect Copilot" buttons on the developer
- * homepage; shows the SAME instructions as the account page (same underlying
- * ConnectClientGuide component) so the two surfaces never drift.
- *
- * Accessibility mirrors TagSessionDialog: role="dialog" + aria-modal, Escape
- * closes, backdrop click closes, focus is trapped and restored on close.
- */
 import { ref } from 'vue'
 import type { ConnectGuideKind } from '#shared/connect'
 import UiButton from '../ui/Button.vue'
@@ -24,9 +15,6 @@ const { config, failed } = useConnectConfig()
 useModalA11y({
   isOpen: () => !!props.kind,
   dialogEl,
-  // Focus the dialog container on open (it's tabindex="-1"); Tab then moves
-  // into Close + the copy buttons. We can't use the Close <UiButton> as the
-  // first field — a component ref is the instance, not a focusable element.
   firstField: dialogEl,
   onClose: () => emit('close'),
 })

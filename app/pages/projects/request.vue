@@ -1,11 +1,6 @@
 <script setup lang="ts">
-/*
- * Request a project (docs/design/project-requests/00-spec.md §3). Anyone may
- * ask; an admin of the chosen region reviews it, sets the final code and
- * approves or rejects. Before submitting, existing projects with similar names
- * are listed so a duplicate can be spotted.
- */
 import { computed, ref, watch } from 'vue'
+import BudgetSuggestion from '../../components/projects/BudgetSuggestion.vue'
 import TeammatePicker, { type PickedTeammate } from '../../components/projects/TeammatePicker.vue'
 import { defaultBudgetPeriod, useBusinessUnits, utcMidnight } from '../../composables/useProjectFormOptions'
 import { useDebouncedSearch } from '../../composables/useDebouncedSearch'
@@ -26,14 +21,6 @@ const wbsCode = ref('')
 const suggestedCode = ref('')
 const pm = ref<PickedTeammate | null>(null)
 
-/*
- * Region, Business Unit and budget period DEFAULT from data that may land after
- * setup (the picker units, the server clock). So each is the person's pick when
- * they made one, else the default derived from whatever has landed: a default
- * can arrive late without ever overwriting a choice, and the server renders the
- * same value the client hydrates (a watcher seeding a ref fires on the client
- * but not on the server after setup).
- */
 const myUnit = computed(() => units.value.find((u) => u.id === myUnitId.value) ?? null)
 const regionPick = ref<string | null>(null)
 const regionId = computed<string>({
@@ -98,14 +85,6 @@ watch(displayName, (name) => {
 const submitting = ref(false)
 const submitError = ref<string | null>(null)
 
-/*
- * One idempotency key per content, for as long as the page is open: a resend of
- * the same content carries the same key, so a request that landed before its
- * answer was lost is not filed twice (the server returns the one already filed),
- * even after an edit that was changed back. Different content is a different
- * request and gets its own key. Without crypto.randomUUID (a page served over
- * plain HTTP off localhost) no key is sent, as from an older client.
- */
 const idempotencyKeys = new Map<string, string>()
 function idempotencyKeyFor(body: object): string | undefined {
   if (typeof globalThis.crypto?.randomUUID !== 'function') return undefined
@@ -267,6 +246,13 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
             <input v-model="toIso" type="date" :class="inputClass" data-testid="project-request-to">
           </label>
         </div>
+        <BudgetSuggestion
+          v-if="regionId"
+          :type="type"
+          :region-id="regionId"
+          testid="project-request-budget-suggestion"
+          @use="(v) => (budgetUsd = v)"
+        />
         <p class="text-[11px] text-carbon-3 mt-3 leading-relaxed">
           A budget is for reporting: spend is compared against it, and going over it blocks nothing.
         </p>

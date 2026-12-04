@@ -1,12 +1,4 @@
 <script setup lang="ts">
-/*
- * PlaceTeammateDialog — confirm a person's move to another Business Unit.
- *
- * The picker on the users table does not apply on `change`: a stray keystroke on
- * a focused select would move somebody, and reports group by where people sit
- * now, so a move also changes where their past usage reports. One click to
- * confirm is the whole ceremony.
- */
 import { ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
@@ -14,7 +6,6 @@ import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = defineProps<{
   open: boolean
-  /** What to call the person — their email; a uuid names nobody. */
   teammateLabel: string
   toUnitName: string
 }>()

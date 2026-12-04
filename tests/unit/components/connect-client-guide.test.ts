@@ -1,16 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ConnectClientGuide — the single source of truth for per-client connect
- * instructions, rendered from this deployment's connect config (#415).
- *
- * Pins: the default config gives the plain-English steps (#418) with the exact
- * commands; a deployment whose origin is not the plugin's baked host gets a
- * "point the plugin at this deployment" step; a missing origin is said plainly
- * instead of invented; the Copilot copy describes the usage-extension lane, not
- * the retired shell-rc forwarder (#413); the Claude guide carries a one-line
- * prerequisite per platform (#408 S9); and the steps a reader follows stay free
- * of jargon, with the reasons behind a collapsed "More detail".
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ConnectClientGuide from '../../../app/components/connect/ConnectClientGuide.vue'
@@ -25,7 +13,6 @@ import {
   type ConnectGuideKind,
 } from '../../../shared/connect'
 
-// The internal build: both plugins ship with the same server.
 const PLUGIN_BUNDLED_ORIGIN = COPILOT_PLUGIN_BUNDLED_ORIGIN
 
 const global = { stubs: { Icon: true, UiCodeBlock: { props: ['code'], template: '<pre>{{ code }}</pre>' } } }
@@ -49,12 +36,10 @@ function render(kind: ConnectGuideKind, config: ConnectConfig | null, failed = f
   return mount(ConnectClientGuide, { props: { kind, config, failed }, global })
 }
 
-/** Every copy-button command, in page order (steps first, then the troubleshooting panel). */
 function commands(w: ReturnType<typeof render>): string[] {
   return w.findAll('pre').map((p) => p.text())
 }
 
-/** The commands inside the numbered steps only. */
 function stepCommands(w: ReturnType<typeof render>): string[] {
   return w.findAll('[data-testid="connect-step"] pre').map((p) => p.text())
 }
@@ -63,15 +48,9 @@ function titles(w: ReturnType<typeof render>): string[] {
   return w.findAll('[data-testid="connect-step"] > div > span:first-child').map((s) => s.text())
 }
 
-/**
- * Everything a reader sees before expanding anything: the whole dialog with the
- * collapsed panels (`details`) and the exact commands (`pre` blocks and inline
- * `code`, which must stay verbatim) removed from a clone of the rendered DOM.
- */
 function visibleText(w: ReturnType<typeof render>): string {
   const clone = w.element.cloneNode(true) as HTMLElement
   for (const el of clone.querySelectorAll('details, pre, code')) el.remove()
-  // Text nodes joined with a space, so two adjacent blocks never fuse into one word.
   const parts: string[] = []
   const walk = (n: Node) => {
     if (n.nodeType === 3) parts.push(n.textContent ?? '')
@@ -81,11 +60,8 @@ function visibleText(w: ReturnType<typeof render>): string {
   return parts.join(' ')
 }
 
-/** Words a reader should not meet before opening "More detail". */
 const JARGON = /\b(OTel|OAuth|emit|emitting|bearer|loopback|provision|MCP|telemetry|scope)\b/i
-/** A code identifier (camelCase) leaking into prose. */
 const IDENTIFIER = /\b[a-z]+[A-Z]\w*\b/
-/** The one setting name a reader is allowed to see: the admin has to set it. */
 const ALLOWED_SETTING = 'appPublicOrigin'
 
 function expectPlain(text: string) {
@@ -111,7 +87,6 @@ describe('ConnectClientGuide — default config', () => {
       '/tokenscope:setup',
       '/tokenscope:status',
     ])
-    // The server URL moved into "Trouble connecting?", after the steps.
     expect(commands(w).at(-1)).toBe(PLUGIN_BUNDLED_ORIGIN)
     expect(w.text()).not.toContain('claude mcp add')
   })
@@ -124,7 +99,6 @@ describe('ConnectClientGuide — default config', () => {
     expect(text).toContain('Do every step in Claude Code, in a terminal.')
     expect(text).toContain('When asked, choose Install for you.')
     expect(text).toContain('Green means you’re done.')
-    // Location is said once, not as a badge on every step.
     expect(w.findAll('[data-testid="connect-step"] .uppercase')).toHaveLength(0)
   })
 
@@ -143,11 +117,9 @@ describe('ConnectClientGuide — default config', () => {
       'In Copilot',
     ])
     expect(w.text()).toContain('tokenscope-setup')
-    // Untagged usage is fixed by tagging, not by re-running setup (which would loop).
     expect(w.text()).toContain('Status says your usage is untagged:')
     expect(w.text()).toMatch(/untagged:\s*run the\s*project\s*skill/)
     expect(w.text()).toContain('Status says it isn’t sending:')
-    // Copilot names a skill after its directory: skills/status/ is "status".
     expect(w.text()).toContain('type / and run the TokenScope status skill.')
     expect(w.text()).not.toContain('tokenscope-status')
     expect(stepCommands(w)).toEqual([
@@ -182,8 +154,6 @@ describe('ConnectClientGuide — plain steps, reasons behind "More detail" (#418
   ] as const)('%s: no jargon anywhere a reader looks before expanding', (client, config) => {
     const w = render(client, config)
     const text = visibleText(w)
-    // The lead, the prerequisites and (when shown) the origin-missing alert are
-    // all part of what is scanned, not only the steps.
     expect(text).toContain(buildGuide(client, config).lead.join(''))
     if (client !== 'copilot-cli') expect(text).toContain('nothing else to install')
     if (!config.origin) expect(text).toContain(ALLOWED_SETTING)
@@ -202,7 +172,6 @@ describe('ConnectClientGuide — plain steps, reasons behind "More detail" (#418
     for (const d of details) {
       expect(d.element.tagName).toBe('DETAILS')
       expect(d.attributes('open')).toBeUndefined()
-      // Visible label first, then a screen-reader suffix naming the step.
       expect(d.find('summary').text()).toMatch(/^More detail about \d+\. /)
     }
     const text = w.text()
@@ -219,7 +188,6 @@ describe('ConnectClientGuide — plain steps, reasons behind "More detail" (#418
     expect(t.attributes('open')).toBeUndefined()
     expect(t.find('summary').text()).toBe('Trouble connecting?')
     expect(t.text()).toContain('winget install OpenJS.NodeJS.LTS')
-    // Without Node the session-start refresh does not run, so a plugin update needs setup again.
     expect(t.text()).toContain(
       'Without it, a plugin update doesn’t update your tracking settings, so run /tokenscope:setup again after each update.',
     )
@@ -241,15 +209,12 @@ describe('ConnectClientGuide — rendered from the deployment config', () => {
   })
 
   it('Claude: a non-default origin adds a "point the plugin" step (user plugin option) and renumbers', () => {
-    // #415: the plugin reads its server from the user-scope plugin option, which a
-    // repository cannot set; the user pastes this deployment's ORIGIN there.
     const w = render('claude-cli', cfg({ origin: other }))
     expect(titles(w)[1]).toBe('2. Point the plugin at this deployment')
     expect(titles(w).at(-1)).toBe('6. Check it works')
     expect(stepCommands(w)[2]).toBe(other)
     expect(w.text()).toContain('Configure options')
     expect(w.text()).toContain('TokenScope server URL')
-    // The fallback for clients older than 2.1.207 is a visible note, not behind "More detail".
     const step = w.findAll('[data-testid="connect-step"]')[1]!
     const notes = step.findAll(':scope > p').map((p) => p.text())
     expect(notes).toContain('Needs Claude Code 2.1.207 or later.')
@@ -308,7 +273,6 @@ describe('ConnectClientGuide — a Claude plugin build that ships without a serv
     expect(w.text()).toContain('ships without a server')
     expect(w.text()).not.toContain('built-in server')
     expect(stepCommands(w)).toContain(placeholder)
-    // Copilot's build does name that host, so Copilot needs no step.
     const copilot = render('copilot-cli', pub({ origin: placeholder, mcpUrl: `${placeholder}/api/v1/mcp` }))
     expect(titles(copilot)).not.toContain('2. Point the plugin at this deployment')
   })
@@ -325,7 +289,6 @@ describe('ConnectClientGuide — a Claude plugin build that ships without a serv
 describe('ConnectClientGuide — the deployment serves its own marketplace', () => {
   const origin = 'https://tokenscope.acme.example'
   const served = `${origin}/api/v1/plugin/marketplace.json`
-  // The public build: Git would need the "point the plugin" step; the served plugin does not.
   const cfgServed = (over: Partial<ConnectConfig> = {}) =>
     cfg({ origin, mcpUrl: `${origin}/api/v1/mcp`, claudeBundledOrigin: '', claudeMarketplaceUrl: served, ...over })
 
@@ -349,10 +312,8 @@ describe('ConnectClientGuide — the deployment serves its own marketplace', () 
     expect(trouble).toContain('/plugin install tokenscope@tokenscope')
     expect(trouble).toContain(`set TokenScope server URL to ${origin}`)
     expect(trouble).toContain('/plugin marketplace remove tokenscope')
-    // Removing comes before the Git add, or Claude Code refuses a second source named tokenscope.
     expect(trouble.indexOf('first. Then run /plugin marketplace add Insight')).toBeGreaterThan(-1)
     expect(stepCommands(w).join(' ')).not.toContain('Insight-Services-APAC/tokenscope-public')
-    // The footer names the served marketplace as the source and Git as the fallback.
     const footer = w.find('[data-testid="connect-marketplace"]').text()
     expect(footer).toContain(`comes from this deployment’s marketplace ${served}`)
     expect(footer).toContain('The Git fallback uses Insight-Services-APAC/tokenscope-public')
@@ -390,27 +351,21 @@ describe('ConnectClientGuide — Claude Desktop', () => {
     expect(cmds).toEqual([desktopInstallPrompt(served), '/mcp', '/tokenscope:setup', '/tokenscope:status'])
     expect(cmds.join(' ')).not.toContain('/plugin marketplace add')
     expect(cmds.join(' ')).not.toContain('/plugin install')
-    // The Plugins panel never lists a settings-added marketplace; say so before the user looks.
     expect(w.text()).toContain('TokenScope won’t appear under + → Plugins')
-    // Desktop's /mcp panel needs the Connect button pressed.
     expect(w.text()).toContain('select Connect')
   })
 
   it('the prompt carries exactly the settings that install the served plugin', () => {
     const prompt = desktopInstallPrompt(served)
     expect(JSON.parse(prompt.slice(prompt.indexOf('{')))).toEqual(servedPluginSettings(served))
-    // autoUpdate: without it an install stays on the version it first fetched.
     expect(servedPluginSettings(served)).toEqual({
       extraKnownMarketplaces: { tokenscope: { source: { source: 'url', url: served }, autoUpdate: true } },
       enabledPlugins: { 'tokenscope@tokenscope': true },
     })
-    // The file is the running install's: CLAUDE_CONFIG_DIR first (the Claude
-    // app can have its own folder), and Claude names it before editing.
     expect(prompt).toContain('if the CLAUDE_CONFIG_DIR environment variable is set, use $CLAUDE_CONFIG_DIR/settings.json')
     expect(prompt).toContain('otherwise use ~/.claude/settings.json')
     expect(prompt).toContain('%USERPROFILE%\\.claude\\settings.json')
     expect(prompt).toContain('Tell me which file you are editing before you change it.')
-    // A project-supplied CLAUDE_CONFIG_DIR is one the plugin will not use either.
     expect(prompt).toContain(
       'Stop and tell me instead if CLAUDE_CONFIG_DIR is set by this project’s own .claude settings, is not a full path, is my home folder itself, is a file rather than a folder, is outside my home folder, or is inside a git repository',
     )
@@ -420,7 +375,6 @@ describe('ConnectClientGuide — Claude Desktop', () => {
   it('says to leave Auto mode before the paste, and that Linux needs a log out after setup', () => {
     const w = render('claude-desktop', cfgServed())
     const steps = w.findAll('[data-testid="connect-step"]')
-    // Auto mode refuses an edit to Claude's own settings without asking.
     expect(steps[0]!.text()).toContain('First switch the session out of Auto mode')
     expect(steps[0]!.text()).not.toContain('Approve the settings change when Claude asks.')
     expect(steps[4]!.text()).toContain('Linux: log out of your computer and back in instead')
@@ -468,7 +422,6 @@ describe('ConnectClientGuide — Claude Desktop', () => {
 describe('ConnectClientGuide — accessibility', () => {
   it('the steps keep their list role, and each "More detail" names its step for screen readers', () => {
     const w = render('claude-cli', cfg())
-    // Safari drops the list role from a list-none <ol>.
     expect(w.find('ol').attributes('role')).toBe('list')
     const steps = w.findAll('[data-testid="connect-step"]')
     for (const step of steps) {

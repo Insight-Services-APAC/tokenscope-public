@@ -1,10 +1,3 @@
-/*
- * GET /api/v1/admin/governance-settings — the governance dials (mig 0049) as
- * the admin editor sees them: every platform baseline plus the region
- * overrides. A region admin sees only their OWN region's overrides (the
- * platform baseline is what they'd override); platform-admin
- * see every region's.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
@@ -15,6 +8,7 @@ import {
   GOVERNANCE_SETTING_KEYS,
   GOVERNANCE_SWITCH_KEYS,
 } from '../../../../utils/governance-settings'
+import { baseAllowanceReading } from '../../../../utils/base-allowance-setting'
 
 interface PlatformRow extends Record<string, unknown> {
   key: string
@@ -31,6 +25,7 @@ interface OverrideRow extends Record<string, unknown> {
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
+  // why(rls): RLS is inert on the owner connection; this region clamp is the live gate.
   const regionUnbounded = isPlatformAdmin(caller.role)
 
   return await withRequestRls(event, async (tx) => {
@@ -40,8 +35,6 @@ export default defineEventHandler(async (event) => {
        WHERE scope_type = 'platform'
        ORDER BY key
     `)
-    // Region admins are clamped to their own region app-side (RLS is inert at
-    // runtime — owner connection), matching requireRegionScope's posture.
     const overrides = await tx.execute<OverrideRow>(sql`
       SELECT gs.key,
              gs.scope_id::text AS region_id,
@@ -58,6 +51,7 @@ export default defineEventHandler(async (event) => {
       keys: GOVERNANCE_SETTING_KEYS,
       switch_keys: GOVERNANCE_SWITCH_KEYS,
       platform_only_keys: GOVERNANCE_PLATFORM_ONLY_KEYS,
+      base_allowance: await baseAllowanceReading(tx),
       platform: [...platform].map((r) => ({
         key: r.key,
         value: Number(r.value_numeric),

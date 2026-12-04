@@ -59,7 +59,10 @@ credential), then add:
     `INTERNAL_WORKER_HMAC_KEY`, `OIDC_SESSION_SECRET`,
     `OIDC_AUTH_SESSION_SECRET`, `OIDC_TOKEN_KEY`, `ENTRA_CLIENT_SECRET`, and any
     optional provider credentials (`ANTHROPIC_API_KEY`, `GH_PAT_*`,
-    `GH_APP_KEY_*`).
+    `GH_APP_KEY_*`) and alert email seeds (`MAIL_SMTP_USERNAME`,
+    `MAIL_SMTP_PASSWORD`, `MAIL_STOP_LINK_SECRET`; all optional, they only
+    seed the first value, and everything can be set in Admin, System after the
+    deploy).
 
   From a secrets file:
 
@@ -118,7 +121,8 @@ before an image exists:
    own WAF)").
 
 Both workflows can also be called from another workflow (`workflow_call`,
-with the same inputs and `secrets: inherit`). The infra workflow takes an
+with the same inputs). Each reads its secrets from the environment named in
+`environment`, so the caller passes no `secrets:`. The infra workflow takes an
 optional `params` input to apply a different parameter file than the
 environment's `TOKENSCOPE_PARAMS`.
 

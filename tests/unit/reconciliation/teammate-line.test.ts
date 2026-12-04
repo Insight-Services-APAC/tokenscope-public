@@ -1,9 +1,3 @@
-/*
- * Unit tests for the shared per-(teammate, day) line builder + the GitHub metrics
- * normaliser. Pure functions, no DB/HTTP. The builder is the standardisation seam both
- * adapters route through, so its rate-formatting contract (the bit that must NOT shift
- * existing Anthropic rows) is pinned here.
- */
 import { describe, it, expect } from 'vitest'
 import { reconciledTeammateLine } from '../../../server/reconciliation/adapters/teammate-line'
 import { normaliseMetricsCreditLine } from '../../../server/reconciliation/adapters/github'
@@ -27,7 +21,6 @@ describe('reconciledTeammateLine (shared builder)', () => {
     expect(l.subject).toEqual({ kind: 'teammate', teammateId: 'tm-1' })
     expect(l.unit).toEqual({ quantity: 1000, unitType: 'tokens' })
     expect(l.licenseOrg).toBeNull()
-    // No facets / indicativeReason on a token line.
     expect(l.facets).toBeUndefined()
     expect(l.indicativeReason).toBeUndefined()
   })
@@ -75,12 +68,10 @@ describe('normaliseMetricsCreditLine (App-mode metrics path)', () => {
     expect(l.category).toBe('copilot_interactive')
     expect(l.unit).toEqual({ quantity: 562.57, unitType: 'ai-credits' })
     expect(l.rateUsdPerUnit).toBe('0.01000000')
-    expect(l.amountUsd).toBe('5.625700') // 562.57 * 0.01
-    // GROSS consumption — net=gross, no discount/allowance applied (that's the billing API's job).
+    expect(l.amountUsd).toBe('5.625700')
     expect(l.facets).toEqual({ gross: 562.57, discount: 0, net: 562.57 })
     expect(l.spendClass).toBe('indicative')
     expect(l.indicativeReason).toBe('chargeback-exempt')
-    // Metrics is enterprise-grain → no per-user license org.
     expect(l.licenseOrg).toBeNull()
   })
 

@@ -1,24 +1,4 @@
 // @vitest-environment node
-/*
- * §A(metered) ≥ §B(metered) — the corrected-form invariant
- * (docs/design/usage-completeness-and-provider-governance.md §1.1 R1-H1, §3.3
- * "Invariant test"). Within a METERED lane, §A (v_complete_usage — provider
- * usage truth, now complete post-migration-0101) can never be less than §B
- * (v_finance_chargeback_month — a filtered subset of that same consumption).
- *
- * THE GLOBAL FORM IS FALSE, AND MUST NOT BE ASSERTED. §B carries a FIXED
- * `copilot-license` seat charge with no §A usage counterpart at all — an idle
- * licensed seat legitimately yields §A = 0, §B > 0. This suite asserts the
- * corrected, licence-excluded form across several scopes and windows, and
- * separately DEMONSTRATES (not merely claims) that the unqualified global form
- * fails on exactly this fixture — so the wrong assertion can never quietly
- * creep back in as "simpler".
- *
- * `copilot-unclassified` is excluded from the metered §B operand too, for the
- * same reason `computeAbDecomposition`'s sectionB does: it is a visible but
- * NEVER-chargeable bill line (an unmapped SKU), not real consumption money —
- * see server/reporting/finance.ts and server/usage/ab-decomposition.ts.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 
@@ -33,8 +13,6 @@ let bob: string
 const WINDOW_MAY = { start: '2026-05-01', end: '2026-06-01' }
 const WINDOW_MAY_FIRST_HALF = { start: '2026-05-01', end: '2026-05-16' }
 
-/** Metered §A: the WHOLE of v_complete_usage — there is no "licence" concept in
- *  §A, so nothing needs excluding on this side. */
 async function meteredSectionA(scope: { regionId?: string; costOwningUnitId?: string }, window: { start: string; end: string }): Promise<number> {
   const rows = await t.client<{ total: string }[]>`
     SELECT COALESCE(SUM(cost_usd), 0)::text AS total FROM v_complete_usage
@@ -45,9 +23,6 @@ async function meteredSectionA(scope: { regionId?: string; costOwningUnitId?: st
   return Number(rows[0]!.total)
 }
 
-/** Metered §B: v_finance_chargeback_month EXCLUDING the fixed licence lane and
- *  the never-chargeable unclassified lane (mirrors computeAbDecomposition's
- *  sectionB — server/usage/ab-decomposition.ts). */
 async function meteredSectionB(scope: { regionId?: string; costOwningUnitId?: string }, window: { start: string; end: string }): Promise<number> {
   const rows = await t.client<{ total: string }[]>`
     SELECT COALESCE(SUM(charge_usd), 0)::text AS total FROM v_finance_chargeback_month
@@ -59,8 +34,6 @@ async function meteredSectionB(scope: { regionId?: string; costOwningUnitId?: st
   return Number(rows[0]!.total)
 }
 
-/** GLOBAL (unqualified) §B — every lane, including the fixed licence charge.
- *  Used ONLY to demonstrate why the global invariant must not be asserted. */
 async function globalSectionB(window: { start: string; end: string }): Promise<number> {
   const rows = await t.client<{ total: string }[]>`
     SELECT COALESCE(SUM(charge_usd), 0)::text AS total FROM v_finance_chargeback_month
@@ -99,7 +72,6 @@ beforeAll(async () => {
   alice = await mkTeammate(regionApac, apacCc, 'alice@metered-invariant.test')
   bob = await mkTeammate(regionEmea, emeaCc, 'bob@metered-invariant.test')
 
-  // ── bob: OTel and bill agree exactly ($50) — the boundary case A == B ──────
   await c`INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
     VALUES (gen_random_uuid(), 'oid-bob', ${bob}::uuid, 'claude-code', ${regionEmea}::uuid, ${emeaCc}::uuid, 'h', 'P')`
   const [{ id: bobInst }] = await c<{ id: string }[]>`SELECT instance_id::text AS id FROM instance_attestation WHERE teammate_id = ${bob}::uuid`
@@ -108,9 +80,6 @@ beforeAll(async () => {
   await c`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source)
     VALUES (${bob}::uuid, '2026-05-06'::date, 'claude-code', 50000, 50000, 50, 'anthropic-analytics-api')`
 
-  // ── alice: OTel ($150) AHEAD of the bill ($100) on 05-08 — the genuine A > B
-  // case (the reconciliation worker has not yet caught up that day; see
-  // server/usage/ab-decomposition.ts's `floor` term for the identical shape) ──
   await c`INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
     VALUES (gen_random_uuid(), 'oid-alice', ${alice}::uuid, 'claude-code', ${regionApac}::uuid, ${apacCc}::uuid, 'h', 'P')`
   const [{ id: aliceInst }] = await c<{ id: string }[]>`SELECT instance_id::text AS id FROM instance_attestation WHERE teammate_id = ${alice}::uuid`
@@ -119,11 +88,6 @@ beforeAll(async () => {
   await c`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source)
     VALUES (${alice}::uuid, '2026-05-08'::date, 'claude-code', 200000, 200000, 100, 'anthropic-analytics-api')`
 
-  // ── LICENSED IDLE SEAT: a Copilot enterprise with a real seat-licence charge
-  // and ZERO usage anywhere (no reconciliation_record row at all). §A = 0,
-  // §B(global) = $500 — this is the case the design says makes the GLOBAL
-  // invariant false, homed to APAC's cost-owning unit so its effect on a
-  // region/cost-centre scope is directly checkable too. ──
   await c`INSERT INTO provider_enterprise (provider, external_id, display_name) VALUES ('github', 'mi-ent', 'MI Enterprise')`
   const [{ id: entId }] = await c<{ id: string }[]>`SELECT id::text AS id FROM provider_enterprise WHERE external_id = 'mi-ent'`
   await c`INSERT INTO provider_org (provider, external_org_id, display_name, provider_enterprise_id, cost_owning_unit_id)
@@ -140,32 +104,30 @@ describe('§A(metered) ≥ §B(metered) — the corrected R1-H1 invariant', () =
   it('the GLOBAL (licence-included) form is FALSE on this fixture — demonstrating why it must never be asserted', async () => {
     const a = await meteredSectionA({}, WINDOW_MAY)
     const bGlobal = await globalSectionB(WINDOW_MAY)
-    // §A = 50 (bob) + 150 (alice OTel) = 200. §B(global) = 50 + 100 + 500(licence) = 650.
     expect(a).toBe(200)
     expect(bGlobal).toBe(650)
-    expect(a).toBeLessThan(bGlobal) // the idle-seat licence charge alone breaks the global form
+    expect(a).toBeLessThan(bGlobal)
   })
 
   it('holds whole-company, metered (licence excluded)', async () => {
     const a = await meteredSectionA({}, WINDOW_MAY)
     const b = await meteredSectionB({}, WINDOW_MAY)
-    // §B(metered) = 50 (bob) + 100 (alice's current bill) = 150; no overage, no unclassified.
     expect(b).toBe(150)
     expect(a).toBeGreaterThanOrEqual(b)
-    expect(a).toBe(200) // strictly greater here — alice's OTel-ahead-of-bill day
+    expect(a).toBe(200)
   })
 
   it('holds per REGION scope, metered', async () => {
     const aApac = await meteredSectionA({ regionId: regionApac }, WINDOW_MAY)
     const bApac = await meteredSectionB({ regionId: regionApac }, WINDOW_MAY)
     expect(aApac).toBeGreaterThanOrEqual(bApac)
-    expect(aApac).toBe(150) // alice only
+    expect(aApac).toBe(150)
     expect(bApac).toBe(100)
 
     const aEmea = await meteredSectionA({ regionId: regionEmea }, WINDOW_MAY)
     const bEmea = await meteredSectionB({ regionId: regionEmea }, WINDOW_MAY)
     expect(aEmea).toBeGreaterThanOrEqual(bEmea)
-    expect(aEmea).toBe(50) // bob only — the boundary A === B case
+    expect(aEmea).toBe(50)
     expect(bEmea).toBe(50)
   })
 
@@ -180,9 +142,6 @@ describe('§A(metered) ≥ §B(metered) — the corrected R1-H1 invariant', () =
   })
 
   it('holds over a NON-month-aligned partial window', async () => {
-    // Alice's 05-08 OTel/bill pair and bob's 05-06 pair both fall inside
-    // [05-01, 05-16); the invariant must not depend on the window happening to
-    // be a whole month.
     const a = await meteredSectionA({}, WINDOW_MAY_FIRST_HALF)
     const b = await meteredSectionB({}, WINDOW_MAY_FIRST_HALF)
     expect(a).toBeGreaterThanOrEqual(b)
@@ -191,10 +150,7 @@ describe('§A(metered) ≥ §B(metered) — the corrected R1-H1 invariant', () =
   })
 
   it('the licence charge itself never appears on the §A side, at any scope (there is nothing to net it against)', async () => {
-    // Sanity check on the fixture's own premise: v_complete_usage has no
-    // licence-lane concept at all, so scoping to APAC's cost-owning unit (which
-    // hosts the licensed-idle-seat org) must not silently pull the $500 into §A.
     const aApacCc = await meteredSectionA({ costOwningUnitId: apacCc }, WINDOW_MAY)
-    expect(aApacCc).toBe(150) // alice's usage only — never the licence charge
+    expect(aApacCc).toBe(150)
   })
 })

@@ -1,17 +1,8 @@
 <script setup lang="ts">
-/*
- * AdminPageSkeleton — the loading placeholder every admin page renders while
- * its data is ABSENT (not while a refetch is in flight). `aria-busy` + the
- * visually-hidden label announce the state to AT and are the attribute the
- * smoke gate asserts on. docs/design/admin-nav-responsiveness.md D2.
- */
 withDefaults(
   defineProps<{
-    /** Stat tiles to sketch above the rows (0 = none). */
     tiles?: number
-    /** Table rows to sketch. */
     rows?: number
-    /** Sketch a toolbar strip (filters / actions) above the rows. */
     toolbar?: boolean
   }>(),
   { tiles: 0, rows: 6, toolbar: true },

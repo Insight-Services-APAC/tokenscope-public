@@ -1,14 +1,9 @@
-/*
- * budgetPeriodWords (#632): a budget period as days a person reads, the end
- * inclusive, for a viewer in any zone.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { budgetPeriodWords, lastDayOf } from '../../../shared/budgets/period-words'
 
 describe('budgetPeriodWords', () => {
   let tz: string | undefined
   beforeAll(() => {
-    // A zone behind UTC: a local-Date implementation would read 31 Aug as 30 Aug.
     tz = process.env.TZ
     process.env.TZ = 'America/Los_Angeles'
   })

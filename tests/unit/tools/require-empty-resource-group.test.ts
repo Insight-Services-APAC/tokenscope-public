@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * tools/publish/validation/require-empty-resource-group.sh stops a validation
- * run before it deploys into a group an earlier run left resources in: the
- * v1.0.4 re-run picked up the earlier run's registry and failed on it (#516).
- * Runs the real script with `az` stubbed on PATH. tools/publish is
- * internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'

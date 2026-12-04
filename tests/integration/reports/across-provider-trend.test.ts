@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * Across-Regions per-provider split + day-grain trend + date-range windowing —
- * the foundation:backend additions to the whole-company scope, exercised against a
- * real testcontainers Postgres via the OWNER connection (RLS inert, so the
- * no-scope-clause whole-company query is what's tested). Covers:
- *   - providerSplit: per-vendor spend + distinct active users, SUMMING BACK to the
- *     genuine headline (claude-code / copilot-cli / other buckets over v_complete_usage);
- *   - GET /reports/region/trend (region=all): day-grain vendor-stacked series shape + RBAC;
- *   - custom from/to range: range aggregates with forecast:null + momDeltaPct:null,
- *     and the trend windowed to the range (month path left untouched).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { buildUsageRollup } from '../helpers/usage-rollup'
@@ -24,12 +13,7 @@ let regionA = ''
 let unitA = ''
 let alice = ''
 let dave = ''
-/*
- * mig 0129: a DEDICATED teammate for this file's 'platform-admin' session —
- * NEVER the shared sess() default sentinel ('00000000-0000-0000-0000-
- * 000000000009'), which the admin/manager/developer 403 loop below ALSO
- * resolves to. See regional.test.ts / across-regions.test.ts for the same fix.
- */
+// why(rbac): a dedicated teammate for platform-admin; grants are keyed on teammate id, and the shared sess() sentinel also backs this file's 403 cases.
 let trendElevatedId = ''
 
 const ev = (session: Session, query = '') => {
@@ -47,12 +31,6 @@ const ev = (session: Session, query = '') => {
   injectTestSession(e as unknown as Parameters<typeof injectTestSession>[0], session)
   return e as unknown as Parameters<typeof acrossHandler>[0]
 }
-/*
- * The WHOLE-COMPANY width of the merged `/reports/region*` family (was the
- * separate `/reports/across-regions*` routes). `region=all` is not an optional
- * extra here — it is what selects the unclamped engine scope, so every call that
- * used to reach an across route reaches it through this.
- */
 const evAll = (session: Session, query = '') =>
   ev(session, query ? `${query}&region=all` : 'region=all')
 
@@ -82,9 +60,6 @@ beforeAll(async () => {
   alice = await mkTeammate('alice@a.test')
   dave = await mkTeammate('dave@a.test')
 
-  // A SEPARATE, DEDICATED teammate for this file's 'platform-admin' session
-  // (mig 0129) — see the `trendElevatedId` declaration above. Granted BOTH
-  // permissions so gfo() keeps its pre-mig-0129 (unconditional org-wide) reach.
   await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, is_active)
     VALUES ('oid-finops-elevated', 'finops-elevated@a.test', 'Finops Elevated', ${regionA}::uuid, ${unitA}::uuid, 'platform-admin', true)`
   ;[{ id: trendElevatedId }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email='finops-elevated@a.test'`
@@ -100,22 +75,16 @@ beforeAll(async () => {
         (instance_id, teammate_id, region_id, org_unit_id, project_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
       VALUES (${aliceInst}::uuid, ${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, NULL::uuid, 'claude-code', 'claude-sonnet-4-6', 'input', 1000, ${cost}, 'tier-1', 'estimated', ${day}::timestamptz, ${'conv-' + day})`
   }
-  // alice — Claude Code: July 02 = 20, July 05 = 10 (→ claude total 30); June 01 = 15
-  // (the MoM operand — dated June-01 so it lands inside the like-for-like day-of-month
-  // PACE window for any in-July run day; see the momDeltaPct assertion below).
   await ar(20, '2026-07-02T00:00:00Z')
   await ar(10, '2026-07-05T00:00:00Z')
   await ar(15, '2026-06-01T00:00:00Z')
 
-  // dave — Copilot CLI via the unaccounted (API−OTel) gap: July 02 = 5, July 10 = 30 (→ copilot total 35).
   const uu = async (day: string, cost: number) => {
     await t.client`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source)
       VALUES (${dave}::uuid, ${regionA}::uuid, ${unitA}::uuid, ${day}::date, 'copilot-cli', ${cost}, 0, 'api-reconciled')`
   }
   await uu('2026-07-02', 5)
   await uu('2026-07-10', 30)
-  // The region reports' §A reads come from usage_rollup_daily (usage-rollup-
-  // lane.md R5/R8): materialise it from the seeds above via the real worker.
   await buildUsageRollup(t.db)
 }, 180_000)
 
@@ -138,15 +107,12 @@ interface TrendResp {
 describe('GET /reports/region (region=all) — providerSplit', () => {
   it('splits genuine into the three named §A lanes + other, summing back to the headline', async () => {
     const r = (await acrossHandler(evAll(gfo(), 'month=2026-07'))) as unknown as AcrossResp
-    expect(r.kpis.genuineUsd).toBe(65) // claude 30 + copilot 35
+    expect(r.kpis.genuineUsd).toBe(65)
     const ps = r.providerSplit
     expect(ps.claudeCode.spendUsd).toBe(30)
     expect(ps.copilotCli.spendUsd).toBe(35)
-    // copilot-agent is structurally absent from v_complete_usage (mig 0086) — the
-    // widened bucket exists (three-lane §A ceiling) and reads 0.
     expect(ps.copilotAgent.spendUsd).toBe(0)
     expect(ps.other.spendUsd).toBe(0)
-    // The four buckets SUM BACK to the genuine headline (the split invariant).
     expect(
       ps.claudeCode.spendUsd + ps.copilotCli.spendUsd + ps.copilotAgent.spendUsd + ps.other.spendUsd,
     ).toBe(r.kpis.genuineUsd)
@@ -154,11 +120,11 @@ describe('GET /reports/region (region=all) — providerSplit', () => {
 
   it('per-vendor activeUsers = COUNT(DISTINCT teammate) in that vendor', async () => {
     const r = (await acrossHandler(evAll(gfo(), 'month=2026-07'))) as unknown as AcrossResp
-    expect(r.providerSplit.claudeCode.activeUsers).toBe(1) // alice
-    expect(r.providerSplit.copilotCli.activeUsers).toBe(1) // dave
+    expect(r.providerSplit.claudeCode.activeUsers).toBe(1)
+    expect(r.providerSplit.copilotCli.activeUsers).toBe(1)
     expect(r.providerSplit.copilotAgent.activeUsers).toBe(0)
     expect(r.providerSplit.other.activeUsers).toBe(0)
-    expect(r.kpis.activeUsers).toBe(2) // distinct across the whole window
+    expect(r.kpis.activeUsers).toBe(2)
   })
 })
 
@@ -172,7 +138,6 @@ describe('GET /reports/region/trend (region=all) — RBAC + day-grain vendor-sta
   it('platform-admin sees one point per (day, vendor) with positive cost; values sum to genuine', async () => {
     const r = (await trendHandler(evAll(gfo(), 'month=2026-07'))) as unknown as TrendResp
     expect(r.window).toEqual({ from: '2026-07-01', to: '2026-07-31' })
-    // 2026-07-02 (claude 20 + copilot 5), 2026-07-05 (claude 10), 2026-07-10 (copilot 30) → 4 points.
     expect(r.series).toHaveLength(4)
     for (const p of r.series) {
       expect(['claude-code', 'copilot-cli', 'copilot-agent', 'other']).toContain(p.key)
@@ -193,7 +158,6 @@ describe('GET /reports/region/trend (region=all) — RBAC + day-grain vendor-sta
 
 describe('custom from/to range — range aggregates, month-anchored figures nulled', () => {
   it('the KPIs/providerSplit window on [from, to] and forecast + momDeltaPct are null', async () => {
-    // [2026-07-03, 2026-07-08] → only alice July-05 (claude 10); July-02 + July-10 excluded.
     const r = (await acrossHandler(evAll(gfo(), 'from=2026-07-03&to=2026-07-08'))) as unknown as AcrossResp
     expect(r.kpis.genuineUsd).toBe(10)
     expect(r.providerSplit.claudeCode.spendUsd).toBe(10)
@@ -214,8 +178,6 @@ describe('custom from/to range — range aggregates, month-anchored figures null
   })
 
   it('the month path is untouched — month=2026-07 still carries a non-null MoM (July 65 vs June 15)', async () => {
-    // MoM is LIKE-FOR-LIKE: the June operand (dated June-01) sits inside the
-    // day-of-month PACE window, so July MTD (65) is compared to June's matching pace (15).
     const r = (await acrossHandler(evAll(gfo(), 'month=2026-07'))) as unknown as AcrossResp
     expect(r.meta.range).toBeUndefined()
     expect(r.kpis.momDeltaPct).toBeCloseTo((65 - 15) / 15, 6)

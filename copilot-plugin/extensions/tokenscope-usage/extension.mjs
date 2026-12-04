@@ -1,8 +1,4 @@
-// TokenScope usage extension — loaded by the Copilot runtime (App, and the CLI with the
-// EXTENSIONS feature). Wiring only; the logic is scripts/copilot-usage.mjs.
-// Registers NO hooks, tools or permission handlers: any of those makes the runtime
-// demand an extension-permission grant (and -p mode denies it). Delivery relies on the
-// idle flush plus the durable spool instead. Design: docs/design/copilot-usage-extension.md.
+// why(invariant): registers no hooks, tools or permission handlers; any of them makes the runtime demand a permission grant
 import { joinSession } from '@github/copilot-sdk/extension'
 import { createUsageEmitter } from '../../scripts/copilot-usage.mjs'
 

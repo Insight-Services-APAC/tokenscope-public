@@ -1,23 +1,18 @@
-/*
- * PATCH /api/v1/admin/users/:id/region { region_id, org_unit_id? } — move a
- * teammate to another region. Cross-region reassignment is org-wide, so only
- * platform-admin may do it. The write and its revoke cascade are
- * server/db/reassign-teammate-region.ts, shared with placement-check apply.
- */
-import { createError, defineEventHandler, getRouterParam } from 'h3'
+import { createError, getRouterParam } from 'h3'
 import { readValidated } from '../../../../../utils/validated-body'
 import { z } from 'zod'
 import { requireRole } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { reassignTeammateRegion } from '../../../../../db/reassign-teammate-region'
+import { defineDecisionWritingHandler } from '../../../../../reconciliation/open-decisions-refresh'
 
 const Body = z.object({
   region_id: z.string().uuid(),
   org_unit_id: z.string().uuid().optional(),
 })
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
 

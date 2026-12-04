@@ -1,25 +1,4 @@
 // @vitest-environment node
-/*
- * Producer-vs-read-API parity test.
- *
- * Wave 2a (MVP-Final convergence) closes a credibility-destroying bug
- * class: pre-convergence, the inbox claimed `usedUsd = 12710` for a
- * project while the homepage SQL aggregation said `cost_usd = 0.09`. The
- * inbox was hand-coded in drizzle/seed.ts; the homepage read live SQL.
- *
- * This file pins the contract that closes that bug: the SAME inputs (one
- * teammate, one project, one allocation, N attribution_record rows)
- * routed through the BUDGET-ALERT producer MUST equal the SAME inputs
- * routed through the homepage SQL (server/api/v1/me/home.get.ts).
- *
- * If a future change drifts the producer SQL away from the read-API SQL,
- * this test fails — the only way to make it pass again is to re-converge
- * the two surfaces.
- *
- * Sync-conflict is intentionally NOT covered: it has no read-API "live"
- * surface to compare against (the homepage doesn't render unresolved
- * sync conflicts inline).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
@@ -34,8 +13,6 @@ let buId: string
 let rateCardId: string
 let rateCardVersion: number
 
-// Fixed clock so the SQL window math is reproducible. A mid-week
-// Wednesday in May 2026 — current ISO week starts Mon 11 May.
 const NOW = new Date('2026-05-13T12:00:00Z')
 const MONTH_START_ISO = '2026-05-01T00:00:00.000Z'
 
@@ -82,6 +59,7 @@ async function createTeammate(suffix: string): Promise<string> {
       displayName: `Parity ${suffix}`,
       regionId,
       orgUnitId: buId,
+      signedInAt: new Date(),
     })
     .returning()
   return tm!.id
@@ -176,13 +154,6 @@ async function emit(
   })
 }
 
-/**
- * Mirrors the per-project SUM(cost_usd) shape from
- * server/api/v1/me/home.get.ts, scoped to a single (teammate, project).
- * The read API JOINs project_assignment first; for a single-teammate +
- * single-project fixture that's a SUM. We replicate the JOIN shape so
- * the test asserts shape-equivalence, not just numeric equivalence.
- */
 async function readApiUsedUsdForProject(
   teammateId: string,
   projectId: string,
@@ -206,9 +177,7 @@ async function readApiUsedUsdForProject(
 }
 
 describe('producer/read-API parity', () => {
-  it('budget-alert: inbox body.usedUsd matches the homepage SQL for the same project', async () => {
-    // Single teammate so the per-project SUM from the producer is the
-    // SAME shape as the per-teammate-per-project SUM from the read API.
+  it('budget-alert: the over-budget condition\'s usedUsd matches the homepage SQL for the same project', async () => {
     const teammateId = await createTeammate('budget-parity')
     const projectId = await createProjectWithAllocation(
       'PARITY-BUDGET',
@@ -216,7 +185,6 @@ describe('producer/read-API parity', () => {
       teammateId,
     )
     await assignTeammate(projectId, teammateId)
-    // Total spend $150 (over $100 cap by $50).
     await emit(teammateId, projectId, 60, new Date('2026-05-05T10:00:00Z'))
     await emit(teammateId, projectId, 47.25, new Date('2026-05-09T10:00:00Z'))
     await emit(teammateId, projectId, 42.75, new Date('2026-05-12T10:00:00Z'))
@@ -224,32 +192,24 @@ describe('producer/read-API parity', () => {
     const result = await runBudgetAlert(t.db, { now: NOW })
     expect(result.alertsDispatched).toBeGreaterThanOrEqual(1)
 
-    const inbox = await t.client<
-      { body: { usedUsd: number; capUsd: number; project: string } }[]
+    const conditions = await t.client<
+      { facts: { usedUsd: number; capUsd: number; project: string } }[]
     >`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid
-         AND category = 'over-budget'
-       LIMIT 1
+      SELECT facts FROM alert_condition
+       WHERE project_id = ${projectId}::uuid
+         AND kind = 'over-budget'
+         AND cleared_at IS NULL
     `
-    expect(inbox.length).toBe(1)
-    const inboxUsed = inbox[0]!.body.usedUsd
+    expect(conditions.length).toBe(1)
+    const inboxUsed = conditions[0]!.facts.usedUsd
     const readApiUsed = await readApiUsedUsdForProject(teammateId, projectId)
 
-    // Parity contract: inbox claim about project X = read-API claim about
-    // project X. If these drift, ONE of them is wrong — the inbox lies.
-    // Tolerance is $0.01 to absorb numeric rounding in SUM(numeric)
-    // through the json round-trip.
     expect(Math.abs(inboxUsed - readApiUsed)).toBeLessThanOrEqual(0.01)
     expect(inboxUsed).toBe(150)
     expect(readApiUsed).toBe(150)
   })
 
   it('velocity-watch: inbox body.currentUsd matches the SUM of the current ISO week', async () => {
-    // velocity-watch's drawer body promises `currentUsd` — the teammate's
-    // spend in the CURRENT ISO week. The parity claim: that number must
-    // equal the SUM(cost_usd) for ts_event in [currentWeekStart,
-    // currentWeekStart + 7d). If they drift, the sparkline last-bar lies.
     const teammateId = await createTeammate('velocity-parity')
     const projectId = await createProjectWithAllocation(
       'PARITY-VELOCITY',
@@ -258,10 +218,7 @@ describe('producer/read-API parity', () => {
     )
     await assignTeammate(projectId, teammateId)
 
-    // NOW = Wed 13-May-2026 → current ISO week starts Mon 11-May.
     const currentWeekStart = isoWeekStartUtc(NOW)
-    // 4 prior weeks @ $100 each + current week @ $145 (split across
-    // 3 events to exercise the SUM path).
     for (let i = 4; i >= 1; i--) {
       const midWeek = addDaysUtc(addWeeksUtc(currentWeekStart, -i), 2)
       await emit(teammateId, projectId, 100, midWeek)
@@ -284,8 +241,6 @@ describe('producer/read-API parity', () => {
     expect(inbox.length).toBe(1)
     const inboxCurrent = inbox[0]!.body.currentUsd
 
-    // Read the current-week SUM directly — same date-range filter the
-    // producer uses (date_trunc('week') in Postgres is ISO-week aligned).
     const weekStartIso = currentWeekStart.toISOString()
     const nextWeekIso = addWeeksUtc(currentWeekStart, 1).toISOString()
     const rows = await t.db.execute<{ total: string }>(sql`
@@ -303,8 +258,6 @@ describe('producer/read-API parity', () => {
   })
 })
 
-// Helpers mirroring server/workers/velocity-watch.ts so the test doesn't
-// reach into the worker's private internals.
 function isoWeekStartUtc(d: Date): Date {
   const day = d.getUTCDay()
   const offset = (day + 6) % 7

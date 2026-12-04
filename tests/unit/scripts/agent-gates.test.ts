@@ -1,8 +1,3 @@
-/*
- * The two process gates added 2026-10-08: lint before commit
- * (scripts/check-commit-lint.mjs) and an external review before pushing code
- * (scripts/check-external-review.mjs). Their decisions are pure; git is injected.
- */
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -21,7 +16,6 @@ describe('lint gate: which commands are commits', () => {
     for (const c of ['echo hi\ngit commit -m x', 'git -C repo commit -m x']) {
       expect(isCommit(c), c).toBe(true)
     }
-    // Not parsed as commits, so the lint hook refuses them as unmodelled (see the hook tests below).
     for (const c of ['/usr/bin/git -c a=b commit -m x', 'command git commit']) {
       expect(isCommit(c), c).toBe(false)
     }
@@ -73,13 +67,11 @@ describe('external-review gate', () => {
 
   it('refuses a push of code no external review covers', () => {
     expect(decide({ command: 'cd x && git push', head: 'new', base: 'old', reviewed: new Set() }).allow).toBe(false)
-    // Forms whose code the gate would read from the wrong place are refused even when HEAD is reviewed.
     for (const c of ['cd ../other && git push', 'git -C ../other push', 'git push origin feature:main', 'git push --all']) {
       const d = decide({ command: c, head: 'fp-reviewed', base: 'old', reviewed: new Set(['fp-reviewed']), branch: 'feat/x' })
       expect(d.allow, c).toBe(false)
       expect(d.unmodelled, c).toBeTruthy()
     }
-    // A wrapped push is still a push, and is refused.
     for (const c of ['sh -c "git push origin main"', 'env --chdir=../o git push', 'FOO=1 sh -c "git push"', 'git --config-env push.default=PD push']) {
       expect(isPush(c), c).toBe(true)
       expect(decide({ command: c, head: 'fp-reviewed', base: 'old', reviewed: new Set(['fp-reviewed']) }).allow, c).toBe(false)
@@ -108,21 +100,11 @@ describe('external-review gate', () => {
     }
   })
 
-  /*
-   * Updating a branch from main brings main's merged code in. Compared with the
-   * branch's upstream alone it read as new, and the gate asked for a review of
-   * other PRs' code. Only a file that differs from BOTH the upstream and
-   * origin/main is new.
-   * REVERT: drop the `newCode` check in decide(), or return vsBase alone.
-   */
   it('only a file main changed and HEAD carries as main has it is not new', () => {
     const z = (...f: string[]) => f.map((x) => `${x}\0`).join('')
     const diffs: Record<string, string> = {
-      // HEAD vs the upstream: four code files differ.
       'origin/feat..HEAD': z('app/a.vue', 'server/b.ts', 'scripts/c.mjs', 'app/revert.vue'),
-      // What main changed since the fork point.
       'fork..origin/main': z('app/a.vue', 'server/b.ts'),
-      // HEAD vs main: b.ts differs (a hand-resolved conflict), c.mjs is the branch's own.
       'origin/main..HEAD': z('server/b.ts', 'scripts/c.mjs', 'app/own.vue'),
     }
     const git = (args: string[]) => {
@@ -131,12 +113,8 @@ describe('external-review gate', () => {
       expect(args.slice(args.indexOf('--') + 1).every((p) => p.startsWith(':(top)'))).toBe(true)
       return diffs[`${args[5]}..${args[6]}`] ?? ''
     }
-    // a.vue came from main. revert.vue equals main but main never changed it: the branch
-    // reverted its own change, which is its own work and still needs the review.
     expect(newCodeFiles('origin/feat', git)).toEqual(['server/b.ts', 'scripts/c.mjs', 'app/revert.vue'])
-    // Without an upstream the base IS origin/main: everything that differs is new.
     expect(newCodeFiles('origin/main', git)).toEqual(['server/b.ts', 'scripts/c.mjs', 'app/own.vue'])
-    // A git error, or no merge base, is "cannot tell", never "nothing new".
     expect(newCodeFiles('origin/feat', () => { throw new Error('no origin/main') })).toBeNull()
     expect(newCodeFiles('origin/feat', (a: string[]) => (a[0] === 'merge-base' ? '' : z('app/a.vue')))).toBeNull()
   })
@@ -147,7 +125,6 @@ describe('external-review gate', () => {
     expect(decide({ ...base, newCode: ['server/b.ts'] }).allow).toBe(false)
     expect(decide({ ...base, newCode: null }).allow).toBe(false)
     expect(decide({ ...base, newCode: ['server/b.ts'], reviewed: new Set(['new']) }).allow).toBe(true)
-    // The exemption never lifts a refusal of a form the gate cannot check.
     expect(decide({ ...base, command: 'cd ../other && git push', newCode: [] }).allow).toBe(false)
   })
 
@@ -181,9 +158,7 @@ describe('external-review gate', () => {
       g('checkout', '-q', 'feat')
       g('merge', '-q', '--no-edit', 'origin/main')
       const inRepo = (args: string[]) => g(...args)
-      // server/a.ts came from main; app/b.vue equals the upstream: nothing is new.
       expect(newCodeFiles('origin/feat', inRepo)).toEqual([])
-      // The script itself (not only the helper) uses it: --status runs the same decision as the hook.
       g('config', 'remote.origin.url', dir)
       g('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
       g('config', 'branch.feat.remote', 'origin')
@@ -191,11 +166,9 @@ describe('external-review gate', () => {
       const status = () =>
         spawnSync('node', [join(__dirname, '../../../scripts/check-external-review.mjs'), '--status'], { cwd: dir, encoding: 'utf8' }).stdout
       expect(status()).toContain('push allowed (only code already on origin/main, against origin/feat)')
-      // --status reports what the hook decides: a push config that would push other refs is refused.
       g('config', 'push.default', 'matching')
       expect(status()).toContain('push refused whatever the review')
       g('config', '--unset', 'push.default')
-      // And the hook itself: silent (allowed) now, a deny once the branch adds code of its own.
       const hook = () =>
         spawnSync('node', [join(__dirname, '../../../scripts/check-external-review.mjs'), '--hook'], {
           cwd: dir,
@@ -203,7 +176,6 @@ describe('external-review gate', () => {
           input: JSON.stringify({ tool_input: { command: 'git push' } }),
         }).stdout
       expect(hook()).toBe('')
-      // Run from a subfolder, the root-anchored paths still see the whole tree.
       const fromApp = (args: string[]) => {
         const r = spawnSync('git', args, { cwd: join(dir, 'app'), encoding: 'utf8' })
         if (r.status !== 0) throw new Error(r.stderr)
@@ -213,13 +185,11 @@ describe('external-review gate', () => {
       g('commit', '-q', '-am', 'edit after the merge')
       expect(newCodeFiles('origin/feat', inRepo)).toEqual(['server/a.ts'])
       expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/a.ts'])
-      // diff.relative=true would still clip the diff to app/ without --no-relative.
       g('config', 'diff.relative', 'true')
       expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/a.ts'])
       g('config', '--unset', 'diff.relative')
       expect(hook()).toContain('"permissionDecision":"deny"')
       expect(hook()).toContain('new here, not on origin/main: server/a.ts')
-      // Reverting the branch's own change back to main's copy is still the branch's work.
       g('update-ref', 'refs/remotes/origin/feat', 'HEAD')
       write('app/b.vue', 'b1\n')
       g('commit', '-q', '-am', 'revert the feat change')
@@ -245,7 +215,6 @@ describe('commit-lint hook: a wrapped or relocated commit is refused', () => {
   it('a lint error refuses the commit (ESLint really runs)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lint-gate-'))
     try {
-      // A throwaway repo with this checkout's node_modules and a one-rule config.
       spawnSync('git', ['init', '-q', dir])
       symlinkSync(join(process.cwd(), 'node_modules'), join(dir, 'node_modules'), 'junction')
       writeFileSync(join(dir, 'eslint.config.mjs'), "export default [{ rules: { 'no-unused-vars': 'error' } }]\n")
@@ -268,7 +237,6 @@ describe('commit-lint hook: a wrapped or relocated commit is refused', () => {
     expect(run('sh -c "git commit -m x"')).toContain('"permissionDecision":"deny"')
     expect(run('sh -c "ls"')).toBe('')
     expect(run('FOO=1 sh -c "git commit -m x"')).toContain('"permissionDecision":"deny"')
-    // A commit in another checkout: the gate would lint this one's files.
     for (const c of ['git -C ../other commit -m x', 'git -C../other commit -m x', 'cd ../other && git commit -m x', 'GIT_DIR=../o/.git git commit -m x', '/usr/bin/git -c a=b commit -m x', 'command git commit']) {
       expect(run(c), c).toContain('"permissionDecision":"deny"')
     }

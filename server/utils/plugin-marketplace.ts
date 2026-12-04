@@ -1,18 +1,3 @@
-/*
- * The Claude Code marketplace each deployment serves itself
- * (docs/design/self-served-marketplace.md).
- *
- * `plugin/` from the running image, zipped with this deployment's origin
- * written into the two places the plugin reads its server from, plus a
- * marketplace.json that pins the zip's sha256. Nothing here needs Git on the
- * developer's machine, which is the point: Claude Desktop does not ship it.
- *
- * The zip is deterministic (sorted entries, fixed timestamps, entries STORED
- * uncompressed), so every replica of one image produces the same bytes, and the
- * sha256 that replica A puts in marketplace.json matches the zip that replica B
- * serves. Not deflated: Node's zlib picks CPU-specific code paths, so two
- * hosts can compress the same input differently. Stored, it is about 0.8 MB.
- */
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
@@ -24,7 +9,6 @@ export const SERVED_MARKETPLACE_NAME = 'tokenscope'
 const PLUGIN_NAME = 'tokenscope'
 
 export interface PluginArchive {
-  /** `tokenscope-<version>-<sha8>.zip`, the only file name the zip route serves. */
   fileName: string
   bytes: Buffer
   sha256: string
@@ -32,19 +16,15 @@ export interface PluginArchive {
   description: string
 }
 
-/** Thrown when the plugin tree cannot be packaged safely. The route answers 503. */
 export class PluginArchiveError extends Error {}
 
-/** The `plugin/` directory: `TOKENSCOPE_PLUGIN_DIR`, else `./plugin` (`/app/plugin` in the image). */
 export function pluginDir(): string {
   return resolve(process.env.TOKENSCOPE_PLUGIN_DIR || join(process.cwd(), 'plugin'))
 }
 
-// Matched by shape, not by value: the public build has already emptied it.
 const API_BASE_LINE = /^export const DEFAULT_API_BASE = '[^'\n]*'$/gm
 const SECRET_PLACEHOLDER_LINE = /^const BUNDLED_ENROLLMENT_SECRET = PLACEHOLDER$/m
 
-/* The plugin's own dotfiles. Any other (an editor's or a local `.env`) never ships. */
 const PLUGIN_DOTFILES = new Set(['.claude-plugin', '.mcp.json'])
 
 function listFiles(root: string): string[] {
@@ -76,11 +56,7 @@ function rewritePluginJson(raw: Buffer, origin: string): Buffer {
   return Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`)
 }
 
-/* Claude Desktop's /mcp Connect cannot expand `${user_config.server_url}`: it
- * sees an unparseable URL, the session sees the expanded default, and its
- * binding check refuses sign-in. This plugin belongs to one deployment, so its
- * MCP URL is a literal. The Git build keeps the template, which Configure
- * options still steers. */
+// why(provider): Claude Desktop cannot expand ${user_config.server_url}; this deployment's plugin carries the MCP URL as a literal.
 function rewriteMcpJson(raw: Buffer, origin: string): Buffer {
   let config
   try {
@@ -103,7 +79,7 @@ function rewriteApiBase(raw: Buffer, origin: string): Buffer {
   return Buffer.from(text.replace(API_BASE_LINE, `export const DEFAULT_API_BASE = ${JSON.stringify(origin)}`))
 }
 
-/** The served zip is anonymous: it must never carry an injected enrollment secret. */
+// why(security): the served zip is anonymous and must never carry an enrollment secret.
 function assertNoSecret(raw: Buffer): Buffer {
   if (!SECRET_PLACEHOLDER_LINE.test(raw.toString('utf8'))) {
     throw new PluginArchiveError('enrollment-secret.mjs carries a value; refusing to serve it anonymously')
@@ -118,11 +94,9 @@ const REWRITES: Record<string, (raw: Buffer, origin: string) => Buffer> = {
   'scripts/enrollment-secret.mjs': (raw) => assertNoSecret(raw),
 }
 
-// 1980-01-01 00:00, the zip epoch: no build time leaks in, and every replica agrees.
 const DOS_TIME = 0
 const DOS_DATE = (0 << 9) | (1 << 5) | 1
 
-/** A minimal stored (uncompressed) zip: local headers, central directory, end record. */
 export function writeZip(entries: { name: string; data: Buffer; mode: number }[]): Buffer {
   const parts: Buffer[] = []
   const central: Buffer[] = []
@@ -135,7 +109,7 @@ export function writeZip(entries: { name: string; data: Buffer; mode: number }[]
     local.writeUInt32LE(0x04034b50, 0)
     local.writeUInt16LE(10, 4)
     local.writeUInt16LE(0x0800, 6)
-    local.writeUInt16LE(0, 8) // stored
+    local.writeUInt16LE(0, 8)
     local.writeUInt16LE(DOS_TIME, 10)
     local.writeUInt16LE(DOS_DATE, 12)
     local.writeUInt32LE(crc, 14)
@@ -147,7 +121,7 @@ export function writeZip(entries: { name: string; data: Buffer; mode: number }[]
 
     const cd = Buffer.alloc(46)
     cd.writeUInt32LE(0x02014b50, 0)
-    cd.writeUInt16LE((3 << 8) | 20, 4) // made by Unix, so external attrs carry the mode
+    cd.writeUInt16LE((3 << 8) | 20, 4)
     cd.writeUInt16LE(10, 6)
     cd.writeUInt16LE(0x0800, 8)
     cd.writeUInt16LE(0, 10)
@@ -172,7 +146,6 @@ export function writeZip(entries: { name: string; data: Buffer; mode: number }[]
   return Buffer.concat([...parts, cdBytes, end])
 }
 
-/** Package `root` for `origin`. Throws PluginArchiveError when it cannot be done safely. */
 export function buildPluginArchive(root: string, origin: string): PluginArchive {
   let files: string[]
   try {
@@ -217,16 +190,10 @@ export function buildPluginArchive(root: string, origin: string): PluginArchive 
   }
 }
 
-/* One archive per origin. The origin is server-vouched (pinned or Front Door),
- * but bound the cache anyway so no header value can grow it. */
+// why(security): bound the cache so no header value can grow it.
 const MAX_CACHED = 4
 const cache = new Map<string, PluginArchive | PluginArchiveError>()
 
-/**
- * The archive for `origin`, built once per process. A failure is cached too and
- * logged once: the routes are anonymous, and a broken image must not re-walk
- * the tree and log on every request.
- */
 export function pluginArchiveFor(origin: string): PluginArchive {
   let hit = cache.get(origin)
   if (hit) cache.delete(origin)
@@ -245,7 +212,6 @@ export function pluginArchiveFor(origin: string): PluginArchive {
   return hit
 }
 
-/** `${origin}/api/v1/plugin/marketplace.json` when the routes would serve it, else null. */
 export function servedMarketplaceUrlIfBuildable(origin: string | null): string | null {
   const url = servedMarketplaceUrl(origin)
   if (!url || !origin) return null
@@ -258,12 +224,10 @@ export function servedMarketplaceUrlIfBuildable(origin: string | null): string |
   }
 }
 
-/** Tests only. */
 export function resetPluginArchiveCache(): void {
   cache.clear()
 }
 
-/** The marketplace.json body for `origin`. */
 export function servedMarketplace(origin: string, archive: PluginArchive) {
   return {
     name: SERVED_MARKETPLACE_NAME,

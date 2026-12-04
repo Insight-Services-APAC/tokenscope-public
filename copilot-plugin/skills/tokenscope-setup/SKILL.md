@@ -1,35 +1,38 @@
 ---
 description: Connect GitHub Copilot CLI to TokenScope and provision emitting (one OAuth consent authenticates + provisions; the durable secret is redeemed locally, never via chat)
 ---
+<!-- generated from docs/skills/tokenscope/tokenscope-setup.md: edit that file, then run npm run sync:skill-prompts -->
 
 # tokenscope-setup — Connect & Provision Emitting (Copilot CLI)
 
-Connect GitHub Copilot CLI to TokenScope and turn on token attribution for this
-device. One OAuth consent both **authenticates** you (read/tag tools work) and
-**provisions emitting** (sessions start attributing spend). The durable emit
+Connect GitHub Copilot CLI to TokenScope and turn on token attribution for this device.
+One OAuth consent both **authenticates** you (so the read/tag tools work) and
+**provisions emitting** (so your sessions attribute spend). The durable emit
 credential never passes through this conversation — a local helper redeems it
 process-to-process.
 
 ## When to Use
 
 - First time using Copilot CLI with TokenScope on this device.
-- Sessions stopped emitting and you want to re-provision.
+- Your sessions stopped emitting and you want to re-provision.
 - After re-installing the plugin or moving to a new host.
 
 ## Workflow
 
-### Step 1: Ensure the MCP connection is authenticated
+### 1. Ensure the MCP connection is authenticated
 
 The TokenScope MCP server is a remote HTTP server registered by the plugin's
-`.mcp.json`. Call the `my_usage` tool. If it returns data (or an empty-but-valid
-usage summary), auth is good. If it reports "Not authenticated", let the client
+`.mcp.json`.
+
+Call the `my_usage` tool. If it returns data (or an empty-but-valid usage
+summary), auth is good. If it reports "Not authenticated", let the client
 complete the browser OAuth consent and retry.
 
-### Step 2: Read any existing device id (idempotency — SAME ENVIRONMENT **AND SAME TOOL** ONLY)
+### 2. Read any existing device id (idempotency — SAME ENVIRONMENT **AND SAME TOOL** ONLY)
 
-Get this host's current Copilot `instance_id` if it has one — re-running against
-the **same deployment** rotates that device's credential rather than minting a new
-one. Ask the device-identity helper, which prints only non-secret fields:
+Get this host's current `tokenscope.instance_id` if it has one, so re-running
+against the **same deployment** rotates the existing credential instead of minting
+a new one. The device-identity helper prints only non-secret fields.
 
 ```bash
 sh -c 's=$(ls -d "$HOME"/.copilot/installed-plugins/*/tokenscope-copilot/scripts/device-id.mjs 2>/dev/null | grep -v "/installed-plugins/_direct/" | sort -V | tail -n1); [ -n "$s" ] || s=$(for d in "$HOME"/.copilot/installed-plugins/_direct/*/; do [ -f "${d}scripts/device-id.mjs" ] && node -e "try{process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).name===\"tokenscope\"?0:1)}catch(e){process.exit(1)}" "${d}plugin.json" 2>/dev/null && echo "${d}scripts/device-id.mjs"; done | sort -V | tail -n1);
@@ -37,72 +40,60 @@ sh -c 's=$(ls -d "$HOME"/.copilot/installed-plugins/*/tokenscope-copilot/scripts
   exec node "$s" --tool copilot-cli'
 ```
 
-It prints `{"enrolled":…,"tool":…,"instance_id":…,"bearer_host":…,"reason":…}` and
-nothing else. Use `instance_id` only when `enrolled` is `true`; anything else
+It prints `{"enrolled":…,"tool":…,"instance_id":…,"bearer_host":…,"reason":…}`
+and nothing else. Use `instance_id` only when `enrolled` is `true`; anything else
 (including `enrolled: false`) → treat this as a fresh device and omit the id.
 
-> **Never go looking for the id yourself.** The device credential store that
-> carries it also carries this device's **durable emit credential** as a
-> neighbouring key, so opening it copies a long-lived secret into this
-> conversation. The helper reads it out-of-process and prints only the non-secret
-> fields — use it, and only it. The same goes for the other CLI's settings file, a
-> `last-landed.json`, or any status/health cache: do not read them for an id.
+> **Never go looking for the id yourself.** The device store that carries it also
+> carries this device's **durable emit credential** as a neighbouring key, so
+> opening it copies a long-lived secret into this conversation. The helper reads
+> the store out-of-process and prints only the non-secret fields — use it, and
+> only it. That includes the other tool's settings file, a `last-landed.json` and
+> any status or health cache.
 >
-> **`--tool copilot-cli` is required, not decoration** — omitted, the helper
-> defaults to `claude-code` and reads the wrong store. Instances are per-**HOST**
-> but bound to ONE emit tool, and the helper reads only the store belonging to
-> `--tool`, so `--tool copilot-cli` can only ever report a `copilot-cli` instance
-> and never hands you the **Claude Code** id on a host running both. If Copilot
-> has never been set up here it reports `enrolled: false`
-> (`reason: "no-enrolment"`) — there is no Copilot instance to reuse, so **omit
-> `instance_id` and mint a fresh one.** This matters because provisioning a Claude
-> id as `copilot-cli` revokes the Claude credential and **breaks Claude Code
-> emitting** — silently, since nothing warns and Claude keeps running while
-> emitting nothing. The server now refuses a cross-tool re-provision with HTTP 409
-> before any rotation, but do not rely on that alone — pass the right id, or none.
+> **Ask it for the tool you are provisioning.** Instances are per-**HOST** but
+> bound to ONE emit tool, and the helper reads only the store belonging to
+> `--tool`, so it never hands you the other tool's id on a host running both. When
+> that store holds no instance, or one bound to another tool, it reports
+> `enrolled: false` (`reason: "no-enrolment"` / `"tool-mismatch"`) instead of an id
+> you would misuse. That matters because a cross-tool re-provision revokes the other
+> tool's credential and **breaks its emitting**, silently. The server refuses it
+> with HTTP 409 before any rotation, but pass the right id, or none.
+>
+> **`--tool copilot-cli` is required**: omitted, the helper reads the Claude Code
+> store. If Copilot has never been set up here it reports `enrolled: false`, so omit
+> `instance_id` and mint a fresh one.
 
 **Re-provisioning against a DIFFERENT deployment? Do NOT reuse the old id.** When
 you are moving this device from one TokenScope deployment to another (for example
 from a sandbox to production), **omit** the existing `instance_id` so a fresh
 instance is minted under the new deployment — passing the old id would try to
 rotate an instance that belongs to the _other_ deployment. To tell, compare the
-**`bearer_host`** the device-id helper printed in Step 2 with the host of the
-deployment you are provisioning against (the host of the TokenScope MCP server
-this session is connected to).
+**`bearer_host`** the helper printed with the host of the TokenScope MCP server
+this session is connected to. If the hosts differ, omit the old id. (The local
+redeem helper also detects the change from the bearer host and replaces the old
+environment's credentials and endpoints, so they are not left at rest.)
 
-If the hosts differ, this is a cross-environment transition: omit the old id. (The local redeem helper
-also detects the change from the bearer host and writes a **clean** config, so the
-old environment's credentials and endpoints are dropped rather than left at rest.)
+### 3. Provision emitting
 
-### Step 3: Provision emitting
-
-Call the `provision_emit` tool with:
-
-- `tool: "copilot-cli"` — **required** so the server returns the Copilot bundle
-  (file exporter env vars, forwarder config), not the Claude OTel bundle.
-- `instance_id` — the existing device id from Step 2, **only for a
-  same-environment re-run** (omit it for a fresh device _or_ a cross-environment
-  move — see Step 2).
-
+Call the `provision_emit` tool, passing the existing `instance_id` from step 2
+**only for a same-environment re-run** (omit it for a fresh device _or_ a
+cross-environment move — see step 2).
+Also pass `tool: "copilot-cli"`: it is **required**, so the server returns the
+Copilot bundle and not the Claude one (the default).
 It does **not** return the durable emit secret. It returns a short-TTL (~5 minute)
-one-time **handoff code**, a per-device **redeem URL**, and a note to run the local
-redeem helper (command in Step 4).
+one-time **handoff code**, a per-instance **redeem URL**, and a `redeem_command`.
 
-### Step 4: Redeem locally (process → process, NOT through this chat)
+### 4. Redeem locally (process → process, NOT through this chat)
 
-Run the local redeem helper **exactly as `provision_emit` instructs** — it returns a
-ready-to-run `redeem_command` that locates the script itself. Prefer that verbatim.
+Run the local redeem helper, passing **only the handoff code** `provision_emit`
+returned. Never call the redeem URL yourself (no POST, curl or fetch): its response
+is the durable credential, and it would land in this chat.
 
-If you need to run it by hand, do **not** guess the path: the plugin lives under
-`~/.copilot/installed-plugins/<marketplace>/tokenscope-copilot/scripts/` (a direct
-(path) install: `~/.copilot/installed-plugins/_direct/<folder>/scripts/`, counted only
-when that folder's `plugin.json` has the top-level `name` `tokenscope`, and only
-when there is no marketplace install). The
-MARKETPLACE segment varies by how the marketplace was added, so it is globbed; the
-plugin segment is the literal marketplace entry name, so it is NOT. Globbing it too
-would also match a different installed plugin that happens to ship a file of the same
-name, and hand it your one-time handoff code as an argument. (There is no
-`~/.copilot/plugins/` directory.) Note the code is passed via `--handoff-code` because
+Run the `redeem_command` exactly as `provision_emit` returned it: it locates the
+script itself. To run it by hand, use this locator and do not guess the path (the
+marketplace segment varies, so it is globbed; the plugin segment is the literal
+`tokenscope-copilot`, so it is not). The code goes through `--handoff-code` because
 it may begin with `-`:
 
 ```bash
@@ -111,48 +102,33 @@ sh -c 's=$(ls -d "$HOME"/.copilot/installed-plugins/*/tokenscope-copilot/scripts
   exec node "$s" --handoff-code "$1"' tokenscope-redeem '<handoff_code>'
 ```
 
-A relative `redeem_url` (`/api/v1/setup/redeem`) is normal: the server returns an
-absolute URL only when it can prove its own public origin, and degrades rather than
-name a host derived from a request header. The helper resolves the base itself, in
-order: the origin of the MCP server as actually registered in THIS client's local
-config, then the other client's, then the packaged default. It does not need to be
-told. `TOKENSCOPE_API_BASE` is deliberately NOT consulted here: a checked-out
-repository can set environment variables, and a process cannot tell a repo-supplied
-value from one the developer exported, so the paths that carry a live single-use
-credential do not read it.
+A relative `redeem_url` is normal. The helper resolves the server host itself, from
+the MCP server registered in this client's config, then the other client's, then
+the packaged default; do not supply one. If resolution fails, register the
+TokenScope MCP server in `~/.copilot/mcp-config.json` (a file the user edits,
+outside this chat) and re-run.
 
-Do **not** try to supply the host yourself. `--api-base` is checked against the
-origins this device already knows — loopback, or the MCP registration above — and
-a value naming anything else is ignored with a warning, because the argv of that
-process is composed here, in a conversation, and the handoff is a live single-use
-credential. If resolution fails, the fix is to register the TokenScope MCP server
-in `~/.copilot/mcp-config.json` (a file the user edits, outside this chat) and
-re-run; the helper's own error message says so.
+The helper redeems the handoff code and:
 
-It makes a direct process→server HTTP call, redeems the handoff code, and:
+1. Writes this device's credential store (rotating the credential and endpoint
+   fields in place on a same-environment re-run, writing a clean config on a
+   cross-environment move).
+2. Turns on Copilot's extensions feature (`enabledFeatureFlags.EXTENSIONS` in
+   Copilot's `settings.json`, with `extensions.mode: load_only` unless the user chose
+   a mode; the helper prints the mode in effect), so the plugin's usage extension
+   captures each model call's usage. Tell the user, in these words or close to them:
+   "Setup turned on Copilot extensions so TokenScope can see your usage. This also
+   lets a repository you trust in Copilot run its own extensions, the same way it
+   can already run its hooks."
+3. Removes the `# >>> TokenScope >>>` block an earlier setup wrote into your shell
+   rc, and the old forwarder's files from your projects.
 
-1. Writes this device's TokenScope credential store with the durable emit
-   credential (and an empty access-token cache for the bearer helper). On a
-   same-environment re-run it rotates the credential/endpoint fields in place
-   (preserving any unrelated keys); on a **cross-environment** move (the bearer host
-   changed) it writes a clean config and prints a one-line `Environment changed:
-old → new` note so the old deployment's credentials/endpoints don't linger.
-2. Turns on Copilot's extensions feature (`enabledFeatureFlags.EXTENSIONS` in Copilot's
-   `settings.json`, with `extensions.mode: load_only` unless the user chose a mode: the
-   helper prints the mode in effect), so the plugin's usage extension loads and
-   captures each model call's usage. Tell the user, in these words or close to
-   them: "Setup turned on Copilot extensions so TokenScope can see your usage. This
-   also lets a repository you trust in Copilot run its own extensions, the same way
-   it can already run its hooks." It also removes the
-   `# >>> TokenScope >>>` block an earlier setup wrote into your shell rc, and the old
-   forwarder's files from your projects: nothing is written into your shell or your
-   repositories any more.
+**Do not** ask for, print, or store the durable credential in this conversation,
+and do not read the settings back to check it.
 
-**Do not** ask for, print, or store the durable credential in this conversation.
+### 5. Confirm
 
-### Step 5: Confirm
-
-Call `my_usage` again to confirm the MCP connection still answers. Then tell the
+Call `my_usage` again to confirm the MCP connection still answers, then tell the
 user, in these words or close to them (one short line each):
 
 - **You're signed in** to TokenScope.
@@ -168,28 +144,25 @@ user, in these words or close to them (one short line each):
 
 Background for you (do not recite it; use it to answer questions):
 
-- The restart is needed because the usage extension loads when a session starts.
-- **`my_usage` confirms the sign-in, not sending.** A successful `my_usage` call
-  proves the MCP (chat tools) sign-in works. It does **not** exercise the separate
-  device-bound emit credential: the `status` skill's local emission probe is what
-  checks that. Neither proves a record landed — Azure Monitor ingest is minutes
-  downstream and not observable client-side, so never present a clean setup as
-  "telemetry arrived". Landing is confirmed by `my_usage` (or the dashboard)
-  showing this device's spend after a few minutes of real `copilot` usage.
-- **A valid credential is not proof of capture either.** The `status` skill's
-  `emission_healthy` (not `emitting` alone) and `usage_capture` say whether usage is
-  captured: `enabled: false` means Copilot extensions are off: only sessions from a
-  terminal that still exports the old `COPILOT_OTEL_FILE_EXPORTER_PATH` are captured
-  (by the legacy forwarder), and nothing else is. The fix is to re-run setup.
-- Copilot spend in a repo with a committed `.tokenscope` (written by the `project`
-  skill) is tagged to that project; elsewhere it lands untagged until tagged with
-  `tag_session`.
+- Telemetry config is read when a session starts, which is why the restart is
+  needed.
+- **`my_usage` confirms the sign-in, not sending.** It does not exercise the
+  device-bound emit credential, and no client-side check proves a record landed:
+  ingest is minutes downstream. Never present a clean setup as "telemetry arrived";
+  landing is confirmed by `my_usage` (or the dashboard) after a few minutes of real
+  usage.
+- The `project` skill writes a `.tokenscope` file so the repo's sessions attribute
+  to a budget instead of landing untagged.
+- The `status` skill's `emission_healthy` and `usage_capture` say whether usage is
+  captured: `enabled: false` means Copilot extensions are off, and only sessions
+  from a terminal that still exports the old `COPILOT_OTEL_FILE_EXPORTER_PATH` are
+  captured (by the legacy forwarder). The fix is to re-run setup.
 
 ## Troubleshooting
 
-| Problem                                           | Solution                                                                                                                                                               |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `my_usage` says "Not authenticated"               | Let the browser OAuth consent finish, then retry.                                                                                                                      |
-| `provision_emit` handoff expired before redeem    | Handoff codes are ~5 min single-use — re-run `provision_emit` for a fresh one.                                                                                         |
-| Redeem helper reports a network error (not a 401) | Check network connectivity to the TokenScope server. If the base resolved wrongly, register the server in `~/.copilot/mcp-config.json` and re-run — the helper only accepts an origin it can already see, so neither `--api-base` nor `TOKENSCOPE_API_BASE` can introduce a host from this chat. |
-| Sessions not appearing in TokenScope              | Run the `status` skill. `usage_capture.enabled: false`: re-run setup, which enables Copilot extensions or says exactly what to change by hand (extension mode `disabled`, TokenScope's extension switched off in `/extensions`, or keys in Copilot's `config.json`), then restart copilot. `usage_capture.drift` set: Copilot's own totals and the recorded calls disagree, so report it. `usage_capture.backlog` over 24h old: records are not reaching the ingest endpoint (network); `usage_capture.backlog.error`: the spool directory cannot be read (check its permissions). |
+| Problem | Solution |
+| --- | --- |
+| `my_usage` says "Not authenticated" | Let the MCP client finish the browser OAuth consent, then retry. |
+| `provision_emit` handoff expired before redeem | Handoff codes are ~5 min single-use — re-run `provision_emit` for a fresh one. |
+| Redeem helper reports a network error (not a 401) | The local helper couldn't reach the server; check connectivity and the TokenScope server registered in your client config. |
+| Sessions not appearing in TokenScope | Run the `status` skill. `usage_capture.enabled: false`: re-run setup (it enables Copilot extensions or says exactly what to change by hand), then restart copilot. `usage_capture.drift` set: Copilot's own totals and the recorded calls disagree, so report it. `usage_capture.backlog` over 24h old: records are not reaching the ingest endpoint (network); `usage_capture.backlog.error`: the spool directory cannot be read (check its permissions). |

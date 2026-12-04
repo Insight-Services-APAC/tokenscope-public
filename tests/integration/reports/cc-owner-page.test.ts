@@ -1,28 +1,4 @@
 // @vitest-environment node
-/*
- * F5 — the cost-centre owner's page, against a real database.
- *
- * Three claims on this slice are SQL claims, and a component fixture can only
- * assert that a renderer draws whatever it is handed. These prove the figures:
- *
- *   D30 · the "Not on a project" row. Money homed to this centre with no
- *         project claim on it cannot arrive through a `p`-aliased clamp — a
- *         NULL `project_id` has no project row to clamp — so the axis grew a
- *         second, disjoint arm. Proved by seeding such money and finding it.
- *
- *   D25 · both operands. The axis row's own total is the PROJECT's, across
- *         every centre whose people worked on it; the second operand is the
- *         part THIS centre carries. The fixture makes them DIFFERENT numbers
- *         (a second cost centre spends on the same project), because a fixture
- *         where they coincide cannot tell a correct implementation from one
- *         that reports the row total twice.
- *
- *   F5  · the model-tier measure. The banding is `model_catalog`'s, matched by
- *         SUBSTRING with a `sort_order` tie-break — so a model matching TWO
- *         patterns must resolve to ONE, and a model the catalogue does not know
- *         must land in `unclassified` rather than the cheapest band. Both are
- *         asserted against the SEEDED catalogue, not a hand-built one.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -36,67 +12,24 @@ import {
   NO_PROJECT_ROW_KEY,
   NO_PROJECT_ROW_LABEL,
 } from '../../../server/reporting/cost-centres'
-// Asserted through the CONSTANT: these check WHICH DENOMINATOR the payload
-// names, not the noun it is currently spelled with.
-import { BU_LABEL_LOWER } from '../../../shared/reports/vocabulary'
+import { BU_LABEL_LOWER, NOT_BROKEN_DOWN_ROW_KEY } from '../../../shared/reports/vocabulary'
+import { UNTAGGED_KEY, UNTAGGED_LABEL } from '../../../server/reporting/engine/budget-axis'
 
 let t: TestDb
 let regionId = ''
-/** The centre under test. */
 let ccId = ''
-/** A SECOND centre, whose people also spend on OUR project — the D25 wedge. */
 let otherCcId = ''
 let ownProjectId = ''
 
 const WINDOW = { startIso: '2026-07-01T00:00:00.000Z', endIso: '2026-08-01T00:00:00.000Z' }
 
-/*
- * The money, laid out so every figure under test is a different number and no
- * two can be confused by coincidence:
- *
- *   Ours       — our people, our project            $100  (homed here)
- *   Theirs     — the OTHER centre's people, our project $ 40  (homed there)
- *   No project — our people, homed here, NO project  $ 25   (arm 1, see below)
- *   Ingest-only — a provider-usage day, homed here   $ 15   (arm 3)
- *
- * So: the project row's own total is $140, this centre's share of it is $100,
- * the "Not on a project" row is $40, and the hero headline is $180.
- *
- * ── WHY THE "NO PROJECT" MONEY IS TWO ROWS OF DIFFERENT PROVENANCE (r6-A1) ───
- * The $25 is an `attribution_record` row with a cost-owning unit AND no project.
- * That shape is SCHEMA-LEGAL but no writer produces it — both §A writers set the
- * CoU from the project and leave it NULL when there is none
- * (server/usage/complete-spend.ts, `untaggedUsd`: "schema-legal and unreachable
- * today"). A fixture built only from it proves the clamp's second arm compiles,
- * not that it ever fires in production.
- *
- * The $15 is the shape that DOES occur: v_complete_usage's ingest-only arm 3
- * selects `vtd.cost_owning_unit_id` alongside `NULL::uuid AS project_id`
- * (0101/0125), so provider-reported usage IS homed at a cost centre with no
- * project on it. It is untaggable, which is precisely why it can never reach the
- * hero through arm 1. Both stay: the first pins the schema, the second pins the
- * production path.
- */
 const OURS = 100
 const THEIRS = 40
 const NO_PROJECT = 25
-/** Arm 3 — the ingest-only, untaggable half of "not on a project". */
 const INGEST_ONLY = 15
 const NO_PROJECT_TOTAL = NO_PROJECT + INGEST_ONLY
-/**
- * A PROVISIONAL identity binding, homed here, on our project (r6-H1). Bigger
- * than the gap between the project's own total and this centre's share, so an
- * operand that fails to drop it does not merely drift — it reports a share
- * LARGER than the row it is a part of.
- */
 const PROVISIONAL = 55
 
-/**
- * The models, chosen against migration 0046's SEEDED catalogue:
- *   `claude-opus-5`  → matches the `claude-opus` pattern      → frontier
- *   `claude-haiku-…` → matches the `claude-haiku` pattern     → lightweight
- *   `totally-unknown-model-x` → matches NOTHING               → unclassified
- */
 const M_FRONTIER = 'claude-opus-5'
 const M_CHEAP = 'claude-haiku-4-5'
 const M_UNKNOWN = 'totally-unknown-model-x'
@@ -133,7 +66,6 @@ beforeAll(async () => {
   const theirs = await mk('grace', otherCcId)
   ourTeammateId = ours.teammateId
 
-  // ONE project, led by OUR centre — the clamp `p.cost_owning_unit_id = ccId`.
   await t.client`INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
     VALUES ('F5-P1', 'hash-F5-P1', 'Atlas', 'billable', ${regionId}::uuid, ${ccId}::uuid)`
   ;[{ id: ownProjectId }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM project WHERE code='F5-P1'`
@@ -154,23 +86,11 @@ beforeAll(async () => {
               'input', 100, ${usd}, 'tier-1', 'estimated', '2026-07-02T00:00:00Z'::timestamptz, ${'conv-' + seq})`
   }
 
-  // Our spend on our project, split across three models so the tier mix has
-  // something to band — including one the catalogue has never heard of.
   await emit(ours, ccId, ownProjectId, M_FRONTIER, 60, 1)
   await emit(ours, ccId, ownProjectId, M_CHEAP, 10, 2)
   await emit(ours, ccId, ownProjectId, M_UNKNOWN, 30, 3)
-  // Their spend on OUR project: the project's own total includes it; this
-  // centre's share must not.
   await emit(theirs, otherCcId, ownProjectId, M_FRONTIER, THEIRS, 4)
-  // Homed here, NO project — the "Not on a project" row, arm 1 (schema-legal).
   await emit(ours, ccId, null, M_FRONTIER, NO_PROJECT, 5)
-  // …and the same row's arm-3 half: a provider-reported usage day, homed at this
-  // centre by the dimension snapshot, with no project and no way to acquire one.
-  // This is the half a production ledger actually carries.
-  // An UNCONFIRMED identity binding, homed here, on our project. Every project
-  // figure in the product drops these (the `excludeProvisional` seam), so both
-  // operands on the Atlas row must be blind to it — or the part outgrows the
-  // whole.
   const shadow = await mk('mallory', ccId)
   await t.client`INSERT INTO attribution_record
       (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model,
@@ -187,9 +107,6 @@ beforeAll(async () => {
             'anthropic-analytics-api', ${regionId}::uuid, ${ccId}::uuid, ${ccId}::uuid,
             'ingest-snapshot')`
 
-  // The Business-Unit page's engine wrappers (cost-centres.ts) take their §A
-  // reads from usage_rollup_daily (usage-rollup-lane.md R5/R8): materialise
-  // it from the seeds above.
   await buildUsageRollup(t.db)
 }, 180_000)
 
@@ -203,28 +120,25 @@ const heroes = async () => {
 }
 
 describe('D30 — the money on NO project is a row, not a silent omission', () => {
-  it('the Projects hero carries a "Not on a project" row with the right money', async () => {
+  it('the Projects hero carries the money on no project as rows, with the right money', async () => {
     const { budgets } = await heroes()
     const row = budgets.rows.find((r) => r.key === NO_PROJECT_ROW_KEY)
     expect(row, 'a `p`-only clamp cannot produce this row — the second arm must exist').toBeDefined()
     expect(row!.label).toBe(NO_PROJECT_ROW_LABEL)
-    expect(row!.usd).toBeCloseTo(NO_PROJECT_TOTAL, 6)
+    expect(row!.usd).toBeCloseTo(INGEST_ONLY, 6)
+    const untagged = budgets.rows.find((r) => r.key === UNTAGGED_KEY)
+    expect(untagged, 'taggable usage on no project must not be folded into a row that says it cannot be tagged').toBeDefined()
+    expect(untagged!.label).toBe(UNTAGGED_LABEL)
+    expect(untagged!.usd).toBeCloseTo(NO_PROJECT, 6)
+    expect(row!.usd + untagged!.usd).toBeCloseTo(NO_PROJECT_TOTAL, 6)
+    expect(budgets.rows.some((r) => r.key === NOT_BROKEN_DOWN_ROW_KEY)).toBe(false)
   })
 
-  /*
-   * r6-A1 — THE ARM MUST FIRE ON A SHAPE A WRITER PRODUCES, not merely on one
-   * the schema permits. The $25 above is `attribution_record` with a CoU and no
-   * project: legal, and written by nobody. If that were the only fixture, the
-   * clamp could be dead in production and this file would still be green — which
-   * is the state it shipped in.
-   */
   it('the row carries the INGEST-ONLY arm, which is the half production writes', async () => {
     const { budgets } = await heroes()
     const row = budgets.rows.find((r) => r.key === NO_PROJECT_ROW_KEY)!
-    expect(row.usd - NO_PROJECT).toBeCloseTo(INGEST_ONLY, 6)
+    expect(row.usd).toBeCloseTo(INGEST_ONLY, 6)
 
-    // And the fixture is not asserting its own guess: the arm-3 money really is
-    // homed at this centre with a NULL project on the lane the axis reads.
     const [{ usd }] = await t.client<{ usd: string }[]>`
       SELECT COALESCE(SUM(cost_usd), 0)::text AS usd FROM v_complete_usage
       WHERE cost_owning_unit_id = ${ccId}::uuid AND project_id IS NULL
@@ -234,9 +148,6 @@ describe('D30 — the money on NO project is a row, not a silent omission', () =
   })
 
   it('the row has NO budget concept at all — "—", never "no budget set"', () => {
-    // `budgetUsd` ABSENT (not null) is what BudgetStateCell renders as
-    // not-applicable. `null` would claim a decision nobody has made about a row
-    // that could never hold one.
     return heroes().then(({ budgets }) => {
       const row = budgets.rows.find((r) => r.key === NO_PROJECT_ROW_KEY)!
       expect('budgetUsd' in row).toBe(false)
@@ -268,29 +179,16 @@ describe('D25 — the project row carries BOTH operands, and they differ', () =>
     const atlas = budgets.rows.find((r) => r.label === 'Atlas')!
     expect(atlas.scopeShareUsd).toBeCloseTo(OURS, 6)
     expect(atlas.scopeShareLabel).toBe(`this ${BU_LABEL_LOWER}`)
-    // The load-bearing inequality: an implementation that echoed the row total
-    // would pass every "the field is present" assertion and none of these.
     expect(atlas.scopeShareUsd).toBeLessThan(atlas.usd)
     expect(atlas.usd - atlas.scopeShareUsd!).toBeCloseTo(THEIRS, 6)
   })
 
-  /*
-   * r6-H1 — A PART MAY NOT EXCEED ITS WHOLE. The row's `usd` comes from the
-   * project-axis seam with `excludeProvisional: true`; the share operand used to
-   * read the lane WITHOUT that filter, so an unconfirmed identity binding was
-   * counted in the part and not in the total. The row then rendered a share
-   * LARGER than the project figure it sits beside.
-   */
   it('the share never exceeds the row — both operands drop provisional identities', async () => {
     const { budgets } = await heroes()
     const atlas = budgets.rows.find((r) => r.label === 'Atlas')!
     expect(atlas.scopeShareUsd).toBeLessThanOrEqual(atlas.usd)
-    // Concretely: the provisional dollars are absent from BOTH, not just one.
     expect(atlas.scopeShareUsd).toBeCloseTo(OURS, 6)
 
-    // The fixture is not asserting its own guess — the provisional money really
-    // is on this (centre, project) pair and really is bigger than the gap it
-    // would have opened.
     const [{ usd }] = await t.client<{ usd: string }[]>`
       SELECT COALESCE(SUM(cost_usd), 0)::text AS usd FROM v_complete_usage
       WHERE cost_owning_unit_id = ${ccId}::uuid AND project_id = ${ownProjectId}::uuid
@@ -302,8 +200,6 @@ describe('D25 — the project row carries BOTH operands, and they differ', () =>
   it('the share primitive agrees with the row, on its own', async () => {
     const share = await fetchCostCentreProjectShare(t.db, ccId, WINDOW)
     expect(share.get(ownProjectId)).toBeCloseTo(OURS, 6)
-    // And the OTHER centre sees its own $40 of the same project — the operand
-    // is a property of the (centre, project) pair, not of the project.
     const theirShare = await fetchCostCentreProjectShare(t.db, otherCcId, WINDOW)
     expect(theirShare.get(ownProjectId)).toBeCloseTo(THEIRS, 6)
   })
@@ -321,22 +217,13 @@ describe('F5 — the model-tier measure, against the SEEDED catalogue', () => {
     const bands = mix.get(ourTeammateId)
     expect(bands, 'the drill measure must produce a mix from primitives that exist').toBeDefined()
     const byBand = new Map(bands!.map((b) => [b.band, b.usd]))
-    // 60 on the project + 25 with no project, both frontier.
     expect(byBand.get('frontier')).toBeCloseTo(60 + NO_PROJECT, 6)
     expect(byBand.get('lightweight')).toBeCloseTo(10, 6)
-    // THE DISCIPLINE: an unmatched model is its OWN band, never folded into the
-    // cheapest one — folding it would understate frontier exposure by exactly
-    // the spend nobody has classified yet.
     expect(byBand.get('unclassified')).toBeCloseTo(30, 6)
     expect(byBand.get('lightweight')).not.toBeCloseTo(10 + 30, 6)
   })
 
   it('the catalogue really does classify these models — the fixture is not asserting its own guess', async () => {
-    /*
-     * Pinned against the seeded rows themselves, so "unclassified" here means
-     * "the catalogue has no pattern for it" rather than "the catalogue is
-     * empty", which would make the previous assertion pass for the wrong reason.
-     */
     const [{ n }] = [
       ...(await t.db.execute<{ n: string }>(
         sql`SELECT COUNT(*)::text AS n FROM model_catalog
@@ -357,7 +244,6 @@ describe('F5 — the model-tier measure, against the SEEDED catalogue', () => {
     const { people } = await heroes()
     const ada = people.rows.find((r) => r.label === 'ada')!
     expect(ada.tierBreakdown).toBeDefined()
-    // Hottest-to-coolest, never the order the scan returned.
     expect(ada.tierBreakdown!.map((b) => b.band)).toEqual(['frontier', 'lightweight', 'unclassified'])
     expect(ada.tierBreakdown!.map((b) => b.label)).toEqual(['Frontier', 'Economy', 'Unclassified'])
   })
@@ -367,8 +253,6 @@ describe('D23 — the visibility resolver reports WHY a centre is visible', () =
   it('carries an `owned` flag per centre, so the scope block can land on the reader’s own', async () => {
     const ccs = await fetchVisibleCostCentres(t.db, { unbounded: true })
     expect(ccs.length).toBeGreaterThanOrEqual(2)
-    // No `cou_owner` rows in this fixture and no teammate GUC set, so nothing is
-    // owned — the flag must be FALSE, never absent and never undefined.
     for (const c of ccs) expect(c.owned).toBe(false)
   })
 })

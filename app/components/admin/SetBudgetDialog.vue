@@ -1,16 +1,4 @@
 <script setup lang="ts">
-/*
- * SetBudgetDialog — create the FIRST baseline budget for an existing,
- * budget-less project (the recovery path the admin Projects list was missing:
- * its "Budget" action only ever deep-linked to an ALREADY-existing
- * allocation, so a project created without a budget — e.g. when the
- * two-step new-project flow's budget step failed — was stranded with a
- * greyed-out button and no way to add one).
- *
- * POSTs the baseline pool to /api/v1/allocations (project_id + budget +
- * effective), mirroring the new-project budget step + the shared
- * allocation validation. A11y contract matches ProjectEditDialog.
- */
 import { ref, computed, type Ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
@@ -47,8 +35,6 @@ useModalA11y({
   },
 })
 
-// Same client-side gate as the new-project budget step (server re-validates
-// via BudgetUsdSchema / EffectiveRangeSchema).
 const canSubmit = computed(() => {
   if (saving.value) return false
   if (!/^\d+(\.\d{1,2})?$/.test(budgetUsd.value)) return false
@@ -63,8 +49,6 @@ async function save() {
   saving.value = true
   error.value = null
   try {
-    // `Z` (midnight-UTC) bounds — valid in both V8's ISO parser and PG (the
-    // bare-hour `+00` form is rejected by new Date(); see allocation-validation).
     const a = await $fetch<{ id: string }>('/api/v1/allocations', {
       method: 'POST',
       body: {

@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * publish.sh --gate-only builds the public snapshot, runs the leak gate and the
- * public docs check, and stops (#520): CI runs it so a doc link into an
- * internal-only path fails the PR, not the next publish. Runs against a small
- * fixture repository holding a copy of the publish tooling. tools/publish is
- * internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'

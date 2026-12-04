@@ -1,28 +1,4 @@
-/*
- * POST /api/v1/admin/reconciliation/github/coverage-recheck — force a FRESH,
- * live coverage recompute for ONE GitHub enterprise (Workstream D, design §6/§8.4:
- * "Coverage is computed from a fresh capability probe... cached success can never
- * outlive a failed current probe").
- *
- * Body (zod): { enterpriseId }. Bypasses any in-memory cache by construction — this
- * route builds a BRAND NEW GithubAppAuth/GithubCopilotClient per call (the same
- * pattern the Verify probe uses), so a permission revoked five seconds ago is
- * reflected in this response, never shadowed by a stale prior success.
- *
- * Persists the fresh result (coverage-store.ts) so the GET route + admin UI + the
- * sweep worker's transition detection all see it immediately, and returns it directly
- * so the caller does not need a second round-trip.
- *
- * NOTE ON THE FLAT FILENAME (not github/coverage/recheck.post.ts): every sibling route
- * in this directory is a flat file (discover-orgs.post.ts, map.post.ts, ...) — a
- * `coverage/` SUBDIRECTORY would also collide with this repo's .gitignore `coverage/`
- * entry (the test-coverage-report convention), silently untracking the route AND
- * excluding it from lint. Named coverage-recheck.post.ts for both reasons.
- *
- * RBAC: requireRole(platform-admin) + assertSameOrigin. Audited (request +
- * outcome, mirroring copilot-bill-repull.post.ts).
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole } from '../../../../../auth/rbac'
@@ -39,6 +15,7 @@ import {
   persistEnterpriseCoverage,
 } from '../../../../../reconciliation/coverage-store'
 import { reconcileCoverageTransitions } from '../../../../../reconciliation/coverage-alerts'
+import { clientAddress } from '../../../../../utils/client-address'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const Body = z.object({ enterpriseId: z.string().regex(UUID_RE) })
@@ -51,11 +28,10 @@ interface Row extends Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event) => {
-  // Provider configuration is estate config (owner ruling 2026-10-08): it live-probes and persists coverage for a region-less provider_enterprise, so platform-admin is the only clamp.
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (db) => {

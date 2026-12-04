@@ -1,27 +1,4 @@
 <script setup lang="ts">
-/*
- * Project dashboard, member depth (brief §5; developer-pages W3 D27) — window
- * presets, hero tiles in the ScopeHero idiom, the daily burn stack on its own
- * trailing window, Top models through ModelSplitPanel, team contribution with
- * share bars + CSV export, untagged pressure. Same figures for PM and member
- * (project transparency). Members can ask for more budget; the project's PM (or
- * an admin in scope) also gets Manage (spec §4/§5; header actions, #477).
- *
- * ONE window (fix 1 / r1-H9): `?month=` XOR `?from&to`, owned by
- * useReportState, resolved server-side — the hero, Top models, the activity mix
- * and the team table all re-derive from it.
- *
- * ONE EXCEPTION, DRAWN AND DISCLOSED (fix sprint D28, owner R5): Daily burn
- * carries its own trailing 30/90 window again, with the same control and the
- * same (i) sentence `/usage`'s Daily spend uses. #237 retired it as "two windows
- * on one page"; two windows are only a defect when one of them is silent, and a
- * month-to-date burn chart is one column on the 1st. D27 restores the advisory
- * (telemetry-only) disclosure alongside it, as that chart's FOOTER — over the
- * window it describes, never a hero-tile sub-line.
- *
- * Prose lives behind (i) (D12); the freshness paragraph retired for the
- * CcHeaderNotes chip row fed by the payload's real operands (D14).
- */
 import { computed, nextTick, onMounted, ref, watch, watchEffect, type ComponentPublicInstance } from 'vue'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../composables/useReportState'
 import { modelDisplay } from '../../composables/useModelDisplay'
@@ -30,6 +7,7 @@ import InfoDot from '../../components/ui/InfoDot.vue'
 import { ADVISORY_INFO, advisorySentence } from '#shared/usage/advisory-copy'
 import ScopeKpiTile from '../../components/reporting/ScopeKpiTile.vue'
 import DateRangeControl from '../../components/reporting/DateRangeControl.vue'
+import { monthEnd, monthWithin, type PeriodBounds } from '../../components/reporting/period-presets'
 import CcHeaderNotes from '../../components/reporting/cost-centre/CcHeaderNotes.vue'
 import ModelSplitPanel from '../../components/reporting/ModelSplitPanel.vue'
 import ExportCsvButton from '../../components/reporting/ExportCsvButton.vue'
@@ -41,9 +19,22 @@ import ProjectChargebackView from '../../components/projects/ChargebackView.vue'
 import DrillName from '../../components/reporting/DrillName.vue'
 import ManagePanel, { type ManageTab } from '../../components/projects/ManagePanel.vue'
 import BudgetRequestCard from '../../components/projects/BudgetRequestCard.vue'
+import ProjectCloseOut from '../../components/projects/ProjectCloseOut.vue'
+import UseInRepo from '../../components/projects/UseInRepo.vue'
+import AskAboutChange from '../../components/projects/AskAboutChange.vue'
+import ProjectOutlook from '../../components/projects/ProjectOutlook.vue'
+import ProjectAgents from '../../components/projects/ProjectAgents.vue'
 import ProjectActionDrawer from '../../components/projects/ActionDrawer.vue'
+import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
+import ProjectAssignmentsCard from '../../components/projects/ProjectAssignmentsCard.vue'
+import { closeOnFillingDay } from '../../utils/spark-filling'
+import BrokenDownBar, { type BrokenDownSegment } from '../../components/usage/BrokenDownBar.vue'
+import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 import { focusTarget } from '../../composables/useModalA11y'
 import type { BudgetRequestListResponse } from '#shared/schemas/project-budget'
+import type { ProjectOutlookResponse } from '#shared/schemas/project-outlook'
+import type { TeamChange } from '#shared/schemas/project-team-change'
+import type { ProjectAgentsResponse } from '#shared/agent-cost/project-section'
 import {
   entryReportRoute,
   teammateDrillTarget,
@@ -53,7 +44,6 @@ import {
   budgetPace,
   budgetPaceKind,
   budgetPaceLabel,
-  projectedMonthEnd,
 } from '../../composables/useRagState'
 import { modelBucketKind } from '#shared/reports/model-attribution'
 import { seriesColor } from '../../composables/useChartScale'
@@ -63,7 +53,8 @@ import type {
   ReportsProjectChargebackResponse,
 } from '#shared/reports/project-chargeback'
 import { PROJECT_LENS_COPY, type SpendLens } from '#shared/usage/lens'
-import { formatMonthWords } from '#shared/format/month-words'
+import { assignmentWho, peopleCount } from '#shared/usage/assignment-label'
+import { SMALL_GROUP_MIN } from '#shared/schemas/usage-assignment'
 import type {
   ActivitySlice,
   MemberContribution,
@@ -86,12 +77,9 @@ interface ProjectResp {
     role: 'manager' | 'member'
     access: 'member' | 'cou-owner' | 'admin'
     budget_allocation_id: string | null
-    /** The latest top-up in effect when the budget is top-ups only (no baseline), else null (#513). */
     budget_topup_allocation_id: string | null
-    /** The project's current PM, or an admin in scope: shows Manage. */
     can_manage: boolean
   }
-  /** The resolved page window every figure shares (D16). */
   window: {
     from: string
     to: string
@@ -103,30 +91,35 @@ interface ProjectResp {
   budget: {
     window_cost_usd: string
     allocation_usd: string
+    dollars_incomplete?: string
+    agent_incomplete?: boolean
+    agent_cost_usd?: string
   }
+  // why(invariant): present only when the agent run cost source is on and the project has linked agents.
+  agent?: {
+    cost_usd: string
+    daily: { day: string; cost_usd: string }[]
+    still_filling: string[]
+    filling_estimate_usd: string
+  }
+  m365_sessions?: Array<{
+    day: string
+    credits: number
+    usd: number | null
+    firstAt: string | null
+    lastAt: string | null
+    activity: string | null
+  }>
   velocity: VelocityState
   series_by_model: ModelDaySpend[]
-  /** The burn card's OWN trailing window (D28) + its advisory disclosure (D27). */
   burn: {
     window_days: number
     from: string
-    /** The SETTLED edge of the trailing window — server-resolved, not inferred. */
     settled_to: string
-    /** The still-filling day beyond it (`clock.today` at the cut instant). */
     to: string
     series_by_model: ModelDaySpend[]
-    /**
-     * NULL, not "0.00", when the aggregate holds no row for this scope and
-     * window. An un-materialised rollup is not a measured zero.
-     */
     advisory_cost_usd: string | null
-    /**
-     * Days in this window that carry project spend in the LEDGER but no row in
-     * the advisory rollup — days the rollup provably has not covered. `> 0` ⇒
-     * the figure is NOT a window total and must not be presented as one.
-     */
     advisory_uncovered_days: number
-    /** What the advisory figure sums OVER — a DIFFERENT population to the chart. */
     advisory_basis: string
   }
   mix: {
@@ -138,6 +131,8 @@ interface ProjectResp {
     assigned_members: number
     deltas: {
       basis: string
+      compare_days?: number | null
+      pace_days?: number | null
       empty_reason: string | null
       spend_pct: number | null
       burn_pct: number | null
@@ -148,12 +143,31 @@ interface ProjectResp {
   lane_coverage: {
     otel_usd: string
     reconciled_usd: string
-    provisional_withheld_usd: string
-    // MEMBER-wide, NOT this project's share — see the bucket copy below.
+    assigned_usd: string
+    assigned_people: number
     member_ingest_only_usd: string
     member_ingest_only_tools: string[]
   }
-  team: { members: MemberContribution[]; member_count: number; concentration_top2_share: number | null }
+  team: {
+    members: MemberContribution[]
+    member_count: number
+    change?: TeamChange
+    concentration_top2_share: number | null
+    assigned: {
+      assignment_id: string
+      units: string[]
+      named_count: number
+      covered_count: number
+      from_day: string
+      to_day: string | null
+      people: number
+      cost_usd: string | null
+    }[]
+    assigned_other?: { assignments: number; cost_usd: string } | null
+    assigned_usd: string
+    assigned_people: number
+    assigned_freshness?: AssignedFreshness | null
+  }
   untagged_pressure: { conversations: number; cost_usd: string; tokens: number }
   page_freshness: { aggregate_minutes_ago: number | null }
   providerStates: ProviderState[]
@@ -161,13 +175,11 @@ interface ProjectResp {
   lane?: 'usage'
 }
 
-/** Chargeback lane: the identity blocks plus the bill split; no §A blocks. */
 type ProjectChargebackResp = MeProjectChargebackResponse
 
 const route = useRoute()
 const code = computed(() => String(route.params.code ?? ''))
 
-// `?lane=` is the request; every figure renders the lane the server echoed.
 const lane = usePersonalLens()
 const PROJECT_LENS_CAPTIONS: Record<SpendLens, string> = {
   usage: PROJECT_LENS_COPY.usage.caption,
@@ -177,26 +189,14 @@ const PROJECT_LENS_CAPTIONS: Record<SpendLens, string> = {
 const { session, ensure } = useSession()
 await ensure()
 
-// The window rides the report vocabulary (D16): month XOR from/to, owned by
-// useReportState — the SAME state DateRangeControl self-wires to.
 //
-// W4: the WINDOW keys only. A preset click must not stamp the reporting
-// shell's `?scope=` onto a project URL (see WINDOW_STATE_KEYS).
 provideReportStateKeys(WINDOW_STATE_KEYS)
 const rs = useReportState()
-/*
- * The Daily-burn card's OWN trailing window (D28) — component state, NOT a URL
- * key: it is a card-local lens, exactly as `/usage`'s Daily spend keeps its own
- * `windowDays`. Sharing `useReportState` would make it a page window, which is
- * the thing that must not happen.
- */
 const burnWindowDays = ref<30 | 90>(30)
 const windowQuery = computed(() => ({
   month: rs.month.value ?? undefined,
   from: rs.from.value ?? undefined,
   to: rs.to.value ?? undefined,
-  // `?window=30|90` — the documented parameter (shared/schemas/usage.ts), and it
-  // governs the burn block ALONE. Every other figure follows month XOR from/to.
   window: burnWindowDays.value,
   lane: lane.value,
 }))
@@ -205,7 +205,6 @@ const { data: payload, error, pending, refresh: refreshProject } = await useFetc
   () => `/api/v1/me/projects/${encodeURIComponent(code.value)}`,
   { query: windowQuery, lazy: true },
 )
-/** The usage-lane payload; null under chargeback, where the §A blocks are absent. */
 const data = computed<ProjectResp | null>(() =>
   payload.value && payload.value.lane !== 'chargeback' ? payload.value : null,
 )
@@ -213,13 +212,6 @@ const cbData = computed<ProjectChargebackResp | null>(() =>
   payload.value?.lane === 'chargeback' ? payload.value : null,
 )
 
-/*
- * Budget requests (spec §5): the member's own, and the pending queue when the
- * viewer may decide. Fetched only once the project payload says the viewer is a
- * member or a manager of it.
- */
-// Read off either lens's payload: both carry `viewer` and `project`, and the
-// Manage button must not disappear when the chargeback lens is selected.
 const budgetRequestsEligible = computed(
   () => !!payload.value && (payload.value.viewer.access === 'member' || payload.value.viewer.can_manage === true),
 )
@@ -244,30 +236,49 @@ const myBudgetRequests = computed(() =>
 const pendingBudgetRequests = computed(() =>
   Array.isArray(budgetRequests.value?.pending) ? budgetRequests.value.pending : [],
 )
-/*
- * Loading, failed and empty are three different things: an empty list must
- * never stand in for one that did not load, or "No requests waiting" is a lie.
- */
 const budgetRequestsState = computed<'loading' | 'error' | 'ready'>(() =>
   budgetRequestsError.value ? 'error' : budgetRequests.value == null ? 'loading' : 'ready',
 )
 function retryBudgetRequests() {
   void refreshBudgetRequests?.()
 }
+const outlookQuery = computed(() => ({
+  month: rs.month.value ?? undefined,
+  from: rs.from.value ?? undefined,
+  to: rs.to.value ?? undefined,
+}))
+const {
+  data: outlook,
+  error: outlookError,
+  refresh: refreshOutlook,
+} = await useFetch<ProjectOutlookResponse>(
+  () =>
+    data.value
+      ? `/api/v1/me/projects/${encodeURIComponent(code.value)}/outlook`
+      : `/api/v1/reports/project/${encodeURIComponent(code.value)}/outlook`,
+  { query: outlookQuery, lazy: true, immediate: false, watch: false },
+)
+const outlookState = computed<'loading' | 'error' | 'ready'>(() =>
+  outlookError.value ? 'error' : typeof outlook.value?.sentence === 'string' ? 'ready' : 'loading',
+)
+// why(invariant): the agent section is fetched only when the outlook says agents are linked, so an install without the source, or a project without agents, never asks.
+const hasAgents = computed(() => (outlook.value?.agents_linked ?? 0) > 0)
+const { data: agentSection, refresh: refreshAgents } = await useFetch<ProjectAgentsResponse>(
+  () =>
+    data.value
+      ? `/api/v1/me/projects/${encodeURIComponent(code.value)}/agents`
+      : `/api/v1/reports/project/${encodeURIComponent(code.value)}/agents`,
+  { lazy: true, immediate: false, watch: false },
+)
+watch(hasAgents, (on) => { if (on) void refreshAgents() }, { immediate: true })
 async function onManaged() {
-  await Promise.all([refreshProject?.(), refreshBudgetRequests?.()])
+  // why(invariant): a budget change moves the monthly budget line in the agents section too, so it is read again whenever agents are linked.
+  forgetCloseOut()
+  await Promise.all([refreshProject?.(), refreshBudgetRequests?.(), refreshOutlook?.(), hasAgents.value ? refreshAgents() : undefined, closeOutRef.value?.refresh()])
 }
 
-/*
- * Header actions (#477, docs/design/ideas/project-page-actions/SPEC.md): Manage
- * for a viewer who may manage the project (its managers, admins in scope),
- * Request more budget for a member who may not. Both show under either lens:
- * a budget is not a reporting lens. Hiding the member button from a manager is
- * a display rule only; the server still decides every request.
- */
 const canManage = computed(() => payload.value?.viewer.can_manage === true)
 const canRequestBudget = computed(() => payload.value?.viewer.access === 'member' && !canManage.value)
-/** Requests waiting on a manager. No count while the list is loading or failed to load. */
 const waitingForManager = computed(() =>
   budgetRequestsState.value === 'ready' ? pendingBudgetRequests.value.length : 0,
 )
@@ -291,18 +302,7 @@ function openManage(tab?: ManageTab) {
   manageOpen.value = true
 }
 
-/*
- * `#manage` (the inbox's budget request link) opens Manage on Budget requests,
- * once the payload says the viewer may manage. Anyone else gets the page with
- * no drawer. The hash is dropped on close, so the inbox link opens it again and
- * a reload does not.
- */
 const router = useRouter()
-/*
- * The browser's own hash, read once mounted (#514). The server never sees a
- * hash, so on a full page load the route this page rendered with can lack it;
- * the location is the one place it is sure to be.
- */
 const locationHash = ref('')
 onMounted(() => {
   locationHash.value = window.location.hash
@@ -311,7 +311,6 @@ const wantsManage = computed(() => route.hash === '#manage' || locationHash.valu
 watch(
   () => [wantsManage.value, canManage.value, manageBtn.value] as const,
   ([wants, can, btn]) => {
-    // Wait for the button itself: the drawer returns focus to whatever had it at open.
     if (!wants || !can || !btn || manageOpen.value) return
     focusTarget(btn)?.focus()
     openManage('requests')
@@ -326,12 +325,6 @@ function closeManage() {
     history.replaceState(history.state, '', window.location.pathname + window.location.search)
   }
 }
-/*
- * A drawer whose viewer lost the right to it (a PM who just made themselves a
- * member, say) closes, rather than staying open-but-hidden and reappearing
- * later. Its button went with it, so focus goes to the button the viewer has
- * now, or the page itself, not to <body>.
- */
 const dashboardEl = ref<HTMLElement | null>(null)
 async function refocusAfterLostAction() {
   await nextTick()
@@ -352,20 +345,7 @@ watch(canRequestBudget, (can) => {
 
 const notFound = computed(() => (error.value as { statusCode?: number } | null)?.statusCode === 404)
 
-/*
- * ── THE SECOND DEPTH (developer pages build D37) ────────────────────────────
- *
- * Member depth is the fetch above and is UNCHANGED, 404 posture included: a
- * non-member is indistinguishable from a missing project, and `me/*` stays the
- * one namespace with no grants model in it.
- *
- * When that 404s, a caller who holds a REPORTS grant gets the reports-depth
- * payload from a parallel endpoint inside the policy boundary. No probing
- * oracle is added: the second fetch only happens for a caller whose
- * `/reports/meta` already says they hold the grant, and its own 403 is
- * scope-shaped, not membership-shaped. A caller with neither sees today's 404
- * empty state, byte-identical to a nonexistent code.
- */
+// why(security): the reports-depth fetch runs only for a caller whose /reports/meta holds the grant; a non-member without one still sees a 404
 const drillGrants = useDrillGrants()
 const reportsDepthEligible = computed(
   () =>
@@ -385,7 +365,13 @@ interface ProjectReportsResp {
     days_elapsed: number
     days_in_window: number
   }
-  budget: { window_cost_usd: string; allocation_usd: string; burn_per_day_usd: string }
+  budget: {
+    window_cost_usd: string
+    allocation_usd: string
+    burn_per_day_usd: string | null
+    dollars_incomplete?: string
+    agent_cost_usd?: string
+  }
   mix: { by_model: ProjectModelRow[] }
   contribution: {
     named: {
@@ -393,10 +379,22 @@ interface ProjectReportsResp {
       display_name: string
       cost_usd: string
       is_active: boolean
-      /** SERVER-resolved for the carried `?src=` frame (r3-M4). Absent ⇒ plain text. */
       can_drill?: boolean
     }[]
     remainder: { members: number; label: string; cost_usd: string }
+    assigned: {
+      assignment_id: string
+      units: string[]
+      named_count: number
+      covered_count: number
+      from_day: string
+      to_day: string | null
+      people: number
+      cost_usd: string | null
+    }[]
+    assigned_usd: string
+    assigned_people: number
+    assigned_freshness?: AssignedFreshness | null
     rows_total_usd: string
   }
   meta: { providerStates: ProviderState[]; coverage: ReportCoverageMeta | null }
@@ -441,29 +439,25 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => (data.value || reportsDepthEligible.value ? `${code.value}|${data.value ? 'member' : 'reports'}|${rs.month.value ?? ''}|${rs.from.value ?? ''}|${rs.to.value ?? ''}` : null),
+  (c) => {
+    // why(invariant): the outlook is read in the browser only. The server render never waits for it, so a server read could land in the payload after the HTML drew its loading line (an ended project's close-out read held the render long enough) and hydration then mismatched.
+    if (c && import.meta.client) refreshOutlook?.()
+  },
+  { immediate: true },
+)
 
 const reportsFrame = computed(() => ({
   src: rs.src.value,
   month: rs.month.value,
   from: rs.from.value,
   to: rs.to.value,
-  // The server's day names the default window when the URL carries none
-  // (drill-contract.ts frameWindow); declared below with the page's clock.
   today: todayIso.value,
 }))
 const reportsBackRoute = computed(() => entryReportRoute(reportsFrame.value))
 
-/**
- * A named contributor row is a link BY GRANT — the same rule, the same module.
- *
- * `hasInScopeWindowRow` is the SERVER's answer, never this page's assumption
- * (r3-M4). Naming here is decided by the viewer's whole PEOPLE scope; the link
- * carries ONE `?src=` frame. A contributor named through a different owned cost
- * centre than the carried frame has no row in that frame, so the destination
- * 403s — the dead button the drill contract forbids. `can_drill` absent (an
- * older payload) is treated as FALSE: plain text is always safe, a dead link
- * never is.
- */
+// why(security): a contributor is a link only when the server says can_drill; absent counts as false
 function contributorTarget(row: { teammate_id: string; is_active: boolean; can_drill?: boolean }) {
   return teammateDrillTarget(
     drillGrants.value,
@@ -471,15 +465,6 @@ function contributorTarget(row: { teammate_id: string; is_active: boolean; can_d
       id: row.teammate_id,
       isActive: row.is_active,
       hasInScopeWindowRow: row.can_drill === true,
-      /*
-       * A LITERAL, and the one place that is a fact rather than an assumption:
-       * `fetchProjectContribution` REFUSES TO NAME an unconfirmed identity at
-       * all (project-depth.ts — it folds into the aggregate remainder), so no
-       * row can reach `contribution.named` provisional. The `can_drill` above
-       * already carries the SERVER's whole admission decision for this frame,
-       * provisional conjunct included; this restates the same fact so the call
-       * cannot be read as relying on a default.
-       */
       isProvisional: false,
     },
     reportsFrame.value,
@@ -489,7 +474,6 @@ function contributorTarget(row: { teammate_id: string; is_active: boolean; can_d
 const reportsMixTotalUsd = computed(() =>
   (reportsData.value?.mix.by_model ?? []).reduce((a, m) => a + Number(m.cost_usd), 0),
 )
-/** The SAME reason-typed panel rows the member depth builds — one shape, one panel. */
 const reportsPanelRows = computed<DriverRow[] | null>(() => {
   if (!reportsData.value) return null
   return reportsData.value.mix.by_model.map((m) => ({
@@ -501,11 +485,15 @@ const reportsPanelRows = computed<DriverRow[] | null>(() => {
     ...(m.gap_reason ? { gap_reason: m.gap_reason as DriverRow['gap_reason'] } : {}),
   }))
 })
-/** Bar scale for the contribution rows: the largest row, remainder included. */
 const reportsBarMax = computed(() => {
   const c = reportsData.value?.contribution
   if (!c) return 0
-  return Math.max(0, ...c.named.map((r) => Number(r.cost_usd)), Number(c.remainder.cost_usd))
+  return Math.max(
+    0,
+    ...c.named.map((r) => Number(r.cost_usd)),
+    Number(c.remainder.cost_usd),
+    Number(c.assigned_usd),
+  )
 })
 function reportsBarWidth(usd: number): string {
   return reportsBarMax.value > 0 ? `${Math.min(100, (usd / reportsBarMax.value) * 100).toFixed(1)}%` : '0%'
@@ -519,6 +507,7 @@ const reportsWindowWord = computed(() => {
 const reportsPace = computed(() => {
   const d = reportsData.value
   if (!d?.window.is_month) return null
+  if (d.budget.dollars_incomplete) return null
   return budgetPace(
     Number(d.budget.window_cost_usd),
     Number(d.budget.allocation_usd),
@@ -527,22 +516,69 @@ const reportsPace = computed(() => {
   )
 })
 
-// ── The window, in words ────────────────────────────────────────────────────
-/*
- * `todayIso` was `new Date().toISOString().slice(0,10)` — a BROWSER clock
- * deciding whether this page says "this month" or "in this window", and marking
- * the partial bar on the burn chart. For ~10 hours a day in APAC the browser's
- * day and the server's UTC day are different days, so the page could print "in
- * this window" over the current month (clock-rot-audit.md §B, HIGH). It now
- * reads the server's clock (F1/D3). Null until it lands — see useServerClock.
- */
 const { clock: serverClock } = useServerClock()
 
-// The printed header (#583): this page is its own report, so it states its own
-// facts from the payload the screen is showing, under whichever lens.
+// why(invariant): on an ended project the close-out is the page; the month view (current-month untagged pressure, forecast, team change) sits behind one control, closed by default, so no figure for a period after the end shows unless the reader asks (issue 986).
+const showMonth = ref(false)
+const closeOutWindow = ref<{ from: string; to: string; lastSpendDay: string | null } | null>(null)
+const closeOutFailed = ref(false)
+const closeOutRef = ref<{ refresh: () => Promise<void> } | null>(null)
+// why(invariant): a change through Manage, or the project reopening, can move its start, end and last spend, so the bounds wait for a fresh close-out rather than reuse the last one.
+function forgetCloseOut() {
+  closeOutWindow.value = null
+  closeOutFailed.value = false
+}
+watch(() => payload.value?.project.ended === true, (ended) => { if (!ended) forgetCloseOut() })
+// why(invariant): the project's dates are the close-out's start and the recorded end; until the close-out has said where the project starts there are no bounds, so no month is picked or shown.
+const endedBounds = computed<PeriodBounds | null>(() => {
+  const end = payload.value?.project.ended ? payload.value.project.end_date : null
+  const start = closeOutWindow.value?.from
+  return end && start ? { from: start, to: end.slice(0, 10) } : null
+})
+const noDaysInside = computed(() => !!endedBounds.value?.from && endedBounds.value.from > endedBounds.value.to)
+const usableBounds = computed(() => (noDaysInside.value ? null : endedBounds.value))
+const insideBounds = (w: { from: string; to: string } | null | undefined, b: PeriodBounds) =>
+  !!w && w.to <= b.to && (!b.from || w.from >= b.from)
+// why(invariant): the figures shown are the payload's, so the month view waits until the payload's own window lies inside the project's dates; until the bounded read lands, the current month's figures (days after the end) never show.
+const monthViewShown = computed(() => {
+  const p = payload.value
+  if (!p?.project.ended) return true
+  const b = usableBounds.value
+  return showMonth.value && !!b && insideBounds(p.window, b)
+})
+const monthViewWaitLine = computed(() =>
+  closeOutFailed.value && !closeOutWindow.value
+    ? "The month view needs the project's dates from the close-out above, which did not load."
+    : noDaysInside.value
+      ? 'The project has no days inside its dates, so there is no month to show.'
+      : 'Loading the month…',
+)
+const askedWindow = computed(() =>
+  rs.from.value && rs.to.value
+    ? { from: rs.from.value, to: rs.to.value }
+    : rs.month.value
+      ? { from: `${rs.month.value}-01`, to: monthEnd(rs.month.value) }
+      : null,
+)
+// why(invariant): a period asked for is kept while it lies inside the project's dates and clipped to them where it overlaps; only with none asked, or one wholly outside, does the view fall back to the last month with spend.
+function holdToBounds() {
+  const b = usableBounds.value
+  const asked = askedWindow.value
+  if (!showMonth.value || !b || insideBounds(asked, b)) return
+  const overlaps = !!asked && asked.from <= b.to && (!b.from || asked.to >= b.from)
+  if (overlaps) {
+    return rs.patch({ month: null, from: b.from && asked!.from < b.from ? b.from : asked!.from, to: asked!.to > b.to ? b.to : asked!.to })
+  }
+  const spend = closeOutWindow.value?.lastSpendDay
+  rs.patch(monthWithin((spend && spend <= b.to ? spend : b.to).slice(0, 7), b))
+}
+function toggleMonthView() {
+  showMonth.value = !showMonth.value
+  holdToBounds()
+}
+watch([askedWindow, usableBounds], () => holdToBounds())
 const printFacts = providePrintFacts()
 watchEffect(() => {
-  // A reports-grant reader (not a member) gets the reports-depth payload.
   const rp = reportsPayload.value
   if (!payload.value && rp) {
     const rscope = `Project ${rp.project.code}${rp.project.display_name ? `, ${rp.project.display_name}` : ''}`
@@ -573,6 +609,12 @@ watchEffect(() => {
     return
   }
   const scope = `Project ${p.project.code}${p.project.display_name ? `, ${p.project.display_name}` : ''}`
+  if (!monthViewShown.value) {
+    // why(invariant): the printed close-out carries the project's own dates and no other range (issue 986).
+    const w = closeOutWindow.value
+    printFacts.value = w ? { scope, from: w.from, to: w.to, lens: 'usage', settling: [] } : null
+    return
+  }
   if (cbData.value) {
     const cb = cbData.value
     printFacts.value = {
@@ -613,68 +655,33 @@ const windowNoun = computed(() => {
   if (w.is_month && w.month === t.slice(0, 7)) return 'this month'
   return 'in this window'
 })
-const monthEndLabel = computed(() => {
-  const w = data.value?.window
-  if (!w) return 'month end'
-  return formatMonthWords('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }, new Date(Date.parse(`${w.to}T00:00:00Z`)))
-})
-
-// ── ONE pace vocabulary (D15/fix 4), re-derived from the page window ────────
 const spendUsd = computed(() => Number(data.value?.budget.window_cost_usd ?? 0))
 const allocationUsd = computed(() => Number(data.value?.budget.allocation_usd ?? 0))
+// why(invariant): agent days still filling count in the pace badge at the outlook's own estimate (the agents' delivered pace), so a filling day is valued as the outlook values it, never as zero; the KPI figure itself stays the actual spend.
+const fillingEstimateUsd = computed(() => Number(data.value?.agent?.filling_estimate_usd ?? 0))
 const pace = computed(() => {
   const w = data.value?.window
-  if (!w?.is_month) return null // budgets are monthly — no pace over a range
-  return budgetPace(spendUsd.value, allocationUsd.value, w.days_elapsed, w.days_in_window)
+  if (!w?.is_month) return null
+  if (data.value?.budget.dollars_incomplete) return null
+  return budgetPace(spendUsd.value + fillingEstimateUsd.value, allocationUsd.value, w.days_elapsed, w.days_in_window)
 })
-// The on-pace line is a FORECAST: nothing below the day floor, nothing once
-// the window is complete (a "projection" equal to the actual projects nothing).
-const projectedUsd = computed(() => {
-  const w = data.value?.window
-  if (!w?.is_month || !(allocationUsd.value > 0)) return null
-  if (w.days_elapsed >= w.days_in_window) return null
-  return projectedMonthEnd(spendUsd.value, w.days_elapsed, w.days_in_window)
-})
+// why(invariant): an agent run cost gap makes the total a lower bound, so no budget percentage or pace is stated from it; the Microsoft note alone leaves them as they were.
+const agentGap = computed(() => !!data.value?.budget.agent_incomplete)
 const usedPct = computed(() =>
-  allocationUsd.value > 0 ? Math.round((spendUsd.value / allocationUsd.value) * 100) : null,
+  allocationUsd.value > 0 && !agentGap.value ? Math.round((spendUsd.value / allocationUsd.value) * 100) : null,
 )
 const leadSub = computed(() => {
   const w = data.value?.window
   if (!w) return undefined
   if (!(allocationUsd.value > 0)) return 'no budget set'
   if (!w.is_month) return `of ${fmtUsd(allocationUsd.value)} a month. Pace is shown for whole months only.`
+  if (agentGap.value) return `of ${fmtUsd(allocationUsd.value)}. The total is incomplete, so no budget status is shown.`
   return `${usedPct.value}% of ${fmtUsd(allocationUsd.value)}`
 })
 
-// ── Hero tile operands ──────────────────────────────────────────────────────
 const elapsedDays = computed(() => Math.max(1, data.value?.window.days_elapsed ?? 1))
 const burnPerDay = computed(() => spendUsd.value / elapsedDays.value)
 
-/*
- * Per-day totals (Σ over models) behind the hero sparkline, from the SAME rows
- * the burn stack draws.
- *
- * ZERO-FILLED TO THE SETTLED EDGE, NOT TO `days_elapsed` (F1, external review).
- * `days_elapsed` counts days BEGUN, so it included today — a day the server has
- * not finished measuring — and `?? 0` then fabricated a measured zero for it.
- * Drawn, that is the morning dip: a line falling to the baseline every UTC
- * morning on a project that is spending normally. NULL is not 0.
- *
- * A settled day with no rows is a real zero and is still filled. Today is
- * admitted only when it CARRIES a row, and the flag says so, so the hollow
- * "still accruing" endpoint is never put on a finished day. A PAST month clamps
- * to its own `to` and is therefore complete, with a solid endpoint.
- *
- * THE EDGE COMES FROM THIS PAYLOAD, NOT FROM `/clock` (external review r2). The
- * burn chart below was moved onto `burn.settled_to`/`burn.to` for exactly this
- * reason and this computed was left reading `useServerClock` — a SECOND request
- * with its own instant. Two round trips straddling a UTC midnight resolve two
- * different days, and the spark would then admit (or drop) a day relative to a
- * `series_by_model` cut under the other one. `burn.settled_to` IS
- * `clock.settledThrough` and `burn.to` IS `clock.today`, both taken at the
- * instant this payload's series were cut — the same operands, from the response
- * they describe.
- */
 const dailyTotals = computed<{ data: number[]; partial: boolean }>(() => {
   const w = data.value?.window
   const burn = data.value?.burn
@@ -683,8 +690,9 @@ const dailyTotals = computed<{ data: number[]; partial: boolean }>(() => {
   for (const r of data.value?.series_by_model ?? []) {
     byDay.set(r.day, (byDay.get(r.day) ?? 0) + Number(r.cost_usd))
   }
+  // why(invariant): the agents' run cost joins the daily totals here, not the per-model rows, so an agent-only project draws its real line and the model charts stay people's usage.
+  for (const r of data.value?.agent?.daily ?? []) byDay.set(r.day, (byDay.get(r.day) ?? 0) + Number(r.cost_usd))
   const start = Date.parse(`${w.from}T00:00:00Z`)
-  // The window's own right edge, or the settled edge — whichever comes first.
   const edge = burn.settled_to < w.to ? burn.settled_to : w.to
   const settledCount = Math.min(
     w.days_elapsed,
@@ -694,21 +702,18 @@ const dailyTotals = computed<{ data: number[]; partial: boolean }>(() => {
     const day = new Date(start + i * 86_400_000).toISOString().slice(0, 10)
     return byDay.get(day) ?? 0
   })
+  // why(invariant): a still-filling agent day is drawn partial and never as a dip: the line stops at the last full day and the first filling day closes it as the one partial point.
+  const closed = closeOnFillingDay(series, w.from, data.value?.agent?.still_filling ?? [], edge, byDay)
+  if (closed) return closed
   const todayUsd = burn.to > edge && burn.to <= w.to ? byDay.get(burn.to) : undefined
   if (todayUsd === undefined) return { data: series, partial: false }
   return { data: [...series, todayUsd], partial: true }
 })
 
-/*
- * The spark's frame is the WHOLE month (F2/D7): `dailyTotals` is the elapsed
- * days as a line, and the rest of the month draws as baseline dots. The span is
- * the SERVER's window echo — a custom range has no month ahead, so no dots.
- */
 const sparkSpan = computed(() =>
   data.value?.window.is_month ? data.value.window.days_in_window : undefined,
 )
 
-/** A tile's delta legs from a % operand (money keeps percentage). */
 function moneyDelta(pct: number | null | undefined) {
   const reason = data.value?.hero.deltas.empty_reason
   if (pct == null) {
@@ -721,24 +726,25 @@ function moneyDelta(pct: number | null | undefined) {
   }
 }
 const spendDelta = computed(() => moneyDelta(data.value?.hero.deltas.spend_pct))
-/*
- * BURN/DAY CARRIES NO DELTA, AND SAYS WHY (F2/D11).
- *
- * Burn/day is spend ÷ elapsed days, and the month-on-month divides by the same
- * day count on both sides, so `burn_pct` is `spend_pct` to four decimal places —
- * the tile above already carries it. Two tiles showing "↑ 563%" is how a reader
- * learns to stop reading the second one.
- *
- * The prototype drew a DIFFERENT 6% here, which implies the other base the snag
- * offered: this month's burn/day against last month's WHOLE-month burn/day. The
- * payload carries no such operand — `hero.deltas.burn_pct` is same-elapsed on
- * both sides — so the honest tile withholds and names the reason, which fix 2
- * explicitly permits ("a named reason when the delta is withheld"). Taking the
- * other base is a server change, not a presentation one, and this slice is a fix.
- */
+// why(invariant): the spend, member and untagged tiles and the team table compare the first N settled UTC days of each month and say so.
+function settledDaysWords(n: number | null | undefined): string | null {
+  return n ? `first ${n} settled ${n === 1 ? 'day' : 'days'} of each month` : null
+}
+const deltaBasis = computed(() => {
+  const d = data.value?.hero.deltas
+  if (!d) return undefined
+  const days = settledDaysWords(d.compare_days)
+  return days ? `${d.basis}, ${days}` : d.basis
+})
 const BURN_DELTA_WITHHELD = 'Changes by the same amount as spend, because both periods have the same number of days.'
+// why(invariant): only when no settled day exists do active people and untagged spend compare the month to date with the first N days of last month (the pace window); otherwise they share the spend tile's settled-day basis.
+const paceBasis = computed(() => {
+  const d = data.value?.hero.deltas
+  if (!d) return undefined
+  const n = d.pace_days
+  return n ? `${d.basis}: month to date against its first ${n} ${n === 1 ? 'day' : 'days'}` : deltaBasis.value
+})
 const untaggedDelta = computed(() => moneyDelta(data.value?.hero.deltas.untagged_pct))
-// A COUNT delta is absolute ("↑2", not "↑13% of a headcount").
 const membersDelta = computed(() => {
   const d = data.value?.hero.deltas.active_members_abs
   const reason = data.value?.hero.deltas.empty_reason
@@ -747,42 +753,7 @@ const membersDelta = computed(() => {
   return { label: String(Math.abs(d)), trend: d > 0 ? ('up' as const) : ('down' as const), empty: undefined }
 })
 
-/*
- * ── Daily burn: the card's OWN trailing window (D28, restored) ───────────────
- *
- * #237 folded this chart onto the page window. The owner restored the 30/90
- * toggle (R5) because a month-to-date burn chart is ONE COLUMN on the 1st, and
- * because a trailing window reaching back into the previous month is the only
- * thing on this page that still reads then.
- *
- * The second window is legitimate because it is DISCLOSED: the same segmented
- * control and the same (i) sentence as `/usage`'s Daily spend, verbatim. Nothing
- * else on this page moves — the hero, Top models and the team table all
- * decompose the page window.
- *
- * The AXIS is the same idiom the prototype and `/usage` both draw: N settled
- * days ending at the settled edge, with the still-filling day beyond it, faded.
- * Both marks are re-derived from THIS payload's own `burn.to` (see below), so
- * the footer's window and the chart's window cannot diverge.
- */
-/*
- * A PREFERRED ORDER, NOT THE KEY SET (external review). This is the PAGE-window
- * model mix; the series below is the burn card's own TRAILING window. A model
- * that ran inside the trailing window but not inside the page window is absent
- * here — which used to mean `StackedBars` dropped its spend without a mark.
- * `StackedBars` now appends any unnamed key it is given, so this list ranks the
- * bands and can no longer decide which money exists.
- */
 const modelKeyOrder = computed(() => data.value?.mix.by_model.map((m) => m.label) ?? [])
-/*
- * The stack's reason-typed keys (F2/D13). `completeProjectModelSeries` folds on
- * `modelDriverLabel`, so a NULL-model row lands under its REASON's label —
- * "Copilot day-grain money" — beside real model names. It is money the provider
- * reports with no model, not a model, so it keeps its band in the bars and
- * leaves the model legend for the coverage footer. `modelBucketKind` is the same
- * classifier ModelSplitPanel splits on, so the two cards cannot disagree about
- * what is a model.
- */
 const burnRemainderKeys = computed(() =>
   (data.value?.mix.by_model ?? [])
     .filter((m) => modelBucketKind(m.key) !== 'model')
@@ -795,53 +766,10 @@ const stackedRows = computed(() =>
     value: Number(r.cost_usd),
   })),
 )
-/*
- * THE AXIS COMES FROM THE SERIES' OWN PAYLOAD, NOT FROM `/clock` (external
- * review). The comment above claimed "the server resolved those same bounds
- * (`burn.from` … `burn.to`), so the footer's window and the chart's window
- * cannot diverge" — while the code read neither, taking the edge from
- * `useServerClock`, a SECOND request with its own instant. Two round trips
- * straddling a UTC midnight resolve two different days, and the axis then labels
- * a window one day off the series drawn on it, silently.
- *
- * `burn.to` IS `clock.today` at the instant the series was cut, and
- * `settledThrough` is `today − 1` BY CONSTRUCTION (`resolveServerClock`), so
- * both marks below are exact re-derivations of the server's own bounds:
- * `[burn.to − window_days, burn.to − 1]` settled, `burn.to` partial. The
- * server's `burn.from` is that same left edge, which is the invariant
- * `project-restorations.test.ts` pins.
- */
 const burnBlock = computed(() => data.value?.burn ?? null)
-/**
- * The axis edge: the last SETTLED day (F1/D2). Never `today` — today is filling.
- * `settled_to` is the SERVER's own operand for it, so the client no longer
- * derives the edge at all: not from `/clock`, not by stepping back from `to`.
- */
 const stackEndDay = computed<string | null>(() => burnBlock.value?.settled_to ?? null)
 const stackWindowDays = computed(() => burnBlock.value?.window_days ?? burnWindowDays.value)
-// Today is drawn faded while it is still accruing (prototype :691) — beyond the
-// settled edge, and only when the series actually carries it (StackedBars owns
-// that admission, so an empty partial day is silence rather than a zero bar).
 const partialDay = computed<string | null>(() => burnBlock.value?.to ?? null)
-/*
- * D27 — advisory (telemetry-only) spend, over THIS CARD'S window.
- *
- * It returns as a chart footer, the register `/usage` already uses for it, not
- * as a hero-tile sub-line: on a tile it would be a sentence about a trailing
- * period sitting under a month-windowed figure, with nothing saying which of the
- * two it means. A measured zero renders NOTHING — "$0.00 is advisory" is a
- * sentence nobody needs.
- */
-/*
- * NULL AND ZERO ARE DIFFERENT ANSWERS, and the footer now says which (r6).
- *
- * `advisory_cost_usd` is `null` when the aggregate holds no row for this scope
- * and window — an un-materialised or lagging rollup, not a measurement of zero.
- * This read was `Number(… ?? 0)`, which flattened the two into one silent "draw
- * nothing", so an outage looked exactly like a project with no telemetry-only
- * spend. A real 0.00 still renders nothing (asserting "$0.00 advisory" would be
- * the mirror defect); an ABSENT figure says it is absent.
- */
 const burnAdvisoryUsd = computed<number | null>(() => {
   const raw = burnBlock.value?.advisory_cost_usd
   return raw == null ? null : Number(raw)
@@ -849,26 +777,9 @@ const burnAdvisoryUsd = computed<number | null>(() => {
 const burnAdvisoryUnavailable = computed(
   () => burnBlock.value != null && burnBlock.value.advisory_cost_usd == null,
 )
-/*
- * A PARTIALLY MATERIALISED ROLLUP IS NOT A WINDOW TOTAL (external review r2).
- *
- * The absent/zero fix above only caught TOTAL absence: a window the rollup had
- * covered for 12 of its 30 days still printed "$X of the last 30d is advisory",
- * a complete-looking sentence about an incomplete sum. The server counts the
- * days that provably were not covered (ledger spend, no aggregate row — see
- * `advisory_uncovered_days`); when there are any, the line drops the window
- * claim and says what is missing instead of restating a period it does not
- * cover. No estimate is offered for the gap, because none exists.
- */
 const burnAdvisoryUncoveredDays = computed(
   () => burnBlock.value?.advisory_uncovered_days ?? 0,
 )
-/*
- * The advisory figure sums over a DIFFERENT population than the chart above it
- * — `attribution_aggregate` has no identity dimension, so it spans provisional
- * identities and applies none of arm 1's exclusions. The server names the basis
- * rather than letting adjacency imply the two agree; the footer states it.
- */
 const ADVISORY_BASIS_NOTE: Record<string, string> = {
   'otel-aggregate-all-identities':
     'Counted from the telemetry summary, which does not record who each session belongs to. It covers everyone on this project, including devices not yet confirmed to a person, so it is not part of the bars above.',
@@ -877,7 +788,6 @@ const burnAdvisoryNote = computed(() =>
   burnBlock.value ? (ADVISORY_BASIS_NOTE[burnBlock.value.advisory_basis] ?? null) : null,
 )
 
-// ── Top models (fix 3): ModelSplitPanel over the reason-typed mix ───────────
 const mixTotalUsd = computed(() =>
   (data.value?.mix.by_model ?? []).reduce((a, m) => a + Number(m.cost_usd), 0),
 )
@@ -893,7 +803,6 @@ const panelRows = computed<DriverRow[] | null>(() => {
   }))
 })
 
-// ── Activity mix strip (D27.4: information kept, donut idiom gone) ──────────
 const activityTotalUsd = computed(() =>
   (data.value?.mix.by_activity ?? []).reduce((a, s) => a + Number(s.cost_usd), 0),
 )
@@ -906,12 +815,37 @@ const activitySegments = computed(() =>
   })),
 )
 
-// ── Team table ──────────────────────────────────────────────────────────────
-const teamTotalUsd = computed(() =>
-  (data.value?.team.members ?? []).reduce((a, m) => a + Number(m.cost_usd), 0),
+const teamTotalUsd = computed(
+  () =>
+    (data.value?.team.members ?? []).reduce((a, m) => a + Number(m.cost_usd), 0) +
+    Number(data.value?.team.assigned_usd ?? 0),
 )
+function sharePctOf(usd: number): number {
+  return teamTotalUsd.value > 0 ? Math.round((usd / teamTotalUsd.value) * 100) : 0
+}
+type TeamSort = 'cost' | 'change'
+const teamSort = ref<TeamSort>('cost')
+const changeOf = (m: MemberContribution) => data.value?.team.change?.members[m.teammate_id] ?? null
+// why(invariant): sorted by the dollars added, largest rise first, so a person with no earlier spend (no percentage) still ranks by what they added.
+const sortedMembers = computed(() => {
+  const list = [...(data.value?.team.members ?? [])]
+  if (teamSort.value === 'cost') return list
+  const key = (m: MemberContribution) => Number(changeOf(m)?.change_usd ?? 0)
+  return list.sort((a, b) => key(b) - key(a) || Number(b.cost_usd) - Number(a.cost_usd))
+})
+function changeWords(m: MemberContribution): string {
+  const c = changeOf(m)
+  if (!c) return ''
+  if (c.change_pct === null) return Number(c.current_usd) > 0 ? 'new' : '–'
+  return `${c.change_pct > 0 ? '+' : ''}${Math.round(c.change_pct)}%`
+}
 function memberSharePct(m: MemberContribution): number {
-  return teamTotalUsd.value > 0 ? Math.round((Number(m.cost_usd) / teamTotalUsd.value) * 100) : 0
+  return sharePctOf(Number(m.cost_usd))
+}
+function assignmentDays(a: { from_day: string; to_day: string | null }): string {
+  return a.to_day
+    ? `${fmtUtcDay(a.from_day)} to ${fmtUtcDay(a.to_day, { year: true })}`
+    : `from ${fmtUtcDay(a.from_day, { year: true })}`
 }
 const concentrationPct = computed(() => {
   const c = data.value?.team.concentration_top2_share
@@ -924,8 +858,6 @@ const exportFilename = computed(() => {
   return `tokenscope-project-${code.value}-team${lens}-${stamp}.csv`
 })
 
-// Rollup honesty for the (i): the velocity flag is the ONE cron-fed figure
-// left on this page.
 const aggregateAge = computed(() => {
   const m = data.value?.page_freshness.aggregate_minutes_ago
   if (m == null) return null
@@ -935,8 +867,56 @@ const aggregateAge = computed(() => {
 })
 
 const reconciledUsd = computed(() => Number(data.value?.lane_coverage.reconciled_usd ?? 0))
-const provisionalWithheldUsd = computed(() =>
-  Number(data.value?.lane_coverage.provisional_withheld_usd ?? 0),
+const assignedUsd = computed(() => Number(data.value?.lane_coverage.assigned_usd ?? 0))
+// why(invariant): the agents' run cost is its own segment, never part of what the people placed themselves; with no agent cost the two segments are what they always were. A credit (agent cost at or below zero) draws no segment and is not taken off the people's, so the segments always foot to the total the bar shows.
+function placedBySegments(totalUsd: number, assigned: number, assignedPeople: number, ownPeople: number | null, agentCostUsd = 0): BrokenDownSegment[] {
+  const agentUsd = agentCostUsd > 0 ? agentCostUsd : 0
+  const agents: BrokenDownSegment[] = agentUsd > 0 ? [{ key: 'agents', label: "Agents' run cost", usd: agentUsd, colour: 'var(--brand-zeal)' }] : []
+  return [
+    {
+      key: 'own',
+      label: 'Placed by the people themselves',
+      usd: Math.max(totalUsd - assigned - agentUsd, 0),
+      colour: 'var(--brand-harmony)',
+      ...(ownPeople != null && ownPeople > 0 ? { detail: peopleCount(ownPeople) } : {}),
+    },
+    {
+      key: 'assigned',
+      label: 'Assigned',
+      usd: assigned,
+      colour: 'var(--brand-harmony-lite)',
+      detail: peopleCount(assignedPeople),
+    },
+    ...agents,
+  ]
+}
+const placedBy = computed(() => {
+  const d = data.value
+  if (!d) return []
+  const own = d.team.members.length > 0 ? d.team.members.filter((m) => Number(m.cost_usd) > 0).length : null
+  return placedBySegments(spendUsd.value, assignedUsd.value, d.lane_coverage.assigned_people, own, Number(d.budget.agent_cost_usd ?? 0))
+})
+const reportsPlacedBy = computed(() => {
+  const r = reportsData.value
+  if (!r) return []
+  return placedBySegments(
+    Number(r.budget.window_cost_usd),
+    Number(r.contribution.assigned_usd),
+    r.contribution.assigned_people,
+    null,
+    Number(r.budget.agent_cost_usd ?? 0),
+  )
+})
+function showAssignedNote(f: AssignedFreshness | null | undefined, assigned: number): boolean {
+  if (!f) return false
+  return assigned > 0 || f.state !== 'current'
+}
+const assignedNote = computed(() => showAssignedNote(data.value?.team.assigned_freshness, assignedUsd.value))
+const reportsAssignedNote = computed(() =>
+  showAssignedNote(
+    reportsData.value?.contribution.assigned_freshness,
+    Number(reportsData.value?.contribution.assigned_usd ?? 0),
+  ),
 )
 const memberIngestOnlyUsd = computed(() =>
   Number(data.value?.lane_coverage.member_ingest_only_usd ?? 0),
@@ -956,7 +936,6 @@ const memberIngestOnlyTools = computed(
         :crumbs="['My projects', payload.project.code]"
       >
         <template #actions>
-          <!-- id="manage": the inbox link's hash lands on the button its drawer returns focus to. -->
           <div id="manage" class="flex items-center gap-3 flex-wrap print:[&_button]:hidden print:[&_a]:hidden">
             <UiBadge v-if="data?.velocity.is_flagged" kind="rag-amber" data-testid="velocity-flag">
               velocity {{ Math.round((data.velocity.delta_pct ?? 0) * 100) }}% above 4-week mean
@@ -990,17 +969,29 @@ const memberIngestOnlyTools = computed(
       </UiPageHead>
       <ReportPrintHeader :facts="printFacts" :as-of="serverClock?.now ?? null" />
 
-      <div class="space-y-5">
-        <!-- Window presets (D16) — the page's ONE window control — and the lens.
-             Print sits here (#583), not beside the team export: that export is
-             for members only, and every reader of this page may print it. -->
+      <div class="space-y-5" data-close-out-scope>
+        <ProjectCloseOut v-if="payload?.project.ended" ref="closeOutRef" :code="code" @window="closeOutWindow = $event" @failed="closeOutFailed = $event" />
+        <div v-if="payload?.project.ended" class="print:hidden" data-testid="ended-month-toggle-row">
+          <UiButton
+            kind="secondary"
+            size="sm"
+            :aria-expanded="showMonth ? 'true' : 'false'"
+            aria-controls="ended-month-view"
+            data-testid="ended-month-toggle"
+            @click="toggleMonthView"
+          >
+            {{ showMonth ? 'Hide the month view' : 'Show a month' }}
+          </UiButton>
+          <span class="ml-2 text-[12px] text-carbon-3">The close-out above covers the project's whole life; a month view shows one month inside it.</span>
+        </div>
+        <p v-if="showMonth && !monthViewShown" class="text-sm text-carbon-3" role="status" data-testid="ended-month-loading">{{ monthViewWaitLine }}</p>
+        <div v-if="monthViewShown" id="ended-month-view" class="space-y-5" data-testid="project-month-view">
         <div class="flex items-start gap-3 flex-wrap print:hidden">
-          <DateRangeControl />
+          <DateRangeControl :bounds="usableBounds" />
           <LaneToggle v-model="shownLane" :captions="PROJECT_LENS_CAPTIONS" />
           <div class="ml-auto"><PrintButton /></div>
         </div>
 
-        <!-- The lens once with (i) (fix 6) + the chip row (D14) instead of freshness prose. -->
         <div v-if="data" class="flex items-center gap-2 flex-wrap">
           <UiBadge kind="neutral" data-testid="proj-lane-pill">Attributed usage</UiBadge>
           <InfoDot label="About this page's lane">
@@ -1008,6 +999,7 @@ const memberIngestOnlyTools = computed(
             attributed usage; the velocity flag alone comes from the cron-refreshed
             rollup<template v-if="aggregateAge">, last refreshed {{ aggregateAge }} ago</template>.
             Switch to Chargeback for this project's share of the bill.
+            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
           </InfoDot>
           <CcHeaderNotes
             :provider-states="data.providerStates"
@@ -1020,6 +1012,7 @@ const memberIngestOnlyTools = computed(
           <InfoDot label="About this page's lane">
             {{ PROJECT_LENS_COPY.chargeback.caption }} Budgets and allocations still read
             attributed usage.
+            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
           </InfoDot>
         </div>
 
@@ -1040,7 +1033,13 @@ const memberIngestOnlyTools = computed(
         </ProjectChargebackView>
 
         <template v-if="data">
-        <!-- Headline band + hero tiles (fix 2). -->
+        <ProjectOutlook
+          :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
+          :state="outlookState"
+          @retry="refreshOutlook?.()"
+          @changed="onManaged"
+        />
+        <ProjectAgents v-if="hasAgents && agentSection" :agents="agentSection" />
         <section data-testid="project-hero-band">
           <div class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3 mb-4">
             <span class="text-[17px] font-extrabold text-carbon">{{ windowWord }}</span>
@@ -1049,10 +1048,43 @@ const memberIngestOnlyTools = computed(
               style="font-variant-numeric: tabular-nums"
               data-testid="project-hero-total"
             >{{ fmtUsd(data.budget.window_cost_usd) }}</span>
+            <span
+              v-if="data.budget.dollars_incomplete"
+              class="text-[12px] font-semibold text-rag-amber"
+              data-testid="project-hero-incomplete"
+            >{{ data.budget.dollars_incomplete }}</span>
             <span class="text-[12.5px] text-carbon-2">
               {{ PROJECT_LENS_COPY.usage.basis }}<template v-if="data.window.is_month">
                 · day {{ data.window.days_elapsed }} of {{ data.window.days_in_window }}</template>
             </span>
+            <AssignedFreshnessNote
+              v-if="assignedNote"
+              :freshness="data.team.assigned_freshness ?? null"
+              what="total"
+              data-testid="project-hero-assigned-freshness"
+            />
+          </div>
+          <div v-if="data.m365_sessions?.length" class="mb-4 max-w-[560px]" data-testid="project-m365-sessions">
+            <div class="flex items-center gap-2 text-[12px] font-semibold text-carbon-2 mb-1">
+              <span class="inline-block w-2 h-2 rounded-full" style="background: var(--lane-m365)" aria-hidden="true" />
+              Top Microsoft 365 Copilot sessions
+            </div>
+            <ul class="text-[12.5px] text-carbon-2 tabular-nums space-y-0.5">
+              <li v-for="(s, i) in data.m365_sessions" :key="i" :data-testid="`project-m365-session-${i}`">
+                {{ s.day }} ·
+                <template v-if="s.firstAt">{{ s.firstAt.slice(11, 16) }}<template v-if="s.lastAt"> to {{ s.lastAt.slice(11, 16) }}</template> UTC</template>
+                <template v-else>time not reported</template>
+                · {{ Math.round(s.credits).toLocaleString('en-US') }} credits
+                · <template v-if="s.usd !== null">{{ fmtUsd(s.usd) }} (estimated)</template><template v-else>dollars not priced</template>
+              </li>
+            </ul>
+          </div>
+          <div v-if="assignedUsd > 0" class="mb-4 max-w-[560px]" data-testid="project-placed-by">
+            <BrokenDownBar
+              :segments="placedBy"
+              :total="spendUsd"
+              :label="`${data.project.display_name}: who placed this usage`"
+            />
           </div>
 
           <div class="kpi-row">
@@ -1060,10 +1092,9 @@ const memberIngestOnlyTools = computed(
               label="Spend vs budget"
               :value="fmtUsd(data.budget.window_cost_usd)"
               :sub="leadSub"
-              :note="projectedUsd != null ? `on pace for ~${fmtUsd(projectedUsd)} by ${monthEndLabel}` : undefined"
               :delta-label="spendDelta.label"
               :delta-trend="spendDelta.trend"
-              :delta-basis="spendDelta.label ? data.hero.deltas.basis : undefined"
+              :delta-basis="spendDelta.label ? deltaBasis : undefined"
               :delta-empty="spendDelta.empty"
               :spark="dailyTotals.data"
               :spark-span="sparkSpan"
@@ -1071,22 +1102,12 @@ const memberIngestOnlyTools = computed(
               emphasis
               data-testid="tile-spend-vs-budget"
             >
-              <!-- The pace pill sits IN the sub line (D10), against the budget
-                   sentence it qualifies — not up beside the tile's label, four
-                   lines from the thing it is about. -->
               <template #sub-badge>
                 <UiBadge v-if="pace" :kind="budgetPaceKind(pace)" data-testid="proj-pace-pill">
                   {{ budgetPaceLabel(pace) }}
                 </UiBadge>
               </template>
               <template #footer>
-                <!--
-                  The lead-tile honesty notes (D27.2 — moved from the retired
-                  budget band, not deleted). `reconciled` is the share that
-                  reaches us through provider reconciliation rather than
-                  emitted telemetry; its measured model split appears in the
-                  Top-models rows below.
-                -->
                 <p
                   v-if="reconciledUsd > 0"
                   class="text-[11px] text-carbon-3"
@@ -1096,12 +1117,15 @@ const memberIngestOnlyTools = computed(
                   incl. {{ fmtUsd(data.lane_coverage.reconciled_usd) }} reconciled from provider usage
                 </p>
                 <p
-                  v-if="provisionalWithheldUsd > 0"
+                  v-if="assignedUsd > 0"
                   class="text-[11px] text-carbon-3"
-                  data-testid="proj-provisional-withheld"
+                  data-testid="proj-assigned-share"
                 >
-                  {{ fmtUsd(data.lane_coverage.provisional_withheld_usd) }} held back: the devices
-                  are not yet confirmed to a person, so it can't be shown against one here.
+                  incl. {{ fmtUsd(data.lane_coverage.assigned_usd) }} assigned usage from
+                  {{ peopleCount(data.lane_coverage.assigned_people) }}
+                </p>
+                <p v-if="assignedNote" data-testid="proj-assigned-freshness">
+                  <AssignedFreshnessNote :freshness="data.team.assigned_freshness ?? null" what="total" />
                 </p>
               </template>
             </ScopeKpiTile>
@@ -1123,7 +1147,7 @@ const memberIngestOnlyTools = computed(
               :sub="`of ${data.hero.assigned_members} members emitted ${windowNoun}`"
               :delta-label="membersDelta.label"
               :delta-trend="membersDelta.trend"
-              :delta-basis="membersDelta.label && membersDelta.label !== 'no change' ? data.hero.deltas.basis : undefined"
+              :delta-basis="membersDelta.label ? paceBasis : undefined"
               :delta-empty="membersDelta.empty"
               data-testid="tile-active-members"
             />
@@ -1134,21 +1158,20 @@ const memberIngestOnlyTools = computed(
               :sub="`${data.untagged_pressure.conversations} session${data.untagged_pressure.conversations === 1 ? '' : 's'} by members may belong here`"
               :delta-label="untaggedDelta.label"
               :delta-trend="untaggedDelta.trend"
-              :delta-basis="untaggedDelta.label ? data.hero.deltas.basis : undefined"
+              :delta-basis="untaggedDelta.label ? paceBasis : undefined"
               :delta-empty="untaggedDelta.empty"
               data-testid="tile-untagged-pressure"
             />
           </div>
         </section>
 
-        <!-- Daily burn — its OWN trailing 30/90 window (D28), disclosed exactly
-             as /usage discloses its; advisory footer restored (D27). -->
         <UiCard data-testid="burn-card">
           <div class="flex items-center justify-between mb-2">
             <UiEyebrow>
               Daily burn · stacked by model · trailing {{ stackWindowDays }}d
               <InfoDot label="About the daily burn window">
                 Rolls with the days, whatever month is chosen above.
+                <NuxtLink to="/help#utc-days" class="underline" data-testid="help-link-utc">Days are UTC</NuxtLink>
               </InfoDot>
             </UiEyebrow>
             <UsageWindowToggle v-model="burnWindowDays" />
@@ -1179,11 +1202,9 @@ const memberIngestOnlyTools = computed(
             </template>
             <template v-else>
               {{ advisorySentence(fmtUsd(burnAdvisoryUsd), `the last ${stackWindowDays} days`) }}
-              <InfoDot label="About indicative usage">{{ ADVISORY_INFO }}</InfoDot>
+              <InfoDot label="About indicative usage">{{ ADVISORY_INFO }} <NuxtLink to="/help#estimated-figures" class="underline" data-testid="help-link-estimated">How estimated figures work</NuxtLink></InfoDot>
             </template>
           </p>
-          <!-- NOT MEASURED ≠ MEASURED ZERO. A missing rollup used to render as
-               silence, indistinguishable from "no advisory spend here". -->
           <p
             v-else-if="burnAdvisoryUnavailable"
             class="text-[10px] text-carbon-3 italic mt-1 text-right"
@@ -1194,7 +1215,6 @@ const memberIngestOnlyTools = computed(
           </p>
         </UiCard>
 
-        <!-- Top models (fix 3): ranked bars + reason-typed coverage footer, no donut. -->
         <UiCard data-testid="proj-top-models">
           <div class="flex items-center justify-between mb-1">
             <UiEyebrow>Top models</UiEyebrow>
@@ -1203,7 +1223,6 @@ const memberIngestOnlyTools = computed(
           <ModelSplitPanel :rows="panelRows" :denominator-usd="mixTotalUsd" :top-n="10" />
         </UiCard>
 
-        <!-- Activity mix strip (D27.4): the donut's information, a strip's idiom. -->
         <UiCard v-if="activitySegments.length" data-testid="proj-activity-strip">
           <UiEyebrow>Activity mix</UiEyebrow>
           <div class="flex h-[14px] rounded overflow-hidden bg-calm-2 mt-3" aria-hidden="true">
@@ -1228,7 +1247,12 @@ const memberIngestOnlyTools = computed(
           </div>
         </UiCard>
 
-        <!-- Team contribution + share bars + Export CSV (fix 10). -->
+        <UseInRepo
+          v-if="data.viewer.access === 'member' && !data.project.ended"
+          :code="data.project.code"
+          :name="data.project.display_name"
+        />
+
         <UiCard data-testid="team-card">
           <div class="flex items-center justify-between mb-1 gap-3">
             <UiEyebrow>Team contribution ({{ windowWord }})</UiEyebrow>
@@ -1250,6 +1274,7 @@ const memberIngestOnlyTools = computed(
               Contribution only. Usage-pattern insights stay on each member's own My usage page.
             </InfoDot>
           </p>
+          <p v-if="data.team.change?.mover_sentence" class="text-sm text-carbon mb-3" data-testid="team-mover-sentence">{{ data.team.change.mover_sentence }}</p>
           <div class="overflow-x-auto">
             <table class="w-full text-sm">
               <thead class="text-[11px] text-carbon-3 uppercase tracking-[1.2px]">
@@ -1260,11 +1285,24 @@ const memberIngestOnlyTools = computed(
                   <th scope="col" class="text-right font-bold py-2 px-4">Active days</th>
                   <th scope="col" class="text-right font-bold py-2 px-4">$/active day</th>
                   <th scope="col" class="text-right font-bold py-2 px-4">Share</th>
+                  <th
+                    v-if="data.team.change && !data.team.change.empty_reason"
+                    scope="col"
+                    class="text-right font-bold py-2 px-4"
+                    :aria-sort="teamSort === 'change' ? 'descending' : 'none'"
+                  >
+                    <button type="button" class="font-bold uppercase tracking-[1.2px] underline-offset-2 hover:underline" data-testid="team-sort-change" @click="teamSort = teamSort === 'change' ? 'cost' : 'change'">
+                      {{ data.team.change.label }}
+                    </button>
+                    <InfoDot label="What the change compares" data-testid="team-change-basis">
+                      {{ settledDaysWords(data.team.change.days) ? `The ${settledDaysWords(data.team.change.days)}: today is still filling, so it is on neither side.` : 'The settled days of each month.' }}
+                    </InfoDot>
+                  </th>
                   <th scope="col" class="text-right font-bold py-2 pl-4">Last activity</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-calm-2">
-                <tr v-for="m in data.team.members" :key="m.teammate_id" :data-testid="`member-${m.email}`">
+                <tr v-for="m in sortedMembers" :key="m.teammate_id" :data-testid="`member-${m.email}`">
                   <td class="py-2 pr-4 text-carbon">{{ m.display_name ?? m.email }}</td>
                   <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(m.cost_usd) }}</td>
                   <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">{{ fmtTokens(m.tokens) }}</td>
@@ -1279,7 +1317,92 @@ const memberIngestOnlyTools = computed(
                       />
                     </span>
                   </td>
+                  <td v-if="data.team.change && !data.team.change.empty_reason" class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums" :data-testid="`member-change-${m.email}`">
+                    {{ changeWords(m) }}
+                    <AskAboutChange
+                      v-if="data.team.change.can_ask && data.team.change.mover_teammate_id === m.teammate_id"
+                      class="block mt-1"
+                      :code="code"
+                      :teammate-id="m.teammate_id"
+                      :name="m.display_name ?? m.email"
+                      :window="{ month: rs.month.value ?? undefined, from: rs.from.value ?? undefined, to: rs.to.value ?? undefined }"
+                    />
+                  </td>
                   <td class="py-2 pl-4 text-right text-carbon-3 text-[12px]">{{ fmtTimeAgo(m.last_event) }}</td>
+                </tr>
+                <tr
+                  v-for="a in data.team.assigned"
+                  :key="a.assignment_id"
+                  class="bg-calm-1/40"
+                  data-testid="team-assigned-line"
+                >
+                  <td class="py-2 pr-4 text-carbon">
+                    <UiBadge kind="harmony" class="mr-1.5 align-middle">Assigned</UiBadge>
+                    {{ assignmentWho(a.units, a.named_count) }}
+                    <span class="block text-[11px] text-carbon-3">
+                      {{ peopleCount(a.people) }} with usage · {{ assignmentDays(a) }}
+                    </span>
+                  </td>
+                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
+                    <template v-if="a.cost_usd != null">{{ fmtUsd(a.cost_usd) }}</template>
+                    <span v-else class="font-normal text-carbon-3 text-[12px]" data-testid="team-assigned-withheld">
+                      Not shown
+                      <InfoDot label="Why this amount is not shown">
+                        An assignment on this project covers fewer than {{ SMALL_GROUP_MIN }} people. So that its
+                        amount cannot be worked out, this amount is shown only to someone who may already see
+                        each of those people's usage. It is counted in the subtotal below.
+                      </InfoDot>
+                    </span>
+                  </td>
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
+                    <template v-if="a.cost_usd != null">{{ sharePctOf(Number(a.cost_usd)) }}%</template>
+                  </td>
+                  <td class="py-2 pl-4" />
+                </tr>
+                <tr v-if="data.team.assigned_other" class="bg-calm-1/40" data-testid="team-assigned-other">
+                  <td class="py-2 pr-4 text-carbon">
+                    Other assignments
+                    <span class="block text-[11px] text-carbon-3">
+                      The {{ data.team.assigned_other.assignments.toLocaleString('en-US') }} above with no amount of
+                      their own, together
+                    </span>
+                  </td>
+                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
+                    {{ fmtUsd(data.team.assigned_other.cost_usd) }}
+                  </td>
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
+                    {{ sharePctOf(Number(data.team.assigned_other.cost_usd)) }}%
+                  </td>
+                  <td class="py-2 pl-4" />
+                </tr>
+                <tr
+                  v-if="data.team.assigned.length || assignedNote"
+                  class="bg-calm-1/40"
+                  data-testid="team-assigned-subtotal"
+                >
+                  <td class="py-2 pr-4 text-carbon-2">
+                    Assigned usage<template v-if="data.team.assigned_people > 0">
+                      ({{ peopleCount(data.team.assigned_people) }})</template>
+                    <span class="block">
+                      <AssignedFreshnessNote :freshness="data.team.assigned_freshness ?? null" what="assigned" />
+                    </span>
+                  </td>
+                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
+                    {{ fmtUsd(data.team.assigned_usd) }}
+                  </td>
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4" />
+                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
+                    {{ sharePctOf(Number(data.team.assigned_usd)) }}%
+                  </td>
+                  <td class="py-2 pl-4" />
                 </tr>
               </tbody>
             </table>
@@ -1292,14 +1415,14 @@ const memberIngestOnlyTools = computed(
             {{ data.team.member_count }} member{{ data.team.member_count === 1 ? '' : 's' }}.
             The per-person breakdown is visible to the project team, not observers.
           </p>
-          <p v-else-if="!data.team.members.length" class="text-sm text-carbon-3 italic py-4">No spend in this window yet.</p>
+          <p
+            v-else-if="!data.team.members.length && !data.team.assigned.length"
+            class="text-sm text-carbon-3 italic py-4"
+          >No spend in this window yet.</p>
         </UiCard>
 
-        <!--
-          Not on any project budget — and never can be. Arm 3 of the usage lane
-          (mig 0101) carries no project_id BY CONSTRUCTION. Kept as built
-          (D27.6): an honesty device, no ruling touches it.
-        -->
+        <ProjectAssignmentsCard :project-id="data.project.id" />
+
         <UiCard v-if="memberIngestOnlyUsd > 0" data-testid="lane-excluded-bucket">
           <UiEyebrow>Not attributable to any project</UiEyebrow>
           <p class="text-sm text-carbon mt-2">
@@ -1319,7 +1442,6 @@ const memberIngestOnlyTools = computed(
           </p>
         </UiCard>
 
-        <!-- Untagged pressure — kept as built (D27.6). -->
         <UiCard v-if="data.untagged_pressure.conversations > 0" accent="zeal" data-testid="untagged-pressure">
           <UiEyebrow>
             Untagged pressure
@@ -1339,11 +1461,10 @@ const memberIngestOnlyTools = computed(
         </UiCard>
 
         </template>
+        </div>
 
       </div>
 
-      <!-- The header actions' drawers (#477). Outside the lens branches: a
-           budget is not a reporting lens. -->
       <ProjectActionDrawer
         v-if="canRequestBudget"
         :open="requestOpen"
@@ -1357,6 +1478,7 @@ const memberIngestOnlyTools = computed(
           :ended="payload.project.ended"
           :mine="myBudgetRequests"
           :requests-state="budgetRequestsState"
+          :prefill="outlook?.budget_request_prefill ?? null"
           @changed="onManaged"
           @retry="retryBudgetRequests"
         />
@@ -1372,6 +1494,7 @@ const memberIngestOnlyTools = computed(
         <ManagePanel
           v-model:tab="manageTab"
           :project-id="payload.project.id"
+          :project-code="payload.project.code"
           :end-date="payload.project.end_date"
           :ended="payload.project.ended"
           :budget-allocation-id="payload.viewer.budget_allocation_id"
@@ -1385,14 +1508,6 @@ const memberIngestOnlyTools = computed(
       </ProjectActionDrawer>
     </template>
 
-    <!-- ── REPORTS DEPTH (D37) ────────────────────────────────────────────
-         The viewer is not a member; a reports grant admitted them. Two figures,
-         Top models, and their people NAMED with ONE aggregate remainder so the
-         rows foot to the project total over ALL members (C3).
-
-         ABSENT here, deliberately (prototype `:766`): the team table, cache
-         economics, the activity mix and untagged pressure. Those are the team's
-         working surfaces, not an observer's. -->
     <template v-else-if="reportsPayload">
       <nav class="text-[12px] text-carbon-3 mb-2 flex items-center gap-1.5" data-testid="project-reports-crumb">
         <NuxtLink :to="reportsBackRoute" class="hover:text-brand-harmony hover:underline">Reports</NuxtLink>
@@ -1429,6 +1544,7 @@ const memberIngestOnlyTools = computed(
           <InfoDot label="About this page's lane">
             {{ PROJECT_LENS_COPY.chargeback.caption }} Budgets and allocations still read
             attributed usage.
+            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
           </InfoDot>
         </div>
         <ProjectChargebackView
@@ -1440,11 +1556,19 @@ const memberIngestOnlyTools = computed(
         />
 
         <template v-if="reportsData">
+        <ProjectOutlook
+          :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
+          :state="outlookState"
+          @retry="refreshOutlook?.()"
+          @changed="onManaged"
+        />
+        <ProjectAgents v-if="hasAgents && agentSection" :agents="agentSection" />
         <div class="flex items-center gap-2 flex-wrap">
           <UiBadge kind="neutral" data-testid="proj-reports-lane-pill">Attributed usage</UiBadge>
           <InfoDot label="About this page's lane">
             Attributed usage for the whole project. Switch to Chargeback for its share of
             the bill.
+            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
           </InfoDot>
           <CcHeaderNotes
             :provider-states="reportsData.meta.providerStates"
@@ -1459,10 +1583,21 @@ const memberIngestOnlyTools = computed(
           <span class="text-[26px] font-bold text-carbon-1 tabular-nums">
             {{ fmtUsd(Number(reportsData.budget.window_cost_usd)) }}
           </span>
+          <span
+            v-if="reportsData.budget.dollars_incomplete"
+            class="text-[12px] font-semibold text-rag-amber"
+            data-testid="project-reports-incomplete"
+          >{{ reportsData.budget.dollars_incomplete }}</span>
           <span class="text-[12px] text-carbon-3">attributed usage · whole project · all members</span>
+          <AssignedFreshnessNote
+            v-if="reportsAssignedNote"
+            :freshness="reportsData.contribution.assigned_freshness ?? null"
+            what="total"
+            data-testid="project-reports-band-assigned-freshness"
+          />
         </section>
 
-        <div class="grid gap-5 md:grid-cols-2">
+        <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
           <UiCard data-testid="project-reports-allocation">
             <UiEyebrow>Total vs allocation</UiEyebrow>
             <p class="text-[11px] text-carbon-3 mt-1">
@@ -1477,14 +1612,37 @@ const memberIngestOnlyTools = computed(
               <template v-else> · no budget set</template>
               <UiBadge
                 v-if="reportsPace"
+                data-testid="project-reports-pace"
                 :kind="budgetPaceKind(reportsPace)"
                 class="ml-2 align-middle"
               >{{ budgetPaceLabel(reportsPace) }}</UiBadge>
             </p>
+            <p v-if="reportsAssignedNote" class="mt-1">
+              <AssignedFreshnessNote
+                :freshness="reportsData.contribution.assigned_freshness ?? null"
+                what="total"
+              />
+            </p>
+            <div
+              v-if="Number(reportsData.contribution.assigned_usd) > 0"
+              class="mt-3"
+              data-testid="project-reports-placed-by"
+            >
+              <BrokenDownBar
+                :segments="reportsPlacedBy"
+                :total="Number(reportsData.budget.window_cost_usd)"
+                :label="`${reportsData.project.display_name}: who placed this usage`"
+              />
+            </div>
           </UiCard>
           <UiCard data-testid="project-reports-burn">
             <UiEyebrow>Burn / day</UiEyebrow>
-            <p class="text-[22px] font-bold text-carbon-1 tabular-nums mt-2">
+            <p
+              v-if="reportsData.budget.burn_per_day_usd === null"
+              class="text-[13px] font-semibold text-rag-amber mt-2"
+              data-testid="project-reports-burn-incomplete"
+            >{{ reportsData.budget.dollars_incomplete }}</p>
+            <p v-else class="text-[22px] font-bold text-carbon-1 tabular-nums mt-2">
               {{ fmtUsd(Number(reportsData.budget.burn_per_day_usd)) }}
             </p>
             <p class="text-[11px] text-carbon-3">
@@ -1526,7 +1684,6 @@ const memberIngestOnlyTools = computed(
               </span>
               <span class="w-[90px] text-right tabular-nums text-sm">{{ fmtUsd(Number(r.cost_usd)) }}</span>
             </li>
-            <!-- ONE remainder, PLAIN TEXT by construction: it names no target id. -->
             <li
               v-if="reportsData.contribution.remainder.members > 0"
               class="flex items-center gap-3 py-2"
@@ -1545,14 +1702,43 @@ const memberIngestOnlyTools = computed(
                 {{ fmtUsd(Number(reportsData.contribution.remainder.cost_usd)) }}
               </span>
             </li>
+            <li
+              v-if="reportsData.contribution.assigned_people > 0"
+              class="flex items-center gap-3 py-2"
+              data-testid="project-reports-assigned"
+            >
+              <span class="w-[180px] shrink-0 truncate text-sm text-carbon-3">
+                Assigned usage ({{ peopleCount(reportsData.contribution.assigned_people) }})
+              </span>
+              <span class="flex-1 h-2 rounded-full bg-calm-1 overflow-hidden">
+                <span
+                  class="block h-full rounded-full bg-calm-2"
+                  :style="{ width: reportsBarWidth(Number(reportsData.contribution.assigned_usd)) }"
+                />
+              </span>
+              <span class="w-[90px] text-right tabular-nums text-sm text-carbon-3">
+                {{ fmtUsd(Number(reportsData.contribution.assigned_usd)) }}
+              </span>
+            </li>
+            <li
+              v-if="reportsAssignedNote"
+              class="py-1"
+              data-testid="project-reports-assigned-freshness"
+            >
+              <AssignedFreshnessNote :freshness="reportsData.contribution.assigned_freshness ?? null" what="assigned" />
+            </li>
           </ul>
           <p class="text-[11px] text-carbon-3 mt-2" data-testid="project-reports-foot">
             Total = {{ fmtUsd(Number(reportsData.contribution.rows_total_usd)) }}
+            <template v-if="reportsAssignedNote">
+              (<AssignedFreshnessNote :freshness="reportsData.contribution.assigned_freshness ?? null" what="total" />)
+            </template>
             <InfoDot label="What this sum is">
               A project headline adds up over all members, not only the ones shown here.
             </InfoDot>
           </p>
         </UiCard>
+        <ProjectAssignmentsCard :project-id="reportsData.project.id" />
         </template>
       </div>
     </template>
@@ -1570,8 +1756,6 @@ const memberIngestOnlyTools = computed(
       sub="Something went wrong fetching the dashboard. Refresh to try again."
       data-testid="project-dashboard-error"
     />
-    <!-- D13 (fix 12): the pending state is the report skeleton, not prose — the
-         same settle() signal parity-shots keys on (skeleton gone + rendered money). -->
     <ReportSkeleton v-else-if="pending" :kpis="4" :rows="6" />
   </div>
 </template>

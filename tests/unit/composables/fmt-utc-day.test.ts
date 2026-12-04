@@ -1,7 +1,4 @@
 // @vitest-environment node
-/*
- * #599: a UTC day is a provider fact, so it reads the same in every browser zone.
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import { fmtUtcDay } from '../../../app/composables/useFormat'
 

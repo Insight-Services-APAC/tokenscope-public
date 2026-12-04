@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Admin diagnostics clamp a region admin by the region each teammate sits in NOW
- * (docs/design/current-org-lens/00-design.md §3.2), never by the stamped
- * attribution_record.region_id. Mo's records are stamped region A; he now sits in
- * region B. Both the pipeline-freshness panel (GET /diagnostics) and the costing
- * rungs (GET /diagnostics/costing) must count him for B's admin and not for A's.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -73,9 +66,8 @@ beforeAll(async () => {
   }
   adminA = await person('dcr-admin-a@x.test', 'admin', a)
   adminB = await person('dcr-admin-b@x.test', 'admin', b)
-  const mo = await person('dcr-mo@x.test', 'developer', b) // sits in B now
+  const mo = await person('dcr-mo@x.test', 'developer', b)
 
-  // Everything Mo emitted was stamped region A (where he sat at the time).
   const instanceId = randomUUID()
   await t.client.unsafe(`
     INSERT INTO instance_attestation

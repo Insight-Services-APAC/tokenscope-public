@@ -1,13 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * TopupLog — append-only invariant unit tests.
- *
- * The list rendering must never expose an Edit / Delete affordance —
- * top-ups are immutable allocation rows by design (audit-trail
- * integrity). Submitting the inline form emits `add` with the typed
- * payload; submit is disabled when budget is invalid or the date
- * range is degenerate.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
@@ -34,7 +25,6 @@ const sampleTopup: TopupRow = {
 }
 
 describe('TopupLog', () => {
-  // #633: the period is UTC days; the end is the last day included.
   it('shows each top-up\'s period in UTC days and when it was added', () => {
     const wrapper = mount(TopupLog, { props: { topups: [sampleTopup] } })
     expect(wrapper.find('[data-testid="topup-period"]').text()).toBe('1 to 31 May 2026')
@@ -42,7 +32,6 @@ describe('TopupLog', () => {
     expect(wrapper.text()).not.toMatch(/\+00|\[/)
   })
 
-  // #633: the default period is the server's month, not the browser's.
   it('defaults the new top-up to the server\'s current UTC month', async () => {
     const wrapper = mount(TopupLog, { props: { topups: [] } })
     await wrapper.find('[data-testid="topup-toggle"]').trigger('click')
@@ -69,11 +58,11 @@ describe('TopupLog', () => {
   it('cancelling while the clock is pending does not spend the deep link', async () => {
     const clock = stubServerClock(null)
     const wrapper = mount(TopupLog, { props: { topups: [], initiallyExpanded: true }, attachTo: document.body })
-    await wrapper.find('[data-testid="topup-toggle"]').trigger('click') // cancel
+    await wrapper.find('[data-testid="topup-toggle"]').trigger('click')
     clock.value.value = resolveServerClock(new Date('2026-10-15T12:00:00Z'))
     await nextTick()
     await nextTick()
-    await wrapper.find('[data-testid="topup-toggle"]').trigger('click') // reopen
+    await wrapper.find('[data-testid="topup-toggle"]').trigger('click')
     await nextTick()
     await nextTick()
     const amount = wrapper.find('[data-testid="topup-amount"]')
@@ -117,8 +106,6 @@ describe('TopupLog', () => {
     await wrapper.find('[data-testid="topup-from"]').setValue('2026-06-01')
     await wrapper.find('[data-testid="topup-to"]').setValue('2026-07-01')
     await wrapper.find('[data-testid="topup-reason"]').setValue('Reseed')
-    // Trigger the form's submit handler directly — happy-dom doesn't
-    // bubble button.click() to the parent form's @submit.
     await wrapper.find('[data-testid="topup-form"]').trigger('submit')
     const evt = wrapper.emitted('add')
     expect(evt).toBeDefined()
@@ -152,11 +139,6 @@ describe('TopupLog', () => {
     expect(submit.attributes('disabled')).toBeDefined()
   })
 
-  /*
-   * FE-6: the child must not discard the user's input before the server
-   * accepted it — reset/collapse only after the parent's `submitting` flips
-   * back to false with no `submitError`.
-   */
   describe('parent-signalled success/failure (FE-6)', () => {
     function mountTopup(props: { topups: TopupRow[]; submitting?: boolean; submitError?: string | null }) {
       return mount(TopupLog, { props })
@@ -174,16 +156,13 @@ describe('TopupLog', () => {
     it('keeps the form (and its values) until the parent signals success', async () => {
       const wrapper = mountTopup({ topups: [], submitting: false })
       await fillAndSubmit(wrapper)
-      // Emitted, but the parent has not resolved yet — input must survive.
       expect(wrapper.emitted('add')).toHaveLength(1)
       const amount = wrapper.find('[data-testid="topup-amount"]')
       expect(amount.exists()).toBe(true)
       expect((amount.element as HTMLInputElement).value).toBe('250.50')
 
-      // Parent: submitting → true → false with no error = success.
       await wrapper.setProps({ submitting: true })
       await wrapper.setProps({ submitting: false })
-      // Form collapsed (reset + collapse on success).
       expect(wrapper.find('[data-testid="topup-form"]').exists()).toBe(false)
     })
 
@@ -208,7 +187,6 @@ describe('TopupLog', () => {
       const submit = wrapper.find('[data-testid="topup-submit"]')
       expect(submit.attributes('disabled')).toBeDefined()
       expect(submit.text()).toContain('Adding…')
-      // A second form submit while in flight must not re-emit.
       await wrapper.find('[data-testid="topup-form"]').trigger('submit')
       expect(wrapper.emitted('add')).toHaveLength(1)
     })

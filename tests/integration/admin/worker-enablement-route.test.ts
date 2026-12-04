@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Admin worker-enablement ROUTE guards (mig 0090).
- *
- * The DB layer is covered by tests/integration/workers/enablement.test.ts. This
- * file covers what the HANDLERS refuse, which is where the misleading-state bugs
- * live:
- *
- *   - GET must not present a cron for a worker that has no cron job, because the
- *     card renders that as its live schedule.
- *   - PUT must refuse to write an enablement row for such a worker. The UI already
- *     offers no toggle, but a script or a stale client could still mint a row that
- *     governs nothing and then reads back as a configured control — the same
- *     "dead row" the unknown-worker guard exists to prevent.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -27,8 +13,6 @@ let unitId = ''
 const FINOPS_ID = '9a1e0000-0000-4000-8000-0000000000f1'
 const REGION_ADMIN_ID = '9a1e0000-0000-4000-8000-0000000000a1'
 
-// One worker that genuinely has no cron job, taken from the shared source of
-// truth rather than hardcoded, so this test follows the list if it changes.
 const UNSCHEDULED = Object.keys(UNSCHEDULED_WORKERS)[0]!
 
 function ev(opts: { session: Session; body?: unknown; method?: string; ua?: string }) {
@@ -88,7 +72,6 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // Keep the mig-0090 seed row (heartbeat-coverage) out of each test's way.
   await t.client`DELETE FROM worker_enablement WHERE worker_name <> 'heartbeat-coverage'`
 })
 
@@ -106,7 +89,6 @@ describe('admin worker-enablement GET', () => {
     const row = got.workers.find((w) => w.name === UNSCHEDULED)
     expect(row, `${UNSCHEDULED} should still be listed`).toBeTruthy()
     expect(row!.scheduled).toBe(false)
-    // The defect this replaced: a cadence shown for a worker that never runs.
     expect(row!.recommendedCron).toBeNull()
     expect(row!.unscheduledReason).toBeTruthy()
   })
@@ -168,19 +150,11 @@ describe('admin worker-enablement PUT', () => {
   })
 })
 
-/*
- * The two doors to one estate-wide switch must not sit at different tiers.
- * `worker_enablement` has no region column (mig 0090) and every worker it governs
- * runs globally, so a region admin toggling one acts outside their region — which
- * is the reason the RUN twin already excludes them ([name]/run.post.ts:29-33).
- * Until this, PUT admitted `admin` while RUN did not, for the same worker.
- */
 describe('admin worker-enablement PUT — tier', () => {
   it('REFUSES a region admin, who cannot scope an estate-wide switch to their region', async () => {
     await expect(
       putHandler(ev({ session: regionAdmin(), method: 'PUT', body: { workerName: 'budget-alert', enabled: false, reason: 'not mine to throw' } })),
     ).rejects.toMatchObject({ statusCode: 403 })
-    // Refused means UNWRITTEN, not merely un-acknowledged.
     const rows = await t.client`SELECT 1 FROM worker_enablement WHERE worker_name = 'budget-alert'`
     expect(rows.length, 'a refused toggle must leave no row behind').toBe(0)
   })

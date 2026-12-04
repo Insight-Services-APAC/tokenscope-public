@@ -1,10 +1,3 @@
-/*
- * Inbox drawer-body routing — unit test.
- *
- * Pins the category → drawer-body variant mapping that InboxDrawer
- * uses. The mapping is exported from the shared types module so the
- * test doesn't need to mount Vue.
- */
 import { describe, it, expect } from 'vitest'
 import { categoryLabel, variantForCategory } from '../../../app/components/inbox/types'
 
@@ -52,7 +45,6 @@ describe('variantForCategory', () => {
     expect(categoryLabel('quota-request')).toBe('Budget request')
     expect(categoryLabel('quota-request-decided')).toBe('Budget decision')
     expect(categoryLabel('over-budget')).toBe('Over budget')
-    // #546: an unknown category never prints its key.
     expect(categoryLabel('something-new')).toBe('Notice')
   })
 

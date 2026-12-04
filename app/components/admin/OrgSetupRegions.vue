@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * Org setup step 2: pick a region for each person under the top of the organisation.
- * Picks are a draft until "Save regions"; the "What this changes" column is the server
- * preview of the draft (docs/design/org-setup/00-spec.md, Screens 2).
- */
 import { computed, nextTick, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -47,7 +42,6 @@ function toggleExpanded(oid: string) {
   expanded.value = next
 }
 
-// Opening at a person (a "No placement" decision): unfold the rows above them.
 watch(
   () => [props.focusOid, props.nodes.length] as const,
   ([oid]) => {

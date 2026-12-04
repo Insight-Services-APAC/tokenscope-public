@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * The inbox filter bar (#546): six category groups and All, status Open /
- * Unread / Closed / All, each row a labelled group whose buttons announce
- * which one is selected (aria-pressed). The testid shape is unchanged
- * (filter-category-*, filter-status-*, filter-severity-*).
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import InboxFilterBar from '../../../app/components/inbox/InboxFilterBar.vue'

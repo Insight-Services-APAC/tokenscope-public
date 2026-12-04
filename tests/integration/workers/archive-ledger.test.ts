@@ -1,9 +1,3 @@
-/*
- * Phase D — archive-ledger worker. Verifies the safety invariants: OFF by
- * default; never drop a cold partition unless the durable rollup reconciles AND
- * the export verifies; the rollup cells SURVIVE the raw drop; hot partitions are
- * untouched.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runAggregateRollup } from '../../../server/workers/aggregate-rollup'
@@ -17,9 +11,6 @@ let bu = ''
 let proj = ''
 let tm = ''
 
-// Clock-RELATIVE: the previous absolute constants only classified correctly
-// while the wall clock sat in a narrow window, and silently inverted once it
-// passed. See tests/integration/helpers/archive-window.ts.
 const W = archiveWindow()
 const COLD = W.cold
 const HOT = W.hot
@@ -56,7 +47,7 @@ beforeAll(async () => {
   const [u] = await t.db.insert(schema.teammate).values({ entraOid: 'o-u', email: 'u@x.com', regionId, orgUnitId: bu }).returning()
   tm = u!.id
   await emit(COLD, '12')
-  await emit(COLD, '8') // cold month total 20
+  await emit(COLD, '8')
   await emit(HOT, '5')
 }, 180_000)
 
@@ -65,7 +56,6 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // Rebuild the rollup before each test (some tests mutate it).
   await runAggregateRollup(t.db, { backfillDays: 400 })
 })
 
@@ -84,11 +74,10 @@ describe('runArchiveLedger', () => {
     const r = await runArchiveLedger(t.db, { enabled: true, hotDays: 30, exporter: failing })
     expect(r.archived).toEqual([])
     expect(r.skipped.some((s) => s.name === W.coldPartition)).toBe(true)
-    expect(await partExists(W.coldPartition)).toBe(true) // not dropped
+    expect(await partExists(W.coldPartition)).toBe(true)
   })
 
   it('skips when the rollup does not reconcile (measure mismatch — review M3)', async () => {
-    // Corrupt the rollup coverage for the cold month, then archive: must skip.
     await t.client`DELETE FROM spend_rollup_daily WHERE period_start >= ${W.coldMonthStart}::date AND period_start < ${W.coldMonthEnd}::date`
     const r = await runArchiveLedger(t.db, { enabled: true, hotDays: 30, exporter: okExporter })
     expect(r.archived).toEqual([])
@@ -97,16 +86,12 @@ describe('runArchiveLedger', () => {
   })
 
   it('fail-closed: the env-driven path refuses a freeze-floor SMALLER than the hot window', async () => {
-    // floor >= hot is required so a still-mutable month keeps being recomputed
-    // (re-tags) until it archives; floor < hot would bake stale attribution.
     const saved = { ...process.env }
     try {
       process.env.LEDGER_ARCHIVE_ENABLED = 'true'
       process.env.LEDGER_HOT_DAYS = '30'
-      process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS = '10' // < hot => unsafe
+      process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS = '10'
       await expect(runArchiveLedger(t.db)).rejects.toThrow(/freeze-floor .* >= hot window/)
-      // floor == hot passes the guard; the default exporter then fails closed and
-      // SKIPS (it does not throw on the floor check).
       process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS = '30'
       const r = await runArchiveLedger(t.db)
       expect(r.archived).toEqual([])
@@ -123,14 +108,11 @@ describe('runArchiveLedger', () => {
     const r = await runArchiveLedger(t.db, { enabled: true, hotDays: 30, exporter: okExporter })
     expect(r.archived).toContain(W.coldPartition)
 
-    // raw cold partition is gone
     expect(await partExists(W.coldPartition)).toBe(false)
     const rawCold = await t.client<{ v: string }[]>`SELECT count(*)::text AS v FROM attribution_record WHERE ts_event >= ${W.coldMonthStart}::date AND ts_event < ${W.coldMonthEnd}::date`
     expect(Number(rawCold[0]!.v)).toBe(0)
-    // durable rollup SURVIVES the raw drop
     const coldRollupAfter = await t.client<{ v: string }[]>`SELECT round(sum(total_cost_usd),2)::text AS v FROM spend_rollup_daily WHERE period_start >= ${W.coldMonthStart}::date AND period_start < ${W.coldMonthEnd}::date`
     expect(Number(coldRollupAfter[0]!.v)).toBe(20)
-    // hot data untouched
     const rawHot = await t.client<{ v: string }[]>`SELECT round(sum(cost_usd),2)::text AS v FROM attribution_record WHERE ts_event >= ${W.hotMonthStart}::date`
     expect(Number(rawHot[0]!.v)).toBe(5)
   })

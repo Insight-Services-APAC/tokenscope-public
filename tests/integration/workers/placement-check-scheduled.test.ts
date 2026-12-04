@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * The scheduled placement-check run (docs/design/org-setup/00-spec.md, Server →
- * Worker) against real Postgres, through the registry entry the run-worker endpoint
- * dispatches, with the directory stubbed: nothing without a top person; a cycle when
- * the cadence says one is due; one pass; then each active unit owner and region
- * leader looked up once per cycle.
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -41,7 +34,6 @@ vi.mock('../../../server/azure/directory', async (importOriginal) => {
   }
 })
 
-/** The audit write passes through to the real one unless a test switches it to fail. */
 const audit = vi.hoisted(() => ({ failStarted: false }))
 
 vi.mock('../../../server/db/audit', async (importOriginal) => {
@@ -93,7 +85,6 @@ beforeAll(async () => {
   for (const oid of [LEADER_FOUND, LEADER_GONE, LEADER_FLAKY, LEADER_BILL]) {
     await t.client`INSERT INTO region_leader (region_id, leader_oid, leader_email) VALUES (${r!.id}::uuid, ${oid}, ${`${oid}@ps.test`})`
   }
-  // A revoked leader is not checked.
   await t.client`INSERT INTO region_leader (region_id, leader_oid, leader_email, revoked_at)
     VALUES (${r!.id}::uuid, '9a1e0000-0000-4000-8000-0000000000c9', 'old@ps.test', NOW())`
   for (const [oid, name] of [[LEADER_FOUND, 'Lee'], [OWNER, 'Owner'], [ALICE, 'Alice']] as const) {
@@ -110,6 +101,8 @@ describe('scheduled placement-check run', () => {
     const res = await scheduled()
     expect(res).toMatchObject({ skipped: 'no-top', cycleStarted: false, pass: null })
     expect(await cycles()).toEqual([])
+    const [none] = await t.client<{ open_decisions: number | null }[]>`SELECT open_decisions FROM org_setup_setting WHERE id`
+    expect(none).toEqual({ open_decisions: null })
     expect(dir.lookups).toEqual([])
   })
 
@@ -140,6 +133,10 @@ describe('scheduled placement-check run', () => {
       ].sort((a, b) => a.oid.localeCompare(b.oid)),
     )
     expect(dir.lookups).not.toContain(LEADER_BILL)
+    const [stored] = await t.client<{ open_decisions: number | null; fresh: boolean }[]>`
+      SELECT open_decisions, (open_decisions_at > now() - interval '1 minute') AS fresh FROM org_setup_setting WHERE id`
+    expect(stored!.fresh).toBe(true)
+    expect(stored!.open_decisions).toBeGreaterThanOrEqual(0)
   })
 
   it('not due: no new cycle; only the principal whose lookup failed is tried again', async () => {
@@ -167,7 +164,6 @@ describe('scheduled placement-check run', () => {
     dir.lookups.length = 0
     const res = await runScheduledPlacementCheck(t.db, { budgetMs: 0 })
     expect(res.pass).toMatchObject({ cycleId: cycle!.id, remaining: 0 })
-    // Budget spent before the first principal: nothing written, all still due.
     expect(res.principals).toEqual({ checked: 0, notFound: 0, errors: 0, remaining: 4 })
 
     await t.db.insert(schema.teammate).values({ entraOid: '9a1e0000-0000-4000-8000-0000000000d3', email: 'new@ps.test', displayName: 'New', regionId, orgUnitId: unitId })
@@ -207,9 +203,6 @@ describe('scheduled placement-check run', () => {
   })
 
   it('an admin cycle still committing when the run looks is waited for, never superseded', async () => {
-    // The race the old read-then-insert lost: the admin's INSERT is in flight
-    // (uncommitted) while the scheduled run decides. The run must block on it and
-    // then see it, not start a newer cycle of its own.
     await t.client`UPDATE placement_check_cycle SET started_at = NOW() - interval '40 days'`
     const [owner] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE entra_oid = ${OWNER}`
     let release!: () => void
@@ -222,12 +215,12 @@ describe('scheduled placement-check run', () => {
       await held
     })
     const adminId = await insertedId
-    const before = (await cycles()).length // the admin's row is not visible yet
+    const before = (await cycles()).length
 
     let settled = false
     const run = scheduled().finally(() => { settled = true })
     await new Promise((r) => setTimeout(r, 300))
-    expect(settled).toBe(false) // blocked on the admin's lock, nothing decided
+    expect(settled).toBe(false)
 
     release()
     await adminTx
@@ -250,7 +243,6 @@ describe('scheduled placement-check run', () => {
     } finally {
       audit.failStarted = false
     }
-    // Rolled back as one: no cycle without its record, nothing for the next run to skip.
     expect(await cycles()).toEqual(before)
     expect(await auditRows()).toHaveLength(auditBefore)
 

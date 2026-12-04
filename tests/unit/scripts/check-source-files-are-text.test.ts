@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * scripts/check-source-files-are-text.mjs — the guard that stops a literal NUL
- * byte reaching the tree. A NUL makes a file `data` rather than text, so
- * ripgrep skips it as binary and every grep-based audit over it silently
- * under-reports (server/reporting/across-regions.ts shipped this way; enabling
- * the guard found the same byte in two more files nobody had flagged).
- *
- * Detection itself is one byte comparison. What is worth pinning is COVERAGE,
- * because that is what went wrong twice while writing this guard: the first
- * version walked a hand-maintained directory allowlist, which silently missed
- * plugin/, copilot-plugin/, infra/, every root-level file and every .sh /
- * .css / .bicep / .py / extensionless file. Enumerating tracked files inverts
- * the default so a new file type is covered until declared binary.
- *
- * The subprocess tests exist because the earlier suite drove only the exported
- * helpers: flipping process.exit(1) to exit(0), or deleting main(), left every
- * assertion green while CI silently stopped failing.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync, readFileSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -29,13 +11,11 @@ import {
   BINARY_EXTS,
 } from '../../../scripts/check-source-files-are-text.mjs'
 
-// The escape, never the raw byte — this file is subject to its own guard.
 const NUL = '\u0000'
 const SCRIPT = resolve(__dirname, '../../../scripts/check-source-files-are-text.mjs')
 
 let base: string
 
-/** A throwaway git repo, because the guard enumerates via `git ls-files`. */
 function initRepo(dir: string) {
   execFileSync('git', ['init', '-q'], { cwd: dir })
   execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir })
@@ -56,7 +36,6 @@ beforeAll(() => {
 
   write(base, 'server/clean.ts', 'export const a = 1\n')
   write(base, 'server/dirty.ts', `const k = \`x${NUL}y\`\n`)
-  // Every path the ALLOWLIST version silently missed.
   write(base, 'plugin/scripts/enroll.mjs', `bad${NUL}\n`)
   write(base, 'copilot-plugin/scripts/status.mjs', `bad${NUL}\n`)
   write(base, 'infra/main.bicep', `param x string${NUL}\n`)
@@ -65,14 +44,11 @@ beforeAll(() => {
   write(base, 'Dockerfile', `FROM node${NUL}\n`)
   write(base, 'nuxt.config.ts', `export default {}${NUL}\n`)
   write(base, 'plugin/.claude-plugin/plugin.json', `{"a":"${NUL}"}\n`)
-  // A real binary asset must NOT fail the build.
   write(base, 'docs/logo.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]))
   write(base, 'docs/design/.thumbnail', Buffer.from([0x00, 0x01, 0x00]))
-  // Untracked files are not the guard's business.
   write(base, 'scratch/untracked.ts', `nope${NUL}\n`)
 
   trackAll(base)
-  // Track everything EXCEPT the scratch dir, to pin the tracked-only contract.
   execFileSync('git', ['rm', '--cached', '-q', '-r', 'scratch'], { cwd: base })
 })
 
@@ -116,20 +92,14 @@ describe('binary assets and tracking', () => {
   })
 
   it('classifies a dotfile whose whole name is the extension', () => {
-    // `.thumbnail` looked extensionless — i.e. text — and failed the build.
     expect(isBinaryAsset('a/.thumbnail')).toBe(true)
-    expect(isBinaryAsset('a/x.PNG')).toBe(true) // case-insensitive
+    expect(isBinaryAsset('a/x.PNG')).toBe(true)
     expect(isBinaryAsset('a/Dockerfile')).toBe(false)
     expect(isBinaryAsset('a/.gitignore')).toBe(false)
     expect(isBinaryAsset('a/.npmrc')).toBe(false)
   })
 
   it('does not classify an EXTENSIONLESS file by its whole name', () => {
-    /*
-     * No dot means no extension. Falling back to the whole name would skip a
-     * file literally called `bin`, `node` or `class` as a binary asset — a
-     * silent hole of exactly the kind this guard exists to close.
-     */
     expect(isBinaryAsset('a/png')).toBe(false)
     expect(isBinaryAsset('a/bin')).toBe(false)
     expect(isBinaryAsset('a/node')).toBe(false)
@@ -163,8 +133,6 @@ describe('detection', () => {
     const abs = join(base, rel)
     chmodSync(abs, 0o000)
     try {
-      // Running as root defeats the permission bit; skip rather than assert a
-      // property the environment cannot produce.
       let readable = true
       try {
         readFileSync(abs)
@@ -185,10 +153,6 @@ describe('detection', () => {
   })
 })
 
-/*
- * The helpers above can all be correct while the executable does nothing. These
- * run the script the way CI does.
- */
 describe('the executable itself', () => {
   it('exits non-zero and annotates when a tracked file carries a NUL', () => {
     const r = spawnSync(process.execPath, [SCRIPT], { cwd: base, encoding: 'utf8' })
@@ -206,7 +170,6 @@ describe('the executable itself', () => {
       trackAll(clean)
       const r = spawnSync(process.execPath, [SCRIPT], { cwd: clean, encoding: 'utf8' })
       expect(r.status).toBe(0)
-      // Claims only what it verified — not "are plain text".
       expect(r.stdout).toContain('contain no NUL bytes')
     } finally {
       rmSync(clean, { recursive: true, force: true })

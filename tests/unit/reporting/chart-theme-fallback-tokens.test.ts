@@ -1,11 +1,3 @@
-/*
- * The chart theme's server-render fallback colours must equal the brand tokens.
- *
- * useChartTheme keeps a second copy of every colour it reads (FALLBACK) for a server render or a
- * missing token. Nothing tied that copy to brand-tokens.css, so a token change (a contrast fix, a
- * new lane hue) would leave server-rendered charts in the old colour (#493). This reads the
- * :root block of brand-tokens.css, follows var() aliases, and compares every colour entry.
- */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'

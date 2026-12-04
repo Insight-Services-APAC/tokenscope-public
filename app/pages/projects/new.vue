@@ -1,14 +1,7 @@
 <script setup lang="ts">
-/*
- * New project (Journey 4; docs/design/project-requests/00-spec.md §2). Serves
- * admins and Project Managers (the PMO list). One atomic call creates the
- * project, its PM and its baseline budget: admins post to /admin/projects
- * when the region is in their scope, everyone else to /projects, where the
- * server applies the PMO gate. People who can do neither are pointed at the
- * request form.
- */
 import { computed, ref, watch } from 'vue'
 import type { Crumb } from '../../components/ui/Breadcrumb.vue'
+import BudgetSuggestion from '../../components/projects/BudgetSuggestion.vue'
 import TeammatePicker, { type PickedTeammate } from '../../components/projects/TeammatePicker.vue'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { afterCreatePath } from '../../composables/useProjectCreate'
@@ -31,7 +24,6 @@ const isPmo = computed(() => capabilities.value?.can_create_projects === true)
 const canCreate = computed(() => isAdmin.value || isPmo.value)
 const homeRegionId = computed(() => session.value?.regionId ?? '')
 
-/** Regions this person may create in: an admin's scope, widened by a PMO grant. */
 const regionOptions = computed(() => {
   const pmoAnywhere = isPmo.value && !capabilities.value?.pm_own_region_only
   if (isOrgWide.value || pmoAnywhere) return allRegions.value
@@ -47,15 +39,6 @@ const pm = ref<PickedTeammate | null>(null)
 const endDate = ref('')
 const budgetUsd = ref('')
 
-/*
- * The region and the budget period DEFAULT from data that may land after setup
- * (the picker units, the server clock), so each is derived: the person's pick
- * while it is still valid, else the default. A watcher seeding a ref fired on
- * the client, where the data is already in the payload, but never on the server
- * after setup, so the server rendered no region and an admin got a hydration
- * mismatch ("Project manager" vs "Project manager (optional)": the admin route
- * depends on the region).
- */
 const regionPick = ref<string | null>(null)
 const regionId = computed<string>({
   get: () => {
@@ -86,8 +69,6 @@ const couOptions = computed(() => units.value.filter((u) => u.region_id === regi
 watch(regionId, () => {
   if (!couOptions.value.some((u) => u.id === couId.value)) couId.value = ''
 })
-// A Project Manager becomes the PM by default. An admin's PM is optional, as the
-// admin flow has always been: they often set a project up for someone else.
 watch(
   [session, isAdmin],
   ([s, admin]) => {
@@ -98,7 +79,6 @@ watch(
   { immediate: true },
 )
 
-/** Admins use the admin route inside their scope; otherwise the PMO route decides. */
 const route = computed<'admin' | 'pmo'>(() =>
   isAdmin.value && (isOrgWide.value || regionId.value === homeRegionId.value) ? 'admin' : 'pmo',
 )
@@ -310,6 +290,13 @@ async function submit() {
               >
             </label>
           </div>
+          <BudgetSuggestion
+            v-if="regionId"
+            :type="type"
+            :region-id="regionId"
+            testid="new-project-budget-suggestion"
+            @use="(v) => (budgetUsd = v)"
+          />
           <p class="text-[11px] text-carbon-3 mt-3 leading-relaxed">
             A budget is for reporting: spend is compared against it, and going over it blocks nothing.
           </p>

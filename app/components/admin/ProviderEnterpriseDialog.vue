@@ -1,25 +1,4 @@
 <script setup lang="ts">
-/*
- * ProviderEnterpriseDialog — create OR edit a provider_enterprise (the
- * credential-custody / onboarding unit above provider_org). GitHub holds one
- * manage_billing PAT per enterprise here; Anthropic's per-org key stays on the
- * org, but an Anthropic enterprise can still be registered as a grouping parent.
- *
- * One dialog, two modes:
- *   - create (target === null && open)      → POST   .../enterprises
- *   - edit   (target is an existing row)     → PATCH  .../enterprises/{id}
- * In edit mode `provider` is IMMUTABLE (it flips the credential env-prefix and the
- * api_kind relationship of linked orgs — the server rejects a provider change), so
- * the select is shown read-only.
- *
- * external_id is stored LOWERCASE (mig 0062): an anthropic org id is case-
- * insensitive (auto-lowercased server-side), but a github SLUG must already be
- * lowercase — we hint it and the server rejects a mixed-case slug loudly.
- *
- * Server validation (400/409) is surfaced inline; the key value is NEVER sent back
- * to us — only a presence flag in the list. A11y mirrors SetBudgetDialog /
- * AddTeammateDialog (role=dialog, aria-modal, Escape, focus-trap, first-field focus).
- */
 import { ref, computed, watch, type Ref } from 'vue'
 import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
@@ -34,20 +13,14 @@ export interface EnterpriseEditTarget {
   reconciliationMode: string
   billing: string
   credentialSecretName: string | null
-  /* ADR-0010 D1/D2 — Copilot billing structure (GitHub only). null = unset.
-   * FORECAST/SHOWBACK reference only — see the "Copilot billing" section copy below. */
   flatSeatPriceUsd: number | null
   includedAllowanceUsd: number | null
-  /* ADR-0011 D10 — configurable per-enterprise pooled-overage allocation policy. */
   overageAllocationPolicy: string
-  /** GitHub App id (mig 0078). Non-null = App credential path opted in. */
   githubAppId: string | null
 }
 
 const props = defineProps<{
-  /* When null the dialog is in CREATE mode; a target puts it in EDIT mode. */
   target: EnterpriseEditTarget | null
-  /* Drives open-state independently of target so CREATE (target=null) can open. */
   open: boolean
 }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
@@ -61,16 +34,9 @@ const displayName = ref('')
 const reconciliationMode = ref<'reconciled' | 'indicative'>('indicative')
 const billing = ref<'billed' | 'tracked'>('tracked')
 const credentialSecretName = ref('')
-// ADR-0010 D1/D2 — Copilot billing structure (GitHub only). Strings so an empty
-// field cleanly means "unset / disabled" (vs 0, which means "free"). FORECAST/
-// SHOWBACK reference only (see the section copy below) — never the bill-net source.
 const flatSeatPriceUsd = ref('')
 const includedAllowanceUsd = ref('')
-// ADR-0011 D10 — configurable per-enterprise pooled-overage allocation policy.
-// consumption-share is Insight's default.
 const overageAllocationPolicy = ref<'consumption-share' | 'excess-share' | 'excess-equal' | 'seat-share'>('consumption-share')
-// GitHub App id (mig 0078) — opt into the App credential path. Empty = PAT mode (the
-// default). github-only (the field is hidden for anthropic).
 const githubAppId = ref('')
 const saving = ref(false)
 const error = ref<string | null>(null)
@@ -103,12 +69,8 @@ useModalA11y({
   },
 })
 
-// Copilot billing fields apply to GitHub only (Anthropic Claude is pure metered —
-// no flat seat, no allowance). Hidden for anthropic so the form can't set nonsense.
 const showCopilotBilling = computed(() => provider.value === 'github')
 
-// A money field is valid when blank (= unset) OR a finite number >= 0. Coerce to string
-// first — a <input type="number"> v-model can hand back a number, not a string.
 function moneyInvalid(v: string | number): boolean {
   const t = String(v ?? '').trim()
   if (t === '') return false
@@ -117,13 +79,11 @@ function moneyInvalid(v: string | number): boolean {
 }
 const flatInvalid = computed(() => showCopilotBilling.value && moneyInvalid(flatSeatPriceUsd.value))
 const allowanceInvalid = computed(() => showCopilotBilling.value && moneyInvalid(includedAllowanceUsd.value))
-// null when blank; the numeric value otherwise.
 function moneyOrNull(v: string | number): number | null {
   const t = String(v ?? '').trim()
   return t === '' ? null : Number(t)
 }
 
-// github slugs are lowercase-only (the slug is part of the credential lane key).
 const githubSlugWarn = computed(
   () =>
     provider.value === 'github' &&
@@ -133,7 +93,6 @@ const githubSlugWarn = computed(
 const credInvalid = computed(
   () => credentialSecretName.value.length > 0 && !CRED_RE.test(credentialSecretName.value),
 )
-// App id: github-only, digits only. (anthropic never sends it — the field is hidden.)
 const appIdInvalid = computed(
   () => provider.value === 'github' && githubAppId.value.trim().length > 0 && !APP_ID_RE.test(githubAppId.value.trim()),
 )
@@ -148,7 +107,6 @@ const canSubmit = computed(() => {
   return true
 })
 
-// Re-validate as the user types so a stale server error clears.
 watch(
   [
     externalId,
@@ -171,16 +129,12 @@ async function save() {
   saving.value = true
   error.value = null
   const cred = credentialSecretName.value.trim() ? credentialSecretName.value.trim() : null
-  // Copilot billing applies to GitHub only; null for anthropic (clears any stray value).
   const flat = showCopilotBilling.value ? moneyOrNull(flatSeatPriceUsd.value) : null
   const allowance = showCopilotBilling.value ? moneyOrNull(includedAllowanceUsd.value) : null
-  // App id only for github; empty → null (PAT mode / clears App mode on PATCH).
   const appId =
     provider.value === 'github' && githubAppId.value.trim() ? githubAppId.value.trim() : null
   try {
     if (isEdit.value && props.target) {
-      // PATCH: provider is immutable — send only the mutable fields. githubAppId is sent
-      // explicitly (null clears App mode) so toggling App↔PAT is a first-class edit.
       await $fetch(`/api/v1/admin/reconciliation/enterprises/${props.target.id}`, {
         method: 'PATCH',
         body: {
@@ -351,9 +305,6 @@ async function save() {
           </p>
         </div>
 
-        <!-- GitHub App credential opt-in (mig 0078). github-only. Non-empty = App mode:
-             the credential secret name then points at the App PRIVATE KEY env
-             (NUXT_GITHUB_APP_KEY_<NAME>, base64 PEM) instead of a PAT. Empty = PAT mode. -->
         <div v-if="provider === 'github'" class="mt-3">
           <label for="pe-app-id" class="text-[12px] font-semibold text-carbon">
             GitHub App id <span class="text-carbon-3 font-normal">(optional — opts into App auth)</span>
@@ -377,9 +328,6 @@ async function save() {
           </p>
         </div>
 
-        <!-- ADR-0011 D6/D8/D9/D10: GitHub Copilot billing structure. GitHub only — Claude/
-             Anthropic is pure metered (no flat seat, no allowance), so this section is hidden
-             there. -->
         <div v-if="showCopilotBilling" class="mt-5 pt-4 border-t border-calm-2" data-testid="pe-copilot-billing">
           <p class="text-[12px] font-bold uppercase tracking-[1.2px] text-brand-harmony">Copilot billing</p>
           <p class="text-[12px] text-carbon-2 mt-1">
@@ -394,7 +342,7 @@ async function save() {
             These are the <strong>current</strong> values. Rates are effective-dated: a change
             here does not itself re-cost a closed month. Manage dated rate-plan history — including future
             scheduled changes — from this enterprise's row action on
-            <strong>Policies → Provider governance</strong>.
+            <strong>Data → Providers &amp; reconciliation → Provider governance</strong>.
           </p>
 
           <div class="grid grid-cols-2 gap-3 mt-3">

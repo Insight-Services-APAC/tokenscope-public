@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * The project page's chargeback lens body, shared by member depth and reports
- * depth. Renders only what the server's `chargeback` block carries
- * (docs/design/project-chargeback-lens.md); it computes no money of its own.
- */
 import { computed } from 'vue'
 import SettlingStateChip from '../reporting/SettlingStateChip.vue'
 import DrillName from '../reporting/DrillName.vue'
@@ -22,7 +17,6 @@ const props = defineProps<{
   block: ProjectChargeback<ProjectChargebackMemberContributors | ProjectChargebackScopedContributors>
   window: ProjectChargebackWindow
   windowWord: string
-  /** Reports depth only: resolves a named row's drill; null renders plain text. */
   drillTarget?: (row: ScopedNamed) => DrillTarget | null
 }>()
 
@@ -37,11 +31,6 @@ interface Row {
   scoped?: ScopedNamed
 }
 
-/*
- * One row list for both depths. Member depth names every member, or (cou-owner)
- * shows one aggregate over `member_count`; reports depth names in-scope rows and
- * folds the rest into the server's single labelled remainder.
- */
 const rows = computed<Row[]>(() => {
   const c = props.block.contributors
   if ('named' in c) {
@@ -78,11 +67,6 @@ const rows = computed<Row[]>(() => {
   return []
 })
 
-/*
- * The axis comes from the payload's own window: `days_elapsed` counts days
- * begun, so a window still in progress has today as its last begun day, drawn
- * partial; a complete window runs to its own `to`.
- */
 const axis = computed(() => {
   const w = props.window
   const start = Date.parse(`${w.from}T00:00:00Z`)

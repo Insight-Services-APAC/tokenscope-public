@@ -1,19 +1,3 @@
-/*
- * shared/usage/lanes — the provider-agnostic lane registry (commit 1 of the
- * copilot-surface-lanes design: a strictly BEHAVIOR-PRESERVING inversion of
- * vendor.ts into per-provider adapters).
- *
- * Pins:
- *   - registry composition ORDER: adapters in list order, each adapter's lanes
- *     in declared order — the canonical UI lane order derives from it;
- *   - registry invariants: a lane id declared by two adapters throws, and a
- *     tool claimed by two lanes throws (a double-claimed tool would
- *     DOUBLE-COUNT its spend in the per-lane SQL splits);
- *   - THE REFACTOR GUARD: VENDOR_LANES / VENDOR_LABELS / toolToVendor are
- *     pinned to the LITERAL pre-refactor #142 values (not re-derived from the
- *     adapters — hardcoded, so any drift introduced by the registry inversion
- *     fails here even if vendor.test.ts's derived expectations drift with it).
- */
 import { describe, it, expect } from 'vitest'
 import { buildLaneRegistry, type ProviderSurfaceAdapter } from '../../../shared/usage/lanes'
 import { claudeSurfaceAdapter, NON_CODE_CLAUDE_TOOLS } from '../../../shared/usage/surface'
@@ -24,6 +8,7 @@ import {
   GITHUB_FIREWALL_EXCLUSIONS,
 } from '../../../shared/usage/github-surface'
 import { toolToVendor, VENDOR_LANES, VENDOR_LABELS } from '../../../shared/usage/vendor'
+import { microsoftSurfaceAdapter, M365_COPILOT_TOOL, m365IncompleteNote, m365IncompleteNoteOf } from '../../../shared/usage/microsoft-surface'
 
 describe('buildLaneRegistry composition', () => {
   const a: ProviderSurfaceAdapter = {
@@ -98,8 +83,7 @@ describe('buildLaneRegistry composition', () => {
 
 describe('the real adapters', () => {
   it('no tool is claimed twice across the shipped providers (registry invariant holds)', () => {
-    // Composition throws on a double-claim, so merely building it is the assertion.
-    const reg = buildLaneRegistry([claudeSurfaceAdapter, githubSurfaceAdapter])
+    const reg = buildLaneRegistry([claudeSurfaceAdapter, githubSurfaceAdapter, microsoftSurfaceAdapter])
     expect(reg.lanedTools).toHaveLength(new Set(reg.lanedTools).size)
   })
 
@@ -114,8 +98,6 @@ describe('the real adapters', () => {
     expect(githubSurfaceAdapter.provider).toBe('github')
     expect(githubSurfaceAdapter.lanes).toEqual([
       { id: 'copilot', label: 'Copilot', tools: ['copilot-cli', 'copilot-app'] },
-      // D4 §A usage-lane split: the coding-agent DISPLAY lane, right after the
-      // interactive usage lane and before the §B chargeback lanes.
       { id: 'copilot-agent', label: 'Copilot Coding Agent', tools: ['copilot-agent'] },
       { id: 'copilot-license', label: 'Copilot License', tools: [] },
       { id: 'copilot-usage', label: 'Copilot Usage', tools: [] },
@@ -123,9 +105,27 @@ describe('the real adapters', () => {
     ])
   })
 
+  it("microsoft adapter: one 'microsoft' usage lane owning the m365-copilot tool; never a chargeback lane", () => {
+    expect(microsoftSurfaceAdapter.provider).toBe('microsoft')
+    expect(microsoftSurfaceAdapter.lanes).toEqual([
+      { id: 'microsoft', label: 'Microsoft 365 Copilot', tools: ['m365-copilot'] },
+    ])
+    expect(M365_COPILOT_TOOL).toBe('m365-copilot')
+    expect(toolToVendor('m365-copilot')).toBe('microsoft')
+  })
+
+  it('m365IncompleteNoteOf names the unpriced months of every read once, in order', () => {
+    expect(m365IncompleteNoteOf(['2026-01'], ['2026-11', '2026-01'])).toBe('dollars incomplete: no credit price for 2026-01, 2026-11')
+    expect(m365IncompleteNoteOf(null, ['2026-11'])).toBe('dollars incomplete: no credit price for 2026-11')
+    expect(m365IncompleteNoteOf(undefined, [])).toBeNull()
+  })
+  it('m365IncompleteNote names the unpriced months, and is null when there are none', () => {
+    expect(m365IncompleteNote(['2026-10', '2026-11'])).toBe('dollars incomplete: no credit price for 2026-10, 2026-11')
+    expect(m365IncompleteNote([])).toBeNull()
+    expect(m365IncompleteNote(undefined)).toBeNull()
+  })
+
   it('GITHUB_FIREWALL_EXCLUSIONS = every lane id ∪ every §A usage tool, deduped — the ONE §B Anthropic-arm exclusion set (r1 finding 1)', () => {
-    // Exact contents, pinned: the five lane ids + the two §A tool literals that
-    // are not already lane ids ('copilot-agent' is both — deduped once).
     expect(GITHUB_FIREWALL_EXCLUSIONS).toEqual([
       'copilot',
       'copilot-agent',
@@ -135,7 +135,6 @@ describe('the real adapters', () => {
       'copilot-cli',
       'copilot-app',
     ])
-    // Derivation invariants: covers BOTH source sets, nothing else, no dupes.
     const set = new Set(GITHUB_FIREWALL_EXCLUSIONS)
     expect(set.size).toBe(GITHUB_FIREWALL_EXCLUSIONS.length)
     for (const id of [...GITHUB_LANES, ...GITHUB_USAGE_TOOLS]) expect(set.has(id)).toBe(true)
@@ -143,14 +142,6 @@ describe('the real adapters', () => {
   })
 })
 
-/*
- * The commit-1 refactor guard, extended by the D2 lane split (commit 2) and the
- * D4 usage-lane split (commit 3): the ONLY intentional deltas from the
- * pre-registry #142 surface are the three §B Copilot chargeback lanes plus the
- * 'copilot-agent' §A usage lane, inserted after 'copilot' and before 'other'.
- * Everything else stays byte-identical — still hardcoded literals, so drift
- * fails here even if vendor.test.ts's derived expectations drift with it.
- */
 describe('lane-surface guard — #142 values + the three §B chargeback lanes + the D4 copilot-agent usage lane', () => {
   it('VENDOR_LANES: the exact canonical array, in order', () => {
     expect(VENDOR_LANES).toEqual([
@@ -167,6 +158,7 @@ describe('lane-surface guard — #142 values + the three §B chargeback lanes + 
       'copilot-license',
       'copilot-usage',
       'copilot-unclassified',
+      'microsoft',
       'other',
     ])
   })
@@ -186,6 +178,7 @@ describe('lane-surface guard — #142 values + the three §B chargeback lanes + 
       'copilot-license': 'Copilot License',
       'copilot-usage': 'Copilot Usage',
       'copilot-unclassified': 'Copilot (unclassified)',
+      microsoft: 'Microsoft 365 Copilot',
       other: 'Other',
     })
   })
@@ -193,7 +186,6 @@ describe('lane-surface guard — #142 values + the three §B chargeback lanes + 
   it('toolToVendor: the exact pre-refactor mapping, incl. the catch-all', () => {
     expect(toolToVendor('claude-code')).toBe('claude')
     expect(toolToVendor('copilot-cli')).toBe('copilot')
-    // D4: the coding-agent lane id == its view-emitted tool literal.
     expect(toolToVendor('copilot-agent')).toBe('copilot-agent')
     expect(toolToVendor('claude-ai')).toBe('claude-ai')
     expect(toolToVendor('claude-cowork')).toBe('claude-cowork')

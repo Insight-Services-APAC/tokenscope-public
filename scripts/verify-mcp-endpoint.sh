@@ -1,42 +1,4 @@
 #!/usr/bin/env bash
-#
-# verify-mcp-endpoint.sh — prove the MCP endpoint is REACHABLE on a deployed
-# target, without a credential.
-#
-# WHY THIS EXISTS. MCP is a crucial product surface and it shipped dead to dev:
-# a Host allowlist that was right on Front-Door-fronted environments and wrong
-# on the WAF-fronted one rejected every request with `Invalid Host header`.
-# Nothing noticed. deploy.yml's health check cannot help — for dev it exits with
-# `UNVERIFIED` because the GitHub runner can neither resolve the internal
-# Container App FQDN nor reach the WAF host — and `/healthz` says nothing about
-# MCP anyway.
-#
-# WHAT IT ASSERTS, and why an unauthenticated probe is sufficient. The handler
-# validates the Host allowlist BEFORE authenticating, so the status alone
-# separates the two failure modes:
-#
-#   401 + WWW-Authenticate: Bearer resource_metadata=…  → transport reachable,
-#        Host accepted, OAuth discovery advertised. This is PASS.
-#   403 + "Invalid Host header"                          → the deployment is
-#        fronted by a proxy the app does not know it is behind. This is the
-#        dev outage, and it is now one curl away.
-#   anything else                                        → fail loudly.
-#
-# It deliberately does NOT mint a token: a check that needs a credential is a
-# check nobody runs after a deploy.
-#
-# Usage:
-#   scripts/verify-mcp-endpoint.sh https://tokenscope.example.com
-#   scripts/verify-mcp-endpoint.sh            # defaults to $MCP_VERIFY_BASE_URL
-#   scripts/verify-mcp-endpoint.sh <backend-fqdn> --expect-origin https://public.host
-#
-# --expect-origin states which origin OAuth discovery SHOULD advertise. Default
-# is the URL you probed; override it only when deliberately probing a backend
-# FQDN on a deployment that pins a different public origin.
-#
-# Run it from a network that can actually reach the target (for dev: inside the
-# corporate zone — NOT a stock GitHub runner, which reaches neither dev's
-# internal FQDN nor its WAF host).
 set -euo pipefail
 
 BASE_URL=""
@@ -72,12 +34,6 @@ echo "→ probing $MCP_URL (no credential)"
 BODY_FILE="$(mktemp)"
 trap 'rm -f "$BODY_FILE"' EXIT
 
-# -D - captures headers so the WWW-Authenticate assertion is on the real
-# response, not inferred from the status.
-# Capture curl's OWN exit status separately from the HTTP status. `|| true`
-# alone would let a transport error that still emitted 401 headers (truncated
-# body, TLS failure mid-stream, connection reset) reach the PASS branch — a
-# verification script that can pass on a broken connection is worse than none.
 set +e
 HEADERS="$(
   curl -sS -m 30 -o "$BODY_FILE" -D - -w '\n__STATUS__=%{http_code}\n' \
@@ -108,17 +64,7 @@ fi
 
 case "$STATUS" in
   401)
-    # The RFC 9728 pointer is what actually makes an MCP client start OAuth; a
-    # bare 401 without it is indistinguishable from a broken endpoint on the
-    # client side. Assert the POINTER'S VALUE, not merely that the parameter
-    # appears: a metadata URL on the wrong origin sends the client to OAuth
-    # against a host it cannot reach, which is a different outage wearing the
-    # same 401.
-    # `|| true` is load-bearing: under `set -euo pipefail`, grep finding
-    # nothing fails the pipeline and aborts the script mid-assignment, so the
-    # "401 with no pointer" diagnostic below was unreachable dead code. It
-    # exited 1 with no message at all — the failure mode this script exists to
-    # replace. Found by adversarial review, reproduced before fixing.
+    # why(invariant): the trailing || true keeps a grep miss from aborting under set -e before the no-pointer diagnostic
     POINTER="$(printf '%s' "$HEADERS" \
       | grep -i 'www-authenticate:' \
       | sed -n 's/.*resource_metadata="\([^"]*\)".*/\1/p' | tail -1 || true)"
@@ -128,17 +74,6 @@ case "$STATUS" in
       printf '%s\n' "$HEADERS" >&2
       exit 1
     fi
-    # Must be an ABSOLUTE http(s) URL at the RFC 9728 well-known path, with no
-    # userinfo. A relative, truncated, or credential-bearing value is a pointer
-    # no client should follow.
-    # Authority = anything that is not a delimiter. Stated as a NEGATED class so
-    # the rule reads as the rule ("no slash, whitespace, userinfo, query or
-    # fragment between the scheme and the well-known path") instead of as an
-    # allowlist of URL punctuation. The allowlist form was correct — verified
-    # against IPv6 literals, ports, userinfo and relative URLs — but it contains
-    # a literal `[` and a trailing `-`, so it LOOKS unterminated. PR review read
-    # it as a bug; a reviewer who "fixes" that would break the check silently,
-    # and this script's whole job is to not fail silently.
     if ! printf '%s' "$POINTER" \
       | grep -Eq '^https?://[^/[:space:]@?#]+/\.well-known/oauth-protected-resource$'; then
       echo "✗ FAIL — resource_metadata is not a clean absolute RFC 9728 metadata URL: $POINTER" >&2
@@ -146,12 +81,6 @@ case "$STATUS" in
       echo "         with no userinfo, query or fragment." >&2
       exit 1
     fi
-    # STRICT BY DEFAULT. A pointer to the wrong origin sends the client to OAuth
-    # against a host it may not reach — an MCP outage wearing a 401. So the
-    # advertised origin must equal what we probed, UNLESS the caller says
-    # otherwise: probing a backend FQDN on a deployment with a pinned public
-    # origin correctly advertises the public one, and --expect-origin is how
-    # you state that intent rather than have the script guess.
     POINTER_ORIGIN="$(printf '%s' "$POINTER" | sed -E 's|^(https?://[^/]+).*|\1|')"
     WANT_ORIGIN="${EXPECT_ORIGIN:-$BASE_URL}"
     if [ "$POINTER_ORIGIN" != "$WANT_ORIGIN" ]; then

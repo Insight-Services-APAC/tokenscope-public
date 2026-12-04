@@ -1,27 +1,3 @@
-# ps-json.ps1 - the JSON reader/writer the PowerShell setup scripts share.
-#
-# Dot-sourced by claude-redeem.ps1 and device-id.ps1. Not run on its own.
-#
-# WHY NOT ConvertFrom-Json / ConvertTo-Json. Those cmdlets do not round-trip a
-# settings file the way the Node redeem does, and settings.json is a file the
-# person owns:
-#   - Windows PowerShell 5.1's ConvertTo-Json stops at depth 2 by default and
-#     escapes < > & ' as < etc., so a `permissions` block comes back
-#     rewritten or truncated.
-#   - PowerShell 7's ConvertFrom-Json turns ISO-8601 strings into DateTime.
-#   - Neither accepts keys that differ only in case, and 5.1 rejects "".
-# This file implements JSON.parse / JSON.stringify(v, null, 2) closely enough
-# that the PowerShell redeem writes the same bytes as claude-redeem.mjs
-# (tests/unit/plugin/claude-redeem-ps1.test.ts compares them).
-#
-# Value model: object -> OrderedDictionary (ordinal, case-sensitive keys);
-# array -> List[object]; string -> [string]; true/false -> [bool];
-# null -> $null; number -> [Tuple[string]] holding the number's source text.
-# Numbers are written back as their source text: JSON.stringify would rewrite a
-# non-canonical number (1.50 -> 1.5), so that is the one place the two differ.
-#
-# Windows PowerShell 5.1 syntax only. ASCII only: 5.1 reads a BOM-less script
-# in the ANSI code page.
 
 function New-TsJsonObject {
   return ,(New-Object System.Collections.Specialized.OrderedDictionary -ArgumentList ([System.StringComparer]::Ordinal))
@@ -52,12 +28,9 @@ function Skip-TsJsonWhitespace($St) {
 
 function Read-TsJsonString($St) {
   $s = $St.s
-  # Caller has seen the opening quote.
   $St.i++
   $sb = New-Object System.Text.StringBuilder
   while ($true) {
-    # The plain run in one step: ~/.claude.json can be hundreds of KB, and a
-    # per-character loop in PowerShell is slow enough to notice.
     $run = $script:TsJsonPlainRunRe.Match($s, $St.i)
     if ($run.Length -gt 0) {
       [void]$sb.Append($run.Value)
@@ -115,7 +88,6 @@ function Read-TsJsonValue($St, [int]$Depth) {
       if ($St.i -ge $s.Length -or $s[$St.i] -ne ':') { throw "json: expected ':' at $($St.i)" }
       $St.i++
       $val = Read-TsJsonValue $St ($Depth + 1)
-      # JSON.parse: a repeated key keeps its FIRST position and its LAST value.
       $obj[$key] = $val
       Skip-TsJsonWhitespace $St
       if ($St.i -ge $s.Length) { throw 'json: unterminated object' }
@@ -157,8 +129,6 @@ function Read-TsJsonValue($St, [int]$Depth) {
   throw "json: unexpected character at $($St.i)"
 }
 
-# Parse a whole document. Throws (with a position, never the text) on anything
-# JSON.parse would refuse, including a leading byte-order mark.
 function ConvertFrom-TsJson([string]$Text) {
   $st = @{ s = $Text; i = 0 }
   $v = Read-TsJsonValue $st 0
@@ -167,8 +137,6 @@ function ConvertFrom-TsJson([string]$Text) {
   return ,$v
 }
 
-# JSON.stringify's string escaping: the short escapes, \u00xx for the other
-# control characters, and \uXXXX for a lone surrogate. Everything else raw.
 function ConvertTo-TsJsonString([string]$Value) {
   $sb = New-Object System.Text.StringBuilder
   [void]$sb.Append('"')
@@ -199,8 +167,6 @@ function ConvertTo-TsJsonString([string]$Value) {
   return $sb.ToString()
 }
 
-# A JavaScript object lists array-index keys ("0", "17") first, in numeric
-# order, then the rest in insertion order. JSON.stringify follows that order.
 function Get-TsJsonKeyOrder($Obj) {
   $index = New-Object 'System.Collections.Generic.List[object]'
   $other = New-Object 'System.Collections.Generic.List[string]'
@@ -216,7 +182,6 @@ function Get-TsJsonKeyOrder($Obj) {
   return ,(@($sorted) + @($other))
 }
 
-# JSON.stringify($Value, null, 2) for the value model above.
 function ConvertTo-TsJson($Value, [string]$Indent = '') {
   if ($null -eq $Value) { return 'null' }
   if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
@@ -241,8 +206,6 @@ function ConvertTo-TsJson($Value, [string]$Indent = '') {
   throw 'json: value of an unsupported type'
 }
 
-# `{ ...value }` in JavaScript: an object's own keys, an array's or a string's
-# indexes, nothing for anything else. Returns a new object.
 function Copy-TsJsonSpread($Value) {
   $out = New-TsJsonObject
   if (Test-TsJsonObject $Value) {
@@ -255,7 +218,6 @@ function Copy-TsJsonSpread($Value) {
   return ,$out
 }
 
-# A string member of a parsed object, or '' (absent, null, or not a string).
 function Get-TsJsonString($Obj, [string]$Key) {
   if (-not (Test-TsJsonObject $Obj)) { return '' }
   if (-not $Obj.Contains($Key)) { return '' }
@@ -264,15 +226,12 @@ function Get-TsJsonString($Obj, [string]$Key) {
   return ''
 }
 
-# A member of a parsed object, or $null.
 function Get-TsJsonMember($Obj, [string]$Key) {
   if (-not (Test-TsJsonObject $Obj)) { return $null }
   if (-not $Obj.Contains($Key)) { return $null }
   return ,$Obj[$Key]
 }
 
-# Bytes as UTF-8 text, no BOM stripping (JSON.parse refuses a BOM, and so does
-# ConvertFrom-TsJson), invalid sequences replaced as Node's 'utf8' does.
 function ConvertFrom-TsUtf8([byte[]]$Bytes) {
   return (New-Object System.Text.UTF8Encoding -ArgumentList $false, $false).GetString($Bytes)
 }

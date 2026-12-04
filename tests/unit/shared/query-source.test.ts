@@ -1,26 +1,7 @@
 // @vitest-environment node
-/*
- * query_source classification — the wire vocabulary, pinned.
- *
- * WHY THIS EXISTS. Every consumer used to test `query_source === 'main'`.
- * Claude Code has never emitted that string: it sends its own query-source
- * token (`repl_main_thread`, `agent:custom`, `compact`, …) and keeps `main`
- * for a *category* it puts in a separate field, off the OTLP wire. The result
- * was a live insight claiming "100% of your classified token volume is harness
- * overhead" over 16.9B tokens with `main_tokens: 0`.
- *
- * The vocabulary below is not invented: it is the allow-list extracted from the
- * shipped Claude Code binary (v2.1.247), recorded in
- * docs/development/claude-code-telemetry-contract.md §Query-source vocabulary.
- * If Anthropic adds a lane, this table is where it gets classified.
- *
- * RED ON REVERT: restore the `=== 'main'` equality in `classifyQuerySource` and
- * every CLAUDE_MAIN case below goes red.
- */
 import { describe, it, expect } from 'vitest'
 import { classifyQuerySource, querySourceLabel } from '../../../shared/usage/query-source'
 
-/** Claude Code values whose category is `main` or `subagent` — the teammate's own work. */
 const CLAUDE_MAIN = [
   'repl_main_thread',
   'repl_main_thread:outputStyle:custom',
@@ -35,7 +16,6 @@ const CLAUDE_MAIN = [
   'hook_agent',
 ]
 
-/** Claude Code values whose category is `auxiliary` — genuine harness overhead. */
 const CLAUDE_AUX = [
   'compact',
   'hook_prompt',
@@ -60,15 +40,12 @@ describe('classifyQuerySource — Claude Code wire vocabulary', () => {
   })
 
   it('matches repl_main_thread by PREFIX — an output style must not fall out of main', () => {
-    // The suffix is the active output style, so equality would drop every turn
-    // taken by a developer who has one set.
     expect(classifyQuerySource('repl_main_thread:outputStyle:Concise')).toBe('main')
   })
 })
 
 describe('classifyQuerySource — the Copilot transcoder lane', () => {
   it("keeps the literal 'main' the transcoder emits, and 'auto' as aux", () => {
-    // plugin/scripts/otlp-logs.mjs derives these from github.copilot.initiator.
     expect(classifyQuerySource('main')).toBe('main')
     expect(classifyQuerySource('auto')).toBe('aux')
   })
@@ -100,10 +77,39 @@ describe('classifyQuerySource — unrecognised values', () => {
 })
 
 describe('querySourceLabel', () => {
-  it('names the conversation lane and leaves aux lanes readable as their raw token', () => {
+  it('gives the main thread and subagents different plain labels', () => {
     expect(querySourceLabel('repl_main_thread')).toBe('Your conversation')
-    expect(querySourceLabel('agent:custom')).toBe('Your conversation')
-    expect(querySourceLabel('compact')).toBe('compact')
+    expect(querySourceLabel('repl_main_thread:outputStyle:Concise')).toBe('Your conversation')
+    expect(querySourceLabel('main')).toBe('Your conversation')
+    expect(querySourceLabel('agent:custom')).toBe('Subagents')
+    expect(querySourceLabel('agent:builtin')).toBe('Subagents')
     expect(querySourceLabel(null)).toBe('Unknown')
+  })
+
+  it('names the harness lanes in words', () => {
+    expect(querySourceLabel('compact')).toBe('Compacting the conversation')
+    expect(querySourceLabel('compact_fab_check')).toBe('Compacting the conversation')
+    expect(querySourceLabel('away_summary')).toBe('Summary while you were away')
+    expect(querySourceLabel('prompt_suggestion')).toBe('Prompt suggestions')
+  })
+
+  it('never shows a code token: every known and unknown source reads as words', () => {
+    for (const v of [...CLAUDE_MAIN, ...CLAUDE_AUX, 'away_summary', 'prompt_suggestion', 'auto', 'some_future_harness_lane']) {
+      const label = querySourceLabel(v)
+      expect(label, v).not.toMatch(/[_:]/)
+      expect(label, v).toMatch(/^[A-Z][a-z]/)
+    }
+    expect(querySourceLabel('some_future_harness_lane')).toBe('Other background work')
+  })
+
+  it('keeps the five harness rows distinct from each other', () => {
+    const labels = [
+      querySourceLabel('repl_main_thread'),
+      querySourceLabel('agent:custom'),
+      querySourceLabel('compact'),
+      querySourceLabel('away_summary'),
+      querySourceLabel('prompt_suggestion'),
+    ]
+    expect(new Set(labels).size).toBe(5)
   })
 })

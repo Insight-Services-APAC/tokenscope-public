@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/me/home/recent — the My-usage rolling-window "recent spend"
- * snapshot, against real Postgres via the REAL handler (AGENTS.md §"Never mock
- * Drizzle"). Contract under test:
- *   - totals + series come from attribution_aggregate over the window;
- *   - active_days == distinct spend days; cost_per_active_day == total/active;
- *   - by_model is cost-share desc;
- *   - requester-scoped (another teammate's rows never leak);
- *   - the empty case (no spend) → active_days 0, cost_per_active_day null.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -70,15 +60,11 @@ const sess = (teammateId: string): Session =>
     issuedAt: new Date().toISOString(),
   }) as unknown as Session
 
-// Two distinct spend days for devId (today + ~26h ago) so active_days == 2 on
-// any calendar date; other teammate + empty teammate isolate scoping/empties.
 const now = new Date()
 const anchorMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12)
 
 beforeAll(async () => {
   t = await startTestDb()
-  // The real handler reaches Postgres via withRequestRls → getDb → DATABASE_URL;
-  // point it at this suite's throwaway db (the consumption-hero convention).
   process.env.DATABASE_URL = t.url
 
   const [region] = await t.db.insert(schema.region).values({ code: 'r-recent', displayName: 'RR' }).returning()
@@ -96,9 +82,6 @@ beforeAll(async () => {
   otherId = await mk('oid-recent-other', 'recent.other@example.com')
   emptyId = await mk('oid-recent-empty', 'recent.empty@example.com')
 
-  // attribution_record.instance_id has an FK to instance_attestation; the
-  // 'attested' state requires a project claim hash (a CLAIM, no project row
-  // needed). The read-model scopes on teammate_id, not this row.
   await t.db.insert(schema.instanceAttestation).values({
     instanceId: INSTANCE,
     principalOid: 'oid-recent-dev',
@@ -140,7 +123,6 @@ beforeAll(async () => {
       ...over,
     } as never)
 
-  // dev: two days, two models → active_days 2, by_model has 2 entries.
   await insert(devId, { run: 'd1', tsEvent: new Date(anchorMs), tokens: 100_000n, costUsd: '0.300000' })
   await insert(devId, {
     run: 'd2',
@@ -149,14 +131,8 @@ beforeAll(async () => {
     tokens: 40_000n,
     costUsd: '0.100000',
   })
-  // another teammate — must never leak into dev's snapshot.
   await insert(otherId, { run: 'o1', tokens: 500_000n, costUsd: '5.000000' })
 
-  /*
-   * The COPILOT-ONLY teammate (external review r2): a provider-API day on
-   * record and NOT ONE OTel record. `/me/home` must still say they have never
-   * emitted — they are the rollout gap, not an onboarded developer.
-   */
   await t.db.insert(schema.unaccountedUsage).values({
     teammateId: emptyId,
     regionId,
@@ -177,28 +153,24 @@ describe('/api/v1/me/home/recent', () => {
   it('returns windowed totals, active days and per-active-day intensity', async () => {
     const res = await recentHandler(ev(sess(devId), 30))
     expect(res.window_days).toBe(30)
-    // 0.30 + 0.10 across two days.
     expect(Number(res.total_cost_usd)).toBeCloseTo(0.4, 2)
     expect(res.total_tokens).toBe(140_000)
     expect(res.active_days).toBe(2)
     expect(res.cost_per_active_day).not.toBeNull()
     expect(Number(res.cost_per_active_day)).toBeCloseTo(0.2, 2)
     expect(res.series.length).toBe(2)
-    // cost-share desc → fable first.
     expect(res.by_model[0]!.model).toBe('claude-fable-5')
     expect(res.by_model.length).toBe(2)
   })
 
   it('is requester-scoped — never sums another teammate’s spend', async () => {
     const res = await recentHandler(ev(sess(devId), 30))
-    // otherId spent $5; dev must still read $0.40.
     expect(Number(res.total_cost_usd)).toBeLessThan(1)
   })
 
   it('honours the 7-day window and defaults are within range', async () => {
     const res = await recentHandler(ev(sess(devId), 7))
     expect(res.window_days).toBe(7)
-    // Both dev rows are within ~26h, so they stay in the 7d window.
     expect(res.active_days).toBe(2)
   })
 
@@ -213,16 +185,6 @@ describe('/api/v1/me/home/recent', () => {
   })
 })
 
-/*
- * `has_ever_emitted` — the onboarding CTA's operand (external review r2 + owner
- * ruling). It asks ONE thing: has this teammate ever emitted OTel? The lane is
- * `attribution_record`, whose only writer is the Azure-Monitor reader.
- *
- * RED ON REVERT: source it from anything that counts API-reported records —
- * `v_complete_usage`, the Activity union, a spend total — and the Copilot-only
- * case below goes red, because that teammate has money on record and has
- * emitted nothing.
- */
 describe('/api/v1/me/home — has_ever_emitted is an OTel-lane fact', () => {
   it('true for a teammate with OTel records', async () => {
     const res = await homeHandler(ev(sess(devId)) as never)
@@ -232,7 +194,6 @@ describe('/api/v1/me/home — has_ever_emitted is an OTel-lane fact', () => {
   it('FALSE for a teammate whose only record is a provider-reported day', async () => {
     const res = await homeHandler(ev(sess(emptyId)) as never)
     expect((res as { has_ever_emitted: boolean }).has_ever_emitted).toBe(false)
-    // …and the provider day really is on record, or the case proves nothing.
     const [row] = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM unaccounted_usage WHERE teammate_id = ${emptyId}::uuid`
     expect(Number(row!.n)).toBeGreaterThan(0)

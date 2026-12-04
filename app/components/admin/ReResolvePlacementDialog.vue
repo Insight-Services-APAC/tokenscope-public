@@ -1,30 +1,4 @@
 <script setup lang="ts">
-/*
- * ReResolvePlacementDialog — apply the current placement configuration to the
- * people who already exist in this region (spec C7).
- *
- * PREVIEW FIRST, ALWAYS. Opening runs a DRY RUN: how many would move, and to
- * where. Nothing is written until the admin clicks Apply, and the endpoint's
- * `dry_run` defaults to true so a mis-shaped request cannot skip that.
- *
- * ── THE ORDERING TRAP, ON SCREEN ──────────────────────────────────────────────
- * Re-resolving re-derives against CURRENT configuration. If nothing can place
- * anyone yet — no unambiguous Business Unit owner, no unit rule pointing into this
- * region — everyone is re-derived straight back onto the holding node and the
- * admin concludes the feature is broken. So the server answers that question
- * first and returns `routes.viable`, and when it is false this dialog says FIX
- * THE CONFIGURATION FIRST and disables Apply rather than running to no effect.
- *
- * That verdict is the server's, computed from the very maps the run would use.
- * Re-deriving it here from the tree would be a second opinion that can disagree
- * with the thing it is describing — and "an owner exists" is not the same claim
- * as "an owner the walk can actually use", which is the one that matters.
- *
- * ── BATCHED, AND HONEST ABOUT IT ──────────────────────────────────────────────
- * Each pass is capped (Graph manager hops inside an HTTP request), so the
- * response carries `remaining` / `more`. The dialog shows cumulative progress and
- * keeps offering the next pass instead of pretending one click finished the job.
- */
 import { computed, ref, watch, type ComponentPublicInstance } from 'vue'
 import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
@@ -49,7 +23,6 @@ interface ReResolveResponse {
   unresolved: number
   out_of_region: number
   errors: number
-  /** Decided, then refused at write time because something changed under it. */
   skipped: number
   remaining: number
   more: boolean
@@ -63,10 +36,8 @@ const loading = ref(false)
 const applying = ref(false)
 const error = ref<string | null>(null)
 const preview = ref<ReResolveResponse | null>(null)
-/** Cumulative across passes — one click is a batch, not the whole job. */
 const appliedTotal = ref(0)
 const passes = ref(0)
-/** Cumulative too, and only ever from a WRITE — see the note beside its copy. */
 const skippedTotal = ref(0)
 
 async function run(dryRun: boolean): Promise<ReResolveResponse | null> {
@@ -97,8 +68,6 @@ async function apply() {
   appliedTotal.value += res.moved
   skippedTotal.value += res.skipped
   passes.value += 1
-  // Re-preview so the panel reflects what is LEFT, not what was true before the
-  // write. A stale preview after an apply is how "it did nothing" gets believed.
   await loadPreview()
   emit('applied', { moved: res.moved, more: res.more })
 }
@@ -117,8 +86,6 @@ watch(
   { immediate: true },
 )
 
-// Shared dialog contract: Escape closes, Tab is trapped, Close takes focus on
-// open (the preview is still loading) and focus returns on close.
 const dialogEl = ref<HTMLElement | null>(null)
 const closeBtn = ref<ComponentPublicInstance | null>(null)
 useModalA11y({
@@ -172,7 +139,6 @@ const nothingToDo = computed(() => Boolean(preview.value) && preview.value!.cand
         <p v-if="error" class="text-xs text-rag-red mt-3" data-testid="re-resolve-error" role="alert">{{ error }}</p>
 
         <template v-if="preview && !loading">
-          <!-- THE ORDERING TRAP. No route ⇒ running changes nothing. -->
           <div
             v-if="!viable"
             class="mt-4 p-3 rounded-md bg-rag-amber/10 border border-rag-amber/40"
@@ -195,7 +161,7 @@ const nothingToDo = computed(() => Boolean(preview.value) && preview.value!.cand
 
           <div v-else-if="nothingToDo" class="mt-4 text-sm text-carbon-2" data-testid="re-resolve-nothing">
             Nobody in {{ regionName }} is eligible for re-resolution. Everyone here has either
-            been placed deliberately, or has signed in — those moves go through Admin → Users so
+            been placed deliberately, or has signed in — those moves go through Admin → Teammates so
             their session is revoked properly.
           </div>
 
@@ -229,13 +195,6 @@ const nothingToDo = computed(() => Boolean(preview.value) && preview.value!.cand
                 “Belong elsewhere” are derived into another region — a cross-region
                 move revokes their sessions, so it is not this action's to make.
               </span>
-              <!-- HONEST ABOUT THE LIMIT OF THAT LABEL. Telling "belongs elsewhere"
-                   apart from "no route yet" requires READING the other region's
-                   owners, and a region admin's scope does not include them. So a
-                   foreign chain is reported as "no route yet" here whenever that
-                   region's configuration is not visible to this account, and the
-                   panel says so instead of promising a classification it cannot
-                   always make. -->
               <span>
                 A chain that reaches a Business Unit you cannot see is counted under “no route
                 yet”, not “belong elsewhere” — either way nobody is moved across a region
@@ -262,9 +221,6 @@ const nothingToDo = computed(() => Boolean(preview.value) && preview.value!.cand
           <p v-if="passes > 0" class="text-sm text-brand-harmony font-semibold mt-3" data-testid="re-resolve-applied">
             Moved {{ appliedTotal }} so far, over {{ passes }} {{ passes === 1 ? 'pass' : 'passes' }}.
           </p>
-          <!-- Reported from the APPLY, not from the preview that follows it: a
-               preview writes nothing, so it can never skip anything, and the count
-               would vanish the moment the panel refreshed. -->
           <p
             v-if="skippedTotal > 0"
             class="text-[11px] text-rag-amber mt-2 leading-relaxed"

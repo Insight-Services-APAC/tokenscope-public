@@ -1,17 +1,3 @@
-/*
- * build-chargeback-trend — the pure §B chargeback-lane builders (lane-visuals V2).
- * Pins:
- *   - lane series align to the zero-filled TOTAL axis and conserve per day
- *     (Σ lane values per day == chargeSeries[day]);
- *   - the run-rate tail projects the TOTAL only (dashed continuation), anchored
- *     on the §B series' own as-of day — no §A operand;
- *   - no tail in range mode (month null) or when the month has fully accrued;
- *   - the donut caps at MAX_CHART_LANES slices + fold, EXCLUDES
- *     copilot-unclassified from the slices and the chargeable sum, and surfaces
- *     it for its badge; a NEGATIVE lane NETS IN (r3-2), never silently drops;
- *   - trend and donut fold with the SAME cap → identical kept-lane sets (r3-3);
- *   - the page-legend union is canonical-ordered with the remainder last.
- */
 import { describe, it, expect } from 'vitest'
 import {
   buildChargebackLaneTrend,
@@ -21,7 +7,6 @@ import {
 import { FOLDED_LANE_ID, MAX_CHART_LANES } from '../../../app/components/reporting/charts/fold-lanes'
 import type { ChargeDailyPoint, ChargeLanePoint } from '../../../shared/reports/types'
 
-/** Zero-filled July 1-10 totals: charge on the 2nd (6) and 3rd (9), rest 0. */
 const totals: ChargeDailyPoint[] = Array.from({ length: 10 }, (_, i) => {
   const day = `2026-07-${String(i + 1).padStart(2, '0')}`
   const chargeUsd = day === '2026-07-02' ? 6 : day === '2026-07-03' ? 9 : 0
@@ -39,7 +24,6 @@ describe('buildChargebackLaneTrend', () => {
     const b = buildChargebackLaneTrend(lanes, totals, null)
     expect(b.series.map((s) => s.key)).toEqual(['claude', 'claude-ai'])
     for (const s of b.series) expect(s.data.map((p) => p.x)).toEqual(totals.map((t) => t.day))
-    // Σ lanes per day == the total series (cent-exact conservation).
     totals.forEach((t, i) => {
       const sum = b.series.reduce((a, s) => a + s.data[i]!.y, 0)
       expect(Math.round(sum * 100)).toBe(Math.round(t.chargeUsd * 100))
@@ -48,13 +32,11 @@ describe('buildChargebackLaneTrend', () => {
 
   it('run-rate tail: TOTAL only, anchored on the §B as-of day, projected to month-end', () => {
     const b = buildChargebackLaneTrend(lanes, totals, '2026-07')
-    // as-of = July 3 (last day with charge > 0); MTD = 15 over 3 days ⇒ $5/day.
     expect(b.forecastFrom).toBe('2026-07-04')
-    expect(b.totalTail[0]).toEqual({ x: '2026-07-03', y: 9 }) // connects at the actual total
-    expect(b.totalTail).toHaveLength(1 + 28) // as-of + July 4..31
+    expect(b.totalTail[0]).toEqual({ x: '2026-07-03', y: 9 })
+    expect(b.totalTail).toHaveLength(1 + 28)
     expect(b.totalTail.at(-1)!.x).toBe('2026-07-31')
     for (const p of b.totalTail.slice(1)) expect(p.y).toBeCloseTo(5, 9)
-    // The tail is a TOTAL annotation — lane series carry no projected days.
     for (const s of b.series) expect(s.data.at(-1)!.x).toBe('2026-07-10')
   })
 
@@ -86,13 +68,10 @@ describe('buildChargebackLaneTrend', () => {
     ]
     const manyTotals: ChargeDailyPoint[] = [{ day: '2026-07-02', chargeUsd: 453 }]
     const b = buildChargebackLaneTrend(manyLanes, manyTotals, null)
-    // The SHARED page cap (r3-3): the trend folds at MAX_CHART_LANES, exactly
-    // like the sibling donut — never its own private ceiling.
     expect(b.series).toHaveLength(MAX_CHART_LANES)
     expect(b.series.at(-1)!.key).toBe(FOLDED_LANE_ID)
     const sum = b.series.reduce((a, s) => a + s.data[0]!.y, 0)
     expect(Math.round(sum * 100)).toBe(45300)
-    // 8 lanes → keep the top (MAX_CHART_LANES − 1) by window total + ONE remainder.
     expect(b.folded.map((f) => f.lane)).toEqual([
       'claude-chrome',
       'claude-design',
@@ -114,7 +93,7 @@ describe('buildChargebackDonut', () => {
   it('excludes copilot-unclassified from slices AND the chargeable sum; surfaces it for the badge', () => {
     const d = buildChargebackDonut(rows)
     expect(d.slices.map((s) => s.lane)).toEqual(['claude', 'claude-ai', 'copilot-license', 'copilot-usage'])
-    expect(Math.round(d.chargeableUsd * 100)).toBe(13200) // 132 — never 139
+    expect(Math.round(d.chargeableUsd * 100)).toBe(13200)
     expect(d.unclassifiedUsd).toBe(7)
     expect(d.laneIds).not.toContain('copilot-unclassified')
   })
@@ -151,7 +130,6 @@ describe('buildChargebackDonut', () => {
       { lane: 'claude-ai', chargeUsd: -12.34 },
       { lane: 'copilot-license', chargeUsd: 20 },
     ])
-    // The negative lane is a SLICE (never dropped) and the chargeable sum nets it.
     expect(d.slices.map((s) => s.lane)).toEqual(['claude', 'claude-ai', 'copilot-license'])
     expect(Math.round(d.chargeableUsd * 100)).toBe(Math.round((100 - 12.34 + 20) * 100))
     const sum = d.slices.reduce((a, s) => a + s.value, 0)
@@ -161,8 +139,6 @@ describe('buildChargebackDonut', () => {
 
 describe('fold-cap consistency (r3-3): trend and donut keep the SAME lane set', () => {
   it('the same per-lane totals fold to the same kept-lane membership in both builders', () => {
-    // 7 lanes on one day — beyond the cap in BOTH builders, so both must fold,
-    // and the kept set must be identical (one page legend, atomic identity).
     const day = '2026-07-02'
     const laneTotals: Array<[string, number]> = [
       ['claude', 50],
@@ -179,8 +155,6 @@ describe('fold-cap consistency (r3-3): trend and donut keep the SAME lane set', 
       null,
     )
     const donut = buildChargebackDonut(laneTotals.map(([lane, usd]) => ({ lane, chargeUsd: usd })))
-    // Identical kept sets (incl. the remainder as the single last entry) —
-    // a lane is either its own colour in EVERY card or folded in EVERY card.
     expect(trend.laneIds).toEqual(donut.laneIds)
     expect(trend.folded.map((f) => f.lane)).toEqual(donut.folded.map((f) => f.lane))
   })

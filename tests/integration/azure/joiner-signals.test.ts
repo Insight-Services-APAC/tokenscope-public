@@ -1,9 +1,3 @@
-/*
- * Read joiner — behavioural usage-signal lane (mig 0065). A StubReader returns
- * SignalRecords from getSignalUsage; assert they land in usage_signal_record,
- * dedup on re-run, advance by watermark, and that a signal-path fault is isolated
- * from token attribution (billing-sacred).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -20,8 +14,6 @@ let t: TestDb
 const INSTANCE = '66666666-6666-6666-6666-666666666666'
 const TEAMMATE = '33333333-3333-3333-3333-333333333333'
 
-// Implements both reader methods: no token rows, signals from the map (filtered by
-// the watermark exactly as a real reader would, so the joiner sees the incremental slice).
 class SignalStubReader {
   public readonly calls: Array<{ sessionId: string; sinceTsEvent?: Date }> = []
   constructor(
@@ -101,14 +93,13 @@ describe('runReadJoiner — usage-signal landing', () => {
     const res = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
     expect(res.signalRowsWritten).toBe(4)
     expect(res.signalErrors).toBe(0)
-    expect(res.attributionRowsWritten).toBe(0) // signals carry no tokens
+    expect(res.attributionRowsWritten).toBe(0)
 
     const rows = [...(await signalRows())]
     expect(rows).toHaveLength(4)
     const byName = Object.fromEntries(rows.map((r) => [r.signal_name, r]))
     expect(Number(byName.tool_count!.value)).toBe(38)
     expect(Number(byName.turn_count!.value)).toBe(9)
-    // teammate-grain: resolved from instance_attestation, tagged copilot-cli
     expect(byName.tool_count!.teammate_id).toBe(TEAMMATE)
     expect(byName.tool_count!.tool).toBe('copilot-cli')
   })
@@ -120,9 +111,9 @@ describe('runReadJoiner — usage-signal landing', () => {
       ]),
     )
     const res = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
-    expect(res.signalRowsWritten).toBe(0) // already present from the first test
+    expect(res.signalRowsWritten).toBe(0)
     const rows = [...(await signalRows())]
-    expect(rows).toHaveLength(4) // unchanged
+    expect(rows).toHaveLength(4)
   })
 
   it('advances by watermark: a NEW signal newer than the high-water-mark lands', async () => {
@@ -131,9 +122,7 @@ describe('runReadJoiner — usage-signal landing', () => {
         [
           INSTANCE,
           [
-            // older — inside the lookback re-read window, dedups
             sig('tool_count', 38, '2026-05-24T09:10:00Z', 'span-chat'),
-            // newer span — must land
             sig('tool_count', 12, '2026-05-24T11:00:00Z', 'span-chat-2'),
           ],
         ],
@@ -141,7 +130,6 @@ describe('runReadJoiner — usage-signal landing', () => {
     )
     const res = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
     expect(res.signalRowsWritten).toBe(1)
-    // The reader was handed a watermark (not a full-window read)
     expect(reader.calls.at(-1)?.sinceTsEvent).toBeInstanceOf(Date)
     const rows = [...(await signalRows())]
     expect(rows).toHaveLength(5)
@@ -151,15 +139,13 @@ describe('runReadJoiner — usage-signal landing', () => {
     const reader = new SignalStubReader(new Map(), { throwOnSignals: true })
     const res = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
     expect(res.signalErrors).toBe(1)
-    expect(res.errors).toBe(0) // token path's error counter is unaffected
+    expect(res.errors).toBe(0)
     expect(res.sessionsProcessed).toBe(1)
   })
 
   it('fetchSignalCells aggregates landed rows (count/sum/min/max) for the read path', async () => {
-    // Wide window so the fixture-dated rows are included (they predate now()-28d).
-    const cells = await fetchSignalCells(t.db, TEAMMATE, 100_000)
+    const cells = await fetchSignalCells(t.db, TEAMMATE, { startIso: '1970-01-01T00:00:00.000Z', endIso: '2100-01-01T00:00:00.000Z' })
     const tool = cells.find((c) => c.signal_name === 'tool_count')!
-    // two tool_count rows landed across the tests above: 38 (span-chat) + 12 (span-chat-2)
     expect(tool.tool).toBe('copilot-cli')
     expect(tool.sample_count).toBe(2)
     expect(tool.sum_value).toBe(50)
@@ -169,9 +155,6 @@ describe('runReadJoiner — usage-signal landing', () => {
   })
 
   it('distinct spans with EMPTY span id but different ts_event both land (no false-merge — review #1)', async () => {
-    // Two real observations, same signal, NO source_run_id (the wire shape does not
-    // guarantee a span id). Before ts_event was added to the dedup key these would
-    // collapse onto (instance, '', signal) and the second would be silently dropped.
     const reader = new SignalStubReader(
       new Map([
         [
@@ -184,8 +167,7 @@ describe('runReadJoiner — usage-signal landing', () => {
       ]),
     )
     const res = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
-    expect(res.signalRowsWritten).toBe(2) // both land — ts_event discriminates
-    // same payload again → dedups to zero (idempotent on the 4-tuple key)
+    expect(res.signalRowsWritten).toBe(2)
     const again = await runReadJoiner(t.db, reader as never, { sessionIds: [INSTANCE] })
     expect(again.signalRowsWritten).toBe(0)
   })

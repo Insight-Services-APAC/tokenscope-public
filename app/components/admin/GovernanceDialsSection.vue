@@ -1,24 +1,4 @@
 <script setup lang="ts">
-/*
- * GovernanceDialsSection — the editable governance dials (S4) on
- * Admin → Settings, backed by GET/PUT /api/v1/admin/governance-settings
- * (mig 0049, server/utils/governance-settings.ts).
- *
- * Persona contract:
- *  - Region admin: no scope picker. They see their region's RESOLVED values
- *    (their override + the platform default it shadows); Save writes their
- *    region's override. The server clamps scope authority — a refused write
- *    surfaces as a toast, we don't pre-hide the controls.
- *  - platform-admin: a scope picker (platform + per-region
- *    overrides); Save writes the selected scope.
- *
- * There is NO DELETE on the API — overrides can only be re-valued, never
- * removed, and the UI says so rather than inventing a "clear" affordance.
- *
- * Extracted from settings.vue so the render logic is unit-testable with the
- * plain @vue/test-utils harness (no Nuxt runtime): data arrives via props,
- * only the PUT uses the global $fetch.
- */
 import AdminResultToast from './AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { ref, computed, watch } from 'vue'
@@ -28,12 +8,19 @@ import UiBadge from '../ui/Badge.vue'
 import UiButton from '../ui/Button.vue'
 import UiAuxFetchError from '../ui/AuxFetchError.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
+import {
+  GOVERNANCE_SETTING_META,
+  displayToStored,
+  formatGovernanceValue,
+  governanceValueProblem,
+  storedToDisplay,
+  type GovernanceMetaKey,
+  type GovernanceUnit,
+} from '#shared/governance/settings-meta'
 
 export interface GovernanceDialsData {
   keys: string[]
-  /** Keys that hold 0 or 1, edited as a yes/no switch. */
   switch_keys?: string[]
-  /** Keys with no region override; editable only at platform scope. */
   platform_only_keys?: string[]
   platform: { key: string; value: number; updated_at: string }[]
   region_overrides: {
@@ -53,187 +40,311 @@ export interface GovernanceRegionOption {
 
 const props = defineProps<{
   data: GovernanceDialsData | null
-  /** Region list for the org-wide scope picker (unused for region admins). */
   regions: GovernanceRegionOption[]
-  /** platform-admin — gets the scope picker + platform writes. */
   orgWide: boolean
-  /** Caller's home region — the region admin's write target. */
   regionId: string | null
-  /** Display code for the caller's home region (region-admin caption). */
   regionCode: string | null
-  /*
-   * The caller's region read failed. The scope picker would otherwise offer
-   * "Platform default" alone, which reads as "there are no region overrides to
-   * make" — the false empty D2 forbids
-   * (docs/design/admin-nav-responsiveness.md).
-   */
   regionsError?: unknown
 }>()
 
-const emit = defineEmits<{ saved: []; retryRegions: [] }>()
+const emit = defineEmits<{ saved: []; retryRegions: []; 'update:dirty': [boolean] }>()
 
-// Human label + honest one-liner per known dial. Keys the server reports
-// that we don't know yet still render (label = key) so a new dial is never
-// invisible in the editor.
-const DIAL_META: Record<string, { label: string; explanation: string }> = {
-  /*
-   * #636: each sentence is traced to the code that reads the dial (rule 17):
-   *   velocity.spike_threshold: server/workers/velocity-watch.ts (this week
-   *     above the mean of the four before by more than the fraction; per region);
-   *   reconciliation.gap_threshold: server/workers/reconciliation.ts (month to
-   *     date, (Anthropic - recorded) / Anthropic, either direction; company-wide);
-   *   reconciliation.epsilon_usd: server/reconciliation/engine.ts (|delta| <=
-   *     epsilon is a match);
-   *   reconciliation.lag_buffer_hours: server/reconciliation/engine.ts (a
-   *     shortfall is "settled" only once the day ended this many hours ago).
-   */
+const DIAL_META: Record<string, { label: string; explanation: string; suffix: string }> = {
   'velocity.spike_threshold': {
-    label: 'Spending fast: how much above a typical week',
+    label: 'Spending fast',
     explanation:
-      "Alert a person when this week's spend is this far above the average of their last four weeks. 0.25 means 25% more.",
+      "Alert a person when this week's spend is this much higher than the average of their last four weeks.",
+    suffix: '% above',
   },
   'reconciliation.gap_threshold': {
-    label: 'Usage not recorded: share that raises an alert',
+    label: 'Usage not recorded',
     explanation:
-      'Alert a person when this share of what Anthropic reports for them this month has no recorded session, or when their recorded sessions exceed it by this share. 0.2 means 20%.',
+      'Alert a person when this share of what Anthropic reports for them this month has no recorded session, or when their recorded sessions exceed it by this share.',
+    suffix: '%',
   },
   'reconciliation.epsilon_usd': {
-    label: 'Amounts treated as equal (USD)',
-    explanation: "A difference of this amount or less between our figure and the provider's counts as a match.",
+    label: 'Amounts treated as equal',
+    explanation: "A difference of this much or less between our figure and the provider's counts as a match.",
+    suffix: 'US dollars',
   },
   'reconciliation.lag_buffer_hours': {
-    label: 'Wait before comparing (hours)',
+    label: 'Wait before comparing',
     explanation:
-      'Providers report late. Where our figure is above the provider\'s, a day is treated as final only once it ended this many hours ago.',
+      "Providers report late. Where our figure is above the provider's, a day counts as final only once it ended this many hours ago.",
+    suffix: 'hours',
   },
   'placement.default_unit_warn_threshold': {
-    label: 'Catch-all unit warning (people)',
+    label: 'Catch-all unit warning',
     explanation:
-      'How many people may sit in a region’s (default) unit without reporting to its owner before the region page warns. It is a span of control, so it differs by organisation.',
+      'How many people may sit in a region’s catch-all unit, without reporting to its owner, before the region page warns. It differs by organisation.',
+    suffix: 'people',
   },
   'projects.pm_own_region_only': {
     label: 'Project Managers create only in their own region',
     explanation:
       'When on, someone on the Project managers list can create projects only in the region they are placed in now. Admins and approved project requests are not affected.',
+    suffix: '',
   },
 }
 
-// Scope selection. 'platform' or a region id — org-wide only; a region admin
-// is pinned to their own region (no picker, server enforces it anyway).
+const COMPANY = 'company default'
 const selectedScope = ref<string>('platform')
-const scopeRegionId = computed<string | null>(() => {
-  if (!props.orgWide) return props.regionId
-  return selectedScope.value === 'platform' ? null : selectedScope.value
+const scopeKey = computed<string>(() => {
+  if (!props.orgWide) return props.regionId ?? 'none'
+  return selectedScope.value
 })
+
+function regionName(regionId: string): string {
+  const r = props.regions.find((x) => x.id === regionId)
+  if (r) return r.display_name
+  return regionId === props.regionId && props.regionCode ? props.regionCode : 'this region'
+}
+
+function metaOf(key: string) {
+  return GOVERNANCE_SETTING_META[key as GovernanceMetaKey] ?? null
+}
+
+interface Original {
+  platform: number | null
+  override: number | null
+  effective: number | null
+  locked: boolean
+}
+
+function originalAt(scope: string, key: string): Original {
+  const d = props.data
+  const platform = d?.platform.find((p) => p.key === key)?.value ?? null
+  const platformOnly = d?.platform_only_keys?.includes(key) ?? false
+  const regionScoped = scope !== 'platform'
+  const override = regionScoped && !platformOnly
+    ? d?.region_overrides.find((o) => o.key === key && o.region_id === scope)?.value ?? null
+    : null
+  return { platform, override, effective: override ?? platform, locked: regionScoped && platformOnly }
+}
 
 interface DialRow {
   key: string
+  edit: string
   label: string
   explanation: string
-  platformValue: number | null
-  overrideValue: number | null
-  effective: number | null
-  source: 'platform' | 'region override'
-  isSwitch: boolean
-  /** Platform-only key while a region scope is selected: shown, not editable. */
-  locked: boolean
+  suffix: string
+  unit: GovernanceUnit
+  original: Original
+  shown: number | null
+  problem: string | null
+  willClear: boolean
+  changed: boolean
+  inForce: string
+  source: string
+  companyNote: string | null
+}
+
+const edits = ref<Record<string, number | null>>({})
+const clears = ref<Record<string, true>>({})
+
+function dropEdit(k: string) {
+  edits.value = Object.fromEntries(Object.entries(edits.value).filter(([key]) => key !== k))
+}
+function dropClear(k: string) {
+  clears.value = Object.fromEntries(Object.entries(clears.value).filter(([key]) => key !== k)) as Record<string, true>
+}
+const editKey = (scope: string, key: string) => `${scope}::${key}`
+
+function changedAt(scope: string, key: string): boolean {
+  const k = editKey(scope, key)
+  return k in edits.value || k in clears.value
 }
 
 const rows = computed<DialRow[]>(() => {
   const d = props.data
   if (!d) return []
+  const scope = scopeKey.value
   return d.keys.map((key) => {
-    const meta = DIAL_META[key] ?? { label: key, explanation: '' }
-    const platformValue = d.platform.find((p) => p.key === key)?.value ?? null
-    const override = scopeRegionId.value
-      ? d.region_overrides.find((o) => o.key === key && o.region_id === scopeRegionId.value)
-      : undefined
-    const overrideValue = override?.value ?? null
+    const meta = DIAL_META[key] ?? { label: key, explanation: '', suffix: '' }
+    const m = metaOf(key)
+    const unit: GovernanceUnit = m?.unit ?? 'hours'
+    const original = originalAt(scope, key)
+    const k = editKey(scope, key)
+    const willClear = k in clears.value
+    const origShown = original.effective === null ? null : storedToDisplay(unit, original.effective)
+    const shown = willClear
+      ? (original.platform === null ? null : storedToDisplay(unit, original.platform))
+      : k in edits.value ? edits.value[k]! : origShown
+    const hasEdit = k in edits.value
+    const regionLabel = scope !== 'platform' ? regionName(scope) : COMPANY
+    const stored = (v: number | null) => (v === null ? 'not set' : formatGovernanceValue(unit, v))
     return {
       key,
+      edit: k,
       label: meta.label,
       explanation: meta.explanation,
-      platformValue,
-      overrideValue,
-      effective: overrideValue ?? platformValue,
-      source: overrideValue !== null ? ('region override' as const) : ('platform' as const),
-      isSwitch: d.switch_keys?.includes(key) ?? false,
-      locked: scopeRegionId.value !== null && (d.platform_only_keys?.includes(key) ?? false),
+      suffix: meta.suffix,
+      unit,
+      original,
+      shown: shown ?? null,
+      problem: m && hasEdit ? governanceValueProblem(m, edits.value[k]) : null,
+      willClear,
+      changed: hasEdit || willClear,
+      inForce: stored(original.effective),
+      source: original.override !== null ? regionLabel : COMPANY,
+      companyNote: original.override !== null && original.platform !== null
+        ? `Company default: ${formatGovernanceValue(unit, original.platform)}`
+        : null,
     }
   })
 })
 
-// Drafts keyed by dial — initialised to the effective value for the selected
-// scope, re-seeded whenever the data refreshes or the scope changes.
-const drafts = ref<Record<string, number | null>>({})
-watch(
-  rows,
-  (next) => {
-    const seeded: Record<string, number | null> = {}
-    for (const r of next) seeded[r.key] = r.effective
-    drafts.value = seeded
-  },
-  { immediate: true },
+function setEdit(row: DialRow, raw: number | null) {
+  const k = row.edit
+  dropClear(k)
+  const orig = row.original.effective === null ? null : storedToDisplay(row.unit, row.original.effective)
+  if (raw !== null && raw === orig) {
+    dropEdit(k)
+  } else {
+    edits.value[k] = raw
+  }
+}
+
+function onNumberInput(row: DialRow, e: Event) {
+  const text = (e.target as HTMLInputElement).value
+  setEdit(row, text.trim() === '' ? null : Number(text))
+}
+
+function useCompanyDefault(row: DialRow) {
+  dropEdit(row.edit)
+  clears.value[row.edit] = true
+}
+
+function keepRegionValue(row: DialRow) {
+  dropClear(row.edit)
+}
+
+function discard() {
+  edits.value = {}
+  clears.value = {}
+}
+
+interface Change {
+  id: string
+  scope: string
+  key: string
+  op: 'set' | 'clear'
+  stored: number | null
+  line: string
+}
+
+const changes = computed<Change[]>(() => {
+  const d = props.data
+  if (!d) return []
+  const out: Change[] = []
+  const scopes = new Set<string>()
+  for (const k of [...Object.keys(edits.value), ...Object.keys(clears.value)]) scopes.add(k.split('::')[0]!)
+  for (const key of d.keys) {
+    for (const scope of scopes) {
+      if (!changedAt(scope, key)) continue
+      const meta = DIAL_META[key]
+      const unit = metaOf(key)?.unit ?? 'hours'
+      const orig = originalAt(scope, key)
+      const where = scope === 'platform' ? 'company default' : regionName(scope)
+      const label = meta?.label ?? key
+      const id = editKey(scope, key)
+      const from = orig.effective === null ? 'not set' : formatGovernanceValue(unit, orig.effective)
+      if (id in clears.value) {
+        const back = orig.platform === null ? 'the company default' : `the company default (${formatGovernanceValue(unit, orig.platform)})`
+        out.push({ id, scope, key, op: 'clear', stored: null, line: `${label}, ${where}: from ${from} back to ${back}` })
+      } else {
+        const shown = edits.value[id]
+        if (shown === null || shown === undefined) continue
+        const stored = displayToStored(unit, shown)
+        out.push({ id, scope, key, op: 'set', stored, line: `${label}, ${where}: from ${from} to ${formatGovernanceValue(unit, stored)}` })
+      }
+    }
+  }
+  return out
+})
+
+const dirty = computed(() => Object.keys(edits.value).length + Object.keys(clears.value).length > 0)
+watch(dirty, (v) => emit('update:dirty', v), { immediate: true })
+
+const invalid = computed(() =>
+  Object.keys(edits.value).some((k) => {
+    const m = metaOf(k.split('::')[1]!)
+    return !!m && governanceValueProblem(m, edits.value[k]) !== null
+  }),
 )
 
 const { toast, flashToast, dismissToast } = useResultToast()
+const saving = ref(false)
 
-const savingKey = ref<string | null>(null)
-
-async function saveDial(row: DialRow) {
-  const value = drafts.value[row.key]
-  if (value === null || value === undefined || typeof value !== 'number') {
-    flashToast('err', `Enter a numeric value for ${row.label}.`)
-    return
-  }
-  const regionId = scopeRegionId.value
-  if (!props.orgWide && !regionId) {
-    // A region admin without a home region has nothing to write against.
+async function save() {
+  if (!dirty.value || invalid.value || saving.value) return
+  if (!props.orgWide && !props.regionId) {
     flashToast('err', 'No region assigned to this session.')
     return
   }
-  savingKey.value = row.key
+  saving.value = true
+  const done: string[] = []
+  const failed: string[] = []
+  const pending = [...changes.value]
   try {
-    await $fetch('/api/v1/admin/governance-settings', {
-      method: 'PUT',
-      body: regionId
-        ? { key: row.key, scope_type: 'region', region_id: regionId, value }
-        : { key: row.key, scope_type: 'platform', value },
-    })
-    flashToast(
-      'ok',
-      `${row.label} saved (${regionId ? 'region override' : 'platform default'}).`,
-    )
-    emit('saved')
-  } catch (err) {
-    flashToast('err', apiErrorDetail(err, 'Save refused.'))
+    for (const c of pending) {
+      try {
+        if (c.op === 'clear') {
+          await $fetch('/api/v1/admin/governance-settings', {
+            method: 'DELETE',
+            query: { key: c.key, region_id: c.scope },
+          })
+          dropClear(c.id)
+        } else {
+          await $fetch('/api/v1/admin/governance-settings', {
+            method: 'PUT',
+            body: c.scope === 'platform'
+              ? { key: c.key, scope_type: 'platform', value: c.stored }
+              : { key: c.key, scope_type: 'region', region_id: c.scope, value: c.stored },
+          })
+          dropEdit(c.id)
+        }
+        done.push(c.line)
+      } catch (err) {
+        failed.push(`${c.line}: ${apiErrorDetail(err, 'Save refused.')}`)
+      }
+    }
   } finally {
-    savingKey.value = null
+    saving.value = false
+  }
+  if (done.length > 0) emit('saved')
+  if (failed.length > 0) {
+    flashToast(
+      'err',
+      `${done.length > 0 ? `${done.length} saved. ` : ''}Not saved: ${failed.join('; ')}`,
+    )
+  } else {
+    flashToast('ok', done.length === 1 ? 'Saved 1 change.' : `Saved ${done.length} changes.`)
   }
 }
 
 const scopeLabel = computed(() => {
   if (!props.orgWide) return props.regionCode ? `your region (${props.regionCode})` : 'your region'
-  if (selectedScope.value === 'platform') return 'platform default'
-  const region = props.regions.find((r) => r.id === selectedScope.value)
-  return region ? `${region.display_name} override` : 'region override'
+  if (selectedScope.value === 'platform') return 'the company default'
+  return regionName(selectedScope.value)
 })
 </script>
 
 <template>
   <UiCard accent="harmony" data-testid="settings-governance-dials">
     <UiEyebrow>Detection thresholds</UiEyebrow>
-    <h2 class="text-lg font-bold text-carbon mt-1 mb-1">Values and overrides</h2>
+    <h2 class="text-lg font-bold text-carbon mt-1 mb-1">When TokenScope raises an alert</h2>
     <p class="text-xs text-carbon-3 mb-4 leading-relaxed">
-      Thresholds for the live detection mechanisms. A region override shadows the platform
-      default; saving writes the <span class="font-semibold">{{ scopeLabel }}</span> value.
+      Spending fast and the catch-all unit warning can be set for one region; a region value is used
+      instead of the company default. The other settings apply company-wide. You are changing
+      <span class="font-semibold">{{ scopeLabel }}</span>. Nothing is saved until you press Save.
     </p>
 
     <AdminResultToast :toast="toast" testid="settings-governance-toast" @dismiss="dismissToast" />
 
     <div v-if="orgWide" class="mb-4">
       <label for="governance-scope" class="text-[12px] font-semibold text-carbon block mb-1">
-        Scope
+        Change settings for
       </label>
       <select
         id="governance-scope"
@@ -242,9 +353,9 @@ const scopeLabel = computed(() => {
         class="px-3 py-2 text-sm border border-calm-2 rounded-md bg-white disabled:bg-calm/40 disabled:cursor-not-allowed"
         data-testid="settings-governance-scope"
       >
-        <option value="platform">Platform default</option>
+        <option value="platform">The whole company (default)</option>
         <option v-for="r in regions" :key="r.id" :value="r.id">
-          {{ r.display_name }} — region override
+          {{ r.display_name }} only
         </option>
       </select>
       <UiAuxFetchError
@@ -255,7 +366,7 @@ const scopeLabel = computed(() => {
       />
     </div>
 
-    <p v-if="!data" class="text-sm text-carbon-3 italic">Loading governance settings…</p>
+    <p v-if="!data" class="text-sm text-carbon-3 italic">Loading settings…</p>
     <div v-else class="divide-y divide-calm-2">
       <div
         v-for="row in rows"
@@ -263,98 +374,126 @@ const scopeLabel = computed(() => {
         class="py-4 first:pt-0 last:pb-0"
         :data-testid="`governance-dial-${row.key}`"
       >
-        <div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
-          <div class="min-w-[240px] flex-1">
-            <div class="text-sm font-semibold text-carbon">{{ row.label }}</div>
+        <div class="grid gap-x-8 gap-y-2 md:grid-cols-[minmax(0,1fr)_minmax(0,240px)_minmax(0,300px)] items-start">
+          <div class="min-w-0">
+            <label v-if="!row.original.locked" class="block text-sm font-semibold text-carbon" :for="`governance-input-${row.key}`">{{ row.label }}</label>
+            <div v-else class="text-sm font-semibold text-carbon">{{ row.label }}</div>
             <div class="text-xs text-carbon-3 leading-relaxed mt-0.5">{{ row.explanation }}</div>
-            <dl class="flex flex-wrap items-center gap-x-5 gap-y-1 mt-2 text-xs">
-              <div class="flex items-center gap-1.5">
-                <dt class="text-carbon-3">Platform</dt>
-                <dd class="font-mono text-carbon" :data-testid="`governance-platform-${row.key}`">
-                  {{ row.platformValue ?? '—' }}
-                </dd>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <dt class="text-carbon-3">Region override</dt>
-                <dd class="font-mono text-carbon" :data-testid="`governance-override-${row.key}`">
-                  {{ row.overrideValue ?? '—' }}
-                </dd>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <dt class="text-carbon-3">Effective</dt>
-                <dd
-                  class="font-mono font-bold text-carbon text-sm"
-                  :data-testid="`governance-effective-${row.key}`"
+          </div>
+
+          <div class="text-xs min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="text-sm font-bold text-carbon"
+                :data-testid="`governance-effective-${row.key}`"
+              >{{ row.inForce }}</span>
+              <UiBadge
+                :kind="row.original.override !== null ? 'rag-amber' : 'neutral'"
+                :data-testid="`governance-source-${row.key}`"
+              >{{ row.source }}</UiBadge>
+            </div>
+            <div
+              v-if="row.companyNote"
+              class="text-carbon-3 mt-1"
+              :data-testid="`governance-company-${row.key}`"
+            >{{ row.companyNote }}</div>
+          </div>
+
+          <div class="min-w-0">
+            <p
+              v-if="row.original.locked"
+              class="text-xs text-carbon-3 italic"
+              :data-testid="`governance-locked-${row.key}`"
+            >
+              This setting applies to the whole company. {{ orgWide ? 'Choose "The whole company" above to change it.' : 'Your admin for the whole company sets it.' }}
+            </p>
+            <template v-else>
+              <label v-if="row.unit === 'switch'" class="flex items-center gap-2 text-sm text-carbon cursor-pointer">
+                <input
+                  :id="`governance-input-${row.key}`"
+                  type="checkbox"
+                  role="switch"
+                  :checked="row.shown === 1"
+                  :data-testid="`governance-input-${row.key}`"
+                  @change="setEdit(row, ($event.target as HTMLInputElement).checked ? 1 : 0)"
                 >
-                  {{ row.effective ?? '—' }}
-                </dd>
-                <dd>
-                  <UiBadge
-                    :kind="row.source === 'region override' ? 'rag-amber' : 'neutral'"
-                    :data-testid="`governance-source-${row.key}`"
-                  >{{ row.source }}</UiBadge>
-                </dd>
+                {{ row.shown === 1 ? 'On' : 'Off' }}
+              </label>
+              <div v-else class="flex items-center gap-2">
+                <input
+                  :id="`governance-input-${row.key}`"
+                  type="number"
+                  step="any"
+                  inputmode="decimal"
+                  :value="row.shown ?? ''"
+                  :disabled="row.willClear"
+                  :aria-invalid="row.problem ? 'true' : undefined"
+                  class="w-24 px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony disabled:bg-calm-1 disabled:text-carbon-3"
+                  :data-testid="`governance-input-${row.key}`"
+                  @input="onNumberInput(row, $event)"
+                >
+                <span class="text-sm text-carbon-2">{{ row.suffix }}</span>
               </div>
-            </dl>
-          </div>
-          <p
-            v-if="row.locked"
-            class="text-xs text-carbon-3 italic max-w-[220px]"
-            :data-testid="`governance-locked-${row.key}`"
-          >
-            Platform-wide: set at the platform default scope, not per region.
-          </p>
-          <div v-else-if="row.isSwitch" class="flex items-center gap-2">
-            <label class="flex items-center gap-2 text-sm text-carbon cursor-pointer">
-              <input
-                :id="`governance-input-${row.key}`"
-                type="checkbox"
-                :checked="drafts[row.key] === 1"
-                :aria-label="row.label"
-                :data-testid="`governance-input-${row.key}`"
-                @change="drafts[row.key] = ($event.target as HTMLInputElement).checked ? 1 : 0"
-              >
-              {{ drafts[row.key] === 1 ? 'Yes' : 'No' }}
-            </label>
-            <UiButton
-              kind="primary"
-              size="sm"
-              :disabled="savingKey === row.key"
-              :data-testid="`governance-save-${row.key}`"
-              @click="saveDial(row)"
-            >
-              {{ savingKey === row.key ? 'Saving…' : 'Save' }}
-            </UiButton>
-          </div>
-          <div v-else class="flex items-center gap-2">
-            <label class="sr-only" :for="`governance-input-${row.key}`">{{ row.label }}</label>
-            <input
-              :id="`governance-input-${row.key}`"
-              v-model.number="drafts[row.key]"
-              type="number"
-              step="any"
-              class="w-32 px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
-              :data-testid="`governance-input-${row.key}`"
-            >
-            <UiButton
-              kind="primary"
-              size="sm"
-              :disabled="savingKey === row.key"
-              :data-testid="`governance-save-${row.key}`"
-              @click="saveDial(row)"
-            >
-              {{ savingKey === row.key ? 'Saving…' : 'Save' }}
-            </UiButton>
+              <p v-if="row.problem" class="text-xs text-rag-red mt-1" role="alert" :data-testid="`governance-problem-${row.key}`">
+                {{ row.problem }}
+              </p>
+              <div v-if="row.original.override !== null || row.willClear" class="mt-2">
+                <button
+                  v-if="!row.willClear"
+                  type="button"
+                  class="text-xs font-semibold text-brand-harmony underline focus-visible:outline-2 focus-visible:outline-brand-harmony"
+                  :data-testid="`governance-use-default-${row.key}`"
+                  @click="useCompanyDefault(row)"
+                >Use the company default</button>
+                <button
+                  v-else
+                  type="button"
+                  class="text-xs font-semibold text-brand-harmony underline focus-visible:outline-2 focus-visible:outline-brand-harmony"
+                  :data-testid="`governance-keep-region-${row.key}`"
+                  @click="keepRegionValue(row)"
+                >Keep the region value</button>
+              </div>
+            </template>
           </div>
         </div>
       </div>
     </div>
 
-    <p class="text-[11px] text-carbon-3 mt-4 leading-relaxed italic">
-      Overrides cannot be removed in v1, only re-valued.
-      <template v-if="!orgWide">
-        Saving writes your region's override; the platform default is read-only here.
-      </template>
-    </p>
+    <div
+      v-if="data"
+      class="mt-6 pt-4 border-t border-calm-2"
+      data-testid="governance-save-bar"
+    >
+      <div v-if="changes.length > 0" data-testid="governance-changes">
+        <div class="text-xs font-semibold text-carbon mb-1">
+          {{ changes.length === 1 ? '1 change to save' : `${changes.length} changes to save` }}
+        </div>
+        <ul class="list-disc pl-5 text-xs text-carbon-2 space-y-0.5 mb-3">
+          <li v-for="c in changes" :key="c.id">{{ c.line }}</li>
+        </ul>
+      </div>
+      <p v-else class="text-xs text-carbon-3 mb-3">No changes yet.</p>
+      <div class="flex items-center gap-3">
+        <UiButton
+          kind="primary"
+          size="sm"
+          :disabled="!dirty || invalid || saving"
+          data-testid="governance-save"
+          @click="save"
+        >
+          {{ saving ? 'Saving…' : 'Save' }}
+        </UiButton>
+        <UiButton
+          v-if="dirty"
+          kind="secondary"
+          size="sm"
+          :disabled="saving"
+          data-testid="governance-discard"
+          @click="discard"
+        >
+          Discard changes
+        </UiButton>
+      </div>
+    </div>
   </UiCard>
 </template>

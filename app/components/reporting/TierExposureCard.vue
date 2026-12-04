@@ -1,30 +1,4 @@
 <script setup lang="ts">
-/*
- * TierExposureCard — "Behavioural exposure": billed spend banded by the CHOICE,
- * not the product (docs/design/reporting-consolidation/04-prototype-delta.md §5).
- *
- * WHY TWO BARS. Every band here is a PREMIUM RATE, so a spend share on its own
- * overstates how much a thing is actually used. Billed spend over consumption,
- * SAME bands, and the discrepancy between them IS the premium. A single bar
- * would say "63%" and leave the reader to guess whether that was a lot of work
- * or a dear one.
- *
- * WHY BANDS AND NOT A MODEL LIST. The list is the Model driver axis over again.
- * A band is a target you can set.
- *
- * WHY THE TREND. A share metric with no time axis cannot show that a policy
- * worked — "frontier is 63%" is not an argument until you can see it was 58%.
- *
- * DISCRIMINATED BY PROVIDER, because they do not meter the same thing. Anthropic
- * gives money AND tokens per model; Copilot gives a model dimension with NO
- * money on it (`ai_credits_used` sits at the record root, day grain), so its
- * bands carry activity mix and its credits are reported whole. Splitting a day's
- * credits across models by activity share would be a ratio, and this design does
- * not do ratios anywhere.
- *
- * Colours resolve CSS custom properties through `useChartTheme().readVar` — never
- * a hardcoded hex, so a rebrand or a dark theme flows in (charts/useChartTheme.ts).
- */
 import { computed, ref } from 'vue'
 import UiCard from '../ui/Card.vue'
 import ChartTrend, { type TrendSeries } from './charts/ChartTrend.client.vue'
@@ -47,21 +21,12 @@ import { vendorLabel } from '#shared/reports/types'
 
 const props = defineProps<{
   exposure: TierExposure | null
-  /** Window label echoed in the subtitle (rolling window or custom range). */
   windowLabel?: string
 }>()
 
 const { readVar } = useChartTheme()
 const colour = (token: string) => readVar(token) || 'transparent'
 
-/**
- * The exposure chips — BOTH real data since W0a D6. "Model tier" bands by
- * `model_catalog.tier`; "Context tier" reads
- * `provider_usage_fact.context_window`, the dimension the provider now groups
- * by (the ghost constant that used to sit here is retired — its own note said
- * "if a group_by request lands them, this constant goes"). `speed` is not
- * taken (no card needs it), so there is no third chip and no ghost.
- */
 const TIER_KEY = 'tier'
 const CONTEXT_KEY = 'context-window'
 const selected = ref<string>(TIER_KEY)
@@ -75,12 +40,6 @@ const views = computed(() =>
   arms.value.map((arm) => ({ arm, view: buildExposureView(arm) })),
 )
 
-/**
- * Arms whose wire CARRIES the dimension (`contextWindow` leg present). A
- * `mix-only` arm is ABSENT rather than rendered empty: Copilot has no
- * context-window dimension to collect, which is a different fact from "no
- * rows in this window" and must not be dressed as one.
- */
 const contextArms = computed(() =>
   arms.value.filter(
     (arm): arm is TierExposureArm & { contextWindow: NonNullable<TierExposureArm['contextWindow']> } =>
@@ -88,16 +47,6 @@ const contextArms = computed(() =>
   ),
 )
 
-/**
- * The trend: one stacked area per band, carrying that band's SHARE of the day's
- * banded spend. Share rather than dollars because the question the card asks is
- * "did the mix move", and a dollar series answers "did spend move" — which the
- * Spend-trend card already answers one card up.
- *
- * Only arms that band money get a trend. A `mix-only` arm has no banded money to
- * take a share OF, and drawing its activity mix in the same visual grammar would
- * invite reading it as money.
- */
 const trendArm = computed(() => views.value.find((v) => v.arm.bandedSpendUsd > 0)?.arm ?? null)
 const trendSeries = computed<TrendSeries[]>(() => {
   const arm = trendArm.value
@@ -115,12 +64,7 @@ const trendSeries = computed<TrendSeries[]>(() => {
     (band) => ({
       name: TIER_BAND_LABELS[band],
       key: band,
-      // Bands are an ORDINAL scale, not a vendor lane, so the registry's
-      // `colorForKey` would paint all six the same neutral. The token is
-      // resolved here and passed through, keeping the rebrand path intact.
       color: colour(TIER_BAND_TOKENS[band]),
-      // A day with no banded spend has no share to state — it is left out, so the
-      // area shows a GAP rather than asserting the mix collapsed to zero.
       data: days
         .filter((day) => (dayTotals.get(day) ?? 0) > 0)
         .map((day) => ({
@@ -135,7 +79,7 @@ const pctAxis = (v: number) => fmtPct(v)
 
 function consumptionLabel(arm: TierExposureArm, value: number | null): string {
   if (value === null) return 'not counted'
-  return arm.unit === 'tokens' ? `${fmtTokens(value)} tokens` : `${value.toLocaleString()} interactions`
+  return arm.unit === 'tokens' ? `${fmtTokens(value)} tokens` : `${value.toLocaleString('en-US')} interactions`
 }
 </script>
 
@@ -146,6 +90,13 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
       Billed spend banded by the choice, not the product — each band is one thing a developer or a
       policy can change<template v-if="windowLabel"> · {{ windowLabel }}</template>
     </div>
+    <p v-if="exposure?.detailNote" class="text-[11px] text-carbon-3 italic mb-3" data-testid="tier-exposure-detail-note">
+      {{ exposure.detailNote }}
+    </p>
+    <p v-if="exposure?.detailFrom" class="text-[11px] text-carbon-3 italic mb-2" data-testid="tier-exposure-detail-from">
+      <template v-if="exposure.detailRetired">Everything in this period is older than the detail kept (before {{ exposure.detailFrom }}), so no breakdown is shown.</template>
+      <template v-else>Showing {{ exposure.detailFrom }} onward.</template>
+    </p>
 
     <div class="flex flex-wrap gap-1.5 mb-3">
       <button
@@ -165,9 +116,6 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
       </button>
     </div>
 
-    <!-- Context tier — REAL data from provider_usage_fact.context_window
-         (W0a D6): money and tokens per provider-reported band, plus the
-         reason-typed un-banded remainder, never folded into a band. -->
     <div v-if="selected === CONTEXT_KEY" data-testid="exposure-context-window">
       <p v-if="!exposure" class="text-xs text-carbon-3 italic py-8 text-center">
         Loading behavioural exposure…
@@ -247,8 +195,6 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
             </li>
           </ul>
 
-          <!-- The reason-typed remainder: shrinks as the poll window rolls,
-               and is never pretended into a band. -->
           <p
             v-if="arm.contextWindow.unbandedReason !== null"
             class="mt-2 text-[11px] text-carbon-3 leading-snug flex items-center gap-1.5"
@@ -280,9 +226,6 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
           </div>
         </div>
 
-        <!-- STRUCTURALLY different from a zero, and it has to read that way: a
-             zero says nobody spent, this says the arm that would carry this
-             provider's model grain has not been written yet. -->
         <p
           v-if="arm.availability === 'no-data-yet'"
           class="text-[11px] text-carbon-2 border border-dashed border-calm rounded px-2 py-2"
@@ -356,7 +299,9 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
         <div class="text-[11px] text-carbon-3 mb-1">
           Share of billed spend<template v-if="windowLabel"> · {{ windowLabel }}</template>
         </div>
-        <ChartTrend :series="trendSeries" :value-format="pctAxis" :stacked="true" :height="180" />
+        <ClientOnly>
+          <ChartTrend :series="trendSeries" :value-format="pctAxis" :stacked="true" :height="180" />
+        </ClientOnly>
       </div>
     </template>
   </UiCard>

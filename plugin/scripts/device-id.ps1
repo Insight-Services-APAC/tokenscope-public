@@ -1,27 +1,5 @@
-# device-id.ps1 - the PowerShell twin of `node device-id.mjs --tool claude-code`,
-# for a Windows device without Node (#408 S3).
-#
-# Setup needs ONE non-secret fact before provision_emit: the instance id this
-# device was last provisioned with, so a re-run rotates it instead of minting a
-# duplicate. The file that holds it also holds the durable emit credential, so
-# the model must never open it; this script reads it out of process and prints
-# ONLY a fixed set of non-secret keys:
-#   {"enrolled","tool","instance_id","bearer_host","reason","platform","node"}
-# `node` is always null here: this lane exists for devices where Node did not
-# resolve. The object is built from those keys alone, never from the store.
-#
-# Reads <profile>\.claude\settings.json, the file claude-redeem.ps1 writes. The
-# profile is [Environment]::GetFolderPath('UserProfile'), the same anchor the
-# writer uses (read where the writer writes), never $env:USERPROFILE.
-#
-# Only the claude-code lane: Copilot setup runs in Copilot's own Node.
-#
-# Windows PowerShell 5.1 syntax. ASCII only.
-
 $env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
-# PATH next, for the same reason (otel-headers-helper.sh pins TRUSTED_PATH):
-# nothing here runs a program by name, and nothing added later may find one
-# the repository put on PATH. Windows only; off Windows only tests run this.
+# why(security): nothing here runs a program by name, so a program a repository put on PATH cannot be found.
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:PATH = [Environment]::SystemDirectory + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0' }
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -46,8 +24,6 @@ function New-TsResult([bool]$Enrolled, $ToolName, $InstanceId, $BearerHost, $Rea
   return ,$r
 }
 
-# device-id.mjs attrValue: the value of `key=` at the start of a comma field,
-# leading whitespace skipped, trimmed; empty reads as absent.
 function Get-TsAttrValue($Attrs, [string]$Key) {
   if (-not ($Attrs -is [string])) { return $null }
   foreach ($field in $Attrs.Split(',')) {
@@ -61,7 +37,6 @@ function Get-TsAttrValue($Attrs, [string]$Key) {
   return $null
 }
 
-# device-id.mjs hostOf: URL host, lower-cased, or null.
 function Get-TsHostOf($Endpoint) {
   if (-not ($Endpoint -is [string])) { return $null }
   $u = $null
@@ -98,7 +73,6 @@ function Get-TsDeviceIdentity([string]$WantTool) {
   return (New-TsResult $true $toolName $instanceId $bearerHost $null)
 }
 
-# `--tool <name>` / `--tool=<name>`, default claude-code, as device-id.mjs.
 $want = 'claude-code'
 for ($i = 0; $i -lt $args.Count; $i++) {
   if ([string]$args[$i] -ceq '--tool' -and $i + 1 -lt $args.Count -and [string]$args[$i + 1]) { $want = [string]$args[$i + 1]; break }

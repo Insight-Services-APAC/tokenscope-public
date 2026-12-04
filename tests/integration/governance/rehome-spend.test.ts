@@ -1,16 +1,6 @@
 // @vitest-environment node
-/*
- * Migrate — re-homing a project's recorded §A usage onto a new Business Unit.
- *
- * The bug this exists for: `attribution_record.cost_owning_unit_id` is stamped
- * at write time and never refreshed, so a BU owner who corrected their projects
- * in admin watched the page stay at $0.00 while listing those very projects
- * carrying $4,200.20 and annotating each "$0.00 from this cost centre".
- *
- * Every guard below is asserted by OUTCOME, not by reading the SQL. The 2026-08-10
- * external review's whole point was that a guard nobody executes is a comment.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { planRehome, applyRehome, RehomePlanStale } from '../../../server/governance/rehome-spend'
 
@@ -22,7 +12,6 @@ let projectId = ''
 let teammateId = ''
 let instanceId = ''
 
-/** Two months back, so "this month" and "an earlier month" are distinguishable. */
 const MONTH_NOW = new Date()
 const isoDay = (d: Date) => d.toISOString().slice(0, 10)
 const dayInMonthsAgo = (n: number, day = 15) =>
@@ -65,7 +54,6 @@ afterAll(async () => {
   await stopTestDb(t)
 })
 
-/** One usage row stamped with the OLD BU — the shape a correction has to fix. */
 async function seedRow(day: string, cost: number) {
   await t.client`INSERT INTO attribution_record
       (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
@@ -78,6 +66,7 @@ async function seedRow(day: string, cost: number) {
 async function reset() {
   await t.client`DELETE FROM attribution_record`
   await t.client`DELETE FROM reporting_snapshot`
+  await t.client`DELETE FROM usage_rollup_rebuild`
 }
 
 describe('Migrate — re-homing recorded usage onto a new Business Unit', () => {
@@ -99,16 +88,6 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
   })
 
   it('a RECORDED month is migrated like any other — nothing is refused for being closed', async () => {
-    /*
-     * THE INVERSION. This pair of tests used to prove a closed period was
-     * refused and NAMED, and that the guard could fail. Both are gone with the
-     * lock: recording a month captures what it read, it does not freeze it, so
-     * there is no state a month can be in that makes its spend un-correctable.
-     *
-     * What survives is the property that mattered underneath — a refusal must
-     * never be silent — and it now has only one reason left to give (`archived`,
-     * where the raw rows genuinely are not there to move).
-     */
     await reset()
     await seedRow(RECENT, 10)
     await seedRow(OLDER, 5)
@@ -122,7 +101,7 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
       range: { from: 'all', confirmUnbounded: true },
     })
 
-    expect(res.updated).toBe(2) // BOTH months moved, recorded or not
+    expect(res.updated).toBe(2)
     expect(res.refused).toEqual([])
     expect((await couOf())[buNew]).toBe(2)
     expect((await couOf())[buOld]).toBeUndefined()
@@ -140,18 +119,11 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
       range: { from: monthFloor(RECENT) },
     })
     expect(res.updated).toBe(1)
-    // Out of range is NOT a refusal: nothing was declined, it was never asked for.
     expect(res.refused).toEqual([])
     expect((await couOf())[buOld]).toBe(1)
   })
 
   it('bumps ts_recorded, so the rollup worker can see the restatement', async () => {
-    /*
-     * The incremental rollup window keys on `ts_recorded`. Moving the BU without
-     * bumping it leaves the aggregates carrying the old BU while the ledger
-     * carries the new one — the exact silent-divergence class this whole page
-     * is about. (External review 2026-08-10, HIGH 7.)
-     */
     await reset()
     await seedRow(OLDER, 5)
     await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '30 days'`
@@ -167,6 +139,29 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
     expect(new Date(after!.ts).getTime()).toBeGreaterThan(new Date(before!.ts).getTime())
   })
 
+  it('requests a rollup rebuild of the moved people and days in the same transaction (issue 795)', async () => {
+    await reset()
+    await seedRow(OLDER, 5)
+    await seedRow(RECENT, 3)
+
+    await t.db.transaction(async (tx) => {
+      await applyRehome(tx as never, { projectId, toCostOwningUnitId: buNew, range: { from: 'all', confirmUnbounded: true } })
+      const inTx = await tx.execute<{ n: number }>(sql`SELECT COUNT(*)::int AS n FROM usage_rollup_rebuild`)
+      expect([...inTx][0]!.n, 'the request commits with the move, or the gate can open over rows the worker never saw').toBe(1)
+    })
+
+    const rows = await t.client<{ people: string[]; first_day: string; last_day: string; tool: string | null; reason: string }[]>`
+      SELECT people::text[] AS people, first_day::text AS first_day, last_day::text AS last_day, tool, reason
+        FROM usage_rollup_rebuild WHERE dedupe_key = ${'rehome:' + projectId}`
+    expect(rows).toEqual([{ people: [teammateId], first_day: OLDER.slice(0, 10), last_day: RECENT.slice(0, 10), tool: null, reason: 'rehome' }])
+  })
+
+  it('moving nothing requests no rebuild', async () => {
+    await reset()
+    await applyRehome(t.db, { projectId, toCostOwningUnitId: buNew, range: { from: 'all', confirmUnbounded: true } })
+    expect((await t.client`SELECT 1 FROM usage_rollup_rebuild`).length).toBe(0)
+  })
+
   it('a stale preview token refuses rather than writing a set nobody saw', async () => {
     await reset()
     await seedRow(RECENT, 10)
@@ -176,7 +171,6 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
       range: { from: 'all', confirmUnbounded: true },
     })
 
-    // Ingest lands between preview and apply.
     await seedRow(RECENT, 99)
 
     await expect(
@@ -188,7 +182,6 @@ describe('Migrate — re-homing recorded usage onto a new Business Unit', () => 
       }),
     ).rejects.toBeInstanceOf(RehomePlanStale)
 
-    // Nothing moved.
     expect((await couOf())[buOld]).toBe(2)
   })
 

@@ -1,16 +1,4 @@
 #!/usr/bin/env node
-/*
- * copilot-usage-parity — compare what the file forwarder WOULD send (span file →
- * transcodeChatSpans) with what the usage extension recorded in shadow mode.
- *
- *   node scripts/copilot-usage-parity.mjs --spans <copilot-otel.jsonl> --shadow <dir|file> [--json]
- *
- * Exit 0 when every token-bearing chat span is matched by provider id, no request id
- * is recorded twice, and every session's extension totals EQUAL the forwarder's
- * (input, output, cache-read, cost); cache-write may exceed, since the forwarder
- * under-reads it. Any other difference, higher or lower, exits 1. Design §Parity:
- * docs/design/copilot-usage-extension.md.
- */
 import fs from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -23,7 +11,6 @@ function arg(name) {
   return i === -1 ? null : process.argv[i + 1]
 }
 
-/** Every nonblank line must parse: a gate that skipped damaged evidence could pass on half of it. */
 export function jsonl(path) {
   return fs
     .readFileSync(path, 'utf8')
@@ -60,14 +47,6 @@ const cuId = (raw) => 'cu' + createHash('sha256').update(String(raw)).digest('he
 const hasTokens = (a) =>
   Number(a['gen_ai.usage.input_tokens'] ?? 0) > 0 || Number(a['gen_ai.usage.output_tokens'] ?? 0) > 0
 
-/**
- * ok = every token-bearing forwarder call is found by provider id, no request id is
- * recorded twice (cache-write is exempt from equality below, so totals alone would
- * miss a duplicated cache-write-only call), AND every session's extension totals
- * EQUAL the forwarder's, except
- * cache-write tokens, which the forwarder under-reads (>= there). Totals, not per-call,
- * because the CLI folds a subagent's calls into one span.
- */
 export function compare(spans, shadowRecords) {
   const fwd = totals(transcodeChatSpans(spans, { instanceId: 'parity' }))
   const ext = totals(shadowRecords)

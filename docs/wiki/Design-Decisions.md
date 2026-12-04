@@ -183,7 +183,7 @@ is a lens the viewer selects, never a silent substitute. Every figure names its
 lens in the visible copy, and any percentage, bar or trend beside a figure comes
 from the same lens. Where the lenses disagree materially, the surface discloses
 why (for example a declared personal subscription) rather than raising an
-alarm. The soft cap counts all unallocated usage, while the needs-tagging list
+alarm. The base allowance counts all unallocated usage, while the needs-tagging list
 leaves out usage that arrives with no session to tag. A usage dollar is shown
 as real spend, not hedged as notional.
 

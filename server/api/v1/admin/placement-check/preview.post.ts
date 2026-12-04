@@ -1,10 +1,3 @@
-/*
- * POST /api/v1/admin/placement-check/preview — whose derived home a proposed
- * directory rule would change, decided over the stored evidence with the live rules
- * and with the live rules plus this one (docs/design/placement-check/00-spec.md P8).
- * The body is validated and its target resolved exactly as the rule upsert does.
- * Writes nothing. Platform-admin only.
- */
 import { defineEventHandler } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'

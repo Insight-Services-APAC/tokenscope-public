@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * ChartsUtilBar — quota/allocation utilisation bar (AEUF's pool bar).
- * Factual colour signal: green <80%, amber 80–100%, red >100%. A null
- * total renders an unbounded (no-allocation) neutral bar.
- */
 import { computed } from 'vue'
 
 const props = defineProps<{

@@ -1,7 +1,3 @@
-/*
- * GET /api/v1/admin/project-requests/{id} — one request plus existing projects
- * with similar names. Out of a region admin's scope reads as not found.
- */
 import { defineEventHandler, createError } from 'h3'
 import { requireRole, requireRegionScopeOrNotFound } from '../../../../auth/rbac'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'

@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * ILIKE-escaping across the admin search typeaheads, and the teammate-search
- * region clamp.
- *
- * WHY THIS FILE EXISTS. `q` is a caller-supplied free-text search term wrapped
- * `%${q}%` and bound into an ILIKE. Without escaping, `%` and `_` in `q` are
- * LIKE wildcards, not literal characters: a search for the literal string "%"
- * or "_" would match EVERY row instead of only rows that literally contain
- * that character — a broken/unescaped search silently returns the whole
- * roster rather than the (correct) empty result. `server/utils/sql-like.ts`'s
- * `escapeLikeLiteral` is what prevents that, at all three typeahead sites:
- * teammates.get.ts, users/index.get.ts, and
- * reconciliation/github/teammate-search.get.ts.
- *
- * The teammate-search route ALSO gets its own region-clamp case here: unlike
- * the other two (which already had requireRegionScope), it used to be
- * deliberately global — this pins that a region-scoped admin now sees only
- * their own region, while platform-admin keeps the estate-wide picker.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -79,8 +60,6 @@ beforeAll(async () => {
   const [ob] = await t.client<{ id: string }[]>`INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type) VALUES (${regionBId}::uuid, NULL, 'se_b'::ltree, 'default', 'SE B', 'bu') RETURNING id::text AS id`
   ouBId = ob!.id
 
-  // Deliberately NEITHER `%` NOR `_` in any name or email — a broken escape
-  // would make these match a search for the literal wildcard character.
   await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role)
     VALUES
       ('se-oid-a1', 'alice.anders@example.com', 'Alice Anders', ${regionAId}::uuid, ${ouAId}::uuid, 'developer'),
@@ -144,7 +123,7 @@ describe('teammate-search — region clamp', () => {
     const emails = res.teammates.map((r) => r.email)
     expect(emails).toContain('alice.anders@example.com')
     expect(emails).toContain('bob.baker@example.com')
-    expect(emails).not.toContain('carol.chen@example.com') // region B — must not be offered
+    expect(emails).not.toContain('carol.chen@example.com')
     expect(res.teammates.every((r) => r.regionCode === 'se-a')).toBe(true)
   })
 
@@ -154,6 +133,6 @@ describe('teammate-search — region clamp', () => {
     )) as { teammates: Array<{ email: string }> }
     const emails = res.teammates.map((r) => r.email)
     expect(emails).toContain('alice.anders@example.com')
-    expect(emails).toContain('carol.chen@example.com') // region B — visible to platform-admin
+    expect(emails).toContain('carol.chen@example.com')
   })
 })

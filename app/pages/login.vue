@@ -1,20 +1,4 @@
 <script setup lang="ts">
-/*
- * Sign-in page.
- *
- * Per docs/archive/ux-pilot/tokenscope-pilot-design/project/design-notes.md §Screen 1: two-column
- * split. Left = brand hero with slogan-style headline; right = the
- * sign-in panel — Microsoft (Entra OIDC) button + a 2x2 demo persona
- * grid. Demo grid stays in pilot builds (cleanly removable for prod).
- *
- * Wave-V — Entra button is live when oidc is enabled (i.e. NOT
- * NUXT_OIDC_AUTH_DEV_MODE). Click invokes nuxt-oidc-auth's
- * useOidcAuth().login('entra'). On bootstrap-class JIT failure, the
- * `auth-jit-error` cookie carries the operator-visible cause; we read
- * + clear it here and display it inline. NO auto-redirect to Entra
- * (manual click only) so a failing JIT bridge can't bounce the user
- * into an infinite Entra loop.
- */
 import { computed, ref } from 'vue'
 import { entraLoginHref, isPageToReturnTo, safeReturnPath, withBrowserHash } from '../utils/return-path'
 
@@ -24,28 +8,19 @@ const { devLogin } = useSession()
 const route = useRoute()
 const config = useRuntimeConfig()
 const isDevMode = computed(() => Boolean(config.public.authDevMode))
-// Pre-Entra demo persona grid is LOCAL-ONLY (the shared classifier) — never on
-// sandbox (which switches personas post-Entra via the AppHeader) and never on a
-// pilot-prod surface. localOnly is the single source of truth for that decision.
+// why(security): the demo persona grid is local-only, never sandbox or prod
 const { localOnly } = useDemoFeatures()
 const error = ref<string | null>(null)
-// The page the visitor asked for before the auth middleware sent them here
-// (#541). Null unless it is a same-site path: see utils/return-path.ts.
 const returnPath = computed(() => {
   const next = route.query.next
   return safeReturnPath(Array.isArray(next) ? next[0] : next)
 })
 const showReturnNote = computed(() => isPageToReturnTo(returnPath.value))
-// Read at click time, in the browser: see withBrowserHash.
 function returnTarget(): string | null {
   return withBrowserHash(returnPath.value, typeof window === 'undefined' ? '' : window.location.hash)
 }
 const busy = ref<string | null>(null)
 
-// Bootstrap-error cookie set by server/plugins/oidc-jit-teammate.ts when
-// the JIT bridge hits a PERMANENT failure (missing region / org_unit /
-// migration). Display once and clear so a subsequent successful sign-in
-// doesn't keep showing the stale message. Defaults to null in dev-mode.
 const jitErrorCookie = useCookie<string | null>('auth-jit-error')
 const jitError = ref<string | null>(jitErrorCookie.value ?? null)
 if (jitErrorCookie.value) jitErrorCookie.value = null
@@ -55,8 +30,6 @@ const personas = [
   { key: 'manager', label: 'Sign in as Manager', sub: 'Anil Verma · Practice lead' },
   { key: 'admin', label: 'Sign in as Region admin', sub: 'Lena Park · APAC' },
   { key: 'finance', label: 'Sign in as Global finance', sub: 'Mara Holloway · cross-region finance' },
-  // J3 (mig 0048): developer ROLE with cou_owner rows — demos that the
-  // P&L view flows from the ownership relationship, not the role enum.
   { key: 'cc-owner', label: 'Sign in as Business Unit owner', sub: 'Owen Cole · owns Delta + Echo' },
 ]
 
@@ -74,14 +47,6 @@ async function signIn(persona: string) {
 }
 
 function signInWithEntra() {
-  // Navigate to nuxt-oidc-auth's provider login route directly rather than
-  // importing useOidcAuth from #imports: the OIDC module is disabled in
-  // dev mode (nuxt.config `enabled: !devMode`), so that auto-import does
-  // not exist and a static import 500s the whole dev app at transform.
-  // The button is disabled in dev anyway; in sandbox/prod this route is
-  // the module's login handler (mirrors the /auth/entra/logout path used
-  // by useSession().logout).
-  // The page asked for rides along as the module's callbackRedirectUrl (#541).
   if (isDevMode.value || !import.meta.client) return
   busy.value = 'entra'
   error.value = null
@@ -91,7 +56,6 @@ function signInWithEntra() {
 
 <template>
   <div class="grid min-h-screen grid-cols-1 lg:grid-cols-[1.1fr_1fr]">
-    <!-- Brand hero -->
     <aside
       class="relative hidden lg:flex flex-col justify-between px-16 py-16 text-white overflow-hidden"
       style="
@@ -112,16 +76,11 @@ function signInWithEntra() {
           you steer it.
         </p>
       </div>
-      <!-- What this instance actually is, fetched not typed. The literal that
-           used to sit here ("APAC · v0.1.0 · MVP-Lite first slice") was wrong
-           on every field: dev is a global instance, not APAC; the version had
-           moved; the slice was long finished. -->
       <div class="text-[11px] text-white/70">
         <UiBuildStamp />
       </div>
     </aside>
 
-    <!-- Sign-in panel (Epic 14 polish — tighter spacing per hi-fi) -->
     <section class="flex items-center justify-center px-8 py-12 bg-paper">
       <div class="w-full max-w-md">
         <div class="mb-8">
@@ -137,12 +96,8 @@ function signInWithEntra() {
           data-testid="jit-error-banner"
           class="mb-4 rounded-lg border border-rag-red/30 bg-rag-red/5 p-3 text-sm text-rag-red"
         >
-          <span class="block font-bold">Sign-in setup incomplete</span>
+          <span class="block font-bold">We couldn't sign you in</span>
           <span class="block mt-0.5 leading-snug">{{ jitError }}</span>
-          <span class="block mt-1 text-[11px] text-carbon-3">
-            The operator needs to fix the underlying bootstrap before sign-in can succeed.
-            Contact the TokenScope deploy owner.
-          </span>
         </p>
 
         <UiButton
@@ -164,10 +119,7 @@ function signInWithEntra() {
           You'll go straight back to the page you opened.
         </p>
 
-        <!-- Demo personas: ONLY shown in local-dev mode. In sandbox/prod
-             real Entra is the sole entry point; clicking a persona before
-             Entra sign-in trips the triple-gate's 401 (no caller session).
-             Persona-switching post-sign-in lives in the AppHeader menu. -->
+        <!-- why(security): demo personas show only in local dev -->
         <div
           v-if="localOnly"
           class="mt-8 mb-3 flex items-center gap-4 text-xs uppercase tracking-[1.4px] text-carbon-3"

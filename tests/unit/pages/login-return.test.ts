@@ -1,15 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * The sign-in page (app/pages/login.vue), #541.
- *
- * Opened from a link (`?next=` a page on this site), it says it will return
- * there, and the demo sign-in path does return there. Any other next value
- * is ignored: no line, and sign-in lands where it would anyway. The Microsoft
- * button's link is built by entraLoginHref (tests/unit/app/return-path.test.ts);
- * its handler sits behind import.meta.client, which plain Vitest leaves unset.
- *
- * Also pinned: no "Pilot" and no em dash on the page, headline unchanged.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { computed, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'

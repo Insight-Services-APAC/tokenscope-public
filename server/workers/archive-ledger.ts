@@ -1,31 +1,3 @@
-/*
- * archive-ledger — Phase D of the ledger-retention epic. Retires raw
- * attribution_record monthly partitions older than the hot window: export the
- * partition to the warm archive (Parquet/blob), VERIFY, then DETACH + DROP.
- *
- * OFF BY DEFAULT. Does nothing unless LEDGER_ARCHIVE_ENABLED=true (or
- * opts.enabled). There is no data old enough to archive yet, and switch-on is a
- * deliberate, human-gated decision (compliance horizon + measured hot window) —
- * see docs/design/ledger-retention-and-archive.md. This builds the machinery;
- * enabling it is a config change later.
- *
- * Safety invariants (review C2 / M3):
- *  - NEVER drop a partition whose spend is not fully represented in the durable
- *    rollup: the cold cost/tokens MUST reconcile across the live partition AND
- *    spend_rollup_daily before anything is detached. A mismatch SKIPS the month.
- *  - NEVER drop without a verified export (rows exported == partition rows).
- *  - The rollup freeze-floor (LEDGER_ROLLUP_FREEZE_FLOOR_DAYS) must be >= the hot
- *    window. The rollup's day-set is raw-derived AND re-tags bump ts_recorded, so
- *    a retroactive project move on data up to hotDays old must still reach the
- *    rollup BEFORE that month freezes/archives — which requires the floor to
- *    recompute at least as far back as the archive boundary (floor >= hot). A
- *    smaller floor would freeze a still-mutable month and bake STALE attribution
- *    into cold storage. Canonical setting is floor == hot (both derive from
- *    LEDGER_HOT_DAYS); the worker refuses to run with a smaller floor (fail-closed).
- *  - Archival is CONTIGUOUS from the oldest month: a data-present skip (rollup
- *    mismatch / export failure) STOPS the run, so the single archived-through
- *    watermark (ledger_archive_state) always describes a gap-free cold region.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -34,27 +6,17 @@ type Db = PostgresJsDatabase<typeof schema>
 
 const DEFAULT_HOT_DAYS = 90
 
-/** A partition eligible for archival: its whole month is older than the hot window. */
 export interface PartitionRef {
   name: string
-  month: string // 'YYYY-MM-01'
+  month: string
   rows: number
   costUsd: string
   tokens: string
 }
 
-/**
- * Exports one cold partition to the warm archive and returns the row count
- * actually written (for the post-export verify). Injected in tests; the default
- * is the real blob/Parquet sink, which FAILS CLOSED when unconfigured so a
- * partition is never dropped without a real, verified export.
- */
 export type PartitionExporter = (db: Db, part: PartitionRef) => Promise<{ rowsExported: number }>
 
 const blobExportNotConfigured: PartitionExporter = async () => {
-  // The real implementation writes attribution/year=YYYY/month=MM/part-*.parquet
-  // to the configured blob container (worker exporter or azure_storage COPY).
-  // Until LEDGER_ARCHIVE_BLOB_* is wired, refuse — fail closed, never drop.
   throw new Error(
     'archive-ledger: blob exporter not configured (LEDGER_ARCHIVE_BLOB_*); refusing to drop a partition without a verified export',
   )
@@ -63,8 +25,8 @@ const blobExportNotConfigured: PartitionExporter = async () => {
 export interface ArchiveLedgerResult {
   enabled: boolean
   hotDays: number
-  boundary: string | null // 'YYYY-MM-DD' — months strictly older than this are eligible
-  archived: string[] // partition names detached + dropped
+  boundary: string | null
+  archived: string[]
   skipped: { name: string; reason: string }[]
 }
 
@@ -77,10 +39,6 @@ export async function runArchiveLedger(
   if (!enabled) {
     return { enabled: false, hotDays, boundary: null, archived: [], skipped: [] }
   }
-  // Fail closed: the freeze-floor must keep every still-mutable month being
-  // recomputed until it archives, or a late re-tag bakes stale attribution into
-  // cold storage (review C2). Require the floor env set and NO SMALLER than the
-  // hot window (floor >= hot; canonical floor == hot).
   const floorDays = process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS
     ? Number(process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS)
     : null
@@ -91,8 +49,6 @@ export async function runArchiveLedger(
   }
   const exporter = opts.exporter ?? blobExportNotConfigured
 
-  // Eligible = explicit monthly partitions whose month END is older than (today -
-  // hotDays). The DEFAULT partition is never eligible (name filter).
   const eligible = await db.execute<{ name: string; month: string; boundary: string }>(sql`
     WITH boundary AS (SELECT ((now() AT TIME ZONE 'UTC')::date - ${hotDays}::int) AS d)
     SELECT c.relname AS name,
@@ -114,8 +70,7 @@ export async function runArchiveLedger(
   const skipped: { name: string; reason: string }[] = []
 
   for (const e of rows) {
-    const monthStart = e.month // 'YYYY-MM-01'
-    // Cold totals from the live partition.
+    const monthStart = e.month
     const [part] = await db.execute<{ rows: string; cost: string; tokens: string }>(sql`
       SELECT count(*)::text AS rows, COALESCE(sum(cost_usd), 0)::text AS cost, COALESCE(sum(tokens), 0)::text AS tokens
       FROM attribution_record
@@ -123,27 +78,15 @@ export async function runArchiveLedger(
         AND ts_event < ((${monthStart}::date + INTERVAL '1 month')::timestamp AT TIME ZONE 'UTC')
     `)
     const partRows = Number(part?.rows ?? 0)
-    // Empty cold partition — nothing to preserve. Leave it (empty-partition
-    // housekeeping is a separate concern); don't export an empty file or churn
-    // the skipped list.
     if (partRows === 0) continue
-    // Measure reconciliation against the durable rollup — MUST match before drop.
     const [roll] = await db.execute<{ cost: string; tokens: string }>(sql`
       SELECT COALESCE(sum(total_cost_usd), 0)::text AS cost, COALESCE(sum(total_tokens), 0)::text AS tokens
       FROM spend_rollup_daily
       WHERE period_start >= (${monthStart}::timestamp AT TIME ZONE 'UTC')
         AND period_start < ((${monthStart}::date + INTERVAL '1 month')::timestamp AT TIME ZONE 'UTC')
     `)
-    // Exact comparison: cost sums share the numeric(14,6) scale so their ::text
-    // forms are identical when equal; tokens go through BigInt because a
-    // billion-row month can exceed 2^53 and Number() would let a ≤2-token
-    // discrepancy collide to the same float (review M1).
     const costMatch = (part?.cost ?? '') === (roll?.cost ?? '\u0000')
     const tokMatch = BigInt(part?.tokens ?? '-1') === BigInt(roll?.tokens ?? '-2')
-    // A data-present month that fails to reconcile or export must HALT the run,
-    // not be skipped over: the archived-through watermark can only describe a
-    // gap-free cold region, so we never archive a newer month past an
-    // un-retired older one (review C1 contiguity).
     if (!costMatch || !tokMatch) {
       skipped.push({ name: e.name, reason: `rollup mismatch (partition cost ${part?.cost}/${part?.tokens} vs rollup ${roll?.cost}/${roll?.tokens})` })
       break
@@ -162,13 +105,8 @@ export async function runArchiveLedger(
       break
     }
 
-    // Verified end-to-end (rollup + export) — safe to retire from Postgres.
     await db.execute(sql`ALTER TABLE attribution_record DETACH PARTITION ${sql.raw(`"${e.name}"`)}`)
     await db.execute(sql`DROP TABLE ${sql.raw(`"${e.name}"`)}`)
-    // Advance the cold boundary: raw with ts_event < month-end is now archived
-    // and served from spend_rollup_daily. GREATEST keeps it monotonic; the view
-    // reads this watermark, never a live min(ts_event) (which a late row routed
-    // to the DEFAULT partition could snap backwards — review C1).
     await db.execute(sql`
       UPDATE ledger_archive_state
       SET archived_through = GREATEST(

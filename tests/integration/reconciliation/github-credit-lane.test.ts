@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Engine credit-lane integration — GitHub ai-credits reconciliation END TO END
- * (joiner-persisted credit_qty -> engine OTel operand -> reconciliation_record).
- *
- * This is the test that proves the credit plumbing actually reconciles: a Copilot
- * span lands `attribution_record.credit_qty` via the joiner, then the engine's
- * ai-credits operand (SUM(credit_qty) x rate) must MATCH the billing line.
- *
- * Stream A's engine fix (commit f411ad6) made the OTel-operand telemetry-only
- * filter lane-aware: the ai-credits lane no longer excludes telemetry-only rows
- * (credit_qty is written only on Copilot rows, which are telemetry-only by design
- * in v1), so SUM(credit_qty) is now the live operand and a GitHub billing line
- * reconciles credit-vs-credit against it.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -91,7 +77,6 @@ function githubLine(over: Partial<ReconciledLine> = {}): ReconciledLine {
 
 describe('engine credit-lane (GitHub ai-credits) — joiner credit_qty reconciles', () => {
   it('matches a GitHub billing line against telemetry credit_qty (no false untagged)', async () => {
-    // 9_000_000_000 nano_aiu = 9 credits via the joiner.
     const reader = new StubReader(
       new Map([[INST_COP, [
         { tokens: 12000, tokenType: 'input', model: 'copilot/claude-sonnet-4-6', tsEvent: TS,
@@ -102,24 +87,16 @@ describe('engine credit-lane (GitHub ai-credits) — joiner credit_qty reconcile
 
     await runReadJoiner(t.db, reader, { sessionIds: [INST_COP] })
 
-    // Sanity: the joiner persisted the credit operand on a telemetry-only row.
     const [arow] = await t.client<{ credit_qty: string; cost_basis: string }[]>`
       SELECT credit_qty::text, cost_basis FROM attribution_record
       WHERE instance_id = ${INST_COP}::uuid AND token_type = 'input'`
     expect(Number(arow!.credit_qty)).toBeCloseTo(9, 6)
     expect(arow!.cost_basis).toBe('telemetry-only')
 
-    // The engine must reconcile credit-vs-credit: otelUsd = 9 credits x $0.01 = $0.09,
-    // exactly the billing line -> delta ~ 0 -> 'matched'. A 'matched' disposition is
-    // rounding noise, so the engine intentionally writes NO reconciliation_record for
-    // it (engine.ts: "no record for rounding-noise matches"). The proof that the
-    // credit lane is live is therefore: matched == 1 and NO 'untagged' row is written.
     const res = await runReconcileEngine(t.db, [githubLine()], { now: NOW })
     expect(res.matched).toBe(1)
     expect(res.recordsWritten).toBe(0)
 
-    // Pre-fix (telemetry-only excluded from the credit SUM) this line classified as
-    // 'untagged' and DID write a record. Assert that regression cannot recur.
     const [{ c }] = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM reconciliation_record
       WHERE actual_unit_type = 'ai-credits' AND disposition = 'untagged'`

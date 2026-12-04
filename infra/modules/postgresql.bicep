@@ -50,12 +50,33 @@ param tags object = {}
 // storageTier), and the SKU stays Burstable, which is the tier Azure
 // designates for dev and which the credit metric shows is not the constraint.
 // B2s tops out at 1280 IOPS, so P15's ~1100 fits under it without waste.
-var skuName = environment == 'production' ? 'Standard_D2ds_v4' : 'Standard_B2s'
-var skuTier = environment == 'production' ? 'GeneralPurpose' : 'Burstable'
-var storageSizeGB = environment == 'production' ? 128 : 64
+//
+// The four overrides below exist for the on-demand performance run (issue 677),
+// which measures one database size after another on a throwaway stack. Each
+// is empty (0 for the size) by default, and empty means the environment's own
+// value above, so no deployment that leaves them out changes. Storage only
+// grows on a flexible server: a smaller size than the live one fails the apply.
+@description('SKU name override, e.g. Standard_D4ds_v5. Empty (default) = the environment\'s own SKU. Set together with skuTierOverride.')
+param skuNameOverride string = ''
+
+@description('SKU tier override: Burstable, GeneralPurpose or MemoryOptimized. Empty (default) = the environment\'s own tier.')
+@allowed(['', 'Burstable', 'GeneralPurpose', 'MemoryOptimized'])
+param skuTierOverride string = ''
+
+@description('Storage size override in GB. 0 (default) = the environment\'s own size. Storage only grows.')
+@minValue(0)
+@maxValue(16384)
+param storageSizeGBOverride int = 0
+
+@description('Disk performance tier override, e.g. P20. Empty (default) = the environment\'s own tier.')
+param storageTierOverride string = ''
+
+var skuName = !empty(skuNameOverride) ? skuNameOverride : (environment == 'production' ? 'Standard_D2ds_v4' : 'Standard_B2s')
+var skuTier = !empty(skuTierOverride) ? skuTierOverride : (environment == 'production' ? 'GeneralPurpose' : 'Burstable')
+var storageSizeGB = storageSizeGBOverride > 0 ? storageSizeGBOverride : (environment == 'production' ? 128 : 64)
 // Performance tier: bills the IOPS of a larger disk without provisioning its
 // size. Empty on production, whose 128 GB band already exceeds what dev needs.
-var storageTier = environment == 'production' ? null : 'P15'
+var storageTier = !empty(storageTierOverride) ? storageTierOverride : (environment == 'production' ? null : 'P15')
 
 // PG flex server name max 63 chars; defensive truncation in case a
 // future projectName change pushes the suffix past that limit.

@@ -1,14 +1,3 @@
-/*
- * SCIM-style sync provenance — manual rows default pinned; un-pinning lets
- * sync workers touch them.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 2 testing: "SCIM-provenance
- * pinning rules". The integration-level claim is structural: rows default
- * `source='manual'` + `is_pinned=true`. Worker-side enforcement (the
- * "MUST NOT UPDATE pinned rows" rule) is implemented in sync workers that
- * land at Epic 6+; this test asserts the schema default that those
- * workers depend on.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { eq } from 'drizzle-orm'
@@ -71,7 +60,6 @@ describe('sync provenance defaults', () => {
       .returning()
 
     expect(updated!.isPinned).toBe(false)
-    // Source is left alone so audit trail preserves origin.
     expect(updated!.source).toBe('manual')
   })
 

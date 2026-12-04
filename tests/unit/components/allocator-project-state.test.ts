@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * #640: the budget editor shows the project's real state and the region's
- * name, not a hardcoded "Onboarded" badge and a lowercase region code.
- */
 import { describe, it, expect } from 'vitest'
 import { projectState, regionWords } from '../../../app/components/allocator/project-state'
 

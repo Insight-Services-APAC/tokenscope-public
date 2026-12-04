@@ -1,8 +1,3 @@
-/*
- * roles — the canonical role helpers + display labels added for the admin
- * redesign vocabulary layer. Guards the finance-zombie exclusion and the
- * one-source label map (no surface should render a raw enum code).
- */
 import { describe, it, expect } from 'vitest'
 import {
   ROLES,
@@ -51,14 +46,13 @@ describe('roleLabel — canonical display names', () => {
   it('renders the disambiguated admin/finance labels', () => {
     expect(roleLabel('admin')).toBe('Region admin (retired)')
     expect(roleLabel('platform-admin')).toBe('Admin')
-    // Both retired members say so, so a historical row never reads as live.
     expect(roleLabel('finance')).toBe('Finance (retired)')
     expect(roleLabel('global-finops')).toBe('Global finance (retired)')
   })
   it('covers every role in the enum', () => {
     for (const r of ROLES) {
       expect(ROLE_LABELS[r]).toBeTruthy()
-      expect(roleLabel(r)).not.toBe(r) // never a raw code
+      expect(roleLabel(r)).not.toBe(r)
     }
   })
   it('falls back gracefully', () => {

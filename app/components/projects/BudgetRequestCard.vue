@@ -1,28 +1,37 @@
 <script setup lang="ts">
-/*
- * A member's budget requests on this project (spec §5): ask the project's
- * managers to add to its budget, see what happened to earlier asks, withdraw
- * one still waiting. One request may wait at a time; the server enforces it.
- * Budgets are for reporting, so the copy never says spend is blocked.
- * The body of the Request more budget drawer (#477); the drawer carries the title.
- */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { BudgetRequestRow } from '#shared/schemas/project-budget'
+import type { BudgetRequestPrefill } from '#shared/schemas/project-outlook'
 import { isConfirmedRejection, mutationErrorDetail } from '../../composables/useApiError'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 const props = defineProps<{
   projectId: string
   ended: boolean
   mine: BudgetRequestRow[]
-  /** Whether mine loaded: an empty list means "none" only when 'ready'. */
   requestsState: 'loading' | 'error' | 'ready'
+  prefill?: BudgetRequestPrefill | null
 }>()
 const emit = defineEmits<{ changed: []; retry: [] }>()
 
 const amount = ref('')
 const reason = ref('')
 const error = ref<string | null>(null)
+// why(invariant): the outlook arrives after the form can open, so its suggestion fills the fields only while the person has typed nothing; both stay editable.
+const touched = ref(false)
+watch(
+  () => props.prefill,
+  (p) => {
+    if (p && !touched.value) {
+      amount.value = p.amount_usd
+      reason.value = p.reason
+    }
+  },
+  { immediate: true },
+)
 const busy = ref(false)
 
 const waiting = computed(() => props.mine.find((r) => r.status === 'pending') ?? null)
@@ -42,6 +51,7 @@ async function submit() {
       method: 'POST',
       body: { amount_usd: amount.value.trim(), reason: reason.value.trim() },
     })
+    touched.value = true
     amount.value = ''
     reason.value = ''
     emit('changed')
@@ -89,7 +99,6 @@ const STATUS_WORD: Record<string, string> = {
     <p v-else-if="requestsState === 'loading'" class="text-[12px] text-carbon-3 mt-1" data-testid="budget-request-loading">
       Loading your requests…
     </p>
-    <!-- Without the earlier requests the form cannot tell whether one is already waiting. -->
     <div v-else-if="requestsState === 'error'" class="flex items-center gap-2 mt-1" data-testid="budget-request-load-error">
       <p class="text-[12px] text-brand-heart">Could not load your budget requests.</p>
       <UiButton kind="secondary" size="sm" data-testid="budget-request-retry" @click="emit('retry')">Retry</UiButton>
@@ -102,11 +111,11 @@ const STATUS_WORD: Record<string, string> = {
       <div class="flex items-end gap-2 flex-wrap">
         <label class="text-[11px] text-carbon-3">
           Amount (USD)
-          <input v-model="amount" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="budget-request-amount">
+          <input v-model="amount" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="budget-request-amount" @input="touched = true">
         </label>
         <label class="text-[11px] text-carbon-3 grow">
           What is it for?
-          <input v-model="reason" maxlength="1000" class="block w-full px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="budget-request-reason">
+          <input v-model="reason" maxlength="1000" class="block w-full px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="budget-request-reason" @input="touched = true">
         </label>
         <UiButton kind="primary" size="sm" :disabled="!canSubmit" data-testid="budget-request-submit" @click="submit">
           Send request
@@ -122,7 +131,7 @@ const STATUS_WORD: Record<string, string> = {
             v-if="r.status === 'approved' && r.approved_amount_usd && r.approved_amount_usd !== r.amount_usd"
           > ({{ fmtUsd(r.approved_amount_usd) }} added)</template>
           <template v-if="r.decision_note"> · “{{ r.decision_note }}”</template>
-          <span class="text-carbon-3"> · asked {{ fmtInstant(r.created_at) }}</span>
+          <span class="text-carbon-3"> · asked {{ fmtInstant(r.created_at, viewerZone) }}</span>
         </span>
         <UiButton
           v-if="r.status === 'pending'"

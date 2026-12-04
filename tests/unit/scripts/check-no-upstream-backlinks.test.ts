@@ -1,7 +1,3 @@
-/*
- * scripts/check-no-upstream-backlinks.mjs: no `owner/repo#N` or issue / PR URL
- * to another owner's repository in text GitHub turns into a backlink.
- */
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -27,8 +23,6 @@ describe('findUpstreamRefs', () => {
   })
 
   it("passes a Dependabot commit message, whose only link is a ref's commit list, and still flags a single commit", () => {
-    // The shape of a Dependabot commit message. A commits list on a ref is not
-    // an item with a timeline, so it cannot get a backlink.
     const dependabot = [
       'Bumps [vitest](https://github.com/vitest-dev/vitest/tree/HEAD/packages/vitest) from 5.0.2 to 5.0.3.',
       '- [Release notes](https://github.com/vitest-dev/vitest/releases)',
@@ -68,7 +62,6 @@ describe('prTexts: the pull_request text CI checks', () => {
 
   const bot = { login: 'dependabot[bot]', type: 'Bot' }
   const refsIn = (pr: Parameters<typeof prTexts>[0]) => prTexts(pr).flatMap((t) => findUpstreamRefs(t.text, 'Home-Org'))
-  // The two generated shapes, as in the setup-node 7.1.0 PR body.
   const generated = [
     body,
     '<li><a href="https://github.com/actions/setup-node/commit/949feb2413d6458794dcd2491c4babbbce0c15c1"><code>949feb2</code></a> Bump eslint</li>',
@@ -116,7 +109,6 @@ describe('prTexts: the pull_request text CI checks', () => {
 describe('ownOwner', () => {
   it('takes GITHUB_REPOSITORY in GitHub Actions, else the origin remote', () => {
     expect(ownOwner({ GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'acme/widgets' })).toBe('acme')
-    // Outside Actions it is plain process env a project's settings can set.
     expect(ownOwner({ GITHUB_REPOSITORY: 'anthropics/claude-code' }, () => 'git@github.com:Home-Org/widgets.git\n')).toBe(OWN)
     expect(ownOwner({}, () => 'git@github.com:Home-Org/widgets.git\n')).toBe(OWN)
     expect(ownOwner({}, () => 'https://github.com/Home-Org/widgets\n')).toBe(OWN)
@@ -130,8 +122,10 @@ describe('hookTexts: which Bash commands publish text to GitHub', () => {
     expect(hookTexts('grep -rn anthropics/claude-code#1 docs', noFiles)).toEqual([])
   })
 
-  it('refuses text that merely MENTIONS a publish: the gate cannot tell echo from sh -c', () => {
-    expect(hookTexts('echo "git commit" > notes.txt', noFiles).some((t) => t.unreadable)).toBe(true)
+  it('refuses a publish mentioned to a command that can run it, not to one that only prints it', () => {
+    expect(hookTexts('sh -c "git commit" > notes.txt', noFiles).some((t) => t.unreadable)).toBe(true)
+    expect(hookTexts('echo "git commit" | sh', noFiles).some((t) => t.unreadable)).toBe(true)
+    expect(hookTexts('echo "git commit" > notes.txt', noFiles)).toEqual([])
   })
 
   it('checks commit, PR, issue and API commands, including after && and env prefixes', () => {
@@ -236,12 +230,10 @@ describe('unmodelledForm: what the gates refuse instead of guessing', () => {
       'git push --all',
       'git push --tags origin',
       'git push origin --delete feat/x',
-      // Wrappers the parser does not see through.
       'sh -c "git push origin main"',
       'bash -lc "gh pr create --body-file b.md"',
       'env --chdir=../other git push',
       'xargs git push < refs.txt',
-      // Flags and config that change what a push sends.
       'git push --repo origin other-branch',
       'git push --repo=origin other-branch',
       'git -c push.default=matching push',
@@ -285,12 +277,10 @@ describe('unmodelledForm: what the gates refuse instead of guessing', () => {
       "git commit -m 'costs $5, literally'",
       'gh pr create --title t --body-file body.md',
       'cd docs && ls $HOME',
-      // Expansion or cd outside the publishing command cannot change it.
       'echo "$PWD" && git push origin feat/x',
       'git push origin feat/x && cd ..',
       'git commit -m "costs \\$5"',
       'bash scripts/build.sh',
-      // The everyday plain forms.
       'git add -A && git commit -q -m "fix: x"',
       "gh pr view 1 --json reviews --jq '.reviews[]|.body'",
       'gh pr create --title t --body-file b.md 2>&1 | grep -v fsmonitor',
@@ -320,7 +310,6 @@ describe('unmodelledForm: what the gates refuse instead of guessing', () => {
     expect(hookTexts('gh pr create --body "$BODY"', opts).some((t) => t.unreadable)).toBe(true)
     expect(hookTexts('git push origin feat/x:main', opts).some((t) => t.unreadable)).toBe(true)
     expect(hookTexts('git push -u origin feat/x', opts).some((t) => t.unreadable)).toBe(false)
-    // Wrapped: no directly parsed publish, but the hook must still refuse it.
     expect(hookTexts('sh -c "gh pr create --body x"', opts).some((t) => t.unreadable)).toBe(true)
     expect(hookTexts('bash -lc "git push"', opts).some((t) => t.unreadable)).toBe(true)
   })

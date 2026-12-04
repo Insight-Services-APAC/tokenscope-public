@@ -1,14 +1,4 @@
-/*
- * POST /api/v1/admin/projects — register a new project (Journey 3a
- * onboarding, Screen 5 admin Projects tab).
- *
- * Admin / platform-admin only; a region admin is bound to their own region
- * (requireRegionScope). Validation and writes are createProject's
- * (server/projects/create-project.ts). PM and budget are optional here: without
- * a budget the project is created not-yet-onboarded and the first allocation
- * (POST /api/v1/allocations) onboards it; with one it is onboarded in this call.
- */
-import { defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, getHeader } from 'h3'
 import { z } from 'zod'
 import { readValidated } from '../../../utils/validated-body'
 import { requireRole, requireRegionScope } from '../../../auth/rbac'
@@ -23,6 +13,7 @@ import {
   ProjectTypeSchema,
   WbsCodeSchema,
 } from '../../../projects/schemas'
+import { clientAddress } from '../../../utils/client-address'
 
 const Body = z.object({
   code: ProjectCodeSchema,
@@ -30,13 +21,10 @@ const Body = z.object({
   type: ProjectTypeSchema,
   region_id: z.string().uuid(),
   cost_owning_unit_id: z.string().uuid(),
-  // Optional finance-system WBS code (correlation only).
   wbs_code: WbsCodeSchema.optional(),
   end_date: IsoInstantSchema.optional(),
   pm_teammate_id: z.string().uuid().optional(),
   budget: BudgetInputSchema.optional(),
-  // Admin override for code-burn (D6) — typo recovery. Lets a code that
-  // previously belonged to an attributed-then-deleted project be reused.
   allow_burned_code: z.boolean().optional(),
 })
 
@@ -45,7 +33,7 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
   await requireRegionScope(event, body.region_id)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

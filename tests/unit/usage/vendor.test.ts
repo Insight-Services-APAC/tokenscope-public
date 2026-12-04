@@ -1,15 +1,3 @@
-/*
- * shared/usage/vendor — the tool→vendor-lane mapping and the per-lane SQL
- * cost-split, extended by #142 so every non-Code Claude surface is its OWN lane.
- *
- * The money invariant under test: the JS mapper (toolToVendor), the lane list
- * (VENDOR_LANES), and the SQL bucketing (vendorCostSql) can never disagree —
- * in particular the 'other' catch-all's NOT IN predicate must name EVERY laned
- * tool, so no tool's spend can vanish from (or double into) a vendor total.
- *
- * SQL fragments are rendered through drizzle's PgDialect (no DB needed): the
- * assertions read the parameterised text + bound params, not drizzle internals.
- */
 import { describe, it, expect } from 'vitest'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import type { SQL } from 'drizzle-orm'
@@ -26,16 +14,12 @@ import { GITHUB_ALL_CHARGEBACK_LANES } from '../../../shared/usage/github-surfac
 
 const render = (q: SQL): { sql: string; params: unknown[] } => new PgDialect().sqlToQuery(q)
 
-/* Every tool with a dedicated lane, and the lane it belongs to. */
 const LANED: Array<[tool: string, lane: Vendor]> = [
   [CLAUDE_CODE_TOOL, 'claude'],
   ['copilot-cli', 'copilot'],
-  // The Copilot App harness shares the 'copilot' lane — provider_usage_fact only,
-  // so the lane sums two tools (see COPILOT_APP_TOOL).
   ['copilot-app', 'copilot'],
-  // D4 usage-lane split: the coding-agent DISPLAY lane (lane id == the
-  // view-emitted tool literal, mig 0086 — never an OTel emission).
   ['copilot-agent', 'copilot-agent'],
+  ['m365-copilot', 'microsoft'],
   ...NON_CODE_CLAUDE_TOOLS.map((t): [string, Vendor] => [t, t]),
 ]
 
@@ -58,8 +42,6 @@ describe('toolToVendor', () => {
 describe('VENDOR_LANES / VENDOR_LABELS', () => {
   it('covers every toolToVendor target + the billing-fed §B chargeback lanes + the other catch-all, no dupes', () => {
     const targets = new Set<Vendor>(LANED.map(([, lane]) => lane))
-    // The §B Copilot chargeback lanes are billing-fed (no OTel tool → never a
-    // toolToVendor target) yet are first-class vendor lanes (D2 lane split).
     for (const lane of GITHUB_ALL_CHARGEBACK_LANES) targets.add(lane)
     targets.add('other')
     expect(new Set(VENDOR_LANES)).toEqual(targets)
@@ -75,7 +57,7 @@ describe('VENDOR_LANES / VENDOR_LABELS', () => {
     for (const lane of VENDOR_LANES) {
       expect(VENDOR_LABELS[lane], `missing label for lane ${lane}`).toBeTruthy()
     }
-    expect(VENDOR_LABELS.claude).toBe('Claude Code') // 'claude' means Claude CODE
+    expect(VENDOR_LABELS.claude).toBe('Claude Code')
   })
 })
 
@@ -88,8 +70,6 @@ describe('vendorCostSql', () => {
   it.each(LANED)('the %s filter sums its lane over exactly that lane\'s tools', (tool, lane) => {
     const q = render(vendorCostSql()[lane])
     const laneTools = LANED.filter(([, l]) => l === lane).map(([t]) => t)
-    // A one-tool lane keeps the `=` form; a multi-tool lane must widen to IN, or
-    // all but one of its tools vanish from the split while still footing.
     expect(q.sql).toContain(
       laneTools.length === 1
         ? 'COALESCE(SUM(ar.cost_usd) FILTER (WHERE ar.tool ='
@@ -103,8 +83,6 @@ describe('vendorCostSql', () => {
     const q = render(vendorCostSql().other)
     expect(q.sql).toContain('NOT IN')
     expect(q.sql).toContain('IS NULL')
-    // Every tool with a dedicated lane must be bound into the NOT IN list; a
-    // missing one would DOUBLE-count that tool (own lane + other).
     expect(new Set(q.params)).toEqual(new Set(LANED.map(([tool]) => tool)))
     expect(q.params).toHaveLength(LANED.length)
   })
@@ -129,8 +107,6 @@ describe('vendorCostSql', () => {
     for (const lane of GITHUB_ALL_CHARGEBACK_LANES) {
       expect(render(lanes[lane]).sql.trim()).toBe('0')
     }
-    // Their lane ids never enter the NOT IN list (they are not tools) — the
-    // catch-all still names exactly the laned tools.
     const other = render(lanes.other)
     expect(new Set(other.params)).toEqual(new Set(LANED.map(([tool]) => tool)))
   })

@@ -1,19 +1,4 @@
 <script setup lang="ts">
-/*
- * FinanceBillCheck — the VISIBLE Σ chargeback = bill reconciliation headline.
- *
- * This is the trust anchor of the §B chargeback pack: the whole month's chargeback
- * MUST reconcile to the whole month's bill. The state is a real STATUS, so it is the
- * ONE place RAG is allowed (design language: reconciliation status = ragColor + icon
- * + label; a spend Δ elsewhere stays neutral). Matched → green "reconciles"; a delta
- * OR an unsettled provider month (usage but no read license SKU) → red — NEVER a
- * silent pass (build-design §7(1), risk 7). The amounts are always on screen.
- *
- * When Copilot chargeback is held back (pool-utilisation mode), the Σ=bill figure
- * stays whole-truth (it folds the Copilot pooled net) while the per-CoU Chargeable
- * column holds it back — the M1 caption states the exact held-back delta so the GREEN
- * headline still reconciles to the smaller column footing.
- */
 import { computed } from 'vue'
 import { fmtUsd } from '../../../composables/useFormat'
 import { vendorLabel } from '#shared/reports/types'
@@ -21,13 +6,10 @@ import type { FinanceBillCheck } from '../finance-report-types'
 
 const props = defineProps<{
   check: FinanceBillCheck
-  /** Copilot pooled chargeback not yet validated (pool-utilisation mode). */
   copilotPending: boolean
 }>()
 
 const hasDelta = computed(() => Math.abs(props.check.deltaUsd) > 0.005)
-// The reconciliation label: not-reconciling is either an UNSETTLED month (missing
-// license SKU) or a genuine delta break — both read RED (status, reserved RAG use).
 const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does not reconcile'))
 </script>
 
@@ -37,7 +19,6 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
     data-testid="finance-bill-check"
     :data-matched="check.matched"
   >
-    <!-- Status hairline rail (RAG = reconciliation status, the reserved use) -->
     <div
       class="h-1 w-full"
       :class="check.matched ? 'bg-rag-green' : 'bg-rag-red'"
@@ -66,7 +47,6 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
           </div>
         </div>
 
-        <!-- Status pill: icon + label (never colour-alone) -->
         <div class="shrink-0">
           <span
             v-if="check.matched"
@@ -93,7 +73,6 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
         </div>
       </div>
 
-      <!-- Per-provider bill provenance (each provider from exactly one surface) -->
       <div
         class="mt-4 flex flex-wrap gap-x-6 gap-y-1.5 text-[12px] text-carbon-2 pt-3 border-t border-calm-2/70"
         data-testid="finance-bill-providers"
@@ -114,7 +93,6 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
         <span v-if="!check.providers.length" class="text-carbon-3 italic">No provider bill for this period yet.</span>
       </div>
 
-      <!-- M1: pool-utilisation foot-mismatch honesty — the held-back Copilot delta -->
       <p
         v-if="copilotPending"
         class="mt-2.5 text-[11px] text-carbon-3 italic leading-snug"

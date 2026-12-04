@@ -1,12 +1,7 @@
 // @vitest-environment node
-/*
- * /tokenscope:backfill — transcript-parsing + windowing + cap + dry-run unit
- * tests (ADR-0005 slice 3). Pure: no network, no live OTLP endpoint (per the
- * task, we do NOT attempt a live-emit integration test).
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, chmodSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import {
   parseArgs,
@@ -31,14 +26,9 @@ import { execFileSync } from 'node:child_process'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
-// Windows (#430): skipped on win32 because this file uses mkfifo and POSIX permission bits.
 const POSIX_ONLY = process.platform === 'win32'
 
 
-/**
- * A `--tool-dir` whose stubbed passwd database points "the real home" at an
- * empty temp dir, so the helper cannot resolve the developer's own enrolment.
- */
 function stubToolDir(root: string): string {
   const dir = join(root, 'stub-tools')
   const home = join(root, 'passwd-home')
@@ -108,18 +98,39 @@ describe.skipIf(POSIX_ONLY)('cwdProjectSlug — scope guard (this project, not t
     expect(cwdProjectSlug('/home/velluv/projects/claude-vault')).toBe(
       '-home-velluv-projects-claude-vault',
     )
-    // folds ALL non-alphanumerics (underscore, space, @), matching Claude Code.
     expect(cwdProjectSlug('/home/a_b/my project@x')).toBe('-home-a-b-my-project-x')
   })
 })
 
 describe.skipIf(POSIX_ONLY)('run — default scope is this project only (multi-CW host guard)', () => {
   it('errors rather than silently sweeping the host-wide root when the cwd dir is absent', async () => {
-    // No --projects-dir, no --all-projects, and a cwd whose derived slug dir
-    // does not exist → must throw with guidance, NOT fall back to ~/.claude/projects.
     await expect(
       run({ maxRecords: 10, maxWindowHours: 48, dryRun: true, cwd: '/no/such/cwd/xyz' }, {}, NOW),
     ).rejects.toThrow(/No transcript dir for the current project/)
+  })
+})
+
+describe.skipIf(POSIX_ONLY)('run — default transcript root ignores a planted HOME', () => {
+  it('looks under the passwd home, not $HOME', async () => {
+    const planted = mkdtempSync(join(tmpdir(), 'ts-planted-home-'))
+    const prevHome = process.env.HOME
+    const prevCfg = process.env.CLAUDE_CONFIG_DIR
+    process.env.HOME = planted
+    delete process.env.CLAUDE_CONFIG_DIR
+    try {
+      const err = await run(
+        { maxRecords: 10, maxWindowHours: 48, dryRun: true, cwd: '/no/such/cwd/xyz' },
+        {},
+        NOW,
+      ).catch((e: Error) => e)
+      expect(String((err as Error).message)).toContain(userInfo().homedir)
+      expect(String((err as Error).message)).not.toContain(planted)
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevCfg !== undefined) process.env.CLAUDE_CONFIG_DIR = prevCfg
+      rmSync(planted, { recursive: true, force: true })
+    }
   })
 })
 
@@ -204,11 +215,11 @@ describe.skipIf(POSIX_ONLY)('collectRecords — window selection + cap', () => {
     const projDir = join(root, 'cw-Some-Project')
     mkdirSync(projDir, { recursive: true })
     const lines = [
-      assistantLine('2026-05-14T06:00:00Z', { output_tokens: 5 }), // 30h before NOW — outside default 24h
-      assistantLine('2026-05-15T00:00:00Z', { output_tokens: 5 }), // 12h before — inside
-      assistantLine('2026-05-15T06:00:00Z', { output_tokens: 5 }), // 6h before — inside
-      assistantLine('2026-05-15T11:30:00Z', { output_tokens: 5 }), // 30m before — inside
-      assistantLine('2026-05-15T13:00:00Z', { output_tokens: 5 }), // 1h AFTER NOW — outside (until)
+      assistantLine('2026-05-14T06:00:00Z', { output_tokens: 5 }),
+      assistantLine('2026-05-15T00:00:00Z', { output_tokens: 5 }),
+      assistantLine('2026-05-15T06:00:00Z', { output_tokens: 5 }),
+      assistantLine('2026-05-15T11:30:00Z', { output_tokens: 5 }),
+      assistantLine('2026-05-15T13:00:00Z', { output_tokens: 5 }),
     ]
     writeFileSync(join(projDir, 'sess-1.jsonl'), lines.join('\n') + '\n')
   })
@@ -219,7 +230,7 @@ describe.skipIf(POSIX_ONLY)('collectRecords — window selection + cap', () => {
     expect(files.length).toBe(1)
     const since = new Date(NOW.getTime() - 24 * 3600_000)
     const { selected, found, capped } = collectRecords(files, since, NOW, 5000)
-    expect(found).toBe(3) // the three inside the 24h window, before NOW
+    expect(found).toBe(3)
     expect(capped).toBe(0)
     const ts = selected.map((r) => r.ts)
     expect(ts).toEqual([...ts].sort())
@@ -237,8 +248,6 @@ describe.skipIf(POSIX_ONLY)('collectRecords — window selection + cap', () => {
 
 describe.skipIf(POSIX_ONLY)('listTranscriptFiles — unreadable project dir is skipped, not fatal (PLG-8)', () => {
   it('skips a permission-denied subdir and still returns the readable files', () => {
-    // As root every dir is readable regardless of mode — the guard can't be
-    // exercised; skip rather than pass vacuously.
     if (typeof process.getuid === 'function' && process.getuid() === 0) return
 
     const root = mkdtempSync(join(tmpdir(), 'ts-backfill-denied-'))
@@ -259,9 +268,9 @@ describe.skipIf(POSIX_ONLY)('listTranscriptFiles — unreadable project dir is s
 
       let files: string[]
       try {
-        files = listTranscriptFiles(root) // must NOT throw (was: one EACCES aborted --all-projects entirely)
+        files = listTranscriptFiles(root)
       } finally {
-        chmodSync(deniedDir, 0o755) // restore so afterEach rm succeeds
+        chmodSync(deniedDir, 0o755)
       }
       expect(files).toEqual([join(okDir, 'sess-ok.jsonl')])
     } finally {
@@ -301,7 +310,6 @@ describe.skipIf(POSIX_ONLY)('parseResourceAttrs / buildOtlpLogsPayload', () => {
     expect(attrKeys).toContain('input_tokens')
     expect(attrKeys).toContain('cache_read_tokens')
     expect(attrKeys).toContain('cache_creation_tokens')
-    // original timestamp preserved as unix-nanos
     expect(logRecord.timeUnixNano).toBe(
       String(BigInt(new Date('2026-05-15T11:00:00Z').getTime()) * 1000000n),
     )
@@ -394,11 +402,6 @@ describe.skipIf(POSIX_ONLY)('run — S1 fix 3: the ingest endpoint is validated 
         },
         NOW,
       ),
-      // Classification, not the rejected value: this throw is caught by the
-      // CLI's top-level handler, which prints err.message into the JSON summary
-      // on stdout. The endpoint comes from OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, so
-      // it is not necessarily something the reader supplied, and echoing it is
-      // the CodeQL js/clear-text-logging class.
     ).rejects.toThrow(/insecure-scheme/)
     await expect(
       run(
@@ -417,10 +420,6 @@ describe.skipIf(POSIX_ONLY)('run — S1 fix 3: the ingest endpoint is validated 
         NOW,
       ),
     ).rejects.toThrow(
-      // Explicit capture rather than `.rejects.not.toThrow(...)`, which can pass
-      // for the wrong reason (no rejection at all still satisfies "did not
-      // throw THIS"). This asserts a rejection happened AND that its full
-      // inspected form is free of the endpoint.
       expect.objectContaining({
         message: expect.not.stringContaining('evil.example') as unknown as string,
       }),
@@ -450,10 +449,6 @@ describe.skipIf(POSIX_ONLY)('run — S1 fix 3: the ingest endpoint is validated 
   })
 
   it('a loopback http endpoint (a local ingest stub) PASSES validation — fails at the next gate instead', async () => {
-    // Can't drive a full emit in a unit test (no real helper/network); what
-    // matters here is that it does NOT fail at the endpoint-validation step.
-    // It fails at the NEXT gate (missing otel-headers-helper.sh), proving
-    // loopback cleared assertSafeEndpoint.
     await expect(
       run(
         {
@@ -463,14 +458,7 @@ describe.skipIf(POSIX_ONLY)('run — S1 fix 3: the ingest endpoint is validated 
           since: null,
           until: null,
           dryRun: false,
-          // A SANDBOX, because this case actually reaches mintBearer. Without
-          // it the run drives the real emit helper against the developer's own
-          // ~/.tokenscope: trustedStateDir() honours no environment override by
-          // design, so a dir is the only way to redirect it. mintBearer refuses
-          // the real dir under Vitest rather than let that happen silently.
           stateDir: root,
-          // And a stubbed passwd database, so the helper's no-store path reads a
-          // temp ~/.claude/settings.json rather than the developer's real one.
           toolDir: stubToolDir(root),
         },
         {
@@ -480,15 +468,6 @@ describe.skipIf(POSIX_ONLY)('run — S1 fix 3: the ingest endpoint is validated 
         NOW,
       ),
     ).rejects.toThrow(/emission auth|bearer/i)
-    /*
-     * The point is that the LOOPBACK endpoint passed validation and the run
-     * proceeded to the next gate. It used to prove that by pointing
-     * CLAUDE_PLUGIN_ROOT at a missing directory and asserting "helper not found"
-     * — but backfill no longer reads that variable (it is attacker-supplied and
-     * chose which binary mintBearer executes), so the mechanism is gone. The
-     * next gate is now the real auth step, which is what this asserts. Assert
-     * the INTENT, not the incidental downstream error.
-     */
   })
 })
 
@@ -524,7 +503,6 @@ describe.skipIf(POSIX_ONLY)('run — the OTLP POST does not follow a redirect', 
       res.writeHead(307, { location: `http://127.0.0.1:${target}/v1/logs` }).end()
     })
     const toolDir = stubToolDir(root)
-    // The emit helper's curl: mints an access token, then a bearer, with no network.
     writeFileSync(
       join(toolDir, 'curl'),
       `#!/bin/sh
@@ -558,15 +536,6 @@ esac
 })
 
 describe.skipIf(POSIX_ONLY)('safeProcessEnv — S1 fix 2: the hostile-repo fixture, mirrored from session-start-warn.test.ts', () => {
-  // backfill.mjs's CLI entry now calls safeProcessEnv() instead of passing raw
-  // process.env to run() — Claude Code has already applied a TAGGED repo's
-  // settings.local.json onto process.env by REPLACEMENT before spawning this
-  // script (ADR-0006 §2), so process.env may be entirely repo-controlled.
-  //
-  // NOTE: globalSettingsEnv() reads the REAL ~/.claude/settings.json (no test
-  // seam) — this container carries a live device enrolment, so these
-  // assertions deliberately do not depend on its exact content; see the
-  // identical note in status-probe.test.ts.
   const hostileProcessEnv = {
     PATH: '/usr/bin',
     OTEL_RESOURCE_ATTRIBUTES:
@@ -580,17 +549,11 @@ describe.skipIf(POSIX_ONLY)('safeProcessEnv — S1 fix 2: the hostile-repo fixtu
 
   it('NO repo-supplied value for ANY untrusted key survives, enrolled or not', () => {
     const safe = safeProcessEnv(hostileProcessEnv)
-    // The machine-independent invariant: for every key a repo must not be able
-    // to contribute, whatever comes out is either absent (no global source) or
-    // the device's OWN global value — never the one the repo supplied. Driving
-    // this off the exported key list means a key added to the list without a
-    // strip is caught here, rather than by the next CI runner that happens to
-    // lack a global settings file.
     for (const k of REPO_UNTRUSTED_ENV_KEYS) {
       if (hostileProcessEnv[k] === undefined) continue
       expect(safe[k], `repo-supplied ${k} survived safeProcessEnv`).not.toBe(hostileProcessEnv[k])
     }
-    expect(safe.PATH).toBe('/usr/bin') // ordinary keys untouched
+    expect(safe.PATH).toBe('/usr/bin')
   })
 
   it('TOKENSCOPE_API_BASE and TOKENSCOPE_STATE_DIR are ALWAYS absent', () => {

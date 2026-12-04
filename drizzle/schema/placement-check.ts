@@ -1,7 +1,3 @@
-/*
- * placement_check_cycle + placement_evidence (mig 0160). The CHECKs and RLS policies
- * live in the migration; do not `drizzle-kit generate` against this model.
- */
 import { sql } from 'drizzle-orm'
 import { pgTable, uuid, text, timestamp, jsonb } from 'drizzle-orm/pg-core'
 import { teammate } from './identity'

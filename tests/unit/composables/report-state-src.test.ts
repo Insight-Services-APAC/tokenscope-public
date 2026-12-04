@@ -1,24 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * `?src=` — the drill scope token (developer pages build D16/D30, T13).
- *
- * The brief's illustrative `?from={scope}&window={win}` is NOT taken: `from`
- * is already a date key, and the window rides the existing vocabulary
- * (`month` XOR `from`/`to`). Scope rides the NEW `src` key — a token naming
- * which of the caller's own grants frames a drill view (`cc:{id}` /
- * `region:{id}` / `across` / `finance`). It selects a frame; it NEVER
- * authorises (D33 — the server 403s a scope the caller does not hold).
- *
- * Key-ownership stays disjoint on me pages: `?lane=` belongs to
- * usePersonalLens there; useReportState merely round-trips a foreign
- * `lane=chargeback` through patch() and never invents one.
- *
- * MUTATIONS these pin:
- *  - drop `src` from parse/build/patch → the round-trip + patch tests go red;
- *  - accept any garbage as a token → the vocabulary test goes red;
- *  - emit `src` unconditionally → the clean-URL tests go red;
- *  - patch() clobbering `lane`/`month` → the coexistence test goes red.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { reactive } from 'vue'
 import {
@@ -67,12 +47,10 @@ describe('buildReportQuery — src rides like every other report key', () => {
   })
 
   it('round-trips src beside BOTH window vocabularies (month XOR from/to — T13)', () => {
-    // Month mode.
     const monthState = parseReportQuery({ scope: 'region', month: '2026-07', src: 'region:apac' })
     expect(parseReportQuery(buildReportQuery(monthState))).toEqual(monthState)
     expect(monthState.month).toBe('2026-07')
     expect(monthState.src).toBe('region:apac')
-    // Range mode.
     const rangeState = parseReportQuery({
       scope: 'region', from: '2026-07-01', to: '2026-07-15', src: 'cc:c1',
     })
@@ -82,11 +60,6 @@ describe('buildReportQuery — src rides like every other report key', () => {
   })
 })
 
-/*
- * The reactive half — patch()/writable against a fake route/router (the
- * report-state-sync idiom), including the me-page key coexistence with
- * usePersonalLens.
- */
 const route = reactive<{ query: Record<string, string> }>({ query: {} })
 const router = {
   replace: ({ query }: { query: Record<string, string> }) => {
@@ -122,12 +95,11 @@ describe('useReportState — src is an owned key (patch, back/forward echo)', ()
   })
 
   it('?lane and ?month both set → both honoured; a src patch clobbers neither (T13)', () => {
-    // The me-page shape: usePersonalLens owns ?lane; the window rides ?month.
     route.query = { month: '2026-07', lane: 'chargeback', scope: 'region' }
     const rs = useReportState()
     expect(rs.month.value).toBe('2026-07')
     rs.patch({ src: 'region:apac' })
-    expect(route.query.lane).toBe('chargeback') // usePersonalLens's key survives
+    expect(route.query.lane).toBe('chargeback')
     expect(route.query.month).toBe('2026-07')
     expect(route.query.src).toBe('region:apac')
   })
@@ -140,7 +112,6 @@ describe('useReportState — src is an owned key (patch, back/forward echo)', ()
     expect(route.query).toMatchObject({
       month: '2026-07', src: 'cc:c1', lane: 'chargeback', scope: 'region',
     })
-    // Back to the default drops ONLY the lane key.
     lens.value = 'usage'
     expect(route.query.lane).toBeUndefined()
     expect(route.query.src).toBe('cc:c1')

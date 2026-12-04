@@ -1,8 +1,3 @@
-/*
- * The inbox page cursor (#569) accepts only what the server mints: a real UTC
- * instant with microseconds and a uuid. An impossible date is refused here, so
- * it is a 400 and never reaches Postgres as a 500 (external review, round 2).
- */
 import { describe, it, expect } from 'vitest'
 import { parseInboxCursor } from '../../../server/inbox/filters'
 

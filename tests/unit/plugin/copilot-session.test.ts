@@ -1,8 +1,3 @@
-/**
- * #475: the Copilot `activity` skill tags "this session" from the session that
- * last sent usage from the folder. Both senders (the usage extension and the
- * legacy forwarder) note it in the TokenScope state folder, keyed by folder.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * T8 (developer-pages W0c) — the session-economics bounded ledger read
- * (server/usage/session-economics.ts) against a real Postgres.
- *
- * Pins, per D10:
- *   - seeded conversations → sessions / median / p90 / top-3 share correct,
- *     grouped on the shared conversation key (claude_session_id, with the
- *     legacy instance_id fallback arm);
- *   - provider-day fill rows in the same window do NOT enter (arm discipline:
- *     the ledger IS arm 1 — a provider-recorded day is not a conversation);
- *   - the window bounds BOTH sides on ts_event;
- *   - teammate-scoped: another teammate's conversations never leak;
- *   - `arm: 'otel'` is disclosed on the result;
- *   - vocabulary discipline (T9's module half): the Claude shape carries NO
- *     LOC figures — no fake symmetry with the Copilot engagement column.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -29,11 +13,9 @@ let otherId = ''
 let instanceId = ''
 let legacyInstanceId = ''
 
-/** June 2026, whole-month half-open window. */
 const WINDOW = { startIso: '2026-06-01T00:00:00.000Z', endIso: '2026-07-01T00:00:00.000Z' }
 const IN_WINDOW = new Date('2026-06-15T12:00:00.000Z')
 
-/** One ledger event on a conversation. Legacy rows pass conv=null (instance-keyed). */
 async function otelEvent(
   tmId: string,
   conv: string | null,
@@ -109,8 +91,6 @@ beforeEach(async () => {
 
 describe('sessionEconomics — T8', () => {
   it('computes sessions / median / p90 / top-3 share over per-conversation totals', async () => {
-    // Five conversations totalling 10, 20, 30, 40, 100 — conv-a summed from
-    // two rows so the per-conversation GROUP BY is exercised.
     await otelEvent(teammateId, 'conv-a', '6.00')
     await otelEvent(teammateId, 'conv-a', '4.00')
     await otelEvent(teammateId, 'conv-b', '20.00')
@@ -121,30 +101,25 @@ describe('sessionEconomics — T8', () => {
     const out = await sessionEconomics(t.db, teammateId, WINDOW)
     expect(out.sessions).toBe(5)
     expect(out.medianUsd).toBeCloseTo(30, 6)
-    // percentile_cont(0.9) over [10,20,30,40,100]: 40 + 0.6 × 60 = 76.
     expect(out.p90Usd).toBeCloseTo(76, 6)
-    // top-3 = 100 + 40 + 30 = 170 of 200 → 85%.
     expect(out.topShare).toEqual({ n: 3, pct: 85 })
     expect(out.arm).toBe('otel')
   })
 
   it('groups legacy rows (claude_session_id NULL) by instance — the COALESCE arm', async () => {
     await otelEvent(teammateId, 'conv-x', '10.00')
-    // Two legacy rows on ONE instance = ONE conversation.
     await otelEvent(teammateId, null, '5.00', { onInstance: legacyInstanceId })
     await otelEvent(teammateId, null, '15.00', { onInstance: legacyInstanceId })
 
     const out = await sessionEconomics(t.db, teammateId, WINDOW)
     expect(out.sessions).toBe(2)
-    expect(out.medianUsd).toBeCloseTo(15, 6) // [10, 20]
+    expect(out.medianUsd).toBeCloseTo(15, 6)
   })
 
   it('provider-day fill rows in the same window do NOT enter (arm discipline)', async () => {
     await otelEvent(teammateId, 'conv-only', '10.00')
     const before = await sessionEconomics(t.db, teammateId, WINDOW)
 
-    // A provider-recorded fill row AND its Copilot ledger row, same window —
-    // neither is a conversation and neither may move a single figure.
     await t.db.insert(schema.unaccountedUsage).values({
       teammateId,
       regionId,
@@ -184,7 +159,7 @@ describe('sessionEconomics — T8', () => {
       tsEvent: new Date('2026-05-31T23:59:59.000Z'),
     })
     await otelEvent(teammateId, 'conv-at-end', '100.00', {
-      tsEvent: new Date('2026-07-01T00:00:00.000Z'), // exclusive upper bound
+      tsEvent: new Date('2026-07-01T00:00:00.000Z'),
     })
     await otelEvent(teammateId, 'conv-in', '7.00')
 

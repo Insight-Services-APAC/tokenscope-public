@@ -1,37 +1,34 @@
-/*
- * PUT /api/v1/admin/regions/:id/project-lifecycle — set a REGION override for
- * the project-lifecycle cadence (D9). Region admin scoped to their own region
- * (requireRegionScope); org-wide admins any region. Audited.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
-import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
+import { requireWarningAck } from '../../../../../utils/warning-ack'
+import { recordOverride } from '../../../../../db/audit-override'
+import { LifecycleBody, lifecycleWarnings } from '../../../../../../shared/override-warnings'
 import { upsertLifecyclePolicy } from '../../../../../db/project-lifecycle-policy'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { translatePgConstraintError } from '../../../../../utils/pg-constraint-error'
+import { clientAddress } from '../../../../../utils/client-address'
 
-const Body = z.object({
-  grace_hours: z.number().int().min(0).max(168),
-  warn_days: z.number().int().min(1).max(90),
-})
+const Body = LifecycleBody
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const regionId = requireUuidParam(event, 'id', 'region id')
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
+
+  // why(invariant): a value beyond the usual range is warned about and recorded, not refused; negatives and a zero warning stay refused by the schema.
+  const warning = lifecycleWarnings(body.grace_hours, body.warn_days)
 
   return await withRequestRls(event, async (tx) => {
     await requireRegionScope(event, regionId)
-    // Existence check (API-9): without it a platform-admin PUT against any
-    // UUID hits the scope_id FK → 23503 → raw 500 instead of this 404.
+    requireWarningAck(warning, body.acknowledged_warning)
     const regionRows = await tx.execute<{ id: string }>(sql`
       SELECT id::text AS id FROM region WHERE id = ${regionId}::uuid LIMIT 1
     `)
@@ -56,7 +53,6 @@ export default defineEventHandler(async (event) => {
         updatedBy: caller.teammateId,
       })
     } catch (err: unknown) {
-      // Region hard-deleted between the check and the upsert (TOCTOU).
       translatePgConstraintError(err, {
         '23503': {
           status: 404,
@@ -74,6 +70,19 @@ export default defineEventHandler(async (event) => {
       ipAddress: ip,
       userAgent: ua,
     })
-    return { scope: 'region', region_id: regionId, grace_hours: body.grace_hours, warn_days: body.warn_days }
+    if (warning) {
+      await recordOverride(tx, {
+        actorTeammateId: caller.teammateId,
+        actorName: caller.displayName || caller.email,
+        area: 'project-lifecycle',
+        choice: `a region grace period of ${body.grace_hours} hours and a warning of ${body.warn_days} days`,
+        warning,
+        subjectKind: 'region',
+        subjectId: regionId,
+        ipAddress: ip,
+        userAgent: ua,
+      })
+    }
+    return { scope: 'region', region_id: regionId, grace_hours: body.grace_hours, warn_days: body.warn_days, warning }
   })
 })

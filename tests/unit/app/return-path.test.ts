@@ -1,10 +1,3 @@
-/*
- * safeReturnPath: which `?next=` values the sign-in page will send someone
- * back to (#541). Same-site paths only; every refused shape lands on Home.
- * The server half of the same rule (the OIDC module's own sanitiser, which
- * receives the value as callbackRedirectUrl) is pinned in
- * tests/unit/server/oidc-callback-redirect.test.ts.
- */
 import { describe, it, expect } from 'vitest'
 import { entraLoginHref, isPageToReturnTo, safeReturnPath, withBrowserHash } from '../../../app/utils/return-path'
 
@@ -84,7 +77,6 @@ describe('isPageToReturnTo', () => {
 
 describe('withBrowserHash', () => {
   it('adds the fragment the browser kept across the redirect', () => {
-    // The inbox's budget request link (DrawerBodyBudgetRequest.vue).
     expect(withBrowserHash('/projects/ABC', '#manage')).toBe('/projects/ABC#manage')
   })
 

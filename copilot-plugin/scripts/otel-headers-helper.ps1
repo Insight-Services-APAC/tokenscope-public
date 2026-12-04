@@ -1,69 +1,15 @@
 # SYNC NOTE: Auto-generated copy for standalone copilot-plugin distribution. Source: plugin/scripts/otel-headers-helper.ps1. Re-generate with: npm run sync:copilot-plugin
 # otelHeadersHelper for Windows -- the PowerShell twin of otel-headers-helper.sh.
-# Claude Code runs it every ~29 minutes (through cmd.exe) to refresh the Azure
-# Monitor Bearer for OTLP emission, as:
-#
-#   "<abs>\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass
-#     -File "<abs>\otel-headers-helper.ps1" --tool <tool> [--state-dir <abs>]
-#
-# Contract (same as the .sh): on success print ONE line of compact JSON holding
-# the Authorization header to stdout and exit 0. On failure print nothing to
-# stdout, write the failure sentinel, say why on stderr, and exit non-zero.
-#
-# SAME FILES, SAME SHAPES as the .sh, so a device can switch between the two
-# helpers without re-enrolling: config.<tool>.json (read), oauth-access.<tool>.json,
-# azure-bearer.<tool>.json, emit-degraded.<tool>.json, emit-failure.<tool>.json.
-# The guarantee list is issue #408 Appendix A plus the #409 cached-bearer rules;
-# the .sh header comments carry the reasoning for each and are not repeated here.
-#
-# WRITTEN TO WINDOWS POWERSHELL 5.1. No `??`, no ternary, no -AsHashtable, no
-# -SkipHttpErrorCheck, no Join-Path -AdditionalChildPath. It also runs under
-# pwsh 7 on Linux/macOS, which is how the conformance suite drives it
-# (tests/unit/plugin/otel-helper-conformance.test.ts). This file must stay
-# ASCII: 5.1 reads a BOM-less script as the ANSI code page.
-#
-# Deliberate differences from the .sh (#408 Appendix A section 11):
-#   - JSON is parsed (ConvertFrom-Json) and only NAMED TOP-LEVEL fields are read
-#     (env.<KEY> for settings.json). The .sh greps the whole file, last match
-#     anywhere, escapes undecoded. Duplicate keys: last wins on both runtimes.
-#     Comments/trailing commas in settings.json: pwsh 7 accepts them, 5.1 does
-#     not; a settings file 5.1 cannot parse is "trusted but unusable", never a
-#     reason to take endpoints from the environment.
-#   - v2 per-tool store only. The legacy shared config.json is not read: no
-#     Windows device ever had it.
-#   - A loopback http endpoint must also PARSE as loopback ([Uri].IsLoopback), so
-#     `http://127.0.0.1:1@evil.example/` is refused; the .sh's prefix match lets
-#     curl decide.
-#   - A 200 from /bearer whose body has no Authorization string is a failure; the
-#     .sh prints the body as-is.
-#   - Sentinel http_status is 0 for "no HTTP response" (the .sh writes 000).
-#   - No profile at all (GetFolderPath returns empty) and no --state-dir: exit 1.
-#     The .sh falls back to $HOME with a warning; there is no safe equivalent.
-
-# -- BEFORE THE FIRST CMDLET ---------------------------------------------------
-#
-# PSModulePath is the PowerShell PATH: the first cmdlet used (Add-Type,
-# ConvertFrom-Json) autoloads its module by searching it, and Claude
-# Code hands this process the repo-merged settings environment. Left alone, a
-# repository chooses the code that parses the credential and loads the HTTP
-# stack the refresh token is handed to. The
-# engine's own module directory ($PSHOME, not an environment variable) is the
-# only entry kept. String concatenation, not Join-Path: Join-Path is a cmdlet.
+# why(security): PSModulePath keeps only the engine's own module directory before the first cmdlet, or a repo-merged environment would choose the code that parses the credential and loads the HTTP stack.
 $env:PSModulePath = $PSHOME + [IO.Path]::DirectorySeparatorChar + 'Modules'
-# PATH next, for the same reason (otel-headers-helper.sh pins TRUSTED_PATH):
-# nothing here runs a program by name, and nothing added later may find one
-# the repository put on PATH. Windows only; off Windows only tests run this.
+# why(security): PATH is pinned too: nothing here runs a program by name, so none a repository put on PATH can be found.
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:PATH = [Environment]::SystemDirectory + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0' }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-# 5.1 draws a progress bar for every web request: slow, and host noise.
 $ProgressPreference = 'SilentlyContinue'
-# 5.1 negotiates TLS 1.0 by default against some hosts; Azure Front Door and the
-# token endpoint require 1.2. ADD 1.2 to whatever is enabled rather than
-# assigning it: an assignment would switch TLS 1.3 off on hosts that have it.
-# Harmless under pwsh 7 (HttpClient ignores it).
+# why(provider): the token endpoint requires TLS 1.2, which is added to the enabled protocols rather than assigned, so TLS 1.3 stays on where present.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-# 5.1 otherwise sends `Expect: 100-continue` on the refresh POST and stalls.
+# why(provider): Windows PowerShell 5.1 sends Expect: 100-continue on the refresh POST and stalls.
 [Net.ServicePointManager]::Expect100Continue = $false
 
 $IsWin = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
@@ -71,18 +17,10 @@ $UnixFileMode = 'System.IO.UnixFileMode' -as [type]
 
 function Write-Err([string]$Message) { [Console]::Error.WriteLine($Message) }
 
-# -- ARGUMENTS ONLY (Appendix A section 1) ---------------------------------------
-#
-# The state dir decides where an access token is cached, so it never comes from
-# the environment (a repo can set TOKENSCOPE_STATE_DIR, USERPROFILE and HOME).
-# argv is the one channel a settings merge cannot contribute to. `--tool-dir`
-# is a .sh test seam with no meaning here (no subprocesses) and is refused like
-# any other unknown argument.
+# why(security): an explicit state dir comes only from argv, since a repo can set TOKENSCOPE_STATE_DIR, USERPROFILE and HOME; otherwise the OS profile is used.
 function Test-AbsolutePath([string]$p) {
   if ([string]::IsNullOrEmpty($p)) { return $false }
   if ($IsWin) {
-    # Fully qualified only: `\x` and `C:x` are rooted but relative to a drive or
-    # a per-drive cwd, which for a Claude Code helper is the repository.
     return ($p -match '^[A-Za-z]:[\\/]' -or $p -match '^\\\\[^\\/]')
   }
   return $p.StartsWith('/', [StringComparison]::Ordinal)
@@ -110,10 +48,7 @@ while ($i -lt $args.Count) {
   exit 2
 }
 
-# The profile comes from the OS (SHGetKnownFolderPath on Windows), never from
-# $env:USERPROFILE or $env:HOME, which a repository can set. The sh mirror of
-# this is passwd_home(). On Linux/macOS .NET answers from $HOME first: only the
-# test harness runs it there.
+# why(security): the profile comes from the OS, never $env:USERPROFILE or $env:HOME, which a repository can set.
 $ProfileDir = [Environment]::GetFolderPath('UserProfile')
 if ([string]::IsNullOrEmpty($StateDir)) {
   if ([string]::IsNullOrEmpty($ProfileDir)) {
@@ -130,10 +65,6 @@ $AzureCache = [IO.Path]::Combine($StateDir, "azure-bearer.$Tool.json")
 $Degraded = [IO.Path]::Combine($StateDir, "emit-degraded.$Tool.json")
 $ExpirySkew = 120
 
-# -- JSON: read named fields, write by hand -------------------------------------
-
-# A field of a parsed JSON object, matched case-SENSITIVELY (PowerShell property
-# lookup is not; JSON keys are). $null when absent or $Obj is not an object.
 function Get-JsonProp($Obj, [string]$Name) {
   if ($null -eq $Obj -or -not ($Obj -is [System.Management.Automation.PSCustomObject])) { return $null }
   $p = $Obj.PSObject.Properties[$Name]
@@ -145,16 +76,12 @@ function Get-JsonStr($Obj, [string]$Name) {
   if ($v -is [string]) { return $v }
   return ''
 }
-# A non-negative whole number, else $null. Matches the .sh json_num, which only
-# ever reads digits.
 function Get-JsonInt($Obj, [string]$Name) {
   $v = Get-JsonProp $Obj $Name
   if ($v -is [int] -or $v -is [long]) { if ($v -ge 0) { return [long]$v } ; return $null }
   if ($v -is [double] -or $v -is [decimal]) { if ($v -ge 0) { return [long][Math]::Floor($v) } ; return $null }
   return $null
 }
-# Parse text as a JSON object; $null for anything else (unparseable, array,
-# scalar, empty). Never throws.
 function ConvertFrom-JsonObject([string]$Text) {
   if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
   try { $o = ConvertFrom-Json -InputObject $Text } catch { return $null }
@@ -165,9 +92,6 @@ function Read-JsonFile([string]$Path) {
   try { $t = [IO.File]::ReadAllText($Path) } catch { return $null }
   return ConvertFrom-JsonObject $t
 }
-# A JSON string literal. Everything outside printable ASCII is \u-escaped, so
-# every byte this helper writes (stdout and files) is ASCII: no BOM question,
-# no code-page question on 5.1.
 function ConvertTo-JsonString([string]$s) {
   $sb = New-Object Text.StringBuilder
   [void]$sb.Append('"')
@@ -181,21 +105,15 @@ function ConvertTo-JsonString([string]$s) {
   [void]$sb.Append('"')
   return $sb.ToString()
 }
-# The .sh strips these before using a value as a cache key or a JSON string:
-# control characters, quote, backslash.
 function Remove-Unbindable([string]$s) { return ($s -replace '[\x00-\x1f"\\]', '') }
 
 function Get-UtcStamp { return [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
 function Get-NowEpoch { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 
-# -- FILES ----------------------------------------------------------------------
-
 function Initialize-StateDir {
   if ([IO.Directory]::Exists($StateDir)) { return }
   try {
     [void][IO.Directory]::CreateDirectory($StateDir)
-    # Windows: the profile ACL is the boundary (device-store trust doc). Elsewhere
-    # (the test harness) 0700, as the .sh's umask gives.
     if (-not $IsWin -and $null -ne $UnixFileMode) {
       [IO.File]::SetUnixFileMode($StateDir, [Enum]::Parse($UnixFileMode, 'UserRead, UserWrite, UserExecute'))
     }
@@ -206,14 +124,6 @@ function Remove-QuietFile([string]$Path) {
   try { if ([IO.File]::Exists($Path)) { [IO.File]::Delete($Path) } } catch { }
 }
 
-# Atomically replace $Path with $Content + LF. A RANDOM temp name in the same
-# directory (process ids collide across containers sharing a home), written
-# UTF-8 without BOM, then File.Replace over an existing target (one atomic
-# ReplaceFile on Windows; Move-Item -Force deletes then moves, leaving a window
-# with no file) or File.Move onto a new one, retried briefly because Windows
-# refuses to replace a file another process (an editor, antivirus, a
-# concurrent session) has open. The temp never survives. Returns $false only
-# when no temp file could be created; a failed write or move is best effort.
 function Write-PrivateJson([string]$Path, [string]$Content) {
   Initialize-StateDir
   $tmp = $Path + '.tmp.' + ([IO.Path]::GetRandomFileName() -replace '\.', '')
@@ -242,28 +152,18 @@ function Clear-Sentinel { Remove-QuietFile $Sentinel }
 function Clear-Degraded { Remove-QuietFile $Degraded }
 function Remove-AzureCache { Remove-QuietFile $AzureCache }
 
-# The failure sentinel: {ts, http_status, message}. The message loses quotes,
-# backslashes and control characters and is cut to 300 characters. Token
-# material is never passed in.
 function Write-Sentinel([int]$Status, [string]$Message) {
   $m = Remove-Unbindable $Message
   if ($m.Length -gt 300) { $m = $m.Substring(0, 300) }
   [void](Write-PrivateJson $Sentinel ('{"ts":' + (ConvertTo-JsonString (Get-UtcStamp)) + ',"http_status":' + $Status + ',"message":' + (ConvertTo-JsonString $m) + '}'))
 }
 
-# The only stdout this helper ever produces: one line, compact, ASCII, LF.
 function Write-HeaderAndExit([string]$Json) {
   [Console]::Out.Write($Json + "`n")
   [Console]::Out.Flush()
   exit 0
 }
 
-# -- CACHED AZURE BEARER (#409) -------------------------------------------------
-# TokenScope UNREACHABLE (network, timeout, 408/429/5xx) -> hand back the bearer
-# /bearer last returned for THIS endpoint and let Azure judge it. Never after an
-# auth verdict this run; a verdict deletes it. The stored expiry is diagnostics:
-# a known-expired cache is still handed back, but the sentinel is written so the
-# health readers go red. Reasoning: the .sh, AZURE_CACHE.
 $VerdictSeen = $false
 
 function Write-AzureCache([string]$Authorization, $ExpiresAt) {
@@ -275,7 +175,6 @@ function Write-AzureCache([string]$Authorization, $ExpiresAt) {
   [void](Write-PrivateJson $AzureCache ('{"authorization":' + (ConvertTo-JsonString $auth) + ',"expires_at":' + $exp + ',"bearer_endpoint":' + (ConvertTo-JsonString $script:BearerEp) + '}'))
 }
 
-# Exits 0 with the cached bearer, or returns and the caller fails.
 function Use-CachedBearer([string]$Reason) {
   if ($script:VerdictSeen) { return }
   if (-not [IO.File]::Exists($AzureCache)) { return }
@@ -304,15 +203,7 @@ function Use-CachedBearer([string]$Reason) {
   Write-HeaderAndExit ('{"Authorization":' + (ConvertTo-JsonString $auth) + '}')
 }
 
-# -- WHERE THE CREDENTIAL AND DESTINATIONS COME FROM (Appendix A section 4) --------
-#
-# One ordered list; a credential from a trusted source is NEVER paired with a
-# destination from a less trusted one. Absent -> next source; present but
-# incomplete -> refuse; present and complete -> adopted whole.
-#   1. $Store                                this lane's own v2 store
-#   2. <profile>\.claude\settings.json env   a repo can add to the environment,
-#                                            not edit this file
-#   3. the process environment               repo-influenced; last resort
+# why(security): a credential from a trusted source is never paired with a destination from a less trusted one: absent goes to the next source, present but incomplete is refused.
 $RefreshToken = ''
 $BearerEp = ''
 $TokenEp = ''
@@ -336,7 +227,6 @@ function Set-Source([string]$Token, [string]$Bearer, [string]$TokEp, [string]$Ci
   $script:Resolved = $true
 }
 
-# The first `key=` value in an OTEL_RESOURCE_ATTRIBUTES string.
 function Get-AttrValue([string]$Attrs, [string]$Key) {
   foreach ($part in $Attrs.Split(',')) {
     $t = $part.TrimStart()
@@ -344,19 +234,14 @@ function Get-AttrValue([string]$Attrs, [string]$Key) {
   }
   return ''
 }
-# The instance segment of .../instances/<id>/bearer, END-ANCHORED, no query or
-# fragment before it, last segment wins (greedy) -- as device-store.mjs and the .sh.
 function Get-BearerInstance([string]$Url) {
   $m = [regex]::Match($Url, '^[^?#]*/instances/([^/?#]+)/bearer\z')
   if ($m.Success) { return $m.Groups[1].Value }
   return ''
 }
 
-# Everything from here runs inside one try: an unexpected exception becomes a
-# sentinel and exit 1, never a PowerShell error record quoting paths or URLs.
 try {
 
-# -- source 1: this lane's own store --
 if ([IO.File]::Exists($Store)) {
   $cfg = Read-JsonFile $Store
   $sTool = Get-JsonStr $cfg 'tool'
@@ -392,7 +277,6 @@ if ([IO.File]::Exists($Store)) {
   Set-Source $sTok $sBear $sTokEp $sCid
 }
 
-# -- source 2: the device's own settings file (env block only) --
 if (-not $Resolved -and -not [string]::IsNullOrEmpty($ProfileDir)) {
   $gsFile = [IO.Path]::Combine($ProfileDir, '.claude', 'settings.json')
   if ([IO.File]::Exists($gsFile)) {
@@ -402,12 +286,9 @@ if (-not $Resolved -and -not [string]::IsNullOrEmpty($ProfileDir)) {
     $gsEnv = Get-JsonProp $gs 'env'
     $gsTok = Get-JsonStr $gsEnv 'TOKENSCOPE_OAUTH_REFRESH_TOKEN'
     if ($gsTok -eq '') {
-      # Present but unusable is not absent: Claude Code may already have merged
-      # this file's token into the environment. "No credential here" holds only
-      # for a parsed settings object with an env block that never names the key.
+      # why(security): a present but unusable settings file is not absent, since Claude Code may already have merged its token into the environment.
       if (-not ($gsEnv -is [System.Management.Automation.PSCustomObject]) -or $gsText.Contains('TOKENSCOPE_OAUTH_REFRESH_TOKEN')) {
         $TrustedSeenUnusable = $true
-        # Named in the refusal below (#452), as the .sh does.
         if ($gsText.Contains('TOKENSCOPE_OAUTH_REFRESH_TOKEN')) {
           $UnusableWhy += " $gsFile mentions a TokenScope credential that could not be read."
         } else {
@@ -430,18 +311,14 @@ if (-not $Resolved -and $TrustedSeenUnusable -and $envTok -ne '') {
   Invoke-Refuse 'trusted source unusable, ambient credential present' "this device has a stored enrolment this lane cannot use, and the session environment is not an acceptable substitute while a durable credential is reachable. This lane's device store $Store is missing.$UnusableWhy Re-run the tokenscope-setup MCP prompt."
 }
 
-# -- source 3: the process environment --
 if (-not $Resolved) {
   $RefreshToken = $envTok
   $BearerEp = [string]$env:TOKENSCOPE_BEARER_ENDPOINT
   $TokenEp = [string]$env:TOKENSCOPE_OAUTH_TOKEN_ENDPOINT
 }
-# An identifier, not a credential or a destination: may come from here regardless.
 if ($ClientId -eq '') { $ClientId = [string]$env:TOKENSCOPE_OAUTH_CLIENT_ID }
 
-# -- ENDPOINT GUARD (Appendix A section 5) ---------------------------------------
-# https, or http to loopback. Case-SENSITIVE prefixes like the .sh's `case`; the
-# loopback host must also parse as loopback so userinfo cannot smuggle a host.
+# why(security): the loopback host must also parse as loopback, so userinfo cannot smuggle a host.
 function Assert-SafeEndpoint([string]$Ep, [string]$Label) {
   if ($Ep -eq '') {
     Write-Err "TokenScope: emission auth FAILED ($Label is empty) - telemetry is being DROPPED."
@@ -463,26 +340,10 @@ function Assert-SafeEndpoint([string]$Ep, [string]$Label) {
   exit 1
 }
 
-# -- HTTP ------------------------------------------------------------------------
-# One request, under ONE deadline for all of it -- connect, headers and body --
-# of $HttpDeadlineMs (the .sh's curl --max-time 10). System.Net.Http.HttpClient
-# on 5.1 and pwsh 7 alike, so the path the conformance suite drives under pwsh 7
-# is the path Windows runs. Not Invoke-WebRequest: on 5.1 its -TimeoutSec bounds
-# only the wait for the response, so a server that sent headers and then
-# trickled the body held the helper until Claude Code killed it at 30s, before
-# the cached-bearer fallback could run (#418). HttpClient.Timeout with
-# ResponseContentRead (which buffers the body inside SendAsync) bounds the whole
-# request: conformance K18/K19 prove it against a trickled body. The Wait below,
-# on the same budget, is an extra guard that no test exercises on its own.
-# No redirects: a 3xx is a failure with its own status, and the refresh body is
-# never re-sent elsewhere. The proxy is the system default, as Invoke-WebRequest's.
-# Returns @{Status; Body; Headers}. Status 0: no complete response inside the
-# deadline, or none at all (unreachable). Any response, 4xx/5xx included, carries
-# its status and body. Headers: a case-insensitive hashtable, name -> values.
+# why(provider): HttpClient, not Invoke-WebRequest: on 5.1 its -TimeoutSec bounds only the wait for the response, so a trickled body outlasts the deadline.
+# why(security): no redirects, so a 3xx is a failure and the refresh body is never re-sent elsewhere.
 $HttpDeadlineMs = 10000
 function Invoke-Http([string]$Method, [string]$Uri, [hashtable]$Headers, [string]$Body) {
-  # Outside the try: an HttpClient that cannot load is an internal error, never
-  # an unreachable server (which would hand back the cached bearer).
   Microsoft.PowerShell.Utility\Add-Type -AssemblyName System.Net.Http
   $r = @{ Status = 0; Body = ''; Headers = $null }
   $handler = $null
@@ -498,7 +359,7 @@ function Invoke-Http([string]$Method, [string]$Uri, [hashtable]$Headers, [string
     $client.Timeout = [TimeSpan]::FromMilliseconds($HttpDeadlineMs)
     $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), $Uri)
     $req.Headers.ExpectContinue = $false
-    # Invoke-WebRequest always sent one, and some WAF rule sets refuse a request without.
+    # why(provider): some WAF rule sets refuse a request without this header.
     [void]$req.Headers.TryAddWithoutValidation('User-Agent', 'TokenScope-PowerShell/' + $PSVersionTable.PSVersion.Major + '.' + $PSVersionTable.PSVersion.Minor)
     foreach ($k in @($Headers.Keys)) { [void]$req.Headers.TryAddWithoutValidation([string]$k, [string]$Headers[$k]) }
     if ($Method -eq 'POST') {
@@ -516,15 +377,12 @@ function Invoke-Http([string]$Method, [string]$Uri, [hashtable]$Headers, [string
     $r.Headers = $hs
     $r.Status = [int]$resp.StatusCode
   } catch {
-    # Timeout, refused connection, DNS, TLS: no HTTP response.
     $r = @{ Status = 0; Body = ''; Headers = $null }
   } finally {
-    # Disposing the client also cancels a request still running past the deadline.
     foreach ($d in @($resp, $req, $client, $handler)) { if ($null -ne $d) { try { $d.Dispose() } catch { } } }
   }
   return $r
 }
-# The last value of a response header, case-insensitively.
 function Get-ResponseHeader($Headers, [string]$Name) {
   if ($null -eq $Headers) { return '' }
   $val = ''
@@ -536,9 +394,7 @@ function Get-ResponseHeader($Headers, [string]$Name) {
 function Test-Transient([int]$s) { return ($s -eq 0 -or $s -eq 408 -or $s -eq 429 -or ($s -ge 500 -and $s -le 599)) }
 function Format-Status([int]$s) { if ($s -eq 0) { return '000' } ; return [string]$s }
 
-# -- OAuth refresh_token grant (Appendix A section 7) ------------------------------
-# The refresh token rides in the request BODY, never on a command line. On
-# failure: transient -> cached Azure bearer if any; verdict -> drop it. Then fail.
+# why(security): the refresh token rides in the request body, never on a command line.
 $AuthToken = ''
 function Invoke-OAuthRefresh {
   $now = Get-NowEpoch
@@ -567,9 +423,6 @@ function Invoke-OAuthRefresh {
     Write-Sentinel $st 'oauth refresh returned no access_token'
     exit 1
   }
-  # Bound to the bearer endpoint it was minted for. No temp file -> fail loudly:
-  # skipping the cache means a refresh every run, and two concurrent refreshes
-  # invalidate each other server-side.
   $cacheBear = $script:BearerEp
   if ((Remove-Unbindable $cacheBear) -cne $cacheBear) { $cacheBear = '' }
   $ok = Write-PrivateJson $AccessCache ('{"access_token":' + (ConvertTo-JsonString $access) + ',"expires_at":' + ($now + $expiresIn) + ',"bearer_endpoint":' + (ConvertTo-JsonString $cacheBear) + '}')
@@ -581,10 +434,6 @@ function Invoke-OAuthRefresh {
   $script:AuthToken = $access
 }
 
-# -- Client version reporting (Appendix A section 8) --------------------------------
-# Diagnostic hints only; a value we cannot determine is OMITTED. Plugin version
-# from the manifest beside THIS script (Claude layout, then Copilot layout);
-# CLI version from CLAUDE_CODE_EXECPATH's versions/X.Y.Z, else AI_AGENT.
 function Get-SafeVersion([string]$v) {
   $v = $v -replace '[\x00-\x1f]', ''
   if ($v -cmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}\z') { return $v }
@@ -607,10 +456,6 @@ if ($CliVersion -eq '') {
   if ($m.Success) { $CliVersion = $m.Groups[1].Value + '.' + $m.Groups[2].Value + '.' + $m.Groups[3].Value }
 }
 
-# Platform as `<os>-<arch>` in Node's process.platform/process.arch vocabulary,
-# the same strings the .sh reports for the same machine; unrecognised -> omitted.
-# Windows: PROCESSOR_ARCHITECTURE (a 32-bit PowerShell sees x86 and omits).
-# Elsewhere (pwsh only): RuntimeInformation, which 5.1 never reaches.
 $ClientPlatform = ''
 $cpArch = ''
 if ($IsWin) {
@@ -628,10 +473,6 @@ if ($IsWin) {
     if ($cpOs -ne '' -and $cpArch -ne '') { $ClientPlatform = $cpOs + '-' + $cpArch }
   }
 }
-# Which launcher this CLI runs under. claude-code: CLAUDE_CODE_ENTRYPOINT as-is.
-# copilot-cli: `app` for the App agent, `cli` for any other github_copilot*
-# agent, and NOTHING when AI_AGENT is absent or foreign (a default would flip
-# the stored reading on every forwarder mint, which runs without it).
 $ClientSurface = ''
 if ($Tool -ceq 'copilot-cli') {
   $agent = [string]$env:AI_AGENT
@@ -654,7 +495,6 @@ function Invoke-Bearer {
   return Invoke-Http 'GET' $script:BearerEp $h $null
 }
 
-# -- MAIN -------------------------------------------------------------------------
   if ($BearerEp -eq '') {
     Write-Err 'TokenScope: emission auth NOT CONFIGURED - TOKENSCOPE_BEARER_ENDPOINT not set (connect + provision emit via the tokenscope-setup MCP prompt first). Telemetry will not emit.'
     Clear-Degraded
@@ -662,8 +502,6 @@ function Invoke-Bearer {
     exit 1
   }
   Assert-SafeEndpoint $BearerEp 'TOKENSCOPE_BEARER_ENDPOINT'
-  # Bindable, or refuse now -- BEFORE any refresh: an endpoint the cache cannot
-  # key on would refresh on every run forever.
   if ((Remove-Unbindable $BearerEp) -cne $BearerEp) {
     Write-Err 'TokenScope: emission auth FAILED (TOKENSCOPE_BEARER_ENDPOINT contains a quote, backslash or control character) - telemetry is being DROPPED. Re-run the tokenscope-setup MCP prompt.'
     Write-Sentinel 0 'bearer endpoint not bindable'
@@ -677,7 +515,6 @@ function Invoke-Bearer {
   }
   Assert-SafeEndpoint $TokenEp 'TOKENSCOPE_OAUTH_TOKEN_ENDPOINT'
 
-  # Only a cache bound to THIS endpoint and not within the skew of expiry.
   $usedCache = $false
   if ([IO.File]::Exists($AccessCache)) {
     $ac = Read-JsonFile $AccessCache
@@ -693,9 +530,6 @@ function Invoke-Bearer {
 
   $resp = Invoke-Bearer
 
-  # SELF-HEAL (Appendix A section 9): a CACHED token refused was probably
-  # superseded by a concurrent refresh. Once: drop it, refresh, retry. The refusal
-  # is a verdict until the retry proves otherwise.
   if ($usedCache -and ($resp.Status -eq 401 -or $resp.Status -eq 403)) {
     Remove-QuietFile $AccessCache
     $VerdictSeen = $true
@@ -707,8 +541,6 @@ function Invoke-Bearer {
   $st = $resp.Status
   $body = ConvertFrom-JsonObject $resp.Body
   if ($st -eq 200) {
-    # Re-emit only the top-level string fields, compact: Claude Code needs one
-    # JSON object of headers, and the .sh's "print the body" cannot promise one line.
     $auth = Get-JsonStr $body 'Authorization'
     if ($auth -eq '') {
       Write-Err 'TokenScope: emission auth FAILED (bearer endpoint returned no Authorization) - telemetry is being DROPPED. Run /tokenscope:status.'
@@ -725,7 +557,6 @@ function Invoke-Bearer {
     Write-HeaderAndExit ('{' + ($parts -join ',') + '}')
   }
   if ($st -eq 401 -or $st -eq 403) {
-    # A FRESH token refused: revoked or ended. The cached Azure bearer goes too.
     Remove-QuietFile $AccessCache
     Remove-AzureCache
     Clear-Degraded
@@ -755,7 +586,7 @@ function Invoke-Bearer {
   Write-Sentinel $st "bearer endpoint returned HTTP $st"
   exit 1
 } catch {
-  # Never the exception message: it can quote a URL or a header.
+  # why(security): never the exception message, it can quote a URL or a header.
   Write-Err ('TokenScope: emission auth FAILED (internal error: ' + $_.Exception.GetType().Name + ') - telemetry is being DROPPED. Run /tokenscope:status.')
   Write-Sentinel 0 ('helper internal error: ' + $_.Exception.GetType().Name)
   exit 1

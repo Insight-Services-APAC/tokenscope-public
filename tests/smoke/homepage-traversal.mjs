@@ -1,8 +1,3 @@
-// Homepage traversal smoke — logs in as the developer persona (Priya, seeded)
-// and clicks through every interactive surface of the redesigned homepage so a
-// fully-working UI can be verified before deploy. Assertion-rich (unlike the cheap
-// boot smoke). Run against a dev server with NUXT_OIDC_AUTH_DEV_MODE=true + the
-// demo seed loaded.
 import { chromium } from 'playwright-chromium'
 
 const baseUrl = process.env.BASE_URL || 'http://127.0.0.1:3450'
@@ -24,7 +19,6 @@ const must = async (sel, label) => {
 const count = async (sel) => (await page.$$(sel)).length
 
 try {
-  // ── login as the developer persona (Priya) ──
   step = 'login'
   await page.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' })
   await must('[data-testid="persona-developer"]', 'developer persona button')
@@ -32,7 +26,6 @@ try {
   await page.waitForURL((u) => !u.toString().includes('/login'), { timeout: 20000 })
   await page.waitForSelector('[data-testid="hero-summary"]', { timeout: 20000 })
 
-  // ── panels render ──
   step = 'panels'
   for (const [sel, label] of [
     ['[data-testid="hero-summary"]', 'hero'],
@@ -44,12 +37,8 @@ try {
     ['[data-testid="activity-card"]', 'activity list'],
   ]) await must(sel, label)
 
-  // project bars present (budgeted projects seeded)
   if ((await count('[data-testid^="usage-bucket-"]')) < 1) throw new Error('[panels] no project buckets')
 
-  // ── connect-client pop-up (#580): Connect is offered on the tools strip only
-  //    for a client that is not connected (or when the check failed). Every one
-  //    offered must open the shared guide and close again. ──
   step = 'connect-dialog'
   await page.waitForSelector('[data-testid="home-tool-status"] [data-state]:not([data-state="unknown"])', { timeout: 20000 })
   const guideFor = {
@@ -69,7 +58,6 @@ try {
     if (m && (await m.isVisible())) throw new Error(`[connect-dialog] modal still visible after Escape (${kind})`)
   }
 
-  // ── recent sessions toggle (collapse + expand) ──
   step = 'recent-toggle'
   await page.click('[data-testid="recent-toggle"]')
   await page.waitForTimeout(150)
@@ -80,7 +68,6 @@ try {
   await page.click('[data-testid="recent-toggle"]')
   await must('table', 'recent table re-expanded')
 
-  // ── Tag dialog: open from a needs-tagging card, assign a project, save ──
   step = 'tag-open'
   const needsCount = await count('[data-testid="untagged-sessions"] [data-testid^="untagged-"]')
   if (needsCount < 1) throw new Error('no needs-tagging sessions to tag')
@@ -88,18 +75,16 @@ try {
   await must('[data-testid="tag-session-modal"]', 'tag dialog')
   await must('[data-testid="tag-project"]', 'budget select')
   await must('[data-testid="tag-activity"]', 'activity input')
-  // pick the first real project option + save
   step = 'tag-save'
   const opts = await page.$$eval('[data-testid="tag-project"] option', (os) => os.map((o) => o.value).filter(Boolean))
   if (opts.length < 1) throw new Error('no project options in budget select')
   await page.selectOption('[data-testid="tag-project"]', opts[0])
   await page.click('[data-testid="tag-submit"]')
   await page.waitForSelector('[data-testid="tag-session-modal"]', { state: 'detached', timeout: 15000 })
-  await page.waitForTimeout(600) // let refresh settle
+  await page.waitForTimeout(600)
   const needsAfter = await count('[data-testid="untagged-sessions"] [data-testid^="untagged-"]')
   if (needsAfter >= needsCount) throw new Error(`tag did not remove a session (before ${needsCount}, after ${needsAfter})`)
 
-  // ── Re-tag from a recent session, then cancel (Escape) ──
   step = 're-tag'
   await must('[data-testid^="retag-"]', 'a recent re-tag button')
   await page.click('[data-testid^="retag-"]')
@@ -107,7 +92,6 @@ try {
   await page.keyboard.press('Escape')
   await page.waitForSelector('[data-testid="tag-session-modal"]', { state: 'detached', timeout: 5000 })
 
-  // ── nav present (developer-first order) ──
   step = 'nav'
   if (!(await page.$('a[href="/"]'))) throw new Error('My usage nav link missing')
 

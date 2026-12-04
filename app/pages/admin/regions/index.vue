@@ -1,22 +1,10 @@
 <script setup lang="ts">
-/*
- * Admin → Regions. The list of regions, each owning its own Business Unit
- * tree, projects, and teammates. "Manage" deep-links into the per-region
- * page (/admin/regions/:id).
- *
- * Platform-admins get a "+ New region" CTA that opens an accessible create
- * dialog (role=dialog, aria-modal, aria-labelledby, Escape closes, first
- * field focused on open, focus trap). Non-platform-admins see a note that
- * region creation is platform-admin only — the server enforces the 403.
- *
- * RBAC: client-side guard via useSession() — server middleware still
- * 401/403s a non-admin's API calls; the page just hides itself.
- */
 
 import { computed, ref } from 'vue'
 import { consola } from 'consola'
 import AdminPageSkeleton from '../../../components/admin/AdminPageSkeleton.vue'
 import { useModalA11y } from '../../../composables/useModalA11y'
+import { regionName, regionPath } from '#shared/admin/names'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface RegionRow {
@@ -33,9 +21,6 @@ const isAdmin = computed(() => {
 })
 const isPlatformAdmin = computed(() => session.value?.role === 'platform-admin')
 
-// Declared lazily, never awaited: navigation is never gated on data, and the
-// skeleton keys on ABSENT data, not `pending` (docs/design/admin-nav-responsiveness.md D1/D2).
-// `fetchError` — the dialog owns the `error` name below.
 const { data, error: fetchError, refresh } = useLazyFetch<{ regions: RegionRow[] } | null>(
   '/api/v1/admin/regions',
   {
@@ -47,8 +32,6 @@ const { data, error: fetchError, refresh } = useLazyFetch<{ regions: RegionRow[]
 const regions = computed(() => data.value?.regions ?? [])
 const skeleton = computed(() => !fetchError.value && data.value == null)
 
-// ── Create dialog ─────────────────────────────────────────────────────
-// role=dialog + aria-modal + aria-labelledby; keyboard handling is useModalA11y.
 const open = ref(false)
 const code = ref('')
 const displayName = ref('')
@@ -68,8 +51,6 @@ function closeDialog() {
   open.value = false
 }
 
-// The shared dialog contract: Escape closes, Tab is trapped in the dialog,
-// the first field is focused on open and focus returns on close.
 useModalA11y({
   isOpen: () => open.value,
   dialogEl,
@@ -99,7 +80,7 @@ async function createRegion() {
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-regions" data-admin-page="/admin/regions">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="Organisation"
       title="Regions"
       sub="Each region owns its Business Unit tree, projects, and teammates."
     />
@@ -134,10 +115,7 @@ async function createRegion() {
           <thead>
             <tr class="bg-brand-harmony-sheer/40 border-b border-calm-2">
               <th scope="col" class="text-left text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 px-5 py-3">
-                Code
-              </th>
-              <th scope="col" class="text-left text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 px-5 py-3">
-                Name
+                Region
               </th>
               <th scope="col" class="px-5 py-3"><span class="sr-only">Actions</span></th>
             </tr>
@@ -149,11 +127,10 @@ async function createRegion() {
               :data-testid="`region-row-${r.code}`"
               class="hover:bg-brand-harmony-sheer/30"
             >
-              <td class="px-5 py-3 text-sm text-carbon font-mono">{{ r.code }}</td>
-              <td class="px-5 py-3 text-sm text-carbon font-medium">{{ r.display_name }}</td>
+              <td class="px-5 py-3 text-sm text-carbon font-medium">{{ regionName(r) }}</td>
               <td class="px-5 py-3 text-right whitespace-nowrap">
                 <NuxtLink
-                  :to="`/admin/regions/${r.id}`"
+                  :to="regionPath(r)"
                   :data-testid="`region-manage-${r.code}`"
                   class="text-sm font-semibold text-brand-harmony hover:underline"
                 >

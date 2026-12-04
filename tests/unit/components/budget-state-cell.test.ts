@@ -1,18 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * BudgetStateCell — T11 (developer pages build D15.2): the against-budget cell's
- * three-state truth table, pinned ONCE for every consumer, plus the per-bucket
- * pace line (07-r1-M4: per-row projectedMonthEnd, never the portfolio figure).
- *
- * MUTATIONS these pin:
- *  - collapse null-allocation and absent-allocation into one state → the
- *    truth-table tests go red (a missing decision is not "not applicable");
- *  - divide by a zero allocation → the Infinity test goes red;
- *  - print the PORTFOLIO projection under each row (the 07-r1-M4 defect) →
- *    the two-rows test goes red (both lines would read the same ~$X);
- *  - revert DriversTable's re-mount to an inline cell → the consumer test
- *    goes red (one implementation, not two).
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import BudgetStateCell from '../../../app/components/reporting/BudgetStateCell.vue'
@@ -20,14 +6,6 @@ import DriversTable from '../../../app/components/reporting/DriversTable.vue'
 import { projectedMonthEnd } from '../../../app/composables/useRagState'
 import type { DriverRow } from '#shared/reports/types'
 
-/*
- * The pace line renders in one of TWO elements now: a projection that lands
- * OVER budget leads with the multiple in `budget-state-pace-over`, one that
- * lands under keeps the quiet `budget-state-pace`. These tests are about the
- * per-bucket FIGURE (07-r1-M4 — never the portfolio's), which is unchanged, so
- * they read whichever element the component chose rather than pinning the
- * routing they were never about.
- */
 function paceText(w: { find: (s: string) => { exists: () => boolean; text: () => string } }): string {
   const over = w.find('[data-testid="budget-state-pace-over"]')
   return over.exists() ? over.text() : w.find('[data-testid="budget-state-pace"]').text()
@@ -44,7 +22,6 @@ describe('BudgetStateCell — the three-state truth table (T11)', () => {
     const text = w.text().replace(/\s+/g, ' ')
     expect(text).toContain('87%')
     expect(text).toContain('of $6,024.00')
-    // Over-budget tints red via costCentreBudgetState — the ONE tint function.
     const over = mount(BudgetStateCell, { props: { usd: 7000, budgetUsd: 6024 } })
     expect(over.find('[data-testid="budget-state-consumed"]').classes()).toContain('text-rag-red')
     expect(w.find('[data-testid="budget-state-consumed"]').classes()).toContain('text-rag-amber')
@@ -73,8 +50,6 @@ describe('BudgetStateCell — the three-state truth table (T11)', () => {
 })
 
 describe('BudgetStateCell — the pace line is PER BUCKET (07-r1-M4)', () => {
-  // Two rows, same calendar (day 10 of 30), different spends: each line must
-  // carry ITS OWN landing and neither may print the portfolio figure.
   const CAL = { daysElapsed: 10, daysInMonth: 30 }
   const rowA = { usd: 400, projected: projectedMonthEnd(400, CAL.daysElapsed, CAL.daysInMonth) }
   const rowB = { usd: 620, projected: projectedMonthEnd(620, CAL.daysElapsed, CAL.daysInMonth) }
@@ -89,13 +64,11 @@ describe('BudgetStateCell — the pace line is PER BUCKET (07-r1-M4)', () => {
     })
     const lineA = paceText(a)
     const lineB = paceText(b)
-    // Both projections land OVER their budget, so both lead with the multiple.
     expect(lineA).toContain('~$1,200.00')
     expect(lineA).toContain('July 31')
     expect(lineB).toContain('~$1,860.00')
     expect(lineB).toContain('July 31')
     expect(lineA).not.toBe(lineB)
-    // The 07-r1-M4 defect: the hero's portfolio landing under each pill.
     expect(portfolio).not.toBeNull()
     for (const line of [lineA, lineB]) {
       expect(line).not.toContain('$3,060.00')
@@ -134,12 +107,6 @@ describe('BudgetStateCell — DriversTable consumes the ONE implementation', () 
 })
 
 describe('BudgetStateCell — the over-budget threshold is the RATIO, not the rounded percent', () => {
-  /*
-   * Regression, external review. `projectedOverPct` rounded before comparing, so
-   * a projection at 100.3% became 100, failed `> 100`, and the row rendered with
-   * the quiet under-budget treatment — the single case the loud treatment exists
-   * for. Boundary values only: 100.3% must be loud, exactly 100% must not.
-   */
   it('a projection just over budget is treated as over, not rounded away', () => {
     const w = mount(BudgetStateCell, {
       props: { usd: 400, budgetUsd: 1000, projectedUsd: 1003, monthEnd: 'July 31' },

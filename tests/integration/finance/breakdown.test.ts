@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * Epic 14 finance breakdown — BILL-ANCHORED SQL-contract integration test
- * (mig 0059).
- *
- * Validates the breakdown's actual data sources:
- *  - per-project charge comes from v_finance_project_overlay (the bill split),
- *    NOT a raw attribution_record SUM
- *  - dev_count uses COUNT(DISTINCT teammate_id) so a project with one developer
- *    firing N sessions still reports devs=1
- *  - the untagged remainder is read directly from the overlay (project_id NULL),
- *    and projects + untagged sum to the CoU's BILL (not the OTel estimate)
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -64,7 +52,6 @@ beforeAll(async () => {
     .returning()
   projectId = proj!.id
 
-  // 2 attribution rows for priya, 1 for ani — distinct dev count = 2.
   const [rc] = await t.db.select({ id: schema.rateCard.id, version: schema.rateCard.version }).from(schema.rateCard).limit(1)
   const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 5))
   async function emit(who: string, cost: number, tagged = true) {
@@ -106,11 +93,6 @@ beforeAll(async () => {
   await emit(aniId, 10)
   await emit(aniId, 5, false)
 
-  // BILL-ANCHORED: the provider bill per teammate (homed to this CoU, since both
-  // teammates sit directly at the cost-owning unit), split by tagged share
-  // (mig 0146). Priya: all 10 of OTel tagged, bill 12 -> projA 12. Ani: 10
-  // tagged + 5 untagged OTel, bill 15 -> projA 10 + untagged 5. Aggregated:
-  // projA = 22, untagged = 5, CoU bill = 27.
   const billDay = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 5))
     .toISOString()
     .slice(0, 10)
@@ -148,7 +130,7 @@ describe('finance breakdown SQL contract (bill-anchored)', () => {
     expect(list.length).toBe(1)
     expect(list[0]?.project_code).toBe('FIN-AAA')
     expect(list[0]?.dev_count).toBe('2')
-    expect(Number(list[0]?.total_cost_usd)).toBeCloseTo(22, 6) // priya 12 + ani 10
+    expect(Number(list[0]?.total_cost_usd)).toBeCloseTo(22, 6)
   })
 
   it('untagged remainder + projects sum to the CoU BILL (read directly from the overlay)', async () => {
@@ -160,7 +142,7 @@ describe('finance breakdown SQL contract (bill-anchored)', () => {
         AND o.period_date >= ${monthStart}::date
         AND o.period_date <  ${monthEnd}::date
     `)
-    expect(Number([...untagged][0]?.untagged)).toBeCloseTo(5, 6) // ani's untagged share
+    expect(Number([...untagged][0]?.untagged)).toBeCloseTo(5, 6)
 
     const total = await t.db.execute<{ total: string }>(sql`
       SELECT COALESCE(SUM(o.charge_usd), 0)::text AS total
@@ -169,6 +151,6 @@ describe('finance breakdown SQL contract (bill-anchored)', () => {
         AND o.period_date >= ${monthStart}::date
         AND o.period_date <  ${monthEnd}::date
     `)
-    expect(Number([...total][0]?.total)).toBeCloseTo(27, 6) // the bill: 12 + 15
+    expect(Number([...total][0]?.total)).toBeCloseTo(27, 6)
   })
 })

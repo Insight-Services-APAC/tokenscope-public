@@ -1,13 +1,4 @@
-/*
- * Activity/tag drill-down read-model — "how much did tag X cost me, across
- * which models and sessions?" Teammate-scoped, window-bounded reads of the
- * ledger (activity is NOT a dimension of attribution_aggregate, so — like the
- * session drill-down — this is a sanctioned single-subject ledger read served
- * by the (teammate_id, ts_event) index, not a dashboard fan-out).
- *
- * Pure pivots are reused from breakdowns.ts; only the activity-scoped cell
- * fetch + the session list live here.
- */
+// why(perf): single-subject ledger read served by the (teammate_id, ts_event) index, not a fan-out
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { conversationKeyExpr } from '../db/conversation-key'
@@ -38,7 +29,6 @@ interface SessRow extends Record<string, unknown> {
   ts_last: string
 }
 
-/** How many sessions the drill-down's session list returns (bounded read). */
 const SESSION_LIMIT = 100
 
 export async function fetchActivityDetail(
@@ -47,8 +37,6 @@ export async function fetchActivityDetail(
   activity: string,
   windowDays: number,
 ): Promise<ActivityDetail> {
-  // (model × token_type) cells for the activity → the shared pivots. tier-2 is
-  // the advisory (telemetry-only) share, mirroring fetchBreakdownCells.
   const cellRows = await tx.execute<CellRow>(sql`
     SELECT ar.model,
            ar.token_type,
@@ -68,17 +56,11 @@ export async function fetchActivityDetail(
     tokens: Number(r.tokens),
     cost_usd: Number(r.cost_usd),
     tier2_cost_usd: Number(r.tier2_cost_usd),
-    // The activity drill-down spans many sessions and possibly several
-    // providers, so a single per-lane pricing answer would be meaningless here.
-    // Not asked → null (the session drawer is where F3's lane honesty lives).
     lane_priced: null,
   }))
   const totalCost = cells.reduce((a, c) => a + c.cost_usd, 0)
   const totalTokens = cells.reduce((a, c) => a + c.tokens, 0)
 
-  // The sessions that carried the tag (cost desc). Model detail lives one hop
-  // deeper — each row opens the session drill-down — so no per-session model
-  // pivot here.
   const sessRows = await tx.execute<SessRow>(sql`
     SELECT ${conversationKeyExpr('ar')} AS session_id,
            MAX(p.code) AS project_code,

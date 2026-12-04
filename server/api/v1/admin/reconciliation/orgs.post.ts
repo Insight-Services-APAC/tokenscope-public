@@ -1,32 +1,4 @@
-/*
- * POST /api/v1/admin/reconciliation/orgs — create / link a provider_org for
- * either provider. Replaces the brittle seed.ts template rows with an audited,
- * validated onboarding path.
- *
- * Body (zod): { provider, externalOrgId, displayName, reconciliationMode,
- *   billing?, apiKind?, credentialSecretName?, providerEnterpriseId?, notes? }.
- *
- * Invariants enforced (so the DB CHECKs surface as clean 400s, never raw 500s):
- *   - api_kind CHECK (mig 0063): anthropic ⇒ apiKind ∈ enum; github ⇒ apiKind NULL.
- *   - credential_secret_name charset ^[a-z0-9-]{3,64}$ (when present).
- *   - a RECONCILED anthropic org requires a credentialSecretName.
- *   - a providerEnterpriseId, when given, must reference an EXISTING enterprise of
- *     the SAME provider (else a github org could link an anthropic enterprise or a
- *     dangling id → raw FK 500).
- *   - external_org_id is CANONICALISED to lowercase (mig 0064, mirrors the
- *     enterprise key in 0062): a github slug must be lowercase (else 400, since the
- *     slug is part of the credential lane key); an anthropic org id is auto-
- *     lowercased. Without this two case-variant rows could coexist and the GitHub
- *     attribution resolver (lower()=lower()) would pick a non-deterministic row.
- *   - when an Anthropic key is already wired for the credential, its SHAPE must
- *     match the org's api_kind (validateKeyFormat) — e.g. an sk-ant-admin01- key on
- *     an enterprise-analytics org is rejected as a 400. The key is NEVER echoed.
- * UNIQUE (provider, lower(external_org_id)) → 409.
- *
- * RBAC: requireRole(admin) + assertSameOrigin. Audited. An unmapped org
- * (no regionId) or any credentialSecretName is platform-admin only.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -51,6 +23,8 @@ import {
   validateReconciledCredential,
   canonicaliseExternalId,
 } from '../../../../reconciliation/provider-validation'
+import { withStatementLimit, ADMIN_INLINE_STATEMENT_LIMIT_MS } from '../../../../db/statement-limit'
+import { clientAddress } from '../../../../utils/client-address'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -63,10 +37,7 @@ const Body = z.object({
   apiKind: apiKindSchema.nullish(),
   credentialSecretName: credentialSecretNameSchema.nullish(),
   providerEnterpriseId: z.string().regex(UUID_RE).nullish(),
-  // ADR-0010 D4: the region this license-org bills to (Copilot region home).
   regionId: z.string().regex(UUID_RE).nullish(),
-  // Reporting-consolidation Wave 0 (mig 0079): the GitHub-org → cost-owning-unit map (Copilot
-  // pooled chargeback homing). Must reference a cost-owning org_unit.
   costOwningUnitId: z.string().regex(UUID_RE).nullish(),
   notes: z.string().max(2000).nullish(),
 })
@@ -101,14 +72,12 @@ export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
-  // A region admin may only create an org mapped into their OWN region, with no credential.
   if (!isPlatformAdmin(caller.role)) {
     if (!body.regionId) platformAdminOnly('An unmapped provider org (no region) is estate-wide; only an Admin may write it.')
     if (body.credentialSecretName) platformAdminOnly('The credential namespace is deployment-wide; only an Admin may assign credentialSecretName.')
-    // See orgs/[id].patch.ts: for Anthropic the enterprise link can carry a key.
     if (body.provider === 'anthropic' && body.providerEnterpriseId) {
       platformAdminOnly("Linking an Anthropic org to an enterprise can hand it the enterprise's key; only an Admin may change providerEnterpriseId on an Anthropic org.")
     }
@@ -121,7 +90,6 @@ export default defineEventHandler(async (event) => {
   const regionId = body.regionId ?? null
   const costOwningUnitId = body.costOwningUnitId ?? null
 
-  // CHECK invariants — surfaced as a clean 400 before we touch the DB.
   const apiKindErr = validateApiKindForProvider(body.provider, apiKind)
   if (apiKindErr) badRequest(apiKindErr)
   const credErr = validateReconciledCredential(
@@ -131,17 +99,10 @@ export default defineEventHandler(async (event) => {
   )
   if (credErr) badRequest(credErr)
 
-  // Canonicalise external_org_id (mig 0064): github mixed-case → 400; anthropic
-  // org id auto-lowercased. Mirrors the enterprise key (mig 0062).
   const canon = canonicaliseExternalId(body.provider, body.externalOrgId)
   if ('error' in canon) badRequest(canon.error)
   const externalOrgId = canon.value
 
-  // Key-shape write-guard (anthropic only): if a key is ALREADY wired for the
-  // named credential, its prefix must match the chosen api_kind (e.g. reject an
-  // sk-ant-admin01- key on an enterprise-analytics org). Skip silently when no key
-  // is wired yet — key-presence is surfaced separately, and onboarding the name
-  // before the env var is a legitimate two-step. The key is NEVER echoed.
   if (body.provider === 'anthropic' && apiKind && credentialSecretName) {
     const key = readSecret('anthropic', credentialSecretName)
     if (key) {
@@ -155,8 +116,6 @@ export default defineEventHandler(async (event) => {
   }
 
   return await withRequestRls(event, async (tx) => {
-    // Linked enterprise must exist AND share the provider (an FK alone would let
-    // a github org point at an anthropic enterprise, or a dangling id → 500).
     if (providerEnterpriseId) {
       const entRows = await tx.execute<{ provider: string }>(sql`
         SELECT provider FROM provider_enterprise WHERE id = ${providerEnterpriseId}::uuid LIMIT 1
@@ -181,12 +140,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Mapped cost-owning unit (when set) must exist AND be a cost-owning unit.
-    // When the org itself is region-mapped, the CoU must also live in THAT
-    // region (the defect this closes: costOwningUnitId was never checked
-    // against the org's region) — routed through the shared
-    // assertOrgUnitInRegion helper, not a hand-rolled variant. Unmapped
-    // (regionId null) orgs skip the region leg; nothing to check it against.
     if (costOwningUnitId) {
       if (regionId) {
         await assertOrgUnitInRegion(tx, {
@@ -224,8 +177,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Pre-check the case-insensitive UNIQUE (provider, lower(external_org_id)) for a
-    // clean 409 (the insert still has the constraint as the race backstop, below).
     const dupe = await tx.execute<{ id: string }>(sql`
       SELECT id::text AS id FROM provider_org
       WHERE provider = ${body.provider} AND lower(external_org_id) = lower(${externalOrgId})
@@ -268,7 +219,6 @@ export default defineEventHandler(async (event) => {
           title: 'Provider org already exists',
           detail: `A ${body.provider} org with external_org_id '${externalOrgId}' already exists.`,
         },
-        // api_kind CHECK / enterprise FK race backstop.
         '23503': {
           status: 404,
           title: 'Enterprise not found',
@@ -299,25 +249,15 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    // Targeted governance-key resweep (design §8.4: "creating or linking an org
-    // triggers a targeted re-sweep") — un-parks any actual_spend /
-    // reconciliation_record rows that were sitting governance-unresolved ONLY
-    // because this org did not exist yet. Bounded to this one org's backlog;
-    // safe to run inline.
-    //
-    // ON THE REQUEST LANE DELIBERATELY (docs/design/rls-enforcement.md §2, "the
-    // six handlers"). Its scope is already an explicit PARAMETER, not an ambient
-    // consequence: every predicate is keyed on the org id / provider / external
-    // id passed here, so a region-scoped `admin` caller cannot narrow it. Its
-    // two tables carry no RLS. And it must stay inside this transaction — it
-    // resolves rows against the provider_org row INSERTed above, invisible to
-    // any other connection until commit.
-    const resweep = await resweepProviderOrgReferences(tx, {
-      providerOrgId: created!.id,
-      provider: body.provider,
-      externalOrgId,
-      providerEnterpriseId,
-    })
+    // why(rls): the resweep must stay in this transaction; it reads the provider_org row inserted above.
+    const resweep = await withStatementLimit(tx, ADMIN_INLINE_STATEMENT_LIMIT_MS, () =>
+      resweepProviderOrgReferences(tx, {
+        providerOrgId: created!.id,
+        provider: body.provider,
+        externalOrgId,
+        providerEnterpriseId,
+      }),
+    )
 
     return {
       id: created!.id,

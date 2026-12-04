@@ -1,21 +1,4 @@
-/*
- * DELETE /api/v1/admin/directory-region-rules/{id} — remove a directory placement
- * rule (mig 0089 + the mig 0112 unit target). HARD delete: rules are curated
- * CONFIG, not history.
- *
- * Creating a rule is platform-admin only (directory-region-rules.post.ts).
- * Deleting stays region-scoped for unit rules, so a region admin can remove a
- * unit rule that feeds their own region but cannot recreate it:
- *
- *   REGION rule  cross-region placement config → GLOBAL roles only.
- *   UNIT rule    `admin` with requireRegionScope over the unit's region, or a
- *                global role.
- *
- * The row is READ AND LOCKED before the authorisation decision, because the
- * decision is about that row's target. Deleting first and asking afterwards would
- * be a check on something already gone.
- */
-import { defineEventHandler, createError, getRouterParam, getRequestIP, getHeader } from 'h3'
+import { createError, getRouterParam, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../../auth/rbac'
@@ -23,14 +6,16 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
 import { isPlatformAdmin } from '../../../../../shared/auth/roles'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const id = z.string().uuid().safeParse(getRouterParam(event, 'id'))
   if (!id.success) throw createError({ statusCode: 400, statusMessage: 'Invalid rule id' })
   const orgWide = isPlatformAdmin(caller.role)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

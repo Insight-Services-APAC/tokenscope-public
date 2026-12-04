@@ -1,15 +1,12 @@
-/*
- * POST /api/v1/admin/placement-check/apply in batches of PLACEMENT_APPLY_MAX.
- * A failed batch stops the run and leaves the earlier batches applied; the caller
- * reports both what moved and the error.
- */
 import {
   PLACEMENT_APPLY_MAX,
   type PlacementApplyItem,
   type PlacementApplyResponse,
-  type PlacementCheckResponse,
-  type PlacementCheckRow,
+  type PlacementApplySetRequest,
+  type PlacementApplySetResponse,
+  type PlacementApplyRow,
 } from '#shared/placement/placement-check'
+import type { PlacementGroupKey } from '#shared/placement/placement-check-filter'
 import { buildPlacementApplyItems } from './placement-check-view'
 
 export async function applyPlacementInBatches(
@@ -31,22 +28,25 @@ export async function applyPlacementInBatches(
   return { done, error: null }
 }
 
-/**
- * Re-reads the live placement check and returns the rows `select` picks: what a
- * confirmation shows, and later exactly what is applied. The rows come from the
- * server now, so Apply's own seen-state guard still protects them.
- */
-export async function readLiveCheck(
-  select: (rows: PlacementCheckRow[]) => PlacementCheckRow[],
-): Promise<{ rows: PlacementCheckRow[]; error: unknown }> {
+const groupKey = (g: PlacementGroupKey): PlacementGroupKey => ({
+  verdict: g.verdict,
+  from: { regionId: g.from.regionId, orgUnitId: g.from.orgUnitId },
+  to: { regionId: g.to.regionId, orgUnitId: g.to.orgUnitId },
+})
+
+export async function readApplySet(
+  groups: readonly PlacementGroupKey[],
+  manualIds: Iterable<string> = [],
+): Promise<{ rows: PlacementApplyRow[]; error: unknown }> {
+  const body: PlacementApplySetRequest = { groups: groups.map(groupKey), manualIds: [...manualIds] }
   try {
-    return { rows: select((await $fetch<PlacementCheckResponse>('/api/v1/admin/placement-check')).rows), error: null }
+    const res = await $fetch<PlacementApplySetResponse>('/api/v1/admin/placement-check/apply-set', { method: 'POST', body })
+    return { rows: res.rows, error: null }
   } catch (e: unknown) {
     return { rows: [], error: e }
   }
 }
 
-/** Applies the rows a confirmation showed. `confirmManual` is sent for every manual row among them. */
-export async function applyShownRows(rows: readonly PlacementCheckRow[]): Promise<{ done: PlacementApplyResponse; error: unknown }> {
+export async function applyShownRows(rows: readonly PlacementApplyRow[]): Promise<{ done: PlacementApplyResponse; error: unknown }> {
   return applyPlacementInBatches(buildPlacementApplyItems(rows, true))
 }

@@ -1,10 +1,4 @@
-/*
- * DELETE /api/v1/admin/directory-exclusions/{id} — remove a directory-exclusion
- * pattern (mig 0083). Org-wide config: platform-admin only.
- * Hard delete (the pattern list is small, current-state config, not a history
- * ledger); audited with the removed pattern.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
 import { isPlatformAdmin } from '../../../../../shared/auth/roles'
@@ -12,6 +6,7 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
+import { clientAddress } from '../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
@@ -29,7 +24,7 @@ export default defineEventHandler(async (event) => {
   }
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'exclusion pattern id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

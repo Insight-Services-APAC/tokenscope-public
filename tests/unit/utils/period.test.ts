@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * period — reporting month-navigation helpers (reporting-consolidation Wave 1).
- * Half-open UTC ranges, explicit UTC day/days-in-month, YYYY-MM validation.
- */
 import { describe, it, expect } from 'vitest'
 import {
   MONTH_REGEX,
@@ -34,7 +30,7 @@ describe('monthRangeUtc', () => {
     const lastInstant = new Date('2026-06-30T23:59:59.999Z')
     const nextStart = new Date('2026-07-01T00:00:00.000Z')
     expect(lastInstant >= r.monthStartUtc && lastInstant < r.nextMonthStartUtc).toBe(true)
-    expect(nextStart < r.nextMonthStartUtc).toBe(false) // excluded — lands in July
+    expect(nextStart < r.nextMonthStartUtc).toBe(false)
   })
 
   it('throws on a malformed month', () => {
@@ -66,10 +62,10 @@ describe('utcDayOfMonth / daysInMonthUtc / monthKeyUtc', () => {
   })
 
   it('daysInMonthUtc handles 30/31/28/29-day months', () => {
-    expect(daysInMonthUtc(new Date('2026-06-15T00:00:00Z'))).toBe(30) // June
-    expect(daysInMonthUtc(new Date('2026-07-15T00:00:00Z'))).toBe(31) // July
-    expect(daysInMonthUtc(new Date('2027-02-15T00:00:00Z'))).toBe(28) // Feb non-leap
-    expect(daysInMonthUtc(new Date('2028-02-15T00:00:00Z'))).toBe(29) // Feb leap
+    expect(daysInMonthUtc(new Date('2026-06-15T00:00:00Z'))).toBe(30)
+    expect(daysInMonthUtc(new Date('2026-07-15T00:00:00Z'))).toBe(31)
+    expect(daysInMonthUtc(new Date('2027-02-15T00:00:00Z'))).toBe(28)
+    expect(daysInMonthUtc(new Date('2028-02-15T00:00:00Z'))).toBe(29)
   })
 
   it('monthKeyUtc is the YYYY-MM of the UTC month', () => {

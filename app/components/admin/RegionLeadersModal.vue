@@ -1,18 +1,4 @@
 <script setup lang="ts">
-/*
- * RegionLeadersModal — assign / revoke region leaders from the region
- * detail page (region derivation, mig 0068). Mirrors CouOwnersModal, but
- * the picker is the Entra directory people-picker (a leader can be anyone
- * in the org chart — the manager-walk target), not the region's teammates:
- *   GET    …/admin/regions/{id}/leaders
- *   POST   …/admin/regions/{id}/leaders        { leader_oid, leader_email, kind, display_name? }
- *   DELETE …/admin/regions/{id}/leaders/{leaderId}
- *
- * A leader is the fallback target for placing unplaced users: an unplaced
- * user's manager chain is walked up to the nearest leader, and that leader's
- * region homes them. Soft-revoke keeps history; re-assignment is a new row.
- * Writes are platform-admin only; region admins get the list read-only.
- */
 import { ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -158,10 +144,6 @@ watch(
         </p>
         <template v-else>
         <label class="text-[12px] font-semibold text-carbon">Add a leader</label>
-        <!-- C8a: what this role does AND, just as importantly, what it does not.
-             A region leader looks like it should be enough to place people; it
-             never is, and an admin who does not know that concludes placement is
-             broken rather than unconfigured. -->
         <p class="text-[11px] text-carbon-3 mt-1 mb-2 leading-relaxed">
           Unplaced users whose manager chain reaches a leader are homed in that
           leader's <strong>region</strong>.

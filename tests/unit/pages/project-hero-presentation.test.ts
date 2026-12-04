@@ -1,21 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * F2 on /projects/{code} — the page's own decisions (T10, T11, T12, T13).
- *
- * The affordances are pinned in hero-tiles-f2.test.ts; this file pins that the
- * page USES them, which is where S3 actually lived — every figure on that page
- * was already correct.
- *
- *  T10 the pace pill sits in the sentence it qualifies, not beside the label.
- *  T11 the duplicate delta leaves Burn/day, and the tile says why — so the
- *      month-on-month figure appears exactly ONCE in the row.
- *  T12 Daily burn asks for the prototype's fixed 150px.
- *  T13 the reason-typed remainder is handed over as a remainder, not a model.
- *
- * Mounting idiom copied from project-detail-member-depth.test.ts, with the
- * stacked-bars primitive kept REAL for T12/T13 — the point of both is what the
- * chart draws, so a stub would certify nothing.
- */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -25,7 +8,6 @@ import StackedBars from '../../../app/components/charts/StackedBars.vue'
 
 type Payload = Record<string, unknown>
 
-/** Window day 10 of a 31-day August; spend 400 of a 1,000 allocation. */
 const payload = (over: Payload = {}): Payload => ({
   project: {
     id: 'p1',
@@ -52,14 +34,6 @@ const payload = (over: Payload = {}): Payload => ({
     { day: '2026-08-02', model: 'claude-fable-5', cost_usd: '150.00' },
     { day: '2026-08-02', model: 'Copilot day-grain money', cost_usd: '100.00' },
   ],
-  /*
-   * INTEGRATION (F2 × F6). Daily burn draws from `burn.series_by_model` — its own
-   * trailing 30/90 window (D28) — not the page-window series above. These T12/T13
-   * assertions were written against the pre-D28 shape, where the chart read the
-   * top-level series; with only that, `stackEndDay` is undefined, the chart never
-   * mounts, and the failure reads as "the remainder note is missing" rather than
-   * "the chart isn't there". Same rows, so what T12 and T13 assert is unchanged.
-   */
   burn: {
     window_days: 30,
     from: '2026-07-12',
@@ -92,8 +66,6 @@ const payload = (over: Payload = {}): Payload => ({
     deltas: {
       basis: 'vs last month',
       empty_reason: null,
-      // The operand S3 caught: burn_pct IS spend_pct, because the day counts
-      // cancel. The payload still carries it; the tile refuses to print it.
       spend_pct: 5.63,
       burn_pct: 5.63,
       active_members_abs: 1,
@@ -103,11 +75,13 @@ const payload = (over: Payload = {}): Payload => ({
   lane_coverage: {
     otel_usd: '300.00',
     reconciled_usd: '100.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
   team: {
+    assigned: [], assigned_usd: '0.00', assigned_people: 0,
     members: [
       {
         teammate_id: 't1',
@@ -131,6 +105,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -171,8 +146,6 @@ async function mountPage(data: Payload) {
   const w = mount(Parent, {
     global: {
       stubs: STUBS,
-      // The chart primitive mounts REAL, under its Nuxt auto-import name: both
-      // T12 and T13 are about what it draws, so a stub would certify nothing.
       components: { ChartsStackedBars: StackedBars },
       mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo },
     },
@@ -184,10 +157,6 @@ async function mountPage(data: Payload) {
 beforeEach(() => stubServerClock(TODAY))
 afterEach(() => vi.unstubAllGlobals())
 
-/*
- * REVERT: reinstate `SPARK_MIN_DAYS` in ScopeKpiTile and day 1 renders italic
- * prose where the picture should be — on this page as on every other hero.
- */
 describe('/projects/{code} — the spark spans the month on DAY 1 (T7)', () => {
   it('draws one point and the rest of the month as dots', async () => {
     const w = await mountPage(
@@ -227,10 +196,6 @@ describe('/projects/{code} — the spark spans the month on DAY 1 (T7)', () => {
   })
 })
 
-/*
- * REVERT: move the pill back to the `#badge` slot and it renders in the label
- * row, four lines from the budget sentence — the sub-line assertion goes red.
- */
 describe('/projects/{code} — the pace pill qualifies the budget sentence (T10)', () => {
   it('renders INSIDE the sub line, beside "40% of $1,000.00"', async () => {
     const w = await mountPage(payload())
@@ -242,11 +207,6 @@ describe('/projects/{code} — the pace pill qualifies the budget sentence (T10)
   })
 })
 
-/*
- * REVERT: bind `burnDelta` back onto the Burn/day tile and "563%" appears twice
- * in the row — the count assertion goes red. Repeating a number is how a reader
- * learns to stop reading the second one.
- */
 describe('/projects/{code} — the month-on-month appears ONCE (T11)', () => {
   it('Burn/day carries no delta and NAMES why', async () => {
     const w = await mountPage(payload())
@@ -261,21 +221,15 @@ describe('/projects/{code} — the month-on-month appears ONCE (T11)', () => {
     const w = await mountPage(payload())
     const row = w.find('[data-testid="project-hero-band"]').text()
     expect(row.match(/563%/g) ?? []).toHaveLength(1)
-    // …and it is on the tile that owns it.
     expect(w.find('[data-testid="tile-spend-vs-budget"]').text()).toContain('563%')
   })
 
   it('still shows the burn FIGURE — only the duplicate delta left', async () => {
     const w = await mountPage(payload())
-    // 400 over 10 elapsed days.
     expect(w.find('[data-testid="tile-burn-per-day"]').text()).toContain('$40.00')
   })
 })
 
-/*
- * REVERT: drop the `height` binding and Daily burn goes back to 160 viewBox
- * units scaled by the container's width — the ~2× render S3 caught.
- */
 describe('/projects/{code} — Daily burn is 150px, fixed (T12)', () => {
   it('asks the chart for the prototype height, in pixels', async () => {
     const w = await mountPage(payload())
@@ -285,10 +239,6 @@ describe('/projects/{code} — Daily burn is 150px, fixed (T12)', () => {
   })
 })
 
-/*
- * REVERT: stop passing `remainderKeys` and "Copilot day-grain money" is back in
- * the model legend with a dot, reading as a model name.
- */
 describe('/projects/{code} — the remainder leaves the model legend (T13)', () => {
   it('names it in the coverage register, with its money', async () => {
     const w = await mountPage(payload())
@@ -304,8 +254,6 @@ describe('/projects/{code} — the remainder leaves the model legend (T13)', () 
       .find('[data-testid="stacked-bars"]')
       .findAll('span.inline-flex')
       .map((n) => n.text())
-    // Two keys are stacked; exactly ONE of them is a model, so exactly one
-    // legend entry — and it is not the remainder.
     expect(legend).toHaveLength(1)
     expect(legend[0]).not.toContain('day-grain')
   })

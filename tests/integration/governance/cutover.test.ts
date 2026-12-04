@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Governance cutover — the preflight/activate/rollback state machine (design
- * §8.1/§8.4, ADR-0011 D1/D2/D11). Real h3 handlers against a real
- * testcontainers Postgres (per AGENTS.md: never mock Drizzle).
- *
- * Covers the tests named in design §9:
- *   - mixed-enterprise abort
- *   - both sides explicit
- *   - exact before/after equivalence
- *   - activation gate
- *   - post-activation heuristic ignored
- *   - rollback allowed before / blocked after a closed period under the new regime
- *   - RBAC + CSRF + audit for every write
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -57,10 +43,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-// Fully reset every governance-relevant table between tests — each test builds
-// its own provider registry + cutover state from a clean slate. audit_event is
-// APPEND-ONLY (trigger-enforced) and deliberately NOT reset here — auditCount()
-// takes a `since` timestamp instead.
 beforeEach(async () => {
   await t.client`DELETE FROM reporting_snapshot`
   await t.client`UPDATE governance_cutover_state SET status = 'not_started', preflight_snapshot = NULL, preflight_verified_at = NULL, preflight_verified_by = NULL, activated_at = NULL, activated_by = NULL, rolled_back_at = NULL, rolled_back_by = NULL WHERE id = 1`
@@ -174,11 +156,10 @@ describe('preflight — mixed enterprise abort', () => {
       data: { code: 'mixed-enterprise' },
     })
 
-    // Nothing written: state stays not_started, billing stays at the schema default.
     const status = (await statusGet(ev({ method: 'GET', session: finops() }))) as { status: string }
     expect(status.status).toBe('not_started')
     const orgRows = await t.client<{ billing: string }[]>`SELECT billing FROM provider_org WHERE provider = 'github'`
-    expect(orgRows.every((r) => r.billing === 'tracked')).toBe(true) // untouched schema default
+    expect(orgRows.every((r) => r.billing === 'tracked')).toBe(true)
   })
 })
 
@@ -187,7 +168,7 @@ describe('preflight — both sides explicit + exact equivalence', () => {
     const since = new Date()
     const { enterpriseId } = await seedGithubEnterprise({
       externalId: 'uniform-ent',
-      orgs: [{ externalOrgId: 'uniform-demo' }, { externalOrgId: 'uniform-demo-2' }], // both match the demo heuristic -> uniform exempt
+      orgs: [{ externalOrgId: 'uniform-demo' }, { externalOrgId: 'uniform-demo-2' }],
     })
     const [anthOrg] = await t.db
       .insert(schema.providerOrg)
@@ -199,13 +180,13 @@ describe('preflight — both sides explicit + exact equivalence', () => {
       unitsVerified: number
     }
     expect(result.status).toBe('preflight_verified')
-    expect(result.unitsVerified).toBeGreaterThanOrEqual(2) // the enterprise + the anthropic org
+    expect(result.unitsVerified).toBeGreaterThanOrEqual(2)
 
     const [entRow] = await t.client<{ billing: string }[]>`SELECT billing FROM provider_enterprise WHERE id = ${enterpriseId}::uuid`
-    expect(entRow!.billing).toBe('tracked') // both orgs were '-demo' -> exempt -> tracked, WRITTEN explicitly
+    expect(entRow!.billing).toBe('tracked')
 
     const [anthRow] = await t.client<{ billing: string }[]>`SELECT billing FROM provider_org WHERE id = ${anthOrg!.id}::uuid`
-    expect(anthRow!.billing).toBe('billed') // Anthropic never had a heuristic -> always billed, WRITTEN explicitly
+    expect(anthRow!.billing).toBe('billed')
 
     expect(await auditCount('governance-cutover-preflight-verified', since)).toBe(1)
   })
@@ -216,7 +197,7 @@ describe('preflight — both sides explicit + exact equivalence', () => {
     await preflightPost(ev({ method: 'POST', session: finops(), body: {} }))
     const second = (await preflightPost(ev({ method: 'POST', session: finops(), body: {} }))) as { status: string }
     expect(second.status).toBe('preflight_verified')
-    expect(await auditCount('governance-cutover-preflight-verified', since)).toBe(2) // re-run audits again, but state is stable
+    expect(await auditCount('governance-cutover-preflight-verified', since)).toBe(2)
   })
 })
 
@@ -248,23 +229,17 @@ describe('activation gate', () => {
 
 describe('post-activation: name/env heuristic is ignored everywhere', () => {
   it('an org named "*-demo" under a BILLED enterprise is chargeable once activated, even with the heuristic still matching', async () => {
-    // Regression guard for the exact failure the cutover exists to prevent:
-    // pre-activation this org would read exempt (name heuristic); post-activation
-    // it must read whatever the ENTERPRISE's billing says, full stop.
     const { enterpriseId } = await seedGithubEnterprise({ externalId: 'ignore-ent', orgs: [{ externalOrgId: 'ignore-demo' }] })
     await preflightPost(ev({ method: 'POST', session: finops(), body: {} }))
     await activatePost(ev({ method: 'POST', session: finops(), body: {} }))
 
-    // A GENUINE post-activation governance decision (not a preflight/activate
-    // drift): an operator explicitly flips this demo-named enterprise to
-    // billed via the normal governance data path, same as PATCH .../enterprises/{id}.
     await t.client`UPDATE provider_enterprise SET billing = 'billed' WHERE id = ${enterpriseId}::uuid`
 
     const { resolveGithubVerdict, loadGovernanceResolutionContext } = await import('../../../server/governance/verdict')
     const ctx = await loadGovernanceResolutionContext(t.db)
     expect(ctx.activated).toBe(true)
     const verdict = resolveGithubVerdict(ctx, { providerEnterpriseId: enterpriseId, enterpriseSlug: 'ignore-ent', licenseOrg: 'ignore-demo' })
-    expect(verdict.exempt).toBe(false) // heuristic would have said true; governance data wins
+    expect(verdict.exempt).toBe(false)
     expect(verdict.source).toBe('governance:billed')
   })
 })
@@ -272,7 +247,6 @@ describe('post-activation: name/env heuristic is ignored everywhere', () => {
 describe('DB constraint — provider_org.billing is locked for GitHub once activated (defence in depth)', () => {
   it('a raw SQL UPDATE bypassing the app layer is rejected by the trigger once activated', async () => {
     const { orgIds } = await seedGithubEnterprise({ externalId: 'trig-ent', orgs: [{ externalOrgId: 'trig-org' }] })
-    // Before activation, a direct billing write is unrestricted (the rollback seam).
     await expect(t.client`UPDATE provider_org SET billing = 'billed' WHERE id = ${orgIds[0]}::uuid`).resolves.toBeDefined()
 
     await preflightPost(ev({ method: 'POST', session: finops(), body: {} }))
@@ -282,15 +256,11 @@ describe('DB constraint — provider_org.billing is locked for GitHub once activ
       t.client`UPDATE provider_org SET billing = 'tracked' WHERE id = ${orgIds[0]}::uuid`,
     ).rejects.toThrow(/not writable/i)
 
-    // A no-op write (same value) is NOT a "change" and must still be allowed —
-    // the trigger only blocks an actual value change.
     const [cur] = await t.client<{ billing: string }[]>`SELECT billing FROM provider_org WHERE id = ${orgIds[0]}::uuid`
     await expect(
       t.client`UPDATE provider_org SET billing = ${cur!.billing} WHERE id = ${orgIds[0]}::uuid`,
     ).resolves.toBeDefined()
 
-    // Anthropic orgs are NEVER locked by this trigger (D11: the org remains
-    // its own billing unit for that provider).
     const [anthOrg] = await t.db
       .insert(schema.providerOrg)
       .values({ provider: 'anthropic', externalOrgId: 'trig-anth-org', displayName: 'X', reconciliationMode: 'reconciled' })
@@ -326,19 +296,6 @@ describe('rollback — allowed before, blocked after a closed period under the n
       rollbackPost(ev({ method: 'POST', session: finops(), body: { reason: 'too late' } })),
     ).rejects.toMatchObject({ statusCode: 409, data: { code: 'closed-period-since-activation' } })
   })
-
-  /*
-   * TWO TESTS DELETED HERE, not ported: "reopening a period closed after
-   * activation does not make rollback safe again" and "restating a period after
-   * activation blocks rollback even when its original close predates
-   * activation".
-   *
-   * Both described states that no longer exist. Recording a month captures what
-   * it read and locks nothing, so there is nothing to reopen and nothing to
-   * restate. What survives is the property above: a month RECORDED under the
-   * activated regime means someone has read figures produced by it, and a
-   * rollback would change what those figures mean.
-   */
 
 })
 

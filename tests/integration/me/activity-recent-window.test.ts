@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * #593: the Activity list reads a recent window first. The window is an
- * optimisation that must never change an answer, so every case here walks the
- * pages twice, once with the request clock on the data (the window applies) and
- * once with no day on the clock (the read skips the window on every page, cursor
- * or not), and asserts the two walks are row-identical.
- *
- * The third fixture also pins the phase-2 and model-mix change: a page WITH a
- * legacy (instance-keyed) conversation still gets it, whole.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -22,7 +12,6 @@ import type { SQL } from 'drizzle-orm'
 import { ActivityFilterQuery, type ActivityListResponse, type ActivityRow } from '../../../shared/schemas/activity'
 
 const TODAY = '2026-09-30'
-/** No day on the clock: the module then reads the whole history. */
 const NO_WINDOW = undefined
 const NOON = Date.parse(`${TODAY}T12:00:00.000Z`)
 const daysAgo = (d: number) => new Date(NOON - d * 86_400_000)
@@ -50,7 +39,6 @@ function ev(teammateId: string, query: string, today: string | undefined) {
   const e = {
     method: 'GET',
     path: url,
-    // The request clock, pinned: the route reads only `today` from it.
     context: { params: {}, serverClock: { now: `${TODAY}T12:00:00.000Z`, today } },
     node: {
       req: { method: 'GET', url, socket: { remoteAddress: '127.0.0.1' }, get headers() { return { ...headers } } },
@@ -142,8 +130,6 @@ beforeAll(async () => {
   const [card] = await t.db.select({ id: schema.rateCard.id, version: schema.rateCard.version }).from(schema.rateCard).limit(1)
   rc = card!
 
-  // #611: a full page inside the first, 3-day window, one conversation
-  // straddling its edge (a row 10 days back), and older ones below.
   const tight = await person('tight')
   const tightRows = [
     ...Array.from({ length: 30 }, (_, i) => rec(tight, `tight-${i}`, daysAgo(0.05 * i))),
@@ -152,8 +138,6 @@ beforeAll(async () => {
     ...Array.from({ length: 5 }, (_, i) => rec(tight, `tight-old-${i}`, daysAgo(20 + i))),
   ]
 
-  // A full page inside 14 days but not inside 3, one conversation straddling the window's edge
-  // (a row 60 days back that the window leaves out), and older ones below.
   const full = await person('full')
   const fullRows = [
     ...Array.from({ length: 30 }, (_, i) => rec(full, `full-${i}`, daysAgo((i % 10) + 0.1 * i))),
@@ -162,15 +146,12 @@ beforeAll(async () => {
     ...Array.from({ length: 5 }, (_, i) => rec(full, `full-old-${i}`, daysAgo(100 + i))),
   ]
 
-  // Too few in 14 days; the 56-day widening fills the page.
   const widen = await person('widen')
   const widenRows = [
     ...Array.from({ length: 3 }, (_, i) => rec(widen, `wide-new-${i}`, daysAgo(2 + i))),
     ...Array.from({ length: 30 }, (_, i) => rec(widen, `wide-${i}`, daysAgo(15 + i))),
   ]
 
-  // Too few inside 56 days: the page needs the whole history. A legacy
-  // conversation sits among the old ones.
   const fallback = await person('fallback')
   const fallbackRows = [
     rec(fallback, 'fall-new', daysAgo(3)),
@@ -179,7 +160,6 @@ beforeAll(async () => {
     rec(fallback, null, daysAgo(95)),
   ]
 
-  // A legacy conversation (no claude_session_id) on the first page, two models.
   const legacy = await person('legacy')
   const legacyRows = [
     rec(legacy, null, daysAgo(2), { model: 'claude-opus-4-1', cost: '3.000000' }),
@@ -205,8 +185,6 @@ describe('Activity recent window (#593)', () => {
   })
 
   it('a busy teammate\'s first page ranks inside the 3-day window, in one read (#611)', async () => {
-    // Equality alone would pass with any window or none, so this records the
-    // ranking statements the page actually runs and their window bound.
     const dialect = new PgDialect()
     const ranks: unknown[][] = []
     await t.db.transaction(async (tx) => {

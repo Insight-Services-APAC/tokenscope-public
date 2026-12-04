@@ -1,45 +1,11 @@
-/*
- * otel-headers-helper.sh — ride out a TokenScope outage on the cached Azure
- * bearer (#409).
- *
- * Claude Code discards the helper's headers the moment the helper fails, and
- * exports nothing until it succeeds again (docs: "exports fail … until the
- * helper works again"). Before this change the helper called /bearer on every
- * run with nothing to fall back on, so one failed call — a TokenScope deploy —
- * cost up to 29 minutes of telemetry although the Azure token handed out a
- * few minutes earlier was typically still valid.
- *
- * Rule (owner ruling, #409): /bearer or the token endpoint UNREACHABLE
- * (network, timeout, 5xx, 429) → hand back the last Azure bearer, unconditionally,
- * and let Azure judge it; an auth VERDICT (401/403 from /bearer, invalid_grant
- * from the token endpoint, any other 4xx) → stop AND drop the cache, and a
- * verdict seen earlier in the same run disables the fallback for the rest of it.
- * The expiry returned by /bearer is stored for diagnostics: a known-expired
- * cache is still handed back, but the failure sentinel is written so the
- * health readers go red instead of green.
- *
- * Which of these fail with the fix reverted: every cache write, every
- * "hands back the cached bearer" case, the degraded-marker handling, and the
- * verdict cases that assert the cache is DELETED (the old helper never deletes a
- * file it does not know about). The pure boundary cases ("different endpoint",
- * "nothing cached") pass before and after; they are here so the fallback can
- * never widen into "always use the cache".
- *
- * Stub `curl` on PATH (no live network): honours `-D <file>` so the expiry
- * header can be served, exits 7 like real curl on a connection failure, and
- * can sequence /bearer responses per call via STUB_BEARER_SEQ.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-// Windows (#430): skipped on win32 because this file drives the POSIX .sh helper, which Windows does not run; the PowerShell twin is covered by otel-helper-conformance, claude-redeem-ps1 and status-ps1.
 const POSIX_ONLY = process.platform === 'win32'
 
-// OTEL_HELPER_PATH lets a mutation run point this suite at another copy of the
-// helper (e.g. `git show main:…`) without touching the working tree.
 const HELPER = process.env.OTEL_HELPER_PATH ?? resolve(__dirname, '../../../plugin/scripts/otel-headers-helper.sh')
 const BEARER_EP = 'https://stub.local/api/v1/instances/x/bearer'
 
@@ -124,7 +90,6 @@ function seedAzureCache(opts: { endpoint?: string; expiresAt?: number; dir?: str
     }),
   )
 }
-/** A valid OAuth access cache, so /bearer is reached without a refresh. */
 function seedAccessCache(dir = stateDir) {
   writeFileSync(
     join(dir, 'oauth-access.claude-code.json'),
@@ -140,8 +105,6 @@ beforeEach(() => {
   mkdirSync(stateDir, { recursive: true })
   writeFileSync(join(stubDir, 'curl'), STUB)
   chmodSync(join(stubDir, 'curl'), 0o755)
-  // Pin the passwd lookup to a temp home with no ~/.claude/settings.json, so the
-  // fixture never resolves the developer's real enrolment (same as the retry test).
   const passwdHome = join(tmp, 'passwd-home')
   mkdirSync(passwdHome, { recursive: true })
   writeFileSync(join(stubDir, 'id'), `#!/bin/sh\nprintf 'tsprobe\\n'\n`)
@@ -192,7 +155,7 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
   it('hands back the cached bearer when /bearer is unreachable — degraded, NOT failed', () => {
     seedAccessCache()
     seedAzureCache()
-    writeFileSync(sentinelPath(), '{"ts":"x","http_status":0,"message":"stale"}') // must be cleared
+    writeFileSync(sentinelPath(), '{"ts":"x","http_status":0,"message":"stale"}')
     const r = runHelper({ STUB_BEARER_MODE: 'down' })
     expect(r.status).toBe(0)
     expect(JSON.parse(r.stdout)).toEqual({ Authorization: 'Bearer cached-bearer' })
@@ -200,7 +163,7 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
     const d = readJson(degradedPath())
     expect(d.reason).toMatch(/could not reach/)
     expect(d.expires_at).toBe(9999999999)
-    expect(existsSync(sentinelPath())).toBe(false) // emission is continuing
+    expect(existsSync(sentinelPath())).toBe(false)
   })
 
   it.each(['s503', 's408', 's429'])('hands back the cached bearer on %s from /bearer', (mode) => {
@@ -215,7 +178,7 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
   it.each(['down', 's429', 's503'])(
     'hands back the cached bearer when the OAuth token endpoint is %s (refresh needed, TokenScope down)',
     (mode) => {
-      seedAzureCache() // no access cache → a refresh is attempted first
+      seedAzureCache()
       const r = runHelper({ STUB_TOKEN_MODE: mode })
       expect(r.status).toBe(0)
       expect(JSON.parse(r.stdout)).toEqual({ Authorization: 'Bearer cached-bearer' })
@@ -237,7 +200,7 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
 
   it('token material never reaches stderr, the degraded marker or the sentinel on the cache path', () => {
     seedAccessCache()
-    seedAzureCache({ expiresAt: 1000000000 }) // expired → both files are written
+    seedAzureCache({ expiresAt: 1000000000 })
     const r = runHelper({ STUB_BEARER_MODE: 'down' })
     expect(r.status).toBe(0)
     for (const text of [r.stderr, readText(degradedPath()), readText(sentinelPath())]) {
@@ -272,8 +235,6 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
   })
 
   it('401 on the cached OAuth token, then the token endpoint goes DOWN: still a verdict, no cache fallback', () => {
-    // Self-heal path: cached access token refused → drop it → refresh → the
-    // refresh hits a deploy. The earlier 401 outranks the later transient.
     seedAccessCache()
     seedAzureCache()
     const r = runHelper({ STUB_BEARER_SEQ: 's401', STUB_TOKEN_MODE: 'down' })
@@ -335,9 +296,6 @@ describe.skipIf(POSIX_ONLY)('otel-headers-helper — cached Azure bearer (#409):
   })
 
   it('the sentinel written for an unreachable endpoint is valid JSON (curl reports 000)', () => {
-    // `"http_status":000` is not JSON: every reader JSON.parses the sentinel,
-    // got null, and read "no sentinel" — so the status line showed healthy
-    // while emission was failing. Both the /bearer and the token-endpoint path.
     seedAccessCache()
     runHelper({ STUB_BEARER_MODE: 'down' })
     expect(readJson(sentinelPath()).http_status).toBe(0)

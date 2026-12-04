@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * reports/forecast — run-rate anchoring truth table (build-design §5 / §7(5)):
- *   - data through day 10 + now = day 20 → the factor uses 10 (asOf), NOT 20 (now)
- *   - Copilot seat + overage sources excluded from the metered operand
- *   - a closed (or future) month → null forecast
- *   - the Copilot overage projection is estimate-class only
- */
 import { describe, it, expect } from 'vitest'
 import {
   forecastForMonth,
@@ -42,12 +35,12 @@ describe('forecastForMonth anchoring', () => {
       meteredMtdUsd: 100,
     })
     expect(f).not.toBeNull()
-    expect(f!.daysElapsed).toBe(10) // asOf's day, never now's 20
-    expect(f!.dayOfMonth).toBe(20) // the clock's day, never asOf's 10
+    expect(f!.daysElapsed).toBe(10)
+    expect(f!.dayOfMonth).toBe(20)
     expect(f!.daysInMonth).toBe(30)
-    expect(f!.factor).toBe(3) // 30 / 10
-    expect(f!.meteredProjectedUsd).toBe(300) // 100 × 3
-    expect(f!.projectedUsd).toBe(300) // no Copilot → scope total = metered projection
+    expect(f!.factor).toBe(3)
+    expect(f!.meteredProjectedUsd).toBe(300)
+    expect(f!.projectedUsd).toBe(300)
     expect(f!.asOfDate).toBe('2026-06-10')
   })
 
@@ -79,13 +72,7 @@ describe('forecastForMonth anchoring', () => {
       meteredMtdUsd: 0,
     })
     expect(f).not.toBeNull()
-    expect(f!.daysElapsed).toBe(1) // anchored on month start, floored at 1
-    /*
-     * …and the CAPTION's day is the CLOCK's, not that fallback. One field used
-     * to serve both, so here a scope with no data yet said "day 1 of 30" when
-     * it was the 3rd. Harmless for the projection (MTD is 0, so the factor
-     * cannot matter); a false statement in the hero.
-     */
+    expect(f!.daysElapsed).toBe(1)
     expect(f!.dayOfMonth).toBe(3)
     expect(f!.projectedUsd).toBe(0)
     expect(f!.asOfDate).toBeNull()
@@ -100,10 +87,9 @@ describe('forecastForMonth anchoring', () => {
       copilot: { seatFinalUsd: 39, creditsMtdUsd: 50, poolUsd: 100 },
     })
     expect(f).not.toBeNull()
-    expect(f!.copilot!.projectedCreditsUsd).toBe(150) // 50 × 3
-    expect(f!.copilot!.projectedOverageUsd).toBe(50) // max(0, 150 − 100)
-    expect(f!.copilot!.spendClass).toBe('estimated') // never a charge
-    // 300 metered + 39 seat-final + 50 overage projection
+    expect(f!.copilot!.projectedCreditsUsd).toBe(150)
+    expect(f!.copilot!.projectedOverageUsd).toBe(50)
+    expect(f!.copilot!.spendClass).toBe('estimated')
     expect(f!.projectedUsd).toBe(389)
   })
 })
@@ -111,7 +97,7 @@ describe('forecastForMonth anchoring', () => {
 describe('projectCopilotOverage (estimate-class pool math)', () => {
   it('is max(0, projected − pool) when the pool is positive', () => {
     expect(projectCopilotOverage(150, 100)).toBe(50)
-    expect(projectCopilotOverage(80, 100)).toBe(0) // within pool → no overage
+    expect(projectCopilotOverage(80, 100)).toBe(0)
   })
   it('is 0 when the pool is not positive (overage disabled — skip pool ≤ 0)', () => {
     expect(projectCopilotOverage(150, 0)).toBe(0)

@@ -1,11 +1,7 @@
 // @vitest-environment node
-/*
- * resilientFetch — the shared outbound-HTTP chokepoint (ING-7 / SYS-4,
- * robustness review 2026-06-09). Real local HTTP server, no fetch mocking.
- */
 import { createServer, type Server } from 'node:http'
 import { describe, it, expect, afterEach } from 'vitest'
-import { resilientFetch, parseRetryAfterMs } from '../../../server/utils/resilient-fetch'
+import { resilientFetch, parseRetryAfterMs, responseUnderDeadline, wasCutByDeadline } from '../../../server/utils/resilient-fetch'
 
 let server: Server | null = null
 
@@ -62,7 +58,7 @@ describe('resilientFetch', () => {
     })
     const res = await resilientFetch(url, {}, { retries: 2, backoffMs: 1 })
     expect(res.status).toBe(503)
-    expect(hits).toBe(3) // 1 + 2 retries, then the caller owns the !ok path
+    expect(hits).toBe(3)
   })
 
   it('does NOT retry a non-429 4xx (the request itself is wrong)', async () => {
@@ -133,7 +129,7 @@ describe('resilientFetch deadline', () => {
   it('clips the per-attempt timeout to the time left, and starts no retry after it', async () => {
     let hits = 0
     const url = await serve((_req, _res) => {
-      hits += 1 // never respond
+      hits += 1
     })
     const started = Date.now()
     await expect(
@@ -142,6 +138,37 @@ describe('resilientFetch deadline', () => {
     expect(Date.now() - started).toBeLessThan(2_000)
     expect(hits).toBe(1)
   }, 15_000)
+})
+
+describe('resilientFetch: which failures the deadline caused (issue 705)', () => {
+  it('an attempt shrunk to the time left that times out is the deadline\'s doing', async () => {
+    const url = await serve(() => {})
+    const err = await resilientFetch(url, {}, { timeoutMs: 10_000, retries: 0, deadline: Date.now() + 200 }).catch((e: unknown) => e)
+    expect((err as Error).name).toBe('TimeoutError')
+    expect(wasCutByDeadline(err)).toBe(true)
+  }, 15_000)
+
+  it('an attempt that ran its full timeout is not, however little time its retries left', async () => {
+    const url = await serve(() => {})
+    const err = await resilientFetch(url, {}, { timeoutMs: 150, retries: 2, backoffMs: 60, deadline: Date.now() + 420 }).catch(
+      (e: unknown) => e,
+    )
+    expect((err as Error).name).toBe('TimeoutError')
+    expect(wasCutByDeadline(err)).toBe(false)
+  }, 15_000)
+
+  it('a response says whether its body reads under a timeout shrunk to the time left', async () => {
+    const url = await serve((_req, res) => res.end('ok'))
+    expect(responseUnderDeadline(await resilientFetch(url, {}, { timeoutMs: 10_000, deadline: Date.now() + 2_000 }))).toBe(true)
+    expect(responseUnderDeadline(await resilientFetch(url, {}, { timeoutMs: 1_000, deadline: Date.now() + 60_000 }))).toBe(false)
+    expect(responseUnderDeadline(await resilientFetch(url))).toBe(false)
+  })
+
+  it('no attempt at all is the deadline\'s doing', async () => {
+    const url = await serve((_req, res) => res.end())
+    const err = await resilientFetch(url, {}, { deadline: Date.now() - 1 }).catch((e: unknown) => e)
+    expect(wasCutByDeadline(err)).toBe(true)
+  })
 })
 
 describe('resilientFetch caller signal', () => {
@@ -162,7 +189,7 @@ describe('resilientFetch caller signal', () => {
   })
 
   it('aborting cancels the request in flight', async () => {
-    const url = await serve(() => undefined) // never answers
+    const url = await serve(() => undefined)
     const c = new AbortController()
     const call = resilientFetch(url, {}, { retries: 2, timeoutMs: 30_000, signal: c.signal })
     setTimeout(() => c.abort(new DOMException('budget', 'TimeoutError')), 100)

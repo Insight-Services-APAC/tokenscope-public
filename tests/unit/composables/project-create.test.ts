@@ -1,7 +1,3 @@
-/*
- * useProjectCreate — one atomic call per submit, routed by who is creating:
- * admins to /admin/projects, PMO-list holders to /projects.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { afterCreatePath, useProjectCreate } from '../../../app/composables/useProjectCreate'
 

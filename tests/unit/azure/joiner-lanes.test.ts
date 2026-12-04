@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * runReadJoiner — lanes, the deadline and the run result
- * (docs/design/scaling-to-1000-users.md, Phase 1 item 2).
- *
- * The joiner reads a tick's devices in JOINER_CONCURRENCY lanes, grouped by
- * teammate because span keys omit the device, and starts no device after
- * JOINER_DEADLINE_MS. The DB is faked by SQL text (the selection, the watermark
- * reads and the rotation stamp are what these tests look at); the reader is a
- * stub that records what was in flight. The SQL behaviour itself (rotation,
- * stamp contents, the watermark bound) is pinned against real Postgres in
- * tests/integration/azure/joiner-rotation.test.ts.
- */
 import { describe, it, expect } from 'vitest'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import type { SQL } from 'drizzle-orm'
@@ -33,7 +21,6 @@ interface Device {
 
 const id = (n: number) => `9a1e0000-0000-4000-8000-${n.toString().padStart(12, '0')}`
 
-/** n devices for each teammate in `perTeammate`, ids in teammate-major order. */
 function fleet(perTeammate: number[]): Device[] {
   const out: Device[] = []
   let n = 1
@@ -57,11 +44,6 @@ function sessionRow(d: Device) {
   }
 }
 
-/**
- * Fake db: answers the selection with `rows` (in the order given, which tests
- * use to prove the joiner restores the caller's order), records every executed
- * statement, and can be told to fail the rotation stamp.
- */
 function fakeDb(rows: Device[], opts: { failStamp?: boolean } = {}) {
   const statements: { sql: string; params: unknown[] }[] = []
   const execute = async (q: SQL) => {
@@ -74,12 +56,10 @@ function fakeDb(rows: Device[], opts: { failStamp?: boolean } = {}) {
     if (/FROM instance_attestation/.test(sql) && /read_age_s/.test(sql)) return rows.map(sessionRow)
     return []
   }
-  // The stale-dismissal sweep runs in a transaction; it is not under test here.
   const transaction = async (cb: (tx: { execute: typeof execute }) => Promise<unknown>) => cb({ execute })
   return { db: { execute, transaction } as never, statements }
 }
 
-/** Reader that holds each call open for a tick and records concurrency. */
 class InstrumentedReader implements TelemetryReader {
   readonly order: string[] = []
   inFlight = 0
@@ -120,13 +100,11 @@ const teammateMap = (devices: Device[]) => new Map(devices.map((d) => [d.instanc
 
 describe('runReadJoiner — lanes', () => {
   it(`never runs more than ${JOINER_CONCURRENCY} devices at once, nor two of one teammate`, async () => {
-    // 6 teammates, one with 4 devices: enough groups to fill every lane, and a
-    // teammate whose devices would overlap if grouping were lost.
     const devices = fleet([4, 1, 2, 1, 3, 1])
     const { db } = fakeDb(devices)
     const reader = new InstrumentedReader(teammateMap(devices))
     const res = await runReadJoiner(db, reader, { sessionIds: devices.map((d) => d.instance) })
-    expect(reader.maxInFlight).toBe(JOINER_CONCURRENCY) // really concurrent, and bounded
+    expect(reader.maxInFlight).toBe(JOINER_CONCURRENCY)
     expect(reader.maxPerTeammate).toBe(1)
     expect(res.devicesAttempted).toBe(devices.length)
     expect(res.deadlineHit).toBe(false)
@@ -144,8 +122,6 @@ describe('runReadJoiner — lanes', () => {
   })
 
   it("keeps the caller's order: a teammate group goes where its first device was selected", async () => {
-    // Selection order c1, a1, b1, a2 (a = one teammate). The DB returns rows in
-    // another order, as an IN (...) query may.
     const a = id(1001)
     const b = id(1002)
     const c = id(1003)
@@ -156,7 +132,6 @@ describe('runReadJoiner — lanes', () => {
     const { db } = fakeDb([a1, a2, b1, c1])
     const reader = new InstrumentedReader(teammateMap([a1, a2, b1, c1]))
     await runReadJoiner(db, reader, { sessionIds: [c1.instance, a1.instance, b1.instance, a2.instance] })
-    // Lanes start c's, a's and b's groups in that order; a2 follows a1 in a's lane.
     expect(reader.order.slice(0, 3)).toEqual([c1.instance, a1.instance, b1.instance])
     expect(reader.order.indexOf(a2.instance)).toBeGreaterThan(reader.order.indexOf(a1.instance))
   })
@@ -164,8 +139,6 @@ describe('runReadJoiner — lanes', () => {
 
 describe('runReadJoiner — the deadline', () => {
   it('starts no device after JOINER_DEADLINE_MS, checked before every device, not only every group', async () => {
-    // One teammate, ten devices: a single group, so a per-group check would run
-    // all ten. Each read takes 30 s of the injected clock.
     const devices = fleet([10])
     let nowMs = 1_000_000
     const { db } = fakeDb(devices)
@@ -174,7 +147,6 @@ describe('runReadJoiner — the deadline', () => {
       sessionIds: devices.map((d) => d.instance),
       clock: () => nowMs,
     })
-    // Started at +0, +30 s, +60 s; the fourth would start at +90 s > 80 s.
     expect(reader.order).toHaveLength(3)
     expect(res.devicesAttempted).toBe(3)
     expect(res.devicesSelected).toBe(10)
@@ -189,12 +161,11 @@ describe('runReadJoiner — the deadline', () => {
     const { db } = fakeDb(devices)
     const reader = new InstrumentedReader(teammateMap(devices), { onCall: () => (nowMs += 30_000) })
     const res = await runReadJoiner(db, reader, { sessionIds: devices.map((d) => d.instance), clock: () => nowMs })
-    expect(reader.order).toHaveLength(3) // +0, +30, +60; nothing at +90
+    expect(reader.order).toHaveLength(3)
     expect(res.deadlineHit).toBe(true)
   })
 
   it("measures the deadline from the caller's tick start, not from its own", async () => {
-    // The registry spent 75 s (coverage probe, selection) before calling in.
     const devices = fleet([1, 1, 1])
     let nowMs = 1_075_000
     const { db } = fakeDb(devices)
@@ -204,7 +175,6 @@ describe('runReadJoiner — the deadline', () => {
       clock: () => nowMs,
       startedAtMs: 1_000_000,
     })
-    // +75 s from the tick start: one device; the next would start at +85 s.
     expect(res.devicesAttempted).toBe(1)
     expect(res.deadlineHit).toBe(true)
   })
@@ -312,10 +282,6 @@ describe('runReadJoiner — oldestReadAgeMinutes', () => {
 
 describe('runReadJoiner — provisional devices are not starved by the deadline', () => {
   it(`gives every ${JOINER_PROVISIONAL_EVERY}th group to a provisional teammate while any remain`, async () => {
-    // 40 confirmed teammates then 3 provisional, in selection order (confirmed
-    // first, as selectJoinableInstances returns them). Each read costs 3 s of
-    // the clock across three lanes: about 27 devices start before 80 s, so in
-    // selection order no provisional device would ever be reached.
     const confirmed = fleet(new Array(40).fill(1))
     const provisional = [41, 42, 43].map((n) => ({ instance: id(n), teammate: id(2000 + n), provisional: true }))
     const devices = [...confirmed, ...provisional]
@@ -329,7 +295,6 @@ describe('runReadJoiner — provisional devices are not starved by the deadline'
     const provisionalIds = new Set(provisional.map((d) => d.instance))
     const startedProvisional = reader.order.filter((i) => provisionalIds.has(i))
     expect(startedProvisional.length).toBeGreaterThan(0)
-    // Exactly at the 10th, 20th, ... take.
     expect(reader.order[JOINER_PROVISIONAL_EVERY - 1]).toBe(provisional[0]!.instance)
     expect(reader.order[2 * JOINER_PROVISIONAL_EVERY - 1]).toBe(provisional[1]!.instance)
   })
@@ -361,7 +326,7 @@ describe('runReadJoiner — the watermark bound follows the reader', () => {
     })
     await runReadJoiner(db, reader, { sessionIds: devices.map((d) => d.instance) })
     const wm = watermarkSql(statements)
-    expect(wm).toHaveLength(2) // attribution_record and usage_signal_record
+    expect(wm).toHaveLength(2)
     for (const s of wm) {
       expect(s.sql).toMatch(/ts_event >= now\(\) - make_interval\(days => \$\d+::int\)/)
       expect(s.params).toContain(30)

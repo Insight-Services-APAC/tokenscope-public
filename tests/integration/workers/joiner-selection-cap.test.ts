@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * recordJoinerSelectionCap — the reader-side signal for a TRUNCATED joinable-
- * instance selection.
- *
- * The cap has always been detected and threaded into worker_run.result, and
- * nothing ever read it (five write sites, no reader), so a fleet that outgrew
- * NUXT_JOINER_INSTANCE_CAP looked exactly like a healthy one: the surplus simply
- * stopped attributing. The platform admits 50,000 live emit devices while the
- * selection scans 500 per tick, so organic growth reaches this on its own.
- *
- * Real DB via testcontainers/TEST_PG_URL (AGENTS.md: never mock Drizzle). Pins
- * the three properties the 5-minute cadence makes load-bearing:
- *   - a capped run raises ONE admin-routed item;
- *   - a second capped run does NOT duplicate it (idempotent per episode);
- *   - an uncapped run raises nothing AND auto-resolves the open one.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -23,6 +7,8 @@ import {
   JOINER_SELECTION_CAP,
 } from '../../../server/workers/azure-monitor-reader'
 import * as schema from '../../../drizzle/schema'
+import { alertKind, countsForViewer } from '../../../server/alerts'
+import { withRlsContext, type RlsContext } from '../../../server/db/rls'
 
 let t: TestDb
 let adminId: string
@@ -46,8 +32,6 @@ beforeAll(async () => {
     })
     .returning()
   const buId = bu!.id
-  // The signal is admin-routed (resolveAdmins(null) → cross-region roles only),
-  // so a platform-admin is the recipient and a plain developer must NOT be.
   const [admin] = await t.db
     .insert(schema.teammate)
     .values({
@@ -78,72 +62,64 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-async function items(): Promise<
-  { id: string; recipient: string; severity: string; kind: string | null; state: string; body: Record<string, unknown> }[]
+async function episodes(): Promise<
+  { subjectKey: string; cleared: boolean; facts: Record<string, unknown> }[]
 > {
-  const rows = await t.client<
-    {
-      id: string
-      recipient: string
-      severity: string
-      kind: string | null
-      state: string
-      body: Record<string, unknown>
-    }[]
-  >`
-    SELECT id::text AS id, recipient_teammate_id::text AS recipient, severity,
-           related_entity_kind AS kind, ack_state AS state, body::jsonb AS body
-      FROM inbox_item WHERE category = ${JOINER_SELECTION_CAP} ORDER BY created_at`
-  return rows
+  const rows = await t.client<{ subject_key: string; cleared: boolean; facts: Record<string, unknown> }[]>`
+    SELECT subject_key, cleared_at IS NOT NULL AS cleared, facts
+      FROM alert_condition WHERE kind = ${JOINER_SELECTION_CAP} ORDER BY opened_at`
+  return rows.map((r) => ({ subjectKey: r.subject_key, cleared: r.cleared, facts: r.facts }))
 }
 
-const open = async () => (await items()).filter((r) => ['unread', 'read', 'acknowledged'].includes(r.state))
+const open = async () => (await episodes()).filter((r) => !r.cleared)
+
+async function countsFor(teammateId: string, role: RlsContext['userRole']) {
+  return withRlsContext(t.db, { userTeammateId: teammateId, userRole: role, userRegionId: '', userOrgPath: '' }, (tx) =>
+    countsForViewer(tx),
+  )
+}
 
 describe('recordJoinerSelectionCap', () => {
-  it('raises ONE admin item on a capped run, never duplicates it, and clears it when the selection fits', async () => {
-    await t.client`DELETE FROM inbox_item WHERE category = ${JOINER_SELECTION_CAP}`
+  it('opens ONE condition on a capped run, never duplicates it, and clears it when the selection fits', async () => {
+    await t.client`DELETE FROM alert_condition WHERE kind = ${JOINER_SELECTION_CAP}`
 
-    // 1. A capped run raises exactly one item, to the platform-admin only.
     const first = await recordJoinerSelectionCap(t.db, 500, { now: NOW })
     expect(first).toEqual({ raised: 1, skippedExisting: 0, autoResolved: 0 })
-    const raised = await items()
+    const raised = await episodes()
     expect(raised.length).toBe(1)
-    expect(raised[0]!.recipient).toBe(adminId)
-    expect(raised[0]!.recipient).not.toBe(devId)
-    // A capacity warning, not the outage — the starved device still pages
-    // urgently as attribution-gap. Severity comes from the dispatcher's default
-    // for the category, so this assertion is what pins that registration.
-    expect(raised[0]!.severity).toBe('attention')
-    expect(raised[0]!.kind).toBe('read-path')
-    expect(raised[0]!.body.cap).toBe(500)
-    expect(raised[0]!.body.worker).toBe('azure-monitor-read')
-    // The remedy has to name the knob that actually moves the cap.
-    expect(String(raised[0]!.body.hint)).toContain('NUXT_JOINER_INSTANCE_CAP')
+    expect((await countsFor(adminId, 'global-finops'))['admin-diagnostics']).toBe(1)
+    expect((await countsFor(devId, 'developer'))['admin-diagnostics']).toBeUndefined()
+    const [inbox] = await t.client<{ n: string }[]>`
+      SELECT COUNT(*)::text AS n FROM inbox_item WHERE category = ${JOINER_SELECTION_CAP}`
+    expect(Number(inbox!.n)).toBe(0)
+    expect(alertKind(JOINER_SELECTION_CAP).severity).toBe('attention')
+    expect(raised[0]!.subjectKey).toBe('read-path')
+    expect(raised[0]!.facts.cap).toBe(500)
+    expect(raised[0]!.facts.worker).toBe('azure-monitor-read')
+    expect(String(raised[0]!.facts.line)).toContain('capped at 500 devices')
+    expect(String(raised[0]!.facts.hint)).toContain('NUXT_JOINER_INSTANCE_CAP')
 
-    // 2. The next 5-minute tick is still capped: no duplicate, one open item.
     const second = await recordJoinerSelectionCap(t.db, 500, { now: NOW })
     expect(second).toEqual({ raised: 0, skippedExisting: 1, autoResolved: 0 })
-    expect((await items()).length).toBe(1)
+    expect((await episodes()).length).toBe(1)
 
-    // …and a LOWER cap mid-episode is still the same episode, not a second alert.
     const third = await recordJoinerSelectionCap(t.db, 200, { now: NOW })
     expect(third.raised).toBe(0)
     expect((await open()).length).toBe(1)
 
-    // 3. The fleet fits again → the open item auto-resolves.
     const recovered = await recordJoinerSelectionCap(t.db, null, { now: NOW })
     expect(recovered).toEqual({ raised: 0, skippedExisting: 0, autoResolved: 1 })
     expect((await open()).length).toBe(0)
-    expect((await items())[0]!.state).toBe('resolved')
+    expect((await episodes())[0]!.cleared).toBe(true)
+    expect((await countsFor(adminId, 'global-finops'))['admin-diagnostics']).toBeUndefined()
 
-    // 4. An uncapped run with nothing open is a clean no-op (no churn every tick).
     const quiet = await recordJoinerSelectionCap(t.db, null, { now: NOW })
     expect(quiet).toEqual({ raised: 0, skippedExisting: 0, autoResolved: 0 })
-    expect((await items()).length).toBe(1)
+    expect((await episodes()).length).toBe(1)
 
-    // 5. A RELAPSE after recovery opens a fresh episode rather than staying silent.
     const relapse = await recordJoinerSelectionCap(t.db, 500, { now: NOW })
     expect(relapse.raised).toBe(1)
     expect((await open()).length).toBe(1)
+    expect((await episodes()).length).toBe(2)
   })
 })

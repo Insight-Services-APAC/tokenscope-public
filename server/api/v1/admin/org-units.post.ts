@@ -1,16 +1,4 @@
-/*
- * POST /api/v1/admin/org-units — create a cost centre / org unit
- * (admin org-units tab, design-notes §Screen 5).
- *
- * A "cost centre" is just an org_unit with is_cost_owning_unit = true — the same
- * row shape, so this one endpoint mints both. Validation, the LTREE path and the
- * audit event live in server/db/org-unit-create.ts, shared with Org setup.
- *
- * Scope: admin / platform-admin only; a region admin is bound to their own
- * region (requireRegionScope), and a child unit's parent must live in the
- * same region.
- */
-import { defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { getHeader } from 'h3'
 import { readValidated } from '../../../utils/validated-body'
 import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../auth/rbac'
@@ -23,6 +11,8 @@ import {
   RESERVED_ORG_UNIT_CODE,
   createOrgUnit,
 } from '../../../db/org-unit-create'
+import { defineDecisionWritingHandler } from '../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../utils/client-address'
 
 const Body = z.object({
   region_id: z.string().uuid(),
@@ -33,14 +23,13 @@ const Body = z.object({
   is_cost_owning_unit: z.boolean().default(false),
 })
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  // The reserved code is refused before the region-scope check, as it always was.
   if (body.code !== RESERVED_ORG_UNIT_CODE) await requireRegionScope(event, body.region_id)
 
-  const ipAddress = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ipAddress = clientAddress(event) ?? null
   const userAgent = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

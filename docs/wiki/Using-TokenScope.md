@@ -40,6 +40,10 @@ The part of the organisation that usage is reported under. Each person is placed
 
 The answer to "what did I, my project or my Business Unit use, and on what?" Usage comes from your devices and from the provider's own figures. Budgets read Usage figures.
 
+### Totals as of
+
+A project's total on My projects, and in the against-budget column of My usage, counts everyone's usage on the project. Its finished days are added up every 15 minutes, so the line above the cards says when: "Totals as of" a time. Today's usage is always counted at once. A card or row marked Updating has a change still being worked in, such as a new assignment; one marked Behind has not been added up for over half an hour. Each project's own page shows its members' usage the moment it arrives.
+
 ### Chargeback
 
 The answer to "what does each Business Unit pay?" Chargeback figures come only from the provider's usage and billing data.
@@ -52,11 +56,55 @@ A figure that may still change. Chargeback figures read Estimated, then Settling
 
 An item you have decided to leave unallocated, so it stops asking for a decision. The usage stays in your unallocated total. You can restore it from the Dismissed list. If its cost later grows by more than $1, it comes back to your list of usage to tag.
 
+### Why is my number not the provider's?
+
+TokenScope shows two different things and keeps them apart. Usage is what your tools did, worked out from what your devices report and from the provider's per-day figures. Chargeback is what the provider bills, and it is what each Business Unit pays. Usage does not have to add up to a bill, and a bill does not have to add up to your usage.
+
+For example, your devices report $40 for a day and the provider's own figure for you that day is $52. Your Usage shows $52, with the extra $12 listed as a provider-recorded day for you to tag. The provider's invoice can still read another amount, because it covers every person and tool on the account and is issued on the provider's own timetable.
+
+### Estimated figures
+
+Some figures are worked out by TokenScope and not read from the provider. Your devices report how many tokens were used, and TokenScope prices them from the provider's published rates. Usage from Copilot, usage sent again later to fill a gap, and usage from a Claude organisation TokenScope does not check against the provider's figures are marked indicative for this reason.
+
+For example, a session of one million input tokens at a list rate of $3 per million reads $3.00. If your contract rate or a discount is different, the provider's figure for the same session will be different too.
+
+### Figures not settled yet
+
+A figure keeps changing for a while after its day ends. Devices send late, and each provider finishes its own figures on its own timetable: about 30 days after the day for Anthropic, and some time after the month ends for GitHub Copilot. A day that is still filling is drawn partial and left out of trends and averages, so it never looks like a dip.
+
+For example, on the 3rd of the month, last month's chargeback still reads Estimated. The same month read after the provider has settled can be higher or lower, and that later figure is the one to compare with the bill.
+
+### Days are UTC
+
+Every day in TokenScope runs from 00:00 to 24:00 UTC, because the providers report and bill in UTC days. A month and a budget period follow the same days. The time of a single event, such as when a session ran, shows in your own time; only the days are UTC.
+
+For example, work you finish at 9am on 1 December in Sydney (UTC+11) happened at 22:00 on 30 November UTC, so it counts on 30 November and in the November total.
+
 ## What happens when
 
 ### I go over a budget
 
-Nothing stops you or your tools. The project reads Over on My projects, and the people responsible for it, and those who used it, get inbox alerts as it nears and passes its budget.
+Nothing stops you or your tools. The project reads Over on My projects. Its managers and the owners of its Business Unit see it counted on My projects and on their Business Unit, as it nears and passes its budget; nobody gets an inbox item for it.
+
+### I see a suggested project on a row
+
+A row in your list of usage to tag can carry a suggestion: a project name with an Accept button. It appears only when at least 3 of your sessions on the same device were tagged in the last 30 days and at least 70% of them went to one project that you are a member of today. Provider-recorded days work the same way, using your own earlier tags for the same tool. A fixed rule decides this, not a model, and a project that has ended or that you have left is never suggested.
+
+Nothing is tagged until you click. Hover the suggestion to read why ("8 of your 9 sessions tagged in the last 30 days on this device went to this project"). Accept tags that one row. "Accept these" at the top tags the suggested rows listed (up to the 100 the list shows per kind) and nothing else, one project at a time, and tells you how many went to each project. A wrong tag is changed the way any tag is.
+
+### I tag a session from my AI tool
+
+Ask your AI tool to tag the session. If your tool supports forms (Claude Code
+does), TokenScope asks with a form: pick one of your own budgets, "Not on a
+project", or "Not listed: request a new budget", and an activity. If the session
+is already on a budget, it tells you how much would move from each place it sits
+now (spend on no project included) and where it goes, and moves nothing until you
+confirm. That holds for "Not on a project" too. A direct tag from the tool, where
+it names a budget, asks the same; naming no project directly (a null project) is
+taken as your explicit answer and is applied without a question. A new budget request goes to an
+admin as it would from the website. Tools without forms ask the same questions
+in the conversation. Ask "how do we attribute here?" to see your region's
+activity types and any guidance your admins have written.
 
 ### I dismiss an item
 
@@ -73,3 +121,227 @@ After a day with no recorded usage it reads Idle, and after 30 days it moves und
 ### I use a personal subscription
 
 Declare it on My account for the Claude tool you pay for yourself. The usage stays visible in your Usage figures and is not flagged for having no company bill behind it. Declaring does not by itself change Chargeback.
+
+## On the pages
+
+### The session drawer: "Against your typical session"
+
+Open a session and the drawer says how it compares with your typical session that month: your median and your 90th percentile (p90), and whether this one is above either. It appears once you have at least 5 sessions that month, and says so below that. When cache writes make up half or more of a Claude Code session's cost, it links to the cache time limit tip.
+
+### The project page
+
+The team table has a "vs last month" column (sortable). It compares the same number of settled days on both sides and leaves the day still filling out. One sentence names the largest mover when one member is more than half of a rise of 10% or more. Managers get "Ask them about it" on that row, which puts a notice in that person's inbox ("Something was sent to you"), at most once a day per person.
+
+Members of a running project see "Use in a repo", the steps that tag a repo to the project. "Request more budget" opens with the overshoot rounded up to the next $50 and a sentence with the figures, when the outlook forecasts one. A project with a Microsoft 365 Copilot month that has no monthly price shows no budget status or forecast, and says why.
+
+On a running project, Manage has a Statement tab. Pick a From and To day (UTC) and you get the same statement as the close-out for those dates, with Print and Export CSV. Only settled days count: today is still filling, so it is left out and the page says so.
+
+With Last month selected, the budget outlook at the top answers for that month too: how much of that month's budget was used, with no forecast. With a custom range it keeps the live frame (this month, or the project's life once it has an end date) and says which, for example "This answers for December 2026, not for the range chosen above." The active people and untagged tiles compare the same first settled days of each month as spend does.
+
+When you create a project or ask for one, a hint under the budget says what similar ended projects spent a month, for example "about $1,200 a month (4 projects, $800 to $1,900)", with Use this. It appears only when at least 3 ended projects of the same type and region ran for 28 days or more, and it never fills the field for you.
+
+An ended project opens on a close-out: type, WBS, dates, spend against budget over its life, people and sessions, usage on no project inside its dates, and the split by kind of work, model and member. Print gives the close-out alone (a long member list runs onto more pages); Export CSV gives the same rows. Sessions are the Claude Code and Copilot sessions tagged to the project, and "usage on no project" counts those sessions only, not provider-reported days or Microsoft 365.
+
+### The Business Unit page: "Who stands behind the spend?"
+
+Each project with no budget is named with its manager and a "Send to them" button. A project with no manager says "No manager set" and links to the project page. You can only ask about a project you can open (a member, an owner of the project's Business Unit, or an admin of its region).
+
+A Business Unit's page opens with what share of the unit's spend is on billable projects this month so far, and the same share for the last six months. The share is of everything the unit's people used, including work on no project, on pursuit projects and on internal projects, so it is usage, not an invoice. A month with Microsoft 365 credit that has no price shows no share.
+
+"Why the unit moved" splits the change since last month into more or fewer people, more or less use per person, and the mix of models, with the dollars on each. The three parts add up to the change. It appears only when the unit had at least 5 people using AI in both months, and it compares the same number of settled days of each month.
+
+### Finance: "Changed since recorded"
+
+A month is recorded when finance closes it, but provider data can still arrive afterwards. When a recorded month has moved, Finance shows each Business Unit that changed, with what it read when the month was recorded, what it reads now and the difference, and when the month was recorded. Nothing shows when nothing moved, for a date range, or for a month recorded before TokenScope began keeping the figures per Business Unit. The card has its own download with the same figures; the ledger download stays a single table for your finance system.
+
+### Finance code for a Business Unit
+
+An admin can give each Business Unit a finance code under Admin, Regions, Edit, "Finance code (optional)". It is the code your finance system uses for the unit, and it ends each row of the ledger download. A unit without one leaves it empty. The Admin Overview says how many Business Units have none.
+
+### The summary email: "Your figures"
+
+The daily or weekly summary opens with your own figures: your usage this month and its change on last month, the untagged dollars waiting, and for project managers one line per project they run. Nothing changes when mail is off.
+
+### Home
+
+On days 1 to 7 of a month Home shows a review of last month. The first time you open Home that month it is in full, at the top: how much you spent, three habits against the month before (how much of your usage was counted on a project, how much of your cache spend reused context rather than rebuilding it, and how much of your spend ran on lighter models), and one experiment to try, with a link to the playbook that shows how. After that it folds to one line below this month's figures; "Show the review" opens it again, and Dismiss hides it for the month on every device. Only you see it. When your worklist is empty and you have no default project, it offers "Set a default project".
+
+### My usage: insights and "I'm trying this"
+
+My usage shows up to three patterns from your own last 28 days, each with what it is likely costing you a month and a link to the playbook lever that helps. "I'm trying this" moves an insight into "What you're trying", which shows the UTC day you started and how many settled days have passed. After 14 settled days it compares the habit since you started (the start day counts, and at most the first 28 days) with the 14 days before (for example, the share of your spend on frontier models) and says whether it is working, with the saving so far where the habit has a price. "Stop trying" ends it; Dismiss hides an insight for the month and ends any trial of it. Only you see your insights and trials, here and through the `my_usage` assistant tool.
+
+The playbook lists its nine levers with the ones worth most in your own usage first, each with the same monthly figure as its insight on My usage. Levers your usage does not point to keep their usual order after them.
+
+On Home, "Connect another device" under your tools opens the setup steps for another machine or tool.
+
+## Alerts
+
+Work shows as a count on the menu entry of the page where it is done, and as a list on that page. The count falls as things are dealt with.
+
+Your inbox holds only things about you: one item per kind, listing each thing, updated in place.
+
+Email is off unless you choose it under My account, Email, and only when your TokenScope can send mail. You can choose a summary, daily or weekly, and to be emailed at once for a few kinds, at most five a day. Every email has a link that stops it.
+
+### Counts on the pages
+
+#### Over budget
+
+A count on the menu for the project's managers and the owners of its Business Unit; a project with neither counts for its region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Projects that need you" for managers, "Projects over budget or nearly used" for owners, "Projects with nobody to tell" for admins.
+
+It stops counting when spend is back within the budget (the budget was raised, or the spend corrected), the project ends, or the month ends.
+
+#### Budget nearly used
+
+A count on the menu for the project's managers and the owners of its Business Unit; a project with neither counts for its region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Projects that need you" for managers, "Projects over budget or nearly used" for owners, "Projects with nobody to tell" for admins.
+
+It stops counting when the project goes over (then it counts as over budget), spend falls below 80% of the budget, the project ends, or the month ends.
+
+#### Budget request waiting
+
+A count on the menu for the project's managers; a project with none counts for its region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Projects that need you" for managers, "Requests waiting" for admins.
+
+It stops counting when the request is approved, rejected or withdrawn.
+
+#### Project request waiting
+
+A count on the menu for the region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Requests waiting".
+
+It stops counting when the request is approved, rejected or withdrawn.
+
+#### Escalated usage flag
+
+A count on the menu for the region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Usage flags".
+
+It stops counting when an admin resolves the flag.
+
+#### Sync conflict
+
+A count on the menu for the region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Needs attention".
+
+It stops counting when the conflict is resolved.
+
+#### Owed bills not placed
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Needs attention".
+
+It stops counting when no owed bill is past its grace period.
+
+#### Copilot bill not settled
+
+A count on the menu for the region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Needs attention".
+
+It stops counting when that month for that organisation or enterprise is settled.
+
+#### Copilot spend unclassified
+
+A count on the menu for the region's admins, and the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Needs attention".
+
+It stops counting when that month for that organisation or enterprise is classified.
+
+#### GitHub coverage lost
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Needs attention".
+
+It stops counting when the organisation is connected again, or the enterprise regains its census.
+
+#### Usage reading stalled
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Data health this week".
+
+It stops counting when the reader is healthy again.
+
+#### Too many devices to read
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Data health this week".
+
+It stops counting when a run's selection fits its cap.
+
+#### Device behind
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Data health this week".
+
+It stops counting when the device catches up, goes quiet or is closed.
+
+#### Service alert
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "Data health this week".
+
+It stops counting when the operations check sees the condition healthy.
+
+### In your inbox
+
+#### Your usage is rising
+
+One item in your inbox, listing each one. A line leaves when the week ends.
+
+#### Your usage is below what the provider reports
+
+One item in your inbox, listing each one. A line leaves when the gap closes or the month's figures settle.
+
+#### Your usage is above what the provider reports
+
+One item in your inbox, listing each one. A line leaves when the gap closes or the month's figures settle.
+
+#### Near your base allowance
+
+One item in your inbox, listing each one. A line leaves when you tag enough of the usage to a project to fall below 80% of the allowance, or the month ends. The allowance is one figure for everyone; an Admin sets it on Admin, Detection thresholds.
+
+#### A device of yours cannot send usage
+
+One item in your inbox, listing each one. A line leaves when the device signs in again.
+
+#### A project of yours is ending
+
+One item in your inbox, listing each one. A line leaves when the project ends, or its end date moves out of the warning window.
+
+#### Is this a personal subscription?
+
+One item in your inbox, listing each one. A line leaves when you answer the question.
+
+#### Your project has ended
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
+
+#### You were added to a project
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
+
+#### Your project request was decided
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
+
+#### Your budget request was decided
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
+
+#### Something was sent to you
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.

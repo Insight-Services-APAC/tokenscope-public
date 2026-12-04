@@ -1,17 +1,4 @@
-/*
- * DELETE /api/v1/admin/reconciliation/enterprises/{id} — hard-delete a
- * provider_enterprise.
- *
- * provider_org.provider_enterprise_id FKs to this table, so deleting an enterprise
- * that STILL has linked orgs would either raise a raw 23503 or silently strip those
- * orgs of their credential lane. We BLOCK that with a clean 409 (the operator must
- * first re-link or delete the child orgs). With no linked orgs the delete is safe —
- * it only de-registers the credential-custody unit; historical records are untouched.
- *
- * RBAC: requireRole(platform-admin) + assertSameOrigin. Audited. Unknown id
- * → 404; malformed id → 400 (requireUuidParam).
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
@@ -19,6 +6,7 @@ import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { translatePgConstraintError } from '../../../../../utils/pg-constraint-error'
+import { clientAddress } from '../../../../../utils/client-address'
 
 interface CurrentRow extends Record<string, unknown> {
   provider: string
@@ -28,11 +16,10 @@ interface CurrentRow extends Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event) => {
-  // provider_enterprise has no region column, so platform-admin is the only clamp.
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'provider-enterprise id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -69,9 +56,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // No linked orgs → safe to delete. The org_count was read in the same tx, so a
-    // concurrently-linked org is caught by the FK 23503 — wrapped to a clean 409 (the
-    // 409 above is the expected path; this is the rare-race backstop, not a 500).
     let deleted: Awaited<ReturnType<typeof tx.execute<{ id: string }>>>
     try {
       deleted = await tx.execute<{ id: string }>(sql`
@@ -87,7 +71,6 @@ export default defineEventHandler(async (event) => {
       })
     }
     if (![...deleted][0]) {
-      // Deleted out from under us between the read and here.
       throw createError({
         statusCode: 404,
         statusMessage: 'Provider enterprise not found',

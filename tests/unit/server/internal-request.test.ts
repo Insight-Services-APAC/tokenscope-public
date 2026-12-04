@@ -1,18 +1,3 @@
-/*
- * Unit tests for the internal-request HMAC verifier.
- *
- * Exercises the signing/verifying contract without booting Nitro or
- * touching the DB. Test scenarios:
- *   - valid signed request passes
- *   - missing headers reject with 401
- *   - tampered body rejects
- *   - tampered path rejects
- *   - timestamp outside replay window rejects
- *   - bad-signature rejects
- *
- * Why unit-level: the verifier is pure HMAC + clock math. Boot-coupled
- * integration tests would just duplicate the same assertions slower.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { createEvent } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'
@@ -49,7 +34,6 @@ function makeEvent(opts: {
   const res = new ServerResponse(req)
   const event = createEvent(req, res)
   ;(event as unknown as { _rawBody?: string })._rawBody = opts.body ?? ''
-  // Inject body via the readBody/readRawBody hook: h3 caches on event.
   Object.defineProperty(event.node.req, 'rawBody', {
     value: Buffer.from(opts.body ?? '', 'utf8'),
     writable: true,
@@ -160,14 +144,6 @@ describe('verifyInternalRequest', () => {
   })
 
   it('rejects when the request URL has an unexpected query-string', async () => {
-    /*
-     * Path canonicalization contract (docs/build/worker-scheduler.md):
-     * the verifier reads event.node.req.url verbatim, so a signature
-     * computed for /foo will not verify against /foo?retry=1. If a
-     * proxy adds query params after signing, signature fails — this
-     * test pins that behavior so a future "auto-strip query" change
-     * is a deliberate choice, not a silent drift.
-     */
     const ts = Math.floor(Date.now() / 1000)
     const sig = signInternalRequest({
       timestamp: ts,

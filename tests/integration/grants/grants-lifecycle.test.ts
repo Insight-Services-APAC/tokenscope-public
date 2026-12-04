@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * Grant lifecycle & consent management (design doc §Grant lifecycle, F3.1-3.5,
- * F3b.1). Real DB via testcontainers + the actual handlers called directly (the
- * instance-visibility.test.ts pattern: ev() builds an h3-shaped event with an
- * injected session + same-origin headers so assertSameOrigin passes).
- *
- * Invariants under test (RLS is inert under the owner DB connection, so the
- * app-level predicates ARE the live gate):
- *   1. GET /me/grants — owner-scoping + derived state (active for fresh,
- *      inactive when COALESCE(last_used_at, refresh_issued_at) older than 14d,
- *      revoked, expired). Never a peer's grant.
- *   2. POST /me/grants/{id}/revoke — owner-scoping: 404 (NOT 403, no existence
- *      leak) on a peer's grant; sets revoked_at on own; emit-grant revoke ALSO
- *      ends the teammate's live instances (F3.4).
- *   3. POST /admin/grants/{id}/revoke — region-scoping: region-admin → peer-region
- *      grant = 403; platform-admin any region. GET /admin/grants likewise scoped.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -39,16 +22,14 @@ let devA2Id: string
 let devBId: string
 let clientId: string
 
-// Grant ids.
-let grantFresh: string // devA, read+tag, fresh (active)
-let grantStale: string // devA, read+tag, last_used 30d ago (inactive)
-let grantRevoked: string // devA, already revoked
-let grantExpired: string // devA, refresh expired
-let grantEmit: string // devA, emit-scoped (cascade target)
-let grantPeer: string // devA2, read (404 foil for devA's revoke)
-let grantRegionB: string // devB, read (403 foil for admin A's revoke)
+let grantFresh: string
+let grantStale: string
+let grantRevoked: string
+let grantExpired: string
+let grantEmit: string
+let grantPeer: string
+let grantRegionB: string
 
-// devA's live instance (emit-cascade target).
 let instDevA: string
 
 const HOUR = 60 * 60 * 1000
@@ -83,7 +64,6 @@ async function insertGrant(opts: {
   return id
 }
 
-/** Insert a live region-A instance_attestation for a teammate; returns its id. */
 async function insertInstance(teammateId: string): Promise<string> {
   const instanceId = randomUUID()
   await t.db.insert(schema.instanceAttestation).values({
@@ -137,14 +117,12 @@ beforeAll(async () => {
     .returning()
   devBId = dbb!.id
 
-  // Admins (caller sessions need a matching teammate row for audit FKs).
   await t.db.insert(schema.teammate).values([
     { id: '00000000-0000-4000-8000-0000000000a1', entraOid: 'gr-oid-admin-a', email: 'gr-admin-a@example.com', displayName: 'Admin A', role: 'admin', regionId: regionAId, orgUnitId: ouAId },
     { id: '00000000-0000-4000-8000-0000000000b1', entraOid: 'gr-oid-admin-b', email: 'gr-admin-b@example.com', displayName: 'Admin B', role: 'admin', regionId: regionBId, orgUnitId: ouBId },
     { id: '00000000-0000-4000-8000-0000000000f1', entraOid: 'gr-oid-plat', email: 'gr-plat@example.com', displayName: 'Platform', role: 'platform-admin', regionId: regionAId, orgUnitId: ouAId },
   ])
 
-  // One oauth client (the client_name join target).
   const [c] = await t.db
     .insert(schema.oauthClient)
     .values({ clientSecretHash: 'csh', clientName: 'Claude Code', redirectUris: ['http://127.0.0.1:7777/callback'] })
@@ -153,7 +131,6 @@ beforeAll(async () => {
 
   const now = Date.now()
   grantFresh = await insertGrant({ teammateId: devAId, scope: 'tokenscope.read tokenscope.tag', refreshIssuedAt: new Date(now) })
-  // Inactive: both refresh_issued_at AND last_used_at older than 14d.
   grantStale = await insertGrant({
     teammateId: devAId,
     scope: 'tokenscope.read tokenscope.tag',
@@ -171,7 +148,6 @@ beforeAll(async () => {
   grantPeer = await insertGrant({ teammateId: devA2Id, scope: 'tokenscope.read', refreshIssuedAt: new Date(now) })
   grantRegionB = await insertGrant({ teammateId: devBId, scope: 'tokenscope.read', refreshIssuedAt: new Date(now) })
 
-  // devA's live instance — the emit-cascade target (ts_actual_end IS NULL).
   instDevA = randomUUID()
   await t.db.insert(schema.instanceAttestation).values({
     instanceId: instDevA,
@@ -242,7 +218,7 @@ describe('1. GET /me/grants — owner-scoping + derived state', () => {
     const ids = out.grants.map((g) => g.id)
     expect(ids).toContain(grantFresh)
     expect(ids).toContain(grantEmit)
-    expect(ids).not.toContain(grantPeer) // peer's grant never visible
+    expect(ids).not.toContain(grantPeer)
     const fresh = out.grants.find((g) => g.id === grantFresh)!
     expect(fresh.client_name).toBe('Claude Code')
     expect(fresh.scopes).toEqual(['tokenscope.read', 'tokenscope.tag'])
@@ -289,7 +265,6 @@ describe('2. POST /me/grants/{id}/revoke — owner-scoping + emit cascade', () =
       SELECT revoked_at FROM oauth_token WHERE id = ${grantFresh}::uuid
     `)
     expect([...rows][0]!.revoked_at).not.toBeNull()
-    // The live instance is untouched by a non-emit revoke.
     const inst = await t.db.execute<{ ts_actual_end: string | null }>(sql`
       SELECT ts_actual_end FROM instance_attestation WHERE instance_id = ${instDevA}::uuid
     `)
@@ -315,7 +290,6 @@ describe('2. POST /me/grants/{id}/revoke — owner-scoping + emit cascade', () =
   })
 
   it('R1 F2: an instance-bound emit revoke ends ONLY that device, not the teammate\'s other live instances', async () => {
-    // Two devices, each with its own 1:1 emit grant (oauth_token.instance_id, 0031).
     const instX = await insertInstance(devAId)
     const instY = await insertInstance(devAId)
     const now = Date.now()
@@ -323,7 +297,6 @@ describe('2. POST /me/grants/{id}/revoke — owner-scoping + emit cascade', () =
     await insertGrant({ teammateId: devAId, scope: 'tokenscope.emit', refreshIssuedAt: new Date(now), instanceId: instY })
 
     const out = await call<{ instances_ended: number }>(meRevoke, ev({ params: { id: grantX }, session: devA() }))
-    // Exactly ONE device ended — instX. instY (laptop-B) keeps emitting.
     expect(out.instances_ended).toBe(1)
     const rows = await t.db.execute<{ instance_id: string; ts_actual_end: string | null }>(sql`
       SELECT instance_id::text, ts_actual_end FROM instance_attestation WHERE instance_id IN (${instX}::uuid, ${instY}::uuid)

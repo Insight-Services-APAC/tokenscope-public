@@ -1,12 +1,3 @@
-/*
- * GET /api/v1/admin/projects/{id}/assignments — list a project's CURRENT
- * members (open assignments, `upper_inf(effective)`).
- *
- * Same gate as the POST/DELETE on this path: manager / admin / platform-admin,
- * bound to the project (admin → region, manager → org subtree), OR a current PM
- * of this project (spec A1). Powers the "Manage members" panel on Admin → Region
- * → Projects and the project page's Manage section.
- */
 import { defineEventHandler, createError, getRouterParam } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -38,11 +29,6 @@ export default defineEventHandler(async (event) => {
     }
     await assertProjectScopeOrManager(event, tx, proj)
 
-    // J2: each member's HOME cost-owning unit — the nearest CoU ancestor of
-    // their org unit (or the unit itself). Cross-CC membership is normal
-    // (people from multiple P&L centres work one project); the lead CC is
-    // the project's cost_owning_unit_id and members from elsewhere are
-    // flagged is_cross_cou.
     const rows = await tx.execute<MemberRow>(sql`
       SELECT
         t.id::text AS teammate_id,
@@ -51,7 +37,6 @@ export default defineEventHandler(async (event) => {
         pa.role,
         home.id::text AS home_cou_id,
         home.display_name AS home_cou_name,
-        -- R1 F8: NULL home = unhomed (no cost-owning ancestor), not cross-CC.
         (home.id IS NOT NULL AND home.id IS DISTINCT FROM p.cost_owning_unit_id) AS is_cross_cou
       FROM project_assignment pa
       JOIN teammate t ON t.id = pa.teammate_id
@@ -66,9 +51,6 @@ export default defineEventHandler(async (event) => {
         ORDER BY nlevel(cou.path) DESC
         LIMIT 1
       ) home ON TRUE
-      -- effective @> now(), not upper_inf (R1 F11): "current member" must
-      -- agree with isProjectManager and viewer.role, or a future-dated PM
-      -- shows controls here while the budget endpoints refuse them.
       WHERE pa.project_id = ${id}::uuid AND pa.effective @> now()
       ORDER BY (pa.role = 'manager') DESC, t.display_name NULLS LAST, t.email
     `)

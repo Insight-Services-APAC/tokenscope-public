@@ -1,15 +1,3 @@
-/*
- * managed-telemetry.mjs — GitHub Copilot CLI enterprise-managed `telemetry`
- * detector (Workstream D §10.1). Dependency-free by design (Node builtins only,
- * no plugin/scripts/* imports) so it survives being vendored into the standalone
- * copilot-plugin distribution — see the module header.
- *
- * Covers: hostile (enabled:false, endpoint, headers) / benign (only compatible
- * fields) / none (authoritatively checked known paths, cleanly absent) / unknown
- * (unreadable/invalid-json/unsupported-to-parse); the well-known per-OS file path;
- * the Windows registry text parser; secrets (header/endpoint values) never appear
- * in any returned result.
- */
 import { describe, it, expect } from 'vitest'
 import {
   classifyTelemetryBlock,
@@ -235,7 +223,6 @@ describe('detectManagedTelemetry — end-to-end, injected dependencies (no real 
     const result = await detectManagedTelemetry({
       platform: 'win32',
       exec: () => '    telemetry.enabled    REG_SZ    false',
-      // File-based would classify 'benign' if reached — proves native-MDM wins.
       exists: () => true,
       readFile: () => JSON.stringify({ telemetry: { resourceAttributes: { a: '1' } } }),
     })

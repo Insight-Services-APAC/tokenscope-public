@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * project-check firewall: ONLY an explicit HTTP-200 billable:false warns
- * ('not-billable'); every other path stays silent ('unverifiable' / 'no-tag').
- * This is the fail-open / no-false-positive guarantee.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,8 +7,6 @@ import { checkRepoProjectBillable } from '../../../plugin/scripts/project-check.
 
 const INSTANCE = '203d6725-f9f9-46d5-987b-571adfbb0857'
 const HASH = 'a'.repeat(64)
-// An OTEL attrs string with a frozen emitting project.code_hash (so the committed
-// .tokenscope is irrelevant and we don't depend on cwd).
 const ATTRS = `tokenscope.instance_id=${INSTANCE},project.code_hash=${HASH},tool=claude-code`
 const BEARER = `https://tokenscope.example.com/api/v1/instances/${INSTANCE}/bearer`
 
@@ -32,8 +25,7 @@ function mockFetch(impl: () => unknown) {
 
 beforeEach(() => {
   stateDir = mkdtempSync(join(tmpdir(), 'pc-state-'))
-  emptyCwd = mkdtempSync(join(tmpdir(), 'pc-cwd-')) // no .tokenscope here
-  // BOUND to the destination it was minted for, as every cache reader now requires.
+  emptyCwd = mkdtempSync(join(tmpdir(), 'pc-cwd-'))
   writeFileSync(
     join(stateDir, 'oauth-access.claude-code.json'),
     JSON.stringify({ access_token: 'tok', bearer_endpoint: BEARER }),
@@ -139,10 +131,6 @@ describe('checkRepoProjectBillable — S1 fixes 2+3: state dir + endpoint safety
   })
 
   it('resolves the state dir through stateDir(), NOT a repo-supplied process.env.TOKENSCOPE_STATE_DIR', async () => {
-    // No explicit `stateDir` opt passed and no env.TOKENSCOPE_STATE_DIR — must
-    // resolve via the shared stateDir() helper's process-env fallback, proving
-    // the read goes through ONE resolution order rather than a second,
-    // independent `env.TOKENSCOPE_STATE_DIR || process.env...` read.
     const saved = process.env.TOKENSCOPE_STATE_DIR
     process.env.TOKENSCOPE_STATE_DIR = stateDir
     try {
@@ -156,12 +144,7 @@ describe('checkRepoProjectBillable — S1 fixes 2+3: state dir + endpoint safety
   })
 })
 
-// #503: a command run from a session gets no OTEL_* keys, so the attrs can be
-// absent while the device is set up. The check still runs, on the instance this
-// install's own endpoint addresses, and checks the committed .tokenscope.
 describe('checkRepoProjectBillable — no resource attributes (#503)', () => {
-  // The function falls back to process.env's attrs; a runner that sets them
-  // would otherwise decide these cases.
   let savedAttrs: string | undefined
   beforeEach(() => {
     savedAttrs = process.env.OTEL_RESOURCE_ATTRIBUTES

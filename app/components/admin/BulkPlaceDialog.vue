@@ -1,27 +1,4 @@
 <script setup lang="ts">
-/*
- * BulkPlaceDialog — pick one Business Unit, place the selected teammates into it.
- * POST /api/v1/admin/users/bulk-place.
- *
- * WHAT IT MUST NOT DO IS HIDE A PARTIAL FAILURE. The endpoint returns per-id
- * outcomes precisely so one bad id cannot discard 39 good placements, and a
- * dialog that collapses that into "done" throws the distinction away. So a
- * response with any refusal keeps the dialog OPEN and lists what was refused,
- * with the server's own sentence per row. A clean run closes and hands the
- * parent a summary for the toast.
- *
- * STAYING OPEN IS NOT THE SAME AS NOTHING HAVING HAPPENED. The 38 that succeeded
- * are COMMITTED, so the dialog emits `partial` and the parent refreshes: without
- * it, the placed rows sit on screen as unplaced behind the dialog and the region
- * counts disagree with the database until something else reloads them. The same
- * event carries the FAILED ids, which become the new selection — a retry that
- * resubmits the 38 that already worked earns 38 no-ops, and the button would
- * offer to "Place 40" when there are two left to place.
- *
- * The picker offers only cost-owning units — the server refuses anything else
- * (422), and offering a destination the write will reject teaches an admin the
- * feature is broken.
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -37,7 +14,6 @@ interface TargetUnit {
 
 interface PlaceResult {
   teammate_id: string
-  /** 'noop' = already in that Business Unit; nothing was written for them. */
   status: 'placed' | 'noop' | 'failed'
   reason?: string
 }
@@ -46,16 +22,10 @@ const props = defineProps<{
   open: boolean
   teammateIds: string[]
   targets: TargetUnit[]
-  /** id → label, so a refusal names the person rather than a uuid. */
   labelFor: (teammateId: string) => string
 }>()
 const emit = defineEmits<{
   close: []
-  /*
-   * `placedIds` is what makes C5's rule offer possible: the offer must be built
-   * from the teammates whose placement actually COMMITTED, not from the selection
-   * (which can contain refusals) and not from a count (which names nobody).
-   */
   placed: [
     summary: {
       placed: number
@@ -65,12 +35,16 @@ const emit = defineEmits<{
       placedIds: string[]
     },
   ]
-  /*
-   * Some placed, some refused. The dialog stays open on this one — the parent's
-   * job is to make the rest of the page agree with what DID commit, and to hand
-   * the selection back as just the ids still to place.
-   */
-  partial: [summary: { placed: number; noop: number; failed: number; unitName: string; failedIds: string[] }]
+  partial: [
+    summary: {
+      placed: number
+      noop: number
+      failed: number
+      unitName: string
+      failedIds: string[]
+      placedIds: string[]
+    },
+  ]
 }>()
 
 const targetId = ref('')
@@ -93,8 +67,6 @@ watch(
   { immediate: true },
 )
 
-// Shared dialog contract: Escape closes, Tab is trapped, the Business Unit
-// picker takes focus on open and focus returns to the opener on close.
 const dialogEl = ref<HTMLElement | null>(null)
 const targetEl = ref<HTMLSelectElement | null>(null)
 useModalA11y({
@@ -127,19 +99,15 @@ async function submit() {
     )
     const noop = res.noop ?? 0
     if (res.failed > 0) {
-      // Stay open. The good placements ARE committed — say so, and name what
-      // was not, rather than implying the whole batch failed or the whole
-      // batch worked.
       failures.value = res.results.filter((r) => r.status === 'failed')
       error.value = `${res.placed} placed${noop ? `, ${noop} already there` : ''}, ${res.failed} refused. The placements below did not happen; everything else did.`
-      // The parent owns the page behind this dialog and the selection: tell it
-      // what committed, and hand back exactly the ids still to place.
       emit('partial', {
         placed: res.placed,
         noop,
         failed: res.failed,
         unitName: targetName.value,
         failedIds: failures.value.map((f) => f.teammate_id),
+        placedIds: res.results.filter((r) => r.status === 'placed').map((r) => r.teammate_id),
       })
       return
     }

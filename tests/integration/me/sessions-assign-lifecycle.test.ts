@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Re-tag endpoint as the SECOND project_id writer (D2a):
- *   - reject an ENDED target (can't re-tag spend onto a dead project)
- *   - boundary preservation: re-tagging a conversation that spans an end
- *     boundary moves ONLY the unallocated (spilled) rows; the rows frozen to
- *     the ended project stay on it (else one re-tag flattens D2's split).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -13,7 +6,6 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import assignHandler from '../../../server/api/v1/me/sessions/[sid]/assign.post'
-// §F4: /me/sessions/recent retired; the split cue now rides the Activity list.
 import activityHandler from '../../../server/api/v1/me/activity.get'
 import type { ActivityListResponse, ActivitySessionRow } from '../../../shared/schemas/activity'
 
@@ -50,7 +42,6 @@ beforeAll(async () => {
     .values({ code: 'AL-Y', codeHash: 'h-al-y', displayName: 'Y', type: 'billable', regionId, costOwningUnitId: ouId })
     .returning()
   activeId = y!.id
-  // dev is a member of both.
   for (const pid of [endedId, activeId]) {
     await t.client.unsafe(`INSERT INTO project_assignment (project_id, teammate_id, effective) VALUES ('${pid}','${devId}','[2026-01-01,2099-01-01)'::tstzrange)`)
   }
@@ -65,7 +56,6 @@ beforeAll(async () => {
     tool: 'claude-code', model: 'claude-sonnet-4-6', tokenType: 'output' as const, tokens: 1000n,
     costUsd: '5.00', rateCardId: rc!.id, rateCardVersion: rc!.version, fidelityTier: 'tier-2', costBasis: 'telemetry-only',
   }
-  // One row frozen to the ENDED project X; one row unallocated (the spill).
   await t.db.insert(schema.attributionRecord).values([
     { ...base, projectId: endedId, costOwningUnitId: ouId, tsEvent: new Date('2026-05-31T23:00:00Z') },
     { ...base, projectId: null, costOwningUnitId: null, tsEvent: new Date('2026-06-01T05:00:00Z') },
@@ -117,7 +107,6 @@ async function counts() {
   return rows[0]!
 }
 
-// activity.get is a GET with no sid param; minimal event wrapper.
 function recentEv(session: Session) {
   const headers: Record<string, string> = { host: 'localhost:3450', origin: 'http://localhost:3450' }
   const e = {
@@ -148,7 +137,7 @@ async function convRow() {
 describe('re-tag boundary guard', () => {
   it('Activity flags partly_ended for the boundary-spanning conversation (pre-re-tag)', async () => {
     const r = await convRow()
-    expect(r.partly_ended).toBe(true) // ended-X row + unallocated row
+    expect(r.partly_ended).toBe(true)
     expect(r.ended_project_code).toBe('AL-X')
   })
 
@@ -162,15 +151,12 @@ describe('re-tag boundary guard', () => {
     const out = await assignHandler(ev({ body: { project_id: activeId }, session: devSession() }))
     expect((out as { project_id: string | null }).project_id).toBe(activeId)
     const c = await counts()
-    expect(Number(c.on_x)).toBe(1) // frozen pre-end row stays on the ended project
-    expect(Number(c.on_y)).toBe(1) // only the spilled row moved to Y
+    expect(Number(c.on_x)).toBe(1)
+    expect(Number(c.on_y)).toBe(1)
     expect(Number(c.unalloc)).toBe(0)
   })
 
   it('Activity STILL flags partly_ended after the re-tag (X ended + Y active, no unallocated)', async () => {
-    // The conversation now has a row on ended X and a row on active Y, zero
-    // unallocated. The old "ended + unallocated" indicator would have gone false
-    // here, hiding the split; the corrected "ended + non-ended" must stay true.
     const r = await convRow()
     expect(r.partly_ended).toBe(true)
     expect(r.ended_project_code).toBe('AL-X')

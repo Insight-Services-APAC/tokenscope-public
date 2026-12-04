@@ -1,20 +1,3 @@
-/*
- * GET /api/v1/admin/report-access — list report-access grants (mig 0129,
- * replaces the three-mode admin dial's read side, task #19).
- *
- * ORG-WIDE ONLY (A4): `requireRole(event, 'platform-admin')` — platform-admin
- * passes any requireRole gate (shared/auth/roles.ts:28); no 'admin' read
- * access and no re-narrow step, unlike the retired report-visibility.get.ts
- * (a REGION admin could read that org-wide dial; a per-teammate grant list is
- * a narrower, more sensitive surface and stays org-wide end to end).
- *
- * Rows INCLUDE expired-but-not-revoked grants (A5's re-grant-deadlock fix):
- * an expired row still names WHO held WHAT, so hiding it would make the
- * expiry invisible until an admin tried to re-grant and hit the unique index
- * with no explanation. `status` distinguishes the two so the UI can show it
- * without a second date computation. Active rows lead, each group ordered by
- * `granted_at DESC`.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'

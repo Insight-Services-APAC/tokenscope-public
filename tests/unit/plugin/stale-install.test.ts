@@ -1,9 +1,3 @@
-/**
- * #456: a session open across a plugin update serves the OLD /tokenscope:setup
- * text, pointing at the old version's cache folder. The redeem refuses there,
- * before the handoff is spent, and only when Claude Code's own install record
- * shows a different TokenScope install is active.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -72,7 +66,6 @@ describe('staleInstall', () => {
   })
 
   it('does not refuse a NEWER copy running while an older one is installed (a downgrade or pin)', () => {
-    // The server's redeem_command picks the highest cached version.
     const newerCopy = version('0.1.53')
     const pinned = version('0.1.52')
     record({ 'tokenscope@tokenscope': [{ installPath: pinned, version: '0.1.52' }] })

@@ -1,14 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ManagePanel — the end date (spec A8).
- *
- *   - Moving the end date to today or earlier asks first. That check needs the
- *     SERVER's today; until the clock lands the save is disabled, or a past
- *     date would save without the confirmation.
- *   - The copy states what the code does: tagging stops at the end date, tagged
- *     spend spills to unallocated only after the grace period, spend already
- *     attributed stays, and extending later does not move spend back by itself.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'

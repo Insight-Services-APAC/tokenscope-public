@@ -1,16 +1,4 @@
-/*
- * Which audit events an admin caller may read.
- *
- * audit_event has no region_id: an event belongs to a region through its
- * actor (actor_teammate_id → teammate.region_id) or, for events about a
- * teammate, through its subject. A region admin sees the events whose actor OR
- * teammate subject is in their home region; a platform-admin sees everything.
- * The RLS policy on audit_event is admin-broad, so this clause is the region
- * boundary. Shared by the event list and its filter facets so the two can never
- * disagree about what the caller may see.
- *
- * The SQL expects the audit table aliased as `ae`.
- */
+// why(rls): audit_event RLS is admin-broad, so this clause is the region boundary
 import { sql, type SQL } from 'drizzle-orm'
 import type { Role } from '../../shared/auth/roles'
 

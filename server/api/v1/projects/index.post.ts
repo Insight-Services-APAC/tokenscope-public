@@ -1,13 +1,4 @@
-/*
- * POST /api/v1/projects — a PMO-list holder creates a project without approval
- * (docs/design/project-requests/00-spec.md §2, A4, A13, A14).
- *
- * Any signed-in teammate may call it; canCreateProjects decides (the PMO grant,
- * plus the own-region switch). One atomic call: project, PM (default: the
- * caller) and baseline budget, which is required here. allow_burned_code is
- * admin-only, so the strict body refuses it.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { z } from 'zod'
 import { readValidated } from '../../../utils/validated-body'
 import { requireAuth } from '../../../auth/rbac'
@@ -23,6 +14,7 @@ import {
   ProjectTypeSchema,
   WbsCodeSchema,
 } from '../../../projects/schemas'
+import { clientAddress } from '../../../utils/client-address'
 
 const Body = z
   .object({
@@ -49,7 +41,7 @@ export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
   const actor = { kind: 'teammate', teammateId: session.teammateId } as const
 

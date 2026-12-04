@@ -1,186 +1,320 @@
-/*
- * usage-rollup — materialises usage_rollup_daily from v_complete_usage
- * (design: docs/design/usage-rollup-lane.md R3/R4; table: mig 0136).
- *
- * The source is THE VIEW, not the base tables: the rollup's content is
- * defined as an aggregate of the §A lane, so quarantine exclusion, fill arms
- * and remainder rows can never diverge from the lane's own definition, and a
- * future view migration propagates here without a second implementation.
- * 0135 makes the windowed view scan affordable at cadence.
- *
- * Recompute is DELETE + upsert per day-chunk in chunked transactions (the
- * aggregate-rollup mechanics): DELETE covers cells that vanished, the
- * ON CONFLICT upsert makes concurrent runs harmless, chunking bounds lock
- * windows. Three recompute signals, each with its own reason to exist:
- *
- *   1. TRAILING WINDOW — every run recomputes a trailing span of calendar
- *      days (data or not — an emptied day must be deleted, so the day-set
- *      cannot come from "days with data"). Steady state is NARROW: today +
- *      NARROW_REFRESH_DAYS prior (the still-filling edge). ONE run per UTC
- *      day — the first incremental run at/after WIDE_HOUR_UTC — re-runs the
- *      full REFRESH_DAYS window as belt-and-braces for unknown writers
- *      (performance-observability-baseline.md O5). The wide pass is gated by
- *      the worker-owned kv marker 'usage-rollup'/'wide-through', written
- *      ONLY after every chunk of the wide run committed, so a mid-run crash
- *      re-runs wide (dr-H5). Covers new writes, provider walk-back and
- *      reconciliation lag.
- *   2. SOURCE-WRITE SIGNAL — event-days of §A source rows WRITTEN OR MUTATED
- *      inside the (downtime-widened) lookback, one write-instant column per
- *      arm: attribution_record.ts_recorded (every ledger mutation bumps it —
- *      tag-session and the governance re-home lanes), actual_spend.pulled_at,
- *      provider_usage_fact.pulled_at, reconciliation_record.computed_at,
- *      unaccounted_usage GREATEST(computed_at, tagged_at) (the reconcile
- *      recompute and the tag-unaccounted path; model children are written
- *      with their parent). This is what lets a historical re-pull or an
- *      old-day re-tag land in the rollup no matter how old the DATA day is.
- *      Runs in BOTH modes, so a write racing the backfill is not stranded
- *      behind the "day already has rows" resume probe.
- *   3. REFRESH QUEUE — usage_rollup_refresh rows (a quarantine flip, a
- *      placement re-home: retro mutations with NO write instant the signal
- *      can see on the affected SOURCE rows). Drained per teammate, at most
- *      MAX_REFRESH_PER_RUN per run: recompute that teammate's FULL history,
- *      delete the request only after (a crashed run re-drains).
- *
- * Backfill is FULL history and RESUMES ACROSS RUNS: at most
- * MAX_CHUNKS_PER_RUN day-chunks are processed per invocation (the dispatch
- * budget, shared/workers/dispatch-budget.ts, caps a run at ~200 s — a
- * whole-history backfill at enterprise scale must not race it), oldest days
- * first, and backfillComplete is only reported true when no unprocessed day
- * remains. Completion state is the worker-OWNED kv_store marker
- * ('usage-rollup'/'backfill-complete'), written by the run that observes zero
- * remaining days; worker_run's result.backfillComplete is a compatibility
- * fallback only (run-health bookkeeping is fail-open). Never inferred from
- * row count — a crashed partial backfill must not look done (the
- * aggregate-rollup rule).
- */
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 import { sourceWritesSql } from '../usage/source-writes'
+import { drainUnitDirty, markPlacementMoves } from '../usage/usage-unit-daily'
+import { runBilledUnitRollup, type BilledUnitRollupResult } from '../billed/billed-unit-writer'
+import { evaluateBudgetAlerts } from '../ai-budget/alert-facts'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** WIDE trailing window: today + this many PRIOR days (41 total). Paid once
- *  per UTC day by the wide pass (performance-observability-baseline.md O5). */
-export const REFRESH_DAYS = 40
-/** NARROW steady-state window: today + this many PRIOR days (3 total) — the
- *  still-filling edge. Every other retro path must arrive via the source-write
- *  signal or the refresh queue (O5; dr-H4 put confirm-instance on the signal). */
+export const REFRESH_DAYS = 62
+export const WIDE_DAYS_KEY = 'wide-days'
+export const LEGACY_WIDE_DAYS = 40
 export const NARROW_REFRESH_DAYS = 2
-/** First incremental run at/after this UTC hour pays the day's wide pass. */
 const WIDE_HOUR_UTC = 3
-/** Source-write signal lookback: this many prior days on each write instant. */
-/**
- * Floor on how far back a source WRITE is looked for. Exported because the
- * read-side gate must use the SAME floor: anything the worker cannot see as
- * pending, the gate cannot prove is settled.
- */
 export const DEFAULT_RETAG_LOOKBACK_DAYS = 2
-/** Days recomputed per transaction — bounds lock duration. */
+
+export const SLICES_DEFERRED_KEY = 'slices-deferred'
 const CHUNK_DAYS = 10
-/** Chunks per invocation — keeps any single run far inside the dispatch budget. */
 const MAX_CHUNKS_PER_RUN = 8
-/** Refresh-queue drains per invocation — a mass re-home must not blow the budget. */
 const MAX_REFRESH_PER_RUN = 50
+const MAX_REBUILDS_PER_RUN = 20
+export const REBUILD_PEOPLE_SWITCH = 200
+const ALL_TOOLS = ''
+const WHOLE_DAY_AT_TOOLS = 3
+
+export const UNIT_DRAIN_DEADLINE_MS = 110_000
+
+const BILLED_DRAIN_DEADLINE_MS = 150_000
 
 export interface UsageRollupResult {
   mode: 'incremental' | 'backfill'
   daysRecomputed: number
+  slicesRecomputed: number
   cells: number
+  cellsChanged: number
   refreshedTeammates: number
-  /** Persisted to worker_run.result — gates future runs out of backfill. */
+  rebuildsDrained: number
+  unitPlacementMoves: number
+  unitSlicesSummed: number
+  unitSlicesRemaining: boolean
+  billedMonthsRebuilt: number
+  billedMonthsRemaining: boolean
   backfillComplete: boolean
-  /** True when this run paid the wide (REFRESH_DAYS) trailing window — the
-   *  once-per-UTC-day belt-and-braces pass (O5). Always false in backfill. */
+  slicesDeferred: boolean
   wide: boolean
+  partitions: PartitionAhead[]
+  partitionsError?: string
+  analyzedLanes: boolean
+}
+
+export interface PartitionAhead {
+  table: string
+  created: number
+  failed: number
+  defaultRows: number | null
+  lastError: string | null
+}
+
+export const PARTITION_MONTHS_AHEAD = 3
+
+export async function ensurePartitionsAhead(db: Db): Promise<PartitionAhead[]> {
+  const rows = await db.execute<{
+    table_name: string
+    created: number
+    failed: number
+    default_rows: string | null
+    last_error: string | null
+  }>(sql`SELECT table_name, created, failed, default_rows::text AS default_rows, last_error
+           FROM ensure_monthly_partitions(${PARTITION_MONTHS_AHEAD}::int)`)
+  return [...rows].map((r) => ({
+    table: r.table_name,
+    created: Number(r.created),
+    failed: Number(r.failed),
+    defaultRows: r.default_rows === null ? null : Number(r.default_rows),
+    lastError: r.last_error,
+  }))
+}
+
+async function partitionsStep(db: Db): Promise<{ partitions: PartitionAhead[]; partitionsError?: string }> {
+  try {
+    const partitions = await ensurePartitionsAhead(db)
+    for (const p of partitions) {
+      if (p.failed > 0 || (p.defaultRows ?? 0) > 0 || p.defaultRows === null) {
+        console.warn('[usage-rollup] partitions', JSON.stringify(p))
+      }
+    }
+    return { partitions }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn('[usage-rollup] ensure_monthly_partitions failed:', message)
+    return { partitions: [], partitionsError: message }
+  }
+}
+
+async function registerTools(db: Db, days: string[]): Promise<void> {
+  if (days.length === 0) return
+  try {
+    await db.execute(sql`
+      INSERT INTO usage_tool (tool)
+      SELECT DISTINCT r.tool
+        FROM usage_rollup_daily r
+       WHERE r.day = ANY(${sql.param(days)}::text[]::date[]) AND r.tool <> ''
+         AND NOT EXISTS (SELECT 1 FROM usage_tool t WHERE t.tool = r.tool)
+      ON CONFLICT DO NOTHING
+    `)
+  } catch (err) {
+    console.warn('[usage-rollup] registering tools failed:', err instanceof Error ? err.message : String(err))
+  }
 }
 
 interface DayRow extends Record<string, unknown> {
-  day: string // 'YYYY-MM-DD'
+  day: string
 }
 
-/** The grain + measure SELECT over the lane, windowed to a day-chunk or a teammate.
- *
- *  CONSTRAINT — identity_state is NULLIF-normalised ('' -> NULL) because the
- *  grain index arbiter buckets NULL and '' into ONE key (the 0138 COALESCE
- *  sentinel), and attribution_record carries no CHECK on the column: grouping
- *  them as two cells would make one upsert statement hit the same arbiter key
- *  twice (a cardinality violation). The 0138 reseed aggregates with the same
- *  expression — structural agreement, not data cleanup
- *  (usage-rollup-lane.md R5b.1). */
 const cellsSelect = (predicate: ReturnType<typeof sql>): ReturnType<typeof sql> => sql`
   SELECT (u.ts_event AT TIME ZONE 'UTC')::date AS day,
          u.teammate_id, u.region_id, u.org_unit_id, u.cost_owning_unit_id, u.project_id,
-         u.tool, u.model, u.usage_provenance, u.model_gap_reason, u.activity,
+         u.tool, u.model, u.usage_provenance, u.model_gap_reason,
+         NULLIF(u.activity, '') AS activity,
          NULLIF(u.identity_state, '') AS identity_state,
+         u.basis, u.assignment_id,
          COALESCE(SUM(u.cost_usd), 0) AS cost_usd,
          COALESCE(SUM(u.tokens), 0) AS tokens,
-         COUNT(*) AS record_count
-  FROM v_complete_usage u
+         COALESCE(SUM(u.tokens) FILTER (WHERE u.token_type = 'cache-read'), 0) AS cache_read_tokens,
+         COALESCE(SUM(u.credits), 0) AS credits,
+         COUNT(*) FILTER (WHERE u.share_rank = 1) AS record_count
+  FROM v_resolved_usage u
   WHERE ${predicate}
   GROUP BY (u.ts_event AT TIME ZONE 'UTC')::date,
            u.teammate_id, u.region_id, u.org_unit_id, u.cost_owning_unit_id, u.project_id,
-           u.tool, u.model, u.usage_provenance, u.model_gap_reason, u.activity,
-           NULLIF(u.identity_state, '')`
+           u.tool, u.model, u.usage_provenance, u.model_gap_reason, NULLIF(u.activity, ''),
+           NULLIF(u.identity_state, ''), u.basis, u.assignment_id`
 
 const SENTINEL = '00000000-0000-0000-0000-000000000000'
 
-/** INSERT … ON CONFLICT targeting the sentinel grain index (0136, widened by
- *  0138 with identity_state as a grain dim). */
-const upsertFromCells = (cells: ReturnType<typeof sql>): ReturnType<typeof sql> => sql`
-  WITH cells AS (${cells}), inserted AS (
-    INSERT INTO usage_rollup_daily
-      (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
+const GRAIN_COLUMNS = sql`day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
        tool, model, usage_provenance, model_gap_reason, activity, identity_state,
-       cost_usd, tokens, record_count, refresh_at)
-    SELECT day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
-           tool, model, usage_provenance, model_gap_reason, activity, identity_state,
-           cost_usd, tokens, record_count, now()
-    FROM cells
-    ON CONFLICT (day, teammate_id,
+       basis, assignment_id`
+
+const GRAIN_ARBITER = sql`(day, teammate_id,
                  COALESCE(region_id, ${SENTINEL}::uuid),
                  COALESCE(org_unit_id, ${SENTINEL}::uuid),
                  COALESCE(cost_owning_unit_id, ${SENTINEL}::uuid),
                  COALESCE(project_id, ${SENTINEL}::uuid),
                  tool, COALESCE(model, ''), usage_provenance,
                  COALESCE(model_gap_reason, ''), COALESCE(activity, ''),
-                 COALESCE(identity_state, ''))
+                 COALESCE(identity_state, ''),
+                 basis, COALESCE(assignment_id, ${SENTINEL}::uuid))`
+
+const grainKey = (alias: 'r' | 'c'): ReturnType<typeof sql> => {
+  const a = sql.raw(alias)
+  return sql`ROW(${a}.day, ${a}.teammate_id,
+          COALESCE(${a}.region_id, ${SENTINEL}::uuid),
+          COALESCE(${a}.org_unit_id, ${SENTINEL}::uuid),
+          COALESCE(${a}.cost_owning_unit_id, ${SENTINEL}::uuid),
+          COALESCE(${a}.project_id, ${SENTINEL}::uuid),
+          ${a}.tool, COALESCE(${a}.model, ''), ${a}.usage_provenance,
+          COALESCE(${a}.model_gap_reason, ''), COALESCE(${a}.activity, ''),
+          COALESCE(${a}.identity_state, ''),
+          ${a}.basis, COALESCE(${a}.assignment_id, ${SENTINEL}::uuid))`
+}
+
+const SESSION_COLUMNS = sql`teammate_id, session_key, day, tool, project_id, project_basis, activity,
+       cost_usd, tokens, record_count, first_event, last_event, instance_id`
+
+const sessionCellsSelect = (predicate: ReturnType<typeof sql>): ReturnType<typeof sql> => sql`
+  SELECT u.teammate_id,
+         COALESCE(u.claude_session_id, u.instance_id::text) AS session_key,
+         (u.ts_event AT TIME ZONE 'UTC')::date AS day,
+         u.tool, u.project_id,
+         NULLIF(u.project_basis, '') AS project_basis,
+         NULLIF(u.activity, '') AS activity,
+         COALESCE(SUM(u.cost_usd), 0)::numeric(14, 6) AS cost_usd,
+         COALESCE(SUM(u.tokens), 0)::bigint AS tokens,
+         COUNT(*)::int AS record_count,
+         MIN(u.ts_event) AS first_event,
+         MAX(u.ts_event) AS last_event,
+         MAX(u.instance_id::text) AS instance_id
+  FROM attribution_record u
+  WHERE ${predicate}
+  GROUP BY u.teammate_id, COALESCE(u.claude_session_id, u.instance_id::text),
+           (u.ts_event AT TIME ZONE 'UTC')::date, u.tool, u.project_id,
+           NULLIF(u.project_basis, ''), NULLIF(u.activity, '')`
+
+const SESSION_GRAIN_ARBITER = sql`(teammate_id, session_key, day, tool,
+                 COALESCE(project_id, ${SENTINEL}::uuid),
+                 COALESCE(project_basis, ''), COALESCE(activity, ''))`
+
+const sessionGrainKey = (alias: 'r' | 'c'): ReturnType<typeof sql> => {
+  const a = sql.raw(alias)
+  return sql`ROW(${a}.teammate_id, ${a}.session_key, ${a}.day, ${a}.tool,
+          COALESCE(${a}.project_id, ${SENTINEL}::uuid),
+          COALESCE(${a}.project_basis, ''), COALESCE(${a}.activity, ''))`
+}
+
+async function restateSessionsForPeople(
+  tx: Pick<Db, 'execute'>,
+  scope: { owned: ReturnType<typeof sql>; cellsPredicate: ReturnType<typeof sql> },
+): Promise<void> {
+  await tx.execute(sql`DELETE FROM usage_session_daily WHERE ${scope.owned}`)
+  await tx.execute(sql`
+    INSERT INTO usage_session_daily (${SESSION_COLUMNS})
+    ${sessionCellsSelect(scope.cellsPredicate)}
+    ON CONFLICT ${SESSION_GRAIN_ARBITER}
     DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens,
-                  record_count = EXCLUDED.record_count, refresh_at = now()
+                  record_count = EXCLUDED.record_count, first_event = EXCLUDED.first_event,
+                  last_event = EXCLUDED.last_event, instance_id = EXCLUDED.instance_id`)
+}
+
+const upsertFromCells = (cells: ReturnType<typeof sql>): ReturnType<typeof sql> => sql`
+  WITH cells AS (${cells}), inserted AS (
+    INSERT INTO usage_rollup_daily (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, credits, record_count, refresh_at, sessions_at)
+    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, credits, record_count, now(), now()
+    FROM cells
+    ON CONFLICT ${GRAIN_ARBITER}
+    DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
+                  credits = EXCLUDED.credits, record_count = EXCLUDED.record_count, refresh_at = now(), sessions_at = now()
     RETURNING 1
   )
   SELECT COUNT(*)::text AS n FROM inserted`
 
+const rebuildSliceSql = (opts: {
+  cells: ReturnType<typeof sql>
+  owned: ReturnType<typeof sql>
+  dayList: ReturnType<typeof sql>
+  tool: string | null
+  sessionCells: ReturnType<typeof sql>
+}): ReturnType<typeof sql> => sql`
+  WITH cells AS MATERIALIZED (${opts.cells}),
+  -- why(perf): rollup keys are found by grouping both key sets, not an anti-join, whose plan rescans every cell per rollup row when statistics predate this run.
+  gone AS (
+    DELETE FROM usage_rollup_daily r
+     WHERE ${opts.owned}
+       AND r.ctid = ANY (ARRAY(
+         SELECT (array_agg(k.rid))[1]
+           FROM (
+             SELECT r.ctid AS rid, ${grainKey('r')} AS key FROM usage_rollup_daily r WHERE ${opts.owned}
+             UNION ALL
+             SELECT NULL::tid, ${grainKey('c')} FROM cells c
+           ) k
+          GROUP BY k.key
+         HAVING bool_and(k.rid IS NOT NULL)))
+    RETURNING 1
+  ),
+  put AS (
+    INSERT INTO usage_rollup_daily (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, credits, record_count, refresh_at, sessions_at)
+    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, credits, record_count, now(), now()
+    FROM cells
+    ON CONFLICT ${GRAIN_ARBITER}
+    DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
+                  credits = EXCLUDED.credits, record_count = EXCLUDED.record_count, refresh_at = now(), sessions_at = now()
+    WHERE (usage_rollup_daily.cost_usd, usage_rollup_daily.tokens, usage_rollup_daily.cache_read_tokens, usage_rollup_daily.credits, usage_rollup_daily.record_count)
+      IS DISTINCT FROM (EXCLUDED.cost_usd, EXCLUDED.tokens, EXCLUDED.cache_read_tokens, EXCLUDED.credits, EXCLUDED.record_count)
+    RETURNING 1
+  ),
+  s_cells AS MATERIALIZED (${opts.sessionCells}),
+  s_gone AS (
+    DELETE FROM usage_session_daily r
+     WHERE ${opts.owned}
+       AND r.ctid = ANY (ARRAY(
+         SELECT (array_agg(k.rid))[1]
+           FROM (
+             SELECT r.ctid AS rid, ${sessionGrainKey('r')} AS key FROM usage_session_daily r WHERE ${opts.owned}
+             UNION ALL
+             SELECT NULL::tid, ${sessionGrainKey('c')} FROM s_cells c
+           ) k
+          GROUP BY k.key
+         HAVING bool_and(k.rid IS NOT NULL)))
+    RETURNING 1
+  ),
+  s_put AS (
+    INSERT INTO usage_session_daily (${SESSION_COLUMNS})
+    SELECT ${SESSION_COLUMNS} FROM s_cells
+    ON CONFLICT ${SESSION_GRAIN_ARBITER}
+    DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens,
+                  record_count = EXCLUDED.record_count, first_event = EXCLUDED.first_event,
+                  last_event = EXCLUDED.last_event, instance_id = EXCLUDED.instance_id
+    WHERE (usage_session_daily.cost_usd, usage_session_daily.tokens, usage_session_daily.record_count,
+           usage_session_daily.first_event, usage_session_daily.last_event, usage_session_daily.instance_id)
+      IS DISTINCT FROM (EXCLUDED.cost_usd, EXCLUDED.tokens, EXCLUDED.record_count,
+                        EXCLUDED.first_event, EXCLUDED.last_event, EXCLUDED.instance_id)
+    RETURNING 1
+  ),
+  stamped AS (
+    INSERT INTO usage_rollup_slice (day, tool, rebuilt_at, sessions_at)
+    SELECT d, ${opts.tool ?? ALL_TOOLS}, now(), now() FROM unnest(ARRAY[${opts.dayList}]) AS d
+    ON CONFLICT (day, tool) DO UPDATE SET rebuilt_at = EXCLUDED.rebuilt_at, sessions_at = EXCLUDED.sessions_at
+    RETURNING 1
+  )
+  SELECT (SELECT COUNT(*) FROM cells)::text AS cells,
+         ((SELECT COUNT(*) FROM gone) + (SELECT COUNT(*) FROM put))::text AS changed,
+         (SELECT COUNT(*) FROM stamped)::text AS stamped,
+         ((SELECT COUNT(*) FROM s_gone) + (SELECT COUNT(*) FROM s_put))::text AS session_changed`
+
 interface SignalOpts {
-  lookbackDays: number
+  since: SQL
 }
 
-/** True until a completed backfill is recorded — kv marker first (worker-owned),
- *  worker_run second (pre-marker deploys).
- *
- *  An EMPTY usage_rollup_daily forces backfill REGARDLESS of either record, and
- *  deletes the stale 'backfill-complete' + 'wide-through' markers (dr-H5): a
- *  truncated/restored table must rebuild, never limp on the narrow window with
- *  a marker claiming completion. This is also the documented reset runbook —
- *  truncate the table, delete the markers. The cost is a cheap LIMIT-1 probe;
- *  a genuinely usage-free estate re-enters backfill vacuously (zero missing
- *  days), which is accepted. */
+interface StaleSlice extends Record<string, unknown> {
+  day: string
+  tool: string
+}
+
 async function isBackfillMode(db: Db): Promise<boolean> {
   const probe = await db.execute<{ ok: number }>(sql`
     SELECT 1 AS ok FROM usage_rollup_daily LIMIT 1
   `)
   if ([...probe].length === 0) {
-    // An empty rollup beside a NON-empty lane is a wipe/restore — rebuild.
-    // An empty rollup beside an EMPTY lane is just a usage-free estate
-    // (r3-L12): without this probe every tick would delete the markers,
-    // re-backfill zero days and re-write them, churning kv forever.
     const lane = await db.execute<{ ok: number }>(sql`
-      SELECT 1 AS ok FROM v_complete_usage LIMIT 1
+      SELECT 1 AS ok FROM v_complete_usage
+       WHERE identity_state IS DISTINCT FROM 'provisional' LIMIT 1
     `)
     if ([...lane].length === 0) return false
     await db.execute(sql`
       DELETE FROM kv_store
-      WHERE mount = 'usage-rollup' AND key IN ('backfill-complete', 'wide-through')
+      WHERE mount = 'usage-rollup' AND key IN ('backfill-complete', 'wide-through', ${WIDE_DAYS_KEY})
     `)
     return true
   }
@@ -196,72 +330,57 @@ async function isBackfillMode(db: Db): Promise<boolean> {
   return [...prior].length === 0
 }
 
-/**
- * The once-per-UTC-day wide gate (O5): wide iff the SQL clock — never a JS
- * `new Date()`; the server owns the clock — is at/after `wideHourUtc` AND the
- * 'wide-through' marker is absent or names an earlier UTC day. Returns the
- * clock's UTC day so the post-run marker write stamps the SAME day the gate
- * was judged on.
- */
 async function resolveWideGate(
   db: Db,
   wideHourUtc: number,
 ): Promise<{ todayUtc: string; wide: boolean }> {
-  const [row] = await db.execute<{ today: string; hour: number; through: string | null }>(sql`
+  const [row] = await db.execute<{ today: string; hour: number; through: string | null; width: string | null }>(sql`
     SELECT ((now() AT TIME ZONE 'UTC')::date)::text AS today,
            EXTRACT(HOUR FROM (now() AT TIME ZONE 'UTC'))::int AS hour,
            (SELECT value FROM kv_store
-             WHERE mount = 'usage-rollup' AND key = 'wide-through') AS through
+             WHERE mount = 'usage-rollup' AND key = 'wide-through') AS through,
+           (SELECT value FROM kv_store
+             WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}) AS width
   `)
-  // ISO 'YYYY-MM-DD' strings order lexicographically = chronologically.
   const stale = row!.through == null || row!.through < row!.today
-  return { todayUtc: row!.today, wide: row!.hour >= wideHourUtc && stale }
+  const widthChanged = row!.through != null && row!.width !== String(REFRESH_DAYS)
+  return { todayUtc: row!.today, wide: (row!.hour >= wideHourUtc && stale) || widthChanged }
 }
 
-/** Downtime-widened lookback (the aggregate-rollup shape). */
-async function resolveLookbackDays(db: Db, floorDays: number): Promise<number> {
-  const [last] = await db.execute<{ days: string | null }>(sql`
-    SELECT (EXTRACT(EPOCH FROM (now() - MAX(started_at))) / 86400.0)::text AS days
-    FROM worker_run WHERE worker_name = 'usage-rollup' AND status = 'success'
-  `)
-  const sinceDays = last?.days != null ? Math.ceil(Number(last.days)) + 1 : floorDays
-  return Math.max(floorDays, sinceDays)
+export function rollupLookbackSinceSql(floorDays: number = DEFAULT_RETAG_LOOKBACK_DAYS): SQL {
+  return sql`LEAST(now() - make_interval(days => ${floorDays}),
+    COALESCE((SELECT MAX(wr.started_at) FROM worker_run wr
+               WHERE wr.worker_name = 'usage-rollup' AND wr.status = 'success'
+                 AND (wr.result->>'slicesDeferred') IS DISTINCT FROM 'true') - interval '1 day',
+             (SELECT MIN(wr.started_at) FROM worker_run wr
+               WHERE wr.worker_name = 'usage-rollup' AND wr.status = 'success') - interval '1 day',
+             now() - make_interval(days => ${floorDays})))`
 }
 
-/**
- * Signal 2 — days whose §A source rows were written/mutated inside the
- * lookback AND whose rollup state predates that write. The refresh_at
- * comparison is what makes a CAPPED run make progress: a recomputed day drops
- * out of the signal on the next tick, so successive slices ADVANCE through a
- * large restamp instead of re-taking the same oldest days until the stamps
- * age out of the lookback. The one-minute margin guards the race where a
- * source write lands during the recompute transaction whose refresh_at then
- * stamps microseconds later without having seen it. A day recomputed to
- * EMPTY has no refresh_at to prove currency and stays a candidate until its
- * stamp ages out — bounded by the lookback, and idempotent.
- */
-async function staleSignalDays(db: Db, opts: SignalOpts): Promise<string[]> {
-  const rows = await db.execute<DayRow>(sql`
+async function staleSignalSlices(db: Db, opts: SignalOpts): Promise<StaleSlice[]> {
+  const rows = await db.execute<StaleSlice>(sql`
     WITH writes AS (
-      ${sourceWritesSql({ since: sql`now() - make_interval(days => ${opts.lookbackDays})` })}
+      ${sourceWritesSql({ since: opts.since })}
     ), cand AS (
-      SELECT day, MAX(w) AS w FROM writes GROUP BY day
+      SELECT day, tool, MAX(w) AS w FROM writes GROUP BY day, tool
     )
-    SELECT (c.day)::text AS day FROM cand c
+    SELECT (c.day)::text AS day, c.tool AS tool FROM cand c
     WHERE NOT EXISTS (
-      SELECT 1 FROM usage_rollup_daily r
-      WHERE r.day = c.day AND r.refresh_at >= c.w + interval '1 minute'
+      SELECT 1 FROM usage_rollup_slice s
+      WHERE s.day = c.day AND s.tool IN (c.tool, ${ALL_TOOLS})
+        AND s.sessions_at >= c.w + interval '1 minute'
     )
+    ORDER BY c.tool, c.day
   `)
-  return [...rows].map((r) => r.day)
+  return [...rows]
 }
 
-/** Backfill mode: days the lane has that the rollup does not, oldest first. */
 async function missingBackfillDays(db: Db): Promise<string[]> {
   const rows = await db.execute<DayRow>(sql`
     SELECT DISTINCT ((u.ts_event AT TIME ZONE 'UTC')::date)::text AS day
     FROM v_complete_usage u
-    WHERE NOT EXISTS (
+    WHERE u.identity_state IS DISTINCT FROM 'provisional'
+      AND NOT EXISTS (
       SELECT 1 FROM usage_rollup_daily r
       WHERE r.day = (u.ts_event AT TIME ZONE 'UTC')::date
     )
@@ -270,12 +389,6 @@ async function missingBackfillDays(db: Db): Promise<string[]> {
   return [...rows].map((r) => r.day)
 }
 
-/** Steady state: anchor + refreshDays prior calendar days, data or not — an
- *  emptied day must be deleted, so the set cannot come from "days with data".
- *  `anchorDayUtc` is the wide gate's captured day when a gate ran (r3-L10:
- *  a second clock read across UTC midnight would cover D+1 while the marker
- *  stamps D, buying an unnecessary second wide pass); null = read the SQL
- *  clock here (backfill-signal appends, explicit-window callers). */
 async function trailingWindowDays(
   db: Db,
   refreshDays: number,
@@ -294,38 +407,117 @@ async function trailingWindowDays(
   return [...rows].map((r) => r.day)
 }
 
-/** DELETE + full re-insert for one day-chunk, one short transaction. */
-async function recomputeDayChunk(db: Db, chunk: string[]): Promise<number> {
+export const PROVIDER_ARCHIVE_FLOOR = sql`COALESCE(
+  (SELECT archived_through FROM provider_usage_archive_state WHERE id = 'singleton'), '-infinity'::date)`
+
+const PROVIDER_ARCHIVE_FLOOR_TS = sql`(${PROVIDER_ARCHIVE_FLOOR}::timestamp AT TIME ZONE 'UTC')`
+
+function chunkScope(chunk: string[], tool: string | null) {
   const dayList = sql.join(
     chunk.map((d) => sql`${d}::date`),
     sql`, `,
   )
-  // Sargable ts_event range over the chunk's contiguous span; the exact
-  // ::date IN (...) pins correctness within it (aggregate-rollup shape).
   const minDay = chunk[0]!
   const maxDay = chunk[chunk.length - 1]!
-  const predicate = sql`
+  const toolOfView = tool === null ? sql`` : sql`AND u.tool = ${tool}`
+  const toolOfRollup = tool === null ? sql`` : sql`AND r.tool = ${tool}`
+  return {
+    dayList,
+    predicate: sql`
     u.ts_event >= (${minDay}::timestamp AT TIME ZONE 'UTC')
       AND u.ts_event < ((${maxDay}::date + 1)::timestamp AT TIME ZONE 'UTC')
-      AND (u.ts_event AT TIME ZONE 'UTC')::date IN (SELECT d FROM unnest(ARRAY[${dayList}]) AS d)`
-  let cells = 0
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`
-      DELETE FROM usage_rollup_daily
-      WHERE day IN (SELECT d FROM unnest(ARRAY[${dayList}]) AS d)
-    `)
-    const ins = await tx.execute<{ n: string }>(upsertFromCells(cellsSelect(predicate)))
-    cells = Number([...ins][0]?.n ?? 0)
-  })
-  return cells
+      AND (u.ts_event AT TIME ZONE 'UTC')::date IN (SELECT d FROM unnest(ARRAY[${dayList}]) AS d)
+      AND u.ts_event >= ${PROVIDER_ARCHIVE_FLOOR_TS}
+      ${toolOfView}`,
+    owned: sql`r.day IN (SELECT d FROM unnest(ARRAY[${dayList}]) AS d) AND r.day >= ${PROVIDER_ARCHIVE_FLOOR} ${toolOfRollup}`,
+  }
 }
 
-/**
- * Drain the retro-mutation queue, capped per run: per-teammate full-history
- * recompute; the request row is deleted only for requests captured BEFORE the
- * recompute began, so one arriving mid-recompute survives to the next run.
- */
-async function drainRefreshQueue(db: Db): Promise<number> {
+async function rebuildChunk(db: Db, chunk: string[], tool: string | null): Promise<{ cells: number; changed: number }> {
+  const scope = chunkScope(chunk, tool)
+  const [row] = [
+    ...(await db.execute<{ cells: string; changed: string }>(
+      rebuildSliceSql({
+        cells: cellsSelect(scope.predicate),
+        owned: scope.owned,
+        dayList: scope.dayList,
+        tool,
+        sessionCells: sessionCellsSelect(scope.predicate),
+      }),
+    )),
+  ]
+  return { cells: Number(row?.cells ?? 0), changed: Number(row?.changed ?? 0) }
+}
+
+function chunksOf(days: string[]): string[][] {
+  const out: string[][] = []
+  let prevMs = 0
+  for (const day of days) {
+    const ms = Date.parse(`${day}T00:00:00.000Z`)
+    const cur = out[out.length - 1]
+    if (cur && cur.length < CHUNK_DAYS && ms - prevMs === 86_400_000) cur.push(day)
+    else out.push([day])
+    prevMs = ms
+  }
+  return out
+}
+
+async function hasPendingRebuild(db: Db): Promise<boolean> {
+  const rows = await db.execute(sql`SELECT 1 FROM usage_rollup_rebuild LIMIT 1`)
+  return [...rows].length > 0
+}
+
+export async function consumeRefreshRequest(
+  tx: { execute: (query: SQL) => PromiseLike<unknown> },
+  req: { teammate_id: string; requested_at: string },
+): Promise<void> {
+  await tx.execute(sql`
+    DELETE FROM usage_rollup_refresh
+    WHERE teammate_id = ${req.teammate_id}::uuid
+      AND requested_at = ${req.requested_at}::timestamptz
+  `)
+}
+
+export function backfillWholeDays(
+  missing: readonly string[],
+  signalSlices: readonly { day: string }[],
+  limit: number,
+): string[] {
+  const capped = missing.slice(0, limit)
+  return [...new Set([...capped, ...signalSlices.map((slice) => slice.day)])].sort()
+}
+
+export interface RollupUnit {
+  day: string
+  tool: string | null
+}
+
+export function planRollupUnits(input: {
+  isBackfill: boolean
+  missing: readonly string[]
+  windowDays: readonly string[]
+  signalSlices: readonly RollupUnit[]
+  maxChunks: number
+}): { units: RollupUnit[]; backfillHasRemainder: boolean } {
+  const { isBackfill, missing, windowDays, signalSlices, maxChunks } = input
+  const wholeDays = isBackfill
+    ? backfillWholeDays(missing, signalSlices, maxChunks * CHUNK_DAYS)
+    : [...windowDays].sort()
+  const backfillHasRemainder = isBackfill && missing.length > maxChunks * CHUNK_DAYS
+  const toolsSignalled = new Map<string, number>()
+  for (const slice of signalSlices) toolsSignalled.set(slice.day, (toolsSignalled.get(slice.day) ?? 0) + 1)
+  const whole = new Set(wholeDays)
+  if (!isBackfill) {
+    for (const [day, tools] of toolsSignalled) if (tools >= WHOLE_DAY_AT_TOOLS) whole.add(day)
+  }
+  const units: RollupUnit[] = [
+    ...[...whole].map((day) => ({ day, tool: null })),
+    ...(isBackfill ? [] : signalSlices.filter((slice) => !whole.has(slice.day))),
+  ].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : (a.tool ?? '').localeCompare(b.tool ?? '')))
+  return { units, backfillHasRemainder }
+}
+
+export async function drainRefreshQueue(db: Db): Promise<number> {
   const queued = [
     ...(await db.execute<{ teammate_id: string; requested_at: string }>(sql`
       SELECT teammate_id::text AS teammate_id, requested_at::text AS requested_at
@@ -335,46 +527,164 @@ async function drainRefreshQueue(db: Db): Promise<number> {
     `)),
   ]
   for (const req of queued) {
+    const standIns = sql`(
+      SELECT s.id FROM teammate t
+        JOIN teammate s ON lower(s.email) = lower(t.email) AND s.provisional
+       WHERE t.id = ${req.teammate_id}::uuid AND NOT t.provisional
+    )`
     await db.transaction(async (tx) => {
       await tx.execute(sql`
-        DELETE FROM usage_rollup_daily WHERE teammate_id = ${req.teammate_id}::uuid
+        DELETE FROM usage_rollup_daily
+         WHERE (teammate_id = ${req.teammate_id}::uuid OR teammate_id IN ${standIns})
+           AND day >= ${PROVIDER_ARCHIVE_FLOOR}
       `)
       await tx.execute(
-        upsertFromCells(cellsSelect(sql`u.teammate_id = ${req.teammate_id}::uuid`)),
+        upsertFromCells(
+          cellsSelect(sql`(u.teammate_id = ${req.teammate_id}::uuid OR u.teammate_id IN ${standIns})
+            AND u.ts_event >= ${PROVIDER_ARCHIVE_FLOOR_TS}`),
+        ),
       )
-      /*
-       * Delete EXACTLY the request that was read, matched on its stamp.
-       *
-       * `<=` looked equivalent and was not: a request arriving during the
-       * rebuild is work this run did not do, and any comparison that admits
-       * "at or before" can consume it. Two ways it did. Enqueues stamped
-       * transaction-start `now()`, so a slow writer's request could carry an
-       * instant from before this capture; and `DO UPDATE SET requested_at`
-       * overwrote unconditionally, so a fresh request could move an existing
-       * stamp BACKWARD into the delete window. Both dropped an invalidation
-       * whose work was never done, leaving the rollup wrong until the wide
-       * sweep -- the exact durability the read gate now depends on.
-       *
-       * The STRICTLY ADVANCING stamp at every enqueue site is what closes it,
-       * and equality here is what consumes the closure. A request always ends
-       * up with an instant no earlier-captured value can equal, so this delete
-       * can only ever remove the exact row this run served.
-       *
-       * Strictly advancing, not merely "current": statement_timestamp() is
-       * fixed when the enqueue STATEMENT starts, so a statement that began
-       * before this capture and committed after the recompute could otherwise
-       * leave GREATEST() returning the captured value unchanged -- and this
-       * delete would consume work the recompute never saw. The
-       * `+ interval '1 microsecond'` term removes that case by construction.
-       */
-      await tx.execute(sql`
-        DELETE FROM usage_rollup_refresh
-        WHERE teammate_id = ${req.teammate_id}::uuid
-          AND requested_at = ${req.requested_at}::timestamptz
-      `)
+      await restateSessionsForPeople(tx, {
+        owned: sql`(teammate_id = ${req.teammate_id}::uuid OR teammate_id IN ${standIns})
+          AND day >= ${PROVIDER_ARCHIVE_FLOOR}`,
+        cellsPredicate: sql`(u.teammate_id = ${req.teammate_id}::uuid OR u.teammate_id IN ${standIns})
+          AND u.ts_event >= ${PROVIDER_ARCHIVE_FLOOR_TS}`,
+      })
+      await consumeRefreshRequest(tx, req)
     })
   }
   return queued.length
+}
+
+interface RebuildRequest extends Record<string, unknown> {
+  id: string
+  generation: string
+  people: string[] | null
+  first_day: string
+  last_day: string
+  tool: string | null
+}
+
+async function drainRebuildRequests(
+  db: Db,
+  budget: { chunks: number },
+): Promise<{ drained: number; cells: number; changed: number }> {
+  const requests = [
+    ...(await db.execute<RebuildRequest>(sql`
+      SELECT id::text AS id, generation::text AS generation, people::text[] AS people,
+             first_day::text AS first_day, last_day::text AS last_day, tool
+        FROM usage_rollup_rebuild
+       ORDER BY requested_at ASC, id ASC
+       LIMIT ${MAX_REBUILDS_PER_RUN}
+    `)),
+  ]
+  let drained = 0
+  let cells = 0
+  let changed = 0
+  for (const req of requests) {
+    if (budget.chunks <= 0) break
+    const clear = sql`
+      DELETE FROM usage_rollup_rebuild
+       WHERE id = ${req.id}::bigint AND generation = ${req.generation}::bigint
+      RETURNING 1`
+
+    if (req.people !== null && req.people.length <= REBUILD_PEOPLE_SWITCH) {
+      const people = sql`(
+        SELECT p::uuid AS id FROM unnest(${sql.param(req.people)}::text[]) AS p
+        UNION
+        SELECT s.id FROM teammate t
+          JOIN teammate s ON lower(s.email) = lower(t.email) AND s.provisional
+         WHERE t.id = ANY(${sql.param(req.people)}::uuid[]) AND NOT t.provisional
+      )`
+      const toolOfView = req.tool === null ? sql`` : sql`AND u.tool = ${req.tool}`
+      const toolOfRollup = req.tool === null ? sql`` : sql`AND tool = ${req.tool}`
+      await db.transaction(async (tx) => {
+        const gone = await tx.execute(sql`
+          DELETE FROM usage_rollup_daily
+           WHERE teammate_id IN (SELECT id FROM ${people} AS who)
+             AND day >= ${req.first_day}::date AND day <= ${req.last_day}::date
+             AND day >= ${PROVIDER_ARCHIVE_FLOOR}
+             ${toolOfRollup}
+          RETURNING 1`)
+        const ins = await tx.execute<{ n: string }>(
+          upsertFromCells(
+            cellsSelect(sql`
+              u.teammate_id IN (SELECT id FROM ${people} AS who)
+              AND u.ts_event >= (${req.first_day}::timestamp AT TIME ZONE 'UTC')
+              AND u.ts_event < ((${req.last_day}::date + 1)::timestamp AT TIME ZONE 'UTC')
+              AND u.ts_event >= ${PROVIDER_ARCHIVE_FLOOR_TS}
+              ${toolOfView}`),
+          ),
+        )
+        await restateSessionsForPeople(tx, {
+          owned: sql`teammate_id IN (SELECT id FROM ${people} AS who)
+            AND day >= ${req.first_day}::date AND day <= ${req.last_day}::date
+            AND day >= ${PROVIDER_ARCHIVE_FLOOR}
+            ${toolOfRollup}`,
+          cellsPredicate: sql`
+            u.teammate_id IN (SELECT id FROM ${people} AS who)
+            AND u.ts_event >= (${req.first_day}::timestamp AT TIME ZONE 'UTC')
+            AND u.ts_event < ((${req.last_day}::date + 1)::timestamp AT TIME ZONE 'UTC')
+            AND u.ts_event >= ${PROVIDER_ARCHIVE_FLOOR_TS}
+            ${toolOfView}`,
+        })
+        const n = Number([...ins][0]?.n ?? 0)
+        cells += n
+        changed += n + [...gone].length
+        if ([...(await tx.execute(clear))].length > 0) drained += 1
+      })
+      budget.chunks -= 1
+      continue
+    }
+
+    const [picked] = [
+      ...(await db.execute<{ first_day: string; last_day: string; tool: string | null }>(sql`
+        UPDATE usage_rollup_rebuild SET rewind_day = NULL
+         WHERE id = ${req.id}::bigint
+        RETURNING first_day::text AS first_day, last_day::text AS last_day, tool
+      `)),
+    ]
+    if (!picked) continue
+    const days = [
+      ...(await db.execute<DayRow>(sql`
+        SELECT (d::date)::text AS day
+          FROM generate_series(${picked.first_day}::date, ${picked.last_day}::date, interval '1 day') AS d
+         ORDER BY d
+         LIMIT ${budget.chunks * CHUNK_DAYS}
+      `)),
+    ].map((r) => r.day)
+    let through: string | null = null
+    for (const chunk of chunksOf(days)) {
+      const res = await rebuildChunk(db, chunk, picked.tool)
+      cells += res.cells
+      changed += res.changed
+      budget.chunks -= 1
+      through = chunk[chunk.length - 1]!
+    }
+    if (through === null) continue
+    const [settled] = [
+      ...(await db.execute<{ finished: boolean }>(sql`
+        WITH cur AS (
+          SELECT id, last_day,
+                 LEAST(${through}::date + 1, COALESCE(rewind_day, ${through}::date + 1)) AS next_day
+            FROM usage_rollup_rebuild WHERE id = ${req.id}::bigint
+             FOR UPDATE
+        ), finished AS (
+          DELETE FROM usage_rollup_rebuild r USING cur
+           WHERE r.id = cur.id AND cur.next_day > cur.last_day
+          RETURNING 1
+        ), moved AS (
+          UPDATE usage_rollup_rebuild r SET first_day = cur.next_day, rewind_day = NULL
+            FROM cur
+           WHERE r.id = cur.id AND cur.next_day <= cur.last_day
+          RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM finished) AS finished
+      `)),
+    ]
+    if (settled?.finished) drained += 1
+  }
+  return { drained, cells, changed }
 }
 
 export async function runUsageRollup(
@@ -383,25 +693,18 @@ export async function runUsageRollup(
     refreshDays?: number
     retagLookbackDays?: number
     maxChunksPerRun?: number
-    /** Test seam: pay the wide pass now, regardless of the hour/marker gate. */
     forceWide?: boolean
-    /** Test seam: UTC hour at/after which the gate opens (default WIDE_HOUR_UTC). */
     wideHourUtc?: number
   } = {},
 ): Promise<UsageRollupResult> {
+  const startedAt = Date.now()
+  const partitionsResult = await partitionsStep(db)
   const retagLookbackDays = opts.retagLookbackDays ?? DEFAULT_RETAG_LOOKBACK_DAYS
   const maxChunks = opts.maxChunksPerRun ?? MAX_CHUNKS_PER_RUN
 
   const isBackfill = await isBackfillMode(db)
-  const lookback = await resolveLookbackDays(db, retagLookbackDays)
-  // Runs in BOTH modes, so a write racing the backfill is not stranded behind
-  // the "day already has rows" resume probe.
-  const signalDays = await staleSignalDays(db, { lookbackDays: lookback })
+  const signalSlices = await staleSignalSlices(db, { since: rollupLookbackSinceSql(retagLookbackDays) })
 
-  // The wide gate (O5) applies only to incremental runs on the DEFAULT window:
-  // backfill has full-history semantics of its own, and an explicit
-  // opts.refreshDays is the caller's window — it must neither consume nor
-  // write the once-per-day marker.
   let wide = false
   let todayUtc: string | null = null
   if (!isBackfill && opts.refreshDays == null) {
@@ -410,71 +713,108 @@ export async function runUsageRollup(
     wide = opts.forceWide === true || gate.wide
   }
 
-  let days: string[]
-  let windowDays: string[] = []
-  let backfillHasRemainder = false
-  if (isBackfill) {
-    const missing = await missingBackfillDays(db)
-    const capped = missing.slice(0, maxChunks * CHUNK_DAYS)
-    backfillHasRemainder = missing.length > capped.length
-    days = [...new Set([...capped, ...signalDays])].sort()
-  } else {
-    const refreshDays = opts.refreshDays ?? (wide ? REFRESH_DAYS : NARROW_REFRESH_DAYS)
-    windowDays = await trailingWindowDays(db, refreshDays, todayUtc)
-    days = [...new Set([...windowDays, ...signalDays])].sort()
-  }
+  const missing = isBackfill ? await missingBackfillDays(db) : []
+  const windowDays = isBackfill
+    ? []
+    : await trailingWindowDays(db, opts.refreshDays ?? (wide ? REFRESH_DAYS : NARROW_REFRESH_DAYS), todayUtc)
+  const plan = planRollupUnits({ isBackfill, missing, windowDays, signalSlices, maxChunks })
+  let backfillHasRemainder = plan.backfillHasRemainder
+  const units = plan.units
 
-  // The COMBINED set is capped per invocation — a historical re-pull stamps a
-  // fresh write instant on every affected day, and an uncapped union would put
-  // the whole estate's history into one run, straight past the dispatch
-  // budget. The remainder is not lost: a recomputed day drops OUT of the
-  // signal (staleSignalDays' refresh_at filter), so successive capped runs
-  // advance through the set instead of re-taking the same slice, and
-  // capped-out backfill days re-derive from the missing-day probe.
-  const uncapped = days
-  days = days.slice(0, maxChunks * CHUNK_DAYS)
-  if (isBackfill && uncapped.length > days.length) {
-    // Signal days can displace missing days past the cap; completion must be
-    // judged on what actually RAN, or the kv marker would seal a backfill
-    // with unprocessed history behind it.
-    const ran = new Set(days)
-    backfillHasRemainder ||= uncapped.some((d) => !ran.has(d))
+  const reserved = !isBackfill && maxChunks > 1 && (await hasPendingRebuild(db)) ? 1 : 0
+  let taken = units.slice(0, maxChunks * CHUNK_DAYS)
+  let toGive = taken.length - (maxChunks - reserved) * CHUNK_DAYS
+  if (toGive > 0) {
+    const windowDay = new Set(windowDays)
+    taken = taken
+      .reverse()
+      .filter((unit) => {
+        if (toGive <= 0 || (unit.tool === null && windowDay.has(unit.day))) return true
+        toGive -= 1
+        return false
+      })
+      .reverse()
   }
+  const leavesSlices = !isBackfill && units.length > taken.length
+  if (isBackfill && units.length > taken.length) {
+    backfillHasRemainder = true
+  }
+  const daysByTool = new Map<string | null, string[]>()
+  for (const unit of taken) {
+    const days = daysByTool.get(unit.tool)
+    if (days) days.push(unit.day)
+    else daysByTool.set(unit.tool, [unit.day])
+  }
+  const ran: Array<{ days: string[]; tool: string | null }> = [...daysByTool.entries()].flatMap(([tool, days]) =>
+    chunksOf(days).map((chunk) => ({ days: chunk, tool })),
+  )
 
   let cells = 0
-  for (let i = 0; i < days.length; i += CHUNK_DAYS) {
-    cells += await recomputeDayChunk(db, days.slice(i, i + CHUNK_DAYS))
+  let cellsChanged = 0
+  let daysRecomputed = 0
+  let slicesRecomputed = 0
+  for (const unit of ran) {
+    const res = await rebuildChunk(db, unit.days, unit.tool)
+    cells += res.cells
+    cellsChanged += res.changed
+    if (unit.tool === null) daysRecomputed += unit.days.length
+    else slicesRecomputed += unit.days.length
   }
 
-  // dr-H5: the 'wide-through' marker is written ONLY here — after EVERY chunk
-  // of the wide run committed — and only when the cap displaced none of the
-  // wide window's own days (old signal days sort first and can push the recent
-  // edge past the cap). A crashed or truncated wide run leaves the marker
-  // stale, so the next gated run re-runs wide.
+  await registerTools(db, [...new Set(taken.map((unit) => unit.day))])
+
   if (wide && todayUtc != null) {
-    const ran = new Set(days)
-    if (windowDays.every((d) => ran.has(d))) {
+    const ranWhole = new Set(ran.filter((u) => u.tool === null).flatMap((u) => u.days))
+    if (windowDays.every((d) => ranWhole.has(d))) {
       await db.execute(sql`
         INSERT INTO kv_store (mount, key, value)
-        VALUES ('usage-rollup', 'wide-through', ${todayUtc})
+        VALUES ('usage-rollup', 'wide-through', ${todayUtc}), ('usage-rollup', ${WIDE_DAYS_KEY}, ${String(REFRESH_DAYS)})
         ON CONFLICT (mount, key)
         DO UPDATE SET value = EXCLUDED.value, updated_at = now()
       `)
     }
   }
 
-  // NEVER during backfill: a per-teammate recompute would materialise a
-  // PARTIAL day (one teammate's rows), and the resume probe treats "day has
-  // rows" as "day is done" — it would skip that day for everyone else. The
-  // queue survives and drains on the first incremental run.
+  let analyzedLanes = false
+  if (wide) {
+    try {
+      await db.execute(sql`SELECT analyze_partitioned_lanes()`)
+      analyzedLanes = true
+    } catch (err) {
+      console.warn('[usage-rollup] analyze_partitioned_lanes failed:', err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const refreshedTeammates = isBackfill ? 0 : await drainRefreshQueue(db)
+  const rebuilds = isBackfill
+    ? { drained: 0, cells: 0, changed: 0 }
+    :
+      await drainRebuildRequests(db, { chunks: Math.max(0, maxChunks - Math.ceil(taken.length / CHUNK_DAYS)) })
+  cells += rebuilds.cells
+  cellsChanged += rebuilds.changed
+
+  const unitPlacementMoves = await markPlacementMoves(db)
+  const unit = await drainUnitDirty(db, { deadline: startedAt + UNIT_DRAIN_DEADLINE_MS })
+  // why(invariant): billed months stay marked dirty when this fails and the next run retries them, so it must not stop the usage cells
+  let billed: BilledUnitRollupResult = { placementMoves: 0, microsoftMarked: 0, coverageDaysRecorded: 0, rebuilt: [], remaining: true }
+  try {
+    billed = await runBilledUnitRollup(db, { now: new Date(startedAt), deadline: startedAt + BILLED_DRAIN_DEADLINE_MS })
+  } catch (err) {
+    console.warn('[usage-rollup] billed unit rollup failed:', err instanceof Error ? err.message : String(err))
+  }
+  // why(invariant): alerts never fire on incomplete inputs; a failed billed rebuild or months still queued mean the stored amounts are stale
+  if (!billed.remaining) await evaluateBudgetAlerts(db as never, new Date(startedAt))
+
+  if (!isBackfill) {
+    await (leavesSlices
+      ? db.execute(sql`
+          INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', ${SLICES_DEFERRED_KEY}, now()::text)
+          ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value`)
+      : db.execute(sql`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = ${SLICES_DEFERRED_KEY}`))
+  }
 
   const backfillComplete = !(isBackfill && backfillHasRemainder)
   if (isBackfill && backfillComplete) {
-    // The worker-OWNED completion marker — run-health's worker_run bookkeeping
-    // is deliberately fail-open, and a persistence gap there would otherwise
-    // pin every future run in backfill mode, each paying a full-history
-    // missing-day enumeration.
     await db.execute(sql`
       INSERT INTO kv_store (mount, key, value)
       VALUES ('usage-rollup', 'backfill-complete', now()::text)
@@ -484,12 +824,21 @@ export async function runUsageRollup(
 
   return {
     mode: isBackfill ? 'backfill' : 'incremental',
-    daysRecomputed: days.length,
+    daysRecomputed,
+    slicesRecomputed,
     cells,
+    cellsChanged,
     refreshedTeammates,
-    // A backfill with unprocessed days left reports FALSE, so the next run
-    // stays in backfill and continues where this one stopped.
+    rebuildsDrained: rebuilds.drained,
+    unitPlacementMoves,
+    unitSlicesSummed: unit.slices,
+    unitSlicesRemaining: unit.remaining,
+    billedMonthsRebuilt: billed.rebuilt.length,
+    billedMonthsRemaining: billed.remaining,
     backfillComplete,
+    slicesDeferred: units.length > taken.length,
     wide,
+    ...partitionsResult,
+    analyzedLanes,
   }
 }

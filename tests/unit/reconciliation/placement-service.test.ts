@@ -1,7 +1,3 @@
-/*
- * provisionAndPlace orchestration — unit tests with a fake store + mock directory.
- * Ordering: cost-centre → manager-chain UNIT (chargeable) → region holding → global.
- */
 import { describe, it, expect, vi } from 'vitest'
 import {
   provisionAndPlace,
@@ -103,17 +99,12 @@ describe('provisionAndPlace', () => {
     const store = fakeStore()
     const r = await provisionAndPlace('ghost@example.com', {
       store, lookupDirectory: async () => null,
-      derivePlacement: fakeDerive({ orgUnitId: 'ou-mp', via: 'unit' }), // must NOT be consulted
+      derivePlacement: fakeDerive({ orgUnitId: 'ou-mp', via: 'unit' }),
     })
     expect(r).toMatchObject({ reason: 'directory-miss', placedVia: 'global' })
     expect(store.createBillTeammate).toHaveBeenCalledWith(expect.objectContaining({ orgUnitId: 'ou-unplaced' }))
   })
 
-  /*
-   * C3 — the worklist's Department/Company columns are fed by capturing the
-   * directory record this lane ALREADY fetched. Three properties, because each
-   * one is a different way of getting it wrong.
-   */
   describe('directory snapshot', () => {
     it('captures department + company from the record already in hand', async () => {
       const store = fakeStore()
@@ -165,7 +156,7 @@ describe('provisionAndPlace', () => {
     const r = await provisionAndPlace('dev@example.com', { store, lookupDirectory: async () => dirUser('CC-4310') })
     expect(r).toMatchObject({ homed: false })
     expect(store.homeTeammate).not.toHaveBeenCalled()
-    expect(store.setPlacementProvenance).not.toHaveBeenCalled() // only stamped when homed
+    expect(store.setPlacementProvenance).not.toHaveBeenCalled()
     expect(r.replayedBills).toBe(3)
   })
 

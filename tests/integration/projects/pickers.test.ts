@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Scoped pickers for non-admins (A13): teammates (existing, active, confirmed
- * only; the contract the PM-powers track consumes), Business Units across
- * regions with the caller's own, and the similar-project duplicate hint.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'

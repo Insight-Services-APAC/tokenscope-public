@@ -1,28 +1,9 @@
-/*
- * parseWorkerOpts — the run-worker endpoint's per-dispatch body parser.
- *
- * The endpoint (server/api/v1/internal/run-worker/[name].post.ts) threads the
- * parsed opts into `entry.run(db, { runId, opts })`. This unit test pins the
- * PARSE contract directly (no Nitro boot, no DB), mirroring the event-construction
- * style of internal-request.test.ts:
- *   - `{deepRescan:true}` parses to { deepRescan: true } → forced deep-rescan.
- *   - empty / absent / whitespace / `{}` body → undefined (auto path).
- *   - malformed body (non-JSON, wrong type, array) → undefined, NEVER throws.
- *   - unknown keys are stripped (forward-compatible).
- *
- * The last point matters: a malformed body must degrade to no-opts rather than
- * 500ing a scheduled dispatch — the whole point is that the operator lever is
- * safe to mis-use.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { createEvent } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { parseWorkerOpts } from '../../../server/workers/run-worker-opts'
 
-// Build an h3 event whose cached raw body is `body`. We seed the SAME cache slot
-// h3's readRawBody reads (event._requestBody), which is how the endpoint sees the
-// body already-read by verifyInternalRequest.
 function makeEvent(body: string | undefined) {
   const socket = new Socket()
   const req = new IncomingMessage(socket)
@@ -94,16 +75,6 @@ describe('parseWorkerOpts', () => {
   })
 })
 
-/*
- * startingAt / endingAt (#142) — the analytics-poll window override. The parser
- * enforces the YYYY-MM-DD SHAPE plus CALENDAR validity (2026-13-40 must fail
- * here with a clean validation path, not later as a Postgres ::date cast
- * error); pairing + span validity ("both set, startingAt <= endingAt") is the
- * registry's job, so a lone startingAt is KEPT
- * here and dropped there. Any shape violation fails the whole safeParse →
- * undefined → auto window (the fail-soft HTTP semantics: an operator typo must
- * never 500 a scheduled dispatch).
- */
 describe('parseWorkerOpts — startingAt / endingAt (#142 window override)', () => {
   it('a valid YYYY-MM-DD pair is kept verbatim', async () => {
     const opts = await parseWorkerOpts(makeEvent('{"startingAt":"2026-01-01","endingAt":"2026-06-30"}'))
@@ -149,11 +120,6 @@ describe('parseWorkerOpts — startingAt / endingAt (#142 window override)', () 
   })
 })
 
-/*
- * externalOrgId (#142) — the analytics-poll org-scoping companion to the window
- * override. The parser only requires a non-empty string; whether the id matches
- * a reconciled org is the poller's concern (unknown id → clean no-op there).
- */
 describe('parseWorkerOpts — externalOrgId (#142 org scoping)', () => {
   it('a non-empty externalOrgId is kept verbatim', async () => {
     const opts = await parseWorkerOpts(makeEvent('{"externalOrgId":"org-acme"}'))
@@ -176,16 +142,6 @@ describe('parseWorkerOpts — externalOrgId (#142 org scoping)', () => {
   })
 })
 
-/*
- * lookbackDays / sessionIds — the joiner RECOVERY options.
- *
- * These exist because a recovery run must be able to reach past the reader's
- * 7-day default; without them a "recover the backlog" invocation silently
- * recovered only the last week and reported success. They are strict on purpose,
- * and this parser is fail-soft, so the combination has a sharp edge: a malformed
- * option drops the WHOLE opts object and the run takes its default path with a
- * green result. Pinned so that edge stays visible and the guard rails hold.
- */
 describe('parseWorkerOpts — joiner recovery options', () => {
   const ID_A = '11111111-1111-4111-8111-111111111111'
   const ID_B = '22222222-2222-4222-8222-222222222222'
@@ -198,15 +154,10 @@ describe('parseWorkerOpts — joiner recovery options', () => {
   })
 
   it('REJECTS lookbackDays without sessionIds — an unscoped widened read is a self-DoS', async () => {
-    // Full selection re-read at 90 days, serially, past the worker gateway
-    // ceiling: the handler holds the single-flight lock and every scheduled tick
-    // 409s, stopping attribution fleet-wide for the duration.
     await expect(parseWorkerOpts(makeEvent('{"lookbackDays":90,"deepRescan":true}'))).resolves.toBeUndefined()
   })
 
   it('REJECTS a widened read without deepRescan — the watermark would silently gut it', async () => {
-    // Post-deploy the watermark is fresh, so a 90-day scan returns almost
-    // nothing while every evidence field reads green. Pairing is enforced.
     await expect(
       parseWorkerOpts(makeEvent(`{"sessionIds":["${ID_A}"],"lookbackDays":90}`)),
     ).resolves.toBeUndefined()
@@ -274,9 +225,6 @@ describe('parseWorkerOpts — widened recovery batch cap', () => {
   })
 
   it('REJECTS a widened run above the batch cap — scoping alone does not bound the cost', async () => {
-    // 500 ids at 90 days is the same serial round-trip count as the unscoped
-    // body the refinement already rejects, and the explicit-ids read path has
-    // neither a LIMIT nor a window of its own.
     await expect(
       parseWorkerOpts(makeEvent(JSON.stringify({ sessionIds: ids(51), lookbackDays: 90, deepRescan: true }))),
     ).resolves.toBeUndefined()
@@ -288,15 +236,6 @@ describe('parseWorkerOpts — widened recovery batch cap', () => {
   })
 })
 
-/*
- * The DIAGNOSTIC content of a rejection, not just the fact of it.
- *
- * parseWorkerOpts is fail-soft, so every rejection looks identical at the call
- * site: opts dropped, run degrades to a default tick, HTTP 200. The warn line is
- * therefore the operator's ONLY clue about which field they got wrong during a
- * recovery under a retention deadline. Asserting only "it was rejected" leaves
- * the field name, the path, and the reason free to rot.
- */
 describe('parseWorkerOpts — rejection diagnostics name the offending field', () => {
   const ID = '11111111-1111-4111-8111-111111111111'
   const ids = (n: number) => Array.from({ length: n }, () => ID)
@@ -313,9 +252,6 @@ describe('parseWorkerOpts — rejection diagnostics name the offending field', (
 
   it('says lookbackDays needs sessionIds, naming the field via the issue PATH', async () => {
     const out = await warnFor('{"lookbackDays":90}')
-    // Assert the "<path>: <message>" form, not just the word: the message text
-    // happens to contain "lookbackDays" too, so a looser match cannot tell a
-    // missing issue path from a present one (the sweep caught exactly that).
     expect(out).toMatch(/lookbackDays: lookbackDays requires sessionIds/)
   })
 

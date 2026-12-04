@@ -1,24 +1,4 @@
 // @vitest-environment node
-/*
- * The report response cache AT THE HANDLERS — the plan's T3/T4/T6/T8
- * (docs/design/reporting-consolidation/09-reports-performance-plan.md D5-D8)
- * proven against real endpoints on a real Postgres:
- *
- *   T3 — the key IS the security boundary: a second identity with identical
- *        params MISSES the first's entry; the same identity HITS; a different
- *        `ccId` route param MISSES (r1-H1). Cached cross-user leakage would be
- *        a security defect — these assertions are the fence.
- *   T4 — coalescing: identical concurrent requests share ONE computation (the
- *        retry-storm killer), and both callers get the same body.
- *   T6 — the D8 scan memo: CONCURRENT drivers requests on different axes
- *        (different response-cache keys) still share ONE concentration scan.
- *   T8 — Cache-Control: `private, max-age=<ttl>` + `Vary: Cookie` when the
- *        cache is enabled; ABSENT when disabled (the VITEST default).
- *
- * The cache is opt-in here via TOKENSCOPE_REPORT_CACHE_TTL_MS — every other
- * test file in this repo runs with the VITEST zero-TTL default and sees
- * uncached behaviour.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -117,19 +97,9 @@ beforeAll(async () => {
   }
   tmOne = await mkTeammate('one@rcx.test', ccA)
   tmTwo = await mkTeammate('two@rcx.test', ccB)
-  /*
-   * mig 0129: `sess()` here takes teammateId as a PARAMETER (always with the
-   * hardcoded role 'platform-admin') and every caller in this file passes
-   * either tmOne or tmTwo — two REAL, dedicated per-persona rows, never a
-   * shared sentinel and never reused for a role expected to stay unelevated.
-   * This file is about cache-key/coalescing behaviour, not RBAC narrowness, so
-   * granting both permissions directly to both is safe — needed for the
-   * `region=all&...` (whole-company) calls and the cross-ccId drill calls to
-   * reach 200 at all under the new grants model.
-   */
+  // why(rbac): tmOne and tmTwo are dedicated rows used only by this file's sessions, so their grants widen no persona under test.
   await grantReportAccess(c, tmOne)
   await grantReportAccess(c, tmTwo)
-  // A little spend so the composite has something to aggregate.
   await c`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source,
       region_id, org_unit_id, cost_owning_unit_id, dimension_source)
     VALUES (${tmOne}::uuid, '2026-07-10'::date, 'claude-ai', 1000, 1000, 12, 'anthropic-analytics-api',
@@ -158,7 +128,7 @@ describe('T3 — the key is the security boundary', () => {
 
     await regionHandler(ev(sess(tmTwo), q).event)
     s = reportCacheStats()
-    expect(s.responseMisses).toBe(2) // tmTwo could NOT read tmOne's entry
+    expect(s.responseMisses).toBe(2)
   })
 
   it('a different ccId route param MISSES (r1-H1) — drills never share a body', async () => {
@@ -170,7 +140,6 @@ describe('T3 — the key is the security boundary', () => {
     expect(s.responseHits).toBe(0)
     expect((d1 as { cc: { id: string } }).cc.id).toBe(ccA)
     expect((d2 as { cc: { id: string } }).cc.id).toBe(ccB)
-    // And the same drill again HITS.
     await ccDrillHandler(ev(sess(tmOne), q, { ccId: ccA }).event)
     expect(reportCacheStats().responseHits).toBe(1)
   })
@@ -178,19 +147,6 @@ describe('T3 — the key is the security boundary', () => {
 
 describe('T4 — identical concurrent requests share one computation', () => {
   it('two concurrent composite calls: ONE computation, equal bodies', async () => {
-    /*
-     * The invariant is ONE COMPUTATION, and that is what is asserted. Which
-     * sharing mechanism serves the second request — `join` (the first is still
-     * in flight) or `hit` (it had already landed) — is decided by scheduling,
-     * and pinning `responseJoins === 1` pinned the outcome of a race: on a
-     * loaded CI runner the first computation can finish before the second
-     * registers, and the run goes red having demonstrated nothing wrong. Both
-     * outcomes mean the same thing here, because `miss` is the ONLY branch that
-     * calls compute().
-     *
-     * The join path itself is covered deterministically below, with a compute
-     * this test controls, rather than by hoping two handlers overlap.
-     */
     const q = 'region=all&month=2026-07'
     const [a, b] = await Promise.all([
       regionHandler(ev(sess(tmOne), q).event),
@@ -206,13 +162,6 @@ describe('T4 — identical concurrent requests share one computation', () => {
   })
 
   it('the JOIN path: a second caller arriving mid-flight never calls compute again', async () => {
-    /*
-     * Deterministic by construction. The first compute parks on a promise this
-     * test resolves, so the second caller is GUARANTEED to arrive while the
-     * entry is in flight — the exact window the handler test above cannot pin.
-     * computes === 1 is the assertion that matters; responseJoins proves it was
-     * the in-flight branch and not a cache hit that delivered it.
-     */
     let computes = 0
     let release!: () => void
     const parked = new Promise<void>((r) => {
@@ -226,8 +175,6 @@ describe('T4 — identical concurrent requests share one computation', () => {
     }
 
     const first = withReportCache(ev(sess(tmOne)).event, key, compute)
-    // Yield until the first call has registered as in flight. It cannot finish
-    // in the meantime: compute() is parked until this test says otherwise.
     while (reportCacheStats().responseMisses === 0) await new Promise((r) => setImmediate(r))
 
     const second = withReportCache(ev(sess(tmOne)).event, key, compute)
@@ -248,10 +195,8 @@ describe('T6 — the D8 scan memo shares across DIFFERENT response keys', () => 
       driversHandler(ev(sess(tmOne), q('model')).event),
     ])
     const s = reportCacheStats()
-    expect(s.responseMisses).toBe(2) // different axes = different responses
-    expect(s.memoMisses).toBe(1) // ONE concentration computation…
-    // …and the other request read it — joined in flight or hit the fresh
-    // entry, whichever the race produced. Either way: not a second scan.
+    expect(s.responseMisses).toBe(2)
+    expect(s.memoMisses).toBe(1)
     expect(s.memoHits + s.memoJoins).toBe(1)
   })
 })

@@ -1,18 +1,4 @@
 <script setup lang="ts">
-/*
- * OrgTree — LTREE depth-indented tree of org units (design-notes
- * §Screen 5 Org units tab).
- *
- * Rows are passed in path-order; depth is `nlevel(path)` from the
- * server. Children are computed by parent_id and indented by depth.
- * Chevron caret toggles collapse per-node. The root node's
- * children render expanded by default; deeper nodes start collapsed.
- *
- * Node identifier surfaces: `data-testid="org-node-{code}"` is used
- * by tests (code is unique-per-region today via region-prefix in
- * the seed); `data-path` is the globally-unique LTREE path for
- * downstream selectors that need cross-region uniqueness.
- */
 import { ref, computed } from 'vue'
 
 export interface OrgNode {
@@ -24,20 +10,9 @@ export interface OrgNode {
   display_name: string
   unit_type: string
   is_cost_owning_unit: boolean
+  finance_code?: string | null
   teammate_count: number
   project_count: number
-  // J4 (mig 0048): active P&L owners of this unit (cost-owning units only).
-  //
-  // C8b/C8c — each owner carries whether the manager-chain walk can actually USE
-  // them, straight from the walk's own condition (server/api/v1/admin/
-  // org-units.get.ts):
-  //   placement_status 'resolves'  → the walk places reports into this unit;
-  //                    'ambiguous' → they own >1 active cost-owning unit, so the
-  //                                  walk skips them and they place NOBODY;
-  //                    'inert'     → they own none the walk can see (placeholder
-  //                                  identity, or a non-cost-owning unit).
-  //   places_count     → teammates in this unit whose recorded chain placement
-  //                      names this owner. Realised reach, not a projection.
   owners: Array<{
     teammate_id: string
     display_name: string | null
@@ -46,13 +21,6 @@ export interface OrgNode {
     owns_unit_count: number
     places_count: number
   }>
-  // C9 — this is the region's catch-all root (`default`), and how much of what
-  // is in it does not belong there. Present on that node only; null elsewhere.
-  //   direct_reports     their manager IS an owner of this unit — expected.
-  //   not_direct_reports their manager is NOT — they landed here because the
-  //                      chain walk found no nearer owner. THE warning.
-  //   manager_unknown    never looked up. Not counted as misplaced: that number
-  //                      shrinks by running a placement pass, not by placing.
   is_default: boolean
   default_occupancy: {
     occupants: number
@@ -67,7 +35,6 @@ const props = defineProps<{
   nodes: OrgNode[]
 }>()
 
-// Index children by parent_id for O(1) lookups.
 const childrenByParent = computed(() => {
   const map = new Map<string | null, OrgNode[]>()
   for (const n of props.nodes) {
@@ -80,11 +47,8 @@ const childrenByParent = computed(() => {
 
 const roots = computed<OrgNode[]>(() => childrenByParent.value.get(null) ?? [])
 
-// Start with the root expanded; deeper nodes collapsed.
 const expanded = ref(new Set<string>())
-// Seed: every root expanded.
 for (const r of roots.value) expanded.value.add(r.id)
-// Force reactivity (Set mutation isn't tracked).
 expanded.value = new Set(expanded.value)
 
 function toggle(id: string) {

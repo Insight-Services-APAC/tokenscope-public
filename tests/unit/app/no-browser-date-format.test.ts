@@ -1,23 +1,3 @@
-/*
- * RATCHET (#633): dates under app/ go through the shared formatters.
- *
- * An instant renders through `fmtInstant` ("12 Nov 2026, 19:05", the viewer's
- * zone); a UTC day through `fmtUtcDay`; never the browser's own default style,
- * which prints "11/12/2026" in one browser and "12/11/2026" in the next, and
- * converts a day bucket into the wrong day west of UTC (CLAUDE.md "The clock").
- *
- * What fails:
- *   - any `.toLocaleDateString(` / `.toLocaleTimeString(` call, and
- *   - a `.toLocaleString(` call on `new Date(...)`, or one whose options name a
- *     date field (month, day, year, hour, minute, second, weekday, dateStyle,
- *     timeStyle),
- * unless its options say `timeZone: 'UTC'`: a provider month or day labelled
- * in UTC is the rule, not an exception to it.
- *
- * What passes: number formatting (`n.toLocaleString()`, `count.toLocaleString('en')`),
- * which has no receiver `new Date(` and no date options. Named exceptions live
- * in ALLOWED with the reason.
- */
 import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
@@ -25,7 +5,6 @@ import { join, relative } from 'node:path'
 const ROOT = join(__dirname, '..', '..', '..')
 const APP = join(ROOT, 'app')
 
-/* file -> why it may format dates itself. */
 const ALLOWED: Record<string, string> = {
   'app/composables/useFormat.ts': 'the shared formatters themselves',
 }
@@ -42,7 +21,6 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
-/** The text of the call's parentheses, starting at the `(` at `open`. */
 function argsAt(src: string, open: number): string {
   let depth = 0
   for (let i = open; i < src.length; i++) {

@@ -1,101 +1,9 @@
 <script setup lang="ts">
-/*
- * DriversTable — the ranked driver breakdown with a visible sum-back check.
- *
- * build-design §3/§5 + owner-decisions D-Q6:
- *  - `update:axis` re-pivots the breakdown (practice / teammate / model / …).
- *  - `drill` fires when a row is activated (accessible <button> per row).
- *  - A sum-back CHECK ROW compares Σ(rows) to `headlineUsd` and goes RED on any
- *    mismatch — drivers must reconcile to the headline in the same lane.
- *  - ANY `spendClass:'pooled-usage'` row FORCES the footer
- *    "per-seat share is informational — billing is pooled" (Copilot per-seat
- *    share is never a charge). `pooled-usage` and `estimated` rows render muted
- *    so they never read like a hard dollar — this is also the Overage-Drivers
- *    presentation (a proportional INDICATIVE share, never a charge; D-Q6
- *    layer 3). `indicative` is NOT muted per row; see "one caveat, once" below.
- *    `billed` rows are the EXCEPTION and render as a hard dollar, because they
- *    ARE one: the provider's own money off the billed lane
- *    (`provider_usage_fact`). Muting them would state the opposite of the truth.
- *  - BILLED LANE (`billedLane` prop): a billed axis answers a narrower question
- *    than the attributed axes beside it, so the table says how complete that lane
- *    is instead of letting a smaller headline pass unexplained, and an empty
- *    billed lane reads as "not derived yet" rather than "$0 spent". Its
- *    CONSUMPTION arms (Copilot) render in their OWN block, below the billed
- *    total and never inside it — `provider_usage_fact.cost_usd` is billed money
- *    on an Anthropic row and gross credits on a GitHub one (mig 0120), and the
- *    one thing this table must never do is add them.
- *  - SURFACE MIX (requirement 3): when a row carries `surfaceBreakdown` (the
- *    teammate axis today), an extra column renders a per-lane stacked
- *    indicator — same visual pattern as FinanceCouTable's "Surface mix"
- *    column: FIXED per-lane colours (`vendorLaneColor` — never invented),
- *    per-segment tooltips, and the page's usual `LaneLegend` above the table
- *    (identity is never colour-alone). A row without a breakdown (e.g. the
- *    project axis's folded "(all other — N projects)" tail) renders a muted
- *    placeholder. Segment
- *    Σ === the row's own Spend column exactly (server-guaranteed sum-back).
- *  - USAGE PROVENANCE (requirement 4): a row carrying `provenanceBreakdown`
- *    gets a native tooltip on its driver label naming its otel-emitted /
- *    api-reconciled / provider-usage mix — a "blended row" (e.g. a teammate
- *    with both OTel Claude Code AND ingest-only Claude Chat usage) states the
- *    split rather than silently averaging it away.
- *  - AGAINST BUDGET (04-prototype-delta.md §5b): a row carrying `budgetUsd`
- *    renders CONSUMPTION — "87% of $6,024" — instead of a bare share. A project
- *    owner cannot act on "3% of the company", and that figure only shrinks as
- *    the estate grows; consumption against their own budget is the question they
- *    hold. THREE states: a number is an allocation to consume; `budgetUsd: null`
- *    renders "no budget set" (a missing decision, never 0%); the field being
- *    ABSENT renders as not-applicable, because that row has nothing a budget
- *    could be set on (the untagged bucket, the folded multi-project remainder).
- *  - THE SECOND OPERAND (F5 D25): a row carrying `scopeShareUsd` states how
- *    much of its own total the READING SCOPE carries, as a sub-line under the
- *    value. The cost-centre project axis is the case: `usd` is the project's
- *    total across every centre whose people worked on it — the right operand
- *    against its budget, and the wrong one for "what did MY centre spend". Both
- *    questions are legitimate, so the row answers both instead of the axis
- *    picking one (03-snag-plan §8c). ABSENT means the two are the same number
- *    by construction; this component never synthesises one.
- *  - MODEL TIER (04-prototype-delta.md §5): a row carrying `tierBreakdown`
- *    renders a per-band stacked indicator — the SAME visual pattern as the
- *    surface mix above, with fixed per-band colours (`modelTierColor`). The
- *    BANDING is `fetchTierExposure`'s, never this component's; absence of the
- *    field means "not available", never "no frontier usage", so the column is
- *    absent entirely rather than rendering an empty bar.
- *
- * ── EVERY COLUMN IS NAMED (prototype `note('fix 4', …)`) ─────────────────────
- * "Two bars on one row read as two data series unless the columns are named.
- * They were not, and the second one was unreadable." So the header row names all
- * of them: the AXIS's own word (never a generic "Driver" when the table knows
- * which axis it is showing), each mix column, `share of spend` over the
- * magnitude bar, the caller's word for the value column, and one right-hand
- * column — `Against budget` where the rows carry one, `%` otherwise.
- *
- * The magnitude bar lives IN the row, scaled against the LARGEST row rather than
- * the headline, so a small row is still visible. Its ARIA label states the row's
- * true share of the denominator rather than its bar width — the scaling is a
- * legibility choice, and announcing it would be announcing the wrong number.
- *
- * A caller that renders it is a caller that no longer needs a separate ranked
- * chart above the table; the whole-company Top-drivers card dropped one on that
- * basis (two renderings of one ranking is the divergence `note('fix 4a', …)` is
- * about, one card smaller). Whether any OTHER caller still has one is that
- * caller's business, not a claim this component may make.
- *
- * ── ONE CAVEAT, ONCE (prototype `note('fix 4', …)`) ─────────────────────────
- * "If a figure needs a caveat on every row, the caveat belongs in the card,
- * once." `indicative` was on every row of every attributed table, so it is now a
- * single statement above the table and carries no per-row badge and no muting.
- * `pooled-usage` and `estimated` KEEP theirs: those appear BESIDE rows of a
- * different class in one table, so the marking is per-row information rather
- * than a repeated card-level fact.
- *
- * NO SELECTOR IS ALSO A SHAPE: `axisOptions` may be empty, and then no pivot
- * control renders. The cost-centre heroes use that — their owner has exactly two
- * questions and sees both at once instead of toggling.
- */
-import { computed } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import UiBadge from '../ui/Badge.vue'
 import LaneLegend from './LaneLegend.vue'
 import BudgetStateCell from './BudgetStateCell.vue'
+import { showMoreLabel } from '../../utils/people-paging'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
 import { vendorLaneColor, modelTierColor } from '../../composables/useChartScale'
 import { VENDOR_LANES, type Vendor } from '#shared/usage/vendor'
@@ -107,11 +15,14 @@ import {
   type DriverSurfaceAmount,
   type DriverTierAmount,
   type ModelTierBand,
+  type PeoplePageMeta,
   type SpendClass,
 } from '#shared/reports/types'
 import { consumptionNote } from '#shared/reports/provider-measure'
 import type { DrillTarget } from './drill-contract'
 import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { assignedPartNote } from '#shared/reports/unit-people'
+import { PROJECT_TYPE_LABELS, projectCountNote } from '#shared/reports/split-axes'
 
 export interface AxisOption {
   value: string
@@ -121,81 +32,28 @@ export interface AxisOption {
 const props = withDefaults(
   defineProps<{
     rows: DriverRow[]
-    /** The lane headline the rows must sum back to. */
     headlineUsd: number
-    /**
-     * What `headlineUsd` IS, in the reader's words. Defaults to `'headline'`,
-     * which is right wherever the rows sum back to the figure at the top of the
-     * page — every scope's People/drivers list.
-     *
-     * It is WRONG on the cost-centre Budgets list, and visibly so: those rows
-     * carry each project's OWN total across all cost centres (deliberately —
-     * `cost-centres.ts` D25, "the wrong answer to what did my centre spend on
-     * it"), so the footer read "reconciles to headline $1,726.20 / $1,726.20"
-     * beside a page headline of $302.82, and the People list two columns over
-     * read "reconciles to headline $302.82 / $302.82". Same sentence, two
-     * referents, one screen. The sum-back is arithmetically right in both; only
-     * the noun was borrowed.
-     */
     sumbackLabel?: string
-    /** Currently selected axis (v-model of `update:axis`). Unused with no options. */
     axis?: string
-    /** EMPTY = this table does not pivot, and renders no selector at all. */
     axisOptions?: AxisOption[]
-    /** e.g. "region usage" — rendered as "share of {denominatorLabel}". */
     denominatorLabel: string
-    /**
-     * The word over the VALUE column. Defaults to `'Spend'`; a caller that knows
-     * the period its rows cover passes that word instead. A prop rather than a
-     * constant because this table renders over four surfaces and several windows
-     * (a month, a custom range, a rolling window) and only the caller knows which
-     * — the prototype's "this month" copied down here would be a false claim over
-     * every range that is not one.
-     */
     valueColumnLabel?: string
-    /**
-     * The word over the LABEL column when there is no axis to name it — the
-     * heroes, which show one fixed axis each. When `axisOptions` carries the
-     * active `axis`, that option's own label wins, so the column and the chip a
-     * reader just pressed always say the same word.
-     */
     labelColumnLabel?: string
-    /** Extra footer copy (a pooled-usage row overrides this with the forced copy). */
     pooledFooter?: string
-    /**
-     * Set when these rows come from the BILLED lane. Carries how complete that
-     * lane is for this scope + window and the per-provider arms behind it.
-     * Absent on every attributed axis — including the BUDGET axis in the
-     * chargeback lane, which is attributed by construction.
-     */
     billedLane?: BilledLaneMeta
-    /**
-     * WHOSE charge this table's figures are, in the chargeback lane. Its `gaps`
-     * render as an explicit UNAVAILABLE-FOR-THIS-LANE state above the table.
-     *
-     * Absent in the usage lane, where the question does not arise. Present and
-     * gap-free is a CLAIM — "every provider that bills this scope is in these
-     * figures" — which is why the empty case is still passed rather than the prop
-     * being dropped.
-     */
     chargebackCoverage?: ChargebackCoverage
-    /*
-     * THE DRILL CONTRACT (developer pages build D29, fix 7). Returns the target
-     * a row opens onto, or `null` for a row that opens onto nothing.
-     *
-     * The DEFAULT is `null` for every row, and that default is the fix. Every
-     * row used to render a <button> emitting `drill`, on every axis of every
-     * scope — while exactly ONE caller (the regional practice axis) acted on it.
-     * Every other row was a live-looking dead button: hover underline, pointer
-     * cursor, button semantics announced to a screen reader, and nothing behind
-     * it. Now a row is a LINK, an ACTION, or PLAIN TEXT, and the caller says
-     * which by GRANT — through `drill-contract.ts`, never per-view logic.
-     *
-     * A row that cannot name a target id (`__null_*` keys, the folded
-     * remainder, the untagged bucket) is plain text BY CONSTRUCTION: the
-     * decision function has no id to build a route from.
-     */
     drillable?: (row: DriverRow) => DrillTarget | null
+    people?: PeoplePageMeta | null
+    peopleSearch?: string
+    loadingMore?: boolean
+    peopleError?: boolean
+    peopleStale?: boolean
+    peopleReloaded?: boolean
+    nounOne?: string
+    nounMany?: string
+    shareInHead?: boolean
+    axisNote?: string
+    projectColumns?: boolean
   }>(),
   {
     pooledFooter: undefined,
@@ -207,36 +65,102 @@ const props = withDefaults(
     billedLane: undefined,
     chargebackCoverage: undefined,
     drillable: undefined,
+    people: null,
+    peopleSearch: '',
+    loadingMore: false,
+    peopleError: false,
+    peopleStale: false,
+    peopleReloaded: false,
+    nounOne: 'person',
+    nounMany: 'people',
+    shareInHead: false,
+    axisNote: '',
+    projectColumns: false,
   },
 )
 
 const emit = defineEmits<{
-  (e: 'update:axis', value: string): void
-  /** Fired ONLY for a row whose `drillable` target is an in-page `action`. */
+  (e: 'update:axis' | 'update:peopleSearch', value: string): void
   (e: 'drill', row: DriverRow): void
+  (e: 'more' | 'retry'): void
 }>()
 
-/** The row's target, or null. Absent prop ⇒ nothing is a door (fail-closed). */
 function targetFor(r: DriverRow): DrillTarget | null {
   return props.drillable ? props.drillable(r) : null
 }
 
 const POOLED_FOOTER = 'per-seat share is informational — billing is pooled'
 
-const sum = computed(() => props.rows.reduce((a, r) => a + r.usd, 0))
-// Sub-cent tolerance absorbs float noise; anything larger is a real mismatch.
+const paged = computed(() => !!props.people)
+const searched = computed(() => !!props.people && props.people.restUsd === null)
+const moreCount = computed(() =>
+  props.people && !searched.value ? Math.max(0, props.people.total - props.rows.length) : 0,
+)
+const showMoreRow = computed(() => moreCount.value > 0)
+const countFmt = new Intl.NumberFormat('en-US')
+const peopleNoun = (n: number) => `${countFmt.format(n)} ${n === 1 ? props.nounOne : props.nounMany}`
+const moreLabel = computed(() => `${countFmt.format(moreCount.value)} more ${moreCount.value === 1 ? props.nounOne : props.nounMany}`)
+const FIRST_PAGE = 25
+const showMoreText = computed(() => {
+  const p = props.people
+  return showMoreLabel(p ? (searched.value ? p.matched : p.total) - props.rows.length : 0)
+})
+const peopleHeading = computed(() => {
+  const p = props.people
+  if (!p) return ''
+  if (props.peopleStale && !props.peopleError) return 'Finding people…'
+  if (searched.value) {
+    if (p.matched === 0) return 'No people match'
+    const match = `${countFmt.format(p.matched)} of ${peopleNoun(p.total)} match`
+    return p.matched > props.rows.length ? `${match}, showing ${countFmt.format(props.rows.length)}` : match
+  }
+  if (p.total <= FIRST_PAGE) return peopleNoun(p.total)
+  if (props.rows.length <= FIRST_PAGE) return `Top ${countFmt.format(props.rows.length)} of ${peopleNoun(p.total)}`
+  return `Showing ${countFmt.format(props.rows.length)} of ${peopleNoun(p.total)}`
+})
+const showSearch = computed(
+  () => !!props.people && (props.people.total > FIRST_PAGE || searched.value || props.peopleSearch.trim() !== ''),
+)
+const searchId = useId()
+
+const tbodyEl = ref<HTMLElement | null>(null)
+let focusFrom: { at: number; firstKey: string | undefined } | null = null
+function onMore() {
+  if (props.loadingMore) return
+  focusFrom = { at: props.rows.length, firstKey: props.rows[0]?.key }
+  emit('more')
+}
+watch(
+  () => [props.peopleError, props.peopleSearch] as const,
+  () => {
+    focusFrom = null
+  },
+)
+watch(
+  () => props.rows.length,
+  async (n) => {
+    if (focusFrom === null) return
+    if (props.rows[0]?.key !== focusFrom.firstKey || n <= focusFrom.at) {
+      if (props.rows[0]?.key !== focusFrom.firstKey) focusFrom = null
+      return
+    }
+    const at = focusFrom.at
+    focusFrom = null
+    await nextTick()
+    tbodyEl.value?.querySelector<HTMLElement>(`[data-row-index="${at}"] [data-row-focus]`)?.focus()
+  },
+)
+
+const sum = computed(
+  () => props.rows.reduce((a, r) => a + r.usd, 0) + (paged.value && !searched.value ? (props.people!.restUsd ?? 0) : 0),
+)
 const mismatch = computed(() => Math.abs(sum.value - props.headlineUsd) > 0.005)
 
 const hasPooled = computed(() => props.rows.some((r) => r.spendClass === 'pooled-usage'))
 const footer = computed(() => (hasPooled.value ? POOLED_FOOTER : (props.pooledFooter ?? '')))
 
-/*
- * A $0 billed axis has two very different meanings and the empty state must not
- * merge them: `no-data-yet` means the hourly transform has not produced a row
- * for this window at all (a fresh environment's FIRST state), and rendering that
- * as an absence of spend asserts something the data cannot support.
- */
 const emptyCopy = computed(() => {
+  if (props.billedLane?.detailNote && props.billedLane.availability !== 'present') return props.billedLane.detailNote
   switch (props.billedLane?.availability) {
     case 'no-data-yet':
       return 'No billed data for this period yet — the provider figures have not been derived, which is not the same as no spend.'
@@ -247,84 +171,38 @@ const emptyCopy = computed(() => {
   }
 })
 
-/*
- * The CONSUMPTION arms, rendered separately and never summed into the table
- * above. A Copilot arm's dollars are gross AI credits before the pooled
- * allowance — metered, not charged — so they get their own block with their own
- * total and the sentence saying why. Folding them into the billed ranking would
- * produce a single "billed" figure that is part invoice and part meter reading.
- */
 const consumptionArms = computed(() =>
-  (props.billedLane?.arms ?? []).filter((a) => a.measure === 'consumption' && a.rows.length > 0),
+  (props.billedLane?.arms ?? []).filter(
+    (a) =>
+      a.measure === 'consumption' &&
+      (a.rows.length > 0 || (!!props.people && a.totalUsd !== 0)),
+  ),
 )
 
-/*
- * THE NOT-IN-THIS-FIGURE STATE. Each gap is one provider's charge that is absent
- * from the headline, in the SERVER's own words — this component renders the
- * sentence and never composes one, because the two reasons a charge can be
- * missing (the provider's billing model has no such grain; nothing has been
- * derived for this window yet) call for different reader actions and only the
- * query layer knows which applies.
- *
- * It renders ABOVE the table rather than in the footer on purpose: it qualifies
- * every figure below it, and a caveat under a ranking is read after the number
- * has already been taken as the answer.
- */
 const chargebackGaps = computed(() => props.chargebackCoverage?.gaps ?? [])
 
-// `estimated` is ALSO informational (shared/reports/types: "emitted, not the billed P&L
-// figure") — an inference/run-rate $, never a hard charge. It must render muted + badged like
-// `pooled-usage`, not identical to a real billed row.
-//
-// `indicative` is NOT here any more, and its absence is the fix. It was on EVERY
-// row of every attributed table, so per-row marking told the reader nothing a
-// single sentence above the table does not — see `indicativeNote` below and
-// prototype `note('fix 4', …)`. Marking is reserved for a class that appears
-// BESIDE a different one.
-//
-// `billed` is the ONE class that must NOT be here: it is the provider's own
-// money off the billed lane, and muting it under "informational — not a charge"
-// would state the exact opposite of what it is. That is why the class was added
-// rather than the billed axes being repointed under 'indicative'.
 function isInformational(sc: SpendClass): boolean {
   return sc === 'pooled-usage' || sc === 'estimated'
 }
 function badgeFor(sc: SpendClass): { kind: 'neutral' | 'vision'; label: string } | null {
   if (sc === 'pooled-usage') return { kind: 'neutral', label: 'pooled' }
   if (sc === 'estimated') return { kind: 'neutral', label: 'estimated' }
-  // 'billed' and 'indicative' carry NO badge. For 'billed' because a badge beside
-  // a figure is this table's marker for "read this with a caveat" and billed
-  // money has none; for 'indicative' because the caveat is now the card's, once.
   return null
 }
 
-/**
- * The `indicative` caveat, stated ONCE for the whole table.
- *
- * It is a claim about the ROWS, so it is driven by the rows: present the moment
- * any row is indicative, absent on a table that has none. That is also what
- * keeps it honest on a MIXED table — the indicative rows are the unbadged ones,
- * and every row that is something else says so on its own face.
- */
 const indicativeNote = computed(() => {
   const n = props.rows.filter((r) => r.spendClass === 'indicative').length
   if (n === 0) return ''
-  // A table where EVERY row is indicative can say so of every figure; a mixed one
-  // must not, because the badged rows beside them are a different kind of dollar.
   return n === props.rows.length
-    // #634: the usage lens values usage at our rate card (shared/usage/lens.ts).
     ? 'Every figure here is usage valued at our rate card. It is not a charge.'
     : 'Rows with no badge are usage valued at our rate card. They are not a charge.'
 })
 
-// ── Usage provenance (requirement 4) ──────────────────────────────────────────
 const PROVENANCE_LABELS: Record<string, string> = {
   'otel-emitted': 'OTel-emitted',
   'api-reconciled': 'API-reconciled',
   'provider-usage': 'provider usage — TokenScope does not carry a model for this surface',
 }
-/** A native tooltip naming the row's usage-provenance mix, or undefined for a
- *  row this requirement did not extend (region/practice/project axes). */
 function provenanceTitle(r: DriverRow): string | undefined {
   const pb = r.provenanceBreakdown
   if (!pb?.length) return undefined
@@ -337,32 +215,38 @@ function onAxis(value: string) {
   if (value !== props.axis) emit('update:axis', value)
 }
 
-/**
- * The LABEL column's heading — the active pivot's own word where there is one.
- * A chip row reading "Teammate" over a column headed "Driver" makes the reader
- * do the join; the two are one fact and read from one place.
- */
 const labelHeading = computed(
   () => props.axisOptions.find((o) => o.value === props.axis)?.label ?? props.labelColumnLabel,
 )
 
-// ── Share-of-spend bar (prototype's `btrack`) ────────────────────────────────
-// Scaled against the LARGEST row, not the headline: at 20 rows a share-of-total
-// scale renders every row after the second as an invisible sliver. Negative
-// amounts (billed-lane credits) are floored at 0 — a bar cannot be shorter than
-// nothing, and the SIGNED figure is right beside it in the value column.
 const barMax = computed(() => Math.max(0, ...props.rows.map((r) => r.usd)))
 function barWidth(r: DriverRow): string {
   if (barMax.value <= 0) return '0%'
   return `${Math.max(0, Math.min(100, (r.usd / barMax.value) * 100)).toFixed(1)}%`
 }
 
-// ── Surface mix (requirement 3) ───────────────────────────────────────────────
+function assignedOf(r: DriverRow): { usd: number; share: number; people: string; otherUnits: string | null } | null {
+  const usd = r.assignedUsd ?? 0
+  const note = assignedPartNote({
+    assignedPeople: r.assignedPeople ?? 0,
+    assignedOtherUnitPeople: r.assignedOtherUnitPeople ?? 0,
+  })
+  if (usd <= 0 || !note) return null
+  return { usd, share: r.usd > 0 ? Math.min(usd / r.usd, 1) : 0, ...note }
+}
+const assignedByKey = computed(() => {
+  const byKey = new Map<string, NonNullable<ReturnType<typeof assignedOf>>>()
+  for (const r of props.rows) {
+    const a = assignedOf(r)
+    if (a) byKey.set(r.key, a)
+  }
+  return byKey
+})
+
 const hasSurfaceMix = computed(() => props.rows.some((r) => (r.surfaceBreakdown?.length ?? 0) > 0))
 
 interface Seg extends DriverSurfaceAmount {
   color: string
-  /** Share of the ROW's own total (this segment's bar width). */
   share: number
 }
 function rowSegments(r: DriverRow): Seg[] {
@@ -373,7 +257,6 @@ function rowSegments(r: DriverRow): Seg[] {
     .map((s) => ({ ...s, color: vendorLaneColor(s.lane as Vendor), share: total > 0 ? s.usd / total : 0 }))
 }
 
-// ONE legend for the table: every lane present in any row, canonical registry order.
 const legendLanes = computed(() => {
   const seen = new Map<string, string>()
   for (const r of props.rows) {
@@ -384,14 +267,10 @@ const legendLanes = computed(() => {
     .map((lane) => ({ lane, label: seen.get(lane)! }))
 })
 
-// ── Model tier mix (04-prototype-delta.md §5 — Track D's banding, rendered) ───
-// Presence-driven exactly like the surface mix: absent field ⇒ absent COLUMN, so
-// an unwired banding can never render as "no frontier usage".
 const hasTierMix = computed(() => props.rows.some((r) => (r.tierBreakdown?.length ?? 0) > 0))
 
 interface TierSeg extends DriverTierAmount {
   color: string
-  /** Share of the ROW's own total (this segment's bar width). */
   share: number
 }
 function rowTiers(r: DriverRow): TierSeg[] {
@@ -402,8 +281,6 @@ function rowTiers(r: DriverRow): TierSeg[] {
     .map((s) => ({ ...s, color: modelTierColor(s.band), share: total > 0 ? s.usd / total : 0 }))
 }
 
-// ONE legend for the table: every band present in any row, in the shared
-// hottest-to-coolest band order (never the order the data happened to arrive in).
 const tierLegend = computed(() => {
   const seen = new Map<ModelTierBand, string>()
   for (const r of props.rows) {
@@ -416,32 +293,38 @@ const tierLegend = computed(() => {
   }))
 })
 
-// ── Against budget (04-prototype-delta.md §5b) ───────────────────────────────
-// The COLUMN exists when the axis has a budget concept at all — i.e. any row
-// carries the field, INCLUDING as an explicit null. Testing truthiness instead
-// would make a cost centre whose every project is unbudgeted look like an axis
-// with no budgets, which is the opposite of what such an owner needs to see.
 const hasBudget = computed(() => props.rows.some((r) => r.budgetUsd !== undefined))
 
-/*
- * Label + share-of-spend bar + value + ONE right-hand column, plus each optional
- * mix column.
- *
- * "Against budget" REPLACES "Share" rather than sitting beside it. Two competing
- * right-hand numbers is what the budget column exists to remove: a project owner
- * reading "3% · 87% of $6,024" has to work out which one is theirs, and the
- * share is the one that shrinks toward meaninglessness as the estate grows.
- */
-const colCount = computed(() => 4 + (hasSurfaceMix.value ? 1 : 0) + (hasTierMix.value ? 1 : 0))
-/** The sum-back row spans the label column and every non-numeric column. */
+const extraCols = computed(() => (props.projectColumns ? 2 : 0))
+const colCount = computed(() => 4 + extraCols.value + (hasSurfaceMix.value ? 1 : 0) + (hasTierMix.value ? 1 : 0))
 const sumbackSpan = computed(
-  () => 2 + (hasSurfaceMix.value ? 1 : 0) + (hasTierMix.value ? 1 : 0),
+  () => 2 + extraCols.value + (hasSurfaceMix.value ? 1 : 0) + (hasTierMix.value ? 1 : 0),
 )
+
+function projectCount(r: DriverRow): string | null {
+  const n = Number(r.dims?.project_count ?? 0)
+  return n > 0 ? projectCountNote(n) : null
+}
+function typeLabel(r: DriverRow): string {
+  const t = r.dims?.project_type
+  return t ? (PROJECT_TYPE_LABELS[t] ?? t) : ''
+}
 </script>
 
 <template>
   <div data-testid="drivers-table">
-    <div class="flex items-center justify-between gap-4 mb-3 flex-wrap">
+    <p
+      v-if="billedLane?.detailNote"
+      class="text-[11px] text-carbon-3 italic mb-2"
+      data-testid="drivers-detail-note"
+    >
+      {{ billedLane.detailNote }}
+    </p>
+    <p v-if="billedLane?.detailFrom" class="text-[11px] text-carbon-3 italic mb-2" data-testid="drivers-detail-from">
+      <template v-if="billedLane.detailRetired">Everything in this period is older than the detail kept (before {{ billedLane.detailFrom }}), so no breakdown is shown.</template>
+      <template v-else>Showing {{ billedLane.detailFrom }} onward.</template>
+    </p>
+    <div v-if="!shareInHead || axisOptions.length" class="flex items-center justify-between gap-4 mb-3 flex-wrap">
       <div class="text-[11px] text-carbon-3">
         share of {{ denominatorLabel }}<span
           v-if="axisOptions.length && labelHeading"
@@ -449,9 +332,6 @@ const sumbackSpan = computed(
           data-testid="drivers-axis-print"
         > · by {{ labelHeading }}</span>
       </div>
-      <!-- PIVOT CHIPS, not a dropdown: every axis a reader may ask for is on
-           screen, so choosing one is a click rather than open-read-choose-close.
-           `aria-pressed` carries the selection (a toggle group, not navigation). -->
       <div
         v-if="axisOptions.length"
         class="flex flex-wrap gap-1.5 print:hidden"
@@ -476,15 +356,48 @@ const sumbackSpan = computed(
       </div>
     </div>
 
-    <!-- The `indicative` caveat, once for the card instead of once per row. -->
+    <div
+      v-if="people"
+      class="flex items-end justify-between gap-3 flex-wrap mb-3"
+      data-testid="people-list-head"
+    >
+      <p class="text-[12px] text-carbon-2" aria-live="polite" data-testid="people-count">
+        {{ peopleHeading }}<template v-if="shareInHead"> · share of {{ denominatorLabel }}</template>
+        <button
+          v-if="searched && people.matched === 0"
+          type="button"
+          class="ml-2 text-brand-harmony hover:underline"
+          data-testid="people-search-clear"
+          @click="emit('update:peopleSearch', '')"
+        >Clear search</button>
+      </p>
+      <div v-if="showSearch" class="flex flex-col gap-1 print:hidden">
+        <label :for="searchId" class="text-[11px] font-semibold text-carbon-2">Find a {{ nounOne }}</label>
+        <input
+          :id="searchId"
+          type="search"
+          autocomplete="off"
+          class="text-[12px] rounded-md border border-carbon-3 px-2 py-1 w-56 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand-harmony"
+          :value="peopleSearch"
+          data-testid="people-search"
+          @input="emit('update:peopleSearch', ($event.target as HTMLInputElement).value)"
+        >
+      </div>
+    </div>
+
+    <p
+      v-if="axisNote"
+      class="text-[11px] text-carbon-2 mb-3"
+      role="note"
+      data-testid="drivers-axis-note"
+    >{{ axisNote }}</p>
+
     <p
       v-if="indicativeNote"
       class="text-[11px] text-carbon-3 italic mb-3"
       data-testid="drivers-indicative-note"
     >{{ indicativeNote }}</p>
 
-    <!-- What this lane cannot answer HERE, and why — above the figures it
-         qualifies, never below them. -->
     <div
       v-if="chargebackGaps.length"
       class="mb-3 rounded-md border border-calm-2 bg-calm-1/50 px-3 py-2"
@@ -503,8 +416,6 @@ const sumbackSpan = computed(
 
     <LaneLegend v-if="hasSurfaceMix" :lanes="legendLanes" class="mb-2" />
 
-    <!-- Model-tier legend — identity is never colour-alone, so the swatch always
-         travels with its word (the same rule LaneLegend follows). -->
     <div
       v-if="hasTierMix"
       class="flex flex-wrap gap-x-4 gap-y-1.5 mb-2"
@@ -524,10 +435,13 @@ const sumbackSpan = computed(
       </span>
     </div>
 
-    <table class="w-full text-sm">
+    <div class="relative overflow-x-auto">
+    <table class="w-full text-sm" :aria-busy="paged && (peopleStale || loadingMore) ? 'true' : undefined">
       <thead>
         <tr class="text-[11px] uppercase tracking-wide text-carbon-3 border-b border-calm-2">
           <th scope="col" class="text-left font-semibold py-2" data-testid="drivers-col-label">{{ labelHeading }}</th>
+          <th v-if="projectColumns" scope="col" class="text-left font-semibold py-2 pl-4" data-testid="drivers-col-wbs">WBS code</th>
+          <th v-if="projectColumns" scope="col" class="text-left font-semibold py-2 pl-4" data-testid="drivers-col-type">Project type</th>
           <th v-if="hasSurfaceMix" scope="col" class="text-left font-semibold py-2 pl-4 min-w-[140px]">Surface mix</th>
           <th v-if="hasTierMix" scope="col" class="text-left font-semibold py-2 pl-4 min-w-[140px]">Model tier</th>
           <th scope="col" class="text-left font-semibold py-2 pl-4 min-w-[120px]" data-testid="drivers-col-bar">Share of spend</th>
@@ -536,12 +450,14 @@ const sumbackSpan = computed(
           <th v-else scope="col" class="text-right font-semibold py-2 w-[80px]">%</th>
         </tr>
       </thead>
-      <tbody>
-        <tr v-for="r in rows" :key="r.key" class="border-b border-calm-1 last:border-0 hover:bg-calm-1/40">
-          <td class="py-2.5">
-            <!-- LINK · ACTION · PLAIN TEXT — the drill contract (fix 7). The
-                 same cell in all three states, so the row does not jump; only
-                 the affordance differs, and it differs because the grant does. -->
+      <tbody ref="tbodyEl">
+        <tr
+          v-for="(r, i) in rows"
+          :key="r.key"
+          class="border-b border-calm-1 last:border-0 hover:bg-calm-1/40"
+          :data-row-index="i"
+        >
+          <td class="py-2.5" :tabindex="paged ? -1 : undefined" :data-row-focus="paged ? '' : undefined">
             <NuxtLink
               v-if="targetFor(r)?.kind === 'link'"
               :to="(targetFor(r) as { kind: 'link'; to: never }).to"
@@ -568,7 +484,15 @@ const sumbackSpan = computed(
               :kind="badgeFor(r.spendClass)!.kind"
               class="ml-2 align-middle"
             >{{ badgeFor(r.spendClass)!.label }}</UiBadge>
+            <div v-if="r.note" class="text-[11px] text-carbon-3 mt-0.5" data-testid="drivers-note">{{ r.note }}</div>
+            <div
+              v-if="projectCount(r)"
+              class="text-[11px] text-carbon-3 mt-0.5"
+              :data-testid="`drivers-project-count-${r.key}`"
+            >{{ projectCount(r) }}</div>
           </td>
+          <td v-if="projectColumns" class="py-2.5 pl-4 text-[12px] text-carbon-2" :data-testid="`drivers-wbs-${r.key}`">{{ r.dims?.wbs_code ?? '' }}</td>
+          <td v-if="projectColumns" class="py-2.5 pl-4 text-[12px] text-carbon-2" :data-testid="`drivers-type-${r.key}`">{{ typeLabel(r) }}</td>
           <td v-if="hasSurfaceMix" class="py-2.5 pl-4">
             <div
               v-if="rowSegments(r).length"
@@ -605,8 +529,6 @@ const sumbackSpan = computed(
             </div>
             <span v-else class="text-[11px] text-carbon-3 italic">—</span>
           </td>
-          <!-- Magnitude, named by its column header — the ranking read that used
-               to be a second chart above this table. -->
           <td class="py-2.5 pl-4">
             <span
               class="block h-2 rounded-full bg-calm-1 overflow-hidden"
@@ -615,9 +537,19 @@ const sumbackSpan = computed(
               :data-testid="`drivers-bar-${r.key}`"
             >
               <span
-                class="block h-full rounded-full bg-brand-harmony"
+                class="relative block h-full overflow-hidden rounded-full bg-brand-harmony"
                 :style="{ width: barWidth(r) }"
-              />
+              >
+                <span
+                  v-if="assignedByKey.has(r.key)"
+                  class="absolute right-0 top-0 block h-full"
+                  :style="{
+                    width: `${((assignedByKey.get(r.key)?.share ?? 0) * 100).toFixed(1)}%`,
+                    background: 'var(--brand-vision)',
+                  }"
+                  :data-testid="`drivers-bar-assigned-${r.key}`"
+                />
+              </span>
             </span>
           </td>
           <td
@@ -626,42 +558,29 @@ const sumbackSpan = computed(
             :title="isInformational(r.spendClass) ? 'informational — not a charge' : undefined"
           >
             {{ fmtUsd(r.usd) }}
-            <!-- THE SECOND OPERAND (F5 D25). Present only where the row's own
-                 total is measured on a wider population than the reading scope
-                 — the cost-centre project axis, whose rows are the PROJECT's
-                 total across every centre that worked on it. Rendered UNDER
-                 that figure rather than in a column of its own, because it is
-                 a part of it and a column invites the reader to add them. -->
             <span
               v-if="r.scopeShareUsd !== undefined"
               class="block text-[11px] font-normal text-carbon-3"
               :data-testid="`drivers-scope-share-${r.key}`"
             >{{ fmtUsd(r.scopeShareUsd) }} from {{ r.scopeShareLabel || 'this scope' }}</span>
-            <!--
-              A ZERO HERE IS NOT A ZERO PROJECT — it is a project none of whose
-              recorded usage is stamped with THIS Business Unit. Unexplained it
-              reads as a contradiction: a $3,966.41 project annotated "$0.00
-              from this Business Unit". A BU owner hit exactly that on
-              2026-08-10, having just corrected the homing themselves.
-
-              IT DOES NOT PROMISE A MIGRATE. An earlier draft said "an admin can
-              migrate it", and that is not knowable from a zero: the project's
-              total deliberately includes reconciliation-arm rows that carry a
-              NULL cost-owning unit, which Migrate does not touch. A project made
-              only of those would have been told a fix exists that previews zero
-              rows — the same over-claiming this whole page is about. So it
-              states the FACT and points at where the answer lives.
-            -->
+            <span
+              v-if="assignedByKey.has(r.key)"
+              class="block text-[11px] font-normal text-carbon-3"
+              :data-testid="`drivers-assigned-${r.key}`"
+            >
+              <span
+                class="mr-1 inline-block h-[8px] w-[8px] rounded-[2px]"
+                style="background: var(--brand-vision)"
+                aria-hidden="true"
+              />{{ fmtUsd(assignedByKey.get(r.key)?.usd) }} assigned by a manager, {{ assignedByKey.get(r.key)?.people
+              }}<template v-if="assignedByKey.get(r.key)?.otherUnits">; {{ assignedByKey.get(r.key)?.otherUnits }}</template>
+            </span>
             <span
               v-if="r.scopeShareUsd === 0"
               class="block text-[11px] font-normal text-carbon-3 italic"
               :data-testid="`drivers-scope-share-none-${r.key}`"
             >none of it counts toward this {{ BU_LABEL_LOWER }} — usage tagged to a project counts toward that project's {{ BU_LABEL_LOWER }}</span>
           </td>
-          <!-- Consumption against this row's OWN budget, not a share of the scope.
-               The three-state truth table (number / "no budget set" / n/a) lives
-               in BudgetStateCell — ONE implementation for this table and the me
-               pages (developer pages build D15.2). -->
           <td
             v-if="hasBudget"
             class="py-2.5 text-right"
@@ -671,7 +590,16 @@ const sumbackSpan = computed(
           </td>
           <td v-else class="py-2.5 text-right tabular-nums text-carbon-2">{{ fmtPct(r.sharePct) }}</td>
         </tr>
-        <tr v-if="!rows.length">
+        <tr v-if="showMoreRow" class="text-carbon-3" data-testid="people-more-row">
+          <th scope="row" class="py-2.5 text-left font-normal italic">{{ moreLabel }}</th>
+          <td v-for="n in extraCols" :key="n" />
+          <td v-if="hasSurfaceMix" />
+          <td v-if="hasTierMix" />
+          <td />
+          <td class="py-2.5 text-right tabular-nums italic" data-testid="people-more-usd">{{ fmtUsd(people?.restUsd ?? 0) }}</td>
+          <td />
+        </tr>
+        <tr v-if="!rows.length && !searched">
           <td
             :colspan="colCount"
             class="py-8 text-center text-carbon-3 text-sm"
@@ -679,7 +607,7 @@ const sumbackSpan = computed(
           >{{ emptyCopy }}</td>
         </tr>
       </tbody>
-      <tfoot>
+      <tfoot v-if="!searched">
         <tr
           class="border-t-2"
           :class="mismatch ? 'border-rag-red text-rag-red' : 'border-calm-2 text-carbon-2'"
@@ -700,14 +628,42 @@ const sumbackSpan = computed(
         </tr>
       </tfoot>
     </table>
+    </div>
+
+    <p
+      v-if="people && peopleReloaded"
+      class="mt-3 text-[12px] text-carbon-2"
+      role="status"
+      data-testid="people-reloaded"
+    >The figures changed while you were reading, so the list was loaded again from the top.</p>
+    <p
+      v-if="people && peopleError"
+      role="alert"
+      class="mt-3 text-[12px] text-rag-red"
+      data-testid="people-error"
+    >
+      Could not load people just now. {{ peopleStale ? 'Showing the results from before your search.' : 'The list above is still correct.' }}
+      <button
+        type="button"
+        class="ml-1 underline hover:no-underline"
+        data-testid="people-retry"
+        @click="emit('retry')"
+      >Try again</button>
+    </p>
+    <div v-if="people?.nextCursor && !peopleStale" class="mt-3 print:hidden">
+      <button
+        type="button"
+        class="text-[12px] rounded-md border border-calm-2 px-3 py-1.5 text-carbon-1 hover:border-brand-harmony aria-disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-harmony"
+        :aria-disabled="loadingMore ? 'true' : undefined"
+        data-testid="people-more"
+        @click="onMore"
+      >{{ loadingMore ? 'Loading…' : showMoreText }}</button>
+    </div>
 
     <p v-if="footer" class="mt-2 text-[11px] text-carbon-3 italic" data-testid="drivers-pooled-footer">
       {{ footer }}
     </p>
 
-    <!-- CONSUMPTION arms — beside the billed total, never inside it. Each arm
-         carries its own total and its own sentence, so a reader can never take
-         the two numbers as parts of one. -->
     <section
       v-for="arm in consumptionArms"
       :key="arm.provider"
@@ -724,6 +680,11 @@ const sumbackSpan = computed(
         >{{ fmtUsd(arm.totalUsd) }}</span>
       </div>
       <p class="mt-1 text-[11px] text-carbon-3 italic">{{ consumptionNote(arm.provider) }}</p>
+      <p
+        v-if="people"
+        class="mt-1 text-[11px] text-carbon-3"
+        :data-testid="`drivers-consumption-paged-${arm.provider}`"
+      >The total is everyone in this list; the lines below are only the people listed above.</p>
       <ul class="mt-2">
         <li
           v-for="r in arm.rows"

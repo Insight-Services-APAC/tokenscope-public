@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Admin → Project requests (spec §3, A10).
- *
- *   - The list is the work queue, one page at a time: every pending request
- *     is reachable with Next, not only the first page's worth.
- *   - The detail page: a failed approve (a duplicate code is a 409) refreshes
- *     the request, and that refresh must not throw away the admin's edits.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref, watch, type Ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -68,7 +60,6 @@ const row = (n: number) => ({
 })
 
 describe('Admin → Project requests list', () => {
-  /** A fake useLazyFetch that serves pages of `total` rows by the reactive offset it is handed. */
   function stubPages(total: number) {
     const calls: number[] = []
     vi.stubGlobal('useLazyFetch', (_url: string, opts: { query: { offset: Ref<number>; limit: number } }) => {
@@ -145,7 +136,6 @@ describe('Admin → Project requests → one request', () => {
 
   function stubDetail(data: Ref<unknown>, post: ReturnType<typeof vi.fn>) {
     stubCommon()
-    // Every refresh hands back a NEW object, as a real refetch does.
     const refresh = vi.fn(async () => {
       data.value = typeof refreshTo === 'function' ? refreshTo() : detail()
     })

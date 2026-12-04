@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #587: the velocity drawer uses the three-part layout and no longer says
- * Acknowledge clears the bell; over-budget top-up copy is right past 100%;
- * money has thousands separators; "Created" uses the product's format.
- * #588: the bell badge sits off the icon and caps at 99+.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -46,6 +40,14 @@ describe('Over budget drawer (#587)', () => {
     expect(text).toMatch(/to cover the\s+1% over/)
     expect(text).toContain('$2,012.88 of $2,000.00')
   })
+  it('names the hourly check as the basis of its figures, as a local instant', () => {
+    const w = mount(DrawerBodyOverBudget, {
+      props: { body: { usedUsd: 1054, capUsd: 1000, project: 'Acme', otelPct: 1, checkedAt: '2026-11-28T10:00:00.000Z' } },
+      global: { stubs },
+    })
+    expect(w.find('[data-testid="over-budget-checked-at"]').text()).toContain('hourly check at')
+    expect(w.text()).toContain('can differ while assigned usage is still being worked out')
+  })
   it('the suggested top-up covers the overrun: $54 over suggests $60, never $50', () => {
     const w = mount(DrawerBodyOverBudget, {
       props: { body: { usedUsd: 1054, capUsd: 1000, project: 'Acme' } },
@@ -58,7 +60,7 @@ describe('Over budget drawer (#587)', () => {
 describe('drawer "Created" (#587)', () => {
   it('uses the shared instant format, not a bare toLocaleString', () => {
     const src = readFileSync(resolve(ROOT, 'app/components/inbox/InboxDrawer.vue'), 'utf8')
-    expect(src).toContain('Created {{ fmtInstant(item.created_at) }}')
+    expect(src).toContain('Created {{ fmtInstant(item.created_at, viewerZone) }}')
     expect(src).not.toMatch(/created_at\)\.toLocaleString/)
   })
 })

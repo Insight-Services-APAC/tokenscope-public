@@ -1,7 +1,3 @@
-/**
- * #475: the local note of what /tokenscope:activity set, which the status line
- * and /tokenscope:status read, plus the status line's rendering of it.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'

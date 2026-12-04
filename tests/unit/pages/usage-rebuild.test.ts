@@ -1,16 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /usage rebuilt to the prototype (developer-pages W2) — the page-level halves
- * of T14, T16, T17, T18, T19 and T24.
- *
- * Same mounting idiom as consumption-one-scalar.test.ts (stub the Nuxt
- * auto-import globals, pass-through UI-kit stubs, wrap in <Suspense>). The
- * pieces under test mount REAL: MeHeroTiles + ScopeKpiTile (the hero),
- * ModelSplitPanel (fix 3's zero-category rule), BudgetStateCell (the PROJECT
- * state), InfoDot. The worklist contract components and ActivityCard stay
- * STUBS — T18 pins the wiring, not their internals (which this change may not
- * touch at all — see the diff-guard below).
- */
 import { advisorySentence } from '../../../shared/usage/advisory-copy'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -20,7 +8,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
 import ConsumptionPage from '../../../app/pages/usage/index.vue'
 
-// ── Fixture — every new leg populated the way the endpoint writes it ─────────
+vi.mock('../../../app/composables/useActivityFirstPage', () => ({ useActivityFirstPage: () => ({}) }))
 
 const runRate = (mtd: string) => ({
   projected_month_end_usd: (Number(mtd) * 2).toFixed(2),
@@ -142,12 +130,6 @@ const fixture = (over: Record<string, unknown> = {}) => ({
   where_it_went: {
     total_usd: '374.31',
     untagged_usd: '22.10',
-    /*
-     * The FOUR no-project states, summing to the $22.10 footing remainder
-     * (r3-M5). Only $3.00 of it is anybody's queue: $7.00 already carries an
-     * activity tag, $5.00 was DISMISSED ("leave it unallocated"), and $7.10 is
-     * §A arm-3 provider usage with nothing to attach a project to.
-     */
     no_project: {
       worklist_usd: '3.00',
       activity_tagged_usd: '7.00',
@@ -156,8 +138,6 @@ const fixture = (over: Record<string, unknown> = {}) => ({
     },
     rows: [
       {
-        // T17's fixture: the caller's share is SMALL but the project is OVER —
-        // the cell must show the PROJECT's state.
         project_id: 'p1', code: 'ACME-1', display_name: 'Acme Platform',
         mine_usd: '228.40', project_total_usd: '3410.22', allocation_usd: '3000.00', is_member: true,
       },
@@ -207,20 +187,13 @@ const worklistFixture = {
   dismissed: { sessions: [], unaccounted: [] },
 }
 
-// (The recent-sessions fixture retired with the route: ActivityCard fetches
-// itself and is stubbed here — see tests/unit/components/activity-card.test.ts.)
-
-// ── Stubs / globals ──────────────────────────────────────────────────────────
-
 const passThrough = (tag: string) => ({ template: `<div data-stub="${tag}"><slot /><slot name="actions" /></div>` })
 
-/** Captures the rows ModelSplitPanel hands the ranked bar (fix 3's gate). */
 const RankedBarSpy = {
   props: ['rows', 'topN', 'valueFormat'],
   template: '<div data-testid="ranked-bar-stub">{{ rows.map((r) => r.label).join("|") }}</div>',
 }
 
-/** T18's wiring probe: renders its operands, re-emits the worklist intents. */
 const NeedsTaggingSpy = {
   props: ['sessions', 'unaccounted', 'dismissed', 'summary', 'loadFailed'],
   template:
@@ -265,8 +238,6 @@ const STUBS = {
   },
   SessionDetailDrawer: true,
   ActivityDetailDrawer: true,
-  // §F4: Activity owns its own keyset fetch; its behaviour is pinned in
-  // tests/unit/components/activity-card.test.ts. Here only the MOUNT matters.
   ActivityCard: { template: '<div data-testid="activity-card-stub" />' },
   HomeNeedsTaggingPanel: NeedsTaggingSpy,
   HomeTagSessionDialog: TagDialogSpy,
@@ -300,6 +271,7 @@ async function mountPage(data = fixture()) {
     to: ref<string | null>(null),
   }))
   stubServerClock()
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: { value?: Record<string, unknown> } }) => {
     void computed(() => opts?.query?.value ?? {}).value
     const body = url.startsWith('/api/v1/me/usage')
@@ -324,8 +296,6 @@ async function mountPage(data = fixture()) {
 
 afterEach(() => vi.unstubAllGlobals())
 
-// ── T14 — the rebuild band ───────────────────────────────────────────────────
-
 describe('/usage rebuild — month band + four tiles (T14)', () => {
   it('renders the band (month word + headline) and the four hero tiles', async () => {
     const w = await mountPage()
@@ -334,7 +304,6 @@ describe('/usage rebuild — month band + four tiles (T14)', () => {
     expect(band.find('[data-testid="mtd-scalar"]').text()).toContain('374.31')
     expect(band.text()).toContain('day 14 of 31')
     expect(w.findAll('[data-testid="scope-kpi-tile"]')).toHaveLength(4)
-    // Per-tile deltas with the shared basis phrase.
     expect(w.find('[data-testid="me-tile-attributed"] [data-testid="kpi-delta"]').text()).toContain(
       'vs last month',
     )
@@ -348,8 +317,6 @@ describe('/usage rebuild — month band + four tiles (T14)', () => {
     expect(w.find('[data-testid="me-tile-attributed"] [data-testid="kpi-delta-empty"]').text()).toBe(
       'too early to compare',
     )
-    // The spark has NO floor (F2/D7): one day is one point, and the rest of the
-    // month is drawn as the dots it has not reached yet.
     const spark = w.find('[data-testid="me-tile-attributed"] [data-testid="month-spark"]')
     expect(spark.exists()).toBe(true)
     expect(spark.findAll('[data-testid="month-spark-dot"]')).toHaveLength(30)
@@ -394,24 +361,19 @@ describe('/usage rebuild — month band + four tiles (T14)', () => {
     expect(chip.exists()).toBe(true)
     expect(chip.attributes('data-states')).toBe('2')
     expect(chip.attributes('data-lane')).toBe('usage')
-    // The worst-of-sources freshness sentence retired WITH its replacement.
     expect(w.find('[data-testid="page-freshness"]').exists()).toBe(false)
     expect(w.text()).not.toContain('Data as fresh as its stalest source')
   })
 })
 
-// ── T16 — Top models on self ─────────────────────────────────────────────────
-
 describe('/usage rebuild — Top models (T16)', () => {
   it('remainder rows become the reason-typed footer, never category rows', async () => {
     const w = await mountPage()
-    // The ranked bar received ONLY the named models.
     const bars = w.find('[data-testid="ranked-bar-stub"]').text()
     expect(bars).toBe('Opus 5|Sonnet 5')
     expect(bars).not.toContain('Copilot day-grain money')
-    // The coverage footer prices each reason.
     const footer = w.find('[data-testid="model-split-footer"]').text()
-    expect(footer).toContain('$269.54') // named Σ (148.10 + 121.44)
+    expect(footer).toContain('$269.54')
     expect(footer).toContain('$61.02 Copilot money is day-grain')
     expect(footer).toContain('$43.75 awaiting provider detail')
   })
@@ -432,24 +394,14 @@ describe('/usage rebuild — Top models (T16)', () => {
   })
 })
 
-// ── T17 — Where it went ──────────────────────────────────────────────────────
-
 describe('/usage rebuild — Where it went (T17)', () => {
   it('the against-budget cell shows the PROJECT state — over while the caller share is small', async () => {
     const w = await mountPage()
     const row = w.find('[data-testid="where-row-ACME-1"]')
-    expect(row.text()).toContain('$228.40') // the caller's share
+    expect(row.text()).toContain('$228.40')
     const consumed = row.find('[data-testid="budget-state-consumed"]')
-    // 3410.22 / 3000 → the PROJECT is over; the cell must say so.
     expect(consumed.text()).toContain('114%')
     expect(consumed.classes()).toContain('text-rag-red')
-    /*
-     * Per-row pace on the PROJECT's own projection (never the portfolio). This
-     * project is heading PAST its budget — $7,551.20 against $3,000 — so the
-     * pace renders as state rather than as a third grey clause: the multiple
-     * leads, the money follows. A pace that lands under budget keeps the quiet
-     * `budget-state-pace` treatment.
-     */
     const pace = row.find('[data-testid="budget-state-pace-over"]')
     expect(pace.text()).toContain('252%')
     expect(pace.text()).toContain('~$7,551.20')
@@ -465,20 +417,11 @@ describe('/usage rebuild — Where it went (T17)', () => {
     expect(untagged.find('[data-testid="where-untagged-worklist-pill"]').attributes('href')).toBe('#worklist')
   })
 
-  /*
-   * r3-M5 — "$X untagged → worklist" claimed the WHOLE no-project remainder as
-   * work the developer owed. Three of its four states are not: an activity tag
-   * is a decision already made, a dismissal is a decision explicitly made, and
-   * arm-3 provider usage can never be tagged at all. The pill is a link INTO the
-   * queue, so it must state the queue's money and nothing else.
-   */
   it('the worklist pill quotes the WORKLIST-ELIGIBLE figure, never the whole no-project remainder', async () => {
     const w = await mountPage()
     const pill = w.find('[data-testid="where-untagged-worklist-pill"]')
     expect(pill.exists()).toBe(true)
     expect(pill.text()).toContain('$3.00')
-    // The remainder is $22.10 and the row still shows it — but the PROMISE of
-    // actionable work must not.
     expect(pill.text()).not.toContain('22.10')
     expect(w.find('[data-testid="where-row-untagged"]').text()).toContain('$22.10')
   })
@@ -486,8 +429,6 @@ describe('/usage rebuild — Where it went (T17)', () => {
   it('the other no-project states are drawn as their own segments, not folded away', async () => {
     const w = await mountPage()
     const row = w.find('[data-testid="where-row-untagged"]')
-    // Each state present in the payload gets its own segment; the bar IS the
-    // disclosure (owner ruling: visuals tell the story, no paragraph).
     for (const key of ['worklist', 'activity_tagged', 'dismissed', 'untaggable']) {
       const seg = row.find(`[data-testid="where-untagged-seg-${key}"]`)
       expect(seg.exists(), `segment ${key} must render`).toBe(true)
@@ -519,7 +460,6 @@ describe('/usage rebuild — Where it went (T17)', () => {
   it('rows foot to the window total including the untagged row', async () => {
     const w = await mountPage()
     const card = w.find('[data-testid="where-it-went"]')
-    // 228.40 + 92.51 + 22.10 = 343.01 + ... the fixture's Σ mine + untagged
     for (const usd of ['$228.40', '$92.51', '$22.10']) expect(card.text()).toContain(usd)
   })
 
@@ -530,47 +470,34 @@ describe('/usage rebuild — Where it went (T17)', () => {
   })
 })
 
-// ── D22 — the engagement pair ────────────────────────────────────────────────
-
 describe('/usage rebuild — engagement side-by-side (D22/T9)', () => {
   it('each provider speaks its OWN vocabulary — no fake symmetry', async () => {
     const w = await mountPage()
     const claude = w.find('[data-testid="engagement-claude"]')
     expect(claude.text()).toContain('38 sessions')
     expect(claude.text()).toContain('214 web searches')
-    expect(claude.text().toLowerCase()).not.toContain('lines') // Claude emits no LOC
+    expect(claude.text().toLowerCase()).not.toContain('lines')
 
     const copilot = w.find('[data-testid="engagement-copilot"]')
     expect(copilot.text()).toContain('214 interactions')
     expect(copilot.text()).toContain('1.9k lines kept')
     expect(copilot.text()).toContain('4.6k suggested')
-    expect(copilot.text().toLowerCase()).not.toContain('session') // Copilot has no sessions
-    // Deleted-LOC legs are ABSENT when the wire lacks them (honest numbers).
+    expect(copilot.text().toLowerCase()).not.toContain('session')
     expect(copilot.find('[data-testid="engagement-copilot-deleted"]').exists()).toBe(false)
   })
 
   it('the harness bar splits CLI vs App, names its basis, and never says "session"', async () => {
-    // The Copilot App is a harness peer of the CLI. Without this the whole bar
-    // could be deleted and every other page test would still pass (measured).
     const w = await mountPage()
     const copilot = w.find('[data-testid="engagement-copilot"]')
     expect(copilot.find('[data-testid="engagement-copilot-harness-bar"]').exists()).toBe(true)
     const legend = copilot.find('[data-testid="engagement-copilot-harness-legend"]')
     expect(legend.text()).toContain('Copilot CLI 75%')
     expect(legend.text()).toContain('Copilot App 25%')
-    // The basis is PRINTED: the Claude card's bar beside it splits money.
     expect(copilot.text()).toContain('by requests')
-    // D22 again, on the new surface specifically — `session_count` was available
-    // and rejected as the weight for exactly this reason.
     expect(copilot.text().toLowerCase()).not.toContain('session')
   })
 
   it('the IDE note stands alone when there is no harness bar — the COMMON case', async () => {
-    /*
-     * 60 of 74 observed user-days carry IDE activity and neither CLI nor App
-     * (capture 2026-08-19), so nesting this note inside the bar hid it from most
-     * users — they saw no harness line and no reason why.
-     */
     const w = await mountPage(
       fixture({
         engagement: {
@@ -589,8 +516,6 @@ describe('/usage rebuild — engagement side-by-side (D22/T9)', () => {
     expect(copilot.find('[data-testid="engagement-copilot-harness-ide-note"]').text()).toContain(
       'different measure',
     )
-    // ideActivityExcluded alone must count as detail, or this renders the
-    // "no detail" empty state while holding something to say.
     expect(copilot.find('[data-testid="engagement-copilot-nodetail"]').exists()).toBe(false)
   })
 
@@ -624,8 +549,6 @@ describe('/usage rebuild — engagement side-by-side (D22/T9)', () => {
   })
 })
 
-// ── D19 — the cost-behaviour row ─────────────────────────────────────────────
-
 describe('/usage rebuild — residency + session economics (D19)', () => {
   it('residency renders bands + the reason-typed remainder footer', async () => {
     const w = await mountPage()
@@ -636,6 +559,35 @@ describe('/usage rebuild — residency + session economics (D19)', () => {
       'not banded — before collection began',
     )
     expect(card.text()).toContain('the premium band')
+  })
+
+  it('a window reaching below the floor shows the note and no bands or total', async () => {
+    const note = 'Model and person detail is kept for 13 months. Totals by Business Unit go further back.'
+    const w = await mountPage(
+      fixture({ context_residency: { window: { from: '2025-01-01', to: '2025-01-31' }, segments: [], remainder: null, totalUsd: null, detailNote: note } }),
+    )
+    const card = w.find('[data-testid="context-residency-card"]')
+    expect(card.find('[data-testid="residency-empty"]').text()).toContain('kept for 13 months')
+    expect(card.find('[data-testid="residency-band-0-200k"]').exists()).toBe(false)
+  })
+
+  it('web searches below the floor read not kept, never 0', async () => {
+    const note = 'Model and person detail is kept for 13 months. Totals by Business Unit go further back.'
+    const w = await mountPage(
+      fixture({ engagement: { claude: { sessions: 3, active_days: 2, web_searches: null, web_searches_note: note, surfaces: [] }, copilot: null } }),
+    )
+    const t = w.find('[data-testid="engagement-claude-lede"]').text()
+    expect(t).toContain('web searches not kept')
+    expect(t).not.toMatch(/\b0 web search/)
+    expect(w.find('[data-testid="engagement-web-searches-note"]').text()).toContain('kept for 13 months')
+  })
+
+  it('the web-search note shows even when the range has no sessions', async () => {
+    const note = 'Model and person detail is kept for 13 months. Totals by Business Unit go further back.'
+    const w = await mountPage(
+      fixture({ engagement: { claude: { sessions: 0, active_days: 0, web_searches: null, web_searches_note: note, surfaces: [] }, copilot: null } }),
+    )
+    expect(w.find('[data-testid="engagement-web-searches-note"]').text()).toContain('kept for 13 months')
   })
 
   it('session economics: median / p90 / top-3 share, arm disclosed via (i)', async () => {
@@ -659,8 +611,6 @@ describe('/usage rebuild — residency + session economics (D19)', () => {
     )
   })
 })
-
-// ── T18/T19 — the worklist contract mounts, untouched ────────────────────────
 
 describe('/usage rebuild — worklist + sessions mounts (T18/T19)', () => {
   it('mounts the needs-tagging panel with the same operands Home feeds it', async () => {
@@ -689,13 +639,9 @@ describe('/usage rebuild — worklist + sessions mounts (T18/T19)', () => {
   it('Activity mounts, and the worklist above it STAYS (§F4)', async () => {
     const w = await mountPage()
     expect(w.find('[data-testid="activity-card-stub"]').exists()).toBe(true)
-    // The worklist is the TASK list and Activity is the RECORD — the fix is one
-    // list gaining provider-days, not the worklist being replaced by it.
     expect(w.find('[data-testid="needs-tagging-stub"]').exists()).toBe(true)
   })
 })
-
-// ── T24 — the retirement, and what is NOT retired ────────────────────────────
 
 describe('/usage rebuild — cache/aux retirement (T24, D23)', () => {
   it('the cache-card and aux-card are gone', async () => {
@@ -718,13 +664,6 @@ describe('/usage rebuild — cache/aux retirement (T24, D23)', () => {
   })
 })
 
-/*
- * ── T18's diff-guard — source-level, no mount ────────────────────────────────
- * The #231/#235 contract lives in the components and their endpoints. This
- * change may MOUNT them; it may not MODIFY them. The guard pins the load-
- * bearing strings of each contract surface, plus the identical dual-mount
- * wiring on Home and /usage — a drifted copy on either page goes red here.
- */
 describe('worklist contract diff-guard (T18)', () => {
   const read = (p: string) => readFileSync(join(process.cwd(), p), 'utf8')
 
@@ -754,9 +693,6 @@ describe('worklist contract diff-guard (T18)', () => {
       expect(home).toContain(wiring)
       expect(usage).toContain(wiring)
     }
-    // Both pages mount the ONE Activity card (D24.1, §F4) and route BOTH row
-    // kinds at the drawers that already exist — neither page builds a second
-    // details pane, and neither still calls the retired recent-sessions route.
     for (const src of [home, usage]) {
       expect(src).toContain('<ActivityCard')
       expect(src).toContain('@open-session="openSessionDetail"')
@@ -785,5 +721,65 @@ describe('/usage speaks plainly (#600)', () => {
     const src = readFileSync('app/pages/usage/index.vue', 'utf8')
     expect(src).not.toMatch(/census|denominator claimed/)
     expect(src).toContain('Copilot usage may be incomplete')
+  })
+})
+
+describe('My usage: left over on an ended budget (issue 676)', () => {
+  it('is its own segment, never worklist money', async () => {
+    const base = fixture()
+    const w = await mountPage(
+      fixture({
+        where_it_went: {
+          ...base.where_it_went,
+          no_project: { ...base.where_it_went.no_project, frozen_usd: '1.25' },
+        },
+      }),
+    )
+    const seg = w.find('[data-testid="where-untagged-seg-frozen"]')
+    expect(seg.exists()).toBe(true)
+    expect(seg.attributes('title')).toContain("can't be changed")
+  })
+
+  it('is not drawn when the server sends none', async () => {
+    const w = await mountPage()
+    expect(w.find('[data-testid="where-untagged-seg-frozen"]').exists()).toBe(false)
+  })
+})
+
+describe('My usage: a project the reader is only assigned to (issue 676)', () => {
+  const withAssigned = () => {
+    const base = fixture()
+    return fixture({
+      where_it_went: {
+        ...base.where_it_went,
+        rows: [
+          ...base.where_it_went.rows,
+          { project_id: 'p9', code: 'Q3-RES', display_name: 'Q3 Results Briefing', mine_usd: '30.00', is_member: false, assigned: true },
+        ],
+      },
+    })
+  }
+
+  it('reads "Q3 Results Briefing (assigned)" with their amount, and draws no against-budget cell', async () => {
+    const w = await mountPage(withAssigned())
+    const row = w.find('[data-testid="where-row-Q3-RES"]')
+    expect(row.text()).toContain('Q3 Results Briefing (assigned)')
+    expect(row.text()).toContain('$30.00')
+    expect(row.find('[data-testid="budget-state-cell"]').exists()).toBe(false)
+    expect(row.text()).not.toContain('no budget set')
+    expect(row.text()).not.toContain('NaN')
+    expect(w.find('[data-testid="where-link-Q3-RES"]').exists()).toBe(false)
+  })
+
+  it('a member row beside it keeps its cell, and no other row is marked', async () => {
+    const w = await mountPage(withAssigned())
+    expect(w.find('[data-testid="where-row-ACME-1"] [data-testid="budget-state-cell"]').exists()).toBe(true)
+    expect(w.find('[data-testid="where-assigned-ACME-1"]').exists()).toBe(false)
+    expect(w.find('[data-testid="where-assigned-ENDED-1"]').exists()).toBe(false)
+  })
+
+  it('says nothing about assignments when no row is one', async () => {
+    const w = await mountPage()
+    expect(w.find('[data-testid="where-it-went"]').text()).not.toContain('(assigned)')
   })
 })

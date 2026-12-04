@@ -1,49 +1,16 @@
 // @vitest-environment node
-/*
- * GUARD — boot-path code may not import from `server/` or `shared/`.
- *
- * The runtime image copies `node_modules`, `.output`, `drizzle/`, `scripts/` and
- * `entrypoint.sh` (Dockerfile stage 4). It does NOT copy `server/` or `shared/`:
- * those exist only as compiled output inside `.output`, which a boot script run
- * under `tsx` against raw files never touches.
- *
- * So a `drizzle/` or `scripts/` file that imports from `server/` RESOLVES IN DEV
- * AND IS MISSING IN PRODUCTION. Nothing else catches it:
- *
- *   - `npm run typecheck` type-checks the source tree, where the file is present;
- *   - `npm run build` compiles the Nuxt app and never touches boot scripts;
- *   - the integration tests run from the repo, not the image;
- *   - and `entrypoint.sh` runs these steps NON-FATALLY, so the symptom in
- *     production is a line in a deploy log and a step that silently never ran.
- *
- * This is the same class as the `#shared` import that only failed in the ACR
- * image build (CLAUDE.md: "CI misses the prod build"), one layer earlier.
- *
- * It was live: `drizzle/provision-app-role.ts` imported the app-role name and the
- * RLS bootstrap table list from `server/db/rls-bootstrap.ts`. Two parallel tracks
- * each did the reasonable thing — one put the constant beside its documentation,
- * the other noticed the Dockerfile — and only the integration caught it. Hence a
- * machine rather than a convention.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync, statSync } from 'node:fs'
 import { resolve, relative } from 'node:path'
 
 const ROOT = resolve(__dirname, '../../..')
 
-/**
- * The boot set is DERIVED from entrypoint.sh, not listed here — a hand-kept list
- * would silently stop covering a step the day someone adds one. Only these files
- * (and what they pull in) run from the image; `drizzle/seed.ts`,
- * `scripts/emit-data.ts` and friends are dev-only and may import server/ freely.
- */
 function bootEntrypoints(): string[] {
   const sh = readFileSync(resolve(ROOT, 'entrypoint.sh'), 'utf8')
   const found = [...sh.matchAll(/tsx\s+([\w./-]+\.ts)/g)].map((m) => m[1]!)
   return [...new Set(found)]
 }
 
-/** Follow relative imports, staying inside the repo, to get the real boot closure. */
 function bootClosure(entries: string[]): string[] {
   const seen = new Set<string>()
   const queue = [...entries]
@@ -75,7 +42,6 @@ function bootClosure(entries: string[]): string[] {
   return [...seen]
 }
 
-/** Directories the runtime image does NOT copy as source. */
 const ABSENT_AT_RUNTIME = /(^|['"(\s])(\.\.\/)+(server|shared)\//
 
 describe('boot-path code does not import from directories absent at runtime', () => {

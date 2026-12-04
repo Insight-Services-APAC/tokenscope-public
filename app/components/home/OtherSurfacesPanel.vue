@@ -1,32 +1,9 @@
 <script setup lang="ts">
-/*
- * HomeOtherSurfacesPanel — "Other Claude surfaces" (#142, §B display-only).
- *
- * The developer's month-to-date spend on the NON-CODE Claude surfaces (Chat /
- * Cowork / Office agents / Chrome / Design / Slack / other) from the provider
- * bill (`actual_spend`; bill == usage on the pure-metered Anthropic lane).
- * These lanes have no OTel, no sessions, and are NEVER project-taggable — so
- * this panel is deliberately read-only and visually separate from the taggable
- * sessions/worklist area: no Tag button, no needs-tagging affordance, a muted
- * "informational chargeback" tone. Per-surface colours are the FIXED vendor
- * lane colours (useChartScale.vendorLaneColor — identity never colour-alone:
- * every row carries its label + exact $).
- *
- * The sparkline is a single-series magnitude mini-bar per surface (its own
- * scale), padded from the 1st of the month; each bar has a title tooltip.
- *
- * MULTI-LANE mode (lane-visuals V5, r1-F8): when the month is GENUINELY
- * multi-surface — ≥ 2 lanes each holding ≥ 5% of the period total — the
- * per-surface mini-bars give way to ONE compact stacked per-day bar (shared
- * scale, per-day tooltip itemisation) and each row shows its share-of-total.
- * Below the threshold the panel keeps the existing per-surface rows UNCHANGED
- * (a single dominant surface needs no stack). Read-only affordances unchanged
- * either way: no Tag button, nothing taggable.
- */
 import { computed } from 'vue'
 import { vendorLaneColor } from '../../composables/useChartScale'
 import { fmtUsd, fmtSharePct } from '../../composables/useFormat'
 import type { Vendor } from '#shared/usage/vendor'
+import { useServerClock } from '../../composables/useServerClock'
 
 export interface SurfaceRow {
   tool: string
@@ -37,21 +14,11 @@ export interface SurfaceRow {
 
 const props = defineProps<{
   surfaces: SurfaceRow[]
-  /** 'YYYY-MM' from /me/usage — the month the day axis pads over. */
   monthToDate: string
 }>()
 
 const totalUsd = computed(() => props.surfaces.reduce((a, s) => a + Number(s.mtd_usd), 0))
 
-// ── Multi-lane threshold (lane-visuals V5, r1-F8) ─────────────────────────────
-// The stacked view earns its ink only when the period is GENUINELY
-// multi-surface: at least MIN_LANES lanes each holding ≥ MIN_SHARE of the
-// period total. One dominant surface + noise reads better as the plain rows —
-// a stack whose second segment is a sliver is chartjunk. ACCEPTED RESIDUAL
-// (r2-4, LOW, named): the threshold has NO hysteresis — the card's mode can
-// differ across period navigation (a month at 5.1% stacks, its neighbour at
-// 4.9% doesn't); it cannot flip live within a rendered period, because the
-// operand is the period total of an already-fetched month.
 const MULTI_LANE_MIN_LANES = 2
 const MULTI_LANE_MIN_SHARE = 0.05
 
@@ -62,15 +29,24 @@ const multiLane = computed(
   () => props.surfaces.filter((s) => shareOf(s) >= MULTI_LANE_MIN_SHARE).length >= MULTI_LANE_MIN_LANES,
 )
 
-/** The month's day keys, 1st → today (UTC); a past month pads to its end. */
+const { today } = useServerClock()
+
+function lastDayWithSpend(rows: SurfaceRow[], month: string): number {
+  const days = rows.flatMap((s) => s.days.map((d) => d.day)).filter((d) => d.startsWith(month))
+  return days.length ? Math.max(...days.map((d) => Number(d.slice(8, 10)))) : 0
+}
+
 const dayAxis = computed<string[]>(() => {
   const [yStr, mStr] = props.monthToDate.split('-')
   const y = Number(yStr)
   const m = Number(mStr)
   if (!y || !m) return []
-  const now = new Date()
-  const isCurrent = now.getUTCFullYear() === y && now.getUTCMonth() + 1 === m
-  const lastDay = isCurrent ? now.getUTCDate() : new Date(Date.UTC(y, m, 0)).getUTCDate()
+  // why(invariant): the last drawn day is the server's today, never the browser clock, so server and browser draw the same bars; a day with spend is always drawn, so a clock read before UTC midnight never hides spend refreshed after it.
+  const month = props.monthToDate.slice(0, 7)
+  const t = today.value
+  const withSpend = lastDayWithSpend(props.surfaces, month)
+  const monthEnd = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  const lastDay = t && t.slice(0, 7) > month ? monthEnd : Math.max(withSpend, t && t.slice(0, 7) === month ? Number(t.slice(8, 10)) : 0)
   return Array.from({ length: lastDay }, (_, i) => {
     const d = new Date(Date.UTC(y, m - 1, i + 1))
     return d.toISOString().slice(0, 10)
@@ -80,15 +56,9 @@ const dayAxis = computed<string[]>(() => {
 interface Spark {
   day: string
   usd: number
-  /** 0..1 of the surface's own max day. */
   h: number
 }
 
-// NOTE (#142 review finding 10): the "N days active" label counts API rows
-// (days the surface actually billed), while the bars pad the full
-// month-to-date axis — a billed-at-$0.00 day and a never-billed day both
-// render as the 2px baseline, so "active" and "visibly lit" are deliberately
-// NOT required to match; the per-bar tooltip carries the exact per-day $.
 function sparkOf(s: SurfaceRow): Spark[] {
   const byDay = new Map(s.days.map((d) => [d.day, Number(d.usd)]))
   const max = Math.max(...s.days.map((d) => Number(d.usd)), 0)
@@ -102,15 +72,9 @@ function laneColor(tool: string): string {
   return vendorLaneColor(tool as Vendor)
 }
 
-// ── Stacked per-day bars (multi-lane mode) ────────────────────────────────────
-// ONE compact stacked bar per day over the SAME padded month axis, every
-// surface a segment (fixed lane colour), shared $ scale across days. Identity
-// is never colour-alone: the per-day tooltip itemises each surface's $, and the
-// rows below carry swatch + label + share + exact $.
 interface StackedDay {
   day: string
   totalUsd: number
-  /** 0..1 of the busiest day (shared scale). */
   h: number
   segments: { tool: string; label: string; usd: number }[]
 }
@@ -153,10 +117,6 @@ function stackTitle(d: StackedDay): string {
       >{{ fmtUsd(totalUsd) }}</span>
     </div>
 
-    <!-- Multi-lane mode (V5, r1-F8): ONE compact stacked per-day bar for the whole
-         panel — every surface a segment on a SHARED $ scale (the per-surface
-         mini-bars each ride their own scale, so they cannot be compared; the
-         stack can). The per-day tooltip itemises each surface's $. -->
     <div
       v-if="multiLane"
       class="px-6 pt-5 pb-1"
@@ -208,15 +168,11 @@ function stackTitle(d: StackedDay): string {
             {{ s.days.length }} {{ s.days.length === 1 ? 'day' : 'days' }} active
           </div>
         </div>
-        <!-- Multi-lane mode: the stack above carries the temporal shape, so the row
-             shows its share of the period total instead of a second (own-scale) spark. -->
         <div
           v-if="multiLane"
           class="flex-1 min-w-0 text-right text-[12px] text-carbon-3 tabular-nums"
           :data-testid="`surface-${s.tool}-share`"
         >{{ fmtSharePct(shareOf(s)) }} of surfaces</div>
-        <!-- Single-dominant mode (below the r1-F8 threshold): the existing per-day
-             mini-bars, UNCHANGED (single-series magnitude, the surface's own scale). -->
         <div
           v-else
           class="flex-1 flex items-end gap-[2px] h-6 min-w-0"

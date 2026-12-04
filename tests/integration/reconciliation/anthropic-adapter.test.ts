@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Anthropic adapter -> engine, end-to-end against an in-process Admin-API stub +
- * testcontainers Postgres. Proves: claude_code per-user lines resolve actor email
- * -> teammate (unknown emails carried forward), cost_report org lines map to
- * web_search/code_execution, and the engine writes the expected reconciliation_record rows.
- */
 import { createServer, type Server } from 'node:http'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -35,12 +29,8 @@ beforeAll(async () => {
 
   stub = createServer((req, res) => {
     if (req.url?.startsWith('/v1/organizations/usage_report/claude_code')) {
-      // Return records only for the spend day (the adapter calls per-day).
       const isDay = req.url.includes(`starting_at=${SPEND_DATE}`)
       res.writeHead(200, { 'content-type': 'application/json' })
-      // Real claude_code Admin shape (mig 0063): FLAT data[] of per-user records;
-      // tokens + cost NESTED under model_breakdown[]; estimated_cost.amount in CENTS;
-      // actor union user_actor/api_actor; customer_type. 250 cents -> $2.50.
       res.end(
         JSON.stringify({
           has_more: false,
@@ -86,7 +76,7 @@ beforeAll(async () => {
               starting_at: `${SPEND_DATE}T00:00:00Z`,
               results: [
                 { currency: 'USD', amount: '34', description: 'Code Execution Usage' },
-                { currency: 'USD', amount: '500', description: 'Claude tokens' }, // not a category -> skipped
+                { currency: 'USD', amount: '500', description: 'Claude tokens' },
               ],
             },
           ],
@@ -115,9 +105,8 @@ describe('Anthropic adapter', () => {
     const lines = await adapter.pull({ startDate: SPEND_DATE, endDate: SPEND_DATE })
 
     const model = lines.filter((l) => l.category === 'model_tokens')
-    expect(model).toHaveLength(1) // unknown@nowhere.com carried forward
+    expect(model).toHaveLength(1)
     expect(model[0]!.subject).toEqual({ kind: 'teammate', teammateId })
-    // amountUsd is the cents-sum (250) ÷ 100, scale-6 (adapter .toFixed(6)).
     expect(model[0]!.amountUsd).toBe('2.500000')
     expect(Number(model[0]!.amountUsd)).toBeCloseTo(2.5, 6)
     expect(model[0]!.unit).toEqual({ quantity: 1500, unitType: 'tokens' })
@@ -125,13 +114,10 @@ describe('Anthropic adapter', () => {
     const codeExec = lines.filter((l) => l.category === 'code_execution')
     expect(codeExec).toHaveLength(1)
     expect(codeExec[0]!.subject).toEqual({ kind: 'org', costOwningUnitId: null })
-    expect(Number(codeExec[0]!.amountUsd)).toBeCloseTo(0.34, 6) // 34 cents
+    expect(Number(codeExec[0]!.amountUsd)).toBeCloseTo(0.34, 6)
   })
 
   it('binds the provider bill to the REAL teammate, never a provisional shadow sharing the email (FIX 1)', async () => {
-    // mig 0057 made teammate.email a PARTIAL unique index (WHERE NOT provisional),
-    // so a provisional shadow can share a real teammate's email. The money path must
-    // resolve the REAL teammate. Insert a shadow claiming TEAM_EMAIL, then pull.
     await t.client`
       INSERT INTO teammate (id, entra_oid, email, region_id, org_unit_id, provisional)
       SELECT gen_random_uuid(), 'provisional:aa-shadow', ${TEAM_EMAIL}, region_id, org_unit_id, true
@@ -140,7 +126,6 @@ describe('Anthropic adapter', () => {
     const lines = await adapter.pull({ startDate: SPEND_DATE, endDate: SPEND_DATE })
     const model = lines.filter((l) => l.category === 'model_tokens')
     expect(model).toHaveLength(1)
-    // Resolves to the real teammate, NOT the provisional shadow.
     expect(model[0]!.subject).toEqual({ kind: 'teammate', teammateId })
     await t.client`DELETE FROM teammate WHERE entra_oid = 'provisional:aa-shadow'`
   })
@@ -155,7 +140,7 @@ describe('Anthropic adapter', () => {
     const [tmRow] = await t.client<{ disposition: string; delta: string }[]>`
       SELECT disposition, delta_usd::text AS delta FROM reconciliation_record
       WHERE scope = 'teammate' AND category = 'model_tokens'`
-    expect(tmRow!.disposition).toBe('no_install') // teammate has no OTel history
+    expect(tmRow!.disposition).toBe('no_install')
     expect(Number(tmRow!.delta)).toBeCloseTo(2.5, 6)
 
     const [orgRow] = await t.client<{ disposition: string; delta: string; tm: string | null }[]>`

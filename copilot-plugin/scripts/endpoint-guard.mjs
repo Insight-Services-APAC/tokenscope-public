@@ -1,96 +1,17 @@
 // SYNC NOTE: Auto-generated copy for standalone copilot-plugin distribution. Source: plugin/scripts/endpoint-guard.mjs. Re-generate with: npm run sync:copilot-plugin
-/*
- * endpoint-guard — the ONE endpoint validator for every plugin network call
- * that carries credential material (a bearer, an OAuth grant, the ingest
- * payload). Deliberately dependency-free (Node builtins only; NO imports
- * from plugin/scripts/*) so it survives being copied verbatim into the
- * standalone copilot-plugin distribution (scripts/sync-copilot-plugin.mjs) —
- * a second, hand-maintained guard for the Copilot lane is exactly what this
- * epic's opening principle forbids ("where a correct implementation already
- * exists, the fix is to reach it — not to write a second one beside it"),
- * and only a vendored copy of ONE file can't drift from it.
- *
- * Promoted into one place from the siblings that had each re-implemented it,
- * so the rule cannot drift between them.
- */
-
-/**
- * Loopback hostnames the plugin treats as "on this box" (dev / a local
- * collector). `URL#hostname` for an IPv6 literal INCLUDES the brackets
- * (`new URL('http://[::1]/x').hostname === '[::1]'`, not `'::1'`) — match
- * both forms so an IPv6-loopback dev endpoint isn't misclassified as off-box.
- *
- * EXPORTED because `assertSafeEndpoint` deliberately takes an early exit for
- * loopback and so cannot answer "is this on-box?" for a caller that needs to
- * decide something else on the same fact (argv-guard.mjs, which allows a
- * loopback api-base but must still refuse a non-http(s) scheme there). One
- * definition of loopback, not a second one beside it — the same reason this
- * module exists at all.
- */
 export function isLoopbackHostname(hostname) {
   const h = (hostname || '').toLowerCase()
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
 }
 
-/**
- * Validate `urlStr` is safe to use for a plugin network call. Throws a
- * descriptive Error on any failure; returns the parsed `URL` on success.
- *
- *   - must be a non-empty string that parses as an absolute URL
- *   - must NOT start with '-' — a value later interpolated as a bare CLI
- *     argument (e.g. into curl, in otel-headers-helper.sh) must never be
- *     readable as a flag
- *   - must be https:// for an off-box host; a loopback host (127.0.0.1 /
- *     localhost / ::1) is exempted from that requirement ONLY when the
- *     caller opts in via `allowLoopback` — the explicit dev exception
- *     (api-base.mjs's local :3450 override, and a local ingest stub).
- *     Every other destination is refused in plaintext.
- *
- * @param {string} urlStr
- * @param {{ allowLoopback?: boolean }} [opts]
- * @returns {URL}
- */
 function endpointError(reason, message) {
   const err = new Error(message)
-  // A stable, VALUE-FREE classification. Callers validating SERVER-supplied
-  // input (the redeem bundle) log `reason` instead of `message`, so untrusted
-  // bytes never reach a log sink; callers validating the developer's OWN
-  // config keep the fuller message, which is theirs to read. Same
-  // classify-then-redact split as server/utils/redact-probe-error.ts.
+  // why(security): a value-free classification: callers validating server-supplied input log reason, never message.
   err.reason = reason
   return err
 }
 
-/**
- * Build a VALUE-FREE error for a rejected endpoint that came from an UNTRUSTED
- * source (the server-supplied redeem bundle, a stashed DCE endpoint).
- *
- * Why this exists rather than each caller hand-rolling the same string: the
- * "reason only, never the value" rule above was convention, and convention was
- * not holding it. Two ways it leaked:
- *
- *  1. `new Error(msg, { cause: err })` looks safe because `msg` is value-free,
- *     but the CAUSE is not. Node PRINTS the cause chain — both for
- *     `console.error(err)` in object form and for an uncaught throw — so the
- *     rejected value reached a clear-text sink anyway, via a field the calling
- *     code never names. (CodeQL js/clear-text-logging #7 traced exactly this
- *     edge; a comment at the call site asserted the opposite, which is worse
- *     than no comment because it stops a reviewer checking. Verified against
- *     Node's actual printer, not assumed.)
- *  2. a caller (the since-removed OTLP forwarder) interpolated `err.message`, which DOES carry the
- *     value — straight into the outer message, violating this module's own
- *     documented contract for server-supplied input.
- *
- * So the redaction is now structural: callers cannot accidentally retain the
- * tainted original because this never takes it beyond reading `.reason`. The
- * classification is preserved as `.reason` on the returned error, which is
- * what diagnosis actually needs; the discarded stack pointed back into this
- * module and carried no caller information.
- *
- * @param {string} label  Field name being validated — OURS, never untrusted.
- * @param {unknown} err   The error from assertSafeEndpoint. Only `.reason` is read.
- * @returns {Error}
- */
+// why(security): never keep the original error as a cause: Node prints the cause chain, so the rejected value would reach a clear-text sink.
 export function unsafeEndpointError(label, err) {
   const reason = typeof err?.reason === 'string' ? err.reason : 'invalid'
   const out = new Error(`${label} is unsafe (${reason})`)

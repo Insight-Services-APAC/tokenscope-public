@@ -1,23 +1,4 @@
-/*
- * POST /api/v1/admin/placement-check/apply { items: PlacementApplyItem[] }
- * (docs/design/placement-check/00-spec.md P7). Platform-admin only.
- *
- * Each item runs in its own savepoint under the teammate's row lock and moves
- * only if, at that moment: the teammate is active; region, unit and provenance
- * still equal `seen`; a manual home was confirmed; `target` is valid
- * (targetValid); and the stored evidence, judged under the config loaded inside
- * that lock, still derives exactly `target` with an applicable verdict. A
- * region-only derivation targets the region's holding node (`orgUnitId` null).
- * A refusal is reported, never retried. Any other throw rolls back that item
- * alone and reports `error`.
- *
- * The move is the existing write: reassignTeammateRegion across regions (with
- * its revoke cascade), placeTeammate within one. Recorded spend stays where it
- * is, as with bulk place by default; devices follow. Provenance becomes
- * `placedVia: placement-check` with the deciding step; the move's one audit row
- * carries it.
- */
-import { defineEventHandler, getHeader, getRequestIP, type H3Event } from 'h3'
+import { getHeader, type H3Event } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
@@ -45,6 +26,8 @@ import {
   type PlacementApplyRefusal,
   type PlacementApplyResponse,
 } from '#shared/placement/placement-check'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
 type Tx = Parameters<typeof placeTeammate>[1]
 type ConfigDb = Parameters<typeof loadPlacementConfig>[0]
@@ -81,7 +64,7 @@ interface Ctx {
   ua: string | null
 }
 
-export default defineEventHandler(async (event): Promise<PlacementApplyResponse> => {
+export default defineDecisionWritingHandler(async (event): Promise<PlacementApplyResponse> => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
@@ -92,7 +75,7 @@ export default defineEventHandler(async (event): Promise<PlacementApplyResponse>
       event,
       callerId: caller.teammateId,
       batchId,
-      ip: getRequestIP(event, { xForwardedFor: true }) ?? null,
+      ip: clientAddress(event) ?? null,
       ua: getHeader(event, 'user-agent') ?? null,
     }
 
@@ -141,7 +124,6 @@ async function applyOne(sp: Tx, item: PlacementApplyItem, ctx: Ctx): Promise<voi
 
   if (!(await targetValid(sp, target, cur!))) throw new Refused('target-invalid')
 
-  // Loaded under the lock, so a rule or owner change committed since the page loaded is seen.
   const config = await loadPlacementConfig(sp as unknown as ConfigDb)
   const [evRow] = await sp.execute<{ attributes: unknown; chain: unknown; walk_end: string }>(sql`
     SELECT attributes, chain, walk_end FROM placement_evidence WHERE teammate_id = ${teammateId}::uuid`)
@@ -194,12 +176,6 @@ async function applyOne(sp: Tx, item: PlacementApplyItem, ctx: Ctx): Promise<voi
     WHERE id = ${teammateId}::uuid`)
 }
 
-/**
- * A unit target must be an active cost-owning unit in `target.regionId`, held FOR
- * SHARE so it cannot be retired or un-flagged before commit. A region-only target
- * (holding node) must be another existing region: within one region it would
- * take a person out of their unit.
- */
 async function targetValid(
   sp: Tx,
   target: PlacementApplyItem['target'],
@@ -217,7 +193,6 @@ async function targetValid(
   return unit?.ok === true
 }
 
-/** The deciding step, plus the owner (chain-unit) or the rule attribute (unit-rule, region-rule). */
 function provenanceFields(d: PlacementDecision): Record<string, string> {
   const out: Record<string, string> = { placedVia: PLACED_VIA_PLACEMENT_CHECK, placedStep: String(d.step) }
   if (d.step === 'chain-unit' && d.ownerOid) out.placedOwnerOid = d.ownerOid

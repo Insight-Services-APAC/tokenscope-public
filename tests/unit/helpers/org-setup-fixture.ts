@@ -1,21 +1,3 @@
-/*
- * A small org tree for the Org setup page and view tests.
- *
- *   Tess Top
- *   ├─ Ada Apac (40, leads APAC)
- *   │  ├─ Ben Cloud (20, department Cloud & Data)
- *   │  │  └─ Cat Lee (8)
- *   │  │     └─ Gil Lee (3)
- *   │  ├─ Dan Core (12, owns Core in APAC)
- *   │  │  └─ Eve Ng (6)
- *   │  │     └─ Hui Ng (2)
- *   │  └─ Fay Far (5, owns Far in EMEA)
- *   ├─ Gus Emea (30, leads EMEA)
- *   ├─ Hal Small (3)
- *   └─ Ivy Small (2)
- *
- * Gil Lee, Hui Ng, Fay Far, Gus Emea and the Smalls are leaves (nobody reports to them).
- */
 import type { OrgTreeNode, OrgTreeResponse, PlacementMoveGroup } from '../../../shared/org-setup/contract'
 import type { PlacementCheckRow, PlacementVerdict } from '../../../shared/placement/placement-check'
 
@@ -72,7 +54,6 @@ export function tree(over: Partial<OrgTreeResponse> = {}): OrgTreeResponse {
     settings: { top: { oid: 'oid-top', name: 'Tess Top', email: 'tess@example.com' }, readCadence: 'month', updatedAt: '2026-10-21T00:00:00Z' },
     topHome: { kind: 'placed', teammateId: uuid(1), email: 'tess@example.com', regionId: APAC, regionName: 'APAC', unitName: 'APAC (default)' },
     read: { cycleId: uuid(900), startedAt: '2026-10-21T00:00:00Z', remaining: 0, failed: 0, complete: true },
-    // Coverage from current homes and leaders from the leader table, as the server sends them.
     regions: [
       { id: APAC, name: 'APAC', users: 40, inUnit: 14, leaders: [{ leaderId: uuid(301), oid: 'oid-a', name: 'Ada Apac', email: 'oid-a@example.com' }] },
       { id: EMEA, name: 'EMEA', users: 30, inUnit: 0, leaders: [{ leaderId: uuid(300), oid: 'oid-e', name: 'Gus Emea', email: 'oid-e@example.com' }] },

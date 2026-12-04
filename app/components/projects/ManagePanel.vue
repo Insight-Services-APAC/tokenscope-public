@@ -1,37 +1,24 @@
 <script setup lang="ts">
-/*
- * Manage drawer body on the project page (docs/design/project-requests/00-spec.md
- * §4; layout docs/design/ideas/project-page-actions, #477): what the project's
- * PM, or an admin in scope, can change here, one tab each: pending budget
- * requests, budget, end date, members. Hidden tabs stay mounted (v-show), so a
- * half-filled form survives a look at another tab.
- *
- * Every action calls the route that decides; nothing here re-derives the gate.
- * The server's own refusal text is shown as-is (e.g. the last-PM 409).
- *
- * Dates: an end date is a UTC instant set at 00:00 UTC on the chosen day, and
- * "today" is the server's UTC day (useServerClock via the parent), never the
- * browser's. Budgets are reporting only, so nothing here says spend is blocked.
- */
 import { computed, ref, watch } from 'vue'
 import type { BudgetRequestRow } from '#shared/schemas/project-budget'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { fmtInstant } from '../../composables/useFormat'
+import { warningFromError } from '../../utils/warning-from-error'
 import { formatMonthWords } from '#shared/format/month-words'
+import { useViewerZone } from '../../composables/useViewerZone'
+import ProjectStatement from './ProjectStatement.vue'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 const props = defineProps<{
   projectId: string
-  /** project.end_date as the server sent it (timestamptz text) or null. */
+  projectCode: string
   endDate: string | null
   ended: boolean
-  /** The pool baseline in effect: what the allocation editor changes and splits. */
   budgetAllocationId: string | null
-  /** The latest top-up in effect when the budget is top-ups only (no baseline) (#513). */
   budgetTopupAllocationId?: string | null
-  /** The server's UTC day (YYYY-MM-DD), null until the clock lands. */
   todayUtc: string | null
   pendingRequests: BudgetRequestRow[]
-  /** Whether pendingRequests loaded: an empty list means "none" only when 'ready'. */
   requestsState: 'loading' | 'error' | 'ready'
 }>()
 
@@ -41,26 +28,21 @@ const tab = defineModel<ManageTab>('tab', { default: 'budget' })
 const tabs = computed(() => [
   {
     key: 'requests',
-    // The count only once the list loaded: "(0)" for a list that failed would be a claim.
-    label: props.requestsState === 'ready' ? `Budget requests (${props.pendingRequests.length})` : 'Budget requests',
+    label: props.requestsState === 'ready' ? `Requests (${props.pendingRequests.length})` : 'Requests',
+    ariaLabel: props.requestsState === 'ready' ? `Budget requests (${props.pendingRequests.length})` : 'Budget requests',
   },
   { key: 'budget', label: 'Budget' },
   { key: 'end-date', label: 'End date' },
   { key: 'members', label: 'Members' },
+  { key: 'statement', label: 'Statement' },
 ])
 
-/**
- * The message for a failed save. When the server refused (a 4xx), its reason.
- * Otherwise (no answer, a 5xx) the save may have landed: say so, and reload
- * what it touched so the section shows what is actually stored.
- */
 function failed(err: unknown, rejected: string, what: string, reload: () => unknown = () => emit('changed')): string {
   if (isConfirmedRejection(err)) return apiErrorDetail(err, rejected)
   void reload()
   return `We could not tell whether ${what}. This section is being reloaded: check it before trying again.`
 }
 
-// ── Budget ──────────────────────────────────────────────────────────────────
 const budgetAmount = ref('')
 const budgetFrom = ref('')
 const budgetTo = ref('')
@@ -111,7 +93,6 @@ async function setBudget() {
   }
 }
 
-// ── End date ────────────────────────────────────────────────────────────────
 const endDay = ref(props.endDate ? props.endDate.slice(0, 10) : '')
 watch(
   () => props.endDate,
@@ -122,13 +103,10 @@ watch(
 const endError = ref<string | null>(null)
 const endSaving = ref(false)
 const confirmingEarly = ref(false)
-/** On or before the server's today: the project would be ended as soon as this saves. */
 const endsNow = computed(() => !!endDay.value && !!props.todayUtc && endDay.value <= props.todayUtc)
 const endUnchanged = computed(() => endDay.value === (props.endDate ? props.endDate.slice(0, 10) : ''))
 
 async function saveEndDate(day: string | null) {
-  // Without the server's today, a past date cannot be told from a future one,
-  // so it would save without the confirmation. The button waits for the clock.
   if (day && !props.todayUtc) return
   if (day && endsNow.value && !confirmingEarly.value) {
     confirmingEarly.value = true
@@ -155,7 +133,6 @@ watch(endDay, () => {
 const fmtDay = (day: string) =>
   formatMonthWords('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }, new Date(`${day}T00:00:00Z`))
 
-// ── Members ─────────────────────────────────────────────────────────────────
 interface Member {
   teammate_id: string
   email: string
@@ -236,12 +213,12 @@ async function addMember(teammateId: string) {
   }
 }
 
-// ── Pending budget requests ─────────────────────────────────────────────────
 const approveAmount = ref<Record<string, string>>({})
 const decisionNote = ref<Record<string, string>>({})
 const rejecting = ref<string | null>(null)
 const requestError = ref<Record<string, string>>({})
 const requestBusy = ref<string | null>(null)
+const requestWarning = ref<Record<string, string>>({})
 watch(
   () => props.pendingRequests,
   (rows) => {
@@ -258,12 +235,20 @@ async function decide(r: BudgetRequestRow, kind: 'approve' | 'reject') {
     const note = (decisionNote.value[r.id] ?? '').trim()
     await $fetch(`/api/v1/projects/${props.projectId}/budget-requests/${r.id}/${kind}`, {
       method: 'POST',
-      body: kind === 'approve' ? { amount_usd: approveAmount.value[r.id], note: note || undefined } : { note },
+      body: kind === 'approve'
+        ? { amount_usd: approveAmount.value[r.id], note: note || undefined, acknowledged_warning: requestWarning.value[r.id] || undefined }
+        : { note },
     })
     rejecting.value = null
     emit('changed')
   } catch (err) {
-    requestError.value[r.id] = failed(err, 'Could not record the decision.', 'your decision was recorded')
+    const changed = warningFromError(err)
+    if (changed) {
+      requestWarning.value[r.id] = changed
+      requestError.value[r.id] = 'Read the warning, then approve again to go ahead.'
+    } else {
+      requestError.value[r.id] = failed(err, 'Could not record the decision.', 'your decision was recorded')
+    }
   } finally {
     requestBusy.value = null
   }
@@ -272,23 +257,20 @@ const who = (r: BudgetRequestRow) => r.requester_display_name ?? r.requester_ema
 </script>
 
 <script lang="ts">
-export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
+export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statement'
 </script>
 
 <template>
   <div data-testid="project-manage">
-    <div class="overflow-x-auto mb-3">
-      <UiTabs class="!mb-0" :tabs="tabs" :model-value="tab" @update:model-value="tab = $event as ManageTab" />
+    <div class="mb-3">
+      <UiTabs class="!mb-0 flex-wrap" compact :tabs="tabs" :model-value="tab" @update:model-value="tab = $event as ManageTab" />
     </div>
-    <p class="text-[11px] text-carbon-3 mb-4">Budgets here are for reporting: they block nothing.</p>
+    <p v-if="tab === 'budget' || tab === 'requests'" class="text-[11px] text-carbon-3 mb-4" data-testid="manage-budgets-note">Budgets here are for reporting: they block nothing.</p>
     <p v-if="ended" class="text-[12px] text-carbon-3 -mt-2 mb-4" data-testid="manage-ended">
       This project has ended, so its budget no longer changes.
     </p>
 
-    <!-- Budget -->
     <section v-show="tab === 'budget'" aria-label="Budget" data-testid="manage-budget">
-      <!-- Ended: the budget no longer changes (the line above says so), so no
-           top-up, change or create offer; only the way to look at it. -->
       <div v-if="ended" class="text-[12px]" data-testid="manage-budget-ended">
         <NuxtLink
           v-if="budgetAllocationId || budgetTopupAllocationId"
@@ -317,8 +299,6 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
         </NuxtLink>
       </div>
       <div v-else class="space-y-2" data-testid="manage-set-budget">
-        <!-- Budgeted by top-ups alone (#513): the budget exists, so say so; a
-             baseline set here adds to the top-ups, it does not replace them. -->
         <template v-if="budgetTopupAllocationId">
           <p class="text-[12px] text-carbon-2" data-testid="manage-topups-only">
             This project's budget for the current period is top-ups only, with no baseline.
@@ -356,7 +336,6 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
       </div>
     </section>
 
-    <!-- End date -->
     <section v-show="tab === 'end-date'" aria-label="End date" data-testid="manage-end-date">
       <div class="flex items-end gap-2 flex-wrap">
         <label class="text-[11px] text-carbon-3">
@@ -408,7 +387,6 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
       <p v-if="endError" class="text-[12px] text-brand-heart mt-2" data-testid="manage-end-error">{{ endError }}</p>
     </section>
 
-    <!-- Members -->
     <section v-show="tab === 'members'" aria-label="Members" data-testid="manage-members">
       <ul class="space-y-1">
         <li
@@ -483,7 +461,10 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
       <p v-if="memberError" class="text-[12px] text-brand-heart mt-2" data-testid="manage-member-error">{{ memberError }}</p>
     </section>
 
-    <!-- Pending budget requests: this list is the work queue (A10). -->
+    <section v-show="tab === 'statement'" aria-label="Statement" data-testid="manage-statement">
+      <ProjectStatement :code="projectCode" :today-utc="todayUtc" />
+    </section>
+
     <section v-show="tab === 'requests'" aria-label="Budget requests" data-testid="manage-budget-requests">
       <p v-if="requestsState === 'loading'" class="text-[12px] text-carbon-3" data-testid="manage-requests-loading">
         Loading budget requests…
@@ -502,13 +483,14 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members'
         >
           <div class="text-sm text-carbon">
             <strong>{{ who(r) }}</strong> asked for <strong>{{ fmtUsd(r.amount_usd) }}</strong> more
-            <span class="text-[11px] text-carbon-3">· {{ fmtInstant(r.created_at) }}</span>
+            <span class="text-[11px] text-carbon-3">· {{ fmtInstant(r.created_at, viewerZone) }}</span>
           </div>
           <p class="text-[12px] text-carbon-2 mt-1 whitespace-pre-line">“{{ r.reason }}”</p>
+          <UiWarning v-if="requestWarning[r.id]" class="mt-2" :data-testid="`manage-request-warning-${r.id}`">{{ requestWarning[r.id] }}</UiWarning>
           <div class="mt-2 flex items-end gap-2 flex-wrap">
             <label class="text-[11px] text-carbon-3">
               Amount to add (USD)
-              <input v-model="approveAmount[r.id]" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md">
+              <input v-model="approveAmount[r.id]" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" @input="requestWarning[r.id] = ''">
             </label>
             <label class="text-[11px] text-carbon-3 grow">
               Note {{ rejecting === r.id ? '(required to decline)' : '(optional)' }}

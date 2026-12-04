@@ -1,11 +1,3 @@
-/*
- * RATCHET (#641): short month words come from ONE table
- * (`shared/format/month-words.ts`). An `Intl.DateTimeFormat` or
- * `toLocale*String` call that asks for `month: 'short'` prints the locale's own
- * word, which is "Sept" in current en-GB data and "Sep" in older data, so the
- * same date read differently page to page. Use `formatMonthWords` (or
- * `monthShort` for hand-built strings) instead.
- */
 import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'

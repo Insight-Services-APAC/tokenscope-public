@@ -1,33 +1,8 @@
 #!/usr/bin/env node
-/*
- * classify-release.mjs — what a release changes for someone who deploys it.
- * Run by tools/publish/publish.sh between the last RELEASED tree and the new
- * one.
- *
- *   node scripts/classify-release.mjs --from <old tree> --to <new tree> [--version X.Y.Z --previous X.Y.Z]
- *
- * Prints JSON:
- *   validation  none | sandbox | full — the deployment validation this release
- *               needs, from the files it changes (not from its version number):
- *               deploy templates, example workflows and code that behaves
- *               differently behind Front Door need both documented postures;
- *               anything else in the image needs one deployment; prose, tests
- *               and the client plugins (not part of a deployment) need none. A
- *               change to the version field alone is not a change.
- *   breaking    changes a deployer must act on before upgrading: a removed
- *               infra/main.bicep parameter or output, a parameter that lost its
- *               default, a secrets variable the example parameter files stopped
- *               reading or newly require, a removed example workflow input.
- *   defaults    infra/main.bicep parameters whose default changed (not
- *               breaking, but they change deployments that rely on them).
- *   bump        the semver step between --previous and --version, if given,
- *               and `ok` false when breaking changes come without a major bump.
- */
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, relative, sep } from 'node:path'
 
-// First match wins. Paths are relative, '/'-separated.
 const RULES = [
   [/^infra\//, 'full'],
   [/^examples\/.*\.ya?ml$/, 'full'],
@@ -35,11 +10,7 @@ const RULES = [
   [/^(docs|tests|plugin|copilot-plugin|\.github)\//, 'none'],
   [/^(LICENSE|NOTICE|\.gitignore|\.gitattributes|\.editorconfig|\.prettier.*|eslint\.config\.\w+)$/, 'none'],
 ]
-// Anything else (app, server, shared, drizzle, Dockerfile, dependencies,
-// scripts, tools) runs in the deployed image: one deployment.
 const DEFAULT_TIER = 'sandbox'
-// Code that behaves differently behind Front Door (Host and origin handling,
-// the Front Door ID check) needs the Front Door posture, whatever its path.
 const FRONT_DOOR_SENSITIVE = /FRONT_DOOR|frontDoor|x-azure-fdid|APP_PUBLIC_ORIGIN|appPublicOrigin|x-forwarded-host/i
 const ORDER = { none: 0, sandbox: 1, full: 2 }
 
@@ -64,7 +35,6 @@ export function tierOf(path) {
 
 const read = (root, f) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '')
 
-// package.json / package-lock.json differing only in their own version fields.
 function versionOnly(from, to, f) {
   if (f !== 'package.json' && f !== 'package-lock.json') return false
   try {
@@ -90,7 +60,7 @@ function tierOfChange(from, to, f) {
 }
 
 function bicepContract(text) {
-  const params = new Map() // name -> default text, or null when required
+  const params = new Map()
   for (const raw of text.split('\n')) {
     const line = raw.replace(/\s*\/\/.*$/, '')
     const m = line.match(/^param\s+(\w+)\s+(.+?)\s*$/)
@@ -104,8 +74,6 @@ function bicepContract(text) {
   return { params, outputs }
 }
 
-// Variables the example parameter files read: name -> true when required
-// (no fallback argument).
 function envReads(root) {
   const dir = join(root, 'infra/parameters')
   const out = new Map()
@@ -118,7 +86,6 @@ function envReads(root) {
   return out
 }
 
-// Inputs of every trigger in the example workflows, as "<file> <trigger>.<input>".
 function workflowInputs(root) {
   const dir = join(root, 'examples/github-actions')
   const out = new Set()

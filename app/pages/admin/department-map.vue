@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * Admin → Region rules. Curate "when a user's <directory attribute> = <value>,
- * their region is <R>" rules (mig 0089) — the placement signal for people who
- * appear on a provider bill before they ever log in. Any tenant keys on the
- * attribute that is region-correlated on THEIR directory (companyName at
- * Insight); the Discover panel samples the directory and shows which one that
- * is. GLOBAL roles only. Unit rules and a Business Unit owner or Region leader in a person's
- * manager chain outrank these rules.
- */
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref } from 'vue'
@@ -22,6 +13,7 @@ import {
 import type { AttributeDistribution } from '#shared/placement/field-distribution'
 import type { PlacementRulePreviewRequest } from '#shared/placement/placement-check'
 import PlacementRulePreview from '../../components/admin/PlacementRulePreview.vue'
+import PlacementIntro from '../../components/admin/PlacementIntro.vue'
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -36,17 +28,8 @@ interface Rule {
   region_display_name: string
 }
 
-// Region rules are ORG-WIDE cross-region placement config, so the rules /
-// diagnostic APIs are global-roles-only. Gate the whole page on isOrgWide (not
-// isAdmin) — a region admin would otherwise land on a page whose every action
-// 403s. The sidebar item is 'org-wide' too, so they see it locked with a hint.
 const { isOrgWide } = useAdminAccess()
 
-// Lazy, client-only, null default: docs/design/admin-nav-responsiveness.md D1/D2.
-// The Add-rule form's Region select. Its `error` is kept: collapsed into `[]` a
-// failed read leaves the picker holding only the disabled "Select…" placeholder,
-// which reads as "there are no regions" — the false empty D2 forbids
-// (docs/design/admin-nav-responsiveness.md).
 const {
   data: regionsData,
   error: regionsError,
@@ -78,7 +61,6 @@ const rulesByAttribute = computed(() => {
 
 const { toast, flashToast, dismissToast } = useResultToast()
 
-// ── Add-rule form ──────────────────────────────────────────────────────────
 const formAttribute = ref<string>('companyName')
 const formMode = ref<MatchMode>('exact')
 const formValue = ref('')
@@ -104,10 +86,6 @@ async function addRule() {
     flashToast('err', 'Pick an attribute value and a region.')
     return
   }
-  // Money-policy guardrail: mapping an attribute value to Global/Shared asserts
-  // "this whole group is a shared function regardless of geography" — a
-  // deliberate, spend-affecting choice. Confirm before it lands in that region's
-  // unattributed bucket.
   if (
     selectedRegion.value?.code === 'global-shared' &&
     !confirm(
@@ -150,16 +128,12 @@ async function removeRule(r: Rule) {
   }
 }
 
-// ── Discover panel (field-distribution diagnostic) ───────────────────────────
 const discovering = ref(false)
 const discovered = ref<{ sampled: number; attributes: AttributeDistribution[] } | null>(null)
 type FieldDist = { sampled: number; attributes: AttributeDistribution[] }
 async function discover() {
   discovering.value = true
   try {
-    // Narrowed $fetch sig — the query-string URL otherwise trips Nuxt's
-    // route-union typegen into a TS2321 "excessive stack depth" (same trap as
-    // useSession.ts).
     const get = $fetch as (url: string) => Promise<FieldDist>
     discovered.value = await get('/api/v1/admin/directory/field-distribution?sample=300')
   } catch (e) {
@@ -175,22 +149,17 @@ async function discover() {
   <div v-if="isOrgWide" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-region-rules" data-admin-page="/admin/department-map">
     <UiPageHead
       eyebrow="Organisation"
-      title="Region rules"
+      title="Rules"
       sub="Home never-logged-in people to their region from their Entra profile. Pick the directory attribute that maps to region on your tenant."
     />
-    <p class="-mt-4 mb-8 text-sm text-carbon-2 leading-relaxed max-w-3xl">
-      A rule says “when a teammate's <strong>&lt;attribute&gt;</strong> equals <strong>&lt;value&gt;</strong>, their
-      region is <strong>&lt;R&gt;</strong>”. A unit rule, a Business Unit owner in the person's manager chain
-      and a <NuxtLink to="/admin/regions" class="text-brand-harmony hover:underline">Region leader</NuxtLink>
-      in it all outrank it. With none of these, a first sign-in lands on the default region's Unplaced
-      node; someone first seen on a bill lands on their billing region's Unplaced node when it is known
-      (Copilot), otherwise on Unassigned.
-      Not sure which attribute? <strong>Discover</strong> samples your directory below.
+    <PlacementIntro />
+    <p class="-mt-2 mb-8 text-sm text-carbon-2 leading-relaxed max-w-3xl">
+      A region rule matches one directory attribute (such as Company name) to a region. Not sure which
+      attribute? <strong>Discover</strong> samples your directory below.
     </p>
 
     <AdminResultToast :toast="toast" testid="region-rules-toast" @dismiss="dismissToast" />
 
-    <!-- Discover panel -->
     <UiCard accent="vision" class="mb-8" data-testid="region-rules-discover">
       <div class="flex items-center justify-between gap-3 flex-wrap mb-1">
         <div>
@@ -238,7 +207,6 @@ async function discover() {
       </div>
     </UiCard>
 
-    <!-- Add rule -->
     <UiCard class="mb-8" data-testid="region-rules-add">
       <UiEyebrow>Add a rule</UiEyebrow>
       <div class="grid grid-cols-1 md:grid-cols-[180px_120px_1fr_1fr_auto] gap-3 items-end mt-3">
@@ -290,7 +258,6 @@ async function discover() {
       </div>
     </UiCard>
 
-    <!-- Rules -->
     <UiFetchErrorBanner v-if="error" :error="error" label="region rules" @retry="refresh" />
     <AdminPageSkeleton v-else-if="data == null" :toolbar="false" />
     <div v-else-if="!rules.length" class="p-6 rounded-lg border border-calm-2 text-center" data-testid="region-rules-empty">

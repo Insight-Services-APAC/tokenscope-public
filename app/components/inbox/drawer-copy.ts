@@ -1,22 +1,7 @@
-/*
- * What each inbox alert says in its drawer, and where its one button goes
- * (#573).
- *
- * Every kind the server writes (shared/inbox/categories.ts) is either drawn by
- * a bespoke body (over-budget, velocity, requests, conflicts, subscriptions,
- * escalations, budget nearly used) or by the sections below: what happened,
- * with the figures the alert carries; what it means for you; what to do. The
- * one primary button is `primaryAction`. tests/unit/components/inbox-drawer-copy
- * .test.ts reads KNOWN_INBOX_CATEGORIES and fails if a kind has no body or no
- * destination, or if a kind a developer receives points into /admin.
- *
- * Each sentence states only what the producer measured (the producer file is
- * named per kind). A field an older item lacks renders MISSING, never a blank
- * or "$0.00".
- */
 import { fmtInstant, fmtUsd } from '../../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
 import { coverageStateWords } from '#shared/inbox/coverage-states'
+import { aiBudgetHref } from '#shared/alerts/budget-links'
 import type { KnownInboxCategory } from '#shared/inbox/categories'
 import type { InboxItem } from './types'
 
@@ -24,7 +9,6 @@ export const MISSING = 'not recorded on this alert'
 
 export interface DrawerStep {
   text: string
-  /** A command shown as code after the text. */
   code?: string
   after?: string
 }
@@ -35,27 +19,19 @@ export interface DrawerSection {
 }
 export interface DrawerCopy {
   sections: DrawerSection[]
-  /** A closing line, e.g. that the alert closes by itself. */
   footnote?: string
-  /** The producer's own operator note (admin kinds), shown under "Details from the check". */
   detail?: string
+  link?: DrawerAction
 }
 export interface DrawerAction {
   label: string
   to: string
 }
 
-/*
- * Where each kind's primary button lives. `footer`: `primaryAction` below.
- * `in-body`: the bespoke body carries it (it already linked the fix before
- * #573, from the item's own `actionHref` or project). `none`: TokenScope has
- * no screen that fixes it, and the body says so instead of pointing somewhere
- * that does not fix it (NO_FIX_SCREEN names why).
- */
 export const NO_FIX_SCREEN: Partial<Record<KnownInboxCategory, string>> = {
   'sync-conflict':
     'A sync conflict is settled at the connector, not in TokenScope: no screen changes sync_conflict.resolution, and resolving the item does not either (server/workers/connector-health.ts re-raises it while it is pending).',
-  'structural-conflict': 'No producer writes it (server/notifications/dispatch.ts); it shares the sync-conflict body.',
+  'structural-conflict': 'Retired: nothing ever wrote it (server/alerts/kinds.ts RETIRED_CATEGORIES); old items share the sync-conflict body.',
   'connector-health':
     'No admin page lists owed bills waiting to be placed: the governance-unresolved diagnostics route exists (server/api/v1/admin/diagnostics/governance-unresolved.get.ts) but no screen reads it.',
 }
@@ -63,6 +39,13 @@ export const PRIMARY_DESTINATION: Record<KnownInboxCategory, 'footer' | 'in-body
   'over-budget': 'footer',
   'budget-nearly-used': 'footer',
   'velocity-warning': 'footer',
+  'base-allowance': 'footer',
+  'added-to-project': 'in-body',
+  'ai-budget-tool-forecast': 'footer',
+  'ai-budget-company-forecast': 'footer',
+  'ai-budget-unit-over': 'footer',
+  'ai-budget-unit-over-owner': 'footer',
+  'ai-budget-unused-seats': 'footer',
   'project-request': 'in-body',
   'project-request-decided': 'in-body',
   'quota-request': 'in-body',
@@ -83,15 +66,20 @@ export const PRIMARY_DESTINATION: Record<KnownInboxCategory, 'footer' | 'in-body
   'ops-alert': 'footer',
   'copilot-bill-unsettled': 'footer',
   'copilot-bill-unclassified': 'footer',
+  'm365-prepaid-runout': 'footer',
+  'm365-overage': 'footer',
+  'm365-report-changed': 'footer',
+  'm365-near-limit': 'footer',
   'personal-subscription-prompt': 'in-body',
   'over-emission-escalated': 'in-body',
+  'sent-to-you': 'in-body',
+  'assignment-waiting': 'in-body',
+  'assignment-decided': 'in-body',
+  'assignment-confirm': 'in-body',
+  'assignment-ending': 'in-body',
 }
 
-/*
- * The kinds the server routes to admins only (server/notifications/dispatch.ts
- * resolveRecipients). Their button may open an admin page; every other kind's
- * may not, because a developer receives it.
- */
+/* why(rbac): only the admin-routed kinds may open an admin page; every other kind's button reaches a developer. */
 export const ADMIN_ROUTED_KINDS: ReadonlySet<string> = new Set<KnownInboxCategory>([
   'sync-conflict',
   'structural-conflict',
@@ -103,6 +91,9 @@ export const ADMIN_ROUTED_KINDS: ReadonlySet<string> = new Set<KnownInboxCategor
   'ops-alert',
   'copilot-bill-unsettled',
   'copilot-bill-unclassified',
+  'm365-prepaid-runout',
+  'm365-overage',
+  'm365-report-changed',
   'project-request',
   'over-emission-escalated',
 ])
@@ -112,6 +103,16 @@ const WORKLIST = '/#worklist'
 const MY_USAGE = '/usage'
 const DIAGNOSTICS = '/admin/diagnostics'
 const PROVIDERS = '/admin/reconciliation?tab=providers'
+
+export function appPath(raw: string | null): string | null {
+  // why(security): an app path has one leading slash and no whitespace or control character; a browser strips those and would read "//host" as another site.
+  if (!raw || !/^\/(?![/\\])[^\s\\]*$/.test(raw)) return null
+  for (const ch of raw) {
+    const c = ch.charCodeAt(0)
+    if (c < 0x20 || c === 0x7f) return null
+  }
+  return raw
+}
 
 function str(body: Record<string, unknown>, k: string): string | null {
   const v = body[k]
@@ -126,7 +127,6 @@ function num(body: Record<string, unknown>, k: string): number | null {
 const usd = (v: number | null) => (v === null ? MISSING : fmtUsd(v))
 const pct = (v: number | null) => (v === null ? MISSING : `${Math.round(v * 100)}%`)
 
-/** A UTC day (a provider fact): never converted to the viewer's zone. */
 function utcDay(raw: string | null): string {
   const m = raw ? /^(\d{4}-\d{2}-\d{2})/.exec(raw) : null
   if (!m) return MISSING
@@ -134,7 +134,6 @@ function utcDay(raw: string | null): string {
   if (Number.isNaN(d.getTime())) return MISSING
   return formatMonthWords('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }, d)
 }
-/** A month key ('2026-11' or '2026-11-01') as "November 2026", in UTC. */
 function utcMonth(raw: string | null): string {
   const m = raw ? /^(\d{4})-(\d{2})/.exec(raw) : null
   if (!m) return MISSING
@@ -142,17 +141,15 @@ function utcMonth(raw: string | null): string {
     new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1)),
   )
 }
-/** An instant: rendered in the viewer's zone. */
-function instant(raw: string | null): string {
+function instant(raw: string | null, timeZone: string): string {
   if (!raw) return MISSING
-  const s = fmtInstant(raw)
+  const s = fmtInstant(raw, timeZone)
   return s === '—' ? MISSING : s
 }
 function shortDevice(id: string | null): string {
   return id ? id.slice(0, 8) : MISSING
 }
 
-/* Shared by every "your device is not sending usage" kind. */
 const STATUS_STEPS: DrawerStep[] = [
   { text: "1. On that computer, check TokenScope's status. In Claude Code run", code: '/tokenscope:status', after: "; in GitHub Copilot CLI ask for the TokenScope status skill." },
   { text: '2. If it says the device is not connected, set it up again. In Claude Code run', code: '/tokenscope:setup', after: '; in GitHub Copilot CLI use the tokenscope-setup skill. Then restart the tool.' },
@@ -160,20 +157,14 @@ const STATUS_STEPS: DrawerStep[] = [
 const STILL_COUNTED =
   "Where the provider reports your usage to TokenScope, it is still counted from that report, as whole days with no sessions. You cannot see which session or project it came from until the device sends again."
 
-/**
- * The sections for a kind drawn from this table; null for a kind with a
- * bespoke body (InboxDrawer picks those by variant).
- */
 export function drawerCopy(
   item: Pick<InboxItem, 'category' | 'body'> & Pick<Partial<InboxItem>, 'target_device_name'>,
+  timeZone: string,
 ): DrawerCopy | null {
   const b = item.body ?? {}
-  // The recipient's own name for the device when it has one (#576), else its short id.
   const deviceName = item.target_device_name?.trim() || null
   switch (item.category) {
-    // ── Developer kinds ────────────────────────────────────────────────────
     case 'project-ending-soon': {
-      // server/notifications/project-lifecycle.ts notifyProjectEndingSoon
       const days = num(b, 'daysRemaining')
       return {
         sections: [
@@ -192,8 +183,48 @@ export function drawerCopy(
         ],
       }
     }
+    case 'base-allowance': {
+      const used = num(b, 'unallocatedUsd')
+      const cap = num(b, 'allowanceUsd')
+      const over = b.over === true
+      return {
+        sections: [
+          {
+            heading: 'What happened',
+            text: `${over ? 'Your usage on no project has passed' : 'Your usage on no project is close to'} the base allowance in ${utcMonth(str(b, 'month'))}: ${usd(used)} against ${usd(cap)}.`,
+          },
+          {
+            heading: 'What it means',
+            text: 'The base allowance is what you can use outside a project budget. It is soft: it alerts and never blocks, and your work carries on. This item stays one item: it changes its wording when you pass the allowance, and leaves when the figure falls below 80% or the month (UTC) ends.',
+          },
+          {
+            heading: 'What to do',
+            text: 'Tag the work to the project it belongs to, in the worklist on your Home page. If you have no project for it, ask for a project budget: your projects are under My projects, where you can also request a new project.',
+          },
+        ],
+        link: { label: 'Open My projects', to: '/projects' },
+      }
+    }
+    case 'added-to-project': {
+      const to = appPath(str(b, 'href'))
+      const project = str(b, 'projectName') ?? str(b, 'project') ?? MISSING
+      const by = str(b, 'addedByName')
+      return {
+        sections: [
+          { heading: 'What happened', text: `${by ?? 'Someone'} added you to the project ${project}.` },
+          {
+            heading: 'What it means',
+            text: 'You can now tag your sessions to it. Usage you tag to the project counts on its budget, and the project page shows what the project has used.',
+          },
+          {
+            heading: 'What to do',
+            text: "Open the project. To have a repo count towards it, tag the repo to the project: the steps are under Tag a repo's project on your account page.",
+          },
+        ],
+        ...(to ? { link: { label: 'Open the project', to } } : {}),
+      }
+    }
     case 'project-ended-retag':
-      // server/notifications/project-lifecycle.ts notifyProjectEndedRetag
       return {
         sections: [
           { heading: 'What happened', text: `Project ${str(b, 'project') ?? MISSING} has ended, and some of your usage was recorded against it after it ended.` },
@@ -202,8 +233,6 @@ export function drawerCopy(
         ],
       }
     case 'untagged-backlog':
-      // server/workers/reconciliation.ts: Anthropic-reported spend with no
-      // recorded session (tagged or not), this UTC month. Not untagged sessions.
       return {
         sections: [
           {
@@ -215,7 +244,6 @@ export function drawerCopy(
         ],
       }
     case 'reconciliation-gap':
-      // server/workers/reconciliation-gap.ts
       return {
         sections: [
           {
@@ -226,13 +254,73 @@ export function drawerCopy(
           { heading: 'What to do', steps: STATUS_STEPS },
         ],
       }
+    case 'sent-to-you': {
+      const to = appPath(str(b, 'href'))
+      const note = str(b, 'note')
+      return {
+        sections: [
+          { heading: 'What happened', text: `${str(b, 'line') ?? MISSING}${note ? `. Their note: “${note}”` : ''}` },
+          {
+            heading: 'What to do',
+            text: to
+              ? 'Open what was sent and act on it there.'
+              : 'Reply to the person who sent it: the page it is about is one you cannot open.',
+          },
+        ],
+        ...(to ? { link: { label: 'Open what was sent', to } } : {}),
+      }
+    }
+    case 'assignment-waiting':
+    case 'assignment-decided':
+    case 'assignment-confirm':
+    case 'assignment-ending': {
+      const to = appPath(str(b, 'href'))
+      const line = str(b, 'line') ?? MISSING
+      const endingProject = str(b, 'endingProject')
+      const words: Record<string, [string, string, string]> = {
+        'assignment-waiting': [
+          `An assignment of people's usage to a project you manage is waiting for you: ${line}.`,
+          'Nothing counts towards the project until every project in the assignment has accepted it. If nobody answers within 30 days it lapses. A change to an assignment already accepted leaves that assignment as it is until the change is accepted.',
+          'Open it to see how many people it covers and what it would add to the project, then accept or decline.',
+        ],
+        'assignment-decided': [
+          `${line}.`,
+          'An accepted assignment counts from its first day. A declined one moves nothing. A declined change leaves the assignment as it was accepted before.',
+          "If it was declined and the work still belongs on that project, agree it with the project's manager and make it again.",
+        ],
+        'assignment-confirm': [
+          `An assignment you made has no end date and has run for 90 days: ${line}.`,
+          "It keeps counting these people's usage towards the project until someone ends it.",
+          'Confirm that it should carry on, give it an end date, or end it.',
+        ],
+        'assignment-ending': endingProject
+          ? [
+              `A project in an assignment you made is about to end: ${line}.`,
+              `After that day these people's usage no longer counts towards ${endingProject}. The assignment itself does not end, and a project in it that ends later, or has no end date, keeps its share.`,
+              "A later end date on the assignment changes nothing here. If the work goes on, the project's own end date has to move, or the assignment has to name another project.",
+            ]
+          : [
+              `An assignment you made is about to end: ${line}.`,
+              "After its last day these people's usage no longer counts towards the project.",
+              'If the work goes on, give the assignment a later end date.',
+            ],
+      }
+      const [happened, means, todo] = words[item.category]!
+      return {
+        sections: [
+          { heading: 'What happened', text: happened },
+          { heading: 'What it means', text: means },
+          { heading: 'What to do', text: todo },
+        ],
+        ...(to ? { link: { label: 'Open the assignment', to } } : {}),
+      }
+    }
     case 'went-silent':
-      // server/workers/went-silent.ts: the device's emit credential was refused.
       return {
         sections: [
           {
             heading: 'What happened',
-            text: `Your device ${deviceName ?? shortDevice(str(b, 'instanceId'))} stopped sending usage at ${instant(str(b, 'detectedAt'))}: TokenScope refused its sign-in.`,
+            text: `Your device ${deviceName ?? shortDevice(str(b, 'instanceId'))} stopped sending usage at ${instant(str(b, 'detectedAt'), timeZone)}: TokenScope refused its sign-in.`,
           },
           { heading: 'What it means', text: STILL_COUNTED },
           { heading: 'What to do', steps: STATUS_STEPS },
@@ -240,7 +328,6 @@ export function drawerCopy(
         footnote: 'Nothing is blocked. This alert closes by itself when the device can send again.',
       }
     case 'over-attribution':
-      // server/workers/reconciliation.ts: recorded session spend above Anthropic's report.
       return {
         sections: [
           {
@@ -255,9 +342,7 @@ export function drawerCopy(
         ],
       }
 
-    // ── Admin and pipeline kinds: one sentence each, and the page that fixes it ─
     case 'connector-health':
-      // server/workers/connector-health.ts
       return admin(
         `${num(b, 'count') ?? MISSING} owed bill${num(b, 'count') === 1 ? ' has' : 's have'} waited more than ${num(b, 'grace_days') ?? MISSING} days to be placed.`,
         'Until a bill is placed it is not charged to a Business Unit. No screen in TokenScope lists the waiting bills yet.',
@@ -265,7 +350,6 @@ export function drawerCopy(
         b,
       )
     case 'read-path-stale':
-      // server/workers/read-path-health.ts
       return admin(
         'TokenScope has stopped reading the usage that devices send.',
         'Usage that devices send is not recorded until the reading recovers. Diagnostics shows the reading worker and its last runs.',
@@ -273,7 +357,6 @@ export function drawerCopy(
         b,
       )
     case 'joiner-selection-cap':
-      // server/workers/azure-monitor-reader.ts recordJoinerSelectionCap
       return admin(
         `More devices were due to be read than one run reads (${num(b, 'cap') ?? MISSING}).`,
         'Each run leaves out the least recently active devices, so their usage can be recorded late.',
@@ -281,10 +364,6 @@ export function drawerCopy(
         b,
       )
     case 'attribution-gap': {
-      // server/workers/attribution-gap.ts. #587: the gap reads as a duration,
-      // the device keeps only its short id (so two can be told apart), and the
-      // producer's operator note (a repo path and runbook shorthand) is not
-      // shown: the steps below are what an admin does.
       const copy = admin(
         `${str(b, 'teammate') ?? MISSING}'s device ${shortDevice(str(b, 'instance_id'))} took a new sending credential in the last day, but the newest usage recorded from it is ${roughDuration(num(b, 'gap_hours'))} older than that credential.`,
         "It may be sending usage that is not being read, which would then be missing from that person's usage and projects.",
@@ -303,7 +382,6 @@ export function drawerCopy(
       return copy
     }
     case 'ops-alert':
-      // server/workers/ops-alert.ts
       return admin(
         `The service condition ${str(b, 'condition') ?? MISSING} is ${str(b, 'severity') ?? MISSING}.`,
         opsConditionMeaning(str(b, 'condition')),
@@ -311,7 +389,6 @@ export function drawerCopy(
         b,
       )
     case 'github-coverage-gap':
-      // server/reconciliation/coverage-alerts.ts
       return admin(
         str(b, 'kind') === 'capability-loss'
           ? `TokenScope can no longer tell which organisations GitHub enterprise ${str(b, 'enterpriseExternalId') ?? MISSING} covers (${str(b, 'reason') ?? MISSING}).`
@@ -321,13 +398,9 @@ export function drawerCopy(
           : 'Copilot usage from an organisation that is not covered is not read. Fix it in the Coverage column under Admin, Reconciliation, Providers: edit, discover, delete or recheck the organisation there.',
         'This alert closes by itself when coverage is back.',
         b,
-        // The stored hint is left out: alerts stored before #591 carry
-        // "Reconciliation -> Providers (Edit / Discover / ...)", and the
-        // meaning above already says where to fix it.
         { withDetail: false },
       )
     case 'copilot-bill-unsettled':
-      // server/workers/copilot-pool-bill.ts
       if (str(b, 'kind') === 'org-name-mismatch') {
         return admin(
           `None of the organisation names on the Copilot bill for enterprise ${str(b, 'enterprise') ?? MISSING}, ${utcMonth(str(b, 'month'))}, match an organisation registered in TokenScope.`,
@@ -345,7 +418,6 @@ export function drawerCopy(
         b,
       )
     case 'copilot-bill-unclassified':
-      // server/workers/copilot-pool-bill.ts
       return admin(
         str(b, 'kind') === 'conservation-violation'
           ? `The Copilot bill for ${str(b, 'org') ?? str(b, 'enterprise') ?? MISSING}, ${utcMonth(str(b, 'month'))}, does not add up: its parts differ from its total by ${usd(num(b, 'deltaUsd'))}.`
@@ -354,12 +426,83 @@ export function drawerCopy(
         null,
         b,
       )
+    case 'm365-prepaid-runout':
+      return admin(
+        `By TokenScope's projection, prepaid Microsoft 365 Copilot credits run out in about ${num(b, 'days') ?? MISSING} days.`,
+        "It is TokenScope's projection from the last settled days' use, not a Microsoft figure. Credits used after the prepaid ones go into paid overage. See Finance.",
+        null,
+        b,
+      )
+    case 'm365-overage':
+      return admin(
+        `Microsoft 365 Copilot credits went into paid overage in ${utcMonth(str(b, 'month'))}.`,
+        'Overage credits are charged on the company line at the overage price. See Finance.',
+        null,
+        b,
+      )
+    case 'm365-report-changed':
+      return admin(
+        `A Microsoft 365 Copilot report TokenScope reads changed shape (${str(b, 'read') ?? MISSING}).`,
+        'TokenScope stored nothing from it and keeps the last good figures until the next read of that report passes its check.',
+        null,
+        b,
+      )
+    case 'm365-near-limit': {
+      const credits = (n: number | null) => (n == null ? MISSING : `${Math.round(n).toLocaleString('en-US')} credits`)
+      return {
+        sections: [
+          {
+            heading: 'What happened',
+            text: `By TokenScope's count you have used ${credits(num(b, 'credits'))} of your ${credits(num(b, 'limit'))} Microsoft 365 Copilot limit in ${utcMonth(str(b, 'month'))}, as of ${str(b, 'as_of') ?? MISSING}.`,
+          },
+          {
+            heading: 'What it means',
+            text: 'Microsoft stops Copilot for you when you reach the limit, until it resets on the first of next month (UTC). TokenScope only shows it; Microsoft decides.',
+          },
+          { heading: 'What to do', text: 'Open My usage to see Microsoft\'s own figure for what you have left. If you need more, ask whoever manages Copilot limits in your organisation.' },
+        ],
+      }
+    }
+    case 'ai-budget-tool-forecast':
+      return budgetAlert(
+        b,
+        'By TokenScope\'s forecast, one tool\'s spend will pass its budget for the year.',
+        'It is a forecast from the days the provider has settled, not a bill. Nothing is blocked, and the tool keeps working.',
+        "Open the AI budget by tool to see the forecast and what drives it, then raise the tool's budget or slow the spend.",
+      )
+    case 'ai-budget-company-forecast':
+      return budgetAlert(
+        b,
+        "By TokenScope's forecast, AI spend across all tools will pass the company budget for the year.",
+        'It is a forecast from the days the providers have settled, not a bill. Nothing is blocked.',
+        'Open the AI budget overview to see which tools drive it, then raise the company budget or slow the spend.',
+      )
+    case 'ai-budget-unit-over':
+      return budgetAlert(
+        b,
+        'A Business Unit has used more than its month budget.',
+        'The figure is what the providers have billed to that Business Unit so far this month. Nothing is blocked.',
+        'Open the AI budget by Business Unit to see where the spend came from, then raise its budget or talk to its owner.',
+      )
+    case 'ai-budget-unit-over-owner':
+      return budgetAlert(
+        b,
+        'Your Business Unit has used more than its month budget.',
+        'The figure is what the providers have billed to your Business Unit so far this month. Nothing is blocked.',
+        'Open the AI budget for your Business Unit to see where the spend came from, then ask for a higher budget or slow the spend.',
+      )
+    case 'ai-budget-unused-seats':
+      return budgetAlert(
+        b,
+        'Paid seats are not in use.',
+        'Each idle seat is paid for whether or not anyone uses it. TokenScope counts a seat as idle when it has shown no use for the tool\'s idle window.',
+        'Open the AI budget by tool to see the seats and what they cost, then ask the tool\'s admin to release the ones nobody needs.',
+      )
     default:
       return null
   }
 }
 
-/** Hours as a reader says them: "about 3 days", "about 5 hours", "under an hour". */
 export function roughDuration(hours: number | null): string {
   if (hours === null || !Number.isFinite(hours) || hours < 0) return MISSING
   if (hours < 1) return 'under an hour'
@@ -369,6 +512,16 @@ export function roughDuration(hours: number | null): string {
   }
   const d = Math.round(hours / 24)
   return `about ${d} ${d === 1 ? 'day' : 'days'}`
+}
+
+function budgetAlert(b: Record<string, unknown>, fallback: string, means: string, todo: string): DrawerCopy {
+  return {
+    sections: [
+      { heading: 'What happened', text: str(b, 'line') ?? fallback },
+      { heading: 'What it means', text: means },
+      { heading: 'What to do', text: todo },
+    ],
+  }
 }
 
 function admin(
@@ -389,10 +542,6 @@ function admin(
   }
 }
 
-/**
- * The drawer's one primary button for footer kinds; null for in-body kinds,
- * and when the item carries nothing to go to.
- */
 export function primaryAction(
   item: Pick<InboxItem, 'category' | 'target_allocation_id' | 'target_project_code'>,
 ): DrawerAction | null {
@@ -400,8 +549,6 @@ export function primaryAction(
   switch (item.category as KnownInboxCategory) {
     case 'over-budget':
     case 'budget-nearly-used':
-      // Only to the editor this recipient can open; otherwise the header's
-      // "Open project" link is the way forward and Resolve stays.
       return item.target_allocation_id
         ? { label: 'Add top-up', to: `/allocations/${item.target_allocation_id}?focus=topup` }
         : null
@@ -415,12 +562,27 @@ export function primaryAction(
       return { label: 'Open my devices', to: DEVICES }
     case 'velocity-warning':
     case 'over-attribution':
+    case 'm365-near-limit':
       return { label: 'Open My usage', to: MY_USAGE }
+    case 'base-allowance':
+      return { label: 'Tag in the worklist', to: WORKLIST }
     case 'read-path-stale':
     case 'joiner-selection-cap':
     case 'attribution-gap':
     case 'ops-alert':
+    case 'm365-report-changed':
       return { label: 'Open Diagnostics', to: DIAGNOSTICS }
+    case 'ai-budget-tool-forecast':
+    case 'ai-budget-unused-seats':
+      return { label: 'Open the AI budget', to: aiBudgetHref('by-tool') }
+    case 'ai-budget-company-forecast':
+      return { label: 'Open the AI budget', to: aiBudgetHref('overview') }
+    case 'ai-budget-unit-over':
+    case 'ai-budget-unit-over-owner':
+      return { label: 'Open the AI budget', to: aiBudgetHref('by-unit') }
+    case 'm365-prepaid-runout':
+    case 'm365-overage':
+      return { label: 'Open Finance', to: '/reporting?scope=finance' }
     case 'github-coverage-gap':
     case 'copilot-bill-unsettled':
     case 'copilot-bill-unclassified':
@@ -430,10 +592,6 @@ export function primaryAction(
   }
 }
 
-/*
- * What a service condition means for the admin reading it (#587): the
- * consequence, not a pointer. Keys from shared/ops-alert/conditions.ts.
- */
 export function opsConditionMeaning(condition: string | null): string {
   switch (condition) {
     case 'telemetry-read':
@@ -457,3 +615,7 @@ export function opsConditionMeaning(condition: string | null): string {
       return 'Part of the service is not working as it should, so some figures or alerts can be late or missing.'
   }
 }
+
+// why(invariant): while a project's month total is incomplete the hourly check skips it and keeps these facts, so the drawer says from when the checks could not judge.
+export const NOT_JUDGED_LINE = (since: string): string =>
+  `Checks since ${since} could not judge this project: its month total is incomplete (Microsoft 365 credits with no price, or an agent's run cost not known in dollars). These figures are from the last check that could.`

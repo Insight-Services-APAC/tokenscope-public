@@ -1,15 +1,4 @@
 <script setup lang="ts">
-/*
- * Project budgets (#632): one line per project, the budget in force today,
- * with earlier and later budget lines folded under it, and the projects with
- * nothing in force under one fold at the bottom.
- *
- * The route pages by WHOLE projects (server/api/v1/allocations/index.get.ts),
- * so "Load more" appends complete projects and a project is never split
- * across pages. Periods arrive parsed; the budget in force arrives from the
- * project page's own reader; this page arranges, it does not compute
- * (app/components/allocator/budget-groups.ts).
- */
 import { computed, ref, watch } from 'vue'
 import { isOrgWideRole } from '#shared/auth/roles'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
@@ -30,7 +19,6 @@ const { data, error, refresh } = useFetch<ListResponse>('/api/v1/allocations', {
   default: () => ({ allocations: [], total: 0, total_lines: 0, limit: PAGE, offset: 0 }),
 })
 
-/* Lines from "Load more" pages, appended after the first page. */
 const more = ref<BudgetLine[]>([])
 const loadedProjects = ref(0)
 const loadingMore = ref(false)
@@ -72,7 +60,6 @@ const showingNote = computed(() =>
     : `Showing ${total.value} ${total.value === 1 ? 'project' : 'projects'}.`,
 )
 
-/* Which project folds are open; all closed by default. */
 const open = ref(new Set<string>())
 function toggle(key: string) {
   const next = new Set(open.value)
@@ -82,13 +69,6 @@ function toggle(key: string) {
 }
 const notInForceOpen = ref(false)
 
-/*
- * Empty, refused and failed are three answers. `default` fills `data` with an
- * empty list even when the read failed, so the error is checked first: a 403
- * must never read as "No allocations yet". Refused = the server answered with a
- * 4xx and a reason (isConfirmedRejection); anything else is a failure, and then
- * we cannot know what the list holds.
- */
 const loadState = computed<'refused' | 'failed' | null>(() => {
   if (!error.value) return null
   return isConfirmedRejection(error.value) ? 'refused' : 'failed'
@@ -98,11 +78,6 @@ const refusedForbidden = computed(
 )
 const refusedDetail = computed(() => apiErrorDetail(error.value, 'none').replace(/\.$/, ''))
 
-// Label the scope so this list and the region-scoped /admin tabs don't look
-// contradictory. Per the live allocation-scope predicate
-// (server/auth/allocation-scope.ts): only platform-admin is unbounded; a Region
-// admin sees every project in THEIR OWN region; a manager sees their part of
-// the org.
 const { session } = useSession()
 const scopeNote = computed(() => {
   const r = session.value?.role
@@ -111,8 +86,6 @@ const scopeNote = computed(() => {
   return 'The projects in your part of the org.'
 })
 
-// Money cells use the shared guarded formatter from ~/composables/useFormat
-// (auto-imported, SYS-5).
 </script>
 
 <template>
@@ -247,7 +220,6 @@ const scopeNote = computed(() => {
                   <td class="pl-10 pr-5 py-3">
                     <div class="font-bold text-carbon-2">{{ g.name }}</div>
                     <div v-if="g.code" class="text-[11px] text-carbon-3 font-mono mt-0.5">{{ g.code }}</div>
-                    <!-- Its other lines stay reachable (PO, PR 639). -->
                     <button
                       v-if="g.others.length > 0"
                       type="button"

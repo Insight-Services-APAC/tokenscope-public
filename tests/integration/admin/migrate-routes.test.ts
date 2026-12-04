@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * The MIGRATE endpoints, exercised through the HANDLERS.
- *
- * `tests/integration/governance/rehome-spend.test.ts` calls the governance
- * module directly, which is the right place to prove the SQL. It cannot see any
- * of the things a route is responsible for — RBAC, CSRF, region scope, target
- * validation, body errors, the 409 translation, the audit row, or the response
- * contract — and a reviewer pointed out that none of them had a test at all.
- *
- * So this file asserts the boundary, not the arithmetic.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -70,7 +59,6 @@ const DAY = new Date(Date.now() - 3 * 86_400_000).toISOString()
 
 beforeAll(async () => {
   t = await startTestDb()
-  // The handlers open their own connection via withRequestRls.
   process.env.DATABASE_URL = t.url
   ;[{ id: regionA }] = await t.client<{ id: string }[]>`
     INSERT INTO region (code, display_name) VALUES ('ra', 'RA') RETURNING id::text AS id`
@@ -85,7 +73,7 @@ beforeAll(async () => {
   }
   buFrom = await unit(regionA, 'from', 'from', true)
   buTo = await unit(regionA, 'to', 'to', true)
-  plainNode = await unit(regionA, 'plain', 'plain', false) // NOT cost-owning
+  plainNode = await unit(regionA, 'plain', 'plain', false)
   buOtherRegion = await unit(regionB, 'other', 'other', true)
   ;[{ id: teammateId }] = await t.client<{ id: string }[]>`
     INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, is_active)
@@ -137,15 +125,10 @@ describe('migrate-preview — the boundary', () => {
     expect(res.token).toBeTruthy()
     const [row] = await t.client<{ cou: string }[]>`
       SELECT cost_owning_unit_id::text AS cou FROM attribution_record LIMIT 1`
-    expect(row!.cou).toBe(buFrom) // nothing moved
+    expect(row!.cou).toBe(buFrom)
   })
 
   it('refuses a target that is not a COST-OWNING unit', async () => {
-    /*
-     * The field being stamped is `cost_owning_unit_id`. Without this an admin
-     * could park historic attribution on an ordinary org node, which no report
-     * clamps on and no owner can ever see.
-     */
     await expect(
       previewHandler(ev({ session: admin(), id: projectId, body: previewBody(plainNode) })),
     ).rejects.toMatchObject({ statusCode: 422 })
@@ -158,8 +141,6 @@ describe('migrate-preview — the boundary', () => {
   })
 
   it('rejects a date that is not a real calendar day (400, never a 500)', async () => {
-    // The shape regex alone admits 2026-02-31, which used to reach Postgres's
-    // ::date cast and abort the query.
     await expect(
       previewHandler(ev({ session: admin(), id: projectId, body: previewBody(buTo, { from: '2026-02-31' }) })),
     ).rejects.toMatchObject({ statusCode: 400 })
@@ -214,7 +195,6 @@ describe('PATCH /admin/projects/{id} — the migrate path', () => {
     const plan = (await previewHandler(
       ev({ session: admin(), id: projectId, body: previewBody(buTo) }),
     )) as { token: string }
-    // The world moves between preview and apply.
     await t.client`INSERT INTO attribution_record
         (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model,
          token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
@@ -239,7 +219,7 @@ describe('PATCH /admin/projects/{id} — the migrate path', () => {
 
     const [{ n }] = await t.client<{ n: string }[]>`
       SELECT count(*)::text AS n FROM attribution_record WHERE cost_owning_unit_id = ${buTo}::uuid`
-    expect(n).toBe('0') // the whole transaction rolled back
+    expect(n).toBe('0')
     await t.client`DELETE FROM attribution_record WHERE claude_session_id = 'sess-late'`
   })
 
@@ -257,8 +237,6 @@ describe('PATCH /admin/projects/{id} — the migrate path', () => {
   })
 
   it('a token with no project field is a 400, not an empty UPDATE', async () => {
-    // `{ migrate_expect_token }` alone once satisfied "at least one field" and
-    // produced `UPDATE project SET  WHERE …` — a 500 from a valid-looking body.
     await expect(
       patchHandler(ev({ session: admin(), id: projectId, method: 'PATCH', body: { migrate_expect_token: 'x' } })),
     ).rejects.toMatchObject({ statusCode: 400 })

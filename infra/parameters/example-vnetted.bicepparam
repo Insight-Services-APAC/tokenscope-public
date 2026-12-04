@@ -24,6 +24,10 @@ param imageTag = 'latest'
 // Needs Owner or User Access Administrator on the resource group.
 param deployRbac = true
 
+// Optional: the amount above which a top-up shows a red warning (USD). The top-up is still
+// allowed. This is the install default; a platform admin can change it in Admin, Settings.
+param topupWarnUsd = 50000
+
 // ── Secrets: read from the environment, never written here ───────────────
 // Source your secrets file first (docs/DEPLOY-AZURE.md §Secrets). A missing
 // required variable stops the apply with an error naming it.
@@ -141,6 +145,39 @@ param enableFrontDoor = false
 // param frontDoorSku = 'Premium'
 // param frontDoorId = ''
 // param frontDoorWafManagedRuleAction = 'Log'
+
+// ── Alert email (optional; docs/DEPLOY-AZURE.md, Alert email) ────────────
+// Off unless mailRoute is set: no email setting is shown and nothing is sent.
+// Two routes: Azure Communication Services Email ('acs') or a mail relay over
+// authenticated SMTP with TLS ('smtp'). These values are only the FIRST value
+// of the settings: an admin can change all of them in Admin, System after the
+// deploy, and a redeploy never overwrites a secret that exists already. The
+// password and the stop-link key are optional seeds read from your secrets file
+// (an unset variable is fine: the secret is then created empty/generated and set
+// in Admin instead).
+// param mailRoute = 'acs'
+// param mailAcsEndpoint = '<the resource Keys page, Endpoint>'
+// param mailFromAddress = '<the domain MailFrom address, e.g. DoNotReply@...>'
+// param mailSummaryHourUtc = '21'      // when summaries go out (UTC)
+// param mailWeeklyDay = 'sunday'       // the weekly summary's day
+// Or, for a mail relay ('smtp' instead of the ACS endpoint above):
+// param mailRoute = 'smtp'
+// param mailSmtpHost = '<your relay host, e.g. smtp.example.com>'
+// param mailSmtpPort = '587'            // 587 STARTTLS, or 465 implicit TLS
+// param mailSmtpUsername = readEnvironmentVariable('MAIL_SMTP_USERNAME', '')
+// param mailFromAddress = '<a sender the relay permits, e.g. noreply@example.com>'
+// param mailFromName = 'TokenScope'
+// Seeds for the two Key Vault secrets (first creation only; later values are ignored):
+// param mailSmtpPassword = readEnvironmentVariable('MAIL_SMTP_PASSWORD', '')
+// param mailStopLinkSecret = readEnvironmentVariable('MAIL_STOP_LINK_SECRET', '')  // 32+ chars; empty = generated
+
+// ── Agent run cost (optional; docs/DEPLOY-AZURE.md, Agent run cost) ─────
+// Off unless the container URL is set. Reads a daily Cost Management export
+// (actual cost, CSV) that you create in Azure; with deployRbac the app identity
+// is granted Storage Blob Data Reader on the export's container.
+// param agentCostExportContainerUrl = 'https://<account>.blob.core.windows.net/<container>'
+// param agentCostExportPath = '<directory>'
+// param agentCostExportContainerId = '/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<account>/blobServices/default/containers/<container>'
 
 // ── Optional ─────────────────────────────────────────────────────────────
 // param deployAzureMonitorWorkspace = false   // if Microsoft.Monitor cannot be registered

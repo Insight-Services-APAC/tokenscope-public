@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Intent: docs/design/provider-billing-attribution-model.md §A — per-(teammate, day)
- * reconciliation of the provider API truth against OTel-captured usage.
- *
- * Executable statement of the owner's confirmed shape: the API is the complete truth;
- * OTel only captures enrolled containers; `unaccounted = max(0, API − OTel)` per day,
- * upserted as ONE taggable record per (teammate, day, tool); recompute is idempotent and
- * PRESERVES the tag (so late OTel just shrinks the delta — never double-counts, never
- * loses a tag the dev applied).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -25,7 +15,6 @@ let projectId = ''
 const WINDOW = { startDate: '2026-06-01', endDate: '2026-06-30' }
 
 async function bill(day: string, costUsd: string, tool = 'claude-code'): Promise<void> {
-  // The provider API truth (actual_spend, per teammate-day-tool).
   await t.db.insert(schema.actualSpend).values({
     teammateId,
     date: day,
@@ -33,12 +22,11 @@ async function bill(day: string, costUsd: string, tool = 'claude-code'): Promise
     inputTokens: 0n,
     outputTokens: 0n,
     costUsd,
-    source: `api:${randomUUID().slice(0, 8)}`, // distinct sources can coexist; the recon SUMs them
+    source: `api:${randomUUID().slice(0, 8)}`,
   })
 }
 
 async function otel(day: string, costUsd: string, tool = 'claude-code'): Promise<void> {
-  // What OTel captured (attribution_record), ts_event at noon UTC on `day`.
   await t.db.insert(schema.attributionRecord).values({
     instanceId,
     claudeSessionId: `sess-${randomUUID().slice(0, 8)}`,
@@ -107,10 +95,18 @@ beforeEach(async () => {
   await t.client`DELETE FROM actual_spend WHERE teammate_id = ${teammateId}::uuid`
 })
 
+
+async function rowVersions(table: string): Promise<string[]> {
+  const rows = await t.client.unsafe<{ v: string }[]>(
+    `SELECT ctid::text || ':' || xmin::text AS v FROM ${table} ORDER BY 1`,
+  )
+  return rows.map((r) => r.v)
+}
+
 describe('reconcileUnaccountedUsage (§A)', () => {
   it("the owner's example: API $34, OTel $19 → ONE day record of $15", async () => {
-    await bill('2026-06-10', '34.00') // API truth (enrolled $19 + un-enrolled $15)
-    await otel('2026-06-10', '19.00') // OTel only saw the enrolled container
+    await bill('2026-06-10', '34.00')
+    await otel('2026-06-10', '19.00')
     const res = await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(res).toMatchObject({ recordsWithDelta: 1 })
     expect(res.totalUnaccountedUsd).toBeCloseTo(15, 6)
@@ -119,13 +115,31 @@ describe('reconcileUnaccountedUsage (§A)', () => {
     expect(rows[0]).toMatchObject({ day: '2026-06-10', tool: 'claude-code', cost: 15, project_id: null })
   })
 
+  it('compares tokens like with like: telemetry cache reads do not cancel the missing input and output (issue 1032)', async () => {
+    await t.db.insert(schema.actualSpend).values({
+      teammateId, date: '2026-06-11', tool: 'claude-code',
+      inputTokens: 600n, outputTokens: 400n, costUsd: '10.00', source: `api:${randomUUID().slice(0, 8)}`,
+    })
+    for (const [tokenType, tokens, usd] of [['output', 100n, '1.00'], ['cache-read', 900n, '0.50'], ['cache-write', 500n, '0.50']] as const) {
+      await t.db.insert(schema.attributionRecord).values({
+        instanceId, claudeSessionId: 'sess-1032', teammateId, regionId, orgUnitId, tool: 'claude-code', model: 'opus',
+        tokenType, tokens, costUsd: usd, fidelityTier: 'tier-1', costBasis: 'estimated',
+        tsEvent: new Date('2026-06-11T12:00:00.000Z'), sourceRunId: randomUUID(),
+      })
+    }
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const [row] = await t.client<{ cost_usd: string; tokens: string }[]>`
+      SELECT cost_usd::text, tokens::text FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-11'`
+    expect([Number(row!.cost_usd), row!.tokens]).toEqual([8, '900'])
+  })
+
   it('fully captured (API == OTel) → $0 delta', async () => {
     await bill('2026-06-11', '20.00')
     await otel('2026-06-11', '20.00')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const rows = await records()
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.cost).toBe(0) // the row exists but nets to 0 → not "needs tagging"
+    expect(rows[0]!.cost).toBe(0)
   })
 
   it('no OTel at all (un-enrolled all day) → the whole API total is unaccounted', async () => {
@@ -137,15 +151,15 @@ describe('reconcileUnaccountedUsage (§A)', () => {
 
   it('floors at 0 when OTel over-estimated (never negative)', async () => {
     await bill('2026-06-13', '10.00')
-    await otel('2026-06-13', '15.00') // estimate above the bill
+    await otel('2026-06-13', '15.00')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const [row] = await records()
     expect(row!.cost).toBe(0)
   })
 
   it('one record PER DAY, never a single lump', async () => {
-    await bill('2026-06-14', '40.00'); await otel('2026-06-14', '10.00') // 30
-    await bill('2026-06-15', '25.00'); await otel('2026-06-15', '5.00') // 20
+    await bill('2026-06-14', '40.00'); await otel('2026-06-14', '10.00')
+    await bill('2026-06-15', '25.00'); await otel('2026-06-15', '5.00')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const rows = await records()
     expect(rows.map((r) => [r.day, r.cost])).toEqual([
@@ -157,68 +171,81 @@ describe('reconcileUnaccountedUsage (§A)', () => {
   it('recompute PRESERVES the tag; late OTel shrinks the delta (no double-count, no lost tag)', async () => {
     await bill('2026-06-16', '34.00')
     await otel('2026-06-16', '19.00')
-    await reconcileUnaccountedUsage(t.db, WINDOW) // → $15, untagged
-    // The developer tags that day's record to a project + activity.
+    await reconcileUnaccountedUsage(t.db, WINDOW)
     await t.client`
       UPDATE unaccounted_usage SET project_id = ${projectId}::uuid, activity = 'research', tagged_at = now(), tagged_by = ${teammateId}::uuid
       WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-16'`
-    // Later, OTel for that day catches up by $10 (a previously-un-enrolled container enrolled).
     await otel('2026-06-16', '10.00')
-    await reconcileUnaccountedUsage(t.db, WINDOW) // recompute: 34 − 29 = $5
+    await reconcileUnaccountedUsage(t.db, WINDOW)
     const [row] = await records()
-    expect(row!.cost).toBe(5) // delta shrank
-    expect(row!.project_id).toBe(projectId) // TAG preserved
-    expect(row!.activity).toBe('research') // activity preserved
+    expect(row!.cost).toBe(5)
+    expect(row!.project_id).toBe(projectId)
+    expect(row!.activity).toBe('research')
   })
 
   it('is idempotent — a second run with no new data changes nothing', async () => {
     await bill('2026-06-17', '12.00'); await otel('2026-06-17', '4.00')
-    await reconcileUnaccountedUsage(t.db, WINDOW)
-    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const first = await reconcileUnaccountedUsage(t.db, WINDOW)
+    const before = await rowVersions('unaccounted_usage')
+    const queuedBefore = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM usage_rollup_refresh`
+    const second = await reconcileUnaccountedUsage(t.db, WINDOW)
     const rows = await records()
     expect(rows).toHaveLength(1)
     expect(rows[0]!.cost).toBe(8)
+    expect(first.rowsUpserted).toBe(1)
+    expect(second.rowsUpserted).toBe(0)
+    expect(await rowVersions('unaccounted_usage')).toEqual(before)
+    const queuedAfter = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM usage_rollup_refresh`
+    expect(queuedAfter[0]!.n).toBe(queuedBefore[0]!.n)
+  })
+
+  it('a changed amount IS written, and only that row', async () => {
+    await bill('2026-06-17', '12.00'); await otel('2026-06-17', '4.00')
+    await bill('2026-06-18', '20.00')
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const stamp = async (day: string) => {
+      const [r] = await t.client<{ v: string }[]>`
+        SELECT ctid::text || ':' || xmin::text || ':' || computed_at::text AS v
+          FROM unaccounted_usage WHERE day = ${day}::date`
+      return r!.v
+    }
+    const untouched = await stamp('2026-06-18')
+    const changing = await stamp('2026-06-17')
+    await otel('2026-06-17', '3.00')
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect((await records()).find((r) => r.day === '2026-06-17')!.cost).toBe(5)
+    expect(await stamp('2026-06-17')).not.toBe(changing)
+    expect(await stamp('2026-06-18')).toBe(untouched)
   })
 
   it('#142 REGRESSION: non-Code surface spend (chat-only day) produces NO needs-tagging record', async () => {
-    // The per-surface split (#142) writes actual_spend lanes for chat / Cowork /
-    // etc. Those surfaces are §B chargeback-only — no OTel, no sessions,
-    // deliberately untaggable. Migration 0084 excluded them from
-    // v_teammate_usage_daily; migration 0101 (A1) restores them to that view
-    // (it is now the complete usage truth again) but keeps them out of THIS
-    // worklist via the generalised INGEST_ONLY_USAGE_TOOLS exclusion (A2) — so a
-    // chat-only day must STILL NOT surface in the §A developer worklist as
-    // "unaccounted usage", via a different mechanism than before.
-    await bill('2026-06-18', '42.00', 'claude-ai') // Claude Chat spend, bill lane only
+    await bill('2026-06-18', '42.00', 'claude-ai')
     await bill('2026-06-18', '3.00', 'claude-cowork')
     const res = await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(res.recordsWithDelta).toBe(0)
     expect(res.totalUnaccountedUsd).toBe(0)
-    expect(await records()).toHaveLength(0) // nothing taggable — the worklist stays clean
+    expect(await records()).toHaveLength(0)
   })
 
   it('#142: a mixed day reconciles ONLY the claude-code lane (chat spend never inflates the delta)', async () => {
     await bill('2026-06-19', '10.00', 'claude-code')
-    await bill('2026-06-19', '99.00', 'claude-ai') // would be a glaring inflation if folded in
+    await bill('2026-06-19', '99.00', 'claude-ai')
     await otel('2026-06-19', '4.00')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const rows = await records()
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ day: '2026-06-19', tool: 'claude-code', cost: 6 }) // 10 − 4, NOT 109 − 4
+    expect(rows[0]).toMatchObject({ day: '2026-06-19', tool: 'claude-code', cost: 6 })
   })
 
   it('mig 0101 (A1/A2): non-Code surface spend IS visible in v_teammate_usage_daily again, but STILL never taggable — "visible ≠ taggable" holds for this lane too', async () => {
-    // A1 restored the non-Code surfaces to v_teammate_usage_daily (the view is the
-    // complete usage truth again); this asserts BOTH halves of the design in one
-    // place: visible in the source view, invisible in the taggable worklist.
     await bill('2026-06-20', '42.00', 'claude-ai')
     const [lane] = await t.client<{ usd: string }[]>`
       SELECT usage_usd::text AS usd FROM v_teammate_usage_daily
       WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-20'::date AND tool = 'claude-ai'`
-    expect(Number(lane!.usd)).toBe(42) // A1: visible again in the source view
+    expect(Number(lane!.usd)).toBe(42)
 
     const res = await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(res.recordsWithDelta).toBe(0)
-    expect(await records()).toHaveLength(0) // A2: still never a needs-tagging record
+    expect(await records()).toHaveLength(0)
   })
 })

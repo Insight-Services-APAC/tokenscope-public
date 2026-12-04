@@ -1,36 +1,9 @@
 // @vitest-environment happy-dom
-/*
- * CcHeaderNotes against ME-PAYLOAD operands — T12 (developer pages build D14).
- *
- * D14 reuses CcHeaderNotes AS-IS on `/usage` and `/projects/[code]`, fed by the
- * D11 payload legs (`providerStates` from `providerStatesForWindow`, `coverage`
- * from `reportCoverageMeta`) instead of re-derived freshness prose. This file
- * pins the chip row against operands in exactly the me-payload shape, so the
- * W2/W3 mounts have a contract to land on and a me-specific FORK of the
- * component can never look necessary:
- *
- *  - mixed provider states → ONE least-settled word;
- *  - all settled → NO chip at all;
- *  - the coverage chip renders INDEPENDENTLY of the settlement word.
- *
- * MUTATIONS these pin:
- *  - forking the component for me pages (different testids/props) → every
- *    find() here goes red;
- *  - aggregate rule → first provider's state: the mixed test goes red (the
- *    payload's FIRST provider is 'settling'; the chip must read 'Estimated');
- *  - folding coverage into the settlement word → the independence test goes red.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import CcHeaderNotes from '../../../app/components/reporting/cost-centre/CcHeaderNotes.vue'
 import type { ProviderState, ReportCoverageMeta } from '#shared/reports/types'
 
-/**
- * The D11 payload legs as `/me/usage` / `/me/projects/{code}` will carry them:
- * `providerStates` (providerStatesForWindow) + `coverage` (reportCoverageMeta).
- * ORDER IS LOAD-BEARING: the first provider is 'settling', the second
- * 'estimated' — only the least-settled ladder prints 'Estimated'.
- */
 const mePayloadMeta: { providerStates: ProviderState[]; coverage: ReportCoverageMeta } = {
   providerStates: [
     { vendor: 'anthropic', state: 'settling', settlesAt: '2026-08-30' },

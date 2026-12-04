@@ -1,17 +1,3 @@
-/*
- * The per-client connect instructions, built from this deployment's connect
- * config (GET /api/v1/connect/config, #415). Pure, so the copy is unit-testable
- * without mounting the component.
- *
- * Marketplace, plugin names and the server URL come from the config; nothing
- * here names a deployment. When the deployment's origin differs from the server
- * a plugin's default build ships with, or that build ships with none (the public
- * Claude plugin), an extra step points the plugin at this deployment.
- *
- * Copy rules (#418): a step says WHAT to do in one short sentence. Reasons and
- * edge cases go in `details` (a collapsed "More detail") or in `troubleshooting`
- * (a collapsed "Trouble connecting?"). Nothing is dropped; it moves.
- */
 import {
   claudeMarketplaceArg,
   needsMcpRegistration,
@@ -21,14 +7,11 @@ import {
   type ConnectGuideKind,
 } from '#shared/connect'
 
-/* A paragraph is a list of inline segments so prose can mix with <code> and
- * <strong> without v-html. Spaces are baked into the string segments. */
 export type Segment = string | { code: string } | { strong: string }
 export type Paragraph = Segment[]
 
 export interface Step {
   title: string
-  /** Where the step happens. Set only when a guide's steps happen in different places. */
   badge?: string
   intro: Paragraph
   commands?: string[]
@@ -37,14 +20,12 @@ export interface Step {
 }
 
 export interface Guide {
-  /* DOM hooks kept from the original account-page cards for smoke/e2e selectors. */
   testid: string
   cmdTestidPrefix: string
   icon: string
   name: string
   accent: string
   lead: Paragraph
-  /** One line: what has to be installed first. */
   prerequisites?: Paragraph
   steps: Step[]
   troubleshooting: Paragraph[]
@@ -52,12 +33,10 @@ export interface Guide {
 
 type StepBody = Omit<Step, 'title'> & { label: string }
 
-/** Number the steps in order, so an optional step never leaves a gap. */
 function numbered(steps: StepBody[]): Step[] {
   return steps.map(({ label, ...s }, i) => ({ ...s, title: `${i + 1}. ${label}` }))
 }
 
-/** The scope advice every Claude install step carries. */
 const INSTALL_FOR_YOU_DETAIL: Paragraph = [
   { strong: 'Install for you' },
   ' is user scope, so the plugin works in all your repos. Don’t choose project or local scope. A repo carries its own ',
@@ -65,7 +44,6 @@ const INSTALL_FOR_YOU_DETAIL: Paragraph = [
   ' file instead.',
 ]
 
-/** The Git install, as one troubleshooting paragraph (the served marketplace is step 1). */
 function claudeGitFallback(c: ConnectConfig, register: boolean): Paragraph {
   return [
     { strong: 'Can’t use the address in step 1?' },
@@ -89,12 +67,10 @@ function claudeGitFallback(c: ConnectConfig, register: boolean): Paragraph {
   ]
 }
 
-/* Where the user is working: Claude Code in a terminal, or a Code session in the Claude app. */
 type ClaudeSurface = 'cli' | 'desktop'
 
 const APP_NAME: Record<ClaudeSurface, string> = { cli: 'Claude Code', desktop: 'the Claude app' }
 
-/** Sign in, set up, restart, check: the same on both surfaces, bar the wording. */
 function claudeAfterInstall(surface: ClaudeSurface): StepBody[] {
   const desktop = surface === 'desktop'
   return [
@@ -195,7 +171,6 @@ function statusNotGreen(surface: ClaudeSurface): Paragraph {
   ]
 }
 
-/** What the Desktop user pastes into a Code session: Claude makes the settings edit. */
 export function desktopInstallPrompt(marketplaceUrl: string): string {
   return [
     'Add TokenScope to my Claude Code user settings.',
@@ -216,8 +191,6 @@ function desktopGuide(c: ConnectConfig): Guide {
     accent: '#D97757',
   }
   const served = c.claudeMarketplaceUrl
-  // The app adds marketplaces only from Git hosts, and only the served
-  // marketplace installs without Git: no served marketplace, no Desktop path.
   if (!served) {
     return {
       ...head,
@@ -316,12 +289,8 @@ function desktopGuide(c: ConnectConfig): Guide {
 }
 
 function claudeGuide(c: ConnectConfig): Guide {
-  // A build with no server needs this step even when this deployment cannot
-  // name its own origin: the user then gets the step without a URL to paste.
   const noServer = c.claudeBundledOrigin === ''
   const register = needsMcpRegistration(c, 'claude-code') && (noServer || Boolean(c.mcpUrl))
-  // The deployment serves its own marketplace, with a plugin that already
-  // points here: one URL, no Git, no server-URL step (self-served-marketplace.md).
   const served = c.claudeMarketplaceUrl
   const steps: StepBody[] = served
     ? [

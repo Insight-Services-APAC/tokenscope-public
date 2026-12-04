@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Admin → Project managers (the PMO list, mig 0164): platform-admin only (A3),
- * one live grant per teammate, soft revoke, audited; revoking leaves the
- * holder's existing PM assignments alone.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'

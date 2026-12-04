@@ -1,27 +1,4 @@
 <script setup lang="ts">
-/*
- * ProviderOrgDialog — create OR edit a provider_org for either provider. Replaces
- * the brittle seed.ts template rows with an audited onboarding path.
- *
- * One dialog, two modes:
- *   - create (target === null && open) → POST  .../orgs
- *   - edit   (target is an existing row) → PATCH .../orgs/{id}
- * In edit mode `provider` AND `externalOrgId` are IMMUTABLE (provider flips the
- * api_kind invariant + credential env-prefix; external_org_id is half the UNIQUE
- * identity — re-keying is a delete+create), so both are shown read-only.
- *
- * Anthropic flow:
- *   credential-secret-name → DISCOVER button → POST .../anthropic/discover.
- *   On 200 we auto-fill externalOrgId (read-only, "discovered") and the api_kind
- *   variant, and show a success note. On 422 we surface the SAFE reason inline.
- *   Manual externalOrgId entry stays available as a fallback (discover unavailable).
- * GitHub flow:
- *   externalOrgId (slug/login) + a provider_enterprise picker (github only) +
- *   display name + mode. The credential lives on the enterprise, not the org.
- *
- * Server validation (400/404/409/422) is surfaced inline; the key value is NEVER
- * sent back to us. A11y mirrors SetBudgetDialog / AddTeammateDialog.
- */
 import { ref, computed, watch, type Ref } from 'vue'
 import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
@@ -42,7 +19,6 @@ export interface OrgEditTarget {
   apiKind: ApiKind | null
   credentialSecretName: string | null
   providerEnterpriseId: string | null
-  /* ADR-0010 D4 — the region this GitHub org bills to. null = unmapped. */
   regionId: string | null
 }
 
@@ -60,39 +36,14 @@ export interface RegionOption {
 }
 
 const props = defineProps<{
-  /* null = CREATE mode; a target = EDIT mode. */
   target: OrgEditTarget | null
-  /* Drives open-state independently of target so CREATE (target=null) can open. */
   open: boolean
-  /* All enterprises (filtered to github inside for the org→enterprise picker). */
   enterprises: EnterpriseOption[]
-  /* All regions, for the GitHub org→region home picker (ADR-0010 D4). */
   regions: RegionOption[]
-  /*
-   * The caller's region read failed. Without it the picker holds only
-   * "— unmapped —" and reads as "there is nowhere to map this org" — the false
-   * empty D2 forbids (docs/design/admin-nav-responsiveness.md).
-   */
   regionsError?: unknown
-  /*
-   * The caller's region read has not landed yet. Region is OPTIONAL and
-   * `canSubmit` does not check it, so an enabled picker holding only
-   * "— unmapped —" lets an operator persist regionId: null before the real
-   * options arrive. Absent data disables the control, exactly as a failure does.
-   */
   regionsLoading?: boolean
-  /* Workstream B (ADR-0011 D11): once true, provider_org.billing is meaningless
-   * for a github org (the enterprise is authoritative) — the field is hidden
-   * for github and never sent on save (the server rejects the write anyway;
-   * this keeps the form from 409ing on an unrelated edit). Always shown/sent
-   * for anthropic, where the org remains its own billing unit. */
   governanceActivated?: boolean
-  /* anthropic/discover is platform-admin only server-side (it resolves the
-   * deployment-wide credential namespace); hide the button from region admins. */
   canDiscoverOrg?: boolean
-  /* Creating an Anthropic org assigns a credential name and starts unmapped,
-   * both platform-admin only server-side (orgs.post), so for anyone else the
-   * Anthropic create path could only end in 403: it is not offered. */
   canCreateAnthropicOrg?: boolean
 }>()
 const emit = defineEmits<{ close: []; saved: []; retryRegions: [] }>()
@@ -111,9 +62,8 @@ const regionId = ref('')
 const saving = ref(false)
 const error = ref<string | null>(null)
 
-// Discover sub-flow (anthropic only).
 const discovering = ref(false)
-const discovered = ref(false) // true once a discover 200 auto-filled the org id
+const discovered = ref(false)
 const discoverNote = ref<string | null>(null)
 const discoverError = ref<string | null>(null)
 
@@ -142,7 +92,7 @@ function reasonLabel(reason: string): string {
 function apiKindLabel(kind: ApiKind | null): string {
   if (kind === 'enterprise-analytics') return 'Enterprise Analytics'
   if (kind === 'claude-code-admin') return 'Claude Code (Admin)'
-  return '—'
+  return ''
 }
 
 useModalA11y({
@@ -169,8 +119,6 @@ useModalA11y({
   },
 })
 
-// Switching provider on a fresh create resets the cross-provider fields so the
-// row never violates the api_kind CHECK (anthropic⇒apiKind; github⇒null).
 watch(provider, (p) => {
   if (isEdit.value) return
   if (p === 'anthropic') {
@@ -190,18 +138,12 @@ watch(provider, (p) => {
 const credInvalid = computed(
   () => credentialSecretName.value.length > 0 && !CRED_RE.test(credentialSecretName.value),
 )
-// github org logins/slugs are lowercase-only (the slug is part of the credential
-// lane key; the server canonicalises to lowercase and rejects a mixed-case slug —
-// mirror the enterprise dialog so the user fixes it client-side). Anthropic org ids
-// are case-insensitive (auto-lowercased server-side), so no warning there.
 const githubSlugWarn = computed(
   () =>
     provider.value === 'github' &&
     externalOrgId.value.length > 0 &&
     externalOrgId.value !== externalOrgId.value.toLowerCase(),
 )
-// A reconciled anthropic org REQUIRES a credential (the poller can't reconcile
-// without a key) — mirror the server rule so the button reflects it.
 const reconciledNeedsCred = computed(
   () =>
     provider.value === 'anthropic' &&
@@ -217,8 +159,6 @@ const canDiscover = computed(
     CRED_RE.test(credentialSecretName.value.trim()),
 )
 
-// ADR-0011 D11: billing is org-level ONLY for anthropic once activated; a
-// github org's billing lives on its enterprise and this field is inert.
 const billingAppliesToOrg = computed(() => provider.value === 'anthropic' || !props.governanceActivated)
 
 const canSubmit = computed(() => {
@@ -236,7 +176,6 @@ const canSubmit = computed(() => {
 watch([externalOrgId, displayName, credentialSecretName, reconciliationMode, billing, apiKind, providerEnterpriseId], () => {
   if (error.value) error.value = null
 })
-// Typing a new credential after a discover invalidates the discovered org id.
 watch(credentialSecretName, () => {
   discovered.value = false
   discoverNote.value = null
@@ -258,7 +197,6 @@ async function discover() {
     discovered.value = true
     discoverNote.value = `Discovered org ${res.organizationId} — ${apiKindLabel(res.apiKindDetected)} (key looks ${res.keyFormatLooksLike}).`
   } catch (e: unknown) {
-    // 422 carries a SAFE classified reason in data.reason; fall back to detail.
     const reason = (e as { data?: { reason?: string } } | null)?.data?.reason
     discoverError.value = reason ? reasonLabel(reason) : apiErrorDetail(e, 'Discovery failed.')
     consola.warn('anthropic discover failed', e)
@@ -275,11 +213,6 @@ async function save() {
   const entId = providerEnterpriseId.value || null
   try {
     if (isEdit.value && props.target) {
-      // PATCH: provider + externalOrgId are immutable — send the mutable set.
-      // The PATCH route treats an ABSENT key as "leave unchanged"; only GitHub orgs
-      // expose the enterprise picker, so for an anthropic org we OMIT
-      // providerEnterpriseId entirely (sending null would silently clear an existing
-      // link the dialog doesn't manage). For github the picker IS the source of truth.
       await $fetch(`/api/v1/admin/reconciliation/orgs/${props.target.id}`, {
         method: 'PATCH',
         body: {
@@ -344,7 +277,6 @@ async function save() {
       </div>
 
       <div class="px-6 py-4">
-        <!-- Provider -->
         <div>
           <label for="po-provider" class="text-[12px] font-semibold text-carbon">Provider</label>
           <select
@@ -364,7 +296,6 @@ async function save() {
           </p>
         </div>
 
-        <!-- ===================== ANTHROPIC ===================== -->
         <template v-if="provider === 'anthropic'">
           <div class="mt-3">
             <label for="po-cred" class="text-[12px] font-semibold text-carbon">Credential secret name</label>
@@ -436,7 +367,6 @@ async function save() {
           </div>
         </template>
 
-        <!-- ===================== GITHUB ===================== -->
         <template v-else>
           <div class="mt-3">
             <label for="po-org-id-gh" class="text-[12px] font-semibold text-carbon">
@@ -509,7 +439,6 @@ async function save() {
           </div>
         </template>
 
-        <!-- Common fields -->
         <div class="mt-3">
           <label for="po-display-name" class="text-[12px] font-semibold text-carbon">Display name</label>
           <input

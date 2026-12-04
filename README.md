@@ -42,7 +42,7 @@ fictitious clients, data generated through the real ingestion pipeline.
 | ![Developer dashboard](docs/assets/screenshots/developer-dashboard.png) | ![My usage](docs/assets/screenshots/my-usage.png) |
 | **A project** — budget vs burn, per-model daily stack, every contributor | **Reporting** — the whole company, region by region, coverage made explicit |
 | ![Project page](docs/assets/screenshots/project.png) | ![Reporting, all regions](docs/assets/screenshots/reports-region.png) |
-| **Finance** — chargeback reconciling to the provider bill, to the cent | **Admin** — org setup, policies, and data-source operations in one place |
+| **Finance** — chargeback reconciling to the provider bill, to the cent | **Admin** — what needs you, placement, settings and data-source operations in one place |
 | ![Finance pack](docs/assets/screenshots/reports-finance.png) | ![Admin overview](docs/assets/screenshots/admin.png) |
 
 ## The two lenses (why this isn't just a cost dashboard)
@@ -86,6 +86,10 @@ the difference between a tool people trust and a tool people game.
 - **Business Unit ownership & directory placement.** Every token lands on a
   project, or failing that a named Business Unit, placed from your identity
   directory.
+- **A cost feed for other systems.** A read-only interface a timesheet or project
+  system pulls AI cost per project per day from, with a system identity an admin
+  creates and can revoke. AI spend only: no hours, no rates, no people. See
+  [Project Cost Feed](docs/wiki/Project-Cost-Feed.md).
 
 Provider coverage grows as OpenTelemetry and provider usage APIs allow — Claude
 and GitHub today, others to come.

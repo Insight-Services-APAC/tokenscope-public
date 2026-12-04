@@ -1,9 +1,3 @@
-/*
- * Placement derivation core — manager-chain walk to a UNIT (cou_owner) or REGION
- * (region_leader). Carries the AEUF cases (hop cap, cycle, cache back-propagation,
- * department-first for region) and adds the unit-placement invariants: unit ALWAYS wins
- * over a nearer region, multi-unit owner is ambiguous, owned-unit is the target.
- */
 import { describe, it, expect } from 'vitest'
 import {
   mapAttributesToRegion,
@@ -23,8 +17,6 @@ import {
 import { normalizeMatchValue, type RegionAttributeKey } from '../../../shared/placement/region-attributes'
 import type { DirectoryUser } from '../../../server/azure/directory'
 
-/** Build a RegionRuleSet from [attribute, value, regionId, mode?, orgUnitId?] tuples.
- *  A 5th element makes it a UNIT rule (mig 0112); omitted = the region-only shape. */
 function ruleset(
   rules: Array<[RegionAttributeKey, string, string, ('exact' | 'prefix')?, string?]>,
 ): RegionRuleSet {
@@ -79,7 +71,6 @@ describe('mapAttributesToRegion', () => {
     expect(mapAttributesToRegion(dir({ officeLocation: 'UK-London' }), rules)).toBeNull()
   })
   it('precedence: higher-precedence attribute wins; divergent lower match flags conflict', () => {
-    // companyName (precedence 0) beats department (precedence 4); different regions → conflict.
     const rules = ruleset([
       ['companyName', 'Insight Australia', 'rg-apac'],
       ['department', 'Services', 'rg-emea'],
@@ -93,17 +84,11 @@ describe('mapAttributesToRegion', () => {
       .toEqual({ regionId: 'rg-emea', orgUnitId: 'ou-emea-core', attribute: 'department', value: 'sales-solution', conflict: false })
   })
   it('conflict compares the COMPLETE TARGET: two rules naming two cost centres in ONE region ARE a conflict', () => {
-    // Which cost centre a person's spend charges is the decision this whole
-    // feature makes. Comparing regions only reported "no conflict" here, so the
-    // broad-catalogue rule quietly won and the narrow one an admin had just
-    // written did nothing — with no counter anywhere saying so.
     const rules = ruleset([
       ['companyName', 'Insight Australia', 'rg-apac', 'exact', 'ou-1'],
       ['department', 'Services', 'rg-apac', 'exact', 'ou-2'],
     ])
     const m = mapAttributesToRegion(dir({ companyName: 'Insight Australia', department: 'Services' }), rules)
-    // Highest precedence still WINS the target; the divergence is surfaced, not
-    // resolved differently.
     expect(m).toEqual({ regionId: 'rg-apac', orgUnitId: 'ou-1', attribute: 'companyName', value: 'insight australia', conflict: true })
   })
 
@@ -146,8 +131,6 @@ describe('resolvePlacementViaManagerChain', () => {
   })
 
   it('UNIT ALWAYS WINS over a region-leader that is NEARER in the chain', async () => {
-    // dev → X (region leader, hop 1) → Katrina (unit owner, hop 2). Must resolve to the UNIT,
-    // never short-circuit on the nearer region leader.
     const m = fakeManager({ dev: { oid: 'x', email: null }, x: { oid: 'katrina', email: null }, katrina: { oid: 'top', email: null } })
     const owners = new Map([['katrina', [unit('ou-mp', 'rg-apac')]]])
     const leaders = new Map([['x', 'rg-apac']])
@@ -166,22 +149,14 @@ describe('resolvePlacementViaManagerChain', () => {
     const m = fakeManager({ a: { oid: 'kat', email: null }, kat: { oid: 'vp', email: null } })
     const owners = new Map([['kat', [unit('ou-mp'), unit('ou-data')]], ['vp', [unit('ou-bu')]]])
     const r = await resolvePlacementViaManagerChain('a', { unitOwnerMap: owners, leaderMap: noLeaders, getManager: m.get, caches: makeChainCaches() })
-    expect(r).toMatchObject({ kind: 'unit', orgUnitId: 'ou-bu' }) // kat skipped (2 units), vp wins
+    expect(r).toMatchObject({ kind: 'unit', orgUnitId: 'ou-bu' })
   })
 
-  /*
-   * The admin surface (server/api/v1/admin/org-units.get.ts) warns "this owner
-   * places nobody" from THIS function, so the warning cannot describe a behaviour
-   * the walk does not have. Pinned as an explicit agreement rather than left
-   * implicit: these four rows are the walk's own branch condition, and the case
-   * above ("multi-unit owner is AMBIGUOUS → skipped") fails alongside them if the
-   * predicate changes.
-   */
   it('resolvesToSingleUnit IS the walk\'s unit-hit condition — one rule, two readers', () => {
     expect(resolvesToSingleUnit([unit('ou-one')])).toBe(true)
-    expect(resolvesToSingleUnit([unit('ou-one'), unit('ou-two')])).toBe(false) // ambiguous
+    expect(resolvesToSingleUnit([unit('ou-one'), unit('ou-two')])).toBe(false)
     expect(resolvesToSingleUnit([])).toBe(false)
-    expect(resolvesToSingleUnit(undefined)).toBe(false) // not an owner at all
+    expect(resolvesToSingleUnit(undefined)).toBe(false)
   })
 
   it('multi-unit owner with no owner above → falls to region', async () => {
@@ -212,8 +187,6 @@ describe('resolvePlacementViaManagerChain', () => {
   })
 
   it('back-propagates so a sibling sharing the chain short-circuits (incl. region-below-unit)', async () => {
-    // dev → x(region leader) → kat(unit). sib → x. After dev resolves to the unit, x is
-    // cached as the UNIT (not region), so sib resolves to the unit with one extra hop.
     const m = fakeManager({ dev: { oid: 'x', email: null }, x: { oid: 'kat', email: null }, kat: { oid: 't', email: null }, sib: { oid: 'x', email: null } })
     const owners = new Map([['kat', [unit('ou-mp')]]])
     const leaders = new Map([['x', 'rg-apac']])
@@ -222,8 +195,8 @@ describe('resolvePlacementViaManagerChain', () => {
     expect(r1).toMatchObject({ kind: 'unit', orgUnitId: 'ou-mp' })
     const callsAfter = m.calls.length
     const r2 = await resolvePlacementViaManagerChain('sib', { unitOwnerMap: owners, leaderMap: leaders, getManager: m.get, caches })
-    expect(r2).toMatchObject({ kind: 'unit', orgUnitId: 'ou-mp' }) // x cached as unit, not region
-    expect(m.calls.length).toBe(callsAfter + 1) // only sib→x
+    expect(r2).toMatchObject({ kind: 'unit', orgUnitId: 'ou-mp' })
+    expect(m.calls.length).toBe(callsAfter + 1)
   })
 
   it('transient (non-404) Graph error PROPAGATES and is NOT cached', async () => {
@@ -251,13 +224,10 @@ describe('derivePlacement', () => {
     })
     expect(r).toEqual({
       orgUnitId: 'ou-mp', regionId: 'rg-x', ownerOid: 'kat', via: 'unit',
-      // The walk ran, so it reports the person's OWN manager for the C9 snapshot.
       manager: { oid: 'kat', email: null },
     })
   })
   it('a UNIT RULE outranks the manager chain — an explicit statement beats an inference', async () => {
-    // The chain would place them in ou-chain (kat owns it). The rule names
-    // ou-rule, and the rule wins. Nothing walks: the derivation stops at step 0.
     const m = fakeManager({ u: { oid: 'kat', email: null } })
     const unitRules = ruleset([['department', 'APAC Digital', 'rg-x', 'exact', 'ou-rule']])
     const r = await derivePlacement(dir({ department: 'APAC Digital', oid: 'u' }), {
@@ -271,7 +241,7 @@ describe('derivePlacement', () => {
       orgUnitId: 'ou-rule', regionId: 'rg-x', via: 'unit-rule',
       attribute: 'department', conflict: false,
     })
-    expect(m.calls).toEqual([]) // no Graph hop was needed to reach the answer
+    expect(m.calls).toEqual([])
   })
   it('a REGION rule still loses to the chain unit — only a UNIT rule outranks it', async () => {
     const m = fakeManager({ u: { oid: 'kat', email: null } })
@@ -332,7 +302,6 @@ describe('derivePlacement', () => {
     const r = await derivePlacement(dir({ department: 'Services', oid: 'u' }), {
       rules, unitOwnerMap: new Map(), leaderMap: new Map(), getManager: m.get, caches: makeChainCaches(),
     })
-    // Neither map has entries, so neither walk runs → the manager was never asked for.
     expect(r).toEqual({ via: null, manager: undefined })
   })
   it('no oid → no walk', async () => {
@@ -432,11 +401,6 @@ describe('decidePlacement', () => {
   })
 })
 
-/*
- * The live derivation walks lazily and decides on the prefix it walked; decidePlacement
- * decides on stored evidence. For every scenario, and for the chain cut at every length
- * (each cut is a chain whose top is there), both must reach the same placement.
- */
 describe('decidePlacement agrees with the live derivation', () => {
   const CHAIN = ['p0', 'p1', 'p2', 'p3', 'p4', 'p5']
   const VIA: Record<string, PlacementDecision['step']> = {
@@ -484,14 +448,12 @@ describe('decidePlacement agrees with the live derivation', () => {
 
 describe('placement cache', () => {
   it('a person cached during someone else\'s walk keeps their OWN nearest leader', async () => {
-    // a (leader rg-a) → b → c (leader rg-c). b's own answer is rg-c, not a's rg-a.
     const m = fakeManager({ a: { oid: 'b', email: null }, b: { oid: 'c', email: null }, c: null, s: { oid: 'b', email: null } })
     const deps = { unitOwnerMap: new Map<string, OwnedUnit[]>(), leaderMap: new Map([['a', 'rg-a'], ['c', 'rg-c']]), getManager: m.get, caches: makeChainCaches() }
     expect(await resolvePlacementViaManagerChain('a', deps)).toMatchObject({ regionId: 'rg-a' })
     expect(await resolvePlacementViaManagerChain('s', deps)).toMatchObject({ regionId: 'rg-c' })
   })
   it('a nearer leader below a cached region answer still wins', async () => {
-    // b's cached answer is rg-c; s → x (leader rg-x) → b must answer rg-x.
     const m = fakeManager({ b: { oid: 'c', email: null }, c: null, s: { oid: 'x', email: null }, x: { oid: 'b', email: null } })
     const deps = { unitOwnerMap: new Map<string, OwnedUnit[]>(), leaderMap: new Map([['c', 'rg-c'], ['x', 'rg-x']]), getManager: m.get, caches: makeChainCaches() }
     await resolvePlacementViaManagerChain('b', deps)

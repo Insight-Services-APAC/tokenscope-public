@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * tools/publish/validation/sbx-second-apply.sh runs the sandbox validation's
- * second apply as attempt <n> of 3. Exit 4 from the approval script (only
- * Azure's platform failed) asks for another attempt on attempts 1 and 2, and
- * fails on attempt 3; any other failure fails at once. Runs the real script in
- * a scratch folder with `az`, `sleep` and the approval script stubbed.
- * tools/publish is internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -49,7 +41,6 @@ describe.skipIf(PUBLIC_SNAPSHOT)('sbx-second-apply.sh', () => {
     dir = await mkdtemp(join(tmpdir(), 'sbx-apply-'))
     await mkdir(join(dir, 'bin'))
     await mkdir(join(dir, 'infra/scripts'), { recursive: true })
-    // The operation list (for the --msi check) is empty; everything else succeeds.
     await writeFile(join(dir, 'bin/az'), '#!/bin/sh\nexit 0\n')
     await writeFile(join(dir, 'bin/sleep'), '#!/bin/sh\nexit 0\n')
     await writeFile(join(dir, 'infra/scripts/approve-front-door-private-link.sh'), 'exit "$STUB_RC"\n')

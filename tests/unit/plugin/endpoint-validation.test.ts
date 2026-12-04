@@ -1,12 +1,3 @@
-/*
- * endpoint-guard — assertSafeEndpoint (S1 fix 3).
- *
- * The ONE endpoint validator every credential-bearing network call in the
- * plugin routes through (directly, or via plugin-runtime.mjs's re-export).
- * Dependency-free by design (Node builtins only, no plugin/scripts/*
- * imports) so it survives being vendored into the standalone copilot-plugin
- * distribution — see the module header.
- */
 import { describe, it, expect } from 'vitest'
 import { inspect } from 'node:util'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -101,20 +92,12 @@ describe('assertSafeEndpoint — table', () => {
   })
 
   it('rejects non-string input', () => {
-    // @ts-expect-error deliberately testing a non-string input
-    expect(() => assertSafeEndpoint(null)).toThrow()
-    // @ts-expect-error deliberately testing a non-string input
-    expect(() => assertSafeEndpoint(undefined)).toThrow()
+    expect(() => assertSafeEndpoint(null as unknown as string)).toThrow()
+    expect(() => assertSafeEndpoint(undefined as unknown as string)).toThrow()
   })
 })
 
 describe('endpoint errors carry a VALUE-FREE reason code (CodeQL: clear-text logging)', () => {
-  // The redeem bundle is SERVER-supplied, and validating it is an act of
-  // distrust. Echoing the rejected value into an error the caller prints
-  // carries untrusted bytes to a clear-text log sink — CodeQL flagged exactly
-  // that path at copilot-redeem.mjs. Callers validating server input log
-  // `reason`; callers validating the developer's OWN config keep the fuller
-  // message, which is theirs to read.
   const cases: Array<[string, string]> = [
     ['', 'empty'],
     ['-K/tmp/payload', 'leading-dash'],
@@ -145,25 +128,7 @@ describe('endpoint errors carry a VALUE-FREE reason code (CodeQL: clear-text log
   })
 })
 
-/*
- * unsafeEndpointError — CodeQL js/clear-text-logging #7.
- *
- * The redaction rule ("reason only, never the value") was convention, and
- * convention did not hold it: callers built a value-FREE outer message but
- * attached `{ cause: err }`, whose inner message DOES embed the rejected
- * value. Node prints the cause chain — for console.error(err) in object form
- * and for an uncaught throw — so the value reached a clear-text sink through a
- * field no call site ever named. A comment at one site asserted the opposite.
- *
- * These assert on the FULL PRINTED FORM, not just `.message`, because
- * inspecting only `.message` is exactly the blind spot that let the leak sit
- * behind a comment claiming safety. `util.inspect` is what console.error uses
- * for an Error object, so this reproduces the real sink.
- */
 describe('unsafeEndpointError — no untrusted byte survives into any printable field', () => {
-  // Lowercase deliberately: URL parsing case-folds the hostname, so an
-  // uppercase marker would not match the insecure-scheme message verbatim and
-  // the vacuity guard below would fire on a leak it should have caught.
   const MARKER = 'super-secret-host-abc123.evil.example.com'
 
   function rejected(url: string): unknown {
@@ -191,18 +156,13 @@ describe('unsafeEndpointError — no untrusted byte survives into any printable 
       const raw = rejected(v.url)
       const redacted = unsafeEndpointError('Test bundle field', raw)
 
-      // Sanity: for the vectors that embed it, the RAW error really does carry
-      // the marker — otherwise this test would pass vacuously.
       if (v.reason !== 'empty') {
         expect(inspect(raw, { depth: null })).toContain(MARKER)
       }
 
       expect(redacted.message).not.toContain(MARKER)
-      // The whole printed object: message + stack + cause chain + own props.
       expect(inspect(redacted, { depth: null })).not.toContain(MARKER)
-      // Specifically: no cause chain is retained at all.
       expect((redacted as { cause?: unknown }).cause).toBeUndefined()
-      // Classification survives — that is what diagnosis needs.
       expect(redacted.message).toContain('Test bundle field')
       expect((redacted as { reason?: string }).reason).toBe(v.reason)
     })
@@ -215,65 +175,26 @@ describe('unsafeEndpointError — no untrusted byte survives into any printable 
   })
 })
 
-/*
- * CALL-SITE PIN.
- *
- * The tests above prove unsafeEndpointError() redacts. They do NOT prove the
- * production code uses it — and that gap is exactly how CodeQL #7 survived: the
- * helper's contract was documented, one call site ignored it, and every unit
- * test still passed. This asserts the property at the call sites themselves.
- *
- * Source-level rather than behavioural because these are CLI entry points whose
- * failure paths call process.exit; the behavioural half is covered by
- * copilot-redeem-discovery.test.ts ("a plain-http .mcp.json url is refused, and
- * the rejected value is NOT printed").
- */
 describe('endpoint-guard call sites', () => {
   const SCRIPTS = join(process.cwd(), 'plugin', 'scripts')
 
-  // DISCOVERED, not hardcoded. An earlier revision listed three consumers by
-  // name, and the list was already wrong: copilot-forwarder.mjs called the
-  // guard and rejected the raw error, which is the same leak the pin exists to
-  // prevent. A hardcoded list can only ever pin the sites someone remembered,
-  // so a NEW consumer is unprotected by default — exactly backwards. Deriving
-  // the list from the directory means adding a consumer opts it in
-  // automatically, and the vacuity guard below catches the discovery breaking.
   const CONSUMERS = readdirSync(SCRIPTS)
     .filter((f) => f.endsWith('.mjs'))
     .filter((f) => readFileSync(join(SCRIPTS, f), 'utf8').includes('assertSafeEndpoint('))
-    // endpoint-guard.mjs DEFINES the helper rather than consuming it.
     .filter((f) => f !== 'endpoint-guard.mjs')
     .sort()
 
   it('discovers the guard consumers (vacuity guard for the pin below)', () => {
-    // If discovery silently returned [], every per-file test below would vanish
-    // and the suite would stay green while pinning nothing.
     expect(CONSUMERS.length).toBeGreaterThanOrEqual(3)
-    // The known consumers must be among them; a rename that drops one should
-    // fail here rather than quietly shrink the pinned set.
     expect(CONSUMERS).toEqual(
       expect.arrayContaining(['claude-redeem.mjs', 'copilot-redeem.mjs', 'copilot-emit.mjs']),
     )
   })
 
-  /**
-   * Strip comments: these files deliberately DESCRIBE the banned patterns in
-   * their explanatory headers, and matching prose is a false positive.
-   */
   function stripComments(src: string): string {
     return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
   }
 
-  /**
-   * Brace-match every block in the file, skipping string and template literals
-   * so a `{` inside a string cannot desynchronise the depth count.
-   *
-   * This replaces a fixed 500-character window. The window was a guess at
-   * "roughly the enclosing catch block", and it was wrong in both directions:
-   * any unrelated `catch {` occurring within 500 characters satisfied it, and a
-   * genuinely long catch block would have fallen outside it. Matching the
-   * actual block means the test asserts the real scope rather than a proxy.
-   */
   function blocks(code: string): Array<[number, number]> {
     const stack: number[] = []
     const found: Array<[number, number]> = []
@@ -317,12 +238,6 @@ describe('endpoint-guard call sites', () => {
     return out
   }
 
-  /** The innermost `try { ... }` block containing `at`, if any. */
-  /**
-   * Remove every `name(...)` call, parens balanced, so what remains is the code
-   * that does something ELSE with the value. Used to tell "passed to the
-   * redactor" apart from "leaked to a printer" without enumerating sinks.
-   */
   function stripCalls(code: string, name: string): string {
     let out = ''
     let i = 0
@@ -360,8 +275,6 @@ describe('endpoint-guard call sites', () => {
   for (const name of CONSUMERS) {
     it(`${name} never lets a rejected endpoint escape its catch`, () => {
       const src = readFileSync(join(SCRIPTS, name), 'utf8')
-      // Vacuity guard: if the file stopped using the guard, this test would
-      // trivially pass while proving nothing.
       expect(src).toContain('assertSafeEndpoint')
 
       const code = stripComments(src)
@@ -371,22 +284,15 @@ describe('endpoint-guard call sites', () => {
 
       for (const at of offsets) {
         const tryBlock = enclosingTry(code, all, at)
-        // An unguarded call site rejects with the raw error straight to
-        // whatever awaited it, which is the leak itself.
         expect(tryBlock, `${name}: assertSafeEndpoint at ${at} is not inside a try`).toBeTruthy()
 
         const header = code.slice(tryBlock![1] + 1, tryBlock![1] + 40)
         const bound = /^\s*catch\s*\(/.test(header)
         if (!bound) {
-          // `catch {` never binds the error, so nothing can print it.
-          // Discarding is as safe as redacting; demanding one particular
-          // implementation would churn already-correct files while saying
-          // nothing about whether the value escapes.
           expect(header, `${name}: guard at ${at} has no catch`).toMatch(/^\s*catch\s*\{/)
           continue
         }
 
-        // The catch BODY, brace-matched, not a character window.
         const bodyOpen = code.indexOf('{', tryBlock![1] + 1)
         const body = all.find(([open]) => open === bodyOpen)
         expect(body, `${name}: could not resolve the catch body at ${at}`).toBeTruthy()
@@ -396,21 +302,11 @@ describe('endpoint-guard call sites', () => {
           catchBody,
           `${name}: catch for the guard at ${at} binds the error but never redacts it via unsafeEndpointError`,
         ).toContain('unsafeEndpointError(')
-        // `{ cause: err }` re-attaches the chain Node prints — CodeQL #7.
         expect(catchBody, `${name}: catch at ${at} re-attaches a cause`).not.toMatch(/cause:\s*err/)
-        // Interpolating the guard's own message embeds the rejected endpoint.
         expect(catchBody, `${name}: catch at ${at} interpolates err.message`).not.toMatch(
           /\$\{[^}]*err(or)?\.message/,
         )
 
-        // The checks above prove a redaction EXISTS. They do not prove the raw
-        // error stops there: `throw err`, `reject(err)`, `String(err)` or
-        // `console.error(err.message)` alongside a redaction all still ship the
-        // rejected endpoint to a printer. Rather than enumerate sinks -- an
-        // enumeration is only ever as good as its last update -- strip the
-        // redaction calls and require that the bound identifier does not appear
-        // at all in what remains. Passing it to unsafeEndpointError is the one
-        // legitimate use, so removing those calls leaves exactly the leaks.
         const boundName = /^\s*catch\s*\(\s*([A-Za-z_$][\w$]*)/.exec(header)?.[1]
         expect(boundName, `${name}: could not read the bound error name at ${at}`).toBeTruthy()
         const withoutRedactions = stripCalls(catchBody, 'unsafeEndpointError')
@@ -422,13 +318,4 @@ describe('endpoint-guard call sites', () => {
     })
   }
 
-  /*
-   * The aggregate that used to live here counted `unsafeEndpointError(`
-   * occurrences anywhere in the file against the number of guard sites needing
-   * one. Two flaws: a decorative call elsewhere in the file satisfied it, and
-   * although its comment claimed exact equality it asserted `>=`. The per-site
-   * loop above subsumes it -- it resolves each catch body by brace matching and
-   * checks that body -- so counting file-wide occurrences added a false green
-   * and nothing else.
-   */
 })

@@ -1,11 +1,4 @@
 <script setup lang="ts">
-/*
- * Admin → Project requests → one request (spec §3, A11). The admin may edit
- * any proposed field, sets the final project code, and approves (creating the
- * project, its PM and its baseline budget) or rejects with a note. A region
- * admin can keep the project in their own region only; the server re-checks
- * the final region and Business Unit either way.
- */
 import { computed, ref, watch } from 'vue'
 import TeammatePicker, { type PickedTeammate } from '../../../components/projects/TeammatePicker.vue'
 import { useAdminAccess } from '../../../composables/useAdminAccess'
@@ -13,6 +6,9 @@ import { useBusinessUnits, utcMidnight } from '../../../composables/useProjectFo
 import { mutationErrorDetail } from '../../../composables/useApiError'
 import { BU_LABEL } from '#shared/reports/vocabulary'
 import { fmtInstant } from '../../../composables/useFormat'
+import { useViewerZone } from '../../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -70,12 +66,6 @@ const fromIso = ref('')
 const toIso = ref('')
 const note = ref('')
 
-/*
- * The form is seeded from the request once per request AND status. A failed
- * decision refreshes the request (so a decision someone else made shows up),
- * and that refresh must not wipe the admin's edits: only a change of status,
- * i.e. a decision that actually landed, reseeds it.
- */
 let seededFor: string | null = null
 watch(
   req,
@@ -172,9 +162,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
 
 <template>
   <div class="max-w-[1100px] mx-auto px-10 py-8 pb-20" data-testid="admin-project-request" data-admin-page="/admin/project-requests">
-    <!-- No :crumbs here: the admin layout already renders the linked trail
-         (Admin › Organisation › Project requests), so a second one doubled it. -->
-    <UiPageHead eyebrow="Project requests" :title="req?.display_name ?? 'Project request'" />
+    <UiPageHead eyebrow="Organisation" :title="req?.display_name ?? 'Project request'" />
     <NuxtLink to="/admin/project-requests" class="text-xs text-brand-harmony hover:underline">← All requests</NuxtLink>
 
     <UiFetchErrorBanner v-if="error" :error="error" label="project request" class="mt-4" @retry="refresh" />
@@ -184,7 +172,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="text-sm text-carbon-2 leading-relaxed">
             <strong class="text-carbon">{{ req.requester_name ?? req.requester_email }}</strong> asked on
-            {{ fmtInstant(req.created_at) }}:
+            {{ fmtInstant(req.created_at, viewerZone) }}:
             <p class="mt-1 whitespace-pre-line text-carbon" data-testid="project-request-justification">{{ req.justification }}</p>
           </div>
           <UiBadge :kind="pending ? 'rag-amber' : req.status === 'approved' ? 'rag-green' : 'neutral'" data-testid="project-request-status">
@@ -194,7 +182,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
         <p v-if="!pending" class="mt-3 text-xs text-carbon-3" data-testid="project-request-decided">
           <template v-if="req.status === 'withdrawn'">Withdrawn by the requester</template>
           <template v-else>Decided by {{ req.decided_by_name ?? 'an admin' }}</template>
-          <template v-if="req.decided_at"> on {{ fmtInstant(req.decided_at) }}</template>.
+          <template v-if="req.decided_at"> on {{ fmtInstant(req.decided_at, viewerZone) }}</template>.
           <template v-if="req.decision_note"> “{{ req.decision_note }}”</template>
           <NuxtLink v-if="req.created_project_code" :to="`/projects/${encodeURIComponent(req.created_project_code)}`" class="ml-1 text-brand-harmony hover:underline">
             Open {{ req.created_project_code }} →

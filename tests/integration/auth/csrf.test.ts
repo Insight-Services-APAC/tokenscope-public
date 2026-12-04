@@ -1,14 +1,3 @@
-/*
- * CSRF Origin-header policy — server/auth/csrf.ts::checkOriginPolicy
- *
- * Threat model: a malicious page in a victim's browser POSTs to our
- * state-changing endpoint using the victim's cookie. Browsers always
- * send Origin on cross-origin POSTs; we reject when Origin is present
- * and doesn't match. Origin-absent (CLI / curl / Node fetch) is
- * allowed — those callers aren't the CSRF vector.
- *
- * Tests target the pure helper; assertSameOrigin is a thin h3 wrapper.
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import { createEvent, type H3Event } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'
@@ -44,9 +33,6 @@ describe('checkOriginPolicy', () => {
   })
 
   it('allows POST with NO Origin and NO Referer (CLI / curl / server-to-server)', () => {
-    // Threat model: a curl / Node script POST doesn't ride a stolen
-    // browser cookie, so it isn't the CSRF vector. Reject would also
-    // break the plugin (Node fetch doesn't send Origin).
     expect(checkOriginPolicy({ method: 'POST', expectedOrigin: SELF })).toEqual({ ok: true })
   })
 
@@ -108,7 +94,6 @@ describe('assertSameOrigin honours APP_PUBLIC_ORIGIN (pinned public origin)', ()
     const req = new IncomingMessage(new Socket())
     req.method = 'POST'
     req.url = '/api/v1/admin/regions/x/project-lifecycle'
-    // Internal CA host — the dev WAF rewrote the original Host away.
     req.headers.host = 'ca-tokenscope-example.internal.azurecontainerapps.io'
     Object.assign(req.headers, headers)
     return createEvent(req, new ServerResponse(req))

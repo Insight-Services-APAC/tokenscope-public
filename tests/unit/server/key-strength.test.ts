@@ -1,11 +1,3 @@
-/*
- * server/auth/key-strength.ts — the shared length + entropy floor.
- *
- * MEASURED (per the story): all 13 in-repo test secrets score 3.61-3.87
- * bits/byte and pass the default 3.5 floor; `changeme-changeme-changeme-1234!`
- * scores 3.48 and fails — zero test churn from adding the entropy arm.
- * This file pins that measurement plus the pure scorer's contract.
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import {
   shannonEntropyBitsPerByte,
@@ -29,7 +21,6 @@ describe('shannonEntropyBitsPerByte', () => {
   })
 
   it('scores random base64 output well above the 3.5 floor', () => {
-    // A real `openssl rand -base64 48`-shaped value.
     const random = 'xK9mQ2vN8pL4wR7tY1zA5bC3dE6fG0hJiUoPsXcVnBmLkJhGfDsA=='
     expect(shannonEntropyBitsPerByte(random)).toBeGreaterThan(3.5)
   })

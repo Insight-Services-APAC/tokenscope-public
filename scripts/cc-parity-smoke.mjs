@@ -1,19 +1,3 @@
-/*
- * cc-parity-smoke — look at the cost-centre page and check the numbers agree.
- *
- * The parity gate proves a surface is WIRED. It cannot prove the page renders,
- * and it cannot prove the figures are right. This is the other half: sign in,
- * open the scope in both lanes, and read what a person would read.
- *
- * It asserts three things a static check cannot:
- *   1. every surface the inventory marks `always` for `cc` is VISIBLE
- *   2. the hero headline equals the drill's burn — one clamp, one window, so two
- *      different numbers on one page would mean the hero is answering a
- *      different question from the tables under it
- *   3. the rolling band names a window that ENDS ON THE SETTLED EDGE, not today
- *
- *   CH=<chromium> node scripts/cc-parity-smoke.mjs
- */
 import { chromium } from 'playwright'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 
@@ -32,25 +16,12 @@ async function signIn(page, persona) {
   await page.waitForURL((u) => !u.pathname.startsWith('/login'), { timeout: 90000 })
 }
 
-/** The visible text of the whole page, whitespace-collapsed. */
 const visibleText = (page) =>
   page.evaluate(() => (document.body.innerText || '').replace(/\s+/g, ' ').trim())
 
-/**
- * What the BUILD renders for a prototype title, where the two differ by design.
- * A regex over the page's visible text — the surfaces here carry no testid.
- */
 const BUILT_TEXT = {
   'card:58% of company usage is on a project with a budget': 'on a project with a budget',
   'card:Projects': 'Budgets',
-  /*
-   * VOCABULARY-TOLERANT ON PURPOSE. This was the literal 'share of cost-centre
-   * burn' and went red the day the Business Unit rename landed — reporting a
-   * card MISSING from a page that was rendering it perfectly. A presence probe
-   * must key on the card's distinguishing SHAPE, not on a noun the product is
-   * free to change; this file is .mjs and cannot import the label constant, so
-   * the tolerance lives in the pattern.
-   */
   'card:People': 'share of .{0,24}burn',
   'card:Unallocated spend over the soft cap': 'Unallocated spend over the soft cap',
   'card:Active developers over time': 'Active developers over time',
@@ -94,32 +65,13 @@ async function main() {
       const text = await visibleText(page)
       writeFileSync(`${OUT}/cc-${lane}.txt`, text)
 
-      // 1 · every ALWAYS surface is actually on screen, in the lane it belongs to.
       for (const s of inventory.scopes.cc.surfaces.filter((x) => x.always)) {
         const entry = parityMap.cc[`${s.kind}:${s.title}`]
         if (!entry || !('built' in entry)) continue
         const laneScoped = entry.lanes
         const laneKey = lane === 'usage' ? 'attributed' : 'billed'
-        if (laneScoped && !laneScoped.includes(laneKey)) continue // declared narrower, on purpose
+        if (laneScoped && !laneScoped.includes(laneKey)) continue
 
-        /*
-         * The inventory's title is the PROTOTYPE's wording, and the build
-         * legitimately renders several of these differently — the Projects hero
-         * is titled "Budgets" (vocabulary.ts) and the budget-coverage card is a
-         * note whose claim names the scope ("0% of usage in Practice Delta …").
-         * Matching the prototype string here produced two SURFACE-NOT-VISIBLE
-         * findings against a page that was rendering both correctly: this gate
-         * lying about the page is the same defect it exists to catch, so the
-         * probe is declared per surface rather than guessed from the title.
-         */
-        /*
-         * BUILT_TEXT FIRST. `entry.built.text` is the STATIC gate's probe — a
-         * string it greps in the component SOURCE (`">People</div>"`), which is
-         * markup, not a testid. Reading it as one made this script report two
-         * surfaces missing from a page that was rendering both. Two probes with
-         * two meanings share one field, so the DOM probe is only used when it
-         * actually looks like a testid.
-         */
         const probe = BUILT_TEXT[`${s.kind}:${s.title}`]
         const raw = typeof entry.built === 'object' ? entry.built.text : null
         const testid = raw && /^[a-z0-9-]+$/i.test(raw) ? raw : null
@@ -137,13 +89,11 @@ async function main() {
         }
       }
 
-      // 3 · the rolling band must not claim a still-filling edge.
       if (/ends today|still filling/i.test(text)) {
         findings.push({ lane, rule: 'BAND-CLAIMS-UNSETTLED-EDGE', shot })
       }
     }
 
-    // 2 · hero headline vs the drill's burn — same clamp, same window.
     const heroText = await page
       .locator('[data-testid="cc-band-period"]')
       .first()

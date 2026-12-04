@@ -1,8 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Printed charts fit the paper (#605): a wide chart is redrawn at paper width
- * before the print, its SVG scales through a viewBox, and both are undone after.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { createChartPrintFit, PRINT_CHART_WIDTH_PX } from '../../../app/components/reporting/charts/useChartPrintFit'
 

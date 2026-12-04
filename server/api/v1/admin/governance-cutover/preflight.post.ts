@@ -1,15 +1,9 @@
-/*
- * POST /api/v1/admin/governance-cutover/preflight — compute (or re-verify) the
- * governance cutover preflight: old-verdict snapshot, mixed-enterprise
- * detection, write-both-sides, verify equivalence. Transactional + idempotent
- * (design §8.1). platform-admin ONLY — this decides real money's fate estate-
- * wide, deliberately narrower than a region admin's scope.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { preflightGovernanceCutover, CutoverError } from '../../../../governance/cutover'
+import { clientAddress } from '../../../../utils/client-address'
 
 const STATUS_BY_CODE: Record<CutoverError['code'], number> = {
   'wrong-state': 409,
@@ -21,7 +15,7 @@ const STATUS_BY_CODE: Record<CutoverError['code'], number> = {
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

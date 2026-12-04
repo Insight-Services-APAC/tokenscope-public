@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * The joiner's fair rotation and bounded watermark against real Postgres
- * (docs/design/scaling-to-1000-users.md, Phase 1 item 2; mig 0149).
- *
- *   - ROTATION: the scheduled selection orders least-recently-read first and the
- *     scheduled run stamps what it attempted, so a fleet larger than one tick's
- *     reach is visited in full within ceil(N / per-tick) ticks.
- *   - STAMP: exactly the attempted devices, success or failure; never on a run
- *     that was not asked to stamp.
- *   - CS-EDGE-01: an already-read confirmed device still outranks a flood of
- *     never-read provisional rows.
- *   - WATERMARK BOUND: in-window history gives the same watermark as before; a
- *     device whose last row is older than the reader's lookback gets none.
- *
- * Lanes and the deadline are pinned in tests/unit/azure/joiner-lanes.test.ts.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner, selectJoinableInstances } from '../../../server/workers/azure-monitor-reader'
@@ -28,7 +12,6 @@ const MATE_A = '9a1e0000-0000-4000-8000-00000000a003'
 const MATE_B = '9a1e0000-0000-4000-8000-00000000a004'
 const dev = (n: number) => `9a1e0000-0000-4000-8000-${(0xb000 + n).toString(16).padStart(12, '0')}`
 
-/** Reader that returns nothing and records which devices it was asked for, and with what watermark. */
 class RecordingReader {
   readonly usageCalls: { id: string; since?: Date }[] = []
   readonly signalCalls: { id: string; since?: Date }[] = []
@@ -52,8 +35,6 @@ const asReader = (r: RecordingReader) => r as unknown as TelemetryReader
 
 async function insertDevices(ids: string[], opts: { teammate?: string; provisional?: boolean; readAgo?: string } = {}) {
   for (const [i, id] of ids.entries()) {
-    // Distinct, descending bearer stamps: the pre-0149 order would pick the
-    // same freshest devices every tick.
     await t.client.unsafe(`
       INSERT INTO instance_attestation
         (instance_id, principal_oid, principal_email, teammate_id, tool, ts_start, ts_actual_end,
@@ -99,7 +80,6 @@ beforeEach(async () => {
   `)
 })
 
-/** One scheduled tick as the registry runs it: selection, then a stamping join. */
 async function scheduledTick(limit: number, reader: RecordingReader) {
   const { ids } = await selectJoinableInstances(t.db, { limit })
   return runReadJoiner(t.db, asReader(reader), { sessionIds: ids, stampReadAt: true })
@@ -126,7 +106,7 @@ describe('fair rotation (mig 0149)', () => {
     const reader = new RecordingReader(new Map(), new Map(), 7, new Set([fleet[1]!]))
     const res = await scheduledTick(10, reader)
     expect(res.errors).toBe(1)
-    expect(res.oldestReadAgeMinutes).toBe(90) // read before this tick's own stamp
+    expect(res.oldestReadAgeMinutes).toBe(90)
     const after = await t.client<{ fresh: boolean }[]>`
       SELECT bool_and(joiner_read_at > NOW() - INTERVAL '1 minute') AS fresh FROM instance_attestation`
     expect(after[0]!.fresh).toBe(true)
@@ -155,7 +135,7 @@ describe('fair rotation (mig 0149)', () => {
     await insertDevices([confirmed], { readAgo: '1 minute' })
     await insertDevices(flood, { teammate: MATE_B, provisional: true })
     const sel = await selectJoinableInstances(t.db, { limit: 3 })
-    expect(sel.capHit).toBe(3) // the flood alone exceeds the cap
+    expect(sel.capHit).toBe(3)
     expect(sel.ids[0]).toBe(confirmed)
   })
 
@@ -177,12 +157,11 @@ describe('watermark bound', () => {
   const sig = (ts: string): SignalRecord => ({ signalName: 'tool_count', value: 1, tsEvent: ts, sourceRunId: `run-${ts}` })
 
   it('in-window history gives the same watermark; history older than the lookback gives none', async () => {
-    const recent = dev(60) // last row 1 day ago: inside a 7-day lookback
-    const stale = dev(61) // last row 20 days ago: outside it
+    const recent = dev(60)
+    const stale = dev(61)
     await insertDevices([recent, stale])
     const recentTs = iso(DAY)
     const staleTs = iso(20 * DAY)
-    // Land real rows through the joiner itself.
     await runReadJoiner(
       t.db,
       asReader(
@@ -206,12 +185,9 @@ describe('watermark bound', () => {
     await runReadJoiner(t.db, asReader(bounded), { sessionIds: [recent, stale] })
 
     const since = (calls: { id: string; since?: Date }[], id: string) => calls.find((c) => c.id === id)!.since?.getTime()
-    // In the window: the same watermark either way.
     expect(since(bounded.usageCalls, recent)).toBe(new Date(recentTs).getTime())
     expect(since(bounded.usageCalls, recent)).toBe(since(unbounded.usageCalls, recent))
     expect(since(bounded.signalCalls, recent)).toBe(since(unbounded.signalCalls, recent))
-    // Outside it: the unbounded read found the old row, the bounded one finds none,
-    // and the reader then reads its whole lookback, which is all the old watermark allowed.
     expect(since(unbounded.usageCalls, stale)).toBe(new Date(staleTs).getTime())
     expect(since(bounded.usageCalls, stale)).toBeUndefined()
     expect(since(unbounded.signalCalls, stale)).toBe(new Date(staleTs).getTime())

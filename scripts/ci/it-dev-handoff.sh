@@ -1,44 +1,14 @@
 #!/usr/bin/env bash
-# it-dev-handoff.sh — render the IT network-team handoff report for the
-# dev environment as markdown on stdout. Called by infra.yml after every
-# dev apply (even failed ones — the FIRST apply is EXPECTED to fail at
-# the container-app step, and the report is the go-signal that lets IT
-# unblock the next one). Runnable locally against the real RG by anyone
-# with read access, which is also how it gets tested.
-#
-# Reads LIVE state, never deployment outputs (outputs vanish on a failed
-# apply). Three rules learned the hard way:
-#   1. Never swallow an az failure into "resource not there yet" — a
-#      broken query stalls the IT loop a full round-trip. Failures are
-#      rendered as loud ⚠ QUERY FAILED sections.
-#   2. Never `[0]` an unfiltered list in an IT-governed RG — filter by
-#      the expected resource name.
-#   3. Spell out zone + record NAME for every A record. The ACR data
-#      endpoint (<acr>.<region>.data.azurecr.io) is the classic trap:
-#      it has no zone of its own — it is a multi-label record INSIDE
-#      privatelink.azurecr.io. Mis-filed, docker push fails mid-upload.
-#
-# Inputs (env vars):
-#   AZURE_RESOURCE_GROUP   required — the dev RG
-#   VNET_NAME_EXPECTED     optional — default vnet-tokenscope-example
-#   ACA_ENV_NAME_EXPECTED  optional — default cae-tokenscope-dev-wus3
 set -uo pipefail
 
 RG="${AZURE_RESOURCE_GROUP:?AZURE_RESOURCE_GROUP is required}"
 VNET_EXPECTED="${VNET_NAME_EXPECTED:-vnet-tokenscope-example}"
 ACA_EXPECTED="${ACA_ENV_NAME_EXPECTED:-cae-tokenscope-dev-wus3}"
 
-# az containerapp is extension-delivered; make non-interactive installs
-# deterministic instead of relying on the runner image's defaults.
 az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors 2>/dev/null || true
 
 QUERY_ERRORS=()
 
-# run_az <var-name> <fallback> -- <az args...>
-# Success → stdout into var. Genuine failure → fallback into var AND the
-# error recorded for the ⚠ section — never silent. A *NotFound* error is
-# legitimate absence (e.g. ACA env before the second apply), not a
-# failure: fallback, no error recorded.
 run_az() {
   local __var="$1" __fallback="$2"; shift 2; [ "$1" = "--" ] && shift
   local out errfile err
@@ -47,10 +17,6 @@ run_az() {
     printf -v "$__var" '%s' "$out"
   else
     err=$(head -c 300 "$errfile")
-    # Resource-level NotFound = legitimate absence (e.g. the ACA env
-    # before the second apply). Scope-level NotFound (RG/subscription)
-    # is a GENUINE failure — wrong RG name / wrong subscription would
-    # otherwise render as "not provisioned yet" and stall the IT loop.
     if grep -qiE "ResourceGroupNotFound|SubscriptionNotFound" "$errfile" \
        || ! grep -qiE "NotFound|could not be found|does not exist" "$errfile"; then
       QUERY_ERRORS+=("\`az $1 $2 …\` failed: ${err}")
@@ -69,9 +35,6 @@ ACA_DOMAIN=$(echo "$ACA_ENV" | jq -r '.domain // empty' 2>/dev/null || echo "")
 ACA_IP=$(echo "$ACA_ENV" | jq -r '.ip // empty' 2>/dev/null || echo "")
 PE_COUNT=$(echo "$PE_RECORDS" | jq 'length' 2>/dev/null || echo 0)
 
-# Map a public FQDN to (central privatelink zone, record name). The
-# record name is the FQDN minus the zone's public suffix — multi-label
-# for the ACR data endpoint.
 zone_and_record() {
   local fqdn="$1"
   case "$fqdn" in

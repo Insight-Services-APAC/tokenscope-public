@@ -1,10 +1,4 @@
 <script setup lang="ts">
-/*
- * A budget request (quota_request, spec §5): either a member asking the
- * project's managers for more budget ('quota-request'), or the requester being
- * told the decision ('quota-request-decided'). The inbox only notifies (A10):
- * deciding happens in the project page's Manage drawer (Budget requests), which this links to.
- */
 import { computed } from 'vue'
 import { fmtUsd } from '../../composables/useFormat'
 
@@ -28,7 +22,6 @@ const approvedAmount = computed(() => text('approved_amount_usd'))
 const reason = computed(() => text('reason'))
 const decision = computed(() => text('decision'))
 const note = computed(() => text('note'))
-// The dispatcher stamps routing_scope only when it fell back to the region's admins.
 const toAdmins = computed(() => text('routing_scope') !== null)
 const projectHref = computed(() =>
   projectCode.value ? `/projects/${encodeURIComponent(projectCode.value)}#manage` : null,

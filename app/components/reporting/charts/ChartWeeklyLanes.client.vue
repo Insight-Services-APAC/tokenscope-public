@@ -1,28 +1,4 @@
 <script setup lang="ts">
-/*
- * ChartWeeklyLanes — stacked WEEKLY lane bars (ECharts, SVG), the kit chart
- * behind the usage-view composition hero and the weekly chargeback lane trend
- * (lane-visuals iter-2 I1/I2).
- *
- * Three modes:
- *   - 'dual'  — TWO stacked panels sharing ONE x-axis (I1): absolute-$ bars on
- *     top, the SAME series as a half-height 100%-share band below, so a share
- *     shift can never invert the dollar story (r1-F3).
- *   - 'usd'   — the absolute-$ stack alone (the chargeback '$' rendering).
- *   - 'share' — the 100%-share stack alone (the chargeback 'share %' rendering).
- *
- * PARTIAL current week (r1-F4): its bars render LIGHTER with a dashed outline
- * and the tooltip flags "in progress" — visible, never ranked.
- * REMAINDER disclosure (r2-1): when the folded remainder is hovered, the
- * tooltip itemises its exact per-week composition from `remainderItems`.
- *
- * Colours key off the lane REGISTRY via useChartTheme().colorForKey (identity
- * follows the lane id, never stack position). No in-chart legend: pages carry
- * ONE page-level LaneLegend (V1 item 5); identity = legend + tooltips.
- *
- * Client-only: `.client.vue` + <ClientOnly>, so ECharts never touches `window`
- * during SSR.
- */
 import { computed, ref } from 'vue'
 import { useChartTheme } from './useChartTheme'
 import { useChartPrintFit, type PrintFitChart } from './useChartPrintFit'
@@ -32,20 +8,12 @@ import type { WeeklyLaneSeries } from './weekly-lanes'
 
 const props = withDefaults(
   defineProps<{
-    /** Zero-filled ISO-week axis (Monday keys), ascending. */
     weeks: string[]
-    /** Folded absolute-$ series (kept lanes + remainder last). */
     series: WeeklyLaneSeries[]
-    /** The same series as per-week 100%-shares (percent units). */
     shareSeries?: WeeklyLaneSeries[]
-    /** Panel layout — 'dual' (hero), 'usd' or 'share' (single stack). */
     mode?: 'dual' | 'usd' | 'share'
-    /** The partial current week's Monday — rendered lighter + dashed. */
     inProgressWeek?: string | null
-    /** Per-week remainder composition (weekStart → folded lanes' $) — tooltip
-     *  itemisation for the `other-lanes` series (r2-1 disclosure). */
     remainderItems?: Record<string, Array<{ lane: string; label: string; usd: number }>>
-    /** $ formatter for axis + tooltip. */
     valueFormat?: (v: number) => string
     height?: number
   }>(),
@@ -61,12 +29,6 @@ const props = withDefaults(
 
 const { baseOption, colorForKey, readVar } = useChartTheme()
 
-// ONE fixed left gutter for EVERY grid, no containLabel (iter2 review r1):
-// containLabel sizes each panel's plot origin by its own y-label width, so the
-// $ panel ("$1.2K") and the share panel ("100%") started at different x — the
-// dual panels' bars didn't align vertically. A common explicit `left` pins both
-// plot areas to the same origin; 48px fits the widest compact-USD / percent
-// label at fontSize 10.
 const GRID_LEFT = 56
 
 const fmtUsdV = (v: number) => (props.valueFormat ? props.valueFormat(v) : String(v))
@@ -79,7 +41,6 @@ const hasData = computed(
   () => props.weeks.length > 0 && props.series.some((s) => s.data.some((p) => p.y !== 0)),
 )
 
-/** Bar data for one series on one grid, with the partial week styled lighter + dashed. */
 function barData(s: WeeklyLaneSeries, color: string) {
   const byX = new Map(s.data.map((p) => [p.x, p.y]))
   return props.weeks.map((w) => {
@@ -115,7 +76,6 @@ const option = computed<ECOption>(() => {
   let gridIdx = -1
   if (showUsd) {
     gridIdx++
-    // Dual mode: the $ panel takes the top ~58%; single mode fills the card.
     grids.push(
       showShare && activeMode === 'dual'
         ? { top: 8, right: 16, bottom: '44%', left: GRID_LEFT }
@@ -127,7 +87,6 @@ const option = computed<ECOption>(() => {
       data: props.weeks,
       axisLine: { lineStyle: { color: calm } },
       axisTick: { show: false },
-      // In dual mode the SHARED x-axis labels render once, on the bottom panel.
       axisLabel: showShare && activeMode === 'dual' ? { show: false } : axisLabel,
       splitLine: { show: false },
     })
@@ -197,8 +156,6 @@ const option = computed<ECOption>(() => {
     }
   }
 
-  // Tooltip composed from OUR data by week index (not the hovered grid alone):
-  // one panel hovered → the whole week's $ AND share rows, remainder itemised.
   const shareByKeyWeek = new Map<string, number>()
   for (const s of props.shareSeries ?? []) {
     for (const p of s.data) shareByKeyWeek.set(`${s.key} ${p.x}`, p.y)
@@ -229,7 +186,6 @@ const option = computed<ECOption>(() => {
               `<span>${marker}${escapeHtml(s.name)}</span>` +
               `<b>${escapeHtml(fmtUsdV(y))}${share != null ? ` · ${escapeHtml(fmtShare(share))}` : ''}</b></div>`,
           )
-          // r2-1 disclosure: the remainder itemises its exact composition this week.
           if (s.key === FOLDED_LANE_ID) {
             for (const item of props.remainderItems?.[week] ?? []) {
               rows.push(

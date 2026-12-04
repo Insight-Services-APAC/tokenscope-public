@@ -1,21 +1,3 @@
-/*
- * Local-but-real spike: prove a REAL Claude Code session's token usage
- * flows through the production ingest/attribution path.
- *
- *   attest (insert instance_attestation)
- *     → run real `claude -p` with the plugin emit-config, OTEL pointed at
- *       the reshaped telemetry store, tokenscope.instance_id resource attr
- *     → store normalises Claude's api_request events into UsageRecords
- *     → runReadJoiner (REAL worker) joins on instance_id, prices via
- *       rate_card, writes attribution_record
- *     → assert attribution_record carries the real token counts + cost
- *
- * Only the OTel transport is local (store stands in for Collector→LAW).
- * Identity = a seeded teammate; auth = this box's copied Claude creds for
- * one throwaway turn.
- *
- * Env: DATABASE_URL, NUXT_AZURE_MONITOR_ENDPOINT (the local store).
- */
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, copyFileSync, existsSync } from 'node:fs'
@@ -57,7 +39,6 @@ async function main() {
     if (!row) throw new Error(`seed missing ${TEAMMATE_EMAIL} / ${PROJECT_CODE} — run db:seed`)
 
     const sid = randomUUID()
-    // Attest stand-in: the row the attest endpoint would write.
     await db.execute(sql`
       INSERT INTO instance_attestation
         (instance_id, principal_oid, principal_email, teammate_id, project_code_hash,
@@ -70,7 +51,6 @@ async function main() {
     `)
     console.warn(`[spike] attested session ${sid} for ${TEAMMATE_EMAIL} / ${PROJECT_CODE}`)
 
-    // Isolated HOME with this box's creds copied for one throwaway turn.
     const chome = mkdtempSync(join(tmpdir(), 'spike-claude-'))
     mkdirSync(join(chome, '.claude'), { recursive: true })
     const cred = join(homedir(), '.claude', '.credentials.json')
@@ -79,18 +59,12 @@ async function main() {
     if (existsSync(cfg)) copyFileSync(cfg, join(chome, '.claude.json'))
 
     console.warn('[spike] running real claude -p with emit-config → store…')
-    // cwd outside any repo: a TokenScope-tagged repo's .claude/settings.local.json
-    // sets OTEL_RESOURCE_ATTRIBUTES, and settings env beats process env, so the
-    // turn would be stamped with that repo's real instance instead of this one.
     const res = spawnSync('claude', ['-p', 'Reply with exactly the word: ok', '--output-format', 'text'], {
       cwd: chome,
       env: {
         ...process.env,
-        // A set CLAUDE_CONFIG_DIR would load the caller's real enrolment settings.
         CLAUDE_CONFIG_DIR: join(chome, '.claude'),
         HOME: chome,
-        // The emit bundle's exporter shape (server/auth/emit-provision.ts buildOtelBundle):
-        // logs only, http/protobuf, sent to the store's /v1/logs.
         CLAUDE_CODE_ENABLE_TELEMETRY: '1',
         OTEL_METRICS_EXPORTER: 'none',
         OTEL_LOGS_EXPORTER: 'otlp',
@@ -107,7 +81,6 @@ async function main() {
     console.warn(`[spike] claude stdout: ${(res.stdout || '').trim().slice(0, 80)} (status ${res.status})`)
     if (res.status !== 0) throw new Error(`claude turn failed: ${(res.stderr || '').slice(0, 300)}`)
 
-    // Let the SDK flush metrics/logs on shutdown + store ingest.
     await new Promise((r) => setTimeout(r, 4000))
 
     const reader = new LocalCollectorReader(store)

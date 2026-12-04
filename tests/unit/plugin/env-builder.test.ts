@@ -1,16 +1,3 @@
-/*
- * env-builder — the per-repo OTel tag + settings-merge helpers.
- * Guards that merging never clobbers a developer's pre-existing local settings
- * and that the repo resource-attr string carries the instance id + code_hash.
- *
- * (The global device env block — buildDeviceEnvBlock — was removed in the
- * OAuth/MCP cutover; device emit is now provisioned by provision_emit →
- * /setup/redeem, not by this module.)
- *
- * Also the helper command (S1/S8 of #408, #410): buildHelperCommand is the one
- * producer of `otelHeadersHelper`, and reconcileHelperCommand is the migration
- * of a value already on disk, rebuilt from its record and never string-replaced.
- */
 import { describe, it, expect } from 'vitest'
 import {
   buildRepoResourceAttrs,
@@ -22,7 +9,6 @@ import {
   sharedHomeEquivalent,
 } from '../../../plugin/scripts/env-builder.mjs'
 
-// Windows (#430): skipped on win32 because this file builds from POSIX fixture paths (the win32 command shape is tested here with platform: 'win32' on every OS).
 const POSIX_ONLY = process.platform === 'win32'
 
 const LINUX = { record: { tool: 'claude-code', platform: 'linux' }, scriptsDir: '/plugin/scripts' }
@@ -45,8 +31,8 @@ describe.skipIf(POSIX_ONLY)('mergeClaudeSettings', () => {
     })
     expect(merged.permissions).toEqual({ allow: ['Bash(node:*)'] })
     expect(merged.otelHeadersHelper).toBe(LINUX_CMD)
-    expect(merged.env.FOO).toBe('bar') // pre-existing env preserved
-    expect(merged.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1') // new merged in
+    expect(merged.env.FOO).toBe('bar')
+    expect(merged.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1')
   })
 
   it('handles a missing / non-object existing settings', () => {
@@ -58,8 +44,8 @@ describe.skipIf(POSIX_ONLY)('mergeClaudeSettings', () => {
   it('replaces the env block wholesale when replaceEnv is set (repo-pin self-heal)', () => {
     const existing = { permissions: { allow: ['x'] }, env: { STALE: 'gone', FOO: 'old' } }
     const merged = mergeClaudeSettings(existing, LINUX, { FOO: 'new' }, { replaceEnv: true })
-    expect(merged.env).toEqual({ FOO: 'new' }) // STALE dropped, not key-merged
-    expect(merged.permissions).toEqual({ allow: ['x'] }) // non-env keys preserved
+    expect(merged.env).toEqual({ FOO: 'new' })
+    expect(merged.permissions).toEqual({ allow: ['x'] })
   })
 
   it('refuses a bare path (the old signature) instead of writing an unbuilt command', () => {
@@ -100,7 +86,6 @@ describe.skipIf(POSIX_ONLY)('buildHelperCommand', () => {
     ).toBe(
       `"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ` +
         '"C:\\Users\\Jo Do\\plugins\\scripts\\otel-headers-helper.ps1" --tool claude-code ' +
-        // The trailing backslash is doubled so it cannot escape the closing quote.
         '--state-dir "C:\\Users\\Jo Do\\.tokenscope\\\\"',
     )
   })
@@ -127,11 +112,6 @@ describe.skipIf(POSIX_ONLY)('buildHelperCommand', () => {
   })
 })
 
-/*
- * cmd.exe runs the persisted value and searches the CURRENT DIRECTORY (the
- * repository) before PATH, and a repository can set PATH: a bare interpreter
- * name lets a repo pick the program that receives the refresh token.
- */
 describe.skipIf(POSIX_ONLY)('the persisted Windows command never starts with a bare interpreter', () => {
   const rec = { tool: 'claude-code', platform: 'win32' } as const
 
@@ -171,7 +151,6 @@ describe.skipIf(POSIX_ONLY)('the persisted Windows command never starts with a b
     const legacy = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${dir}\\otel-headers-helper.ps1" --tool claude-code`
     const healed = reconcileHelperCommand(legacy, { scriptsDir: dir, platform: 'win32', exists: () => true })
     expect(healed).toBe(`"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${dir}\\otel-headers-helper.ps1" --tool claude-code`)
-    // ...and the healed value is stable.
     expect(reconcileHelperCommand(healed, { scriptsDir: dir, platform: 'win32', exists: () => true })).toBe(healed)
   })
 })
@@ -196,11 +175,6 @@ describe.skipIf(POSIX_ONLY)('parseHelperCommand — reads back only what we coul
   })
 })
 
-/*
- * S8 migration fixtures. `exists` is injected so each case states the disk it
- * assumes. Every one of these failed on 8f5d8293, where the self-heal replaced
- * the value with the bare active path (or did not exist as a function).
- */
 describe.skipIf(POSIX_ONLY)('reconcileHelperCommand — migrating a value already on disk', () => {
   const v = (ver: string) => `/h/.claude/plugins/cache/tokenscope/tokenscope/${ver}/scripts`
   const ACTIVE = v('1.1.0')
@@ -264,7 +238,6 @@ describe.skipIf(POSIX_ONLY)('reconcileHelperCommand — migrating a value alread
       asked.push(sd)
       return { tool: 'claude-code', platform: 'darwin', stateDir: '/s' }
     }
-    // The record's platform is NOT used: the running platform decides the helper.
     expect(heal(`${v('1.0.0')}/otel-headers-helper.sh --state-dir /s`, { recordFor })).toBe(
       `"${ACTIVE}/otel-headers-helper.sh" --tool claude-code --state-dir /s`,
     )
@@ -281,9 +254,6 @@ describe.skipIf(POSIX_ONLY)('reconcileHelperCommand — migrating a value alread
     expect(heal(once)).toBe(once)
   })
 
-  // #455: setup from a directory marketplace (a local checkout) wrote the
-  // checkout's path, which the self-heal did not recognise, so it stayed after
-  // the marketplace went back to GitHub.
   it('a checkout path from a directory-marketplace setup → moved to the versioned active install', () => {
     expect(heal('"/home/u/src/TokenScope/plugin/scripts/otel-headers-helper.sh" --tool claude-code')).toBe(
       `"${ACTIVE}/otel-headers-helper.sh" --tool claude-code`,
@@ -301,13 +271,10 @@ describe.skipIf(POSIX_ONLY)('reconcileHelperCommand — migrating a value alread
   })
 })
 
-// #447: one ~/.claude shared by a host (/home/u) and a container (/home/claude).
 describe.skipIf(POSIX_ONLY)('shared ~/.claude: the self-heal never ping-pongs between sides', () => {
   const HOST = '/home/u/.claude/plugins/cache/tokenscope/tokenscope/0.1.51/scripts'
   const CONT = '/home/claude/.claude/plugins/cache/tokenscope/tokenscope/0.1.51/scripts'
-  // Seen from inside the container: only its own spelling exists.
   const inContainer = (p: string) => p.startsWith('/home/claude/')
-  // The host has run a session recently (recorded in tokenscope-sides.json).
   const otherSides = ['/home/u/.claude']
 
   it('recognises the host spelling as the same install', () => {
@@ -335,7 +302,6 @@ describe.skipIf(POSIX_ONLY)('shared ~/.claude: the self-heal never ping-pongs be
   it('still repairs a path that is gone on every side', () => {
     const gone = '"/home/old/.claude/plugins/cache/tokenscope/tokenscope/0.1.40/scripts/otel-headers-helper.sh" --tool claude-code'
     const onlyActive = (p: string) => p.startsWith(CONT)
-    // Not a shared home: the same suffix (0.1.40) does not exist here either.
     expect(reconcileHelperCommand(gone, { scriptsDir: CONT, platform: 'linux', exists: onlyActive })).toBe(
       `"${CONT}/otel-headers-helper.sh" --tool claude-code`,
     )

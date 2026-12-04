@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * PlacementWhy: the row expand on /admin/placement-check. The decisive step,
- * the manager chain from the person upward with owner / leader / ambiguous
- * owners marked, and how the walk ended. Explains the DERIVED home only.
- */
 import { computed } from 'vue'
 import type { PlacementCheckRow } from '#shared/placement/placement-check'
 import UiBadge from '../ui/Badge.vue'

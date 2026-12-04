@@ -15,6 +15,9 @@
 - [Data Model](Data-Model.md)
 - [Reporting](Reporting.md)
 - [API Reference](API-Reference.md)
+- [Project Cost Feed](Project-Cost-Feed.md): pull AI cost per project into another system
+- [Agent Run Cost](Agent-Run-Cost.md): what agents cost to run, per project
+- [Agent run cost: linking agents](Agent-Run-Cost-Admin.md): put agents on projects
 - [Background Workers](Background-Workers.md)
 - [Claude Code Client](Claude-Code-Client.md)
 - [Copilot CLI Client](Copilot-CLI-Client.md)

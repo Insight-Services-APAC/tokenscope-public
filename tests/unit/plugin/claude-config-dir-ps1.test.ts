@@ -1,10 +1,3 @@
-/**
- * #449 (Windows without Node): claude-redeem.ps1 and status.ps1 resolve the
- * install's config folder and state folder like claude-config-dir.mjs and
- * plugin-runtime.mjs claudeStateDir. Runs claude-config-dir.ps1 under pwsh with
- * a temp profile ($HOME; off Windows), so it skips on win32, where the profile
- * cannot be redirected.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'

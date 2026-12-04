@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * /bearer captures the CLIENT-ASSERTED version headers (mig 0092).
- *
- * The motivating incident: a live device eight days behind on attribution, and
- * "does that user need to update?" was unanswerable because nothing recorded the
- * plugin or CLI version per device. The capture rides the mint that already
- * stamps last_bearer_at.
- *
- * What these tests pin, in order of how badly getting it wrong would hurt:
- *   1. the columns are written on a successful, OWNED mint;
- *   2. an unauthenticated or NON-OWNING caller cannot write a version claim onto
- *      someone else's instance row (the version is untrusted, but it must not be
- *      untrusted AND cross-tenant);
- *   3. a mint that reports NOTHING does not erase a previous reading — "was on
- *      0.1.27, stopped reporting" and "never reported" are different diagnoses;
- *   4. junk is stored as NULL rather than as a mangled value;
- *   5. reporting nothing never breaks the mint (the mint is the load-bearing part).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -110,9 +92,6 @@ async function versions(instanceId: string): Promise<VersionRow> {
 
 describe('/bearer — bearer expiry header (#409)', () => {
   it('states the minted bearer’s expiry in X-TokenScope-Bearer-Expires-At so the helper can cache it', async () => {
-    // The body is printed verbatim as Claude Code's header JSON, so the expiry
-    // rides a response header. The helper stores it beside the cached bearer
-    // for diagnostics; the fallback itself never gates on it.
     const instanceId = await enrolInstance(ownerId)
     const access = await emitAccessTokenFor(ownerId)
     const ev = bearerEvent(instanceId, access)
@@ -121,7 +100,7 @@ describe('/bearer — bearer expiry header (#409)', () => {
     expect(body.Authorization).toMatch(/^Bearer /)
     const exp = Number(ev.node.res._headers['x-tokenscope-bearer-expires-at'])
     expect(Number.isInteger(exp)).toBe(true)
-    expect(exp).toBeGreaterThan(before) // mock OBO mints for 3600 s
+    expect(exp).toBeGreaterThan(before)
   })
 })
 
@@ -149,14 +128,10 @@ describe('/bearer — client version capture (mig 0092)', () => {
     expect(v.client_plugin_version).toBeNull()
     expect(v.client_cli_version).toBeNull()
     expect(v.client_version_at).toBeNull()
-    // …but the mint still happened and the heartbeat still moved.
     expect(v.last_bearer_at).not.toBeNull()
   })
 
   it('does NOT erase a previous reading when a later mint reports nothing', async () => {
-    // The two states must stay distinguishable: "was on 0.1.27, stopped
-    // reporting" (a downgrade) vs "never reported". Nulling on every silent mint
-    // collapses them, and client_version_at is what tells them apart.
     const instanceId = await enrolInstance(ownerId)
     const access = await emitAccessTokenFor(ownerId)
     await bearerHandler(
@@ -166,13 +141,11 @@ describe('/bearer — client version capture (mig 0092)', () => {
     await bearerHandler(bearerEvent(instanceId, access) as never)
     const after = await versions(instanceId)
     expect(after.client_plugin_version).toBe('0.1.27')
-    expect(after.client_version_at).toBe(before.client_version_at) // stamp did NOT move
-    expect(after.last_bearer_at).not.toBe(before.last_bearer_at) // heartbeat DID
+    expect(after.client_version_at).toBe(before.client_version_at)
+    expect(after.last_bearer_at).not.toBe(before.last_bearer_at)
   })
 
   it('preserves the other field when only one is reported', async () => {
-    // A Copilot CLI client, or a launch where the CLI version is not discoverable,
-    // reports one field. Blanking the other would lose a good reading.
     const instanceId = await enrolInstance(ownerId)
     const access = await emitAccessTokenFor(ownerId)
     await bearerHandler(
@@ -200,7 +173,7 @@ describe('/bearer — client version capture (mig 0092)', () => {
     )
     const v = await versions(instanceId)
     expect(v.client_plugin_version).toBeNull()
-    expect(v.client_cli_version).toBe('2.1.212') // the good field survived independently
+    expect(v.client_cli_version).toBe('2.1.212')
   })
 
   it('an over-long value is rejected, not truncated', async () => {
@@ -213,11 +186,6 @@ describe('/bearer — client version capture (mig 0092)', () => {
   })
 
   it('a NON-OWNING caller cannot write a version claim onto someone else\'s instance (404, byte-identical to an unknown instance)', async () => {
-    // The claim is untrusted; it must not also be cross-tenant. The write sits
-    // after the ownership check for exactly this reason. S5 (de1c74d)
-    // deliberately collapsed that ownership check's 403 into the same 404 an
-    // unknown instance gets — assert the parity explicitly, since that IS
-    // the control (a body difference would re-open the oracle).
     const instanceId = await enrolInstance(ownerId)
     const strangerAccess = await emitAccessTokenFor(strangerId)
     const notOwned = (await bearerHandler(
@@ -244,8 +212,6 @@ describe('/bearer — client version capture (mig 0092)', () => {
   })
 
   it('"which versions are in the fleet" is answerable in one grouped query', async () => {
-    // The reason these are real columns rather than keys inside `notes` jsonb.
-    // Asserted as a query that runs, not as a claim in a comment.
     const a = await enrolInstance(ownerId)
     const b = await enrolInstance(ownerId)
     const access = await emitAccessTokenFor(ownerId)
@@ -257,8 +223,6 @@ describe('/bearer — client version capture (mig 0092)', () => {
        GROUP BY client_plugin_version`
     const onVersion = rows.find((r) => r.v === '0.1.27')
     expect(Number(onVersion?.n ?? 0)).toBeGreaterThanOrEqual(2)
-    // The NULL bucket — devices that have never reported — is the population an
-    // operator actually chases during a rollout, so it must be visible here.
     expect(rows.some((r) => r.v === null)).toBe(true)
   })
 })
@@ -285,7 +249,6 @@ describe('/bearer — client platform + surface capture (mig 0150, #412)', () =>
     const v = await platformRow(instanceId)
     expect(v.client_platform).toBe('win32-x64')
     expect(v.client_surface).toBe('sdk-cli')
-    // A device reporting a platform but no version is still a reporting device.
     expect(v.client_version_at).not.toBeNull()
   })
 

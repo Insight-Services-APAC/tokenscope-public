@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * Org setup step 3: tick the managers who should own a new Business Unit, one tab per
- * region. Existing owners are shown locked; changing them is done on the region page.
- * Ticks are a draft until "Save Business Units" (docs/design/org-setup/00-spec.md, Screens 3).
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import type { OrgSetupDraft } from '../../composables/useOrgSetupDraft'
@@ -37,7 +32,6 @@ watch(
 const regionName = computed(() => new Map(props.regions.map((r) => [r.id, r.name])))
 const region = computed(() => props.regions.find((r) => r.id === tab.value) ?? null)
 const rows = computed(() => (tab.value ? unitRows(props.nodes, tab.value, props.draft.leaderChoices) : []))
-/** Ticked on THIS tab: a draft for another region is that region's, whatever tab shows the person. */
 const ticked = (oid: string) => props.draft.draftUnits[oid]?.regionId === tab.value
 
 function parentText(n: OrgTreeNode): string {

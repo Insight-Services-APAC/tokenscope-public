@@ -1,22 +1,4 @@
 #!/usr/bin/env bash
-# compose-env-names.sh — single source of truth for environment → Azure
-# resource names, shared by .github/workflows/infra.yml and deploy.yml.
-# (Third sibling: main.bicep's regionShortMap, keyed by LOCATION there;
-# keep the three in sync when adding an environment or region.)
-#
-# Inputs (env vars):
-#   ENVIRONMENT   required — sandbox | dev | staging | production
-#   RG_OVERRIDE   optional — overrides the resource-group name.
-#                 HONORED FOR dev ONLY: dev's RG is IT-named (GBS
-#                 standard) and may be renamed by IT; every other env
-#                 derives its RG from our own convention, and silently
-#                 retargeting those (e.g. via a repo-level var that the
-#                 GH vars fallback chain leaks into all environments)
-#                 has deployed full stacks into the wrong RG before it
-#                 was guarded. Non-dev: warn + ignore.
-#
-# Output: KEY=VALUE lines appended to $GITHUB_ENV (or stdout when run
-# locally without it), so workflow steps after this see the names.
 set -euo pipefail
 
 case "${ENVIRONMENT:-}" in
@@ -26,7 +8,10 @@ case "${ENVIRONMENT:-}" in
 esac
 
 if [ "$ENVIRONMENT" = "dev" ]; then
-  # IT-named RG (confirmed live in your-subscription, 2026-06-11).
+  if [ -n "${RG_OVERRIDE:-}" ] && ! [[ "$RG_OVERRIDE" =~ ^[A-Za-z0-9_().-]{0,89}[A-Za-z0-9_()-]$ ]]; then
+    echo "::error::AZURE_RESOURCE_GROUP var is not a valid resource group name (1-90 letters, digits, '_', '(', ')', '-', '.'; it cannot end with '.')."
+    exit 1
+  fi
   AZURE_RESOURCE_GROUP="${RG_OVERRIDE:-rg-tokenscope-example}"
 else
   if [ -n "${RG_OVERRIDE:-}" ]; then
@@ -40,8 +25,6 @@ OUT="${GITHUB_ENV:-/dev/stdout}"
   echo "ENVIRONMENT=${ENVIRONMENT}"
   echo "REGION_SHORT=${REGION_SHORT}"
   echo "AZURE_RESOURCE_GROUP=${AZURE_RESOURCE_GROUP}"
-  # Child resources keep OUR naming scheme in every env (only the RG
-  # follows the IT/GBS standard) — see main.bicep §Naming Convention.
   echo "CONTAINER_APP_NAME=ca-tokenscope-${ENVIRONMENT}-${REGION_SHORT}"
   echo "ACR_NAME=crtokenscope${ENVIRONMENT}${REGION_SHORT}"
   echo "IMAGE_NAME=tokenscope"

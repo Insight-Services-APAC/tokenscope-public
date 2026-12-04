@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * An impossible calendar day (2026-02-31) passes a YYYY-MM-DD shape regex and
- * then fails the Postgres `::date` cast, which surfaces as a 500. Each route
- * below must refuse it as a 400 BEFORE it reaches the database: the DB layer is
- * stubbed to throw, so a request that gets that far fails the assertion.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
@@ -20,6 +14,8 @@ const { default: backfillPost } = await import('../../../server/api/v1/admin/rec
 const { default: ratePlansPost } = await import(
   '../../../server/api/v1/admin/reconciliation/enterprises/[id]/copilot-rate-plans.post'
 )
+const { default: statementGet } = await import('../../../server/api/v1/me/projects/[code]/statement/index.get')
+const { default: statementExport } = await import('../../../server/api/v1/me/projects/[code]/statement/export.get')
 const { default: wireShapePost } = await import('../../../server/api/v1/admin/diagnostics/provider-wire-shape.post')
 
 const ADMIN: Session = {
@@ -101,5 +97,15 @@ describe('impossible calendar days are a 400, not a 500', () => {
     expect(await statusOf(recordsGet as Handler, ev({ method: 'GET', url: '/x?periodFrom=2026-02-28' }))).toBe(
       'reached the database',
     )
+  })
+
+  it('GET /me/projects/[code]/statement and its export with an impossible, reversed or unsettled range', async () => {
+    const params = { code: 'ATLAS' }
+    for (const handler of [statementGet, statementExport]) {
+      for (const q of ['from=2026-02-31&to=2026-03-05', 'from=2026-03-01&to=2026-09-31', 'from=2026-03-02&to=2026-03-01', 'from=2026-10-15&to=2026-10-15', 'from=2026-03-01']) {
+        expect(await statusOf(handler as Handler, ev({ method: 'GET', url: `/x?${q}`, params })), q).toBe(400)
+      }
+      expect(await statusOf(handler as Handler, ev({ method: 'GET', url: '/x?from=2026-10-01&to=2026-10-15', params }))).toBe('reached the database')
+    }
   })
 })

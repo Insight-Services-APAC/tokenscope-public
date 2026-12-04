@@ -1,7 +1,3 @@
-/*
- * Project budgets list (#632): one line per project with the budget in force,
- * earlier lines folded, nothing raw from the database on screen.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'

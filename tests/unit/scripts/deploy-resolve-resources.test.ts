@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * The example deploy workflow's "Resolve resources" step picks the Container
- * App to roll, the registry to build into and the image to roll back to. It
- * used to take the first registry the resource group listed: a group still
- * holding an earlier run's registry rolled the app to an image in that one,
- * which its private network could not reach, and the rollback then tried a
- * `latest` that did not exist yet (#516).
- *
- * Runs the step's own script, cut from the workflow file, with `az` stubbed
- * on PATH. The stub answers from STUB_* variables; STUB_READY_IMAGE is the
- * image of the app's latest ready revision, the rollback target.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -23,7 +11,6 @@ const exec = promisify(execFile)
 const ROOT = resolve(__dirname, '../../..')
 const WORKFLOW = join(ROOT, 'examples/github-actions/tokenscope-deploy.yml')
 
-/** The `run: |` block of the named step, de-indented. */
 function stepScript(src: string, name: string): string {
   const lines = src.split('\n')
   const at = lines.findIndex((l) => l.trim() === `- name: ${name}`)
@@ -138,8 +125,6 @@ describe('example deploy workflow: Resolve resources', () => {
   })
 
   it('rolls back to the last revision that came up, not the image the app was last given', async () => {
-    // An earlier deploy failed and its rollback failed too: the app's template
-    // names the broken build, its latest ready revision still runs the good one.
     const r = await resolveStep({
       STUB_APPS: 'ca-v',
       STUB_SERVER: 'crv.azurecr.io',

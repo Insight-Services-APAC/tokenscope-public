@@ -1,20 +1,4 @@
 <script setup lang="ts">
-/*
- * AddTeammateDialog — directory-based teammate provisioning for Admin → Users.
- *
- * Flow: debounced search of the Entra directory
- *   (GET /api/v1/admin/directory/search?q=) → pick a person → place them
- *   (org unit + role) → POST /api/v1/admin/teammates. Directory hits already a
- *   teammate are shown disabled with the region they already live in.
- *
- * Region admins may only grant region-scoped roles
- * (developer/manager/admin/finance); the org-wide grant (
- * platform-admin) are hidden unless the caller is themselves org-wide.
- *
- * Accessibility mirrors TagSessionDialog: role="dialog" + aria-modal +
- * aria-labelledby, Escape closes, first field focused on open, focus trap,
- * error as aria-live alert.
- */
 import { ref, onBeforeUnmount, computed, type Ref } from 'vue'
 import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
@@ -30,25 +14,17 @@ interface DirectoryHit {
   display_name: string | null
   department: string | null
   job_title: string | null
-  // J4: Entra employeeOrgData — placement SUGGESTION (shown next to the
-  // org-unit picker), never auto-applied.
   cost_center: string | null
   division: string | null
   already_member: boolean
+  returning?: boolean
   existing_region_code: string | null
-  /** Teammate exists but bound to this person's OTHER Entra identity (#121). */
   teammate_via_other_identity?: boolean
 }
 
 const props = defineProps<{
   regionId: string
   orgUnits: { id: string; display_name: string }[]
-  /*
-   * The caller's org-units read failed. An empty picker over a failed read is
-   * the false empty D2 forbids (admin-nav-responsiveness.md): the submit is
-   * gated on a unit, so without this the dialog is simply unusable and silent
-   * about why.
-   */
   orgUnitsError?: unknown
   open: boolean
   callerRole: string
@@ -71,7 +47,6 @@ const dialogEl = ref<HTMLElement | null>(null)
 const titleId = 'add-teammate-title'
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
-// Region admins can only grant region-scoped roles; org-wide grants are gated.
 const callerIsOrgWide = computed(
   () => props.callerRole === 'platform-admin',
 )
@@ -81,7 +56,6 @@ const grantableRoles = computed<Role[]>(() =>
     : SELECTABLE_ROLES.filter((r) => r !== 'platform-admin'),
 )
 
-// Shared dialog a11y; onOpen resets the search/placement form on each open.
 useModalA11y({
   isOpen: () => props.open,
   dialogEl,
@@ -96,7 +70,6 @@ useModalA11y({
     error.value = null
   },
 })
-// The debounced-search timer is owned by this component, not the a11y contract.
 onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
 })
@@ -126,11 +99,12 @@ async function runSearch() {
   }
 }
 
+function inUse(hit: DirectoryHit): boolean {
+  return (hit.already_member && !hit.returning) || hit.teammate_via_other_identity === true
+}
+
 function pick(hit: DirectoryHit) {
-  // teammate_via_other_identity: the person's teammate row exists under their
-  // OTHER Entra oid (#121) — provisioning this identity would 409; the row is
-  // managed from the Users table like any existing teammate.
-  if (hit.already_member || hit.teammate_via_other_identity) return
+  if (inUse(hit)) return
   selected.value = hit
   error.value = null
 }
@@ -195,7 +169,6 @@ function errText(e: unknown, fallback: string): string {
       </div>
 
       <div class="px-6 py-4">
-        <!-- Step 1: directory search -->
         <template v-if="!selected">
           <label for="at-search" class="text-[12px] font-semibold text-carbon">Search the directory</label>
           <input
@@ -217,28 +190,31 @@ function errText(e: unknown, fallback: string): string {
               v-for="hit in results"
               :key="hit.oid"
               class="flex items-center gap-3 px-3 py-2"
-              :class="hit.already_member || hit.teammate_via_other_identity ? 'opacity-60' : ''"
+              :class="inUse(hit) ? 'opacity-60' : ''"
             >
               <div class="min-w-0 flex-1">
                 <div class="text-sm text-carbon truncate">{{ hit.display_name ?? hit.email }}</div>
                 <div class="text-[11px] text-carbon-3 truncate">
                   {{ hit.email }}<span v-if="hit.department"> · {{ hit.department }}</span>
                 </div>
-                <div v-if="hit.already_member" class="text-[11px] text-brand-hunger mt-0.5">
+                <div v-if="hit.returning" class="text-[11px] text-carbon-3 mt-0.5" :data-testid="`at-returning-${hit.oid}`">
+                  Left earlier. Adding them restores their earlier record in {{ hit.existing_region_code ?? 'another region' }}, with its Business Unit and role; change those from the Teammates table
+                </div>
+                <div v-else-if="hit.already_member" class="text-[11px] text-brand-hunger mt-0.5">
                   Already in {{ hit.existing_region_code ?? 'another region' }}
                 </div>
                 <div v-else-if="hit.teammate_via_other_identity" class="text-[11px] text-brand-hunger mt-0.5">
-                  Already a teammate via their other Entra identity — manage them from the Users table
+                  Already a teammate via their other Entra identity — manage them from the Teammates table
                 </div>
               </div>
               <UiButton
                 kind="primary"
                 size="sm"
-                :disabled="hit.already_member || hit.teammate_via_other_identity"
+                :disabled="inUse(hit)"
                 :data-testid="`at-result-${hit.oid}`"
                 @click="pick(hit)"
               >
-                {{ hit.already_member || hit.teammate_via_other_identity ? 'In use' : 'Select' }}
+                {{ inUse(hit) ? 'In use' : 'Select' }}
               </UiButton>
             </li>
           </ul>
@@ -248,7 +224,6 @@ function errText(e: unknown, fallback: string): string {
           <p v-else-if="searching" class="text-[12px] text-carbon-3 mt-2">Searching…</p>
         </template>
 
-        <!-- Step 2: placement -->
         <template v-else>
           <div class="flex items-start justify-between gap-3 mb-4 p-3 rounded-md bg-brand-harmony-sheer/40 border border-brand-harmony/20">
             <div class="min-w-0">

@@ -1,35 +1,4 @@
 // @vitest-environment node
-/*
- * `is_active` on the OAUTH surfaces (audit round 2, finding #1 — second half).
- *
- * THE DEFECT: the sprint added the deactivation gate to the COOKIE-session path
- * (isRevoked, server/utils/auth.ts) and stopped there. Neither
- * server/auth/oauth-bearer.ts nor server/auth/oauth.ts mentioned is_active at
- * all — `grep -c is_active` returned 0 for both. requireOAuthBearer joined
- * `teammate` but selected only `revoked_at`, and compared it as
- * `teammateRevokedMs > issuedMs`.
- *
- * WHY THAT COMPARISON CAN NEVER FIRE FOR A CLEANED ACCOUNT: the
- * privileged-identity-cleanup worker's ONLY identity mutation is
- * `UPDATE teammate SET is_active = FALSE`
- * (server/workers/privileged-identity-cleanup.ts:245) — it never sets
- * revoked_at. So a "cleaned" teammate kept:
- *   - a valid unexpired access token across every requireOAuthBearer consumer
- *     (the four /instances/{id}/* emit routes AND the MCP endpoint, which is the
- *     gate on the surface that actually carries telemetry);
- *   - a refresh token that re-minted a fresh 30-day access token every cycle,
- *     indefinitely;
- *   - any outstanding authorization code — invisible to the worker, which only
- *     inspects existing oauth_token rows (its has_live_token gate), so this was
- *     the path by which a retired account could re-arm itself entirely.
- *
- * The two axes stay deliberately different shapes, and both are asserted here:
- *   - revoked_at is a SESSION ANCHOR — overloaded (ADR-0005 §E2), so it only
- *     invalidates credentials minted BEFORE it. Unchanged by this file.
- *   - is_active=false is DEACTIVATION — durable, no timestamp comparison.
- *
- * Every case carries an ACTIVE control so a blanket refusal cannot pass.
- */
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -54,11 +23,9 @@ let t: TestDb
 let regionId: string
 let ouId: string
 
-/** The account the cleanup worker retires. Active at seed; each test sets state. */
 let subjectId: string
 const SUBJECT_EMAIL = 'svc-admin@example.com'
 
-/** An ordinary teammate that stays ACTIVE throughout — the control. */
 let controlId: string
 const CONTROL_EMAIL = 'ordinary.dev@example.com'
 
@@ -113,12 +80,9 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // Both fully active between cases — no test may inherit another's state.
   await t.client`UPDATE teammate SET is_active = TRUE, revoked_at = NULL
                   WHERE id IN (${subjectId}::uuid, ${controlId}::uuid)`
 })
-
-// ── harness (the oauth-flow.test.ts shape) ───────────────────────────────────
 
 type AnyHandler = (e: unknown) => Promise<unknown>
 
@@ -130,8 +94,6 @@ const sessionFor = (id: string, email: string): Session =>
     role: 'developer',
     regionId,
     orgPath: 'do.svc',
-    // Minted now, as a real sign-in would be: the exchange judges a code by the
-    // approving session's mint time (#431), and a session with none fails closed.
     issuedAt: new Date().toISOString(),
   }) as Session
 
@@ -214,7 +176,6 @@ async function registerClient(): Promise<{ client_id: string; client_secret: str
 const deactivate = (id: string) => t.client`UPDATE teammate SET is_active = FALSE WHERE id = ${id}::uuid`
 const reactivate = (id: string) => t.client`UPDATE teammate SET is_active = TRUE WHERE id = ${id}::uuid`
 
-/** Mint an emit access+refresh pair the legit way (emit is not interactively grantable). */
 async function mintEmit(teammateId: string) {
   const cred = await issueEmitCredential(t.db as never, teammateId)
   const refreshed = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
@@ -225,7 +186,6 @@ async function mintEmit(teammateId: string) {
   }
 }
 
-/** Drive the consent POST to obtain a real authorization code for `session`. */
 async function authorizeForCode(clientId: string, challenge: string, session: Session): Promise<string> {
   const e = ev({
     body: {
@@ -249,8 +209,6 @@ async function authorizeForCode(clientId: string, challenge: string, session: Se
   return code!
 }
 
-// ── 1. Bearer validation ─────────────────────────────────────────────────────
-
 describe('bearer: a deactivated teammate loses an already-issued access token', () => {
   it('CONTROL: an ACTIVE teammate’s bearer is accepted', async () => {
     const { accessToken } = await mintEmit(controlId)
@@ -260,15 +218,14 @@ describe('bearer: a deactivated teammate loses an already-issued access token', 
 
   it('an existing, unexpired bearer is REFUSED once is_active=FALSE (revoked_at untouched)', async () => {
     const { accessToken } = await mintEmit(subjectId)
-    // It genuinely works first — this is a live credential, not a dud.
     expect(
       (await requireOAuthBearer(bearerEv(accessToken) as never, 'tokenscope.emit', t.db as never)).teammateId,
     ).toBe(subjectId)
 
-    await deactivate(subjectId) // EXACTLY the cleanup worker's mutation
+    await deactivate(subjectId)
     const [row] = await t.client<{ revoked_at: string | null }[]>`
       SELECT revoked_at::text AS revoked_at FROM teammate WHERE id = ${subjectId}::uuid`
-    expect(row!.revoked_at).toBeNull() // the worker really does not set it
+    expect(row!.revoked_at).toBeNull()
 
     await expect(
       requireOAuthBearer(bearerEv(accessToken) as never, 'tokenscope.emit', t.db as never),
@@ -276,9 +233,6 @@ describe('bearer: a deactivated teammate loses an already-issued access token', 
   })
 
   it('the MCP lane is gated too (requireOAuthBearer with no scope and no instance binding)', async () => {
-    // server/api/v1/mcp/[...].ts:132 calls requireOAuthBearer(event) with NO
-    // scope arg and NO requiredInstanceId — the one deliberate opt-out of the
-    // per-device check. It must still refuse a deactivated teammate.
     const { accessToken } = await mintEmit(subjectId)
     expect((await requireOAuthBearer(bearerEv(accessToken) as never, undefined, t.db as never)).teammateId).toBe(
       subjectId,
@@ -303,19 +257,14 @@ describe('bearer: a deactivated teammate loses an already-issued access token', 
   })
 
   it('revoked_at keeps its EXISTING semantics: it invalidates only credentials minted BEFORE it', async () => {
-    // Guards against "fixed is_active by making revoked_at absolute". A benign
-    // role/region change bumps revoked_at (ADR-0005 §E2) and must NOT kill a
-    // credential minted after the bump.
     await t.client`UPDATE teammate SET revoked_at = now() WHERE id = ${subjectId}::uuid`
     await new Promise((r) => setTimeout(r, 5))
-    const { accessToken } = await mintEmit(subjectId) // minted AFTER the bump
+    const { accessToken } = await mintEmit(subjectId)
     expect(
       (await requireOAuthBearer(bearerEv(accessToken) as never, 'tokenscope.emit', t.db as never)).teammateId,
     ).toBe(subjectId)
   })
 })
-
-// ── 2. Refresh ───────────────────────────────────────────────────────────────
 
 describe('refresh: a deactivated teammate cannot mint a fresh access token', () => {
   it('CONTROL: an ACTIVE teammate refreshes normally, through the real /oauth/token route', async () => {
@@ -358,8 +307,6 @@ describe('refresh: a deactivated teammate cannot mint a fresh access token', () 
   })
 
   it('the refresh token is not BURNED by the refusal — it works again after reactivation', async () => {
-    // Non-rotating refresh (ADR-0005): revocation is the control, not use. A
-    // deactivation must suspend the credential, not destroy it.
     const cred = await issueEmitCredential(t.db as never, subjectId)
     await deactivate(subjectId)
     await expect(
@@ -371,8 +318,6 @@ describe('refresh: a deactivated teammate cannot mint a fresh access token', () 
     expect(ok.access_token).toBeTruthy()
   })
 })
-
-// ── 3. Authorization-code exchange ───────────────────────────────────────────
 
 describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER it', () => {
   it('CONTROL: an ACTIVE teammate exchanges their code for tokens', async () => {
@@ -398,8 +343,6 @@ describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER
   it('THE RE-ARM GAP: a code issued while active is REFUSED after deactivation', async () => {
     const client = await registerClient()
     const { verifier, challenge } = makePkce()
-    // Minted while fully active — the worker cannot see it (it only inspects
-    // oauth_token rows), so this is the account's route back to a live token.
     const code = await authorizeForCode(client.client_id, challenge, sessionFor(subjectId, SUBJECT_EMAIL))
 
     await deactivate(subjectId)
@@ -415,11 +358,10 @@ describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER
       },
     })
     const res = await call<{ access_token?: string; error?: string }>(tokenHandler, e)
-    expect(res.error).toBe('invalid_grant') // same opaque code as an unknown code
+    expect(res.error).toBe('invalid_grant')
     expect(res.access_token).toBeUndefined()
     expect(statusOf(e)).toBe(400)
 
-    // And nothing was minted for the retired account.
     const [minted] = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM oauth_token
        WHERE teammate_id = ${subjectId}::uuid AND client_id = ${client.client_id}::uuid`
@@ -427,11 +369,6 @@ describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER
   })
 
   it('consumeAuthCode itself refuses IN THE CAS — not as a side effect of the mint gate', async () => {
-    // Through the route, issueTokens' choke point ALSO closes this lane (its
-    // throw rolls the transaction back), so the route tests above cannot tell
-    // the two apart. Asserted directly here because the CAS predicate is what
-    // makes the refusal atomic: it does not depend on token.post.ts keeping
-    // consume+mint in one transaction, nor on the OAuthError propagating.
     const client = await registerClient()
     const { challenge } = makePkce()
     const raw = await issueAuthCode(t.db as never, {
@@ -447,21 +384,17 @@ describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER
     await deactivate(subjectId)
     expect(await consumeAuthCode(t.db as never, raw)).toBeNull()
 
-    // The CAS matched no row, so the code was not burned either.
     const [row] = await t.client<{ consumed_at: string | null }[]>`
       SELECT consumed_at::text AS consumed_at FROM oauth_auth_code
        WHERE code_hash = ${hashSessionToken(raw)}`
     expect(row!.consumed_at).toBeNull()
 
-    // CONTROL: reactivate and the very same code consumes normally.
     await reactivate(subjectId)
     const consumed = await consumeAuthCode(t.db as never, raw)
     expect(consumed?.teammateId).toBe(subjectId)
   })
 
   it('the refused code is left UNBURNED and works again after reactivation', async () => {
-    // Documents the deliberate choice: the CAS matches no row, so consumed_at
-    // stays NULL. The code is inert while the account is retired.
     const client = await registerClient()
     const { verifier, challenge } = makePkce()
     const code = await authorizeForCode(client.client_id, challenge, sessionFor(subjectId, SUBJECT_EMAIL))
@@ -517,8 +450,6 @@ describe('auth code: a code minted BEFORE deactivation is not exchangeable AFTER
   })
 })
 
-// ── 4. The mint choke point ──────────────────────────────────────────────────
-
 describe('issueTokens is the only oauth_token creator, and it refuses a deactivated teammate', () => {
   it('CONTROL: minting for an ACTIVE teammate succeeds', async () => {
     const cred = await issueEmitCredential(t.db as never, controlId)
@@ -526,7 +457,7 @@ describe('issueTokens is the only oauth_token creator, and it refuses a deactiva
   })
 
   it('issueTokens throws invalid_grant for a deactivated teammate', async () => {
-    const cred = await issueEmitCredential(t.db as never, subjectId) // active: fine
+    const cred = await issueEmitCredential(t.db as never, subjectId)
     expect(cred.tokens.access_token).toBeTruthy()
 
     await deactivate(subjectId)

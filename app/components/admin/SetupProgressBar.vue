@@ -1,8 +1,4 @@
 <script setup lang="ts">
-/*
- * SetupProgressBar — macro "X% complete" bar above the Setup
- * checklist (design-notes §Screen 5).
- */
 
 const props = defineProps<{
   done: number

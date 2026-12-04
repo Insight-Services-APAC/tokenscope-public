@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * Creating a project (docs/design/project-requests/00-spec.md §2, A4, A13, A14):
- *   - POST /api/v1/projects: the PMO-list gate, the own-region switch, the
- *     atomic project + PM + baseline write and its audit rows.
- *   - POST /api/v1/admin/projects: the shared create service keeps the admin
- *     response shape; PM and budget are optional there.
- *   - GET /api/v1/me/capabilities.
- *   - Project delete still works on a created project (A12).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'

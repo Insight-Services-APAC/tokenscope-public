@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * The `not-wired` verdict (server/azure/network-check.ts): a service that is
- * provisioned but DELIBERATELY unmapped/unconsumed (owner ruling 2026-08-20 —
- * redis, kept "in case we need it") must classify its failures as a neutral
- * `not-wired`, never as dns-fail/unreachable: a permanently-red known-benign
- * row trains operators to ignore reds, and it muddied the 2026-08-20 AMPLS
- * incident triage. The exemption covers EXACTLY the declared state — DNS
- * absence — so a privately-resolving-but-down service stays red and a
- * working one shows `ok`, both with no code change.
- */
 import { describe, it, expect } from 'vitest'
 import { buildItReport, classify, monitorTargets, summarize, type NetCheckRecord } from '../../../server/azure/network-check'
 
@@ -63,20 +53,10 @@ describe('summarize — not-wired counts in its own bucket, never as a failure',
       rec('monitor', 'unreachable'),
       rec('snapshot.monitor.azure.com', 'dns-only'),
     ])
-    // dns-only counts apart from ok: a private answer we chose not to dial is
-    // not the same claim as a host we reached.
     expect(s).toEqual({ total: 5, ok: 2, dnsOnly: 1, zoneNotLinked: 0, unreachable: 1, dnsFail: 0, notWired: 1 })
   })
 })
 
-/*
- * The IT report's all-clear branch. A record that does not resolve AT ALL
- * classifies as `dns-fail`, not `dns-public-zone-not-linked` — so a report that
- * asked only for the latter printed "every privatelink zone resolves to a
- * PRIVATE address" while the Monitor records were missing entirely. That is
- * precisely the state the 2026-08 outage left the zones in, and the report
- * exists to catch it, so the all-clear is gated here.
- */
 describe('buildItReport — the all-clear cannot be printed over a failure', () => {
   const monitor = (over: Partial<NetCheckRecord>): NetCheckRecord =>
     ({
@@ -113,8 +93,6 @@ describe('buildItReport — the all-clear cannot be printed over a failure', () 
       'vnet-test',
     )
     expect(report).toContain('every privatelink zone resolves')
-    // It must never claim the endpoint belongs to OUR scope — a record owned by
-    // another team's AMPLS resolves private too, and that was the outage.
     expect(report).toContain('does not prove')
   })
 
@@ -131,14 +109,6 @@ describe('buildItReport — the all-clear cannot be printed over a failure', () 
   })
 })
 
-/*
- * Which AMPLS hosts we probe, and which we dial. Both halves earned a gate on
- * 2026-08-27, when the card carried two permanent reds that no action by IT
- * could ever clear: `agentsvc` (no such member exists on the private endpoint,
- * and we run no Log Analytics agent) and `diagservices-query` (a member that
- * does not listen, for a service we never call). A red nobody can fix is the
- * noise that trained everyone to ignore this card during the August outage.
- */
 describe('monitorTargets — probe what proves linkage, dial what we call', () => {
   const WSID = '00096876-5856-4b19-b1e5-cf6b672c5b9d'
 
@@ -167,7 +137,6 @@ describe('monitorTargets — probe what proves linkage, dial what we call', () =
   })
 
   it('a private answer we did not dial is dns-only, never ok', () => {
-    // `ok` would assert a reachability nobody measured.
     expect(
       classify({ ...base, service: 'snapshot.monitor.azure.com', resolvesPrivate: true, addresses: ['10.80.141.31'], reachable: null }),
     ).toBe('dns-only')

@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * runReconciliationGap — reconciliation-gap alert producer integration test
- * (ADR-0005 decision 4 — the first-class safety net the P2 detection leans on).
- *
- * Real testcontainers Postgres (per AGENTS.md §"Never mock Drizzle"): the
- * detection is pure SQL (actual_spend vs reconcilable attribution_record) + a
- * dual percentage/dollar threshold.
- *
- * Covers:
- *   1. gap over BOTH bars (pct + $) → ALERTED (attention, routed to the teammate).
- *   2. gap under the pct bar → NO alert.
- *   3. gap over the pct bar but under the $ floor → NO alert (tiny month).
- *   4. telemetry-only / backfill attribution does NOT close the gap (excluded).
- *   5. dedup: a second run does not duplicate the alert.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -137,11 +122,25 @@ async function openItems(teammateId: string): Promise<number> {
   return Number(rows[0]!.c)
 }
 
+async function openConditions(teammateId: string): Promise<string[]> {
+  const rows = await t.client<{ subject_key: string }[]>`
+    SELECT subject_key FROM alert_condition
+     WHERE kind = 'reconciliation-gap' AND teammate_id = ${teammateId}::uuid AND cleared_at IS NULL`
+  return rows.map((r) => r.subject_key)
+}
+
+async function flaggedAudits(teammateId: string): Promise<number> {
+  const rows = await t.client<{ c: string }[]>`
+    SELECT COUNT(*)::text AS c FROM audit_event
+     WHERE event_type = 'reconciliation-gap-flagged' AND subject_id = ${teammateId}::uuid`
+  return Number(rows[0]!.c)
+}
+
 describe('runReconciliationGap', () => {
   it('alerts when the gap exceeds both the pct and the $ bar', async () => {
     const teammateId = await createTeammate('gap-big')
     await addActual(teammateId, '200.00')
-    await addAttribution(teammateId, '100.00') // gap $100 (50%) — both bars exceeded
+    await addAttribution(teammateId, '100.00')
 
     const result = await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
     expect(result.gapsAlerted).toBeGreaterThanOrEqual(1)
@@ -164,12 +163,16 @@ describe('runReconciliationGap', () => {
     expect(item.severity).toBe('attention')
     expect(item.body.gap_usd).toBeCloseTo(100, 2)
     expect(item.body.gap_pct).toBeCloseTo(0.5, 4)
+    const [subj] = await t.client<{ subject: string }[]>`
+      SELECT subject FROM inbox_item WHERE recipient_teammate_id = ${teammateId}::uuid AND category = 'reconciliation-gap'`
+    expect(subj!.subject).toBe('$100.00 (50%) of the Claude usage Anthropic reports for you this month has no recorded session')
+    expect(await openConditions(teammateId)).toEqual([`teammate-month:${teammateId}:2026-05`])
   })
 
   it('does NOT alert when the gap is under the pct bar', async () => {
     const teammateId = await createTeammate('gap-small-pct')
     await addActual(teammateId, '1000.00')
-    await addAttribution(teammateId, '950.00') // gap $50 = 5% < 20% bar
+    await addAttribution(teammateId, '950.00')
 
     await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
     expect(await openItems(teammateId)).toBe(0)
@@ -178,7 +181,7 @@ describe('runReconciliationGap', () => {
   it('does NOT alert when the gap is over the pct bar but under the $ floor', async () => {
     const teammateId = await createTeammate('gap-tiny-dollars')
     await addActual(teammateId, '40.00')
-    await addAttribution(teammateId, '5.00') // gap $35 = 87.5% but < $50 floor
+    await addAttribution(teammateId, '5.00')
 
     await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
     expect(await openItems(teammateId)).toBe(0)
@@ -187,8 +190,6 @@ describe('runReconciliationGap', () => {
   it('does NOT count telemetry-only / backfill attribution toward closing the gap', async () => {
     const teammateId = await createTeammate('gap-backfill')
     await addActual(teammateId, '200.00')
-    // All attribution is telemetry-only (e.g. backfilled) → excluded from the
-    // reconcilable lane, so the gap is the FULL $200 → alert fires.
     await addAttribution(teammateId, '180.00', { costBasis: 'telemetry-only', fidelityTier: 'tier-2' })
 
     const result = await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
@@ -201,9 +202,6 @@ describe('runReconciliationGap', () => {
   })
 
   it('does NOT let PROVISIONAL attribution close the gap (excluded from the lane)', async () => {
-    // Emit-on-install provisional usage isn't trusted attribution, so it must
-    // not reassure the safety net that the spend is accounted for. actual $200,
-    // a provisional $190 attribution -> the lane sees $0 -> full $200 gap alerts.
     const teammateId = await createTeammate('gap-provisional')
     await addActual(teammateId, '200.00')
     await addAttribution(teammateId, '190.00', { identityState: 'provisional' })
@@ -214,11 +212,10 @@ describe('runReconciliationGap', () => {
       SELECT body::jsonb AS body FROM inbox_item
        WHERE recipient_teammate_id = ${teammateId}::uuid AND category = 'reconciliation-gap'
     `
-    expect(rows[0]!.body.gap_usd).toBeCloseTo(200, 2) // provisional $190 NOT credited
+    expect(rows[0]!.body.gap_usd).toBeCloseTo(200, 2)
   })
 
   it('counts CONFIRMED attribution toward the lane (gap closed -> no alert)', async () => {
-    // The same shape, but confirmed identity counts -> gap is only $10 (<bars).
     const teammateId = await createTeammate('gap-confirmed')
     await addActual(teammateId, '200.00')
     await addAttribution(teammateId, '190.00', { identityState: 'confirmed' })
@@ -239,5 +236,21 @@ describe('runReconciliationGap', () => {
     const second = await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
     expect(await openItems(teammateId)).toBe(1)
     expect(second.skippedExisting).toBeGreaterThanOrEqual(1)
+    expect(await flaggedAudits(teammateId)).toBe(1)
+  })
+
+  it('clears the condition and its inbox line when the gap closes', async () => {
+    const teammateId = await createTeammate('gap-closes')
+    await addActual(teammateId, '300.00')
+    await addAttribution(teammateId, '100.00')
+    await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
+    expect(await openConditions(teammateId)).toHaveLength(1)
+
+    await addAttribution(teammateId, '190.00')
+    await runReconciliationGap(t.db, { now: NOW, gapPct: GAP_PCT, gapUsd: GAP_USD })
+    expect(await openConditions(teammateId)).toHaveLength(0)
+    const [item] = await t.client<{ ack_state: string }[]>`
+      SELECT ack_state FROM inbox_item WHERE recipient_teammate_id = ${teammateId}::uuid AND category = 'reconciliation-gap'`
+    expect(item!.ack_state).toBe('resolved')
   })
 })

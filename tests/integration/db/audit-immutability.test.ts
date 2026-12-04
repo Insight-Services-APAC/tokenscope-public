@@ -1,14 +1,3 @@
-/*
- * audit_event DDL guarantees.
- *
- * 1. Append-only — UPDATE and DELETE rejected. Per
- *    docs/build/mvp-lite-epic.md §Epic 2 testing: "audit_event UPDATE/DELETE
- *    rejected". Verifies the trigger in drizzle/migrations/0001_schema.sql
- *    fires.
- * 2. The admin Audit log's default page is index-served (mig 0139): the
- *    planner picks `audit_event_recorded_desc` for the handler's unfiltered
- *    `ORDER BY ts_recorded DESC, id DESC LIMIT 50` shape.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { recordAuditEvent } from '../../../server/db/audit'
@@ -66,15 +55,6 @@ describe('audit_event append-only enforcement', () => {
   })
 })
 
-/*
- * Mig 0139 — the Audit log's default query (server/api/v1/admin/audit/
- * index.get.ts, no filters) must not sort the whole table. Asserted with the
- * REAL planner on 5 000 rows — no `enable_seqscan` knob — so the test says the
- * planner chooses the index at a realistic size, not merely that it exists.
- * 5 000 rows is enough that a seq scan + top-N sort costs more than a 50-row
- * index walk; at a handful of rows Postgres would seq-scan and this would
- * certify nothing.
- */
 describe('audit_event newest-first index (mig 0139)', () => {
   beforeAll(async () => {
     await t.client`
@@ -96,8 +76,6 @@ describe('audit_event newest-first index (mig 0139)', () => {
   })
 
   it('serves the unfiltered newest-first page without a sort', async () => {
-    // The handler's default shape verbatim: LEFT JOIN teammate for the actor
-    // email, no WHERE, first page.
     const rows = await t.client<Record<string, string>[]>`
       EXPLAIN (COSTS OFF)
       SELECT ae.id::text, ae.event_type, ta.email, ae.ts_recorded

@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * The A1 payload allowlist (ops-alerting ar-H9, owner ruling) + the condition
- * vocabulary. The channel is a PUBLIC ntfy.sh topic, so the payload-shape test
- * is the pin: buildNtfyPayload may emit ONLY severity / condition / env / ts /
- * count — an unknown key escaping it turns this file red.
- */
 import { describe, it, expect } from 'vitest'
 import {
   OPS_ALERT_CONDITION,
@@ -35,17 +29,15 @@ describe('buildNtfyPayload — the ar-H9 allowlist', () => {
   })
 
   it('cannot be smuggled extra fields through the input (never a spread)', () => {
-    // A hostile/buggy caller hands extra properties — hostname, error text —
-    // that must be structurally impossible to emit.
     const dirty = {
       severity: 'warning',
       condition: 'inbox-aging',
       env: 'dev',
       ts: TS,
       count: 2,
-      hostname: 'pg-flex-dev.internal', // must NOT survive
-      errorText: 'ECONNREFUSED 10.0.0.55', // must NOT survive
-      teammate: 'someone@example.com', // must NOT survive
+      hostname: 'pg-flex-dev.internal',
+      errorText: 'ECONNREFUSED 10.0.0.55',
+      teammate: 'someone@example.com',
     } as unknown as Parameters<typeof buildNtfyPayload>[0]
     const payload = buildNtfyPayload(dirty)
     expect(Object.keys(payload).sort()).toEqual([...OPS_ALERT_PAYLOAD_ALLOWLIST].sort())
@@ -55,10 +47,6 @@ describe('buildNtfyPayload — the ar-H9 allowlist', () => {
   })
 
   it('carries NEITHER reason NOR correlationId, even when handed both (D2 — ar-H9 stands)', () => {
-    // The diagnosability change adds a reason + probe correlation id to every
-    // observation. They are for worker_run.result and the AUTHENTICATED admin
-    // inbox; ntfy.sh is a public topic. This is the regression guard: a future
-    // "just add the reason, it's only an enum" turns this red.
     const withDiagnosis = {
       severity: 'critical',
       condition: 'telemetry-read',
@@ -75,7 +63,6 @@ describe('buildNtfyPayload — the ar-H9 allowlist', () => {
     const serialised = JSON.stringify(payload)
     expect(serialised).not.toContain('driver-unreachable')
     expect(serialised).not.toContain('4f2c1b90')
-    // …and neither field is even expressible on the payload type.
     expect(OPS_ALERT_PAYLOAD_ALLOWLIST as readonly string[]).not.toContain('reason')
     expect(OPS_ALERT_PAYLOAD_ALLOWLIST as readonly string[]).not.toContain('correlationId')
   })
@@ -114,7 +101,6 @@ describe('OpsAlertReason — the CLOSED reason vocabulary (D1)', () => {
   it('covers every condition the worker can raise, plus the classified probe reasons', () => {
     expect([...OPS_ALERT_REASONS].sort()).toEqual(
       [
-        // Raised by this worker.
         'probe-timeout',
         'probe-threw',
         'probe-unhealthy',
@@ -128,15 +114,12 @@ describe('OpsAlertReason — the CLOSED reason vocabulary (D1)', () => {
         'ingestion-near-cap',
         'items-aged',
         'manual-test',
-        // Unioned in from redact-probe-error's classifier, never restated.
         ...PROBE_ERROR_REASONS,
       ].sort(),
     )
   })
 
   it('includes EVERY classifyProbeError reason — the union, not a snapshot of it', () => {
-    // A new driver code classified in redact-probe-error.ts must be expressible
-    // here without anyone remembering to copy it across.
     for (const r of PROBE_ERROR_REASONS) {
       expect(isOpsAlertReason(r), `classified reason '${r}' is not in the ops-alert union`).toBe(true)
     }

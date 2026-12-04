@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * provider-transform — the BILLED lane derive
- * (docs/design/target-state-data-architecture.md §6, stage T0).
- *
- * Every test here is written against the REAL worker path (runProviderTransform)
- * and the REAL writer path (runEnterpriseAnalyticsPoll produces the
- * actual_spend.raw_payload it reads), not a private helper and not a hand-built
- * INSERT. That matters most for the homing tests: the invariant IS the ON
- * CONFLICT clause's omissions, so a test that issued its own INSERT could keep
- * passing while production re-homed every row.
- *
- * Each assertion below was verified to FAIL with its fix reverted — the
- * mutations are recorded in the commit message.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runEnterpriseAnalyticsPoll, sourceForOrg } from '../../../server/workers/analytics-poller'
@@ -39,9 +25,6 @@ const SOURCE = sourceForOrg(ORG)
 
 const actor = (email: string = EMAIL) => ({ type: 'user_actor', email, deleted: false })
 
-/** A usage-report row: token lanes, NO cost. Carries all four lanes so the two
- *  the poller discards (cache_creation.*, cache_read_input_tokens) are proven
- *  to reach the fact table. */
 const usageRow = (opts: {
   email?: string
   model?: string | null
@@ -67,7 +50,6 @@ const usageRow = (opts: {
   requests: opts.requests ?? 0,
 })
 
-/** A cost-report row: an amount in fractional CENTS, NO tokens. */
 const costRow = (opts: {
   email?: string
   model?: string | null
@@ -113,6 +95,13 @@ async function transform(startingAt: string, endingAt: string) {
   return runProviderTransform(t.db, { startingAt, endingAt, source: SOURCE })
 }
 
+async function rowVersions(table: 'actual_spend' | 'provider_usage_fact'): Promise<string[]> {
+  const rows = await t.client.unsafe<{ v: string }[]>(
+    `SELECT ctid::text || ':' || xmin::text AS v FROM ${table} ORDER BY 1`,
+  )
+  return rows.map((r) => r.v)
+}
+
 interface FactRow {
   teammate_id: string | null
   actor_ref: string | null
@@ -144,16 +133,12 @@ async function facts(): Promise<FactRow[]> {
      ORDER BY date, tool, COALESCE(model,''), COALESCE(cost_type,''), COALESCE(actor_ref,'')`
 }
 
-/** Reset both the source and the derived table between tests so each one owns
- *  its own fixture. actual_spend first — provider_usage_fact has no FK to it,
- *  but leaving a payload behind would let the next transform re-derive it. */
 async function reset(): Promise<void> {
+  await t.client`DELETE FROM usage_rollup_rebuild`
+  await t.client`DELETE FROM unaccounted_recompute_request`
   await t.client`DELETE FROM provider_usage_fact`
   await t.client`DELETE FROM actual_spend`
   await t.client`DELETE FROM pending_placement`
-  // Extra identities a test minted (a second actor, an address-reassignment
-  // impostor) go too — otherwise the restore below collides with whoever is
-  // holding EMAIL, and one failed assertion cascades into every later test.
   await t.client`DELETE FROM teammate WHERE id <> ${teammateId}::uuid`
   await t.client`UPDATE teammate SET org_unit_id = ${orgA}::uuid, email = ${EMAIL} WHERE id = ${teammateId}::uuid`
 }
@@ -196,10 +181,6 @@ describe('conservation — the billed lane reconciles to actual_spend', () => {
         cost: [
           costRow({ model: 'claude-opus-5', cents: '1234.5' }),
           costRow({ model: 'claude-haiku-4-5', cents: '65.5' }),
-          // ORG-GRAIN rows. The poller drops these before building raw_payload,
-          // so they never reach the fact table from this source — but the
-          // comparison excludes them regardless, so this check stays correct
-          // when the source becomes a raw batch that DOES carry them.
           costRow({ model: null, cents: '900', costType: 'web_search' }),
         ],
       },
@@ -217,8 +198,6 @@ describe('conservation — the billed lane reconciles to actual_spend', () => {
       FROM actual_spend a
       WHERE a.source = ${SOURCE} AND a.date = '2026-08-01'::date AND a.tool = 'claude-code'`
     expect(row).toBeTruthy()
-    // 1234.5 + 65.5 fractional cents = $13.00; the web_search 900c is excluded
-    // from BOTH sides, so the two agree exactly.
     expect(Number(row!.spend_total)).toBeCloseTo(13, 6)
     expect(Number(row!.fact_total)).toBeCloseTo(Number(row!.spend_total), 6)
   })
@@ -230,7 +209,7 @@ describe('homing — stamped once, never refreshed', () => {
     await transform('2026-08-01', '2026-08-01')
 
     const before = await facts()
-    expect(before).toHaveLength(2) // one token row + one cost row
+    expect(before).toHaveLength(2)
     for (const f of before) {
       expect(f.org_unit_id).toBe(orgA)
       expect(f.cost_owning_unit_id).toBe(orgA)
@@ -238,7 +217,6 @@ describe('homing — stamped once, never refreshed', () => {
       expect(f.dimension_source).toBe('ingest-snapshot')
     }
 
-    // Reorg, then re-poll the SAME day with a revised cost and re-transform.
     await t.client`UPDATE teammate SET org_unit_id = ${orgB}::uuid WHERE id = ${teammateId}::uuid`
     await poll({ '2026-08-01': { usage: [usageRow({ inTok: 1000 })], cost: [costRow({ cents: '750' })] } })
     await transform('2026-08-01', '2026-08-01')
@@ -246,18 +224,15 @@ describe('homing — stamped once, never refreshed', () => {
     const after = await facts()
     expect(after).toHaveLength(2)
     const cost = after.find((f) => f.cost_type !== null)!
-    expect(Number(cost.cost_usd)).toBeCloseTo(7.5, 6) // the MONEY refreshed…
+    expect(Number(cost.cost_usd)).toBeCloseTo(7.5, 6)
     for (const f of after) {
-      expect(f.org_unit_id).toBe(orgA) // …and the homing did NOT
+      expect(f.org_unit_id).toBe(orgA)
       expect(f.cost_owning_unit_id).toBe(orgA)
       expect(f.region_id).toBe(regionId)
     }
   })
 
   it('a genuinely NEW day still snapshots the CURRENT placement', async () => {
-    // The counterpart to the test above: "never refreshed" must not be
-    // implemented as "never stamped". Without this, a worker that simply wrote
-    // NULL homing forever would pass the re-home test vacuously.
     await t.client`UPDATE teammate SET org_unit_id = ${orgB}::uuid WHERE id = ${teammateId}::uuid`
     await poll({ '2026-08-05': { usage: [usageRow({ inTok: 10 })], cost: [costRow({ cents: '100' })] } })
     await transform('2026-08-05', '2026-08-05')
@@ -269,31 +244,7 @@ describe('homing — stamped once, never refreshed', () => {
 })
 
 describe('identity is INHERITED from actual_spend, never re-derived', () => {
-  /*
-   * An unresolved actor CANNOT arise from this source: the poller `continue`s an
-   * unresolvable actor into the owed-bill queue before it can reach
-   * actual_spend, and actual_spend.teammate_id is NOT NULL. So the tests that
-   * used to live here — a directory rename orphaning a payload actor, two
-   * orphaned actors colliding, resolution by re-derivation — all described a
-   * state this worker cannot produce, and they only passed because the worker
-   * re-resolved the payload's email instead of inheriting the row's teammate.
-   *
-   * What remains is the property that replaced them: the payload's actor email
-   * is CARRIED (actor_ref) and never CONSULTED. The carry path itself lives in
-   * the schema (mig 0118's NULL-safe grain key) for the raw-batch source, and is
-   * pinned below at that layer.
-   */
   it('an email REASSIGNED to another teammate does not move the billed identity', async () => {
-    /*
-     * The hazard re-resolution creates, in its sharpest form. Poll under EMAIL
-     * (bound to `teammateId`), then hand that address to a DIFFERENT teammate.
-     * A worker that re-resolved would bill the fact rows to the impostor while
-     * actual_spend stayed with the original — per-teammate conservation broken,
-     * silently, by a directory edit nobody connected to money.
-     *
-     * MUTATION: restore the payload-email lookup (resolveTeammateId) → the fact
-     * rows carry `impostor` and this goes red on the first assertion.
-     */
     await poll({ '2026-08-01': { usage: [usageRow({ inTok: 1000 })], cost: [costRow({ cents: '500' })] } })
 
     await t.client`UPDATE teammate SET email = 'moved-away@provider-transform.test' WHERE id = ${teammateId}::uuid`
@@ -307,16 +258,12 @@ describe('identity is INHERITED from actual_spend, never re-derived', () => {
     const rows = await facts()
     expect(rows).toHaveLength(2)
     for (const f of rows) {
-      expect(f.teammate_id).toBe(teammateId) // the actual_spend row's owner…
-      expect(f.teammate_id).not.toBe(impostor!.id) // …not whoever now holds the address
-      // The actor email is still CARRIED verbatim, so a future re-derivation
-      // against the raw-batch source has it without a re-fetch.
+      expect(f.teammate_id).toBe(teammateId)
+      expect(f.teammate_id).not.toBe(impostor!.id)
       expect(f.actor_ref).toBe(EMAIL)
-      // Homing follows the inherited teammate, who is still in org A.
       expect(f.org_unit_id).toBe(orgA)
     }
 
-    // Conservation still holds per teammate, which is the point of all of this.
     const [conserved] = await t.client<{ fact_total: string; spend_total: string }[]>`
       SELECT (SELECT COALESCE(SUM(f.cost_usd), 0)::text
                 FROM provider_usage_fact f
@@ -329,16 +276,6 @@ describe('identity is INHERITED from actual_spend, never re-derived', () => {
   })
 
   it('the NULL-safe grain key keeps two unresolved actors apart (the raw-batch source)', async () => {
-    /*
-     * Written against the SCHEMA, not the worker, and deliberately so: unresolved
-     * rows are the raw-batch source's shape and this worker cannot emit one, but
-     * mig 0118's `COALESCE(teammate_id::text, 'actor:' || lower(actor_ref))` term
-     * is what will keep them apart when it can. Without the actor_ref term both
-     * rows key on one sentinel and the second silently overwrites the first.
-     *
-     * MUTATION: drop `'actor:' || lower(actor_ref)` from the unique index (leave
-     * a bare COALESCE sentinel) → the second INSERT conflicts and this goes red.
-     */
     const ins = async (actorRef: string, cents: string) =>
       t.client`
         INSERT INTO provider_usage_fact (source, provider, actor_ref, date, tool, cost_type, cost_usd)
@@ -351,7 +288,6 @@ describe('identity is INHERITED from actual_spend, never re-derived', () => {
     expect(new Set(rows.map((f) => f.actor_ref))).toEqual(
       new Set(['one@raw-batch.test', 'two@raw-batch.test']),
     )
-    // No teammate means no placement, and we never guess one.
     expect(rows.every((f) => f.region_id === null && f.org_unit_id === null)).toBe(true)
   })
 })
@@ -373,10 +309,8 @@ describe('measure exclusivity', () => {
     expect(token.cost_usd).toBeNull()
     expect(token.input_tokens).toBe('1000')
     expect(token.output_tokens).toBe('500')
-    // The two lanes the poller discards (analytics-poller.ts:536-537) DO reach
-    // the fact table — cache is where cost hides.
     expect(token.cache_read_tokens).toBe('300')
-    expect(token.cache_creation_tokens).toBe('100') // 5m + 1h, summed into one lane
+    expect(token.cache_creation_tokens).toBe('100')
     expect(token.requests).toBe('7')
 
     expect(Number(cost.cost_usd)).toBeCloseTo(5, 6)
@@ -401,7 +335,6 @@ describe('measure exclusivity', () => {
     })
     await transform('2026-08-01', '2026-08-01')
 
-    // The design's own query, verbatim — no filter, no merged view.
     const rows = await t.client<{ model: string; cost: string | null; tokens: string | null }[]>`
       SELECT model, SUM(cost_usd)::text AS cost, SUM(input_tokens + output_tokens)::text AS tokens
         FROM provider_usage_fact GROUP BY model ORDER BY model`
@@ -412,7 +345,6 @@ describe('measure exclusivity', () => {
     expect(Number(byModel['claude-haiku-4-5']!.cost)).toBeCloseTo(1, 6)
     expect(Number(byModel['claude-haiku-4-5']!.tokens)).toBe(30)
 
-    // And the totals equal the un-grouped ones — nothing multiplied.
     const [totals] = await t.client<{ cost: string; tokens: string }[]>`
       SELECT SUM(cost_usd)::text AS cost, SUM(input_tokens + output_tokens)::text AS tokens
         FROM provider_usage_fact`
@@ -435,15 +367,67 @@ describe('idempotency', () => {
     })
     const first = await transform('2026-08-01', '2026-08-02')
     const afterFirst = await facts()
+    const versionsAfterFirst = await rowVersions('provider_usage_fact')
 
     const second = await transform('2026-08-01', '2026-08-02')
     const afterSecond = await facts()
 
     expect(afterSecond).toEqual(afterFirst)
-    expect(second.factRowsUpserted).toBe(first.factRowsUpserted)
-    // The second run re-asserted every row, so its prune removed nothing.
+    expect(first.factRowsUpserted).toBe(4)
+    expect(first.factRowsChanged).toBe(4)
+    expect(second.factRowsUpserted).toBe(4)
+    expect(second.factRowsChanged).toBe(0)
+    expect(await rowVersions('provider_usage_fact')).toEqual(versionsAfterFirst)
     expect(second.factRowsPruned).toBe(0)
     expect(afterSecond).toHaveLength(4)
+  })
+
+  it('a second pull of the same provider data writes nothing and asks for no rollup or reconciliation work', async () => {
+    const day = {
+      usage: [usageRow({ model: 'claude-opus-5', inTok: 1000, outTok: 500 })],
+      cost: [costRow({ model: 'claude-opus-5', cents: '500' })],
+    }
+    await poll({ '2026-08-01': day })
+    await transform('2026-08-01', '2026-08-01')
+    const spendBefore = await rowVersions('actual_spend')
+    const factsBefore = await rowVersions('provider_usage_fact')
+    const queuedBefore = await t.client<{ rollup: number; rebuild: string; recompute: number }[]>`
+      SELECT (SELECT COUNT(*) FROM usage_rollup_refresh)::int AS rollup,
+             (SELECT COALESCE(SUM(generation), 0) FROM usage_rollup_rebuild)::text AS rebuild,
+             (SELECT COUNT(*) FROM unaccounted_recompute_request)::int AS recompute`
+
+    await poll({ '2026-08-01': day })
+    const second = await transform('2026-08-01', '2026-08-01')
+
+    expect(await rowVersions('actual_spend')).toEqual(spendBefore)
+    expect(await rowVersions('provider_usage_fact')).toEqual(factsBefore)
+    expect(second.factRowsChanged).toBe(0)
+    expect(second.factRowsPruned).toBe(0)
+    const queuedAfter = await t.client<{ rollup: number; rebuild: string; recompute: number }[]>`
+      SELECT (SELECT COUNT(*) FROM usage_rollup_refresh)::int AS rollup,
+             (SELECT COALESCE(SUM(generation), 0) FROM usage_rollup_rebuild)::text AS rebuild,
+             (SELECT COUNT(*) FROM unaccounted_recompute_request)::int AS recompute`
+    expect(queuedAfter[0]).toEqual(queuedBefore[0])
+  })
+
+  it('a revision that only moves money between models is still a change', async () => {
+    await poll({
+      '2026-08-01': {
+        usage: [usageRow({ model: 'claude-opus-5', inTok: 1000 })],
+        cost: [costRow({ model: 'claude-opus-5', cents: '500' })],
+      },
+    })
+    await transform('2026-08-01', '2026-08-01')
+    await poll({
+      '2026-08-01': {
+        usage: [usageRow({ model: 'claude-haiku-4-5', inTok: 1000 })],
+        cost: [costRow({ model: 'claude-haiku-4-5', cents: '500' })],
+      },
+    })
+    const res = await transform('2026-08-01', '2026-08-01')
+    const rows = await facts()
+    expect([...new Set(rows.map((r) => r.model))]).toEqual(['claude-haiku-4-5'])
+    expect(res.factRowsPruned).toBe(2)
   })
 
   it('a row the provider revised away is pruned', async () => {
@@ -459,8 +443,6 @@ describe('idempotency', () => {
     await transform('2026-08-01', '2026-08-01')
     expect(await facts()).toHaveLength(2)
 
-    // The provider revises the day down to a single model. The poller rewrites
-    // raw_payload; the transform must converge the fact set to match.
     await poll({ '2026-08-01': { usage: [usageRow({ model: 'claude-opus-5', inTok: 1000 })], cost: [] } })
     const res = await transform('2026-08-01', '2026-08-01')
     const rows = await facts()
@@ -468,26 +450,23 @@ describe('idempotency', () => {
     expect(rows[0]!.model).toBe('claude-opus-5')
     expect(res.factRowsPruned).toBe(1)
 
-    // The prune enqueues the affected teammate for a usage-rollup recompute
-    // (usage-rollup-lane.md R4): a pruned row leaves no write instant behind,
-    // so without this a day revised away to empty would keep its deleted
-    // usage in usage_rollup_daily forever.
-    const queued = await t.client<{ n: number }[]>`
-      SELECT COUNT(*)::int AS n FROM usage_rollup_refresh`
-    expect(queued[0]!.n).toBeGreaterThanOrEqual(1)
+    const asked = await t.client<
+      { people: string[]; first_day: string; last_day: string; tool: string | null }[]
+    >`
+      SELECT people::text[] AS people, first_day::text AS first_day, last_day::text AS last_day, tool
+        FROM usage_rollup_rebuild WHERE dedupe_key LIKE 'provider-days-removed:%'`
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toMatchObject({ first_day: '2026-08-01', last_day: '2026-08-01' })
+    expect(asked[0]!.people).toHaveLength(1)
+    expect(asked[0]!.tool).not.toBeNull()
+    const recompute = await t.client<{ first_day: string; last_day: string }[]>`
+      SELECT first_day::text AS first_day, last_day::text AS last_day FROM unaccounted_recompute_request`
+    expect(recompute).toEqual([{ first_day: '2026-08-01', last_day: '2026-08-01' }])
   })
 })
 
 describe('pre-#226 payloads', () => {
   it("a cost row with a NULL cost_type is stamped 'tokens'", async () => {
-    /*
-     * Before #226 (commit 3652c22) the cost report was not grouped by cost_type,
-     * so the field was null on EVERY row — 395/395. Those payloads are a
-     * bounded, knowable population, and production already treats their cost as
-     * token cost (adapters/anthropic.ts:280-285). Stamping them here is what
-     * keeps measure_chk from having to admit a row that is neither a token row
-     * nor a cost row.
-     */
     await poll({
       '2026-08-01': {
         usage: [usageRow({ inTok: 1000 })],
@@ -501,26 +480,12 @@ describe('pre-#226 payloads', () => {
     expect(cost).toHaveLength(1)
     expect(cost[0]!.cost_type).toBe('tokens')
     expect(Number(cost[0]!.cost_usd)).toBeCloseTo(5, 6)
-    // The token row is still keyed on a NULL cost_type — the two do not collide.
     expect(rows.filter((f) => f.cost_type === null)).toHaveLength(1)
   })
 })
 
 describe('scoping', () => {
   it('refuses a source NO ARM claims rather than pruning its window', async () => {
-    /*
-     * Every arm hardcodes its provider AND its payload shape — this one derives
-     * `{day, usage[], cost[]}` into provider='anthropic'. Pointed at a source no
-     * arm claims, a run would derive nothing and then prune that source's
-     * window, deleting rows it never had the ability to re-assert.
-     *
-     * 'copilot-usage' is a §B CHARGEBACK LANE ID (github-surface.ts), not a
-     * source any arm reads — the GitHub arm's own source is
-     * 'copilot-consumption:<enterpriseRef>' (#49), which IS claimed and is
-     * exercised in provider-transform-github.test.ts. The point of this
-     * assertion is that growing the arm set does not turn an unclaimed source
-     * into a silent prune.
-     */
     await expect(
       runProviderTransform(t.db, { startingAt: '2026-08-01', endingAt: '2026-08-01', source: 'copilot-usage' }),
     ).rejects.toThrow(/no arm claims source/)
@@ -535,8 +500,6 @@ describe('the rate card never reaches the billed lane', () => {
         cost: [costRow({ model: 'claude-opus-5', cents: '500' })],
       },
     })
-    // Corrupt the stored payload's amount — the poller's own parse guard sits
-    // upstream, so this is the only way to exercise the transform's.
     await t.client`
       UPDATE actual_spend
          SET raw_payload = jsonb_set(raw_payload, '{cost,0,amount}', '"not-a-number"'::jsonb)
@@ -544,7 +507,6 @@ describe('the rate card never reaches the billed lane', () => {
     await transform('2026-08-01', '2026-08-01')
 
     const rows = await facts()
-    // The token row survives; NO cost row was invented for the bad amount.
     expect(rows.filter((f) => f.cost_type !== null)).toHaveLength(0)
     expect(rows.filter((f) => f.cost_type === null)).toHaveLength(1)
   })
@@ -569,7 +531,6 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
       ...over,
     })
 
-  /** Every stored column but `id` and `pulled_at`, as Postgres renders it. */
   async function stored() {
     return t.client`
       SELECT raw_batch_id::text AS raw_batch_id, source, provider,
@@ -587,22 +548,6 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
   }
 
   it('stores exactly what the single-row statement stored, for a representative mix', async () => {
-    /*
-     * The expected rows below were captured from the single-row
-     * `INSERT … VALUES` statement this batched one replaced (run against it
-     * before the swap), so they pin equality with the old path: cost from
-     * `toFixed(6)` text, bigints beyond 2^32, a resolved teammate's homing, an
-     * unresolved actor's NULL homing, NULL model / cost_type / context_window,
-     * and a token row with every measure NULL.
-     *
-     * 0.0000005 is the cost that tells the two encodings apart: `toFixed(6)`
-     * renders it 0.000000, while the JSON float `5e-7` would be rounded half
-     * away from zero by numeric(14,6) to 0.000001.
-     *
-     * MUTATIONS: send `cost_usd` as the JSON number instead of `toFixed(6)` →
-     * the EUR row stores 0.000001, red; snapshot homing from a NULL instead of
-     * `v.teammate_id` → the resolved rows lose region / unit, red.
-     */
     const mix: Fact[] = [
       Object.assign(base({}), {
         inputTokens: 1000, outputTokens: 500, cacheReadTokens: 300, cacheCreationTokens: 100,
@@ -642,7 +587,6 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
         cost_usd: '1.234568', currency: 'USD', ...noTokens, requests: null, web_search_requests: null },
     ])
 
-    // A re-upsert of the same keys refreshes in place: same row count, new money.
     mix[1]!.costUsd = 2
     await upsertProviderUsageFacts(t.db, mix)
     const again = await stored()
@@ -651,15 +595,6 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
   })
 
   it('actor_refs that differ only in case collapse in-run and the batched statement commits', async () => {
-    /*
-     * A multi-row ON CONFLICT DO UPDATE fails outright when two rows of one
-     * statement share a key ("cannot affect row a second time"). The index keys
-     * an unresolved row on lower(actor_ref); grainKey must lower-case the same
-     * way so `accumulate` merges the two BEFORE the write.
-     *
-     * MUTATION: drop `.toLowerCase()` from grainKey → two map entries reach one
-     * statement and it throws, red.
-     */
     const facts = new Map<string, Fact>()
     for (const ref of ['Case@Raw-Batch.test', 'case@raw-batch.test', 'CASE@RAW-BATCH.TEST']) {
       accumulate(facts, base({ teammateId: null, actorRef: ref, costType: 'tokens' }), (into) => {
@@ -675,16 +610,6 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
   })
 
   it('a run with more facts than one batch writes, keeps and prunes across every chunk', async () => {
-    /*
-     * 2,050 distinct grains on one day = three statements (1000 + 1000 + 50).
-     *
-     * MUTATIONS:
-     *   - write only the first chunk (loop bound `i < PROVIDER_FACT_UPSERT_BATCH`)
-     *     → 1000 rows, red;
-     *   - prune with `pulled_at <= runStarted` → this run's own rows go too, red;
-     *   - stamp `pulled_at = clock_timestamp()` in the SET list → the second
-     *     run's updated rows carry several instants, red on the distinct count.
-     */
     const N = 2050
     expect(N).toBeGreaterThan(2 * PROVIDER_FACT_UPSERT_BATCH)
     const models = (n: number) =>
@@ -700,13 +625,10 @@ describe('set-based writes (scaling-to-1000-users.md Phase 1 item 1)', () => {
         FROM provider_usage_fact`
     expect(one).toEqual({ n: N, instants: 1, tokens: String((N * (N + 1)) / 2) })
 
-    // The provider revises the day down to its first 1,500 models.
     await poll({ '2026-08-01': { usage: models(1500), cost: [] } })
     const second = await transform('2026-08-01', '2026-08-01')
     expect(second.factRowsUpserted).toBe(1500)
     expect(second.factRowsPruned).toBe(N - 1500)
-    // Every row this run re-asserted, across all chunks, carries the one
-    // transaction instant the prune compared against.
     const [two] = await t.client<{ n: number; instants: number; max: string }[]>`
       SELECT COUNT(*)::int AS n, COUNT(DISTINCT pulled_at)::int AS instants, MAX(model) AS max
         FROM provider_usage_fact`

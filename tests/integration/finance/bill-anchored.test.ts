@@ -1,25 +1,4 @@
 // @vitest-environment node
-/*
- * BILL-ANCHORED finance (mig 0059) — the two views + the teammate→CC ancestor
- * resolver, end-to-end against real Postgres (per AGENTS.md §"Never mock
- * Drizzle"; here the local PG16 shim).
- *
- * Model: finance = the provider bill (`actual_spend`) per user, homed to the
- * NEAREST cost-owning ancestor of that user's org_unit via LTREE
- * (v_finance_bill_chargeback). OTel is ONLY the project overlay — the bill split
- * proportionally by tagged share (mig 0146) + the untagged share
- * (v_finance_project_overlay), which sums back to the bill.
- *
- * Covers:
- *   - ancestor resolver: home under a CoU -> that CoU; home AT a CoU -> itself;
- *     home with no cost-owning ancestor -> NULL (unallocated bucket); a RETIRED
- *     ancestor is skipped.
- *   - bill_chargeback sums across actual_spend.source.
- *   - overlay: bill + zero OTel -> all untagged; otherwise each project gets
- *     bill × its weight ÷ all weights (tagged + untagged OTel), whether OTel is
- *     below or above the bill; the rows for a (teammate, day, tool) sum to
- *     bill_usd.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -27,11 +6,11 @@ import * as schema from '../../../drizzle/schema'
 
 let t: TestDb
 let regionId = ''
-let couId = '' // top cost-owning unit (path 'co')
-let teamId = '' // non-CoU sub-unit under 'co'
-let orphId = '' // unit with NO cost-owning ancestor
-let retiredCouId = '' // a RETIRED cost-owning unit (path 'rco')
-let retiredChildId = '' // non-CoU under the retired CoU
+let couId = ''
+let teamId = ''
+let orphId = ''
+let retiredCouId = ''
+let retiredChildId = ''
 let projA = ''
 let projB = ''
 
@@ -67,7 +46,6 @@ async function bill(
   })
 }
 
-/** Emit a tagged OTel attribution row (source='attribution', estimated). */
 async function tag(teammateId: string, projectId: string | null, costUsd: string): Promise<void> {
   const instanceId = randomUUID()
   await t.db.insert(schema.instanceAttestation).values({
@@ -113,7 +91,6 @@ async function chargeback(teammateId: string): Promise<ChargebackRow | undefined
   return rows[0]
 }
 
-/** Overlay rows for a teammate as { projectId|null -> charge_usd }. */
 async function overlay(teammateId: string): Promise<Map<string | null, number>> {
   const rows = await t.client<{ project_id: string | null; charge_usd: string }[]>`
     SELECT project_id::text AS project_id, charge_usd::text AS charge_usd
@@ -214,17 +191,16 @@ describe('v_finance_project_overlay — the bill split', () => {
     const tm = await mkTeammate(teamId, 'zero-otel')
     await bill(tm, '20.00')
     const o = await overlay(tm)
-    expect(o.get(null)).toBe(20) // untagged row
-    expect([...o.keys()].filter((k) => k !== null)).toHaveLength(0) // no project rows
+    expect(o.get(null)).toBe(20)
+    expect([...o.keys()].filter((k) => k !== null)).toHaveLength(0)
   })
 
   it('OTel < bill -> the whole bill split by tagged share (mig 0146)', async () => {
     const tm = await mkTeammate(teamId, 'under-bill')
     await bill(tm, '100.00')
     await tag(tm, projA, '40.00')
-    await tag(tm, null, '10.00') // untagged OTel keeps its share
+    await tag(tm, null, '10.00')
     const o = await overlay(tm)
-    // weights A 40, untagged 10 -> A = 100 × 40/50, untagged = 100 × 10/50
     expect(o.get(projA)).toBeCloseTo(80, 6)
     expect(o.get(null)).toBeCloseTo(20, 6)
     const sum = [...o.values()].reduce((a, b) => a + b, 0)
@@ -235,13 +211,12 @@ describe('v_finance_project_overlay — the bill split', () => {
     const tm = await mkTeammate(teamId, 'over-bill')
     await bill(tm, '50.00')
     await tag(tm, projA, '50.00')
-    await tag(tm, projB, '30.00') // tagged OTel total 80 > bill 50
+    await tag(tm, projB, '30.00')
     const o = await overlay(tm)
-    // shares 50/80 and 30/80 of the bill
     expect(o.get(projA)).toBeCloseTo(31.25, 6)
     expect(o.get(projB)).toBeCloseTo(18.75, 6)
-    expect(o.get(null) ?? 0).toBeCloseTo(0, 6) // no untagged weight
+    expect(o.get(null) ?? 0).toBeCloseTo(0, 6)
     const sum = [...o.values()].reduce((a, b) => a + b, 0)
-    expect(sum).toBeCloseTo(50, 6) // sums back to the bill
+    expect(sum).toBeCloseTo(50, 6)
   })
 })

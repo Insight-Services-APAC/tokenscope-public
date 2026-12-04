@@ -1,11 +1,4 @@
-/*
- * PUT /api/v1/admin/org-setup/settings — set the top of the organisation and/or the
- * re-read cadence (docs/design/org-setup/00-spec.md). A top person different from the
- * stored one starts a placement-check cycle in the same transaction, so the page's
- * passes read the directory under the new top. Platform-admin only; audited with the
- * before and after values.
- */
-import { defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole } from '../../../../auth/rbac'
@@ -16,6 +9,8 @@ import { readValidated } from '../../../../utils/validated-body'
 import { loadOrgSetupSettings } from '../../../../reconciliation/org-setup-store'
 import { startPlacementCycle } from '../../../../reconciliation/placement-check-store'
 import { READ_CADENCES, type OrgSetupSettings } from '../../../../../shared/org-setup/contract'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
 const Body = z
   .object({
@@ -36,15 +31,14 @@ const Body = z
   })
   .strict()
 
-export default defineEventHandler(async (event): Promise<OrgSetupSettings> => {
+export default defineDecisionWritingHandler(async (event): Promise<OrgSetupSettings> => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {
-    // Lock before reading `before`, so two concurrent saves audit a consistent chain.
     await tx.execute(sql`SELECT 1 FROM org_setup_setting WHERE id FOR UPDATE`)
     const before = await loadOrgSetupSettings(tx)
     const top = body.top ?? before.top

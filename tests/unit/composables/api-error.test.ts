@@ -1,9 +1,3 @@
-/*
- * apiErrorDetail (SYS-5) — the single error-extraction chokepoint. The
- * precedence order matters: RFC-9457 Problem-Details bodies carry the human
- * text at data.data.detail and MUST win over h3's statusMessage; several
- * hand-rolled copies missed that path before the consolidation sweep.
- */
 import { describe, it, expect } from 'vitest'
 import { apiErrorDetail, isConfirmedRejection, mutationErrorDetail } from '../../../app/composables/useApiError'
 
@@ -41,13 +35,10 @@ describe('isConfirmedRejection / mutationErrorDetail', () => {
   it('only a 4xx with a body is a confirmed refusal', () => {
     expect(isConfirmedRejection({ statusCode: 409, data: { detail: 'taken' } })).toBe(true)
     expect(isConfirmedRejection({ status: 422, data: {} })).toBe(true)
-    // No response at all: a network failure, a CORS block, an aborted request.
     expect(isConfirmedRejection(new TypeError('Failed to fetch'))).toBe(false)
     expect(isConfirmedRejection({ message: '<no response> Failed to fetch' })).toBe(false)
-    // The server (or a gateway in front of it) failed: the change may have landed.
     expect(isConfirmedRejection({ statusCode: 500, data: { detail: 'boom' } })).toBe(false)
     expect(isConfirmedRejection({ statusCode: 504, data: {} })).toBe(false)
-    // A 4xx with no body did not come from our handler.
     expect(isConfirmedRejection({ statusCode: 408 })).toBe(false)
   })
 

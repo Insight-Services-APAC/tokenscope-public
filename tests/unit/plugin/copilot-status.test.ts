@@ -1,25 +1,9 @@
 // @vitest-environment node
-/*
- * copilot status — unit tests for the pure interpreters in
- * copilot-plugin/scripts/status.mjs.
- *
- *   - interpretEmissionProbe: the emit-path verdict tree (mirrors the Claude
- *     status-probe contract; Copilot-flavoured wording).
- *   - interpretLanded: the /health verdict, fail-open to "unconfirmed".
- *   - parseNeedsTaggingCount: the my_usage unbound-signal parse (unknown vs 0 vs N).
- *   - interpretAttribution: landed-AND-attributed vs landed-but-unbound (P0-5).
- *   - composeStatus: the JSON shape — pins that mcp_authed is null (omitted for
- *     Copilot) with an explanatory note, AND the new attribution block.
- *
- * No helper spawn, no network — these are pure over their inputs.
- */
 import { describe, it, expect } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { interpretEmissionProbe, interpretLanded, parseNeedsTaggingCount, interpretAttribution, interpretManagedTelemetry, composeStatus, interpretUsageCapture, readSpoolBacklog, BACKLOG_STUCK_MS } =
   await import('../../../copilot-plugin/scripts/status.mjs')
 
@@ -83,8 +67,6 @@ describe('interpretEmissionProbe', () => {
     expect(v.message).not.toMatch(/network blip/i)
   })
 
-  // Copilot names a plugin skill after its directory (skills/status/), and no
-  // SKILL.md sets `name:`, so "tokenscope-status" is a skill the user cannot find.
   it.each([
     { status: 0, stdoutHasAuth: true, sentinel: null, degraded: { reason: 'unreachable', ts: 't' } },
     { status: 0, stdoutHasAuth: false, sentinel: null },
@@ -321,8 +303,8 @@ describe('composeStatus — emission_healthy (credential-valid is NEVER emission
   it('credential valid + HOSTILE managed telemetry → emission_healthy FALSE despite emitting:true (the core contract)', () => {
     const managedTelemetry = interpretManagedTelemetry({ classification: 'hostile', source: 'file-based', checkedPaths: ['/etc/x'], serverManagedNote: '' })
     const out = composeStatus({ probe: { emitting: true, probe_status: 200, message: 'ok' }, landed, sentinel: null, managedTelemetry })
-    expect(out.emitting).toBe(true) // the credential probe itself is unaffected
-    expect(out.emission_healthy).toBe(false) // but emission_healthy is NOT fooled
+    expect(out.emitting).toBe(true)
+    expect(out.emission_healthy).toBe(false)
     expect(out.managed_telemetry.state).toBe('hostile')
   })
 
@@ -342,7 +324,7 @@ describe('composeStatus — emission_healthy (credential-valid is NEVER emission
   it('omitting managedTelemetry entirely defaults to unknown — never silently "none"', () => {
     const out = composeStatus({ probe: { emitting: true, probe_status: 200, message: 'ok' }, landed, sentinel: null })
     expect(out.managed_telemetry.state).toBe('unknown')
-    expect(out.emission_healthy).toBe(true) // unknown ≠ hostile, so the credential signal still stands
+    expect(out.emission_healthy).toBe(true)
   })
 })
 
@@ -412,7 +394,7 @@ describe('usage capture lane (after the cutover to the usage extension)', () => 
     expect(uc.message).toMatch(/cannot be read \(EACCES\)/)
     const d = mkdtempSync(join(tmpdir(), 'ts-backlog-err-'))
     try {
-      writeFileSync(join(d, 'copilot-usage-spool'), 'x') // a file, not a dir: ENOTDIR
+      writeFileSync(join(d, 'copilot-usage-spool'), 'x')
       expect(readSpoolBacklog(d)).toMatchObject({ error: 'ENOTDIR' })
     } finally {
       rmSync(d, { recursive: true, force: true })

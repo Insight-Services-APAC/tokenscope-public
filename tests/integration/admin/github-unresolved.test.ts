@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * Admin "Unresolved Copilot users" surface (identity-tail layer 3):
- *   GET  /api/v1/admin/reconciliation/github/unresolved — the live provider roster diffed
- *        against teammate_identity_map (both lanes) → the unmatched logins + context.
- *   POST /api/v1/admin/reconciliation/github/map — map a login → an existing teammate; writes
- *        the ENTERPRISE lane (source='admin-manual'), audited, so the reconciler then resolves it.
- *
- * The GitHub client + App-auth are MOCKED (no live calls); the DB is a real testcontainers PG
- * (so the roster read, the upsert, and the audit row are honest). Covers:
- *   - RBAC (developer → 403), input validation, not-found / non-github → 404/400
- *   - GET returns ONLY genuinely-unresolved logins (a mapped login drops out); PAT context
- *     (license org) vs App context (credits/day); a probe failure → clean 502 (never a partial
- *     list); SAFETY — the fake key never leaks
- *   - POST upserts the enterprise-lane row + audit event; rejects a provisional teammate; and the
- *     mapped login then RESOLVES through resolveGithubRoster (the money-path loop closes)
- */
 import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -29,18 +13,15 @@ import teammateSearchGet from '../../../server/api/v1/admin/reconciliation/githu
 
 const FAKE_SECRET = 'SUPER-SECRET-APP-KEY-DO-NOT-LEAK-xyz789'
 
-// Mutable client behaviour, shared with the hoisted mock.
 const stub = vi.hoisted(() => ({
   seats: [] as Array<{ assignee: { login: string }; organization?: { login: string } | null }>,
   userDailyCredits: [] as Array<{ login: string; credits: number }>,
   failSeats: null as unknown,
   failMetrics: null as unknown,
-  // Public-profile decoration: login -> profile, plus a forced failure.
   profiles: {} as Record<string, { name: string | null; email: string | null } | null>,
   failProfile: null as unknown,
   profileDelayMs: 0,
   profileCalls: [] as string[],
-  // Entra directory (searchDirectory / getDirectoryUserByMailOrUpn).
   directoryHits: [] as DirectoryUser[],
   failDirectory: null as unknown,
 }))
@@ -75,9 +56,7 @@ vi.mock('../../../server/azure/directory', () => ({
   },
 }))
 vi.mock('../../../server/reconciliation/adapters/github-app-auth', () => {
-  // eslint-disable-next-line @typescript-eslint/no-extraneous-class
-  class GithubAppAuth {}
-  return { GithubAppAuth }
+  return { GithubAppAuth: vi.fn(function GithubAppAuth() {}) }
 })
 
 let t: TestDb
@@ -167,14 +146,12 @@ beforeAll(async () => {
   const [prov] = await t.db.insert(schema.teammate).values({ entraOid: 'provisional:ur-1', email: 'shadow@x.test', role: 'developer', regionId, orgUnitId: ouId, provisional: true }).returning()
   provisionalId = prov!.id
 
-  // App-mode enterprise (github_app_id set), App key wired to the fake secret.
   process.env.NUXT_GITHUB_APP_KEY_URAPP = FAKE_SECRET
   const [appEnt] = await t.db.insert(schema.providerEnterprise).values({
     provider: 'github', externalId: APP_SLUG, displayName: 'App Unres Ent', reconciliationMode: 'reconciled', credentialSecretName: 'urapp', githubAppId: '9990001',
   }).returning()
   appEntId = appEnt!.id
 
-  // PAT-mode enterprise, PAT wired to the fake secret.
   process.env.NUXT_GITHUB_PAT_URPAT = FAKE_SECRET
   const [patEnt] = await t.db.insert(schema.providerEnterprise).values({
     provider: 'github', externalId: PAT_SLUG, displayName: 'PAT Unres Ent', reconciliationMode: 'reconciled', credentialSecretName: 'urpat',
@@ -204,7 +181,6 @@ beforeEach(async () => {
   stub.profileCalls = []
   stub.directoryHits = []
   stub.failDirectory = null
-  // A clean identity map each test (both lanes).
   await t.client`DELETE FROM teammate_identity_map WHERE system = 'github'`
 })
 
@@ -224,7 +200,6 @@ describe('GET unresolved — RBAC + validation', () => {
 
 describe('GET unresolved — PAT mode (seat roster)', () => {
   it('returns ONLY the unmapped seat logins, with license-org context', async () => {
-    // alice is already bound (enterprise lane); bob + carol are not.
     await t.db.insert(schema.teammateIdentityMap).values({
       teammateId: aliceId, system: 'github', identifier: 'alice', identifierKind: 'username', enterpriseSlug: PAT_SLUG,
     })
@@ -235,7 +210,7 @@ describe('GET unresolved — PAT mode (seat roster)', () => {
     ]
     const res = await callGet(evGet({ session: admin(), enterpriseId: patEntId }))
     expect(res.credentialKind).toBe('github-pat')
-    expect(res.logins.map((l) => l.login)).toEqual(['bob', 'carol']) // alice excluded, sorted
+    expect(res.logins.map((l) => l.login)).toEqual(['bob', 'carol'])
     expect(res.logins.find((l) => l.login === 'bob')).toMatchObject({ licenseOrg: 'acme-prod', credits: null })
     expect(res.logins.find((l) => l.login === 'carol')).toMatchObject({ licenseOrg: 'acme-demo' })
     expect(JSON.stringify(res)).not.toContain(FAKE_SECRET)
@@ -252,7 +227,6 @@ describe('GET unresolved — PAT mode (seat roster)', () => {
     expect(res.logins.find((l) => l.login === 'bob')).toMatchObject({ selfClaimedBy: bobEmail!.email })
     expect(res.logins.find((l) => l.login === 'carol')).toMatchObject({ licenseOrg: null, selfClaimedBy: null })
 
-    // The enterprise-lane bind verifies it: off the queue.
     await t.db.insert(schema.teammateIdentityMap).values({
       teammateId: bobId, system: 'github', identifier: 'bob', identifierKind: 'username', enterpriseSlug: PAT_SLUG, source: 'admin-manual',
     })
@@ -273,7 +247,6 @@ describe('GET unresolved — PAT mode (seat roster)', () => {
   it('a provider failure → clean 502 (never a partial/empty list)', async () => {
     stub.failSeats = { statusCode: 502, data: { status: 502, detail: `seats returned HTTP 403 token=${FAKE_SECRET}` } }
     await expect(callGet(evGet({ session: admin(), enterpriseId: patEntId }))).rejects.toMatchObject({ statusCode: 502 })
-    // And the thrown error carries no secret.
     const err = await callGet(evGet({ session: admin(), enterpriseId: patEntId })).catch((e) => e)
     expect(JSON.stringify(err.data ?? err)).not.toContain(FAKE_SECRET)
   })
@@ -328,7 +301,6 @@ describe('POST map — the money-path loop closes', () => {
     }))) as { id: string; enterpriseSlug: string; login: string; teammateId: string; source: string }
     expect(res).toMatchObject({ enterpriseSlug: PAT_SLUG, login: 'bob', teammateId: bobId, source: 'admin-manual' })
 
-    // The row is the enterprise lane (enterprise_slug = slug), source admin-manual, verified.
     const rows = await t.client<{ enterprise_slug: string | null; source: string; teammate_id: string; verified_at: string | null; license_org: string | null }[]>`
       SELECT enterprise_slug, source, teammate_id::text AS teammate_id, verified_at, license_org
       FROM teammate_identity_map WHERE system = 'github' AND lower(identifier) = 'bob'`
@@ -336,14 +308,11 @@ describe('POST map — the money-path loop closes', () => {
     expect(rows[0]).toMatchObject({ enterprise_slug: PAT_SLUG, source: 'admin-manual', teammate_id: bobId, license_org: 'acme-prod' })
     expect(rows[0]!.verified_at).not.toBeNull()
 
-    // Audit event written (subject = the teammate).
     expect(await auditCount('copilot-login-mapped', bobId)).toBe(1)
 
-    // The reconciler's roster reader now resolves the login → the loop is closed.
     const roster = await resolveGithubRoster(t.db, PAT_SLUG)
     expect(roster.get('bob')).toBe(bobId)
 
-    // And the login no longer appears as unresolved for the same seat roster.
     stub.seats = [{ assignee: { login: 'bob' }, organization: { login: 'acme-prod' } }]
     const unres = await callGet(evGet({ session: admin(), enterpriseId: patEntId }))
     expect(unres.logins).toHaveLength(0)
@@ -351,7 +320,6 @@ describe('POST map — the money-path loop closes', () => {
 
   it('is idempotent — a re-map cleanly re-binds (ON CONFLICT DO UPDATE), no 409', async () => {
     await mapPost(evPost({ session: admin(), body: { enterpriseId: patEntId, login: 'carol', teammateId: bobId } }))
-    // Re-map the SAME login to a DIFFERENT teammate (admin override).
     const res = (await mapPost(evPost({ session: admin(), body: { enterpriseId: patEntId, login: 'carol', teammateId: aliceId } }))) as { teammateId: string }
     expect(res.teammateId).toBe(aliceId)
     const rows = await t.client<{ teammate_id: string }[]>`
@@ -361,29 +329,18 @@ describe('POST map — the money-path loop closes', () => {
   })
 
   it('does NOT clobber a self-service link (NULL lane survives; enterprise lane still wins on read)', async () => {
-    // Self-link carol → alice (NULL lane); then admin-map carol → bob (enterprise lane).
     await t.db.insert(schema.teammateIdentityMap).values({
       teammateId: aliceId, system: 'github', identifier: 'carol', identifierKind: 'username', source: 'self',
     })
     await mapPost(evPost({ session: admin(), body: { enterpriseId: patEntId, login: 'carol', teammateId: bobId } }))
-    // BOTH rows coexist (different lanes).
     const rows = await t.client<{ enterprise_slug: string | null; teammate_id: string }[]>`
       SELECT enterprise_slug, teammate_id::text AS teammate_id FROM teammate_identity_map
       WHERE system='github' AND lower(identifier)='carol' ORDER BY enterprise_slug NULLS LAST`
     expect(rows).toHaveLength(2)
-    // The reader picks the ENTERPRISE lane (bob), never the self-link (alice).
     const roster = await resolveGithubRoster(t.db, PAT_SLUG)
     expect(roster.get('carol')).toBe(bobId)
   })
 })
-
-/*
- * ── The map picker's directory fall-through, and the profile hint that feeds it ──
- *
- * These cover the fix for the structural emptiness described in teammate-search.get.ts's
- * header: everyone on the unresolved list is, by construction, someone `teammate` does not
- * contain, so a teammate-only picker could never resolve them.
- */
 
 function evSearch(opts: { session: Session; q?: string; limit?: string }) {
   const parts: string[] = []
@@ -407,8 +364,6 @@ function evSearch(opts: { session: Session; q?: string; limit?: string }) {
 type SearchResult = { teammates: Array<{ id: string; email: string }>; directory: Array<{ oid: string; email: string; displayName: string | null }>; directoryError?: string | null }
 const callSearch = (e: ReturnType<typeof evSearch>) => teammateSearchGet(e) as Promise<SearchResult>
 
-// Stable per-email oids: POST /map binds on the oid, so a test that searches then maps must
-// see the SAME oid both times.
 const OIDS: Record<string, string> = {}
 function dirUser(email: string, displayName: string, over: Partial<DirectoryUser> = {}): DirectoryUser {
   return {
@@ -436,9 +391,6 @@ describe('GET teammate-search — the directory fall-through', () => {
   })
 
   it('an UNRELATED teammate match does NOT suppress the directory result', async () => {
-    // The teammate search is a substring ILIKE. An empty-only fall-through let one incidental
-    // hit hide the person actually being looked for, which is the bug this endpoint exists to
-    // fix, reintroduced one layer up.
     stub.directoryHits = [dirUser('ann.jose@example.test', 'Ann Jose')]
     const res = await callSearch(evSearch({ session: admin(), q: 'a' }))
     expect(res.teammates.length).toBeGreaterThan(0)
@@ -483,7 +435,6 @@ describe('GET teammate-search — the directory fall-through', () => {
   })
 
   it('honours limit on the directory hits', async () => {
-    // The query must match NO teammate, or the empty-only fall-through never fires.
     stub.directoryHits = Array.from({ length: 8 }, (_, i) => dirUser(`zz${i}@example.test`, `Zz ${i}`))
     const res = await callSearch(evSearch({ session: admin(), q: 'zz-nobody', limit: '3' }))
     expect(res.directory).toHaveLength(3)
@@ -512,8 +463,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   })
 
   it('an UNKNOWN enterprise provisions nothing — validation precedes every write', async () => {
-    // The ordering guarantee: an earlier revision provisioned before resolving the enterprise,
-    // so a bad enterpriseId still minted (and could re-home) a teammate before 404ing.
     const email = 'ordering.probe@example.test'
     stub.directoryHits = [dirUser(email, 'Ordering Probe')]
     await expect(mapPost(evPost({
@@ -536,7 +485,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   it('an EXCLUDED (privileged/service) directory identity is refused → 422, nothing created', async () => {
     const email = 'adm.svc@example.test'
     stub.directoryHits = [dirUser(email, 'Admin Service', { upn: 'adm.svc@example.test' })]
-    // Patterns must pin a real domain (validateExclusionPattern), else they are skipped on load.
     await t.client`INSERT INTO directory_exclusion_pattern (pattern, note) VALUES ('adm.*@example.test', 'test')`
     try {
       await expect(mapPost(evPost({
@@ -560,13 +508,10 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
     expect(res.provisioned).toBe(true)
     expect(await countTeammates(email)).toBe(1)
 
-    // The provisioned teammate must be a VALID attribution target — the money path filters on
-    // NOT provisional AND is_active, and this row has to pass both.
     const tm = await t.client<{ provisional: boolean; is_active: boolean; entra_oid: string }[]>`
       SELECT provisional, is_active, entra_oid FROM teammate WHERE id = ${res.teammateId}::uuid`
     expect(tm[0]!.provisional).toBe(false)
     expect(tm[0]!.is_active).toBe(true)
-    // Bound on the Entra OID, not a bill placeholder — this came from a directory pick.
     expect(tm[0]!.entra_oid).toBe(OIDS[email])
 
     const map = await t.client<{ teammate_id: string; enterprise_slug: string }[]>`
@@ -583,9 +528,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
     expect(audit).toHaveLength(1)
     expect(audit[0]!.payload).toMatchObject({ provisioned: true, adopted: false, directory_oid: OIDS[email], source: 'admin-manual' })
 
-    // The PROVISIONING is separately audited against the acting admin. Asserting only the bind
-    // row would leave the creation of the teammate itself untested, which is the write that
-    // most needs an actor on it.
     const provAudit = await t.client<{ event_type: string; actor_teammate_id: string }[]>`
       SELECT event_type, actor_teammate_id::text AS actor_teammate_id FROM audit_event
       WHERE subject_id = ${res.teammateId}::uuid AND event_type = 'teammate-provisioned'`
@@ -594,9 +536,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   })
 
   it('a SECOND map for the same person reuses the teammate and creates no duplicate', async () => {
-    // Self-contained: an earlier revision relied on the PRECEDING test's committed row, so it
-    // passed in file order and failed when run alone. A test that only holds in sequence is
-    // asserting the suite's history, not the behaviour.
     const email = 'reuse.probe@example.test'
     stub.directoryHits = [dirUser(email, 'Reuse Probe')]
     const first = await mapPost(evPost({
@@ -616,9 +555,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   })
 
   it('ADOPTS a `bill:` placeholder holding that email rather than minting a second teammate', async () => {
-    // The bill-driven provisioner may already have created a placeholder for this person's
-    // cost. The directory pick confirms the identity, so it must UPGRADE that row, and must
-    // report `adopted` rather than `provisioned` — nothing was minted.
     const email = 'placeheld@example.test'
     await t.db.insert(schema.teammate).values({
       entraOid: `bill:${email}`, email, role: 'developer', regionId, orgUnitId: ouId,
@@ -636,11 +572,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   })
 
   it('a REGION admin cannot force another region via licenseOrg, and provisions nothing', async () => {
-    /*
-     * licenseOrg is client-supplied, so it only PROPOSES a region. Two clamps enforce the
-     * outcome (the candidate-region clamp before the write, the target clamp after it), so this
-     * asserts the GUARANTEE, not one specific clamp: 403, and no row left behind either way.
-     */
     const [otherRegion] = await t.db.insert(schema.region).values({ code: 'ur-r2', displayName: 'UR R2' }).returning()
     await t.client`
       INSERT INTO provider_org (provider, external_org_id, display_name, region_id)
@@ -656,12 +587,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
   })
 
   it('a bind refused AFTER provisioning rolls the provisioning back (the tx guarantee)', async () => {
-    /*
-     * The clamp on the CURRENTLY-bound teammate runs after the target is resolved, so it is the
-     * one refusal that can fire with a freshly-provisioned row already written. Provisioning
-     * used to run outside this transaction, which meant that row survived the 403 as an
-     * unaudited orphan. It must not.
-     */
     const [regionB] = await t.db.insert(schema.region).values({ code: 'ur-r3', displayName: 'UR R3' }).returning()
     const [ouB] = await t.db.insert(schema.orgUnit).values({ regionId: regionB!.id, path: 'b.svc', code: 'b-svc', displayName: 'B Svc', unitType: 'bu' }).returning()
     const [bTeam] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-ur-b', email: 'b@x.test', role: 'developer', regionId: regionB!.id, orgUnitId: ouB!.id }).returning()
@@ -678,7 +603,6 @@ describe('POST map — directoryOid mode (provision inside the map tx)', () => {
     }))).rejects.toMatchObject({ statusCode: 403 })
 
     expect(await countTeammates(email)).toBe(0)
-    // And the existing binding is untouched.
     const still = await t.client<{ teammate_id: string }[]>`
       SELECT teammate_id::text AS teammate_id FROM teammate_identity_map
       WHERE system = 'github' AND lower(identifier) = 'already-bound-login'`
@@ -704,7 +628,6 @@ describe('GET unresolved — the self-asserted profile hint', () => {
   })
 
   it('a profile FAILURE leaves the list intact with null hints (best-effort, never fatal)', async () => {
-    // The hint is a convenience over the list; losing it must not lose the list.
     stub.seats = [{ assignee: { login: 'annstephyjose' }, organization: { login: 'acme-partner-demo' } }]
     stub.failProfile = new Error('403 from github')
     const res = await callGet(evGet({ session: admin(), enterpriseId: patEntId }))
@@ -717,29 +640,17 @@ describe('GET unresolved — the self-asserted profile hint', () => {
     stub.seats = Array.from({ length: 40 }, (_, i) => ({ assignee: { login: `user${i}` }, organization: { login: 'org-a' } }))
     const res = await callGet(evGet({ session: admin(), enterpriseId: patEntId }))
     expect(res.logins.length).toBe(40)
-    // EXACTLY the cap, not "at most": `toBeLessThanOrEqual` also passes when decoration is
-    // deleted entirely, so it proved the cap without ever proving the feature.
     expect(stub.profileCalls.length).toBe(25)
-    expect(new Set(stub.profileCalls).size).toBe(25) // no login fetched twice by the workers
+    expect(new Set(stub.profileCalls).size).toBe(25)
   })
 
   it('returns the list without hints rather than waiting on a hung profile API', async () => {
-    // The deadline is what makes "best-effort" true: a provider that HANGS (rather than fails)
-    // would otherwise hold a list that is already complete and correct.
-    // Slow, not frozen: a provider that never returns proves only that the race fires. A
-    // provider that returns each call slowly is what exposes workers still dequeuing after
-    // the deadline, which is the leak that costs the provider quota.
     stub.seats = Array.from({ length: 40 }, (_, i) => ({ assignee: { login: `slow${i}` }, organization: { login: 'org-a' } }))
     stub.profileDelayMs = 1_500
     const started = Date.now()
     const res = await callGet(evGet({ session: admin(), enterpriseId: patEntId }))
     expect(res.logins).toHaveLength(40)
-    // Bounded NEAR the 4s deadline, not merely under some generous ceiling: 25 calls at 1.5s
-    // with concurrency 5 is ~7.5s unbounded, so a 30s threshold passed with no deadline at all.
     expect(Date.now() - started).toBeLessThan(6_000)
-    // And the abandoned workers must STOP. Racing the deadline bounds the response only; if the
-    // pool keeps dequeuing, a 40-login list quietly issues 40 provider calls after the admin
-    // already has their answer.
     const afterReturn = stub.profileCalls.length
     await new Promise((r) => setTimeout(r, 3_000))
     expect(stub.profileCalls.length).toBe(afterReturn)

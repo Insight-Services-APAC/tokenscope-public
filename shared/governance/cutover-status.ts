@@ -1,11 +1,3 @@
-/*
- * What the Provider governance page calls each governance cutover status
- * (#545). The page used to print the raw status (`not_started`); every badge
- * now reads from this one map. The statuses are server/governance/cutover.ts
- * `CutoverStatus`; tests/unit/shared/cutover-status.test.ts keeps the two in
- * step.
- */
-
 export const CUTOVER_STATUSES = ['not_started', 'preflight_verified', 'activated', 'rolled_back'] as const
 export type CutoverStatusKey = (typeof CUTOVER_STATUSES)[number]
 
@@ -16,7 +8,31 @@ export const CUTOVER_STATUS_LABELS: Record<CutoverStatusKey, string> = {
   rolled_back: 'Rolled back',
 }
 
-/** The badge text for a status. An unknown status says so rather than printing a key. */
 export function cutoverStatusLabel(status: string | null | undefined): string {
   return (CUTOVER_STATUS_LABELS as Record<string, string>)[status ?? ''] ?? 'Unknown'
+}
+
+export interface CutoverPreviewUnit {
+  name: string
+  verdict: 'billed' | 'tracked'
+}
+
+function accountName(u: { kind: string; provider: string; externalRef: string }): string {
+  const provider = u.provider === 'anthropic' ? 'Anthropic' : u.provider === 'github' ? 'GitHub' : u.provider
+  const what = u.kind === 'provider_enterprise' ? 'enterprise' : 'organisation'
+  return `${provider} ${what} ${u.externalRef}`
+}
+
+export function cutoverPreview(snapshot: unknown): CutoverPreviewUnit[] {
+  const units = (snapshot as { units?: unknown } | null | undefined)?.units
+  if (!Array.isArray(units)) return []
+  const out: CutoverPreviewUnit[] = []
+  for (const u of units) {
+    if (!u || typeof u !== 'object') continue
+    const { kind, provider, externalRef, verdict } = u as Record<string, unknown>
+    if (typeof kind !== 'string' || typeof provider !== 'string' || typeof externalRef !== 'string') continue
+    if (verdict !== 'billed' && verdict !== 'tracked') continue
+    out.push({ name: accountName({ kind, provider, externalRef }), verdict })
+  }
+  return out
 }

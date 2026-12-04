@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * The self-served Claude Code marketplace (docs/design/self-served-marketplace.md).
- *
- * Pins, through the real routes on a real HTTP listener:
- *   - marketplace.json pins the sha256 of the bytes the zip route serves, and
- *     names the zip by version + sha8
- *   - the zip is the plugin/ tree and nothing else, both origin rewrites land,
- *     .sh entries are 0755, and an independent reader (Python zipfile) accepts it
- *   - the rewrite works on the PUBLIC shape too (both defaults already emptied)
- *   - same input, same bytes (replicas must agree)
- *   - 503 when the origin is unpinned, http or loopback; 404 for any other zip name
- *   - refuses an injected enrollment secret, a symlink, a missing rewrite target
- */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { createHash } from 'node:crypto'
@@ -43,7 +30,6 @@ function scratch(): string {
   return d
 }
 
-/** Read a zip with Python's zipfile: names, unix modes, contents; testzip() checks every CRC. */
 function readZip(bytes: Buffer): { name: string; mode: number; text: string }[] {
   const f = join(scratch(), 'p.zip')
   writeFileSync(f, bytes)
@@ -138,7 +124,6 @@ describe('served marketplace routes', () => {
     const by = Object.fromEntries(entries.map((e) => [e.name, e]))
     expect(JSON.parse(by['.claude-plugin/plugin.json']!.text).userConfig.server_url.default).toBe(ORIGIN)
     expect(by['scripts/api-base.mjs']!.text).toContain(`export const DEFAULT_API_BASE = "${ORIGIN}"`)
-    // A literal: Claude Desktop's /mcp Connect cannot expand a userConfig template.
     expect(JSON.parse(by['.mcp.json']!.text).mcpServers.tokenscope).toEqual({
       type: 'http',
       url: `${ORIGIN}/api/v1/mcp`,

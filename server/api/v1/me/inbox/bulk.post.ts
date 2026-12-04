@@ -1,29 +1,9 @@
-/*
- * POST /api/v1/me/inbox/bulk — change the state of several of one's own inbox
- * items at once (#574).
- *
- * Two shapes (shared/schemas/inbox.ts InboxBulkBody):
- *   - `{ ids, ack_state }`: the rows ticked on /inbox, with Mark read, Resolve
- *     or Dismiss. Only the caller's own items are changed; any other id (another
- *     teammate's, or one that does not exist) comes back in `not_changed`, as
- *     does an item already in that state. Mark read changes only UNREAD items:
- *     it must never reopen a resolved or dismissed one.
- *   - `{ all_unread: { category?, group?, severity? }, ack_state: 'read' }`:
- *     "Mark all read" — every unread item of the caller's matching the page's
- *     filters (server/inbox/filters.ts, the list route's own SQL), including the
- *     ones past the pages loaded so far.
- *
- * One transaction: the UPDATE and one `inbox-acked` audit row per changed item,
- * the same event the single-item PATCH writes, inside withRequestRls (the RLS
- * rule in server/db/audit.ts). Resolve behaves as the single Resolve does: it
- * sets the state, nothing else (an over-budget item is not re-raised for the
- * month either way, budget-alert.ts).
- */
 import { defineEventHandler, readBody } from 'h3'
 import { sql } from 'drizzle-orm'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { requireAuth } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'
+import { markRead } from '../../../../alerts'
 import { recordAuditEvents } from '../../../../db/audit'
 import {
   InboxBulkAllUnreadBody,
@@ -36,15 +16,12 @@ import { kindFiltersSql } from '../../../../inbox/filters'
 export interface InboxBulkResult {
   ack_state: string
   changed: number
-  /** Ids mode only: the requested ids that were not changed (not yours, missing, or already in that state). */
   not_changed: string[]
 }
 
 export default defineEventHandler(async (event): Promise<InboxBulkResult> => {
   assertSameOrigin(event)
   const session = await requireAuth(event)
-  // Validate against the shape the body names (`all_unread` or not), so a 400
-  // says which field and rule failed rather than a union's "Invalid input".
   const raw = await readBody(event)
   const schema =
     raw && typeof raw === 'object' && 'all_unread' in (raw as object) ? InboxBulkAllUnreadBody : InboxBulkIdsBody
@@ -59,8 +36,6 @@ export default defineEventHandler(async (event): Promise<InboxBulkResult> => {
 
     if ('ids' in body) {
       const ids = [...new Set(body.ids)]
-      // Mark read only moves unread items; Resolve and Dismiss move anything
-      // not already in that state.
       const stateGuard =
         body.ack_state === 'read' ? sql`ack_state = 'unread'` : sql`ack_state <> ${body.ack_state}`
       const rows = await tx.execute<{ id: string }>(sql`
@@ -85,6 +60,8 @@ export default defineEventHandler(async (event): Promise<InboxBulkResult> => {
       `)
       changedIds = rows.map((r) => r.id)
     }
+
+    await markRead(tx, changedIds)
 
     await recordAuditEvents(
       tx,

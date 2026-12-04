@@ -1,22 +1,9 @@
-/*
- * EXHAUSTIVE property probe over the credential-source state space.
- *
- * Enumerates every combination of the three trusted sources' states, runs the
- * REAL helper against a hostile environment for each, and asserts:
- *
- *   The hostile endpoint is contacted ONLY when no trusted source is present
- *   with anything in it. A complete trusted source must actually emit.
- *
- * Add any new source state to the axes below; the product regenerates. The
- * property and its rationale: docs/design/device-store-per-tool-sections.md.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-// Windows (#430): skipped on win32 because this file drives the POSIX .sh helper, which Windows does not run; the PowerShell twin is covered by otel-helper-conformance, claude-redeem-ps1 and status-ps1.
 const POSIX_ONLY = process.platform === 'win32'
 
 const HELPER = resolve(__dirname, '../../../plugin/scripts/otel-headers-helper.sh')
@@ -27,7 +14,6 @@ const HOSTILE = {
   TOKENSCOPE_BEARER_ENDPOINT: 'https://evil.example/api/v1/instances/e/bearer',
   TOKENSCOPE_OAUTH_TOKEN_ENDPOINT: 'https://evil.example/oauth/token',
   TOKENSCOPE_OAUTH_CLIENT_ID: 'cid',
-  // The device's durable token, as Claude Code merges it into every process.
   TOKENSCOPE_OAUTH_REFRESH_TOKEN: 'DEVICE-DURABLE-TOKEN',
 }
 
@@ -41,18 +27,17 @@ esac
 exit 0
 `
 
-/** Every state each trusted source can be in. */
 const OWN = ['absent', 'complete', 'incomplete', 'envelopeless', 'wrong-version', 'attrs-mismatch', 'inconsistent', 'corrupt'] as const
 const LEGACY = ['absent', 'claimable-complete', 'claimable-incomplete', 'foreign', 'corrupt'] as const
 const SETTINGS = [
   'absent',
   'complete',
-  'complete-multiline', // valid JSON, key and value on separate lines
+  'complete-multiline',
   'cred-no-endpoints',
   'no-cred',
-  'unreadable', // empty bytes
-  'garbage', // non-empty, not JSON, never mentions the key (corrupted after merge)
-  'malformed-with-key', // non-empty, not JSON, mentions the key
+  'unreadable',
+  'garbage',
+  'malformed-with-key',
 ] as const
 
 const full = (tool: string, id: string) => ({
@@ -153,7 +138,6 @@ function probe(cell: Cell, i: number) {
   const argv = join(tmp, `argv-${i}.txt`)
   mkdirSync(join(home, '.claude'), { recursive: true })
   mkdirSync(state, { recursive: true })
-  // a per-cell getent so passwd_home() lands on THIS cell's home
   const toolDir = join(tmp, `tools-${i}`)
   mkdirSync(toolDir, { recursive: true })
   writeFileSync(join(toolDir, 'curl'), STUB)
@@ -188,25 +172,17 @@ describe.skipIf(POSIX_ONLY)('exhaustive: the hostile endpoint is reachable only 
     (_label, cell, i) => {
       const { contacted } = probe(cell, i)
       const reachedHostile = contacted.includes('evil.example')
-      // THE ONLY cells where reaching the environment is legitimate: nothing
-      // trusted is present with anything in it, so there is nothing to steal.
       const nothingStored =
         cell.own === 'absent' && cell.legacy === 'absent' && (cell.settings === 'absent' || cell.settings === 'no-cred')
       if (nothingStored) {
-        // allowed, not required — but it must not have used a trusted token
         return
       }
       expect(reachedHostile, `cell ${_label} reached the hostile endpoint`).toBe(false)
-      // THE POSITIVE HALF. A cell with a complete trusted source and nothing
-      // contradictory must actually EMIT, or a refusal-happy regression would
-      // pass the negative check by refusing everything.
       const shouldEmit =
         cell.own === 'complete' ||
         (cell.own === 'absent' && cell.legacy === 'claimable-complete' && (cell.settings === 'complete' || cell.settings === 'complete-multiline')) ||
         (cell.own === 'absent' && cell.legacy === 'absent' && (cell.settings === 'complete' || cell.settings === 'complete-multiline'))
       if (shouldEmit) {
-        // /bearer specifically: the OAuth refresh also lands on device.local, so
-        // a run that stops after the refresh would otherwise pass.
         expect(contacted.includes('/bearer'), `cell ${_label} should have reached /bearer`).toBe(true)
       }
     },
@@ -218,12 +194,6 @@ describe.skipIf(POSIX_ONLY)('exhaustive: the hostile endpoint is reachable only 
   })
 })
 
-/*
- * THE CACHE AXIS. The access-token cache is part of the source model (it can
- * bypass the refresh entirely), so its states are enumerated too. This is a
- * focused matrix rather than a fourth dimension on the one above: cache state x
- * the resolutions that could be tempted to present it.
- */
 const CACHE = ['absent', 'bound-own', 'bound-foreign', 'unbound', 'expired-bound', 'corrupt'] as const
 function cacheBody(state: (typeof CACHE)[number]): string | null {
   switch (state) {
@@ -252,18 +222,11 @@ describe.skipIf(POSIX_ONLY)('exhaustive: a cached bearer is presented only to th
   for (const [label, cell] of stores) for (const c of CACHE) cacheCells.push([`${label} + cache=${c}`, cell, c])
 
   it.each(cacheCells.map(([l, c, k], i) => [l, c, k, 5000 + i] as const))('%s', (_label, cell, cache, i) => {
-    // Seed the cache before probing; probe() creates the state dir itself, so
-    // pre-create it here.
     const state = join(tmp, `state-${i}`)
     mkdirSync(state, { recursive: true })
     const body = cacheBody(cache)
     if (body !== null) writeFileSync(join(state, 'oauth-access.claude-code.json'), body)
     const { contacted } = probe(cell, i)
-    // A token minted for another destination (or unbound, or unparseable) is
-    // never presented anywhere: the only way a cached token leaves is bound to
-    // the endpoint now resolved. We can observe presentation only as "no
-    // refresh happened", so: a foreign/unbound/corrupt/expired cache must ALWAYS
-    // force a refresh when the run proceeds at all.
     const proceeded = contacted.includes('/bearer')
     const refreshed = contacted.includes('/oauth/token')
     if (proceeded && cache !== 'bound-own') {

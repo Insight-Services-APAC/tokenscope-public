@@ -1,8 +1,3 @@
-/*
- * The body of a directory placement rule: the upsert route
- * (directory-region-rules.post.ts) and the placement-check rule preview validate
- * the same shape, so a preview cannot accept a rule the upsert would refuse.
- */
 import { z } from 'zod'
 import { isRegionAttributeKey, isMatchMode } from '../placement/region-attributes'
 
@@ -12,7 +7,6 @@ export const DirectoryRegionRuleBody = z
     match_mode: z.string().refine(isMatchMode, "match_mode must be 'exact' or 'prefix'").default('exact'),
     match_value: z.string().trim().min(1).max(200),
     region_id: z.string().uuid().optional(),
-    /** A cost-owning unit. Its region becomes the rule's region — never both. */
     org_unit_id: z.string().uuid().optional(),
   })
   .refine(

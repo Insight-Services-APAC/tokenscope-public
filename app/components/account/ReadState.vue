@@ -1,26 +1,12 @@
 <script setup lang="ts">
-/*
- * AccountReadState — one My account card's read, in its three honest states
- * (#581): loading (a skeleton), failed (it says so and offers Retry), loaded
- * (the card's own content, empty or not).
- *
- * The page used to await six reads in a row and print a confident empty for
- * any that failed ("No enrolled devices yet"). A failed read is not an empty
- * one: it renders here as a failure, and the slot (where the "none yet" lines
- * live) only renders once the read has landed.
- */
 import { computed } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
 
 const props = defineProps<{
-  /** The read has not landed yet (and there is nothing to show from before). */
   loading: boolean
-  /** The read's error, null when healthy. */
   error: unknown
-  /** What failed, in the reader's words: "your devices". */
   label: string
-  /** What the failure means for the reader. */
   failSub?: string
   testid: string
 }>()

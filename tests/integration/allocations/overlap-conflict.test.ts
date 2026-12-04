@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Allocation write-path robustness (API-6 + SYS-1/SYS-2 adoption) —
- * handler-level against testcontainers Postgres (the lifecycle-policy.test.ts
- * harness pattern: direct h3 event mocking, no Nuxt boot).
- *
- * Regressions pinned:
- *   - PATCH effective overlapping a sibling → 409 from the gist EXCLUDE
- *     translation (was a raw 23P01 → 500)
- *   - garbage tstzrange / oversized budget rejected with 400 BEFORE Postgres
- *     (was 22007/22003 → 500)
- *   - malformed allocation id → 400 via requireUuidParam (representative
- *     route for the SYS-1 sweep; the old 36-char regex 500'd on ::uuid)
- *   - GET returns normalised effective_from/effective_to ISO fields (FE-1)
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -222,7 +208,6 @@ describe('API-6 / SYS-2 — overlap is a clean 409', () => {
       ),
     ).rejects.toMatchObject({ statusCode: 409 })
 
-    // The aborted write must not have moved the row (tx rollback).
     const rows = await t.db
       .select({ effective: schema.allocation.effective })
       .from(schema.allocation)
@@ -249,7 +234,6 @@ describe('API-6 / SYS-2 — overlap is a clean 409', () => {
 
 describe('mig 0052 — top-ups stack (overlapping top-ups allowed)', () => {
   it('two OVERLAPPING top-ups on the same project both persist', async () => {
-    // First top-up covering all of June.
     const first = (await topupsPost(
       ev({
         method: 'POST',
@@ -260,9 +244,6 @@ describe('mig 0052 — top-ups stack (overlapping top-ups allowed)', () => {
     )) as { id: string }
     expect(first.id).toBeTruthy()
 
-    // Second top-up FULLY OVERLAPPING the first — would have tripped the gist
-    // EXCLUDE (409) before mig 0052. The user's exact case: a budget already
-    // has a top-up and needs another for the same month.
     const second = (await topupsPost(
       ev({
         method: 'POST',
@@ -274,17 +255,12 @@ describe('mig 0052 — top-ups stack (overlapping top-ups allowed)', () => {
     expect(second.id).toBeTruthy()
     expect(second.id).not.toBe(first.id)
 
-    // Both rows persisted; the project's June budget now sums baseline + both
-    // top-ups (fetchProjectAllocation's @> now() sum).
     const cnt = await t.db.execute<{ c: string }>(sql`
       SELECT COUNT(*)::text AS c FROM allocation
       WHERE scope_id = ${projectId}::uuid AND allocation_kind = 'top-up'
     `)
     expect(Number([...cnt][0]!.c)).toBeGreaterThanOrEqual(2)
   })
-  // NB: the baseline-overlap 409 tests above run against the SAME post-0052
-  // schema, so they already prove baselines stay mutually non-overlapping —
-  // the partial rebuild preserved that guarantee.
 })
 
 describe('FE-1 (server half) — normalised effective bounds', () => {
@@ -299,8 +275,6 @@ describe('FE-1 (server half) — normalised effective bounds', () => {
 })
 
 describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
-  // Its own project + baseline so the cap count is not shared with the
-  // stacking test above. Future ranges: the cap counts LIVE top-ups only.
   const FUTURE = '[2027-03-01T00:00:00Z,2027-04-01T00:00:00Z)'
   let capProjectId = ''
   let capBaselineId = ''
@@ -383,13 +357,12 @@ describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
     ).rejects.toMatchObject({ statusCode: 400 })
     expect(await topupCount()).toBe(before)
     const ok = (await topupsPost(
-      ev({ method: 'POST', id: capBaselineId, body: { budget_usd: '1000000.00', effective: FUTURE }, session: finops() }),
+      ev({ method: 'POST', id: capBaselineId, body: { budget_usd: '1000000.00', effective: FUTURE, acknowledged_warning: 'This top-up is $1,000,000. Check the amount.' }, session: finops() }),
     )) as { id: string }
     expect(ok.id).toBeTruthy()
   })
 
   it(`the ${MAX_LIVE_TOPUPS_PER_PROJECT + 1}th LIVE top-up is a 409 and inserts nothing; old expired ones do not count`, async () => {
-    // An expired top-up recorded long ago must not consume quota.
     const [oldEvt] = await t.db
       .insert(schema.auditEvent)
       .values({
@@ -401,7 +374,6 @@ describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
       scopeType: 'project', scopeId: capProjectId, budgetUsd: '1.00',
       effective: '[2020-01-01T00:00:00Z,2020-02-01T00:00:00Z)', allocationKind: 'top-up', auditEventId: oldEvt!.id,
     })
-    // Fill the live quota through the route itself.
     const live = async () =>
       Number(
         [
@@ -420,7 +392,6 @@ describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
       topupsPost(ev({ method: 'POST', id: capBaselineId, body: { budget_usd: '1.00', effective: FUTURE }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 409 })
     expect(await topupCount()).toBe(before)
-    // An already-ended top-up is still a new row: the full cap refuses it too.
     await expect(
       topupsPost(
         ev({ method: 'POST', id: capBaselineId, body: { budget_usd: '1.00', effective: '[2020-03-01T00:00:00Z,2020-04-01T00:00:00Z)' }, session: finops() }),
@@ -455,7 +426,6 @@ describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
     expect(Number(row!.c)).toBe(MAX_LIVE_TOPUPS_PER_PROJECT)
   })
 
-  // Runs after the cap test: the project now holds the full live quota plus one old expired top-up.
   it('PATCH cannot revive an expired top-up past the live cap, nor raise a top-up above the ceiling', async () => {
     const pick = async (live: boolean) =>
       [
@@ -470,23 +440,19 @@ describe('H32 — top-up role gate, per-project cap, amount ceiling', () => {
     await expect(
       allocationPatch(ev({ method: 'PATCH', id: expired.id, body: { budget_usd: '1.00', effective: FUTURE }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 409 })
-    expect((await pick(false)).id).toBe(expired.id) // still expired
+    expect((await pick(false)).id).toBe(expired.id)
 
     const live = await pick(true)
     await expect(
       allocationPatch(ev({ method: 'PATCH', id: live.id, body: { budget_usd: '1000000.01', effective: FUTURE }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 400 })
-    // The cap reads the REQUEST's clock, not the database's: pinned past FUTURE's
-    // end, nothing is live, so the same revival is allowed.
     const pinned = ev({ method: 'PATCH', id: expired.id, body: { budget_usd: '1.00', effective: FUTURE }, session: finops() }) as unknown as {
       context: Record<string, unknown>
     }
     pinned.context.serverClock = resolveServerClock(new Date('2030-01-01T00:00:00Z'))
     await expect(allocationPatch(pinned as never)).resolves.toMatchObject({ id: expired.id })
-    // Restore it as expired so the next assertions see the full quota again.
     await t.db.execute(sql`UPDATE allocation SET effective = '[2020-01-01T00:00:00Z,2020-02-01T00:00:00Z)' WHERE id = ${expired.id}::uuid`)
 
-    // A live top-up edited within limits is not counted against itself.
     const ok = (await allocationPatch(
       ev({ method: 'PATCH', id: live.id, body: { budget_usd: '2.00', effective: FUTURE }, session: finops() }),
     )) as { id: string }
@@ -519,7 +485,6 @@ describe('a demo clock pin never reaches a write (NUXT_DEPLOY_ENV=sandbox)', () 
       .values({ entraOid: 'oid-oc-expm', email: 'oc-expm@x.test', role: 'developer', regionId, orgUnitId: ouId })
       .returning()
     exPmId = ex!.id
-    // A project manager whose tenure has ended.
     await t.db.insert(schema.projectAssignment).values({
       projectId: p!.id, teammateId: exPmId, effective: '[2024-01-01T00:00:00+00,2025-01-01T00:00:00+00)', role: 'manager',
     })
@@ -617,7 +582,6 @@ describe('per-developer caps: /split is audited and is the only writer', () => {
       ...(await t.db.execute<{ budget_usd: string }>(sql`SELECT budget_usd::text AS budget_usd FROM allocation WHERE id = ${cap!.id}::uuid`)),
     ]
     expect(after!.budget_usd).toBe('400.00')
-    // The pool itself is still editable.
     await expect(
       allocationPatch(ev({ method: 'PATCH', id: poolId, body: { budget_usd: '1200.00', effective: PERIOD }, session: finops() })),
     ).resolves.toMatchObject({ id: poolId })
@@ -640,10 +604,6 @@ describe('H33 — allocation list paging is deterministic under equal budgets', 
         effective: `[2028-0${i + 1}-01T00:00:00Z,2028-0${i + 2}-01T00:00:00Z)`, allocationKind: 'top-up', auditEventId: evt!.id,
       })
     }
-    // #632: the list pages by whole PROJECTS (limit/offset count projects,
-    // `total` is projects, `total_lines` lines). The H33 guarantee stands at
-    // that grain: walking the pages repeats no line and skips none, in the
-    // same total order as one big page.
     type Page = {
       allocations: Array<{ id: string; scope_id: string; budget_usd: string; effective_from: string | null }>
       total: number
@@ -658,7 +618,6 @@ describe('H33 — allocation list paging is deterministic under equal budgets', 
     }
     expect(new Set(seen).size).toBe(first.total_lines)
     expect(seen).toEqual(first.allocations.map((a) => a.id))
-    // Equal budgets within one project: newest period first, all six together.
     const tied = first.allocations.filter((a) => a.scope_id === p!.id)
     expect(tied).toHaveLength(6)
     const froms = tied.map((a) => a.effective_from!)

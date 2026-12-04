@@ -1,21 +1,3 @@
-/*
- * Create one org unit: the validation, LTREE path and audit event of
- * POST /admin/org-units, shared with POST /admin/org-setup/units.
- *
- * LTREE care: the path is built from a derived label (the code, lowercased with
- * any non [a-z0-9_] char folded to '_') because LTREE labels accept only
- * [A-Za-z0-9_]. Two distinct codes can fold to the same label, so the derived
- * path is guarded for uniqueness in the region as well as (region_id, code). The
- * path is written via raw sql with a ::ltree cast (Drizzle's customType can't
- * parameterise the cast).
- *
- * A region's only parentless units are its `default` unit and its holding node
- * (docs/design/org-setup/01-second-run-fixes.md, item 1): a null parent means
- * `default`, and nothing is created at or under the holding node.
- *
- * Every refusal throws before any write, so a caller may retry inside the same
- * savepoint.
- */
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -26,17 +8,14 @@ import { HOLDING_UNIT_TYPE } from '../../shared/placement/holding-nodes'
 
 type Tx = PostgresJsDatabase<typeof schema>
 
-/** Org unit codes as the create door accepts them. */
 export const ORG_UNIT_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 export const ORG_UNIT_CODE_MIN = 2
 export const ORG_UNIT_CODE_MAX = 60
 
-/** 'default' is reserved for a region's root unit, planted by regions.post.ts. */
 export const RESERVED_ORG_UNIT_CODE = 'default'
 
 const SLUG_SUFFIX_ROOM = 4
 
-/** "Cloud & Data" → "cloud-data": a legal code with room for a "-NN" suffix. */
 export function unitCodeSlug(name: string): string {
   const s = name
     .normalize('NFKD')
@@ -65,12 +44,10 @@ export interface OrgUnitCreated {
   isCostOwningUnit: boolean
 }
 
-/** 'CSL-DRP' → 'csl_drp', 'as.svc' → 'as_svc'. */
 export function deriveLabel(code: string): string {
   return code.toLowerCase().replace(/[^a-z0-9_]/g, '_')
 }
 
-/** The region's own root, planted with the region; never moved or recoded. */
 export function isRegionDefaultUnit(u: { code: string; parent_id: string | null }): boolean {
   return u.code === RESERVED_ORG_UNIT_CODE && u.parent_id === null
 }
@@ -79,7 +56,6 @@ export function isHoldingUnit(u: { unit_type: string }): boolean {
   return u.unit_type === HOLDING_UNIT_TYPE
 }
 
-/** The region's active `default` unit, or null when the region has none. */
 export async function regionDefaultUnit(
   tx: Pick<Tx, 'execute'>,
   regionId: string,
@@ -93,18 +69,10 @@ export async function regionDefaultUnit(
   return [...rows][0] ?? null
 }
 
-/**
- * Serialises the region's path-changing writes (create, Move, code change): `path` has no
- * unique constraint, so two writers that each pass the collision check could commit the same
- * path. A row lock on the region, not an advisory lock, so it stays outside the advisory
- * namespace ordering the owner assignment after a create depends on. NO KEY UPDATE conflicts
- * with itself but not with the KEY SHARE an ordinary foreign-key insert takes.
- */
 export async function lockRegionUnitPaths(tx: Pick<Tx, 'execute'>, regionId: string): Promise<void> {
   await tx.execute(sql`SELECT 1 FROM region WHERE id = ${regionId}::uuid FOR NO KEY UPDATE`)
 }
 
-/** True when `path` is one of the region's holding nodes or anywhere beneath one. */
 export async function isAtOrUnderHoldingNode(
   tx: Pick<Tx, 'execute'>,
   regionId: string,
@@ -134,14 +102,11 @@ export function orgUnitProblem(statusCode: 409 | 422, statusMessage: string, det
   })
 }
 
-/** The caller checks RBAC and region scope; this checks the unit itself. */
 export async function createOrgUnit(
   tx: Tx,
   input: OrgUnitCreateInput,
   audit: { actorTeammateId: string; ipAddress: string | null; userAgent: string | null },
 ): Promise<OrgUnitCreated> {
-  // Without this, a non-root unit coded 'default' would blind
-  // placedBelowRegionRootPredicate()'s naming arm (see org-subtree-scope.ts).
   if (input.code === RESERVED_ORG_UNIT_CODE) {
     throw orgUnitProblem(
       409,

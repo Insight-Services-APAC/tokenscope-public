@@ -1,8 +1,4 @@
 <script setup lang="ts">
-/*
- * DirectoryPeoplePicker: type-ahead over GET /api/v1/admin/directory/search; emits
- * the picked person. The caller decides what picking does.
- */
 import { ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'

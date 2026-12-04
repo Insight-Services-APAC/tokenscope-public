@@ -1,16 +1,3 @@
-/*
- * GET /api/v1/reports/region/trend?month|from&to&region&ou? — the day-grain,
- * vendor-stacked usage trend for the Region scope, at either width (§6 merge).
- *
- * `?region=all` → the whole-company series (the retired
- * `/reports/across-regions/trend`); otherwise one region's, scope-clamped (the
- * retired `/reports/regional/trend`). Same lane (`v_complete_usage`) and the same
- * four series at both widths — §A `series`, the §B `chargeSeries` and its per-lane
- * widening `chargeLanes`, and the §A `usageWeeklyLanes` cells. The §A and §B series
- * ride alongside each other and are NEVER summed.
- *
- * Lane firewall (build-design §7(7)): no `attribution_record` / raw `actual_spend`.
- */
 import { defineEventHandler, getValidatedQuery } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../utils/auth'
@@ -49,12 +36,10 @@ const Query = z.object({
 
 export default defineEventHandler(async (event) => {
   const query = await getValidatedQuery(event, (d) => Query.parse(d))
-  // ONE clock for this request (F1/D1).
   const clock = requestClock(event)
   const win = resolveReportWindow(query, { now: new Date(clock.now) })
   const month = win.monthStr ?? monthKeyUtc(new Date(win.startIso))
 
-  // Authz tx first, compute tx only for a cache-miss leader (plan D5/r1-M2).
   const req = await withRequestRls(event, (tx) =>
     resolveRegionRequest(event, tx, { region: query.region, ou: query.ou }),
   )
@@ -66,19 +51,10 @@ export default defineEventHandler(async (event) => {
     ['region/trend', normalizedQuery(query), idKey, regionRequestKey(req)],
     () => withRequestRls(event, async (tx) => {
     if (req.width === 'all-regions') {
-      // Concurrent issuance on ONE tx connection: postgres-js pipelines and
-      // answers in order — no per-query await gaps (fully one wave on
-      // prepared statements), no cross-dependencies
-      // (docs/design/request-floor-performance.md F5).
       const [
         series,
-        // The same series the composite's chargeDaily carries — memoized (D8) so
-        // the page's concurrent XHRs compute it once.
         chargeSeries,
-        // Σ lanes per day == chargeSeries[day], cent-exact (test-pinned).
         chargeLanes,
-        // Σ cells == this window's genuine usage total (test-pinned); `window` below is
-        // the ONE shared window object the hero + its pinned donut both bind on.
         usageWeeklyLanes,
       ] = await Promise.all([
         fetchAcrossTrend(tx, win),
@@ -103,7 +79,6 @@ export default defineEventHandler(async (event) => {
     }
 
     const { scope } = req
-    // One round-trip wave, no cross-dependencies (request-floor-performance.md F5).
     const [{ series, windowDays }, chargeSeries, chargeLanes, usageWeeklyLanes] =
       await Promise.all([
         fetchRegionalTrend(tx, scope, win),

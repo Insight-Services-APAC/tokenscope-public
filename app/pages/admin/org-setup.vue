@@ -1,14 +1,9 @@
 <script setup lang="ts">
-/*
- * Admin → Org setup (docs/design/org-setup/00-spec.md). Admin (platform-admin) only.
- * Pick the top of the organisation, read the directory, choose region leaders and
- * Business Unit owners, then move people through the placement check's apply.
- * The page never works out placement itself: every count is the server's.
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../../components/ui/Button.vue'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { refreshPlacementBadge } from '../../composables/useAlertCounts'
 import { usePlacementRead } from '../../composables/usePlacementRead'
 import { useOrgSetupDraft } from '../../composables/useOrgSetupDraft'
 import DirectoryPeoplePicker, { type DirectoryHit } from '../../components/admin/DirectoryPeoplePicker.vue'
@@ -16,6 +11,7 @@ import OrgSetupRegions from '../../components/admin/OrgSetupRegions.vue'
 import OrgSetupUnits from '../../components/admin/OrgSetupUnits.vue'
 import OrgSetupReview from '../../components/admin/OrgSetupReview.vue'
 import OrgSetupOverview from '../../components/admin/OrgSetupOverview.vue'
+import PlacementIntro from '../../components/admin/PlacementIntro.vue'
 import { plural } from '../../utils/org-setup-view'
 import type { OrgSetupDecisionsResponse, OrgTreeResponse } from '#shared/org-setup/contract'
 import { BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
@@ -24,7 +20,6 @@ definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 const { isPlatform } = useAdminAccess()
 
-// Lazy, client-only, null default: docs/design/admin-nav-responsiveness.md D1/D2.
 const { data: tree, error: treeError, refresh: refreshTree } = useLazyFetch<OrgTreeResponse | null>('/api/v1/admin/org-setup/tree', {
   server: false,
   default: () => null,
@@ -36,6 +31,7 @@ const { data: decisions, error: decisionsError, refresh: refreshDecisions } = us
 )
 async function refreshAll() {
   await Promise.all([refreshTree(), refreshDecisions()])
+  refreshPlacementBadge()
 }
 
 type Step = 'top' | 'regions' | 'units' | 'review'
@@ -49,26 +45,24 @@ const topSet = computed(() => tree.value?.settings.top != null)
 const showTop = computed(() => tree.value != null && (!topSet.value || step.value === 'top'))
 const inSetup = computed(() => topSet.value && step.value != null && step.value !== 'top')
 
-// ── Directory read ──────────────────────────────────────────────────────────
 const readState = computed(() => tree.value?.read ?? null)
 const read = usePlacementRead({ refresh: refreshTree, remaining: () => tree.value?.read.remaining ?? 0 })
 const { busy: readBusy, error: readError, stopRequested, runStartRemaining, retryResult } = read
+const intro = ref<{ refresh: () => Promise<void> } | null>(null)
 async function readDirectory(retryFailed: boolean) {
   await read.runPass(retryFailed)
-  await refreshDecisions()
+  // why(invariant): the intro holds its own freshness read, so a pass run from this page must refresh it, or its failed count outlives the retry that cleared it.
+  await Promise.all([refreshDecisions(), intro.value?.refresh()])
 }
 const remaining = computed(() => readState.value?.remaining ?? 0)
 const failed = computed(() => readState.value?.failed ?? 0)
 const readTotal = computed(() => runStartRemaining.value ?? remaining.value)
 const readDone = computed(() => Math.max(0, readTotal.value - remaining.value))
 
-// ── Step 1: top of the organisation ─────────────────────────────────────────
 const chosen = ref<DirectoryHit | null>(null)
 const savingTop = ref(false)
 const topError = ref<string | null>(null)
-/** Picking again from the overview: the picker, prefilled with the current person. */
 const changingTop = ref(false)
-/** A different person was picked; the new read is said before it starts. */
 const topChangeWarned = ref(false)
 const topMode = computed<'pick' | 'change' | 'read'>(() => (!topSet.value ? 'pick' : changingTop.value ? 'change' : 'read'))
 const sameTop = computed(() => chosen.value != null && chosen.value.oid === tree.value?.settings.top?.oid)
@@ -119,7 +113,6 @@ async function saveTop() {
   await readDirectory(false)
 }
 
-// ── Setup steps ─────────────────────────────────────────────────────────────
 const draft = useOrgSetupDraft({ nodes: () => tree.value?.nodes ?? [], refresh: refreshAll })
 watch(inSetup, (on) => (draft.active = on), { immediate: true })
 
@@ -145,12 +138,13 @@ const stepIndex = computed(() => SETUP_STEPS.findIndex((s) => s.key === step.val
   <div class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-org-setup" data-admin-page="/admin/org-setup">
     <UiPageHead
       eyebrow="Organisation"
-      title="Org setup"
+      title="Decisions"
       sub="Place everyone by deciding about managers, not about individual people."
     />
+    <PlacementIntro ref="intro" @read="refreshAll" />
     <p v-if="!isPlatform" class="text-sm text-carbon-2">Only an Admin can set up the organisation.</p>
     <template v-else>
-      <UiFetchErrorBanner v-if="treeError" :error="treeError" label="Org setup" @retry="refreshTree" />
+      <UiFetchErrorBanner v-if="treeError" :error="treeError" label="Placement" @retry="refreshTree" />
       <AdminPageSkeleton v-else-if="tree == null" :tiles="3" :rows="6" />
 
       <section v-else-if="showTop" class="max-w-2xl" data-testid="org-setup-top" aria-labelledby="org-setup-top-title">

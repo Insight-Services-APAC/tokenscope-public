@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * POST /admin/workers/[name]/run — the admin-authed "Run now" trigger. This is the
- * NEW auth surface (the shared dispatch core is covered by
- * tests/integration/workers/dispatch-worker.test.ts); here we pin the endpoint's
- * gate + attribution, invoking the real handler against testcontainers Postgres:
- *   - a non-admin (developer) is rejected 403 and nothing runs;
- *   - a cross-origin POST is rejected (CSRF), nothing runs;
- *   - an un-safelisted worker 404s (not 403) and is never dispatched/audited;
- *   - happy path: a safelisted worker dispatches, returns its result, and the
- *     trigger is audited with the actor teammate + source IP;
- *   - a concurrent-run 409 still records the "attempted" audit (audit-intent-first,
- *     fail-closed) but writes NO new worker_run row.
- *
- * identity-sync is the happy-path worker: with zero reconciled enterprises it is a
- * pure SELECT no-op (no GitHub client, no external calls), so it always succeeds.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession, type Session } from '../../helpers/auth'
@@ -56,11 +40,8 @@ function ev(opts: { session: Session; name: string; origin?: string }) {
 }
 const admin = (): Session => ({ teammateId: adminId, email: 'a@x.test', displayName: 'A', role: 'platform-admin', regionId, orgPath: 'd.svc' })
 const dev = (): Session => ({ teammateId: devId, email: 'd@x.test', displayName: 'D', role: 'developer', regionId, orgPath: 'd.svc' })
-// A region-scoped `admin` — NOT allowed: every safelisted worker is global.
 const regionAdmin = (): Session => ({ teammateId: devId, email: 'ra@x.test', displayName: 'RA', role: 'admin', regionId, orgPath: 'd.svc' })
 
-// audit_event is APPEND-ONLY (DELETE is trigger-denied), so beforeEach can't clear
-// it — assert on the DELTA/newest row instead of an absolute count.
 async function auditRows() {
   return t.client<{ actor_teammate_id: string | null; ip_address: string | null; payload: Record<string, unknown> }[]>`
     SELECT actor_teammate_id::text AS actor_teammate_id, ip_address::text AS ip_address, payload
@@ -87,7 +68,6 @@ beforeAll(async () => {
 afterAll(async () => { await stopTestDb(t) }, 30_000)
 
 beforeEach(async () => {
-  // worker_run is operational (deletable); audit_event is append-only → delta-check.
   await t.client`DELETE FROM worker_run`
 })
 
@@ -148,9 +128,7 @@ describe('POST /admin/workers/[name]/run', () => {
     } finally {
       await held.release()
     }
-    // audit-intent-first: the attempt is recorded even though the dispatch 409'd...
     expect(await auditCount()).toBe(n0 + 1)
-    // ...but the blocked dispatch wrote no worker_run row.
     expect((await t.client`SELECT id FROM worker_run WHERE worker_name = 'identity-sync'`).length).toBe(0)
   })
 })

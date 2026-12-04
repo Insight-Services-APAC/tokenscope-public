@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * Reconciliation admin observability — DB-path contract.
- * Covers the load-bearing bits the endpoints rely on (the endpoints are thin
- * requireRole + getValidatedQuery wrappers over this SQL/these functions):
- *  - worker_run.result round-trips (the write seam), with size-cap + unserialisable guards
- *  - reconciliation_record.run_id is stamped by the engine (runs<->records linkage)
- *  - the records region-clamp excludes org-scope (region-NULL) rows for a region admin
- *  - the split summary aggregation (untaggedUsd disposition-only, walkBackUsd abs, net)
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -124,8 +115,6 @@ describe('reconciliation_record.run_id stamping', () => {
 
 describe('records region clamp + summary', () => {
   async function seed() {
-    // region A: untagged +5 (model_tokens) and walk_back -1 (copilot_interactive)
-    // region B: untagged +3 ; org-scope (region NULL): untagged +2
     await t.client`
       INSERT INTO reconciliation_record
         (provider, enterprise_ref, period_date, category, scope, teammate_id, region_id,
@@ -136,8 +125,6 @@ describe('records region clamp + summary', () => {
         ('anthropic','o','2026-06-08','model_tokens','teammate',${teammateB},${regionB}, 3,0, 3,'estimated','untagged','proposed'),
         ('anthropic','o','2026-06-08','web_search','org',NULL,NULL, 2,0, 2,'estimated','untagged','proposed')`
   }
-  // The summary aggregation the endpoint runs, parameterised by the region clause.
-  // Uses t.db.execute (drizzle) so the conditional `sql` fragment composes.
   function summary(regionClamp: string | null) {
     const regionClause = regionClamp ? sql`AND region_id = ${regionClamp}::uuid` : sql``
     return t.db.execute<{ total: string; untagged_usd: string; walk_back_usd: string; net: string }>(sql`
@@ -152,23 +139,21 @@ describe('records region clamp + summary', () => {
     await seed()
     const [g] = await summary(null)
     expect(Number(g!.total)).toBe(4)
-    expect(Number(g!.untagged_usd)).toBeCloseTo(10, 6) // 5+3+2
+    expect(Number(g!.untagged_usd)).toBeCloseTo(10, 6)
     expect(Number(g!.walk_back_usd)).toBeCloseTo(1, 6)
-    expect(Number(g!.net)).toBeCloseTo(9, 6) // 5-1+3+2
+    expect(Number(g!.net)).toBeCloseTo(9, 6)
   })
 
   it('region admin clamp excludes other regions AND org-scope (region-NULL) rows', async () => {
     await seed()
     const [a] = await summary(regionA)
-    expect(Number(a!.total)).toBe(2) // A1 + A2 only; B + org-NULL excluded
-    expect(Number(a!.untagged_usd)).toBeCloseTo(5, 6) // A1 untagged only (not the org +2)
-    expect(Number(a!.walk_back_usd)).toBeCloseTo(1, 6) // abs(-1)
-    expect(Number(a!.net)).toBeCloseTo(4, 6) // 5-1
+    expect(Number(a!.total)).toBe(2)
+    expect(Number(a!.untagged_usd)).toBeCloseTo(5, 6)
+    expect(Number(a!.walk_back_usd)).toBeCloseTo(1, 6)
+    expect(Number(a!.net)).toBeCloseTo(4, 6)
   })
 })
 
-// github/map region clamp (server-api-app:idor:0004 / T3-xregion-05) — the real handler,
-// through the same ev()/injectTestSession shape used across the admin integration suite.
 function ev(opts: { session: Session; body: unknown }) {
   const headers: Record<string, string> = { host: 'localhost:3450', origin: 'http://localhost:3450' }
   const e = {
@@ -225,7 +210,7 @@ describe('github/map region clamp', () => {
     await expect(
       mapPost(ev({ session: raAdmin(), body: { enterpriseId: ghEnterpriseId, teammateId: teammateA, login: 'ra-map-bound-b' } })),
     ).rejects.toMatchObject({ statusCode: 403 })
-    expect(await mapBoundTeammateId('ra-map-bound-b')).toBe(teammateB) // unchanged
+    expect(await mapBoundTeammateId('ra-map-bound-b')).toBe(teammateB)
   })
 
   it('same-region map → 200', async () => {

@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * The `surface` driver axis (requirement 2 — Add surface/client axis to Across,
- * Regional, and Cost-centre driver contracts/routes/exports/UI selectors using
- * registry-derived labels and ordering, no hand-coded tool predicates).
- *
- * Covers:
- *   - rows render in CANONICAL REGISTRY order (VENDOR_LANES), never $-desc —
- *     proven by seeding the SMALLER lane first in the registry but LARGER in $;
- *   - labels are registry-derived (VENDOR_LABELS), never hand-typed;
- *   - sum-back to the headline (build-design §7(4));
- *   - a GitHub USAGE lane ('copilot') is `pooled-usage` — never a per-user charge;
- *   - Cost-Centre's surface axis EXCLUDES Copilot lanes structurally (pooled usage
- *     carries NULL cost_owning_unit_id — the same exclusion CcDrill's "Burn by
- *     vendor" donut already documents);
- *   - CSV export stays byte-identical to the screen rows (requirement 8).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { buildUsageRollup } from '../helpers/usage-rollup'
@@ -47,12 +31,6 @@ const ev = (session: Session, query = '', params: Record<string, string> = {}) =
   injectTestSession(e as unknown as Parameters<typeof injectTestSession>[0], session)
   return e as unknown as Parameters<typeof regionDrivers>[0]
 }
-/*
- * The WHOLE-COMPANY width of the merged `/reports/region*` family (was the
- * separate `/reports/across-regions*` routes). `region=all` is not an optional
- * extra here - it is what selects the unclamped engine scope, so every call that
- * used to reach an across route reaches it through this.
- */
 const evAll = (session: Session, query = '', params: Record<string, string> = {}) =>
   ev(session, query ? `${query}&region=all` : 'region=all', params)
 
@@ -60,8 +38,6 @@ const gfo = (): Session =>
   ({ teammateId: '00000000-0000-0000-0000-000000000009', email: 'x@x.test', displayName: 'X', role: 'platform-admin', regionId: regionA, orgPath: 'a', issuedAt: new Date().toISOString() } as unknown as Session)
 
 const cents = (n: number) => Math.round(n * 100)
-// A bounded custom range (MAX_RANGE_DAYS = 400) anchored on "now" so the fixture
-// rows (dated `now()`) always fall inside it, regardless of when the suite runs.
 const isoDay = (d: Date) => d.toISOString().slice(0, 10)
 const RANGE = `from=${isoDay(new Date(Date.now() - 300 * 86_400_000))}&to=${isoDay(new Date(Date.now() + 5 * 86_400_000))}`
 
@@ -80,14 +56,7 @@ beforeAll(async () => {
     VALUES ('oid-dsx-alice', 'dsx-alice@x.test', 'Alice', ${regionA}::uuid, ${unitA}::uuid, true)`
   ;[{ id: alice }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email='dsx-alice@x.test'`
 
-  /*
-   * mig 0129: `gfo()` below resolves to this DEDICATED sentinel id — the ONLY
-   * place in this file that id appears (grep confirms no other role/persona
-   * shares it). A real backing row is required for the `report_access_grant`
-   * FK; both permissions are granted so the whole-company (`region=all`) width
-   * and the cost-centre drill the tests below exercise keep working under the
-   * new per-teammate grants model.
-   */
+  // why(rbac): grants are keyed on teammate id, not role; no other persona in this file uses this id, so the grant widens nothing else.
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, is_active)
     VALUES ('00000000-0000-0000-0000-000000000009'::uuid, 'oid-dsx-finops', 'dsx-finops@x.test', 'DSX Finops', ${regionA}::uuid, ${unitA}::uuid, true)`
   await grantReportAccess(t.client, '00000000-0000-0000-0000-000000000009')
@@ -96,22 +65,15 @@ beforeAll(async () => {
     VALUES (gen_random_uuid(), 'p-dsx-alice', ${alice}::uuid, 'claude-code', ${regionA}::uuid, ${unitA}::uuid, 'h', 'P')`
   ;[{ id: instAlice }] = await t.client<{ id: string }[]>`SELECT instance_id::text AS id FROM instance_attestation WHERE teammate_id=${alice}::uuid LIMIT 1`
 
-  // The 'claude' lane is FIRST in the registry but carries the SMALLER $ — proves
-  // ordering is registry-derived, not magnitude-sorted, on the surface axis.
   await t.client`INSERT INTO attribution_record
       (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
     VALUES (${instAlice}::uuid, ${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, ${unitA}::uuid,
             'claude-code', 'claude-sonnet-4-6', 'input', 1000, 10, 'tier-1', 'estimated', now(), 'conv-dsx-claude')`
-  // 'copilot' (copilot-cli) — a LARGER $ but LATER in the registry; ALSO the pooled
-  // lane, carrying NULL cost_owning_unit_id (the real-world "no per-CC homing" shape
-  // Cost-Centre's own burn/vendor-donut structurally excludes).
   await t.client`INSERT INTO attribution_record
       (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
     VALUES (${instAlice}::uuid, ${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, NULL,
             'copilot-cli', 'gpt-copilot', 'input', 1000, 50, 'tier-1', 'estimated', now(), 'conv-dsx-copilot')`
 
-  // The region reports' §A reads come from usage_rollup_daily (usage-rollup-
-  // lane.md R5/R8): materialise it from the seeds above via the real worker.
   await buildUsageRollup(t.db)
 }, 180_000)
 

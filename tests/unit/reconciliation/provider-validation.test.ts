@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Pure validation helpers for the reconciliation-provider admin surface. No DB,
- * no env — these encode the mig 0062 (lowercase external_id) and mig 0063
- * (api_kind) CHECK invariants so the routes reject bad input as a clean 400
- * before the DB raises a raw 23514.
- */
 import { describe, it, expect } from 'vitest'
 import {
   validateApiKindForProvider,

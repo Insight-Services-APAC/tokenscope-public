@@ -1,34 +1,3 @@
-/*
- * telemetry-recovery worker — drains widened re-reads of already-ingested
- * telemetry, one instance-day at a time (mig 0093, 0148).
- *
- * Two kinds of request share the queue:
- *   - operator: an admin re-reads named instances at a wider lookback (up to 90
- *     days) to recover a backlog the 7-day window cannot reach;
- *   - scheduled: the daily 7-day pass over the joiner's own selection, which
- *     recovers telemetry the 5-minute watermark read missed (late arrivals,
- *     partial failures). This used to be azure-monitor-read's daily deep rescan,
- *     which held one instance's whole window in memory and the joiner's lock for
- *     ~40 minutes (docs/design/bounded-daily-deep-read.md).
- *
- * Each request is read as instance × day: day k of a lookback L requested at R
- * covers TimeGenerated in [R − (L−k)·24h, R − (L−k−1)·24h). The windows are fixed
- * by R, so resuming on a later tick leaves no gap, and each read holds at most
- * one instance's 24 h of events (a unit of work, not a heap cap). The cursor
- * (cursor_index, cursor_day) persists after each instance-day and the budget is
- * checked after each one, so every tick makes progress; each windowed query has
- * its own server timeout below the dispatch budget.
- *
- * A failed instance-day is counted in `errors` and the cursor moves on, as the
- * old daily rescan moved past a failed instance: the next daily pass re-reads
- * the same 7 days, so it is retried for all but the oldest day.
- *
- * Two pairings hold for every request: deepRescan (a widened read through the
- * watermark returns almost nothing while reading green) and an explicit instance
- * scope (a widened read of the whole fleet is a self-DoS). The joiner's write is
- * onConflictDoNothing on the dedup index, so overlapping with azure-monitor-read
- * is safe; each worker holds its own lock.
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
@@ -39,15 +8,9 @@ import { describeError } from '../utils/redact-probe-error'
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/**
- * Wall-clock budget per tick, checked after each instance-day. With one more
- * instance-day (at most ~90 s, see WINDOWED_QUERY_TIMEOUT_S) the tick stays inside
- * the 200 s dispatch budget.
- */
 export const RECOVERY_BUDGET_MS = 90_000
 export const SCHEDULED_LOOKBACK_DAYS = 7
 export const SCHEDULED_INTERVAL_HOURS = 24
-/** A scheduled pass not claimed for this long takes the next tick ahead of operator requests. */
 export const STARVE_MINUTES = 30
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -59,20 +22,12 @@ export interface TelemetryRecoveryResult {
   requestId: string | null
   kind: RecoveryKind | null
   status: 'succeeded' | 'failed' | 'running' | null
-  /** Instances finished (all their days) this run. */
   instancesProcessed: number
   daysProcessed: number
   rowsWritten: number
   errors: number
-  /** Id of the scheduled pass this tick queued, if it queued one. */
   scheduledQueued: string | null
-  /** Largest heapUsed sampled after an instance-day, in MB. */
   heapUsedPeakMb: number | null
-  /**
-   * The window the reader ACTUALLY applied, read back from the reader rather than
-   * recomputed: a run must not report success having applied a narrower window
-   * than asked for.
-   */
   lookbackDaysApplied: number | null
 }
 
@@ -86,28 +41,12 @@ interface ClaimedRecovery extends Record<string, unknown> {
   requested_at_ms: string
 }
 
-/**
- * Day `day` (0-based, oldest first) of a request made at `requestedAt` with
- * `lookbackDays`: 24 h of event time, the last one ending at the request. Every
- * window is closed, so one read never spans more than a day however long the
- * request waited; events after the request belong to the normal tick and the
- * next pass.
- */
 export function dayWindow(requestedAt: Date, lookbackDays: number, day: number): EventWindow {
   const from = new Date(requestedAt.getTime() - (lookbackDays - day) * DAY_MS)
   return { from, to: new Date(from.getTime() + DAY_MS) }
 }
 
-/**
- * Queue the daily pass when none is in flight and none was queued in the last
- * SCHEDULED_INTERVAL_HOURS. Its scope is the joiner's own selection. Returns
- * the new request's id, or null when nothing was queued.
- */
 export async function enqueueScheduledPass(db: Db): Promise<string | null> {
-  // A pass still in flight a day later (preempted, or failing transiently) is
-  // closed out rather than left to block the next one: the next pass re-reads
-  // the same 7 days, so only its oldest day is given up — as when the old daily
-  // rescan failed.
   await db.execute(sql`
     UPDATE telemetry_recovery_request
        SET status = 'failed', finished_at = now(),
@@ -144,13 +83,7 @@ export async function runTelemetryRecovery(
     now?: Date
     runId?: string | null
     budgetMs?: number
-    /**
-     * Reader factory seam. Production passes nothing and gets the configured
-     * reader; tests inject a stub. Takes lookbackDays so the injected reader is
-     * built the same way the real one is.
-     */
     readerFor?: (lookbackDays: number) => TelemetryReader
-    /** Queue the daily pass when it is due (default true). Tests of the drain alone turn it off. */
     scheduled?: boolean
   },
 ): Promise<TelemetryRecoveryResult> {
@@ -163,14 +96,9 @@ export async function runTelemetryRecovery(
   try {
     if (opts?.scheduled ?? true) scheduledQueued = await enqueueScheduledPass(db)
   } catch (err) {
-    // A failed enqueue must not stop an operator's recovery from draining.
     consola.warn(`[telemetry-recovery] could not queue the daily pass: ${describeError(err)}`)
   }
 
-  // Operator requests first, then the one already running, then the oldest —
-  // except that a scheduled pass untouched for STARVE_MINUTES takes the tick, so
-  // a run of operator campaigns cannot stall the daily pass indefinitely.
-  // SKIP LOCKED + the per-worker dispatch lock keep this single-flight.
   const claimedRows = await db.execute<ClaimedRecovery>(sql`
     UPDATE telemetry_recovery_request
        SET status = 'running',
@@ -235,11 +163,7 @@ export async function runTelemetryRecovery(
   })
 
   try {
-    // Wall clock, not the injectable `now`: the budget bounds elapsed time, and
-    // mixing the two clocks would let a past `now` drain nothing while reporting
-    // a clean, resumable run.
     const deadline = Date.now() + budgetMs
-    // One reader for the run: the Azure client and credential memo are per reader.
     const reader = readerFor(lookback)
     while (cursor < ids.length) {
       const joined = await runReadJoiner(db, reader, {
@@ -250,15 +174,11 @@ export async function runTelemetryRecovery(
         window: dayWindow(requestedAt, lookback, day),
       })
       lookbackDaysApplied = joined.lookbackDaysApplied ?? lookbackDaysApplied
-      // Token and signal lanes fail separately in the joiner; either is a day not
-      // fully recovered.
       const dayErrors = joined.errors + joined.signalErrors
       rowsThisRun += joined.attributionRowsWritten
       errorsThisRun += dayErrors
       daysThisRun += 1
       heapPeak = Math.max(heapPeak, process.memoryUsage().heapUsed)
-      // Advance by position, never by sessionsProcessed: the joiner's gates skip
-      // purged or revoked instances, and waiting for them would never finish.
       day += 1
       if (day >= lookback) {
         day = 0
@@ -291,8 +211,6 @@ export async function runTelemetryRecovery(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     if (req.kind === 'scheduled') {
-      // Transient by assumption: keep it running so the next tick resumes from
-      // the cursor; a pass that keeps failing is superseded after a day.
       await db.execute(sql`
         UPDATE telemetry_recovery_request SET error = ${message.slice(0, 2000)}, claimed_at = now()
          WHERE id = ${req.id}::uuid

@@ -1,9 +1,4 @@
-/*
- * POST /api/v1/admin/project-requests/{id}/reject — an admin turns down a
- * pending request with a required note. Conditional on status = 'pending': a
- * second decision or a racing withdraw is a 409.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { readValidated } from '../../../../../utils/validated-body'
 import { requireRole, requireRegionScopeOrNotFound } from '../../../../../auth/rbac'
@@ -17,13 +12,14 @@ import {
   loadProjectRequest,
   notifyRequestDecided,
 } from '../../../../../projects/project-requests'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'request id')
   const body = await readValidated(event, RejectProjectRequestBody)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
   const notFound = createError({ statusCode: 404, statusMessage: 'Project request not found' })
 

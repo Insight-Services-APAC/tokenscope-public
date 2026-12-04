@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * #503: /tokenscope:status checks the project tag with the attributes the
- * device actually emits with (this install's settings plus the repo tag), not
- * the command's env, which Claude Code strips of every OTEL_* key; and when the
- * check cannot run it names the reason. #494: it names this install's device.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'

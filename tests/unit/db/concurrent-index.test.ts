@@ -16,9 +16,18 @@ describe('parseConcurrentPerPartition (drizzle/concurrent-index.ts)', () => {
     })
   })
 
+  it('reads 0225 as a per-partition build covering ts_recorded and tool', () => {
+    const file = resolve(__dirname, '../../../drizzle/migrations/0225_attribution_record_teammate_recorded_parts.sql')
+    expect(parseConcurrentPerPartition('0225', readFileSync(file, 'utf8'))).toEqual({
+      table: 'attribution_record',
+      unique: false,
+      indexTemplate: '{partition}_teammate_rec',
+      tail: '(teammate_id, ts_recorded) INCLUDE (ts_event, tool)',
+    })
+  })
+
   it('leaves an ordinary migration to the transactional path', () => {
     expect(parseConcurrentPerPartition('x', '-- 0100: something\nCREATE TABLE t (id int);\n')).toBeNull()
-    // The directive counts only on the first line.
     expect(
       parseConcurrentPerPartition('x', '-- intro\n-- migrate: concurrent-index-per-partition t\nSELECT 1;'),
     ).toBeNull()

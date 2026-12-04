@@ -1,38 +1,3 @@
-/*
- * cutover — the governance cutover preflight / activate / rollback state
- * machine (design §8.1/§8.4, Required outcome 3).
- *
- * STATE MACHINE (governance_cutover_state, singleton row id=1):
- *
- *   not_started ──preflight──▶ preflight_verified ──activate──▶ activated
- *        ▲                            │                            │
- *        └────────────rollback────────┴────────────rollback─────────┘
- *                (via rolled_back)                        (only pre-closed-period)
- *
- * preflight is idempotent + re-runnable from not_started / preflight_verified /
- * rolled_back (NOT from activated — re-preflighting a live regime is
- * meaningless; roll back first). Each call recomputes from scratch and
- * overwrites the previous snapshot; nothing is assumed carried over.
- *
- * THE ALGORITHM (design §8.1), exactly in this order:
- *   1. Compute the OLD verdict for every registered unit from the legacy
- *      heuristic ∪ env (github) or "always billed" (anthropic — it never had
- *      a live heuristic, so preserving its behaviour means writing `billed`
- *      everywhere, not leaving the schema default `tracked` in place).
- *   2. Detect MIXED enterprises — a github enterprise whose registered orgs
- *      do not share one old verdict. Hard precondition failure: abort,
- *      nothing written, the full mismatch list returned to the caller for a
- *      human decision.
- *   3. Write BOTH sides explicitly (every registered unit gets an explicit
- *      `billing`, never left at the implicit default).
- *   4. Verify: recompute the NEW verdict (via the same resolver
- *      server/governance/verdict.ts uses post-activation) from what was JUST
- *      written and assert it equals the OLD verdict for every unit. Any
- *      mismatch aborts the WHOLE transaction (nothing persisted) — this
- *      function is used for both preflight and activate's own re-verification,
- *      so "verify" is never duplicated logic that could drift.
- *   5. Record success (only reached if 1-4 all held).
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -86,12 +51,6 @@ async function lockCutover(tx: Tx): Promise<void> {
   await tx.execute(advisoryXactLock('governanceCutover', 'state'))
 }
 
-/**
- * Serialize a billing edit against preflight/activation/rollback without taking
- * the advisory lock. The shared row lock avoids an advisory-order inversion:
- * billing edits may subsequently take reporting-snapshot locks while recomputing
- * open rows, whereas cutover transitions never do.
- */
 export async function lockGovernanceCutoverForBillingEdit(tx: Tx): Promise<CutoverStatus> {
   const rows = await tx.execute<{ status: CutoverStatus }>(sql`
     SELECT status FROM governance_cutover_state WHERE id = 1 FOR SHARE
@@ -132,7 +91,6 @@ async function readState(tx: Tx): Promise<CutoverStateSnapshot> {
   }
 }
 
-/** Read-only, unlocked — for a status GET endpoint. */
 export async function getCutoverState(db: Pick<Db, 'execute'>): Promise<CutoverStateSnapshot> {
   const rows = await db.execute<{
     status: CutoverStatus
@@ -164,10 +122,6 @@ export async function getCutoverState(db: Pick<Db, 'execute'>): Promise<CutoverS
   }
 }
 
-/**
- * Compute the OLD (legacy, pre-cutover) verdict for every registered unit, and
- * detect mixed GitHub enterprises. Pure read — no writes.
- */
 async function computeOldVerdicts(tx: Tx): Promise<{ units: UnitVerdict[]; mixed: MixedEnterpriseDetail[] }> {
   const legacyExemptOrgs = chargebackExemptOrgSet()
   const legacyExemptEnterprises = chargebackExemptEnterpriseSet()
@@ -175,11 +129,6 @@ async function computeOldVerdicts(tx: Tx): Promise<{ units: UnitVerdict[]; mixed
   const units: UnitVerdict[] = []
   const mixed: MixedEnterpriseDetail[] = []
 
-  // Anthropic: every registered org is old-verdict "billed" (never exempt) —
-  // §1.2/§4.1: provider_org.billing has NEVER been read by an Anthropic money
-  // path, so preserving today's behaviour means writing `billed` explicitly
-  // everywhere, not leaving the schema default (`tracked`) to silently become
-  // load-bearing the moment activation starts reading it.
   const anthropicOrgs = await tx.execute<{ id: string; external_org_id: string }>(sql`
     SELECT id::text AS id, external_org_id FROM provider_org WHERE provider = 'anthropic'
   `)
@@ -187,8 +136,6 @@ async function computeOldVerdicts(tx: Tx): Promise<{ units: UnitVerdict[]; mixed
     units.push({ kind: 'provider_org', id: org.id, provider: 'anthropic', externalRef: org.external_org_id, oldExempt: false })
   }
 
-  // GitHub: per-enterprise, from its registered orgs (PAT-mode reality) or the
-  // enterprise-level heuristic when it has none (App-mode / not yet onboarded).
   const enterprises = await tx.execute<{ id: string; external_id: string }>(sql`
     SELECT id::text AS id, external_id FROM provider_enterprise WHERE provider = 'github'
   `)
@@ -210,7 +157,7 @@ async function computeOldVerdicts(tx: Tx): Promise<{ units: UnitVerdict[]; mixed
     const distinctVerdicts = new Set(orgVerdicts.map((o) => o.exempt))
     if (distinctVerdicts.size > 1) {
       mixed.push({ enterpriseId: ent.id, externalId: ent.external_id, orgVerdicts })
-      continue // do not add a unit verdict for a mixed enterprise — it has none
+      continue
     }
     units.push({
       kind: 'provider_enterprise',
@@ -229,12 +176,6 @@ export interface PreflightResult {
   unitsVerified: number
 }
 
-/**
- * Run (or re-run) the preflight. Transactional + idempotent: on ANY failure
- * (mixed enterprise, verify mismatch) the caller's transaction is expected to
- * roll back (throw propagates); nothing about governance_cutover_state or any
- * `billing` column persists from a failed attempt.
- */
 export async function preflightGovernanceCutover(
   tx: Tx,
   args: { actorTeammateId: string; ipAddress?: string | null; userAgent?: string | null },
@@ -254,7 +195,6 @@ export async function preflightGovernanceCutover(
     )
   }
 
-  // Write BOTH sides explicitly (§8.1 step 3).
   for (const u of units) {
     const billing: Billing = u.oldExempt ? 'tracked' : 'billed'
     if (u.kind === 'provider_org') {
@@ -264,8 +204,6 @@ export async function preflightGovernanceCutover(
     }
   }
 
-  // Verify: recompute the NEW verdict from what was JUST written, using the
-  // EXACT resolver the money paths use post-activation, and assert equality.
   const freshBillingRows = await tx.execute<{ id: string; billing: Billing }>(sql`
     SELECT id::text AS id, billing FROM provider_enterprise
     UNION ALL
@@ -322,11 +260,6 @@ export async function preflightGovernanceCutover(
   return { state: await getCutoverState(tx), unitsVerified: units.length }
 }
 
-/**
- * Activate: only succeeds from `preflight_verified`. Re-verifies (recomputes
- * old-vs-new from CURRENT data) before flipping — a defence against drift
- * between preflight and activate (e.g. a new org registered in between).
- */
 export async function activateGovernanceCutover(
   tx: Tx,
   args: { actorTeammateId: string; ipAddress?: string | null; userAgent?: string | null },
@@ -337,8 +270,6 @@ export async function activateGovernanceCutover(
     throw new CutoverError('activation requires a verified preflight — run preflight first', 'wrong-state')
   }
 
-  // Re-verify against CURRENT data (not the stale snapshot) — same computation
-  // preflight just did; any drift since then aborts activation.
   const { units, mixed } = await computeOldVerdicts(tx)
   if (mixed.length > 0) {
     throw new CutoverError('a GitHub enterprise now has mixed orgs — re-run preflight', 'mixed-enterprise', mixed)
@@ -391,13 +322,6 @@ export async function activateGovernanceCutover(
   return getCutoverState(tx)
 }
 
-/**
- * Rollback: only allowed from `activated`, and only while NO reporting_snapshot
- * has been closed since activation (design: "allowed only before any closed
- * period uses the new regime"). Does not touch `billing` values — they remain
- * exactly as preflight wrote them; only the read-path activation flag flips
- * back, so the legacy heuristic resumes deciding chargeability.
- */
 export async function rollbackGovernanceCutover(
   tx: Tx,
   args: { actorTeammateId: string; reason: string; ipAddress?: string | null; userAgent?: string | null },
@@ -408,12 +332,6 @@ export async function rollbackGovernanceCutover(
     throw new CutoverError('rollback requires governance to currently be activated', 'wrong-state')
   }
 
-  /*
-   * `restated_at` is gone with the state machine — nothing restates, because
-   * nothing is locked. A month RECORDED under the new regime is still the
-   * signal: someone has read and signed off figures produced by it, and a
-   * rollback would change what those figures mean.
-   */
   const closedSince = await tx.execute<{ period_month: string }>(sql`
     SELECT period_month::text AS period_month FROM reporting_snapshot
     WHERE closed_at >= ${state.activatedAt}::timestamptz

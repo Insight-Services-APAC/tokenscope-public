@@ -1,16 +1,3 @@
-/*
- * Local demo seeder for the developer homepage — populates EVERY panel for the
- * demo dev persona (Priya) from the SINGLE ledger source (attribution_record),
- * matching the mig 0021 model where the joiner itemises all spend:
- *   - project spend with VARIED budgets (green / amber / over)   → AR project_id set
- *   - tagged (spill) spend, grouped by activity                  → AR project_id NULL + activity
- *   - needs-tagging (genuinely untagged) sessions                → AR project_id NULL + no activity
- *   - recent sessions                                            → all of the above
- *
- * Re-runnable: clears Priya's rows first (clean slate).
- *
- *   DATABASE_URL=... tsx scripts/seed-demo-homepage.ts
- */
 import { randomUUID } from 'node:crypto'
 import { createDbClient } from '../drizzle/connect'
 import { currentServerDeployEnv, isDemoCapableEnv } from '../shared/env/deploy-env'
@@ -24,15 +11,12 @@ const mEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).
 const today = now.toISOString().slice(0, 10)
 const iso = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3600_000).toISOString()
 
-// Budgets + deterministic spend per project (drives the RAG variety).
 const PROJECT_PLAN: Record<string, { budget: number; spend: number }> = {
-  'CSL-DRP': { budget: 1000, spend: 740 }, // 74% — amber/watch
-  'CSL-AII': { budget: 500, spend: 145 }, //  29% — green/healthy
-  'INT-PLT': { budget: 300, spend: 330 }, // 110% — red/over
+  'CSL-DRP': { budget: 1000, spend: 740 },
+  'CSL-AII': { budget: 500, spend: 145 },
+  'INT-PLT': { budget: 300, spend: 330 },
 }
 
-// Unallocated (project_id NULL) sessions. Two carry an activity → spill (tagged);
-// two don't → needs tagging.
 const UNTAGGED = [
   { cost: 32.39, tokens: 2_150_000, activity: 'research', hrs: 3 },
   { cost: 48.96, tokens: 6_540_000, activity: 'documentation', hrs: 6 },
@@ -41,8 +25,7 @@ const UNTAGGED = [
 ]
 
 async function main() {
-  // Demo seeder — refuse on a non-demo-capable env so demo rows can never land in
-  // a real-user environment. Local/CI classify to 'local' (allowed). SEED_FORCE=1 overrides.
+  // why(security): refuse non-demo environments so fixture rows cannot land beside real users' data; SEED_FORCE=1 is the explicit override.
   const deployEnv = currentServerDeployEnv()
   if (!isDemoCapableEnv(deployEnv) && process.env.SEED_FORCE !== '1') {
     console.error(`Refusing to seed demo homepage on env='${deployEnv}' (not demo-capable). Set SEED_FORCE=1 to override.`)
@@ -59,7 +42,6 @@ async function main() {
     FROM project_assignment pa JOIN project p ON p.id = pa.project_id
     WHERE pa.teammate_id = ${tm.id}::uuid`
 
-  // ── clean slate for Priya (idempotent) ──
   const projIds = projects.map((p) => p.id as string)
   await db`DELETE FROM attribution_record WHERE teammate_id = ${tm.id}::uuid`
   await db`DELETE FROM instance_attestation_health WHERE instance_id IN (SELECT instance_id FROM instance_attestation WHERE principal_oid = ${MARK})`
@@ -68,7 +50,6 @@ async function main() {
   await db`DELETE FROM session_assignment WHERE teammate_id = ${tm.id}::uuid`
   await db`DELETE FROM actual_spend WHERE teammate_id = ${tm.id}::uuid`
 
-  // ── project budgets + attributed spend (AR project_id set) ──
   for (const p of projects) {
     const plan = PROJECT_PLAN[p.code as string]
     if (!plan) continue
@@ -96,7 +77,6 @@ async function main() {
               ${Math.round(plan.spend * 1000)}, ${plan.spend}, ${rc.id}::uuid, ${rc.version}, 'tier-1', 'measured', ${iso(4)}::timestamptz)`
   }
 
-  // ── unallocated spend — itemised AR rows with project_id NULL (mig 0021) ──
   for (const u of UNTAGGED) {
     const instanceId = randomUUID()
     const convId = randomUUID()
@@ -120,12 +100,8 @@ async function main() {
     }
   }
 
-  // ── actuals (reconciliation source) ──
   const attributed = Object.values(PROJECT_PLAN).reduce((a, p) => a + p.spend, 0)
   const untaggedTotal = UNTAGGED.reduce((a, u) => a + u.cost, 0)
-  // Dimension snapshot (mig 0101): stamped at seed time from Priya's own
-  // placement — 'ingest-snapshot', matching a real writer (the poller / bill
-  // writers), not the migration's legacy backfill label.
   await db`
     INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source,
         region_id, org_unit_id, cost_owning_unit_id, dimension_source)

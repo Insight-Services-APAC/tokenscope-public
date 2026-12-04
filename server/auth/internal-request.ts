@@ -1,42 +1,15 @@
-/*
- * HMAC verification for internal machine-to-machine endpoints
- * (worker scheduler trigger). Separate from the session HMAC so
- * compromising one key does not surrender the other.
- *
- * Request shape:
- *   X-Internal-Signature: hex(HMAC-SHA-256(key, `${timestamp}\n${method}\n${path}\n${bodySha256Hex}`))
- *   X-Internal-Timestamp: unix seconds (string)
- *
- * Verification rules:
- *   1. Timestamp within +/- 60 seconds of server clock (replay window)
- *   2. Signature constant-time-equal to expected
- *
- * Key source:
- *   - Dev: NUXT_INTERNAL_WORKER_HMAC_KEY env var (>= 32 chars, >= 3.5 bits/byte entropy)
- *   - Prod (post-Epic 10): Azure Key Vault, cached at boot
- *
- * Why a separate key from the session HMAC: blast-radius separation.
- * The session HMAC protects user tokens; this key protects worker
- * triggers. A leaked worker key cannot replay user sessions, and
- * vice-versa.
- */
+// why(security): a key separate from the session HMAC, so a leaked worker key cannot replay user sessions.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { H3Event } from 'h3'
 import { createError, getHeader, readRawBody } from 'h3'
 import { requireStrongEnvKey } from './key-strength'
 
-// The signer (scripts/cron-trigger.mjs) signs at send time and the jobs share
-// Azure's clock with the app, so a minute is ample.
 const REPLAY_WINDOW_SECONDS = 60
 
 let cachedKey: Buffer | null = null
 
 export function getInternalHmacKey(): Buffer {
   if (cachedKey) return cachedKey
-  // Length + entropy floor (>= 32 chars, >= 3.5 bits/byte) — see
-  // server/auth/key-strength.ts for the rationale and the shared
-  // implementation (this used to be a verbatim-duplicated local copy,
-  // identical to server/auth/hmac.ts's).
   const raw = requireStrongEnvKey('NUXT_INTERNAL_WORKER_HMAC_KEY')
   cachedKey = Buffer.from(raw, 'utf8')
   return cachedKey
@@ -59,13 +32,7 @@ export function signInternalRequest(opts: {
 }
 
 export async function verifyInternalRequest(event: H3Event): Promise<void> {
-  /*
-   * Uniform 401 surface. An attacker probing the endpoint should not
-   * be able to distinguish "I sent no headers" from "I sent wrong
-   * headers" from "my timestamp is stale" — each branch gives the same
-   * surface. Internal diagnostics (header presence, timestamp validity)
-   * are server-side only.
-   */
+  // why(security): every auth failure returns the same 401 so probing cannot tell missing, wrong or stale apart.
   const sigHeader = getHeader(event, 'x-internal-signature')
   const tsHeader = getHeader(event, 'x-internal-timestamp')
   if (!sigHeader || !tsHeader) {
@@ -96,7 +63,7 @@ export async function verifyInternalRequest(event: H3Event): Promise<void> {
   try {
     ok = timingSafeEqual(Buffer.from(sigHeader, 'hex'), Buffer.from(expected, 'hex'))
   } catch {
-    // Malformed hex → unauthenticated; `ok` stays false from the initializer.
+    // why(security): malformed hex fails closed; ok stays false
   }
   if (!ok) {
     throw createError({ statusCode: 401, statusMessage: 'Unauthorized' })

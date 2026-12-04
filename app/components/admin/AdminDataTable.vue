@@ -1,20 +1,4 @@
 <script setup lang="ts">
-/*
- * AdminDataTable — minimal table primitive for the Wave-VI admin
- * sub-pages (Users / Audit).
- *
- * Why local instead of app/components/ui/: per the Wave-VI brief, a
- * shared UiTable doesn't exist and shouldn't be invented just for two
- * admin pages. EntityTable (also under app/components/admin/) is too
- * opinionated — it owns search + disabled-add-CTAs and a fixed header
- * shape. This component is a pure header + cell-render renderer with
- * a slot-per-row escape hatch.
- *
- * Type choice: rows are Record<string, unknown> rather than a generic.
- * vue-tsc's defineSlots + generic-script interaction strips the type
- * inside the slot binding anyway; consumers cast in the slot template
- * (or pass `render` for the simple case).
- */
 import { computed } from 'vue'
 import UiCard from '../ui/Card.vue'
 import UiEmptyState from '../ui/EmptyState.vue'
@@ -23,7 +7,6 @@ export interface AdminColumn {
   key: string
   label: string
   render?: (row: Record<string, unknown>) => string
-  /** Tailwind classes applied to <td>. Useful for fixed-width / truncate. */
   cellClass?: string
 }
 
@@ -37,16 +20,14 @@ const props = defineProps<{
 }>()
 
 defineSlots<{
-  /** Override the entire <tr>. Receives row + index. */
   row(props: { row: Record<string, unknown>; index: number }): unknown
-  /** Pre-row toolbar — search, filters, etc. */
   toolbar(): unknown
 }>()
 
 function cellText(row: Record<string, unknown>, col: AdminColumn): string {
   if (col.render) return col.render(row)
   const v = row[col.key]
-  if (v === null || v === undefined) return '—'
+  if (v === null || v === undefined) return ''
   return String(v)
 }
 
@@ -58,7 +39,6 @@ const showFooter = computed(() => props.total != null && props.rows.length < (pr
     <div v-if="$slots.toolbar" class="px-5 pt-5 pb-3 flex flex-wrap items-center gap-3 border-b border-calm-2">
       <slot name="toolbar" />
     </div>
-    <!-- Absent-data state: pulse rows, announced via aria-busy (smoke-gate contract, D2). -->
     <div v-if="loading" class="px-5 py-6 animate-pulse space-y-2" data-testid="admin-skeleton" aria-busy="true" role="status">
       <span class="sr-only">Loading…</span>
       <div v-for="r in 6" :key="r" class="h-8 rounded-md bg-calm-1" />

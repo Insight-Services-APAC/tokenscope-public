@@ -1,8 +1,3 @@
-/*
- * #449: /tokenscope:status in a Claude Desktop session (its own
- * CLAUDE_CONFIG_DIR) reads the store that install's helper names, not the
- * default ~/.tokenscope one the CLI uses.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -22,7 +17,6 @@ let root: string
 const saved = process.env.CLAUDE_CONFIG_DIR
 
 beforeEach(() => {
-  // Under the passwd home: CLAUDE_CONFIG_DIR and --state-dir are confined to it.
   root = mkdtempSync(join(realHome(), '.ts-status-install-'))
 })
 afterEach(() => {

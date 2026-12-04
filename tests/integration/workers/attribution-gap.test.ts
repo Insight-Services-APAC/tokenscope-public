@@ -1,19 +1,11 @@
 // @vitest-environment node
-/*
- * attribution-gap — the per-instance "emitting but not attributing" detector.
- *
- * The outage it exists for: an instance minted ingest credentials continuously
- * while its spend went nowhere, for 19 days, invisible to every existing alarm
- * (went-silent needs a bearer FAILURE; read-path-health gates on fleet-wide
- * signals; mitigation-query only looks at ENDED instances). These tests pin both
- * halves — that it FIRES on that exact shape, and that it does not fire on the
- * shapes that legitimately look similar.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { findAttributionGaps, runAttributionGap, ATTRIBUTION_GAP } from '../../../server/workers/attribution-gap'
+import { alertKind, countsForViewer } from '../../../server/alerts'
+import { withRlsContext } from '../../../server/db/rls'
 
 let t: TestDb
 const REGION = '11111111-2222-3333-4444-555555555551'
@@ -21,7 +13,6 @@ const BU = '11111111-2222-3333-4444-555555555552'
 const TEAM = '11111111-2222-3333-4444-555555555553'
 const REVOKED_TEAM = '11111111-2222-3333-4444-555555555554'
 
-/** Insert an instance + optional attribution history. Times are relative hours. */
 async function seed(opts: {
   id: string
   bearerHoursAgo: number | null
@@ -58,7 +49,6 @@ async function seed(opts: {
   }
 }
 
-/** One attributed record. Uses drizzle so every NOT NULL column is supplied. */
 async function attribute(instanceId: string, teammateId: string, tsEvent: Date): Promise<void> {
   await t.db.insert(schema.attributionRecord).values({
     instanceId,
@@ -97,6 +87,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await t.client.unsafe(`
     DELETE FROM inbox_item WHERE category = '${ATTRIBUTION_GAP}';
+    DELETE FROM alert_condition WHERE kind = '${ATTRIBUTION_GAP}';
     DELETE FROM instance_attestation_health;
     DELETE FROM attribution_record;
     DELETE FROM instance_attestation;
@@ -128,15 +119,12 @@ describe('findAttributionGaps — does NOT fire on look-alikes', () => {
   })
 
   it('an IDLE instance (nobody has used it for a week) is not reported', async () => {
-    // Stale attribution is CORRECT here — there is nothing to attribute.
     const id = randomUUID()
     await seed({ id, bearerHoursAgo: 7 * 24, attributedHoursAgo: 8 * 24 })
     expect((await findAttributionGaps(t.db)).map((g) => g.instanceId)).not.toContain(id)
   })
 
   it('a NEVER-ATTRIBUTED instance is not reported (indistinguishable from never-spent)', async () => {
-    // The SessionStart hook mints a bearer on every launch even with zero spend,
-    // so "minted, never attributed" is a normal state, not a defect.
     const id = randomUUID()
     await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: null })
     expect((await findAttributionGaps(t.db)).map((g) => g.instanceId)).not.toContain(id)
@@ -162,7 +150,7 @@ describe('findAttributionGaps — does NOT fire on look-alikes', () => {
 
   it('a gap just UNDER the threshold is not reported (no hair-trigger)', async () => {
     const id = randomUUID()
-    await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: 60 }) // ~59h gap, under 72h
+    await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: 60 })
     expect((await findAttributionGaps(t.db)).map((g) => g.instanceId)).not.toContain(id)
   })
 })
@@ -170,9 +158,21 @@ describe('findAttributionGaps — does NOT fire on look-alikes', () => {
 describe('runAttributionGap — alerting lifecycle', () => {
   async function openAlerts(): Promise<number> {
     const rows = await t.client.unsafe(
-      `SELECT COUNT(*)::int AS n FROM inbox_item WHERE category = '${ATTRIBUTION_GAP}' AND ack_state IN ('unread','read','acknowledged')`,
+      `SELECT COUNT(*)::int AS n FROM alert_condition WHERE kind = '${ATTRIBUTION_GAP}' AND cleared_at IS NULL`,
     )
     return (rows as unknown as [{ n: number }])[0]!.n
+  }
+  async function inboxItems(): Promise<number> {
+    const rows = await t.client.unsafe(`SELECT COUNT(*)::int AS n FROM inbox_item WHERE category = '${ATTRIBUTION_GAP}'`)
+    return (rows as unknown as [{ n: number }])[0]!.n
+  }
+  async function diagnosticsCount(): Promise<number | undefined> {
+    const counts = await withRlsContext(
+      t.db,
+      { userTeammateId: TEAM, userRole: 'global-finops', userRegionId: '', userOrgPath: '' },
+      (tx) => countsForViewer(tx),
+    )
+    return counts['admin-diagnostics']
   }
   async function openHealth(): Promise<number> {
     const rows = await t.client.unsafe(
@@ -181,7 +181,7 @@ describe('runAttributionGap — alerting lifecycle', () => {
     return (rows as unknown as [{ n: number }])[0]!.n
   }
 
-  it('raises a health row + admin alert, then is idempotent on the next tick', async () => {
+  it('raises a health row + a condition counted for platform admins, then is idempotent on the next tick', async () => {
     const id = randomUUID()
     await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: 19 * 24 })
 
@@ -190,8 +190,9 @@ describe('runAttributionGap — alerting lifecycle', () => {
     expect(first.alertsDispatched).toBe(1)
     expect(await openAlerts()).toBe(1)
     expect(await openHealth()).toBe(1)
+    expect(await diagnosticsCount()).toBe(1)
+    expect(await inboxItems()).toBe(0)
 
-    // Second tick: still broken, but must NOT re-alert every 30 minutes.
     const second = await runAttributionGap(t.db)
     expect(second.skippedExisting).toBe(1)
     expect(second.alertsDispatched).toBe(0)
@@ -199,33 +200,29 @@ describe('runAttributionGap — alerting lifecycle', () => {
   })
 
   it('the alert CONTENT is what an operator needs at 3am, not just a row count', async () => {
-    // The sweep found every field of this body deletable with the suite green.
-    // A count-only assertion lets the alert rot into "something is wrong" with
-    // no device, no person, and no next step — which is how an alert becomes
-    // noise people mute.
     const id = randomUUID()
     await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: 19 * 24 })
     await runAttributionGap(t.db)
 
     const rows = (await t.client.unsafe(
-      `SELECT severity, subject, body FROM inbox_item WHERE category = '${ATTRIBUTION_GAP}' AND related_entity_id = '${id}' LIMIT 1`,
-    )) as unknown as Array<{ severity: string; subject: string; body: Record<string, unknown> }>
+      `SELECT subject_key, teammate_id::text AS teammate_id, facts AS body, facts->>'line' AS subject
+         FROM alert_condition WHERE kind = '${ATTRIBUTION_GAP}' AND subject_key = 'instance:${id}' AND cleared_at IS NULL`,
+    )) as unknown as Array<{ subject_key: string; teammate_id: string; subject: string; body: Record<string, unknown> }>
     expect(rows).toHaveLength(1)
     const item = rows[0]!
+    expect(item.teammate_id).toBe(TEAM)
 
-    // Pages like a connector outage — money is silently not being attributed.
-    expect(item.severity).toBe('urgent')
-    // WHICH device, WHO owns it, HOW far behind, and WHERE to look next.
+    expect(alertKind(ATTRIBUTION_GAP).severity).toBe('urgent')
     expect(item.body.instance_id).toBe(id)
     expect(item.body.teammate).toBe('dev.ag@example.com')
     expect(item.body.teammate_id).toBe(TEAM)
     expect(Number(item.body.gap_hours)).toBeGreaterThan(18 * 24)
     expect(String(item.body.hint)).toMatch(/Attribution gaps/)
-    // The counter-intuitive fact that caused the outage must survive in the alert.
     expect(String(item.body.hint)).toMatch(/204/)
-    expect(item.subject).toMatch(/^A device is sending usage that is not reaching reports \(\d+ days? behind\)$/)
-    // The two timestamps that let an operator bound the loss window without
-    // opening a console, plus when we noticed (distinct from when it started).
+    expect(item.subject).toMatch(
+      new RegExp(`^dev\\.ag@insight\\.com's device .+ · ${id.slice(0, 8)} is sending usage that is not reaching reports \\(\\d+ days? behind\\)$`),
+    )
+    expect(item.body.href).toBe(`/admin/instances?q=dev.ag%40example.com&region=${REGION}`)
     expect(String(item.body.last_bearer_at)).toMatch(/^\d{4}-\d{2}-\d{2}/)
     expect(String(item.body.last_attributed_at)).toMatch(/^\d{4}-\d{2}-\d{2}/)
     expect(new Date(String(item.body.detectedAt)).getTime()).toBeGreaterThan(Date.now() - 60_000)
@@ -237,7 +234,6 @@ describe('runAttributionGap — alerting lifecycle', () => {
     await runAttributionGap(t.db)
     expect(await openAlerts()).toBe(1)
 
-    // The recovery lands: fresh attribution arrives.
     await attribute(id, TEAM, new Date())
 
     const after = await runAttributionGap(t.db)
@@ -245,11 +241,10 @@ describe('runAttributionGap — alerting lifecycle', () => {
     expect(after.autoResolved).toBeGreaterThan(0)
     expect(await openAlerts()).toBe(0)
     expect(await openHealth()).toBe(0)
+    expect(await diagnosticsCount()).toBeUndefined()
   })
 
   it('does not resolve an alert while the instance is STILL starved', async () => {
-    // The failure mode that matters for an alerter: quietly closing itself
-    // mid-outage. Two ticks with no recovery must leave the alert open.
     const id = randomUUID()
     await seed({ id, bearerHoursAgo: 1, attributedHoursAgo: 19 * 24 })
     await runAttributionGap(t.db)
@@ -260,12 +255,10 @@ describe('runAttributionGap — alerting lifecycle', () => {
 
   it('past the dispatch cap: still-gapped instances stay open and the cap hit is reported', async () => {
     const ids = [
-      // seed() keys oid/token on the first 8 chars, so those must differ.
       '9a1e00a1-0000-4000-8000-000000000001',
       '9a1e00a2-0000-4000-8000-000000000002',
       '9a1e00a3-0000-4000-8000-000000000003',
     ]
-    // Distinct gaps so the cap keeps a deterministic pair: ids[2] has the smallest.
     await seed({ id: ids[0]!, bearerHoursAgo: 1, attributedHoursAgo: 30 * 24 })
     await seed({ id: ids[1]!, bearerHoursAgo: 1, attributedHoursAgo: 20 * 24 })
     await seed({ id: ids[2]!, bearerHoursAgo: 1, attributedHoursAgo: 10 * 24 })

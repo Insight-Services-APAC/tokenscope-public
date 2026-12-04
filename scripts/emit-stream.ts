@@ -1,20 +1,3 @@
-/*
- * Synthetic-data stream emitter — continuous loop.
- *
- * Usage:
- *   (npm run reads .env; or set DATABASE_URL and NUXT_AZURE_MONITOR_ENDPOINT, e.g.
- *   NUXT_AZURE_MONITOR_ENDPOINT=http://127.0.0.1:4318)
- *   npm run emit:stream -- [intervalSeconds]
- *
- * Reuses scripts/emit-data.ts emitTick() — pinning a session_id per
- * (teammate, project) pair across ticks so the at-speed path looks like
- * a real long-running CLI rather than a parade of one-shot sessions.
- * The aggregator and the developer "your projects" grid both join on
- * session_id, so reusing them is what proves the live read path is
- * keeping up.
- *
- * Ctrl-C to stop; closes the postgres pool cleanly on SIGINT/SIGTERM.
- */
 import { createWorkerDb } from '../server/db/worker-db'
 import { LocalCollectorReader } from '../server/azure/reader'
 import { emitTick } from './emit-data'
@@ -38,12 +21,9 @@ async function main() {
     process.exit(1)
   }
 
-  // Worker lane — this loop calls emitTick, which runs the real read joiner.
   const { client, db } = await createWorkerDb(dbUrl, { max: 1, idle_timeout: 5 })
   const reader = new LocalCollectorReader(endpoint)
 
-  // Per-(teammate, project) session pin. emitTick mutates this map so
-  // the second tick onwards POSTs spans into the SAME session_id.
   const sessions = new Map<string, string>()
 
   let stopping = false
@@ -52,8 +32,6 @@ async function main() {
     if (stopping) return
     stopping = true
     console.warn(`emit-stream: ${sig} — draining`)
-    // Interrupt an in-flight sleep so SIGINT doesn't wait for the
-    // current tick interval to elapse.
     wakeSleep?.()
   }
   process.on('SIGINT', () => shutdown('SIGINT'))
@@ -75,8 +53,6 @@ async function main() {
             `(skip=${r.joinerResult.spansSkippedNoRateCard})`,
         )
       } catch (err) {
-        // Don't crash the loop on a transient stub/DB hiccup — log and
-        // keep ticking. Persistent failures will show as flat counts.
         console.error(`emit-stream tick=${tick} failed:`, err)
       }
       if (stopping) break

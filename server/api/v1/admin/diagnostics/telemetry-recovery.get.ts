@@ -1,27 +1,3 @@
-/*
- * GET /api/v1/admin/diagnostics/telemetry-recovery — widened-read queue status.
- *
- * The companion to the POST. A recovery is drained asynchronously in slices, so
- * "is it done, and did it actually recover anything?" has to be answerable
- * afterwards — otherwise the operator is back to inferring success from a 2xx,
- * which is the exact failure this feature exists to remove.
- *
- * Reports PROGRESS (cursor over the scoped instance count) and OUTCOME
- * (rows_written, errors) separately, because they answer different questions: a
- * request can be 100% processed and have written zero rows, which is a real and
- * important result — it means the backlog was not where the operator thought.
- *
- * RBAC: admin / platform-admin. Read-only, and the same tier as the attribution-gap
- * list it is used beside; enqueueing (the side that spends query budget) is
- * platform-admin-only on the POST.
- *
- * REGION CLAMP: telemetry_recovery_request has no region column of its own — a
- * request's `instance_ids` can span regions (an operator recovering telemetry
- * estate-wide). A region-scoped `admin` sees only requests that touch AT LEAST
- * ONE instance in their own region (an EXISTS membership check against
- * instance_attestation); platform-admin keep the estate-wide
- * queue, matching the pattern used by attribution-gaps and instance-telemetry.
- */
 import { defineEventHandler } from 'h3'
 import { z } from 'zod'
 import { sql } from 'drizzle-orm'
@@ -55,9 +31,6 @@ export default defineEventHandler(async (event) => {
   const session = await requireRole(event, 'admin')
   const { limit } = await getValidated(event, Query)
 
-  // No-op for platform-admin; for a region-scoped admin, only requests touching
-  // a device whose teammate sits in their region now — the same clamp as
-  // attribution-gaps.get.ts / instance-telemetry.get.ts.
   const regionClause =
     session.role === 'admin'
       ? sql`AND EXISTS (
@@ -100,11 +73,8 @@ export default defineEventHandler(async (event) => {
         kind: r.kind,
         lookbackDays: Number(r.lookback_days),
         instanceCount: total,
-        // Progress over the SCOPE, so "80% of 40 devices" is legible without the
-        // caller doing arithmetic against two fields that could be read out of step.
         instancesProcessed: done,
         percentComplete: total > 0 ? Math.round((done / total) * 100) : 0,
-        // OUTCOME, kept separate from progress on purpose (see the header).
         rowsWritten: Number(r.rows_written),
         errors: Number(r.errors),
         reason: r.reason,
@@ -116,10 +86,6 @@ export default defineEventHandler(async (event) => {
       }
     })
 
-    // Queue state, not the history page: daily rows can push a long operator
-    // recovery off the page. One operator recovery at a time (mig 0148), and the
-    // enqueue's own pre-check is global, so this is too; the daily pass never
-    // blocks the button.
     const [busy] = await db.execute<{ in_flight: boolean }>(sql`
       SELECT EXISTS (
         SELECT 1 FROM telemetry_recovery_request

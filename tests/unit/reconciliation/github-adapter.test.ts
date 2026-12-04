@@ -1,12 +1,3 @@
-/*
- * Pure-helper unit tests for the GitHub Copilot adapter (no DB, no HTTP).
- *
- * Covers the credit -> ReconciledLine normalisation (gross/discount/net facets,
- * the authoritative grossAmount/grossQuantity rate, indicative vs estimated,
- * the gross<=0 skip, and the multi-category split) plus the day enumeration,
- * SKU categorisation, license-org extraction, and the general finance/chargeback
- * org-exclusion classification (the generalised "NFR/demo" mechanism).
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import {
   normaliseSeatDay,
@@ -107,23 +98,18 @@ describe('chargebackExemptOrgSet / isChargebackExemptOrg (general finance-exclus
   it('uses the partner-bootstrap heuristic when NEITHER env var is configured', () => {
     const set = chargebackExemptOrgSet()
     expect(set.size).toBe(0)
-    expect(isChargebackExemptOrg('insight-apac-demo', set)).toBe(true) // demo -> exempt
-    expect(isChargebackExemptOrg('acme-nfr', set)).toBe(true) // nfr -> exempt
-    expect(isChargebackExemptOrg('acme-prod', set)).toBe(false) // chargeback-eligible
+    expect(isChargebackExemptOrg('insight-apac-demo', set)).toBe(true)
+    expect(isChargebackExemptOrg('acme-nfr', set)).toBe(true)
+    expect(isChargebackExemptOrg('acme-prod', set)).toBe(false)
     expect(isChargebackExemptOrg(null, set)).toBe(false)
   })
 
   it('honours an explicit allow-list via NUXT_GITHUB_CHARGEBACK_EXEMPT_ORGS (case-insensitive), UNIONed with the heuristic', () => {
     process.env.NUXT_GITHUB_CHARGEBACK_EXEMPT_ORGS = 'Acme-Prod, other-org'
     const set = chargebackExemptOrgSet()
-    // org in the set -> exempt (excluded from finance/chargeback report)
     expect(isChargebackExemptOrg('acme-prod', set)).toBe(true)
     expect(isChargebackExemptOrg('OTHER-ORG', set)).toBe(true)
-    // org NOT in the set and NOT nfr/demo-named -> chargeback-eligible
     expect(isChargebackExemptOrg('acme-corp', set)).toBe(false)
-    // an nfr/demo-named org is STILL exempt even with a list present (UNION, not replace):
-    // configuring a list must never silently re-enable charging of a demo/NFR org omitted
-    // from it — the mis-charge footgun this fix removes.
     expect(isChargebackExemptOrg('insight-apac-demo', set)).toBe(true)
   })
 
@@ -131,9 +117,7 @@ describe('chargebackExemptOrgSet / isChargebackExemptOrg (general finance-exclus
     process.env.NUXT_GITHUB_NFR_DEMO_ORGS = 'legacy-prod-org'
     const set = chargebackExemptOrgSet()
     expect(isChargebackExemptOrg('legacy-prod-org', set)).toBe(true)
-    // heuristic still applies under the union (an nfr/demo-named org is exempt)
     expect(isChargebackExemptOrg('insight-apac-demo', set)).toBe(true)
-    // a non-listed, non-heuristic org is chargeback-eligible
     expect(isChargebackExemptOrg('acme-corp', set)).toBe(false)
   })
 
@@ -176,10 +160,9 @@ describe('normaliseSeatDay', () => {
     expect(l.category).toBe('copilot_interactive')
     expect(l.unit).toEqual({ quantity: 150, unitType: 'ai-credits' })
     expect(l.facets).toEqual({ gross: 150, discount: 30, net: 120 })
-    // rate = grossAmount / gross = 1.5 / 150 = 0.01
     expect(Number(l.rateUsdPerUnit)).toBeCloseTo(0.01, 8)
     expect(Number(l.amountUsd)).toBeCloseTo(1.5, 6)
-    expect(l.spendClass).toBe('indicative') // v1: Copilot held indicative until F2
+    expect(l.spendClass).toBe('indicative')
     expect(l.indicativeReason).toBe('copilot-pre-billing')
     expect(l.licenseOrg).toBe('acme-prod')
     expect(l.subject).toEqual({ kind: 'teammate', teammateId: base.teammateId })

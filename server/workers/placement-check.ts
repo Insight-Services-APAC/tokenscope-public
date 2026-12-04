@@ -1,16 +1,3 @@
-/*
- * placement-check — one pass of the placement check (docs/design/placement-check/
- * 00-spec.md P4): gather directory evidence for the next people in the current
- * cycle and store it. Decides nothing; verdicts are computed at read time.
- *
- * Two triggers. The admin page runs passes through dispatchWorker. The hourly
- * schedule (run-worker endpoint, `opts.scheduled`) runs runScheduledPlacementCheck:
- * it starts a cycle when the Org setup cadence says one is due, runs one pass, and once
- * the cycle is read, looks up each active unit owner and region leader once
- * (docs/design/org-setup/00-spec.md). Every person considered is stamped, a failed
- * lookup included (walk_end graph-error / not-in-directory), so the queue always
- * advances; "Retry failed" re-gathers only those rows.
- */
 import { consola } from 'consola'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -24,14 +11,18 @@ import {
 } from '../reconciliation/region-derivation'
 import {
   PLACEMENT_CHECK_PASS_LIMIT,
+  PLACEMENT_EVIDENCE_BATCH,
   countPlacementCheckRemaining,
   currentPlacementCycle,
   selectPlacementCheckQueue,
   startPlacementCycleIfNoneSince,
   upsertPlacementEvidence,
+  upsertPlacementEvidenceBatch,
 } from '../reconciliation/placement-check-store'
+import { rosterForRun, type DirectoryRoster, type DirectorySource } from '../reconciliation/directory-roster'
 import { makePlacementStore } from '../reconciliation/placement-store'
 import { cadenceWindowStart, loadOrgSetupSettings } from '../reconciliation/org-setup-store'
+import { refreshOpenDecisionCount } from '../reconciliation/org-setup-read'
 import {
   getDirectoryUserByMailOrUpnStrict,
   getDirectoryUserByOidStrict,
@@ -43,26 +34,21 @@ import {
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** No new person is started after this. The page's request sits behind the front door,
- *  and Dev's WAF answers 504 at about 60 s; the page loops passes, so short is cheap. */
+// why(perf): no new person starts after this; the page's request sits behind a front door that answers 504 at about 60 s
 export const PLACEMENT_CHECK_BUDGET_MS = 25_000
 
-/** No Graph attempt starts after this (a started one is bounded by GRAPH_TIMEOUT_MS), so the
- *  directory reads end by about 45 s. Database waits are not bounded; the page waits out a
- *  pass that outlives the front door. */
+const ROSTER_PASS_LIMIT = 200_000
+
 const GRAPH_DEADLINE_MS = 35_000
 
 export interface PlacementCheckResult {
   cycleId: string | null
   retryFailed: boolean
-  /** People whose evidence was written this pass. */
   checked: number
-  /** People whose lookup failed (stored as graph-error / not-in-directory) or whose
-   *  evidence could not be written. */
   errors: number
-  /** Population members not yet gathered in the cycle, after this pass. */
   remaining: number
   deadlineHit: boolean
+  directory: DirectorySource | 'injected'
 }
 
 export async function runPlacementCheck(
@@ -72,6 +58,7 @@ export async function runPlacementCheck(
     lookupByOid?: (oid: string) => Promise<DirectoryUser | null>
     lookupByEmail?: (email: string) => Promise<DirectoryUser | null>
     getManager?: GetManager
+    roster?: DirectoryRoster | null
     limit?: number
     budgetMs?: number
     now?: () => number
@@ -82,9 +69,20 @@ export async function runPlacementCheck(
   const startedAt = now()
   const stopStartingAt = startedAt + (opts?.budgetMs ?? PLACEMENT_CHECK_BUDGET_MS)
   const graph: GraphCallOptions = { retries: WORKER_GRAPH_RETRIES, deadline: startedAt + GRAPH_DEADLINE_MS }
-  const lookupByOid = opts?.lookupByOid ?? ((oid: string) => getDirectoryUserByOidStrict(oid, graph))
-  const lookupByEmail = opts?.lookupByEmail ?? ((email: string) => getDirectoryUserByMailOrUpnStrict(email, graph))
-  const getManager: GetManager = opts?.getManager ?? ((oid) => getUserManager(oid, graph))
+  const injected = opts?.lookupByOid != null || opts?.lookupByEmail != null || opts?.getManager != null
+  const roster = injected ? null : opts?.roster !== undefined ? opts.roster : (await rosterForRun(db)).roster
+  const askByOid = (oid: string) => getDirectoryUserByOidStrict(oid, graph)
+  const askByEmail = (email: string) => getDirectoryUserByMailOrUpnStrict(email, graph)
+  const askManager: GetManager = (oid) => getUserManager(oid, graph)
+  const lookupByOid =
+    opts?.lookupByOid ?? (roster ? async (oid: string) => (roster.has(oid) ? roster.byOid(oid) : await askByOid(oid)) : askByOid)
+  const lookupByEmail =
+    opts?.lookupByEmail ??
+    (roster
+      ? async (email: string) => roster.byEmail(email) ?? (roster.hasEmail(email) ? null : await askByEmail(email))
+      : askByEmail)
+  const getManager: GetManager =
+    opts?.getManager ?? (roster ? (oid) => (roster.has(oid) ? roster.getManager(oid) : askManager(oid)) : askManager)
 
   const result: PlacementCheckResult = {
     cycleId: null,
@@ -93,6 +91,7 @@ export async function runPlacementCheck(
     errors: 0,
     remaining: 0,
     deadlineHit: false,
+    directory: injected ? 'injected' : roster ? 'roster' : 'per-person',
   }
   const cycle = await currentPlacementCycle(db)
   if (!cycle) return result
@@ -101,9 +100,43 @@ export async function runPlacementCheck(
   const queue = await selectPlacementCheckQueue(db, {
     cycleId: cycle.id,
     retryFailed,
-    limit: opts?.limit ?? PLACEMENT_CHECK_PASS_LIMIT,
+    limit: opts?.limit ?? (roster ? ROSTER_PASS_LIMIT : PLACEMENT_CHECK_PASS_LIMIT),
   })
   const managerCache = new Map<string, ManagerEdge | null>()
+
+  const writeOne = async (item: { teammateId: string; lookup: 'oid' | 'email'; evidence: PlacementEvidence }) => {
+    let failed = item.evidence.walkEnd === 'graph-error' || item.evidence.walkEnd === 'not-in-directory'
+    try {
+      await upsertPlacementEvidence(db, { ...item, cycleId: cycle.id })
+      result.checked += 1
+    } catch (err) {
+      failed = true
+      consola.warn('[placement-check] evidence write failed', {
+        teammateId: item.teammateId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    if (failed) result.errors += 1
+  }
+  let pending: { teammateId: string; lookup: 'oid' | 'email'; evidence: PlacementEvidence }[] = []
+  const flush = async (): Promise<void> => {
+    if (pending.length === 0) return
+    const batch = pending
+    pending = []
+    try {
+      await upsertPlacementEvidenceBatch(db, cycle.id, batch)
+      result.checked += batch.length
+      result.errors += batch.filter(
+        (b) => b.evidence.walkEnd === 'graph-error' || b.evidence.walkEnd === 'not-in-directory',
+      ).length
+    } catch (err) {
+      consola.warn('[placement-check] evidence batch failed; writing its people one by one', {
+        people: batch.length,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      for (const item of batch) await writeOne(item)
+    }
+  }
 
   for (const row of queue) {
     if (now() >= stopStartingAt) {
@@ -122,41 +155,31 @@ export async function runPlacementCheck(
       })
       evidence = { attributes: directoryAttributesOf(null), chain: [], walkEnd: 'graph-error' }
     }
-    let failed = evidence.walkEnd === 'graph-error' || evidence.walkEnd === 'not-in-directory'
-    try {
-      await upsertPlacementEvidence(db, { teammateId: row.id, cycleId: cycle.id, lookup, evidence })
-      result.checked += 1
-    } catch (err) {
-      failed = true
-      consola.warn('[placement-check] evidence write failed', {
-        teammateId: row.id,
-        error: err instanceof Error ? err.message : String(err),
-      })
+    if (roster) {
+      pending.push({ teammateId: row.id, lookup, evidence })
+      if (pending.length >= PLACEMENT_EVIDENCE_BATCH) await flush()
+    } else {
+      await writeOne({ teammateId: row.id, lookup, evidence })
     }
-    if (failed) result.errors += 1
   }
+  await flush()
 
   result.remaining = await countPlacementCheckRemaining(db, cycle.id)
   return result
 }
 
 export interface ScheduledPlacementCheckResult {
-  /** 'no-top' when Org setup has no top person: nothing is read. */
   skipped: 'no-top' | null
   cycleStarted: boolean
   pass: PlacementCheckResult | null
   principals: {
-    /** Active owners and leaders looked up this run. */
     checked: number
     notFound: number
-    /** Graph errors: no row written, retried next run. */
     errors: number
-    /** Still to look up in this cycle after this run. */
     remaining: number
   }
 }
 
-/** Real directory object ids of every active unit owner and region leader. */
 async function activePrincipalOids(db: Db): Promise<string[]> {
   const store = makePlacementStore(db)
   const [leaders, owners] = await Promise.all([store.loadActiveRegionLeaders(), store.loadActiveUnitOwners()])
@@ -164,7 +187,7 @@ async function activePrincipalOids(db: Db): Promise<string[]> {
   return [...oids].filter((o) => !o.startsWith('bill:') && !o.startsWith('provisional:')).sort()
 }
 
-export async function runScheduledPlacementCheck(
+async function runScheduledPlacementCheckPass(
   db: Db,
   opts?: Omit<NonNullable<Parameters<typeof runPlacementCheck>[1]>, 'retryFailed'>,
 ): Promise<ScheduledPlacementCheckResult> {
@@ -172,7 +195,11 @@ export async function runScheduledPlacementCheck(
   const startedAt = now()
   const stopStartingAt = startedAt + (opts?.budgetMs ?? PLACEMENT_CHECK_BUDGET_MS)
   const graph: GraphCallOptions = { retries: WORKER_GRAPH_RETRIES, deadline: startedAt + GRAPH_DEADLINE_MS }
-  const lookupByOid = opts?.lookupByOid ?? ((oid: string) => getDirectoryUserByOidStrict(oid, graph))
+  const injected = opts?.lookupByOid != null || opts?.lookupByEmail != null || opts?.getManager != null
+  const roster = injected ? null : opts?.roster !== undefined ? opts.roster : (await rosterForRun(db)).roster
+  const askByOid = (oid: string) => getDirectoryUserByOidStrict(oid, graph)
+  const lookupByOid =
+    opts?.lookupByOid ?? (roster ? async (oid: string) => (roster.has(oid) ? roster.byOid(oid) : await askByOid(oid)) : askByOid)
   const result: ScheduledPlacementCheckResult = {
     skipped: null,
     cycleStarted: false,
@@ -185,16 +212,17 @@ export async function runScheduledPlacementCheck(
     result.skipped = 'no-top'
     return result
   }
-  // One conditional insert, not read-then-insert: an admin starting a cycle between
-  // the two would have been superseded by this one (and their passes with it). The
-  // cycle and its audit row commit together.
   const cycle = await startPlacementCycleIfNoneSince(db, cadenceWindowStart(settings.readCadence, new Date(startedAt)), {
     readCadence: settings.readCadence,
   })
   if (cycle) result.cycleStarted = true
 
-  // The pass and the principal lookups share one budget.
-  result.pass = await runPlacementCheck(db, { ...opts, lookupByOid, now, budgetMs: Math.max(0, stopStartingAt - now()) })
+  result.pass = await runPlacementCheck(db, {
+    ...opts,
+    ...(injected ? { lookupByOid } : { roster }),
+    now,
+    budgetMs: Math.max(0, stopStartingAt - now()),
+  })
   const cycleId = result.pass.cycleId
   if (!cycleId || result.pass.remaining > 0) return result
 
@@ -225,5 +253,21 @@ export async function runScheduledPlacementCheck(
     if (!found) result.principals.notFound += 1
   }
   result.principals.remaining = due.length - result.principals.checked
+  return result
+}
+
+export async function runScheduledPlacementCheck(
+  db: Db,
+  opts?: Omit<NonNullable<Parameters<typeof runPlacementCheck>[1]>, 'retryFailed'>,
+): Promise<ScheduledPlacementCheckResult> {
+  const result = await runScheduledPlacementCheckPass(db, opts)
+  try {
+    const now = opts?.now ?? Date.now
+    await refreshOpenDecisionCount(db, { today: new Date(now()).toISOString().slice(0, 10) })
+  } catch (err) {
+    consola.warn('[placement-check] open decision count not refreshed', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
   return result
 }

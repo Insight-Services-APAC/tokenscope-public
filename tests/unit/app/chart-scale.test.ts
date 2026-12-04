@@ -1,7 +1,4 @@
 // @vitest-environment node
-/*
- * Chart scale helpers — axis math + day padding for the SVG primitives.
- */
 import { describe, it, expect } from 'vitest'
 import { niceMax, padDays, seriesColor } from '../../../app/composables/useChartScale'
 
@@ -22,14 +19,7 @@ describe('niceMax', () => {
 })
 
 describe('padDays', () => {
-  /*
-   * MIGRATED, not deleted (clock-rot-audit.md §F-a). This was the ONLY test of
-   * `padDays`, and it asserted the run ended at `new Date()` — i.e. it certified
-   * the very defect F1 removes: a dense run anchored on the BROWSER's today,
-   * zero-filling a day the server refuses to claim. It now pins the injected
-   * edge, which is what the function actually takes.
-   */
-  const END = '2026-08-04' // a settled edge, fixed: nothing here expires
+  const END = '2026-08-04'
 
   it('produces a dense ordered run ending at the INJECTED edge, zero-filling gaps', () => {
     const out = padDays([{ day: END, v: 5 }], 7, END, (day) => ({ day, v: 0 }))
@@ -42,8 +32,6 @@ describe('padDays', () => {
   })
 
   it('never pads BEYOND the edge — a day the caller did not claim is absent', () => {
-    // The morning dip in one assertion: the day after the settled edge is not
-    // in the run, so it cannot be drawn as a zero.
     const out = padDays([{ day: END, v: 5 }], 7, END, (day) => ({ day, v: 0 }))
     expect(out.some((d) => d.day > END)).toBe(false)
   })
@@ -56,7 +44,7 @@ describe('padDays', () => {
 
 describe('seriesColor', () => {
   it('cycles the palette deterministically', () => {
-    expect(seriesColor(0)).toBe(seriesColor(6)) // palette length 6
+    expect(seriesColor(0)).toBe(seriesColor(6))
     expect(seriesColor(1)).not.toBe(seriesColor(2))
   })
 })

@@ -1,7 +1,3 @@
-/*
- * Reconciliation engine — pure classification logic (classifyDelta).
- * No DB; exercises every disposition branch + the lag-buffer boundary.
- */
 import { describe, it, expect } from 'vitest'
 import { classifyDelta } from '../../../../server/reconciliation/engine'
 import type { ReconcileCategory } from '../../../../server/reconciliation/types'
@@ -62,7 +58,6 @@ describe('classifyDelta', () => {
   it('coding-agent is always ingest_only (OTel-invisible, never a walk-back)', () => {
     const over = classify({ actualUsd: 4.0, otelUsd: 0, category: 'copilot_coding_agent' })
     expect(over.disposition).toBe('ingest_only')
-    // Even a (spurious) negative delta never becomes a walk_back for this category.
     const neg = classify({ actualUsd: 0, otelUsd: 3.0, category: 'copilot_coding_agent' })
     expect(neg.disposition).toBe('ingest_only')
     expect(neg.lagState).toBeNull()

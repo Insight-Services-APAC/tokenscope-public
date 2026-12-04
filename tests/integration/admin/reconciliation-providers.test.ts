@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * Reconciliation-provider admin surface — the onboarding CRUD that replaces the
- * brittle seed.ts templates. Exercises the real h3 handlers against a real
- * testcontainers DB (migrations incl. 0062 lowercase CHECK + 0063 api_kind CHECK).
- *
- * Covers:
- *   - provider_org create/list/patch/delete for BOTH providers (anthropic + github)
- *   - the api_kind CHECK both ways (anthropic without api_kind → 400; github WITH
- *     api_kind → 400)
- *   - github org ↔ enterprise linkage (FK + same-provider rule)
- *   - provider_enterprise create/list/patch/delete; lowercase enforcement on the
- *     github external_id; anthropic external_id auto-lowercased
- *   - UNIQUE → 409 (both org and enterprise)
- *   - discover: stubbed organization_id + detected variant, and NEVER leaks the key
- *   - RBAC: a non-admin (developer) → 403
- *   - audit rows written for every mutation
- */
 import { createServer, type Server } from 'node:http'
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -34,10 +17,6 @@ import entDelete from '../../../server/api/v1/admin/reconciliation/enterprises/[
 import discoverPost from '../../../server/api/v1/admin/reconciliation/anthropic/discover.post'
 import { computeOrgHealth } from '../../../server/anthropic/org-health'
 
-// computeOrgHealth is the outbound HTTPS probe. It lives ONLY behind
-// anthropic/health now (docs/design/admin-nav-responsiveness.md D5) — the list
-// must never call it. Wrapped, not stubbed, so any other caller keeps the real
-// behaviour and the assertion is about CALLS, not about a fake.
 vi.mock('../../../server/anthropic/org-health', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../server/anthropic/org-health')>()
   return { ...actual, computeOrgHealth: vi.fn(actual.computeOrgHealth) }
@@ -48,11 +27,10 @@ let regionId: string
 let ouId: string
 let finopsId: string
 let devId: string
-// Cross-region clamp fixtures (server-api-app:idor:0004 / T3-xregion-05).
 let regionBId: string
 let ouBId: string
-let couAId: string // cost-owning unit in region A
-let couBId: string // cost-owning unit in region B
+let couAId: string
+let couBId: string
 let adminAId: string
 let adminBId: string
 
@@ -110,7 +88,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-// Clean the provider tables between describe blocks that assert counts.
 async function clearProviders() {
   await t.client`DELETE FROM provider_org`
   await t.client`DELETE FROM provider_enterprise`
@@ -121,7 +98,6 @@ function ev(opts: {
   body?: unknown
   session: Session
   params?: Record<string, string>
-  /** Override the Origin header to simulate a cross-origin (CSRF) request. */
   origin?: string
 }) {
   const headers: Record<string, string> = {
@@ -168,7 +144,6 @@ async function auditCount(eventType: string, subjectId: string): Promise<number>
   return Number(rows[0]!.n)
 }
 
-// ---- a tiny in-process stub of the Anthropic API, for discover ----
 let server: Server | null = null
 async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
   server = createServer(handler)
@@ -263,14 +238,12 @@ describe('provider_enterprise CRUD + lowercase + UNIQUE', () => {
       FROM provider_enterprise WHERE id = ${ghEntId}::uuid`
     expect(Number(rows[0]!.flat)).toBe(39)
     expect(Number(rows[0]!.allowance)).toBe(70)
-    // GET surfaces them as numbers for the admin UI.
     const got = (await entGet(ev({ method: 'GET', session: finops() }))) as {
       enterprises: { id: string; flatSeatPriceUsd: number | null; includedAllowanceUsd: number | null }[]
     }
     const gh = got.enterprises.find((e) => e.id === ghEntId)!
     expect(gh.flatSeatPriceUsd).toBe(39)
     expect(gh.includedAllowanceUsd).toBe(70)
-    // Clearing with null disables that component again.
     await entPatch(ev({ method: 'PATCH', session: finops(), params: { id: ghEntId }, body: { flatSeatPriceUsd: null } }))
     const after = await t.client<{ flat: string | null }[]>`
       SELECT flat_seat_price_usd::text AS flat FROM provider_enterprise WHERE id = ${ghEntId}::uuid`
@@ -285,7 +258,6 @@ describe('provider_enterprise CRUD + lowercase + UNIQUE', () => {
     expect(got.total).toBeGreaterThanOrEqual(2)
     const gh = got.enterprises.find((e) => e.id === ghEntId)!
     expect(gh.provider).toBe('github')
-    // no NUXT_GITHUB_PAT_GH_PARTNER_PAT env set → keyPresent false (presence only).
     expect(gh.keyPresent).toBe(false)
     expect(gh.orgCount).toBe(0)
   })
@@ -329,7 +301,6 @@ describe('provider_enterprise github_app_id (App-credential opt-in, mig 0078)', 
   })
 
   it('list derives credentialKind=github-app and checks the App key for keyPresent', async () => {
-    // No App key wired yet → App mode but keyPresent false (presence only, App key env).
     let got = (await entGet(ev({ method: 'GET', session: finops() }))) as {
       enterprises: { id: string; credentialKind: string; githubAppId: string | null; keyPresent: boolean }[]
     }
@@ -338,7 +309,6 @@ describe('provider_enterprise github_app_id (App-credential opt-in, mig 0078)', 
     expect(row.githubAppId).toBe('1234567')
     expect(row.keyPresent).toBe(false)
 
-    // Wire the App private key env → keyPresent flips true (and NOT via a PAT env).
     process.env.NUXT_GITHUB_APP_KEY_APP_ONBOARD = 'base64-pem-placeholder'
     got = (await entGet(ev({ method: 'GET', session: finops() }))) as typeof got
     row = got.enterprises.find((e) => e.id === appEntId)!
@@ -460,7 +430,6 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
   })
 
   it('a case-variant github org collides case-INSENSITIVELY → 409 (mig 0064)', async () => {
-    // create lowercase, then a differently-cased variant auto-lowercases to the SAME slug → 409.
     await orgsPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'github', externalOrgId: 'casevariant-org', displayName: 'Case Variant', reconciliationMode: 'indicative' },
@@ -468,11 +437,9 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
     await expect(
       orgsPost(ev({
         method: 'POST', session: finops(),
-        // 'CaseVariant-Org' auto-lowercases to 'casevariant-org' → the case-insensitive 409.
         body: { provider: 'github', externalOrgId: 'CaseVariant-Org', displayName: 'Dup', reconciliationMode: 'indicative' },
       })),
     ).rejects.toMatchObject({ statusCode: 409 })
-    // exactly one row exists for that slug, case-insensitively.
     const rows = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM provider_org WHERE provider = 'github' AND lower(external_org_id) = 'casevariant-org'`
     expect(Number(rows[0]!.n)).toBe(1)
@@ -499,9 +466,6 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
   })
 
   it('PATCH omitting providerEnterpriseId leaves an existing link UNCHANGED (MEDIUM-3)', async () => {
-    // Link a fresh anthropic org to an anthropic enterprise, then PATCH only
-    // displayName (no providerEnterpriseId key) — the link must survive (the dialog
-    // now OMITS the key for anthropic so the server's "absent = unchanged" holds).
     const anthEnt = (await entPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'anthropic', externalId: 'm3-anth-ent', displayName: 'M3 Ent' },
@@ -531,13 +495,10 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
     const anth = got.orgs.find((o) => o.id === anthOrgId)!
     const gh = got.orgs.find((o) => o.id === ghOrgId)!
     expect(anth.provider).toBe('anthropic')
-    expect(anth.keyPresent).toBe(false) // no NUXT_ANTHROPIC_KEY_* env wired
+    expect(anth.keyPresent).toBe(false)
     expect(gh.provider).toBe('github')
     expect(gh.apiKind).toBeNull()
     expect(gh.enterprise!.id).toBe(ghEntId)
-    // D5: the verdict is served by anthropic/health alone (per org, keyed by
-    // externalOrgId — lane-conversion-routes.test.ts covers it). The list
-    // carries no `health` key at all and pays no probe.
     for (const o of got.orgs) expect(o).not.toHaveProperty('health')
     expect(computeOrgHealth).not.toHaveBeenCalled()
   })
@@ -552,7 +513,6 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
   })
 
   it('deleting an enterprise with a linked org → 409; after the org is gone it deletes', async () => {
-    // anthOrgId is standalone (not linked). Link a fresh org to ghEntId, then try delete.
     const linked = (await orgsPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'github', externalOrgId: 'gh-org-link2', displayName: 'L2', reconciliationMode: 'indicative', providerEnterpriseId: ghEntId },
@@ -569,7 +529,6 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
 
 describe('anthropic key-shape write-guard (validateKeyFormat)', () => {
   beforeAll(clearProviders)
-  // credentialSecretName 'guard-key' → env NUXT_ANTHROPIC_KEY_GUARD_KEY.
   const ADMIN_KEY = 'sk-ant-admin01-guard-DO-NOT-LEAK'
   afterEach(() => {
     delete process.env.NUXT_ANTHROPIC_KEY_GUARD_KEY
@@ -587,7 +546,6 @@ describe('anthropic key-shape write-guard (validateKeyFormat)', () => {
       thrown = e as typeof thrown
     }
     expect(thrown?.statusCode).toBe(400)
-    // the safe 400 reason must NEVER carry the key value.
     expect(JSON.stringify(thrown?.data ?? {})).not.toContain(ADMIN_KEY)
   })
 
@@ -601,7 +559,6 @@ describe('anthropic key-shape write-guard (validateKeyFormat)', () => {
   })
 
   it('SKIPS the guard when no key is wired yet (name set, env absent)', async () => {
-    // no NUXT_ANTHROPIC_KEY_GUARD_KEY set → guard is skipped, create succeeds.
     const res = (await orgsPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'anthropic', externalOrgId: 'guard-org-3', displayName: 'Guard NoKey', reconciliationMode: 'reconciled', apiKind: 'enterprise-analytics', credentialSecretName: 'guard-key' },
@@ -610,13 +567,11 @@ describe('anthropic key-shape write-guard (validateKeyFormat)', () => {
   })
 
   it('PATCH re-guards: flipping a wired admin-keyed org to enterprise-analytics → 400', async () => {
-    // create a claude-code-admin org with the admin key wired.
     process.env.NUXT_ANTHROPIC_KEY_GUARD_KEY = ADMIN_KEY
     const created = (await orgsPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'anthropic', externalOrgId: 'guard-org-4', displayName: 'Guard Patch', reconciliationMode: 'reconciled', apiKind: 'claude-code-admin', credentialSecretName: 'guard-key' },
     }))) as { id: string }
-    // flipping to enterprise-analytics with the admin key still wired → mismatch 400.
     await expect(
       orgPatch(ev({ method: 'PATCH', session: finops(), params: { id: created.id }, body: { apiKind: 'enterprise-analytics' } })),
     ).rejects.toMatchObject({ statusCode: 400 })
@@ -675,7 +630,6 @@ describe('provider_org cross-region clamp — create/patch (idor:0004 / T3-xregi
 
     await orgPatch(ev({ method: 'PATCH', session: finops(), params: { id: anthOrg.id }, body: { providerEnterpriseId: anthEnt.id } }))
     expect(await linkOf(anthOrg.id)).toBe(anthEnt.id)
-    // Re-sending the unchanged link (the admin form round-trips it) is not a change.
     await orgPatch(ev({ method: 'PATCH', session: adminA(), params: { id: anthOrg.id }, body: { displayName: 'Anth Org 2', providerEnterpriseId: anthEnt.id } }))
     await expect(
       orgPatch(ev({ method: 'PATCH', session: adminA(), params: { id: anthOrg.id }, body: { providerEnterpriseId: null } })),
@@ -706,34 +660,25 @@ describe('provider_org cross-region clamp — create/patch (idor:0004 / T3-xregi
       orgPatch(ev({ method: 'PATCH', session: adminA(), params: { id: created.id }, body: { regionId: regionBId } })),
     ).rejects.toMatchObject({ statusCode: 403 })
     const rows = await t.client<{ region_id: string | null }[]>`SELECT region_id::text AS region_id FROM provider_org WHERE id = ${created.id}::uuid`
-    expect(rows[0]!.region_id).toBe(regionId) // patch rolled back — still in region A
+    expect(rows[0]!.region_id).toBe(regionId)
   })
 
   it('region-A admin patching a region-B org WITHOUT regionId in the body → 403 (the source-side clamp)', async () => {
-    // The destination clamp keys on what the caller SENT, so omitting regionId
-    // skipped it entirely and let a region-A admin rewrite any other field of a
-    // region-B-mapped org. The clamp must key on the ROW's region, not the body's.
     const b = (await orgsPost(ev({
       method: 'POST', session: finops(),
       body: { provider: 'github', externalOrgId: 'xr-src-clamp-b', displayName: 'Src B', reconciliationMode: 'indicative', regionId: regionBId },
     }))) as { id: string }
     await expect(
       orgPatch(ev({ method: 'PATCH', session: adminA(), params: { id: b.id }, body: { displayName: 'renamed by region A' } })),
-      // 404, not 403 (PR #204 review): a 403 here beside a 404 for an unknown id
-      // lets a region admin enumerate which ids exist in other regions.
     ).rejects.toMatchObject({ statusCode: 404 })
     const rows = await t.client<{ display_name: string }[]>`SELECT display_name FROM provider_org WHERE id = ${b.id}::uuid`
-    expect(rows[0]!.display_name).toBe('Src B') // denial rolled back, nothing written
-    // The owning region's admin is unaffected.
+    expect(rows[0]!.display_name).toBe('Src B')
     await orgPatch(ev({ method: 'PATCH', session: adminB(), params: { id: b.id }, body: { displayName: 'renamed by region B' } }))
     const after = await t.client<{ display_name: string }[]>`SELECT display_name FROM provider_org WHERE id = ${b.id}::uuid`
     expect(after[0]!.display_name).toBe('renamed by region B')
   })
 
   it('moving an org to another region with ONLY regionId in the body is refused while its CoU stays behind', async () => {
-    // The CoU-consistency check only fired when the body supplied costOwningUnitId,
-    // so a pure region move slipped past it and left pooled Copilot chargeback homing
-    // to a CoU in the region the org just left. Nothing at the DB level prevents that.
     const created = (await orgsPost(ev({
       method: 'POST', session: finops(),
       body: {
@@ -745,9 +690,8 @@ describe('provider_org cross-region clamp — create/patch (idor:0004 / T3-xregi
       orgPatch(ev({ method: 'PATCH', session: finops(), params: { id: created.id }, body: { regionId: regionBId } })),
     ).rejects.toMatchObject({ statusCode: 422 })
     const rows = await t.client<{ region_id: string }[]>`SELECT region_id::text AS region_id FROM provider_org WHERE id = ${created.id}::uuid`
-    expect(rows[0]!.region_id).toBe(regionId) // refused and rolled back, still in region A
+    expect(rows[0]!.region_id).toBe(regionId)
 
-    // Re-pointing the CoU in the SAME request is the supported path and still works.
     await orgPatch(ev({
       method: 'PATCH', session: finops(), params: { id: created.id },
       body: { regionId: regionBId, costOwningUnitId: couBId },
@@ -767,7 +711,6 @@ describe('provider_org cross-region clamp — create/patch (idor:0004 / T3-xregi
     await expect(
       orgPatch(ev({ method: 'PATCH', session: adminB(), params: { id: unmapped.id }, body: { displayName: 'claimed by B' } })),
     ).rejects.toMatchObject({ statusCode: 403 })
-    // Claiming it into the caller's own region is the same write.
     await expect(
       orgPatch(ev({ method: 'PATCH', session: adminB(), params: { id: unmapped.id }, body: { regionId: regionBId } })),
     ).rejects.toMatchObject({ statusCode: 403 })
@@ -889,7 +832,6 @@ describe('S13 — estate-wide provider config is platform-admin only', () => {
       SELECT credential_secret_name, region_id::text AS region_id FROM provider_org WHERE id = ${org.id}::uuid`
     expect(rows[0]).toEqual({ credential_secret_name: 'own-key', region_id: regionId })
 
-    // The admin dialog always round-trips the current credential; that is not an assignment.
     const ok = (await orgPatch(ev({
       method: 'PATCH', session: adminA(), params: { id: org.id }, body: { displayName: 'Own renamed', credentialSecretName: 'own-key' },
     }))) as { updated: boolean }
@@ -917,17 +859,12 @@ describe('provider_org DELETE cross-region clamp + rollback', () => {
   })
 
   it('region-A admin DELETEs a region-B org → the SAME 404 an unknown id gets, and the row survives (rollback)', async () => {
-    // PARITY IS THE CONTROL (PR #204 review): a 403 here beside a 404 for an
-    // unknown id lets a region admin enumerate which provider_org ids exist in
-    // other regions purely from the status code. Assert the two responses are
-    // indistinguishable, not merely that both are 4xx.
     const foreign = await orgDelete(ev({ method: 'DELETE', session: adminA(), params: { id: orgBId } })).catch((e) => e)
     const unknown = await orgDelete(ev({ method: 'DELETE', session: adminA(), params: { id: '00000000-0000-0000-0000-000000000000' } })).catch((e) => e)
     expect(foreign.statusCode).toBe(404)
     expect(foreign.statusCode).toBe(unknown.statusCode)
     expect(foreign.statusMessage).toBe(unknown.statusMessage)
     expect(JSON.stringify(foreign.data)).toBe(JSON.stringify(unknown.data))
-    // ...and the DELETE rolled back: the row is still there.
     const rows = await t.client<{ n: string }[]>`SELECT COUNT(*)::text AS n FROM provider_org WHERE id = ${orgBId}::uuid`
     expect(Number(rows[0]!.n)).toBe(1)
   })
@@ -1007,7 +944,7 @@ describe('provider_org LIST region clamp (orgs.get / report:theme-5-map-post)', 
 
 describe('CSRF / mismatched-origin (assertSameOrigin)', () => {
   beforeAll(clearProviders)
-  const X = 'http://evil.example' // origin that mismatches the host (localhost:3450)
+  const X = 'http://evil.example'
   let orgId = ''
   let entId = ''
 
@@ -1090,7 +1027,6 @@ describe('anthropic discover', () => {
     expect(result.organizationId).toBe('org-discovered-123')
     expect(result.apiKindDetected).toBe('enterprise-analytics')
     expect(result.keyFormatLooksLike).toBe('analytics')
-    // the wire carried the key (correctly), but the RESPONSE body must not.
     expect(seenKey).toBe(KEY)
     expect(JSON.stringify(result)).not.toContain(KEY)
   })
@@ -1098,7 +1034,6 @@ describe('anthropic discover', () => {
   it('detects claude-code-admin from the sk-ant-admin01- prefix and reads org id off a record', async () => {
     const url = await serve((req, res) => {
       const u = new URL(req.url ?? '/', 'http://localhost')
-      // the admin client hits /claude_code; answer with a record carrying org id.
       expect(u.pathname).toContain('/usage_report/claude_code')
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({

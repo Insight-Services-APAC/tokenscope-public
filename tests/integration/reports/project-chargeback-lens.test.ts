@@ -1,28 +1,4 @@
 // @vitest-environment node
-/*
- * The project chargeback lens (docs/design/project-chargeback-lens.md), through
- * the REAL handlers against real Postgres:
- *   GET /api/v1/me/projects/{code}?lane=chargeback
- *   GET /api/v1/me/projects/{code}/team/export?lane=chargeback
- *   GET /api/v1/reports/project/{code}?lane=chargeback
- *
- * Fixture, May 2026, tool claude-code; P/Q/R all lead-owned by BU `cb`:
- *   05-04 alice  bill 50   worklist tag P 50 (no OTel)          -> P 50
- *   05-05 alice  bill 200  OTel P 30, Q 10, untagged 20;
- *                          worklist tag R 40                     -> P 60, Q 20, R 80, untagged 40
- *   05-06 bob    bill 90   OTel P 30 + untagged 15 provider-billed,
- *                          self-billed Q 60, quarantined R 1000  -> P 60, untagged 30
- *   05-07 bob    bill 70   indicative OTel S 40; untagged worklist 30
- *                          (the residual of 70 - 40)            -> S 40, untagged 30
- *   05-08 alice  exempt bill 500 + OTel P 10; Copilot bill 300
- *                          + Copilot worklist tag P 300          -> nothing
- *   05-09 bob    bill 100  OTel P 20; untagged worklist 80       -> P 20, untagged 80
- *   05-10 bob    bill 100  OTel S 20 unknown-lane, self-billed S 30,
- *                          untagged 50                          -> S 50, untagged 50
- *   04-30 bob    bill 60   archived (watermark 05-01): rollup S 45,
- *                          untagged 15                          -> S 45, untagged 15
- * So P = 190 (alice 110, bob 80), Q = 20, R = 80. S is asserted per cell only.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -238,16 +214,13 @@ beforeAll(async () => {
   await assign(projQ, alice)
   await assign(projR, alice)
 
-  // 05-04: worklist-only tag.
   await bill(alice, '2026-05-04', 50)
   await worklist(alice, cbUnit, '2026-05-04', 50, projP)
-  // 05-05: mixed day.
   await bill(alice, '2026-05-05', 200)
   await otel(alice, cbUnit, '2026-05-05', 30, { project: projP })
   await otel(alice, cbUnit, '2026-05-05', 10, { project: projQ })
   await otel(alice, cbUnit, '2026-05-05', 20)
   await worklist(alice, cbUnit, '2026-05-05', 40, projR)
-  // 05-06: self-billed and quarantined OTel steer nothing.
   await bill(bob, '2026-05-06', 90)
   await otel(bob, otherUnit, '2026-05-06', 30, { project: projP })
   await otel(bob, otherUnit, '2026-05-06', 15)
@@ -258,25 +231,20 @@ beforeAll(async () => {
       (conversation_id, instance_id, teammate_id, region_id, org_unit_id, session_ts_start, session_ts_end, instance_ts_start, cost_usd, reason)
     VALUES (${conv}, ${qInst}::uuid, ${bob}::uuid, ${regionId}::uuid, ${otherUnit}::uuid,
             '2026-05-06T00:00:00Z', '2026-05-06T23:00:00Z', '2026-05-01T00:00:00Z', 1000, 'api-uncorroborated')`
-  // 05-07: indicative OTel weighs, because the residual subtracts it.
   await bill(bob, '2026-05-07', 70)
   await otel(bob, otherUnit, '2026-05-07', 40, { project: projS, basis: 'telemetry-only' })
   await worklist(bob, otherUnit, '2026-05-07', 30, null)
-  // 05-08: exempt and Copilot bills never reach a project.
   await bill(alice, '2026-05-08', 500, { exempt: true })
   await otel(alice, cbUnit, '2026-05-08', 10, { project: projP })
   await bill(alice, '2026-05-08', 300, { tool: 'copilot' })
   await worklist(alice, cbUnit, '2026-05-08', 300, projP, 'copilot')
-  // 05-09: the untagged worklist residual keeps its untagged share.
   await bill(bob, '2026-05-09', 100)
   await otel(bob, otherUnit, '2026-05-09', 20, { project: projP })
   await worklist(bob, otherUnit, '2026-05-09', 80, null)
-  // 05-10: one unknown-lane row makes the cell incomplete, so self-billed weighs.
   await bill(bob, '2026-05-10', 100)
   await otel(bob, otherUnit, '2026-05-10', 20, { project: projS, lane: 'unknown' })
   await otel(bob, otherUnit, '2026-05-10', 30, { project: projS, lane: 'self-billed' })
   await otel(bob, otherUnit, '2026-05-10', 50)
-  // 04-30: below the archive watermark, the weights come from the cold rollup.
   await t.client`UPDATE ledger_archive_state SET archived_through = '2026-05-01T00:00:00Z' WHERE id = 'singleton'`
   await bill(bob, '2026-04-30', 60)
   for (const [project, usd] of [[projS, 45], [null, 15]] as const) {
@@ -380,7 +348,6 @@ describe('GET me/projects/{code}?lane=chargeback (member depth)', () => {
     ])
     expect(b.chargeback.contributors.member_count).toBe(2)
     expect(b.chargeback.settling).toMatchObject({ vendor: 'anthropic', state: 'settling' })
-    // No §A block is computed in chargeback mode.
     expect(b).not.toHaveProperty('budget')
     expect(b).not.toHaveProperty('mix')
   })

@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Org setup settings and dismissals routes (docs/design/org-setup/00-spec.md)
- * against real Postgres: RBAC, CSRF, validation, audit, the cycle a new top person
- * starts, and dismissals scoped to the current cycle.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -134,13 +129,11 @@ describe('org-setup settings + dismissals routes', () => {
     const started = await audits('placement-check-started')
     expect(started.map((a) => a.subject_id)).toEqual([cycle!.id])
 
-    // Same oid, new display name: stored, no new cycle.
     await putSettings(ev({ method: 'PUT', session: platform(), body: { top: { ...top, name: 'Ada T.' } } }))
     expect(await cycles()).toBe(1)
     const after = (await getSettings(ev({ method: 'GET', session: platform() }))) as OrgSetupSettings
     expect(after.top).toEqual({ ...top, name: 'Ada T.' })
 
-    // A different top person: a new cycle.
     await putSettings(ev({ method: 'PUT', session: platform(), body: { top: { oid: TOP_B, name: null, email: null } } }))
     expect(await cycles()).toBe(2)
   })

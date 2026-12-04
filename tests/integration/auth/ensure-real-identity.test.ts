@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * ensureRealIdentity — admin-assign-time identity resolution. Against testcontainers Postgres so
- * the adopt UPDATE + the guards run for real. The directory lookup is injected (prod default is the
- * live Graph directory). Proves: a `bill:` placeholder owner is upgraded to a REAL Entra oid (so it
- * stops being invisible to the placement walk); `provisional:` shadows are refused; a same-oid /
- * different-email row is a collision (not a silent retarget); INACTIVE (is_active=false) teammates
- * are refused while a revoked-but-active teammate stays assignable (revoked_at is a session anchor,
- * not offboarding); and the no-op + directory-miss branches.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { ensureRealIdentity, type DirLookup } from '../../../server/auth/ensure-real-identity'
@@ -21,7 +12,6 @@ let actorId = ''
 
 const dirUser = (oid: string, email: string): DirectoryUser =>
   ({ oid, email, displayName: email.split('@')[0]!, department: null, jobTitle: null, costCenter: null, division: null } as DirectoryUser)
-// Resolves any @x.test email to a stable fake oid (`real-<local>`); unknown → null.
 const lookup: DirLookup = async (email) => (email.endsWith('@x.test') ? dirUser(`real-${email.split('@')[0]}`, email) : null)
 
 const db = () => t.db as unknown as PostgresJsDatabase<Record<string, unknown>>
@@ -57,7 +47,7 @@ describe('ensureRealIdentity', () => {
     const id = await mkTeammate('bill:' + crypto.randomUUID(), 'kat@x.test')
     const r = await ensureRealIdentity(db(), id, actorId, 'test', lookup)
     expect(r).toMatchObject({ teammateId: id, adopted: true })
-    expect(await oidOf(id)).toBe('real-kat') // no longer 'bill:%' → visible to loadActiveUnitOwners
+    expect(await oidOf(id)).toBe('real-kat')
     const [row] = await t.client<{ source: string }[]>`SELECT source FROM teammate WHERE id=${id}::uuid`
     expect(row!.source).toBe('directory')
   })
@@ -75,11 +65,11 @@ describe('ensureRealIdentity', () => {
   })
 
   it('a different teammate already holds that oid under a DIFFERENT email → 409 collision (no silent retarget)', async () => {
-    await mkTeammate('shared-oid', 'someone.else@x.test') // real teammate already on oid 'shared-oid'
+    await mkTeammate('shared-oid', 'someone.else@x.test')
     const placeholderId = await mkTeammate('bill:' + crypto.randomUUID(), 'collide@x.test')
-    const collidingLookup: DirLookup = async () => dirUser('shared-oid', 'collide@x.test') // resolves to the taken oid
+    const collidingLookup: DirLookup = async () => dirUser('shared-oid', 'collide@x.test')
     await expect(ensureRealIdentity(db(), placeholderId, actorId, 'test', collidingLookup)).rejects.toMatchObject({ statusCode: 409 })
-    expect(await oidOf(placeholderId)).toMatch(/^bill:/) // placeholder left intact
+    expect(await oidOf(placeholderId)).toMatch(/^bill:/)
   })
 
   it('an INACTIVE teammate (is_active=false) cannot be assigned → 422', async () => {
@@ -88,8 +78,6 @@ describe('ensureRealIdentity', () => {
   })
 
   it('a revoked-but-ACTIVE teammate CAN be assigned — revoked_at is a session anchor, not offboarding', async () => {
-    // A benign role/region change (or revoke-sessions) bumps revoked_at while leaving is_active=TRUE.
-    // Such a teammate is a valid employee who simply re-logs-in, so assignment must SUCCEED, not 422.
     const revoked = await mkTeammate('real-revoked-oid', 'revd@x.test', { revoked: true })
     const r = await ensureRealIdentity(db(), revoked, actorId, 'test', lookup)
     expect(r).toMatchObject({ teammateId: revoked, adopted: false })

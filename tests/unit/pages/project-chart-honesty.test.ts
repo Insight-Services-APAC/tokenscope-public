@@ -1,23 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /projects/[code] — the external-review fix pass on its two charts.
- *
- * T-A  THE BURN AXIS COMES FROM THE BURN PAYLOAD, not a second `/clock` read.
- *      The card's comment claimed "the server resolved those same bounds
- *      (`burn.from` … `burn.to`), so the footer's window and the chart's window
- *      cannot diverge" — while the code read NEITHER, taking the edge from
- *      `useServerClock`, a separate request with its own instant. Two round
- *      trips straddling a UTC midnight resolve two different days and the axis
- *      then labels a window one day off the series drawn on it.
- *
- * T-B  THE HERO SPARK STOPS AT THE SETTLED EDGE. `dailyTotals` zero-filled every
- *      day in `days_elapsed` — a count of days BEGUN, so it included today, a
- *      day the server has not finished measuring. Drawn, that is the morning dip
- *      F1 exists to remove: a line falling to the baseline every UTC morning on
- *      a project that is spending normally. NULL is not 0.
- *
- * Mounting idiom: project-restorations.test.ts.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -26,7 +7,6 @@ import ProjectPage from '../../../app/pages/projects/[code].vue'
 
 type Payload = Record<string, unknown>
 
-/** The page's own clock read. 10 August ⇒ its settled edge is the 9th. */
 const CLIENT_TODAY = '2026-08-10T12:00:00Z'
 
 const payload = (over: Payload = {}): Payload => ({
@@ -45,7 +25,6 @@ const payload = (over: Payload = {}): Payload => ({
     to: '2026-08-31',
     is_month: true,
     month: '2026-08',
-    // Days BEGUN, so it counts the still-filling 10th.
     days_elapsed: 10,
     days_in_window: 31,
   },
@@ -88,11 +67,12 @@ const payload = (over: Payload = {}): Payload => ({
   lane_coverage: {
     otel_usd: '400.00',
     reconciled_usd: '0.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], member_count: 0, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 0, concentration_top2_share: null },
   untagged_pressure: { conversations: 0, cost_usd: '0.00', tokens: 0 },
   page_freshness: { aggregate_minutes_ago: 14 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
@@ -101,6 +81,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -116,7 +97,6 @@ const STUBS = {
   CcHeaderNotes: true,
   ExportCsvButton: true,
   DrillName: true,
-  // The two charts under test, reduced to the props that ARE the finding.
   ChartsStackedBars: {
     props: ['rows', 'keyOrder', 'windowDays', 'endDay', 'partialDay'],
     template:
@@ -174,15 +154,11 @@ describe('T-A — the burn axis is re-derived from the burn payload', () => {
   it('takes both marks from the burn block — settled_to and to, not /clock', async () => {
     const w = await mountPage(payload())
     const bars = w.find('[data-testid="bars"]')
-    // `settled_to` is the server's own operand for the edge (r6), so the client
-    // infers nothing: not from `/clock`, not by stepping back from `to`.
     expect(bars.attributes('data-end-day')).toBe('2026-08-09')
     expect(bars.attributes('data-partial-day')).toBe('2026-08-10')
   })
 
   it('follows settled_to when the server edge is NOT simply today minus one', async () => {
-    // Provider lag can shorten the settled edge independently of the calendar.
-    // A client deriving `to − 1` would draw a day the server refuses to claim.
     const w = await mountPage(
       payload({
         burn: {
@@ -199,14 +175,6 @@ describe('T-A — the burn axis is re-derived from the burn payload', () => {
     expect(w.find('[data-testid="bars"]').attributes('data-end-day')).toBe('2026-08-07')
   })
 
-  /*
-   * RED ON REVERT: restore `serverClock.value?.settledThrough` / `todayIso` as
-   * the two marks and this goes red — the axis follows the browser's own clock
-   * fetch instead of the series it is drawing.
-   *
-   * The scenario is a real one: the `/clock` response landed before a UTC
-   * midnight and the project payload after it.
-   */
   it('a clock read one day BEHIND the payload does not move the axis', async () => {
     const w = await mountPage(payload(), '2026-08-09T23:59:50Z')
     const bars = w.find('[data-testid="bars"]')
@@ -221,18 +189,12 @@ describe('T-A — the burn axis is re-derived from the burn payload', () => {
 })
 
 describe('T-B — the hero spark stops at the settled edge', () => {
-  /*
-   * RED ON REVERT: rebuild `dailyTotals` over `w.days_elapsed` and the series
-   * grows a 10th element — a fabricated `0` on the still-filling day, drawn as
-   * a collapse to the baseline.
-   */
   it('zero-fills the settled days only — today is not padded in', async () => {
     const w = await mountPage(payload())
     const spark = w.find('[data-testid^="tile-"]').attributes('data-spark')!.split(',')
-    // 1 Aug … 9 Aug: nine settled days, NOT ten.
     expect(spark).toHaveLength(9)
-    expect(spark[1]).toBe('40') // the 2nd, a measured day
-    expect(spark[8]).toBe('30') // the 9th, the settled edge
+    expect(spark[1]).toBe('40')
+    expect(spark[8]).toBe('30')
     expect(w.find('[data-testid^="tile-"]').attributes('data-spark-partial')).toBe('false')
   })
 
@@ -252,17 +214,6 @@ describe('T-B — the hero spark stops at the settled edge', () => {
     expect(tile.attributes('data-spark-partial')).toBe('true')
   })
 
-  /*
-   * THE SPARK'S EDGE IS THE PAYLOAD'S, NOT `/clock`'s (external review r2). The
-   * burn chart above was moved onto `burn.settled_to`/`burn.to` in the first fix
-   * pass and this computed was left reading `useServerClock` — a second request
-   * with its own instant.
-   *
-   * RED ON REVERT: put `clock.settledThrough` / `clock.today` back into
-   * `dailyTotals` and this goes red at 8 points — the 9th, a day the payload
-   * measured and drew in the chart below, silently dropped from the line above
-   * it because the clock request landed on the other side of a UTC midnight.
-   */
   it('a clock read one day BEHIND the payload does not shorten the spark', async () => {
     const w = await mountPage(payload(), '2026-08-09T23:59:50Z')
     const tile = w.find('[data-testid^="tile-"]')
@@ -271,9 +222,6 @@ describe('T-B — the hero spark stops at the settled edge', () => {
   })
 
   it('a clock read one day AHEAD of the payload does not invent a day either', async () => {
-    // The mirror case: `/clock` has ticked over, the payload has not. A client
-    // reading the clock would admit 2026-08-10 as settled and pad it with a
-    // fabricated zero — the morning dip, from the other direction.
     const w = await mountPage(payload(), '2026-08-11T00:00:10Z')
     const tile = w.find('[data-testid^="tile-"]')
     expect(tile.attributes('data-spark')!.split(',')).toHaveLength(9)
@@ -301,16 +249,6 @@ describe('T-B — the hero spark stops at the settled edge', () => {
 })
 
 describe('T-C — advisory spend: NULL is not a measured zero', () => {
-  /*
-   * `advisory_cost_usd` ships `null` when the aggregate holds no row for this
-   * scope and window — an un-materialised or lagging rollup. The client read was
-   * `Number(… ?? 0)`, which flattened null and 0.00 into one silent "draw
-   * nothing", so an outage looked exactly like a project with no telemetry-only
-   * spend. The distinction the server pass created died at the last step.
-   *
-   * RED ON REVERT: restore `Number(data.value?.burn?.advisory_cost_usd ?? 0)`
-   * and the unavailable case renders nothing at all again.
-   */
   const withAdvisory = (advisory_cost_usd: string | null, advisory_uncovered_days = 0) =>
     payload({
       burn: {
@@ -343,23 +281,12 @@ describe('T-C — advisory spend: NULL is not a measured zero', () => {
     const w = await mountPage(withAdvisory('318.90'))
     const el = w.find('[data-testid="burn-advisory"]')
     expect(el.text()).toContain('$318.90')
-    // The basis is a SERVER field, not adjacency: the aggregate has no identity
-    // axis, so this is not a subset of the bars it sits under (#634: plain words).
     expect(el.attributes('title')).toContain('does not record who each session belongs to')
     expect(el.attributes('title')).toContain('not part of the bars above')
   })
 })
 
 describe('T-C2 — a PARTIALLY materialised rollup is not a window total', () => {
-  /*
-   * The null-vs-zero fix only caught TOTAL absence, so a window missing some of
-   * its rollup days still printed "$X of the last 30d is advisory" — a
-   * complete-looking sentence over an incomplete sum. The server now counts the
-   * window's spending days the rollup provably has not covered.
-   *
-   * RED ON REVERT: drop the `advisory_uncovered_days` branch from the footer and
-   * the partial case claims "the last 30d" again.
-   */
   const withAdvisory = (usd: string | null, uncovered: number) =>
     payload({
       burn: {
@@ -382,8 +309,6 @@ describe('T-C2 — a PARTIALLY materialised rollup is not a window total', () =>
   it('an INCOMPLETE window drops the period claim and names the gap', async () => {
     const el = (await mountPage(withAdvisory('318.90', 4))).find('[data-testid="burn-advisory"]')
     expect(el.text()).toContain('$318.90')
-    // The figure is still shown — it is a real sum — but it no longer claims to
-    // be the window's, and the reason is named rather than estimated.
     expect(el.text()).not.toContain('of the last 30d is advisory')
     expect(el.text()).toContain('4 spending days')
   })

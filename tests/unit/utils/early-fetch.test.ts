@@ -1,0 +1,180 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { globSync, readFileSync } from 'node:fs'
+import { relative, resolve } from 'node:path'
+import {
+  CHROME_READS,
+  EARLY_FETCH_TTL_MS,
+  HOME_READS,
+  LAYOUTLESS_PATHS,
+  earlyFetch,
+  earlyKey,
+  earlyReadsFor,
+  holdUntilHydrated,
+  resetEarlyFetches,
+  routePath,
+  startEarlyFetches,
+} from '../../../app/utils/early-fetch'
+
+const root = resolve(__dirname, '../../..')
+const read = (p: string) => readFileSync(resolve(root, p), 'utf8')
+
+describe('earlyKey', () => {
+  it('is one key for the same URL and query, however the query is written', () => {
+    expect(earlyKey('/api/v1/me/instances', { spend: 'none', limit: 500 })).toBe(
+      earlyKey('/api/v1/me/instances?limit=500', { spend: 'none' }),
+    )
+    expect(earlyKey('/api/v1/me/inbox?limit=1&ack_state=unread')).toBe(earlyKey('/api/v1/me/inbox?ack_state=unread&limit=1'))
+  })
+
+  it('tells different queries apart', () => {
+    expect(earlyKey('/api/v1/me/instances', { limit: 500 })).not.toBe(earlyKey('/api/v1/me/instances', { limit: 500, spend: 'none' }))
+  })
+})
+
+describe('earlyReadsFor', () => {
+  it('sends nothing for someone not signed in (the login page)', () => {
+    expect(earlyReadsFor('/', false)).toEqual([])
+    expect(earlyReadsFor('/login', false)).toEqual([])
+  })
+
+  it("sends the chrome on every page, and Home's own reads on Home only", () => {
+    expect(earlyReadsFor('/usage', true)).toEqual(CHROME_READS)
+    expect(earlyReadsFor('/', true)).toEqual([...CHROME_READS, ...HOME_READS])
+  })
+
+  it('sends nothing on a page without the layout', () => {
+    expect(earlyReadsFor('/oauth/authorize', true)).toEqual([])
+    expect(earlyReadsFor('/oauth/authorize/', true)).toEqual([])
+    expect(earlyReadsFor('/mail/stop', true)).toEqual([])
+  })
+
+  it('knows every page that declares layout: false', () => {
+    const pages = globSync('app/pages/**/*.vue', { cwd: root })
+      .filter((p) => /layout:\s*false/.test(read(p)))
+      .map((p) => '/' + relative('app/pages', p).replace(/\.vue$/, '').replace(/(^|\/)index$/, ''))
+      .map((p) => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p))
+      .sort()
+    expect(pages.filter((p) => p.includes('['))).toEqual([])
+    expect(pages).toEqual([...LAYOUTLESS_PATHS].sort())
+  })
+})
+
+describe('routePath', () => {
+  it("takes an installer's base path off, as the router does", () => {
+    expect(routePath('/', '/')).toBe('/')
+    expect(routePath('/usage', '/')).toBe('/usage')
+    expect(routePath('/ts/', '/ts/')).toBe('/')
+    expect(routePath('/ts', '/ts/')).toBe('/')
+    expect(routePath('/ts/usage', '/ts/')).toBe('/usage')
+    expect(routePath('/tsx/usage', '/ts/')).toBe('/tsx/usage')
+  })
+})
+
+describe('earlyFetch', () => {
+  const fallback = vi.fn(async (url: string) => ({ from: 'fetch', url }))
+
+  beforeEach(() => {
+    resetEarlyFetches()
+    fallback.mockClear()
+    vi.stubGlobal('$fetch', fallback)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('hands the request in flight to the first call for it, then fetches afresh', async () => {
+    const early = vi.fn(async () => ({ from: 'early' }))
+    startEarlyFetches([{ url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } }], early)
+    expect(early).toHaveBeenCalledWith('/api/v1/me/instances', { query: { limit: 500, spend: 'none' } })
+
+    const first = await earlyFetch('/api/v1/me/instances', { query: { spend: 'none', limit: 500 } })
+    expect(first).toEqual({ from: 'early' })
+    expect(fallback).not.toHaveBeenCalled()
+
+    await earlyFetch('/api/v1/me/instances', { query: { spend: 'none', limit: 500 } })
+    expect(fallback).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not hand a request to a call with a different query', async () => {
+    startEarlyFetches([{ url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } }], async () => ({ from: 'early' }))
+    expect(await earlyFetch('/api/v1/me/instances', { query: { limit: 500 } })).toEqual({ from: 'fetch', url: '/api/v1/me/instances' })
+  })
+
+  it('drops a request nobody took in time', async () => {
+    vi.useFakeTimers()
+    startEarlyFetches([{ url: '/api/v1/meta/build' }], async () => ({ from: 'early' }))
+    vi.advanceTimersByTime(EARLY_FETCH_TTL_MS + 1)
+    expect(await earlyFetch('/api/v1/meta/build')).toEqual({ from: 'fetch', url: '/api/v1/meta/build' })
+  })
+
+  it("passes a failure to the call that takes it, and never fetch's own option", async () => {
+    startEarlyFetches([{ url: '/api/v1/me/assignments' }], async () => {
+      throw Object.assign(new Error('not found'), { statusCode: 404 })
+    })
+    await expect(earlyFetch('/api/v1/me/assignments')).rejects.toMatchObject({ statusCode: 404 })
+
+    await earlyFetch('/api/v1/me/alert-counts', { $fetch: earlyFetch, signal: undefined })
+    expect(fallback).toHaveBeenCalledWith('/api/v1/me/alert-counts', { signal: undefined })
+  })
+
+  it('holds an early answer, and an early failure, until hydration ends, so the first browser render matches the server', async () => {
+    let endHydration!: () => void
+    holdUntilHydrated(new Promise<void>((r) => { endHydration = r }))
+    startEarlyFetches([{ url: '/api/v1/me/instances' }, { url: '/api/v1/me/assignments' }], async (url) => {
+      if (url === '/api/v1/me/assignments') throw Object.assign(new Error('down'), { statusCode: 503 })
+      return { from: 'early' }
+    })
+    const settled: string[] = []
+    const ok = earlyFetch('/api/v1/me/instances').then(() => settled.push('answer'))
+    const bad = earlyFetch('/api/v1/me/assignments').catch(() => settled.push('failure'))
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    expect(settled).toEqual([])
+    endHydration()
+    await Promise.all([ok, bad])
+    expect(settled.sort()).toEqual(['answer', 'failure'])
+  })
+
+  it('does not hold a read that was not started early', async () => {
+    holdUntilHydrated(new Promise<void>(() => {}))
+    expect(await earlyFetch('/api/v1/meta/build')).toEqual({ from: 'fetch', url: '/api/v1/meta/build' })
+  })
+})
+
+describe('every early read matches the call that takes it', () => {
+  const sites: Record<string, { file: string; query?: string }> = {
+    '/api/v1/me/inbox?ack_state=unread&limit=1': { file: 'app/components/nav/AppHeader.vue' },
+    '/api/v1/me/alert-counts': { file: 'app/composables/useAlertCounts.ts' },
+    '/api/v1/meta/build': { file: 'app/components/ui/BuildStamp.vue' },
+    '/api/v1/connect/config': { file: 'app/composables/useConnectConfig.ts' },
+    '/api/v1/me/instances': { file: 'app/components/home/ToolStatusStrip.vue', query: "query: { limit: 500, spend: 'none' }" },
+    '/api/v1/me/assignments': { file: 'app/components/me/AssignmentNotice.vue' },
+  }
+
+  it('names a call site for every read', () => {
+    expect(Object.keys(sites).sort()).toEqual([...CHROME_READS, ...HOME_READS].map((r) => r.url).sort())
+  })
+
+  for (const r of [...CHROME_READS, ...HOME_READS]) {
+    it(`${r.url} is fetched as written, through earlyFetch`, () => {
+      const site = sites[r.url]!
+      const src = read(site.file)
+      expect(src).toContain(`'${r.url}'`)
+      if (site.query) expect(src).toContain(site.query)
+      const fetching = r.url === '/api/v1/me/assignments' ? read('app/composables/useMyAssignments.ts') : src
+      expect(fetching).toContain('$fetch: earlyFetchOption')
+    })
+  }
+
+  it('the plugin runs in the browser only and sends what earlyReadsFor says', () => {
+    const plugin = read('app/plugins/early-fetch.client.ts')
+    expect(plugin).toContain('routePath(window.location.pathname, useRuntimeConfig().app.baseURL)')
+    expect(plugin).toContain('earlyReadsFor(path, signedIn)')
+    expect(plugin).toContain('payload.serverRendered')
+    expect(plugin).toContain('payload.error')
+  })
+
+  it('a read two components share joins the request in flight', () => {
+    expect(read('app/composables/useAlertCounts.ts')).toContain("dedupe: 'defer'")
+  })
+})

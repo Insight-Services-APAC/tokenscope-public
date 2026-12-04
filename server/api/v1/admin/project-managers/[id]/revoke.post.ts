@@ -1,21 +1,17 @@
-/*
- * POST /api/v1/admin/project-managers/{id}/revoke — take a teammate off the
- * PMO list (soft revoke, mig 0164). Platform-admin only (A3). Projects the
- * holder already created, and their PM assignments on them, are untouched.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'grant id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

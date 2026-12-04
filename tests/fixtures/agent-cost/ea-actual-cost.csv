@@ -1,0 +1,8 @@
+Date,ResourceId,Tags,CostInBillingCurrency,CostInUsd,BillingCurrency,MeterCategory
+11/01/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/Acct-One,"""agent.name"": ""triage"",""env"": ""prod""",1.250000,1.250000,USD,Foundry Models
+11/01/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one/projects/p1,"""agent.name"": ""triage""",0.750000,0.750000,USD,Foundry Models
+11/01/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-two,"""agent.name"": ""triage""",4.000000,4.000000,USD,Foundry Models
+11/02/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one,"""agent.name"": ""triage""",2.000000,2.000000,USD,Foundry Models
+11/02/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/untagged,"""env"": ""prod""",9.000000,9.000000,USD,Storage
+11/02/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one,"""agent.name"": ""bad-cost""",not-a-number,1,USD,Foundry Models
+13/45/2026,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one,"""agent.name"": ""bad-date""",1,1,USD,Foundry Models

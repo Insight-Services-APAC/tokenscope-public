@@ -1,0 +1,3 @@
+date,resourceId,tags,costInBillingCurrency,costInUsd,billingCurrency
+2026-11-03,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one,"{""agent.name"":""triage"",""team"":""x""}",3.000000,3.000000,USD
+2026-11-03,/subscriptions/s1/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct-one,"{""Agent.Name"":""summariser""}",1.500000,,EUR

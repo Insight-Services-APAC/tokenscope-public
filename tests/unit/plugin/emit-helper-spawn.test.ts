@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Which program runs the headers helper, with which argv (#408 S5/S7) — the ONE
- * shared choice (plugin/scripts/emit-helper-spawn.mjs) and every Node site that
- * spawns the helper through it: runEmitHelper (status + session-start probe),
- * the Copilot lane's mintBearer and the Copilot status probe. `platform` is
- * injected, so the Windows branch is asserted on Linux.
- *
- * child_process is mocked: these tests pin the spawn ARGV. The real .ps1 under
- * pwsh is exercised end to end in copilot-usage-windows.test.ts.
- */
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,10 +23,6 @@ vi.mock('node:child_process', async (orig) => {
 const ROOT = resolve(__dirname, '../../..')
 const PS = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const PS_FLAGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File']
-// Windows (#430): the "without PowerShell" cases rely on nothing existing at
-// C:\Windows, which holds off Windows and is false on a Windows machine. A
-// test premise, not product behaviour: the resolver's no-PowerShell branch is
-// covered above with an injected `exists`.
 const HAS_REAL_WINDOWS = process.platform === 'win32'
 
 let state: string
@@ -91,7 +77,7 @@ describe('emitHelperSpawn / windowsPowerShellPath', () => {
       file: PS,
       args: [...PS_FLAGS, 'C:\\p\\otel-headers-helper.ps1', '--state-dir', 'C:\\Users\\A B\\.tokenscope', '--tool', 'copilot-cli'],
     })
-    expect(seen).toEqual([PS]) // the fixed location wins; SystemRoot never consulted
+    expect(seen).toEqual([PS])
   })
 
   it('win32: SystemRoot only when C:\\Windows is absent, and only as <drive>:\\Windows', async () => {
@@ -101,7 +87,6 @@ describe('emitHelperSpawn / windowsPowerShellPath', () => {
     expect(windowsPowerShellPath({ env: { SystemRoot: 'D:\\WINDOWS' }, exists: noC })).toBe(
       'D:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
     )
-    // A repo-chosen directory is not a Windows directory.
     for (const sr of ['D:\\repo\\Windows', '.\\Windows', 'D:\\Windows\\..\\repo', '\\\\host\\share\\Windows', 'D:Windows', '']) {
       expect(windowsPowerShellPath({ env: { SystemRoot: sr }, exists: noC })).toBeNull()
     }
@@ -129,7 +114,6 @@ describe('every helper spawn site picks the interpreter by platform', () => {
 
   it.skipIf(HAS_REAL_WINDOWS)('runEmitHelper on win32 without PowerShell reports not-run and spawns nothing', async () => {
     const { runEmitHelper } = await import('../../../plugin/scripts/plugin-runtime.mjs')
-    // Off Windows nothing exists at C:\Windows, so resolution fails as it would on a broken install.
     expect(runEmitHelper({ platform: 'win32', stateDir: state, env: {} })).toEqual({ ran: false, status: null, hasAuth: false })
     expect(calls).toHaveLength(0)
   })

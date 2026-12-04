@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * device-store.mjs — the ONE definition of where each lane's enrolment lives.
- *
- * Both plugins vendor this file through the sync gate, so a drift between the
- * two copies would mean each lane reads the other's enrolment as absent — the
- * exact split the module exists to end. These tests pin the shapes both copies
- * must agree on, and the tool validation, which is a boundary rather than a
- * convenience: the store FILENAME is derived from the tool, so an unvalidated
- * value would let a caller name any file in the state dir.
- *
- * See docs/design/device-store-per-tool-sections.md.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,7 +15,6 @@ import {
   assertStoreConsistent,
 } from '../../../plugin/scripts/device-store.mjs'
 
-// Windows (#430): skipped on win32 because this file compares the store with the POSIX .sh helper, which Windows does not run.
 const POSIX_ONLY = process.platform === 'win32'
 
 let dir: string
@@ -91,12 +78,6 @@ describe.skipIf(POSIX_ONLY)('correlation helpers', () => {
     }
   })
 
-  /*
-   * THIS VALUE DECIDES OWNERSHIP, so a substring match is not good enough. An
-   * unanchored pattern read `https://evil.example/?next=/instances/good/bearer`
-   * as instance `good`, which would let a crafted endpoint pass the check that
-   * says a legacy store belongs to this lane.
-   */
   it.each([
     ['https://h/api/v1/instances/abc-123/bearer', 'abc-123'],
     ['https://evil.example/?next=/instances/good/bearer', ''],
@@ -108,10 +89,6 @@ describe.skipIf(POSIX_ONLY)('correlation helpers', () => {
     expect(bearerInstance(input)).toBe(expected)
   })
 
-  /*
-   * The shell helper answers the SAME question on the same data, so the two
-   * must not disagree. This drives the real sed out of otel-headers-helper.sh.
-   */
   it('agrees with the shell helper on every case', () => {
     const sed = String.raw`s|^[^?#]*/instances/\([^/?#][^/?#]*\)/bearer$|\1|p`
     const helper = readFileSync(
@@ -156,10 +133,6 @@ describe.skipIf(POSIX_ONLY)('assertStoreConsistent — the writer-side mirror of
     expect(() => assertStoreConsistent('claude-code', ok())).not.toThrow()
   })
 
-  /*
-   * Every one of these would have been WRITTEN successfully and then refused by
-   * the helper forever, with setup having already reported success.
-   */
   it.each([
     ['tool is another lane', { tool: 'copilot-cli' }, /tool/],
     ['attributes name another tool', { otel_resource_attributes: 'tokenscope.instance_id=i-1,tool=copilot-cli' }, /name tool/],
@@ -168,8 +141,6 @@ describe.skipIf(POSIX_ONLY)('assertStoreConsistent — the writer-side mirror of
     ['bearer addresses another instance', { bearer_endpoint: 'https://h/api/v1/instances/i-9/bearer' }, /addresses instance/],
     ['bearer not instance-shaped', { bearer_endpoint: 'https://h/bearer' }, /addresses instance/],
     ['no instance_id', { instance_id: '' }, /no instance_id/],
-    // The helper's other refusals: completeness, envelope, endpoint safety, and
-    // the sed extraction every field must survive.
     ['version missing', { version: undefined }, /version/],
     ['version is a string', { version: '2' }, /version/],
     ['no refresh token', { oauth_refresh_token: '' }, /no oauth_refresh_token/],
@@ -185,8 +156,6 @@ describe.skipIf(POSIX_ONLY)('assertStoreConsistent — the writer-side mirror of
     expect(() => assertStoreConsistent('claude-code', { ...ok(), ...patch })).toThrow(re)
   })
 
-  // The optional `helper` record (S1 of #408): accepted when well-formed, and
-  // adding it never lets through a store the checks above refuse.
   it('accepts a store carrying a well-formed helper record', () => {
     for (const helper of [
       { tool: 'claude-code', platform: 'linux' },

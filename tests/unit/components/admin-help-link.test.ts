@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * AdminHelpLink — the inline "?" glossary deep-link. It must be a real,
- * anchored, labelled link (touch-friendly + AT-exposed), not a hover-only
- * tooltip — that was the design-review requirement behind un-burying the
- * owner-vs-leader distinction.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import AdminHelpLink from '../../../app/components/admin/AdminHelpLink.vue'

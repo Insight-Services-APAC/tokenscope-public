@@ -326,9 +326,6 @@ export async function discoverGithubConsumptionSources(
   opts: { startingAt: string; endingAt: string },
 ): Promise<string[]> {
   const rows = await db.execute<{ enterprise_ref: string }>(
-    // provider='github' is THIS ARM's predicate (#49), not a temporary narrowing:
-    // reconciliation_record carries both providers and only Copilot rows belong to
-    // this lane. It goes when the arm goes, and not before.
     sql`SELECT DISTINCT enterprise_ref
           FROM reconciliation_record
          WHERE provider = 'github'
@@ -366,16 +363,8 @@ export async function deriveGithubFacts(
    * redundant here (scope='teammate' rows always carry one); it is kept so the
    * two statements read identically and a future scope value cannot silently
    * widen this one.
-   *
-   * `r.provider = 'github'` is THIS ARM's predicate (#49) and is PERMANENT, not
-   * scaffolding: reconciliation_record carries Anthropic rows too, and those
-   * reach the fact table through the Anthropic arm's own source. Nothing here
-   * disappears when another provider is added — a third provider gets a third
-   * derive function with a third predicate.
    */
   const rows = await db.execute<LedgerRow>(
-    // The live-row DISTINCT ON of mig 0086; provider='github' is this arm's own
-    // permanent predicate (#49), not a narrowing awaiting a widening.
     sql`SELECT DISTINCT ON (r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id)
                r.period_date::text AS date,
                r.teammate_id::text AS teammate_id,

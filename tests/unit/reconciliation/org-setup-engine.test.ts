@@ -1,7 +1,3 @@
-/*
- * The Org setup engine (docs/design/org-setup/00-spec.md): the tree, the proposed
- * config preview and the decision cards, over real decidePlacement decisions.
- */
 import { describe, it, expect } from 'vitest'
 import {
   directoryAttributesOf,
@@ -19,8 +15,8 @@ import type { ProposedChanges } from '../../../shared/org-setup/contract'
 
 const R1 = 'region-1'
 const R2 = 'region-2'
-const U1 = 'unit-1' // owned by ownerx, R1
-const U2 = 'unit-2' // R2, a unit-rule target
+const U1 = 'unit-1'
+const U2 = 'unit-2'
 const HOLD1 = 'hold-1'
 const HOLD2 = 'hold-2'
 const DEF1 = 'default-1'
@@ -66,14 +62,6 @@ function row(
   }
 }
 
-/*
- * ceo
- * ├─ apac (not a user)
- * │   ├─ mgra (user, department "Cloud") → a1, a2, a3      all on R1 Unplaced
- * │   └─ ownerx (user, owns U1)          → x1, x2          in U1
- * └─ emea (not a user) → e1                                on R1 Unplaced
- * o1 → other (outside the top)
- */
 function org(): OrgSetupRow[] {
   return [
     row(['mgra', 'apac', 'ceo'], {}, { department: 'Cloud', spend: 10 }),
@@ -174,7 +162,7 @@ describe('previewOrgSetup', () => {
       names,
     )
     expect(res.groups.map((g) => [g.to.orgUnitName, g.verdict, g.count])).toEqual([['Cloud', 'place', 4]])
-    expect(res.byNode.ownerx!.unitChanges).toBe(0) // the existing owner below apac keeps their branch
+    expect(res.byNode.ownerx!.unitChanges).toBe(0)
 
     const withEmea = previewOrgSetup(
       org(),
@@ -206,7 +194,6 @@ describe('previewOrgSetup', () => {
 
   it('removing a leader stops their branch moving; manual and not-moved people are not counted as moves', () => {
     const cfg = config({ leaderMap: new Map([['apac', R2]]) })
-    // An empty proposal changes nobody's derived home: the 4 waiting are in groups, not byNode.
     const unchanged = previewOrgSetup(org(), cfg, EMPTY_PROPOSAL, names)
     expect(unchanged.groups.map((g) => g.count)).toEqual([4])
     expect(unchanged.byNode.apac!.regionChanges).toBe(0)
@@ -227,7 +214,6 @@ describe('previewOrgSetup', () => {
   })
 
   it('byNode is the proposal\'s own delta: a move already waiting stays out of an unrelated proposal and in one that changes it', () => {
-    // apac already leads EMEA, so mgra's branch (4) is waiting to move region today.
     const cfg = config({ leaderMap: new Map([['apac', R2]]) })
     const unrelated = previewOrgSetup(org(), cfg, propose({ leaders: [{ oid: 'emea', regionId: R1 }] }), names)
     expect(unrelated.groups.map((g) => [g.verdict, g.count])).toEqual([['move-region', 4], ['move-region', 1]])
@@ -242,7 +228,6 @@ describe('previewOrgSetup', () => {
     expect(touching.byNode.mgra!.groups).toEqual([
       expect.objectContaining({ to: expect.objectContaining({ orgUnitId: 'new-mgra', orgUnitName: 'Cloud' }), verdict: 'move-region', count: 4 }),
     ])
-    // The summary still lists everyone waiting under the proposal.
     expect(touching.groups.reduce((s, g) => s + g.count, 0)).toBe(4)
   })
 
@@ -277,17 +262,6 @@ function decisions(rows: OrgSetupRow[], cfg: PlacementConfig, extra: { notFound?
   })
 }
 
-/*
- * ceo
- * ├─ vp (user)
- * │   └─ nah (user)
- * │       ├─ l1 (leads APAC) → l1a
- * │       └─ l2 (leads APAC) → l2a
- * └─ mix (not a user)
- *     ├─ m1 (leads APAC) → m1a
- *     ├─ m3 (leads APAC)
- *     └─ m2 (leads EMEA) → m2a
- */
 function heads(): OrgSetupRow[] {
   return [
     row(['vp', 'ceo']),
@@ -312,7 +286,6 @@ describe('buildOrgSetupDecisions', () => {
     expect(cards[0]!.title).toBe('MGRA has 3 people under them and no Business Unit above them.')
     expect(cards[0]!.detail).toBe("All of them are in APAC's Unplaced.")
     expect(cards[0]!.data).toMatchObject({ department: 'Cloud', regionId: R1 })
-    // No owned unit above them, so the new unit would sit in the region's default unit.
     expect(cards[0]!.data).toMatchObject({ parentUnitId: DEF1, parentUnitName: 'APAC (default)' })
   })
 
@@ -342,7 +315,6 @@ describe('buildOrgSetupDecisions', () => {
     const owned = config({ unitOwnerMap: new Map([['apac', [{ orgUnitId: U1, regionId: R1 }]]]) })
     expect(decisions(org(), owned).some((d) => d.kind === 'new-team')).toBe(false)
     expect(decisions(org(), config(), { dismissed: [dismissalKey('new-team', 'mgra')] }).some((d) => d.kind === 'new-team')).toBe(false)
-    // Not dismissible: a key for it changes nothing.
     expect(decisions(org(), config(), { dismissed: [dismissalKey('outside-top', 'outside-top')] }).some((d) => d.kind === 'outside-top')).toBe(true)
   })
 
@@ -380,8 +352,6 @@ describe('buildOrgSetupDecisions', () => {
   it('new head: the highest person above two leaders of one region, never the top, never above two regions', () => {
     const cards = decisions(heads(), config({ unitOwnerMap: new Map(), leaderMap: headLeaders() }))
     const head = cards.filter((d) => d.kind === 'new-head')
-    // vp and nah both qualify for APAC; only vp, the higher, gets the card. mix is
-    // above two of APAC's leaders but also one of EMEA's, and ceo is the top.
     expect(head.map((d) => d.subjectKey)).toEqual(['vp'])
     expect(head[0]!.title).toBe("VP is above 2 of APAC's leaders.")
     expect(head[0]!.data).toMatchObject({ oid: 'vp', regionId: R1, regionName: 'APAC', count: 2 })
@@ -389,7 +359,6 @@ describe('buildOrgSetupDecisions', () => {
       'If they now lead APAC, make them its leader on the Regions step; it shows who would move before anything is saved. 2 people in their branch have no region today.',
     )
 
-    // With vp gone nah is the highest; with only one leader below there is no card.
     const noVp = heads()
       .filter((r) => r.evidence.chain[0]!.oid !== 'vp')
       .map((r) => ({ ...r, evidence: { ...r.evidence, chain: r.evidence.chain.filter((l) => l.oid !== 'vp') } }))
@@ -397,7 +366,6 @@ describe('buildOrgSetupDecisions', () => {
     const one = new Map([['l1', R1], ['m1', R1], ['m3', R2], ['m2', R2]])
     expect(decisions(heads(), config({ unitOwnerMap: new Map(), leaderMap: one })).some((d) => d.kind === 'new-head')).toBe(false)
 
-    // With every leader in APAC the top is above them all, and still gets no card.
     const allApac = new Map([['l1', R1], ['l2', R1], ['m1', R1], ['m2', R1]])
     const apacCards = decisions(heads(), config({ unitOwnerMap: new Map(), leaderMap: allApac })).filter((d) => d.kind === 'new-head')
     expect(apacCards.map((d) => d.subjectKey).sort()).toEqual(['mix', 'vp'])

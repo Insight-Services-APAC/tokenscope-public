@@ -1,29 +1,4 @@
 <script setup lang="ts">
-/*
- * ProjectMembersModal — manage a project's members directly from the Projects
- * table (Admin → Region → Projects), instead of having to go through the
- * allocation editor. Lists current members, searches the ENTRA DIRECTORY
- * (org-wide) so a PM/admin can add ANY person — including brand-new teammates
- * who have never logged in / don't exist as a teammate row yet — and
- * adds/removes:
- *   GET    /api/v1/admin/projects/{id}/assignments
- *   GET    /api/v1/admin/directory/search?q=…                (people picker)
- *   POST   /api/v1/admin/projects/{id}/assignments        { oid, role }
- *   PATCH  /api/v1/admin/projects/{id}/assignments/{teammateId}  { role }
- *   DELETE /api/v1/admin/projects/{id}/assignments/{teammateId}
- *
- * Directory-driven membership: the Add action passes the picked person's
- * entra_oid; the server find-or-provisions their teammate (source='directory')
- * and assigns. When a brand-new person later onboards and starts emitting /
- * accruing bill, that spend reconciles onto the project. See
- * docs/design/provider-billing-attribution-model.md §"Directory is the
- * org-placement source of truth".
- *
- * J2: members carry an assignment role — 'manager' (PM, may manage this
- * project's budget top-ups) or 'member' — plus their HOME cost-owning
- * unit; members from a CC other than the project's lead CC get a
- * cross-CC chip (normal, not an error).
- */
 import { ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -42,19 +17,15 @@ interface Member {
   home_cou_name: string | null
   is_cross_cou: boolean
 }
-// A hit from the Entra directory people-picker (GET /admin/directory/search).
 interface DirectoryHit {
   oid: string
   email: string
   display_name: string | null
-  already_member: boolean // ALREADY a teammate somewhere in TokenScope (system-wide)
+  already_member: boolean
   existing_region_code: string | null
-  /** Teammate exists but bound to this person's OTHER Entra identity (#121) — add converges on it. */
   teammate_via_other_identity?: boolean
 }
 
-// regionId is no longer needed: the picker is org-wide (directory search) and
-// placement region is the project's own, resolved server-side.
 const props = defineProps<{ project: ProjectRef | null }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
 
@@ -89,9 +60,6 @@ async function search() {
   }
   searching.value = true
   try {
-    // Org-wide Entra directory picker — surfaces ANYONE in the directory, not
-    // just people who already exist as a teammate. The person is emailed
-    // against current members to hide those already on this project.
     const r = await $fetch<{ results: DirectoryHit[] }>(
       `/api/v1/admin/directory/search?q=${encodeURIComponent(q)}&limit=10`,
     )
@@ -109,8 +77,6 @@ async function add(hit: DirectoryHit) {
   busyId.value = hit.oid
   error.value = null
   try {
-    // Pass the entra_oid — the server find-or-provisions the teammate
-    // (source='directory') and assigns in one transaction.
     await $fetch(`/api/v1/admin/projects/${props.project.id}/assignments`, {
       method: 'POST',
       body: { oid: hit.oid },
@@ -196,7 +162,6 @@ watch(
       <div class="px-6 py-4">
         <p v-if="error" class="text-xs text-rag-red mb-3" data-testid="members-error">{{ error }}</p>
 
-        <!-- Add a member -->
         <label class="text-[12px] font-semibold text-carbon">Add a member</label>
         <input
           v-model="query"
@@ -238,7 +203,6 @@ watch(
         </ul>
         <p v-else-if="query.trim() && !searching" class="text-[12px] text-carbon-3 mt-2">No matching people in the directory.</p>
 
-        <!-- Current members -->
         <div class="mt-5">
           <p class="text-[12px] font-semibold text-carbon">Current members ({{ members.length }})</p>
           <p v-if="loading" class="text-[12px] text-carbon-3 mt-2">Loading…</p>

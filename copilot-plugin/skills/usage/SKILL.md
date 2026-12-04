@@ -1,6 +1,7 @@
 ---
 description: Show your month-to-date Copilot CLI token spend split by project budget, unallocated, and activity
 ---
+<!-- generated from docs/skills/tokenscope/usage.md: edit that file, then run npm run sync:skill-prompts -->
 
 # tokenscope-usage — Show Your Month-to-Date Usage
 
@@ -10,46 +11,34 @@ attributed to TokenScope.
 
 ## When to Use
 
-- A quick read on where your Copilot CLI spend went this month.
-- See how much is unallocated (and needs tagging).
-- A breakdown by project and activity.
+- You want a quick read on where your token spend went this month.
+- You want to see how much is sitting unallocated (and needs tagging).
+- You want a breakdown by project and activity.
 
 ## Workflow
 
 ### Step 1: Fetch usage
 
-Call the **`my_usage`** tool. It returns this shape:
+Call the **`my_usage`** tool. It returns a usage summary with this shape:
 
 ```json
 {
   "month_to_date": "2026-06",
-  "total_cost_usd": "12.47",
-  "total_tokens": 48200000,
-  "total_allocation_usd": "50.00",
-  "base_allowance_usd": "20.00",
-  "total_quota_usd": "70.00",
+  "total_cost_usd": "760.27",
+  "total_tokens": 1903724896,
+  "total_allocation_usd": "1000.00",
+  "base_allowance_usd": "100.00",
+  "total_quota_usd": "1100.00",
   "buckets": [
-    {
-      "project_code": "CSL-AII",
-      "display_name": "Contoso League · AI Insights",
-      "cost_usd": "9.11",
-      "tokens": 32400000,
-      "allocation_total_usd": "50.00",
-      "is_active_now": true,
-      "source": "assigned",
-      "ended": false
-    }
+    { "project_code": "TokenScope-MVP", "display_name": "TokenScope MVP", "cost_usd": "760.27", "tokens": 1903724896, "allocation_total_usd": "1000.00", "is_active_now": true, "source": "assigned", "ended": false }
   ],
   "unallocated": {
-    "total_cost_usd": "3.36",
-    "tagged_cost_usd": "2.10",
-    "untagged_cost_usd": "1.26",
-    "needs_tagging_count": 3,
-    "soft_cap_usd": "20.00",
-    "over_soft_cap": false
+    "total_cost_usd": "322.32", "tagged_cost_usd": "289.69", "untagged_cost_usd": "23.32",
+    "needs_tagging_count": 8, "untaggable_cost_usd": "9.30",
+    "soft_cap_usd": "100.00", "over_soft_cap": true
   },
   "tagged_spend": [
-    { "activity": "code review", "cost_usd": "2.10", "tokens": 12000000, "sessions": 2 }
+    { "activity": "Presentations", "cost_usd": "184.22", "tokens": 460000000, "sessions": 3 }
   ],
   "freshness_minutes_ago": 3,
   "note": "Updated from attribution_record."
@@ -68,10 +57,15 @@ Call the **`my_usage`** tool. It returns this shape:
 Sort by `cost_usd` desc; `% of total` is against `total_cost_usd`. Flag any
 bucket whose `ended` is true as **(ended)** next to its name.
 
-**2. Unallocated** — from `unallocated`: one line
+**2. Unallocated** (spend not on a project budget) — from `unallocated`: one line
 `Unallocated: <total_cost_usd> / soft cap <soft_cap_usd>` and flag **OVER** when
 `over_soft_cap` is true; then
-`tagged <tagged_cost_usd> · untagged <untagged_cost_usd> · <needs_tagging_count> need tagging`.
+`tagged <tagged_cost_usd> · untagged <untagged_cost_usd> · <needs_tagging_count> need tagging`,
+adding `· no session <untaggable_cost_usd>` when that is above `0.00` — usage the
+providers reported with no session behind it (Claude Chat, the Copilot coding
+agent, the other non-Code surfaces). It counts toward the total and the soft cap
+like every other dollar; there is just no session on it to tag, so it is never in
+the tagging queue and must not be included in any "needs tagging" nudge.
 Omit the section if `total_cost_usd` is `0.00`.
 
 **3. Tagged spend** (categorised by activity, off-budget) — a table from

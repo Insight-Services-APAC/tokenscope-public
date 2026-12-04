@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Admin result messages are announced (#544): both live regions are in the
- * page before any message lands (a region inserted with its text is often not
- * read out); success goes to role="status", a refusal to role="alert". A
- * success clears itself; a refusal stays until it is dismissed.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, h } from 'vue'
 import { mount } from '@vue/test-utils'

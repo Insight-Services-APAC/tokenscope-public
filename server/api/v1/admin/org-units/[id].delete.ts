@@ -1,25 +1,4 @@
-/*
- * DELETE /api/v1/admin/org-units/:id — RETIRE (soft-delete) an org unit
- * (admin org-units tab, design-notes §Screen 5).
- *
- * Why soft, not hard: an org unit accrues history through the projects
- * and teammates that reference it, and through audit rows that name it as
- * a subject. Hard-deleting would orphan that history (and break the
- * FK references). So this sets retired_at = now() and leaves the row in
- * place; mig 0022 added the column for exactly this. A retired unit drops
- * out of pickers but its past attribution stays attributable.
- *
- * Refuse (409) when retiring would strand live structure or references:
- *   - it still has ACTIVE child units (any descendant with retired_at NULL),
- *   - it is referenced by any ACTIVE (non-retired) project (cost_owning_unit_id);
- *     a retired project must not pin its cost centre alive forever (R1 M3),
- *   - it is the home of any ACTIVE teammate (org_unit_id, is_active = true).
- * The 409 detail carries the counts so the admin knows what to clear first.
- *
- * Admin / platform-admin only; a region admin is bound to the unit's own
- * region (load first, then requireRegionScope).
- */
-import { defineEventHandler, createError, getRouterParam, getRequestIP, getHeader } from 'h3'
+import { createError, getRouterParam, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../../auth/rbac'
@@ -27,15 +6,17 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
 import { activeProjectPredicate } from '../../../../db/project-predicates'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
 
   const idParse = z.string().uuid().safeParse(getRouterParam(event, 'id'))
   if (!idParse.success) throw createError({ statusCode: 400, statusMessage: 'Invalid org unit id' })
   const unitId = idParse.data
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -67,9 +48,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Count what still depends on this unit. Active descendants are anything
-    // under this path (path <@ thisPath) excluding the unit itself, with
-    // retired_at NULL.
     const blockerRows = await tx.execute<{
       active_children: string
       project_refs: string

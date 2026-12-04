@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * Freshness disclosure — server/usage/freshness.ts against a real Postgres.
- *
- * Two claims are pinned here, and both were made and then contradicted by the
- * code that made them:
- *
- *   1. "As fresh as its STALEST source." The /projects page quotes ONE rollup
- *      age for a whole set of projects. It was a MAX over `refresh_at`, i.e. the
- *      FRESHEST one — so a single recently-rolled project spoke for every card,
- *      and the projects the disclosure exists for were the ones it hid. A
- *      project with no rollup row at all contributed nothing to either
- *      aggregate and disappeared entirely.
- *
- *   2. "Freshness". The lane leg measured the age of the newest EVENT, which is
- *      not how stale the data is: a reconciliation written seconds ago for
- *      yesterday reads as a day old, and a future-dated provider row reads as a
- *      NEGATIVE age. It is now named `latestUsageEventMinutes`, clamped at zero,
- *      and kept out of the worst-of-sources figure.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -32,11 +13,8 @@ let t: TestDb
 let regionId: string
 let orgUnitId: string
 let devId: string
-/** Rolled up 10 minutes ago. */
 let projFresh: string
-/** Rolled up 6 hours ago — the STALEST of the three. */
 let projStale: string
-/** Never rolled up at all. */
 let projNever: string
 const INSTANCE = randomUUID()
 
@@ -95,7 +73,6 @@ beforeAll(async () => {
   const now = Date.now()
   await mkAgg(projFresh, new Date(now - 10 * MIN))
   await mkAgg(projStale, new Date(now - 360 * MIN))
-  // projNever deliberately gets NO aggregate row.
 
   await t.db.insert(schema.instanceAttestation).values({
     instanceId: INSTANCE,
@@ -119,8 +96,6 @@ afterAll(async () => {
 describe('rollup freshness across a SET of projects', () => {
   it('reports the STALEST project, not the freshest', async () => {
     const f = await aggregateSetFreshness(t.db, 'project', [projFresh, projStale])
-    // 360 minutes, not 10. A MAX(refresh_at) implementation returns ~10 here and
-    // tells every card on the page it is ten minutes old.
     expect(f.stalestMinutes).toBeGreaterThanOrEqual(355)
     expect(f.stalestMinutes).toBeLessThanOrEqual(365)
     expect(f.neverRefreshed).toBe(0)
@@ -129,10 +104,6 @@ describe('rollup freshness across a SET of projects', () => {
 
   it('counts projects with NO rollup instead of dropping them', async () => {
     const f = await aggregateSetFreshness(t.db, 'project', [projFresh, projStale, projNever])
-    // The never-rolled project cannot make the timestamp older (it has none), so
-    // the only honest way to keep it visible is to count it. Dropping it silently
-    // is how "every project on this page is 10 minutes fresh" got said about a
-    // project that had never been rolled up at all.
     expect(f.neverRefreshed).toBe(1)
     expect(f.stalestMinutes).toBeGreaterThanOrEqual(355)
   })
@@ -141,7 +112,6 @@ describe('rollup freshness across a SET of projects', () => {
     const f = await aggregateSetFreshness(t.db, 'project', [projNever])
     expect(f.stalestMinutes).toBeNull()
     expect(f.neverRefreshed).toBe(1)
-    // null, not 0 — "no rollup" must never render as "refreshed just now".
     expect(worstFreshness([f.stalestMinutes])).toBeNull()
   })
 
@@ -195,13 +165,6 @@ describe('latest usage event age (NOT freshness)', () => {
   })
 
   it('a FUTURE-dated event reads as 0, never a negative age', async () => {
-    /*
-     * The §A lane carries day-grained arms: a provider row for today bins to
-     * 00:00Z of a day still in progress, and any hand-seeded or clock-skewed row
-     * can land ahead of `now`. `now - MAX(ts_event)` is then negative, and the
-     * page rendered it as "-180 min ago". Clamped at the source so no surface has
-     * to know.
-     */
     await insertEvent(projStale, new Date(Date.now() + 180 * MIN), 'fr-future')
     expect(await latestUsageEventMinutes(t.db, projStale)).toBe(0)
   })

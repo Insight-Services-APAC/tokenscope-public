@@ -1,20 +1,9 @@
-/*
- * useResultToast: the result message an admin page shows after an action
- * (#544). Paired with AdminResultToast.vue, which renders it in live regions
- * so a screen reader announces it.
- *
- * A success clears itself after OK_MS; a refusal stays until it is dismissed
- * or replaced by the next result, because it usually asks the reader to do
- * something and 3.5 seconds (the old timeout, for both) is too short to read
- * it, let alone act (WCAG 2.2.1).
- */
 import { onBeforeUnmount, ref } from 'vue'
 
 export type ResultToastKind = 'ok' | 'err'
 export interface ResultToast {
   kind: ResultToastKind
   message: string
-  /** New for every result, so the same message twice is a new node and is announced again. */
   seq: number
 }
 

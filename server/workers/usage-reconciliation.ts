@@ -1,15 +1,9 @@
-/*
- * usage-reconciliation worker — recomputes the per-(teammate, day, tool)
- * "unaccounted usage" (provider API truth − OTel captured) over a trailing window,
- * so a developer's "My usage" reflects the COMPLETE provider truth and the un-enrolled
- * delta is taggable day-by-day. See docs/design/provider-billing-attribution-model.md §A.
- *
- * Trailing 35-day window (crosses the month boundary, absorbs late OTel arrivals); the
- * upsert is idempotent and tag-preserving, so re-running only refreshes the amounts.
- */
+import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
+import { sourceWritesSql } from '../usage/source-writes'
 import { reconcileUnaccountedUsage, type ReconcileUnaccountedResult } from '../usage/unaccounted-reconciliation'
+import { drainUnaccountedRecomputeRequests, type RecomputeDrainResult } from '../usage/unaccounted-recompute'
 import {
   detectOverEmission,
   sweepStrayQuarantines,
@@ -21,16 +15,76 @@ import { notifyEscalatedOverEmission, type EscalationNotifyResult } from '../not
 type Db = PostgresJsDatabase<typeof schema>
 
 const TRAILING_DAYS = 35
+export const ALWAYS_RECONCILED_PRIOR_DAYS = 2
+const CHANGE_OVERLAP_MINUTES = 15
 
 function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10)
 }
 
 export interface UsageReconciliationResult {
+  mode: 'full' | 'changed'
+  daysReconciled: number
   unaccounted: ReconcileUnaccountedResult
   overEmission: OverEmissionResult
   quarantineSweep: StrayQuarantineSweepResult
   escalationNotify: EscalationNotifyResult
+  recomputeQueue: RecomputeDrainResult
+}
+
+interface DayWindow {
+  startDate: string
+  endDate: string
+}
+
+export function consecutiveDayWindows(days: readonly string[]): DayWindow[] {
+  const out: DayWindow[] = []
+  for (const day of [...new Set(days)].sort()) {
+    const last = out[out.length - 1]
+    const next = last ? new Date(`${last.endDate}T00:00:00.000Z`) : null
+    if (next) next.setUTCDate(next.getUTCDate() + 1)
+    if (last && next && utcDay(next) === day) last.endDate = day
+    else out.push({ startDate: day, endDate: day })
+  }
+  return out
+}
+
+async function planDays(db: Db, window: DayWindow): Promise<{ mode: 'full' | 'changed'; windows: DayWindow[] }> {
+  const full = { mode: 'full' as const, windows: [window] }
+  const [state] = [
+    ...(await db.execute<{ full_done: boolean; since: string | null }>(sql`
+      SELECT EXISTS (SELECT 1 FROM kv_store
+                      WHERE mount = 'usage-reconciliation' AND key = 'full-through'
+                        AND value >= ((now() AT TIME ZONE 'UTC')::date)::text) AS full_done,
+             (SELECT (MAX(started_at) - make_interval(mins => ${CHANGE_OVERLAP_MINUTES}))::text
+                FROM worker_run
+               WHERE worker_name = 'usage-reconciliation' AND status = 'success') AS since
+    `)),
+  ]
+  if (!state?.full_done || state.since == null) return full
+
+  const changed = await db.execute<{ day: string }>(sql`
+    WITH writes AS (
+      ${sourceWritesSql({
+        since: sql`${state.since}::timestamptz`,
+        days: { from: sql`${window.startDate}::date`, toInclusive: sql`${window.endDate}::date` },
+        inputsOfRestOfDay: true,
+      })}
+    )
+    SELECT DISTINCT day::text AS day FROM writes
+    UNION
+    SELECT DISTINCT (d::date)::text
+      FROM session_quarantine sq,
+           generate_series((sq.session_ts_start AT TIME ZONE 'UTC')::date,
+                           (sq.session_ts_end AT TIME ZONE 'UTC')::date, interval '1 day') AS d
+     WHERE sq.updated_at >= ${state.since}::timestamptz
+       AND d::date >= ${window.startDate}::date AND d::date <= ${window.endDate}::date
+    UNION
+    SELECT (d::date)::text
+      FROM generate_series(GREATEST(${window.endDate}::date - ${ALWAYS_RECONCILED_PRIOR_DAYS}::int, ${window.startDate}::date),
+                           ${window.endDate}::date, interval '1 day') AS d
+  `)
+  return { mode: 'changed', windows: consecutiveDayWindows([...changed].map((r) => r.day)) }
 }
 
 export async function runUsageReconciliation(
@@ -42,18 +96,51 @@ export async function runUsageReconciliation(
   const start = new Date(now)
   start.setUTCDate(start.getUTCDate() - (TRAILING_DAYS - 1))
   const startDate = utcDay(start)
-  // First: lift any developer quarantine whose conversation has since recorded
-  // usage outside its flag's (UTC day, tool) cell, and escalate the flag. Not
-  // windowed (a quarantine can be any age), bounded per run, one transaction per
-  // flag. It runs BEFORE the two reconciliations so they net against the
-  // conversation's restored OTel on this same tick.
+  const plan = await planDays(db, { startDate, endDate })
   const quarantineSweep = await sweepStrayQuarantines(db)
-  // Then every flag escalated since its last notice (by the developer, or by the
-  // sweep just above) goes to its region's admins' inbox.
+  const windows =
+    plan.mode === 'changed' && quarantineSweep.lifted > 0
+      ? (await planDays(db, { startDate, endDate })).windows
+      : plan.windows
   const escalationNotify = await notifyEscalatedOverEmission(db)
-  // Two sides of the same API-vs-OTel reconciliation: under (usage OTel missed → taggable)
-  // and over (uncorroborated OTel excess → flagged for the dev to review).
-  const unaccounted = await reconcileUnaccountedUsage(db, { startDate, endDate })
+  const unaccounted: ReconcileUnaccountedResult = {
+    rowsUpserted: 0,
+    recordsWithDelta: 0,
+    totalUnaccountedUsd: 0,
+    staleDismissalsReturned: 0,
+    staleSessionDismissalsReturned: 0,
+    staleDismissalsMissingSnapshot: 0,
+  }
+  for (const [i, window] of windows.entries()) {
+    const res = await reconcileUnaccountedUsage(db, { ...window, sweepDismissals: i === windows.length - 1 })
+    unaccounted.rowsUpserted += res.rowsUpserted
+    unaccounted.recordsWithDelta += res.recordsWithDelta
+    unaccounted.totalUnaccountedUsd += res.totalUnaccountedUsd
+    unaccounted.staleDismissalsReturned += res.staleDismissalsReturned
+    unaccounted.staleSessionDismissalsReturned += res.staleSessionDismissalsReturned
+    unaccounted.staleDismissalsMissingSnapshot += res.staleDismissalsMissingSnapshot
+  }
+  const recomputeQueue = await drainUnaccountedRecomputeRequests(db)
   const overEmission = await detectOverEmission(db, { startDate, endDate })
-  return { unaccounted, overEmission, quarantineSweep, escalationNotify }
+  if (plan.mode === 'full') {
+    await db.execute(sql`
+      INSERT INTO kv_store (mount, key, value)
+      VALUES ('usage-reconciliation', 'full-through', ((now() AT TIME ZONE 'UTC')::date)::text)
+      ON CONFLICT (mount, key)
+      DO UPDATE SET value = GREATEST(kv_store.value, EXCLUDED.value), updated_at = now()
+    `)
+  }
+  const daysReconciled = windows.reduce(
+    (n, w) => n + Math.round((Date.parse(`${w.endDate}T00:00:00Z`) - Date.parse(`${w.startDate}T00:00:00Z`)) / 86_400_000) + 1,
+    0,
+  )
+  return {
+    mode: plan.mode,
+    daysReconciled,
+    unaccounted,
+    overEmission,
+    quarantineSweep,
+    escalationNotify,
+    recomputeQueue,
+  }
 }

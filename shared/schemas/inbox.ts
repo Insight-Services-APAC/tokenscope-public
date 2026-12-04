@@ -5,8 +5,6 @@ import {
   type KnownInboxCategory,
 } from '../inbox/categories'
 
-// Every category the server writes (shared/inbox/categories.ts is the one list,
-// checked against server/notifications/dispatch.ts by its test, #546).
 export const INBOX_CATEGORIES = KNOWN_INBOX_CATEGORIES as [KnownInboxCategory, ...KnownInboxCategory[]]
 
 export const INBOX_SEVERITIES = ['info', 'attention', 'urgent'] as const
@@ -18,11 +16,9 @@ export const InboxListQuery = z.object({
     .enum(['unread', 'read', 'acknowledged', 'dismissed', 'resolved', 'open', 'closed'])
     .optional(),
   category: z.enum(INBOX_CATEGORIES).optional(),
-  /** One of the six filter groups; ANDed with `category` when both are given. */
   group: z.enum(INBOX_CATEGORY_GROUPS).optional(),
   severity: z.enum(INBOX_SEVERITIES).optional(),
   limit: z.coerce.number().int().positive().max(200).default(50),
-  /** `next_cursor` from the previous page (#569); opaque to the client. */
   cursor: z.string().max(80).optional(),
 })
 export type InboxListQuery = z.infer<typeof InboxListQuery>
@@ -32,14 +28,6 @@ export const InboxPatchBody = z.object({
 })
 export type InboxPatchBody = z.infer<typeof InboxPatchBody>
 
-/*
- * POST /api/v1/me/inbox/bulk (#574). Two shapes:
- *   - `ids`: the rows ticked on the page, with the action bar's state.
- *   - `all_unread`: "Mark all read" — every UNREAD item matching the page's
- *     category/group/severity, including the ones past the loaded pages.
- * Only the caller's own items are ever touched; anything else is reported back
- * as not changed.
- */
 export const INBOX_BULK_STATES = ['read', 'resolved', 'dismissed'] as const
 export const INBOX_BULK_MAX_IDS = 200
 export const InboxBulkIdsBody = z.object({
@@ -57,8 +45,3 @@ export const InboxBulkAllUnreadBody = z.object({
 export const InboxBulkBody = z.union([InboxBulkIdsBody, InboxBulkAllUnreadBody])
 export type InboxBulkBody = z.infer<typeof InboxBulkBody>
 
-export const InboxRouteBody = z.object({
-  recipient_teammate_id: z.string().uuid(),
-  reason: z.string().min(1).max(500).optional(),
-})
-export type InboxRouteBody = z.infer<typeof InboxRouteBody>

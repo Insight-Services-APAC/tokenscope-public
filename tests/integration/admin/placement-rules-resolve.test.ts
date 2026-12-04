@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * Unit rules (C5), region re-resolve (C7) and the catch-all warning (C9), end to
- * end against real PG.
- *
- * THE FIXTURE IS DELIBERATELY CROSS-REGION, and every authorisation assertion
- * below targets a row that genuinely belongs to another region: an authorisation
- * test whose fixture has nothing foreign in it passes for the wrong reason.
- *
- * Region A — the admin's own region. Has a usable cost-centre owner.
- * Region B — the foil: another region's units, teammates and rules.
- * Region C — a region with candidates and NO usable route, for the ordering trap.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -37,11 +25,11 @@ let t: TestDb
 let regionAId: string
 let regionBId: string
 let regionCId: string
-let rootAId: string // A's `default` catch-all root
+let rootAId: string
 let couAId: string
 let couA2Id: string
-let teamAId: string // NOT cost-owning
-let retAId: string // retired
+let teamAId: string
+let retAId: string
 let holdingAId: string
 let rootBId: string
 let couBId: string
@@ -51,7 +39,7 @@ let adminAId: string
 let adminBId: string
 let adminCId: string
 let finopsId: string
-let meiOwnerId: string // entra_oid dir-oid-0003, owner of couA
+let meiOwnerId: string
 
 const MEI_OID = 'dir-oid-0003'
 
@@ -86,13 +74,13 @@ beforeAll(async () => {
   process.env.DATABASE_URL = t.url
 
   const [ra] = await t.db.insert(schema.region).values({ code: 'prr-a', displayName: 'PRR A' }).returning()
+  // why(rls): region B is the foil; each authorisation assertion targets a row that belongs to another region
   const [rb] = await t.db.insert(schema.region).values({ code: 'prr-b', displayName: 'PRR B' }).returning()
   const [rc] = await t.db.insert(schema.region).values({ code: 'prr-c', displayName: 'PRR C' }).returning()
   regionAId = ra!.id
   regionBId = rb!.id
   regionCId = rc!.id
 
-  // The region roots — parentless, code 'default': the catch-all C9 is about.
   rootAId = await mkUnit({ regionId: regionAId, path: 'prra', code: 'default', name: 'PRR A (default)', unitType: 'bu' })
   rootBId = await mkUnit({ regionId: regionBId, path: 'prrb', code: 'default', name: 'PRR B (default)', unitType: 'bu' })
   await mkUnit({ regionId: regionCId, path: 'prrc', code: 'default', name: 'PRR C (default)', unitType: 'bu' })
@@ -105,8 +93,6 @@ beforeAll(async () => {
   couCId = await mkUnit({ regionId: regionCId, path: 'prrc.core', code: 'prrc-core', name: 'C Core' })
 
   holdingAId = await unplacedOrgUnitIdForRegion(t.db, regionAId)
-  // Region B gets one too — the cross-region foil must have the same shape as A,
-  // so a refusal cannot pass because B simply had nowhere to put anyone.
   await unplacedOrgUnitIdForRegion(t.db, regionBId)
   holdingCId = await unplacedOrgUnitIdForRegion(t.db, regionCId)
 
@@ -124,9 +110,6 @@ beforeAll(async () => {
   adminCId = admins[2]!.id
   finopsId = admins[3]!.id
 
-  // Region A's usable owner: an UNAMBIGUOUS owner of exactly one cost-owning
-  // unit, whose Entra oid is a real node in the mock manager graph — so the
-  // endpoint-level tests exercise the real chain walk, not an injected fake.
   const [mei] = await t.db
     .insert(schema.teammate)
     .values({ entraOid: MEI_OID, email: 'mei.lin@example.com', regionId: regionAId, orgUnitId: couAId })
@@ -134,9 +117,6 @@ beforeAll(async () => {
   meiOwnerId = mei!.id
   await t.db.insert(schema.couOwner).values({ orgUnitId: couAId, teammateId: meiOwnerId })
 
-  // Region C's owner is AMBIGUOUS — they own a unit in C and one in A, so the
-  // walk cannot tell which a report belongs to and they place nobody. C
-  // therefore has NO viable route, which is what the ordering-trap tests need.
   const [ambiguous] = await t.db
     .insert(schema.teammate)
     .values({ entraOid: 'oid-prr-ambiguous', email: 'prr-ambiguous@x.test', regionId: regionCId, orgUnitId: couCId })
@@ -146,9 +126,6 @@ beforeAll(async () => {
     { orgUnitId: couA2Id, teammateId: ambiguous!.id },
   ])
 
-  // Everything that exists NOW is fixture. `resetTeammates` removes anything a
-  // test adds on top, so a case that asserts a region-wide COUNT cannot be
-  // decided by whatever the previous case forgot to clean up.
   const seeded = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate`
   fixtureTeammateIds = seeded.map((r) => r.id)
 }, 90_000)
@@ -240,7 +217,6 @@ async function homeOf(teammateId: string): Promise<string> {
   return row!.org_unit_id
 }
 
-/** A bill placeholder on a holding node — the population these features act on. */
 async function mkBillTeammate(args: {
   email: string
   regionId: string
@@ -263,15 +239,10 @@ async function clearRules(): Promise<void> {
   await t.client`DELETE FROM directory_region_rule`
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
 describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
-  // Rules are global config keyed on (attribute, value); wipe between cases so
-  // one test's leftover rule cannot decide another's outcome.
   afterEach(async () => { await clearRules(); await resetTeammates() })
 
   it('a REGION admin may not write any rule — not into their own cost centre, not another region\'s, not a region rule (403, nothing written)', async () => {
-    // A unit rule is step 0 of the placement resolver, so it decides the REGION
-    // of everyone it matches; it cannot be confined to the author's region.
     for (const body of [
       { attribute: 'department', match_value: 'Own', org_unit_id: couAId },
       { attribute: 'department', match_value: 'Foreign', org_unit_id: couBId },
@@ -289,13 +260,11 @@ describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
       body: { attribute: 'department', match_value: '  Sales-Solution  ', org_unit_id: couAId },
     }))
     expect(res.org_unit_id).toBe(couAId)
-    // Never supplied by the caller — derived from the unit, so the two cannot
-    // name different regions.
     expect(res.region_id).toBe(regionAId)
     const [row] = await t.client<{ match_value: string; org_unit_id: string; region_id: string }[]>`
       SELECT match_value, org_unit_id::text AS org_unit_id, region_id::text AS region_id
       FROM directory_region_rule WHERE id = ${res.id}::uuid`
-    expect(row!.match_value).toBe('sales-solution') // normalised by the shared normaliser
+    expect(row!.match_value).toBe('sales-solution')
     expect(row!.region_id).toBe(regionAId)
   })
 
@@ -367,16 +336,11 @@ describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
     )
     expect(res.rules.find((r) => r.match_value === 'doomed')!.target_placeable).toBe(false)
 
-    // Degrading the dead target to `{ orgUnitId: null }` would yield a REGION
-    // rule, which decides which REGION everyone matching lands in. The rule
-    // places NOBODY until the target is fixed.
     const rules = await makePlacementStore(t.db).loadDirectoryRegionRules()
     expect(rules.exact.get('department')?.get('doomed')).toBeUndefined()
   })
 
   it('retiring a unit rule\'s target cannot turn it into a region rule', async () => {
-    // A loader that degraded a dead unit target to its region would place this
-    // person, whose chain reaches nobody, in region A by the rule.
     const doomed = await mkUnit({ regionId: regionAId, path: 'prra.esc', code: 'prra-esc', name: 'A Escalation', parentId: rootAId })
     await call(rulesPost, ev({
       session: finops(), body: { attribute: 'department', match_value: 'Escalate', org_unit_id: doomed },
@@ -426,8 +390,6 @@ describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
   })
 
   it('a unit rule OUTRANKS the manager chain, and stamps rule provenance', async () => {
-    // sasha (dir-oid-0001) reports to mei (dir-oid-0003), who owns couA — so the
-    // chain alone would place her there. A rule naming couA2 must win.
     await call(rulesPost, ev({
       session: finops(), body: { attribute: 'department', match_value: 'APAC Digital', org_unit_id: couA2Id },
     }))
@@ -442,14 +404,8 @@ describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
       FROM teammate WHERE id = ${tm}::uuid`
     expect(row!.via).toBe('attribute-rule')
     expect(row!.attr).toBe('department')
-    // The manager-chain key must not survive a re-derivation that was NOT a
-    // chain placement, or the next pass looks for an owner that never placed them.
     expect(row!.owner).toBeNull()
 
-    // …and the reverse: drop the rule, and the chain places them into A Core.
-    // The rule's `placedAttribute` must not survive THAT either — provenance is
-    // rewritten wholesale, not merged over, or the row would claim two different
-    // things placed it and the next pass would re-derive against the wrong one.
     await clearRules()
     await runRegionReresolve(t.db, { regionId: regionAId })
     const [after] = await t.client<{ via: string | null; attr: string | null; owner: string | null }[]>`
@@ -464,7 +420,6 @@ describe('C5 — a unit rule is the region rule mechanism, retargeted', () => {
   })
 })
 
-// ═══════════════════════════════════════════════════════════════════════════
 describe('C7 — re-resolve: authorisation and the write posture', () => {
   afterEach(resetTeammates)
 
@@ -487,9 +442,9 @@ describe('C7 — re-resolve: authorisation and the write posture', () => {
       ev({ session: adminA(), params: { regionId: regionAId }, body: {} }),
     )
     expect(res.dry_run).toBe(true)
-    expect(res.moved).toBe(1) // it WOULD move — the chain reaches Mei, who owns A Core
+    expect(res.moved).toBe(1)
     expect(res.batch_id).toBeNull()
-    expect(await homeOf(tm)).toBe(holdingAId) // …and nothing was written
+    expect(await homeOf(tm)).toBe(holdingAId)
     await t.client`DELETE FROM teammate WHERE id = ${tm}::uuid`
   })
 
@@ -520,12 +475,6 @@ describe('C7 — re-resolve: authorisation and the write posture', () => {
   })
 
   it('a committing pass that moves NOBODY is still audited — it wrote snapshots and the batch cursor', async () => {
-    /*
-     * A committing pass with no move is still a WRITE: it refreshes directory
-     * snapshots and stamps the batching cursor on everyone it looked at.
-     * Auditing only `moved > 0` left those writes with no trail at all, while the
-     * comment beside the audit claimed committing writes were audited.
-     */
     const tm = await mkBillTeammate({ email: 'nomove@x.test', regionId: regionAId, orgUnitId: holdingAId })
     const res = await call<{ moved: number; considered: number; batch_id: string | null }>(
       reResolvePost,
@@ -541,7 +490,6 @@ describe('C7 — re-resolve: authorisation and the write posture', () => {
     expect(audit!.payload.moved).toBe(0)
     expect(audit!.payload.considered).toBe(1)
 
-    // …and the write it is the trail for actually happened.
     const [row] = await t.client<{ sync: string | null }[]>`
       SELECT last_sync_at::text AS sync FROM teammate WHERE id = ${tm}::uuid`
     expect(row!.sync).not.toBeNull()
@@ -549,10 +497,7 @@ describe('C7 — re-resolve: authorisation and the write posture', () => {
   })
 })
 
-// ═══════════════════════════════════════════════════════════════════════════
 describe('C7 — re-resolve: the derivation, its scope and its safety predicate', () => {
-  // These cases assert region-wide COUNTS (candidates / unresolved / remaining),
-  // so a leftover row from the previous one would decide the result.
   afterEach(resetTeammates)
 
   const dirFor = (over: Partial<DirectoryUser> & { oid: string; email: string }): DirectoryUser => ({
@@ -572,8 +517,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
       lookupDirectory: async (email) => { lookups += 1; return dirFor({ oid: 'c1', email }) },
       getManager: chain({}),
     })
-    // Region C's only owner owns TWO units, so the walk treats them as ambiguous
-    // and they place nobody — there is no route, and saying so costs nothing.
     expect(res.routes).toEqual({ unambiguousOwners: 0, unitRules: 0, viable: false })
     expect(res.candidates).toBe(1)
     expect(res.considered).toBe(0)
@@ -640,18 +583,7 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
     await t.client`DELETE FROM teammate WHERE id = ${real!.id}::uuid`
   })
 
-  /*
-   * MODULE-LEVEL, on the OWNER connection — not the endpoint's RLS-visible
-   * behaviour. `runRegionReresolve` is called directly here, so region B's owners
-   * and units are readable and a foreign chain resolves and is CLASSIFIED as
-   * out-of-region. A region admin going through the endpoint under FORCE RLS
-   * cannot read them, so the same person would come back `unresolved` instead.
-   * Both leave the teammate exactly where they are, which is the property under
-   * test; the COUNTER they land in is not an endpoint promise, and the dialog copy
-   * says so.
-   */
   it('runRegionReresolve (module level): a chain that resolves into ANOTHER region moves nobody — it is a cross-region change this caller may not make', async () => {
-    // Nadia owns B Core; the candidate is in region A and reports to her.
     const [nadia] = await t.db.insert(schema.teammate).values({
       entraOid: 'dir-oid-0005-b', email: 'nadia.b@x.test', regionId: regionBId, orgUnitId: couBId,
     }).returning()
@@ -672,7 +604,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
   })
 
   it('a derivation that resolves NOTHING never de-places anyone — this action only ever adds a cost centre', async () => {
-    // Already in a real unit, with chain provenance whose owner no longer exists.
     const tm = await mkBillTeammate({ email: 'stalechain@x.test', regionId: regionAId, orgUnitId: couA2Id })
     await makePlacementStore(t.db).setPlacementProvenance(tm, { via: 'manager-chain', ownerOid: 'owner-who-left' })
 
@@ -683,9 +614,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
     })
     expect(res.unresolved).toBe(1)
     expect(res.moved).toBe(0)
-    // The global cron worker WOULD de-place this row to the global bucket. A
-    // region admin's action must not, or an owner they cannot see reads as an
-    // owner who does not exist.
     expect(await homeOf(tm)).toBe(couA2Id)
     await t.client`DELETE FROM teammate WHERE id = ${tm}::uuid`
   })
@@ -732,11 +660,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
     expect(await homeOf(a)).toBe(couAId)
     expect(await homeOf(b)).toBe(couAId)
 
-    // Both are now DERIVED placements, so both stay candidates — that is what
-    // makes a later configuration change reach them. A pass over the whole set
-    // therefore moves nobody and reports them as already correct, which is the
-    // honest "nothing left to do" signal (an empty candidate set would mean the
-    // opposite: that they had stopped following the configuration).
     const third = await runRegionReresolve(t.db, { regionId: regionAId, limit: 200, ...deps })
     expect(third.considered).toBe(2)
     expect(third.moved).toBe(0)
@@ -759,19 +682,11 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
       SELECT metadata->'directory'->>'department' AS dept, last_sync_at::text AS sync
       FROM teammate WHERE id = ${tm}::uuid`
     expect(row!.dept).toBeNull()
-    // The cursor is a WRITE too: advancing it on a preview would move the worklist
-    // under an admin who only looked.
     expect(row!.sync).toBeNull()
     await t.client`DELETE FROM teammate WHERE id = ${tm}::uuid`
   })
 
   it('a session that starts DURING the pass is not silently re-scoped — the write re-asserts the safety predicate', async () => {
-    /*
-     * The predicate is a CONTROL, and evaluating it only as a candidate filter
-     * makes it advisory: the candidate is chosen, then the directory lookup and the
-     * manager walk are awaited, and an enrolment landing in that window is exactly
-     * what the admin revoke cascade exists for. The lookup below IS that window.
-     */
     const tm = await mkBillTeammate({ email: 'racer@x.test', regionId: regionAId, orgUnitId: holdingAId })
     const res = await runRegionReresolve(t.db, {
       regionId: regionAId,
@@ -786,9 +701,8 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
     })
     expect(res.moved).toBe(0)
     expect(res.skipped).toBe(1)
-    expect(res.moves).toEqual([]) // a skipped row is not a move, in the count OR the list
+    expect(res.moves).toEqual([])
     expect(await homeOf(tm)).toBe(holdingAId)
-    // And no provenance describing a placement that did not happen.
     const [row] = await t.client<{ via: string | null }[]>`
       SELECT metadata->>'placedVia' AS via FROM teammate WHERE id = ${tm}::uuid`
     expect(row!.via).toBeNull()
@@ -797,9 +711,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
   })
 
   it('a destination retired DURING the pass is not written to — the target is re-validated at write time', async () => {
-    // The owner map is loaded once, up front, and the Graph latency after it is
-    // unbounded. "An active cost-owning unit in this region" is therefore a fact
-    // about the preview unless the write re-asserts it.
     const doomed = await mkUnit({
       regionId: regionAId, path: 'prra.stale', code: 'prra-stale', name: 'A Stale', parentId: rootAId,
     })
@@ -828,17 +739,10 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
   })
 
   it('a limited pass ADVANCES: a candidate it could not move does not sit at the head of every later pass', async () => {
-    /*
-     * The starvation. Candidates come oldest-`last_sync_at`-first, and an
-     * unresolved / errored / out-of-region / already-correct row used to keep its
-     * old timestamp — so every limited pass re-read the same head while `remaining`
-     * kept saying "run it again", and the tail was never reached at all.
-     */
     const a = await mkBillTeammate({ email: 'starve1@x.test', regionId: regionAId, orgUnitId: holdingAId })
     const b = await mkBillTeammate({ email: 'starve2@x.test', regionId: regionAId, orgUnitId: holdingAId })
     const seen: string[] = []
     const deps = {
-      // Neither resolves to a unit — the population that pinned itself to the front.
       lookupDirectory: async (email: string) => {
         seen.push(email)
         return dirFor({ oid: `sv-${email}`, email })
@@ -852,8 +756,6 @@ describe('C7 — re-resolve: the derivation, its scope and its safety predicate'
 
     const second = await runRegionReresolve(t.db, { regionId: regionAId, limit: 1, ...deps })
     expect(second.considered).toBe(1)
-    // The second pass reached the OTHER person, which is the whole point: two
-    // passes over two candidates must look at two people.
     expect(new Set(seen).size).toBe(2)
     await t.client`DELETE FROM teammate WHERE id IN (${a}::uuid, ${b}::uuid)`
   })
@@ -898,7 +800,6 @@ describe('assessUnitRoutes', () => {
   })
 })
 
-// ═══════════════════════════════════════════════════════════════════════════
 describe('C9 — a default unit that fills up is a warning, not a success', () => {
   let ownerId: string
   let directReport: string
@@ -907,10 +808,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
   let neverLookedUp: string
 
   beforeAll(async () => {
-    // The catch-all's owner. Homed in A Core, not in the unit they own: the
-    // placement model is explicit that an owner's own home is independent of the
-    // unit they own, and it keeps the occupancy counts below about the people
-    // the catch-all CAUGHT.
     const [owner] = await t.db.insert(schema.teammate).values({
       entraOid: 'oid-root-owner', email: 'root.owner@x.test', displayName: 'Root Owner',
       regionId: regionAId, orgUnitId: couAId,
@@ -918,8 +815,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
     ownerId = owner!.id
     await t.db.insert(schema.couOwner).values({ orgUnitId: rootAId, teammateId: ownerId })
 
-    // Someone the manager clusters must be able to NAME without a teammate row
-    // of their own is covered by the captured email; this one has a row.
     const [lee] = await t.db.insert(schema.teammate).values({
       entraOid: 'oid-lee', email: 'lee.hughes@x.test', displayName: 'Lee Hughes',
       regionId: regionAId, orgUnitId: couAId,
@@ -938,9 +833,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
         department: null, companyName: null, manager: { oid: 'oid-lee', email: 'lee.hughes@x.test' },
       })
     }
-    // How they ACTUALLY got here: the chain walk climbed past their own manager,
-    // found no nearer owner, and hit the catch-all. That walk stamps manager-chain
-    // provenance, which is also what makes them re-resolvable later.
     const store = makePlacementStore(t.db)
     for (const id of [directReport, stranger1, stranger2, neverLookedUp]) {
       await store.setPlacementProvenance(id, { via: 'manager-chain', ownerOid: 'oid-root-owner' })
@@ -967,26 +859,15 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
     expect(res.occupants).toBe(4)
     expect(res.direct_reports).toBe(1)
     expect(res.not_direct_reports).toBe(2)
-    // Captured department but never a manager → we have not looked, so they are
-    // NOT counted as misplaced.
     expect(res.manager_unknown).toBe(1)
     expect(res.clusters).toEqual([
       { manager_oid: 'oid-lee', manager_label: 'Lee Hughes', people: 2, manager_owns_unit_count: 0 },
     ])
-    // Seeded platform baseline is 20, so two strangers is not yet a warning.
     expect(res.threshold).toBe(20)
     expect(res.warn).toBe(false)
   })
 
   it('an owner the WALK cannot use does not make their reports belong here', async () => {
-    /*
-     * The warning has to use placement's own owner rule, not a laxer one. Give the
-     * catch-all's owner a SECOND active cost-owning unit and the chain walk treats
-     * them as ambiguous: it skips them and places nobody through them, on either
-     * unit. Counting their report as a "direct report" would suppress exactly the
-     * person the walk could not place — the warning going quietest on the
-     * misconfiguration it exists to report.
-     */
     const [dup] = await t.client<{ id: string }[]>`
       INSERT INTO cou_owner (org_unit_id, teammate_id)
       VALUES (${couA2Id}::uuid, ${ownerId}::uuid) RETURNING id::text AS id`
@@ -999,7 +880,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
 
     expect(res.direct_reports).toBe(0)
     expect(res.not_direct_reports).toBe(3)
-    // …and they become their own cluster, which is the actionable form of it.
     expect(res.clusters.find((c) => c.manager_oid === 'oid-root-owner')?.people).toBe(1)
 
     await t.client`DELETE FROM cou_owner WHERE id = ${dup!.id}::uuid`
@@ -1012,8 +892,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
     )
     expect(base.clusters.find((c) => c.manager_oid === 'oid-lee')!.manager_owns_unit_count).toBe(0)
 
-    // Lee now owns one cost centre. "Make them an owner" of a second is the very
-    // thing the ambiguity warning is about, so the count has to come back.
     await t.db.insert(schema.couOwner).values({ orgUnitId: couA2Id, teammateId: lee!.id })
     const after = await call<{ clusters: Array<{ manager_oid: string | null; manager_owns_unit_count: number }> }>(
       occupancyGet, ev({ method: 'GET', session: adminA(), params: { id: rootAId } }),
@@ -1023,15 +901,12 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
   })
 
   it('clusters_truncated means a further cluster EXISTS — not that the page came back full', async () => {
-    // Exactly `limit` clusters is a COMPLETE list. Flagging `>= limit` told the
-    // admin a tail was hidden whenever the count landed on the page size.
     const exact = await call<{ clusters: unknown[]; clusters_truncated: boolean }>(
       occupancyGet, ev({ method: 'GET', session: adminA(), params: { id: rootAId }, query: { clusters: '1' } }),
     )
     expect(exact.clusters).toHaveLength(1)
     expect(exact.clusters_truncated).toBe(false)
 
-    // A second manager's cluster, and the same request is now genuinely truncated.
     const extra = await mkBillTeammate({ email: 'trunc@x.test', regionId: regionAId, orgUnitId: rootAId })
     await captureDirectorySnapshot(t.db, extra, {
       department: null, companyName: null, manager: { oid: 'oid-other-mgr', email: 'other.mgr@x.test' },
@@ -1045,8 +920,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
   })
 
   it('occupancy is refused on a unit that is not the catch-all — the flag is enforced, not decorative', async () => {
-    // Every number it returns is catch-all arithmetic and the threshold is that
-    // unit's span-of-control dial; on an ordinary cost centre both mean nothing.
     await expect(
       call(occupancyGet, ev({ method: 'GET', session: adminA(), params: { id: couAId } })),
     ).rejects.toMatchObject({ statusCode: 422 })
@@ -1059,9 +932,8 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
       occupancyGet, ev({ method: 'GET', session: adminA(), params: { id: rootAId } }),
     )
     expect(res.threshold).toBe(1)
-    expect(res.warn).toBe(true) // 2 > 1
+    expect(res.warn).toBe(true)
 
-    // And the tree agrees with the panel — one definition, two readers.
     const tree = await call<{
       default_unit_warn_threshold: number
       nodes: Array<{ id: string; is_default: boolean; default_occupancy: { not_direct_reports: number; warn: boolean } | null }>
@@ -1069,7 +941,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
     const root = tree.nodes.find((n) => n.id === rootAId)!
     expect(root.is_default).toBe(true)
     expect(root.default_occupancy).toMatchObject({ not_direct_reports: 2, warn: true })
-    // Every other node is not a catch-all and carries no occupancy verdict.
     for (const n of tree.nodes.filter((x) => x.id !== rootAId)) {
       expect(n.is_default).toBe(false)
       expect(n.default_occupancy).toBeNull()
@@ -1078,11 +949,8 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
   })
 
   it('the warning SHRINKS when the cluster\'s manager becomes an owner and the people are re-resolved', async () => {
-    // Making Lee an owner of A Core is the action the cluster row asks for.
     const [lee] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE entra_oid = 'oid-lee'`
     await t.db.insert(schema.couOwner).values({ orgUnitId: couAId, teammateId: lee!.id })
-    // (mei already owns couA; two owners on one unit is fine — ambiguity is about
-    // one OWNER holding two units, not one unit holding two owners.)
 
     const before = await call<{ not_direct_reports: number }>(
       occupancyGet, ev({ method: 'GET', session: adminA(), params: { id: rootAId } }),
@@ -1116,7 +984,6 @@ describe('C9 — a default unit that fills up is a warning, not a success', () =
     await expect(
       call(occupancyGet, ev({ method: 'GET', session: adminB(), params: { id: rootAId } })),
     ).rejects.toMatchObject({ statusCode: 403 })
-    // …and the same admin CAN read their own.
     const own = await call<{ org_unit: { id: string; is_default: boolean } }>(
       occupancyGet, ev({ method: 'GET', session: adminB(), params: { id: rootBId } }),
     )

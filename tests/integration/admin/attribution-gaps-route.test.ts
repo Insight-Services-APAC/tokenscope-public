@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/diagnostics/attribution-gaps — the operator surface for the
- * silent-attribution outage class.
- *
- * Written because the mutation sweep found EVERY line of this route deletable
- * with the suite green — including `requireRole`. The worker had 13 tests; the
- * endpoint had none. That matters more than usual here: the response carries
- * instance ids and teammate emails, so an unguarded route leaks who is using
- * what, and "the RBAC line is obviously there" is exactly the assumption a
- * refactor breaks silently.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -28,13 +17,10 @@ let regionBId: string
 let ouBId: string
 let devBId: string
 
-/** Minimal h3-shaped event with a query string + injected session. */
 function ev(opts: { session: Session; query?: Record<string, string> }) {
   const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : ''
   const headers: Record<string, string> = {}
   const e = {
-    // h3's getQuery reads event.path, NOT node.req.url — a mock without it
-    // silently yields an empty query, so every param test would pass vacuously.
     path: `/api/v1/admin/diagnostics/attribution-gaps${qs}`,
     node: {
       req: {
@@ -90,7 +76,6 @@ beforeAll(async () => {
     .returning()
   devId = d!.id
 
-  // A second region, for the region-clamp case.
   const [rb] = await t.db.insert(schema.region).values({ code: 'ag-r-b', displayName: 'AG R B' }).returning()
   regionBId = rb!.id
   const [ob] = await t.db
@@ -109,12 +94,10 @@ afterAll(async () => {
   await stopTestDb(t)
 })
 
-/** An instance that is minting now but last attributed `daysBehind` ago. */
 async function seedGap(daysBehind: number): Promise<string> {
   return seedGapIn({ regionId, ouId, teammateId: devId, teammateEmail: 'ag-dev@x.test', daysBehind })
 }
 
-/** Same as seedGap, but parameterised over region/org-unit/teammate — used by the region-clamp case. */
 async function seedGapIn(opts: {
   regionId: string
   ouId: string
@@ -181,11 +164,7 @@ describe('GET /admin/diagnostics/attribution-gaps — payload', () => {
   })
 
   it('honours the gapHours query param so the lens can be widened mid-incident', async () => {
-    // Seed a gap UNDER the default threshold, then widen the lens to catch it —
-    // the actual operator move during an incident ("show me anything more than
-    // 12h behind"), and the only way to prove the param is wired rather than
-    // silently ignored.
-    const id = await seedGap(1) // 24h behind — under the 72h default
+    const id = await seedGap(1)
     const tight = (await handler(ev({ session: admin() }))) as { instances: Array<{ instanceId: string }> }
     expect(tight.instances.map((i) => i.instanceId)).not.toContain(id)
 
@@ -197,7 +176,7 @@ describe('GET /admin/diagnostics/attribution-gaps — payload', () => {
 
   it('echoes the thresholds it applied, so a widened lens is visible in the response', async () => {
     const dflt = (await handler(ev({ session: admin() }))) as { gapHours: number | null; liveHours: number | null }
-    expect(dflt.gapHours).toBeNull() // null = the worker's default was used
+    expect(dflt.gapHours).toBeNull()
     expect(dflt.liveHours).toBeNull()
 
     const tuned = (await handler(ev({ session: admin(), query: { gapHours: '12', liveHours: '48' } }))) as {
@@ -230,7 +209,6 @@ describe('GET /admin/diagnostics/attribution-gaps — region clamp', () => {
   })
 
   it('clamps on the region the teammate sits in NOW, not the attestation stamp (current-org-lens §3.2)', async () => {
-    // Stamped region A (where the device was enrolled); its teammate devB sits in region B.
     const id = await seedGapIn({ regionId, ouId, teammateId: devBId, teammateEmail: 'ag-dev-b3@x.test', daysBehind: 19 })
     const [adminB] = await t.db
       .insert(schema.teammate)

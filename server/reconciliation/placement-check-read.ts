@@ -1,20 +1,21 @@
-/*
- * The placement check's read side (docs/design/placement-check/00-spec.md P5, P8):
- * stored evidence joined with each person's current home and judged against the
- * CURRENT config, so a new owner or rule shows without a new check.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
-import {
-  PLACEMENT_VERDICTS,
-  type PlacementCheckResponse,
-  type PlacementCheckRow,
-  type PlacementHome,
-  type PlacementRulePreviewResponse,
-  type PlacementVerdict,
+import type {
+  PlacementApplyRow,
+  PlacementCheckResponse,
+  PlacementCheckRow,
+  PlacementHome,
+  PlacementRulePreviewResponse,
+  PlacementVerdict,
 } from '../../shared/placement/placement-check'
 import { HOLDING_UNIT_TYPE } from '../../shared/placement/holding-nodes'
+import {
+  comparePlacementRows,
+  rowsToApply,
+  type PlacementGroupKey,
+} from '../../shared/placement/placement-check-filter'
+import { PLACEMENT_FIRST_VIEW, buildPlacementCheckPage, type PlacementCheckView } from './placement-check-page'
 import { GITHUB_FIREWALL_EXCLUSIONS } from '../../shared/usage/github-surface'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import type { MatchMode, RegionAttributeKey } from '../../shared/placement/region-attributes'
@@ -39,7 +40,6 @@ import {
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** Days of chargeable spend shown per person, ending with the server's today. */
 export const PLACEMENT_SPEND_DAYS = 30
 
 export interface EvidenceRow {
@@ -72,11 +72,6 @@ export async function loadNames(db: Pick<Db, 'execute'>): Promise<Names> {
   }
 }
 
-/*
- * Chargeable (§B) spend per teammate: v_finance_bill_chargeback with the GitHub
- * firewall, the per-teammate arm unhomed-causes.ts uses. Pooled Copilot has no
- * teammate grain and is not in it.
- */
 function spendSql(today: string) {
   const firewall = sql.join(
     GITHUB_FIREWALL_EXCLUSIONS.map((tool) => sql`${tool}`),
@@ -87,7 +82,7 @@ function spendSql(today: string) {
     FROM v_finance_bill_chargeback b
     WHERE b.period_date >= ${shiftUtcDay(today, 1 - PLACEMENT_SPEND_DAYS)}::date
       AND b.period_date < ${shiftUtcDay(today, 1)}::date
-      AND b.tool NOT IN (${firewall})
+      AND (b.tool NOT IN (${firewall}) OR b.tool IS NULL)
     GROUP BY b.teammate_id`
 }
 
@@ -130,7 +125,6 @@ export async function loadEvidenceRows(db: Pick<Db, 'execute'>, opts: { today: s
     orgUnitId: r.org_unit_id,
     onHolding: r.on_holding,
     manual: r.manual,
-    // The same reader Apply compares `seen.provenance` with.
     provenance: provenanceOf(r.metadata),
     spend30d: Number(r.spend),
     gatheredAt: r.gathered_at,
@@ -138,12 +132,6 @@ export async function loadEvidenceRows(db: Pick<Db, 'execute'>, opts: { today: s
   }))
 }
 
-/**
- * The current home of EVERY population member, evidence or not: a person the check
- * has never read still sits somewhere today. The Org setup overview's region
- * coverage counts these, so a region is never "fully covered" by the few people
- * who happen to have been read.
- */
 export async function loadPopulationHomes(db: Pick<Db, 'execute'>): Promise<{ regionId: string; onHolding: boolean }[]> {
   const rows = await db.execute<{ region_id: string; on_holding: boolean }>(sql`
     SELECT t.region_id::text AS region_id, (ou.unit_type = ${HOLDING_UNIT_TYPE}) AS on_holding
@@ -213,8 +201,7 @@ function toRow(
   }
 }
 
-/** Every person with evidence, judged now. Rows are ordered by spend, highest first. */
-export async function loadPlacementCheck(db: Db, opts: { today: string }): Promise<PlacementCheckResponse> {
+export async function decidePlacementCheck(db: Db, opts: { today: string }) {
   const cycle = await currentPlacementCycle(db)
   const remaining = await countPlacementCheckRemaining(db, cycle?.id ?? null)
   const failedThisCycle = await countPlacementCheckFailed(db, cycle?.id ?? null)
@@ -232,21 +219,29 @@ export async function loadPlacementCheck(db: Db, opts: { today: string }): Promi
     })
     return toRow(r, d, verdict, overruledRegionRule(r.evidence, config, d), names)
   })
-  rows.sort((a, b) => b.spend30d - a.spend30d || a.email.localeCompare(b.email))
-
-  const summary = PLACEMENT_VERDICTS.map((verdict) => {
-    const of = rows.filter((r) => r.verdict === verdict)
-    return { verdict, count: of.length, spend30d: of.reduce((s, r) => s + r.spend30d, 0) }
-  })
-  return { cycle, remaining, failedThisCycle, evidenceAge: evidenceAge(evidenceRows), summary, rows }
+  rows.sort(comparePlacementRows)
+  return { cycle, remaining, failedThisCycle, evidenceAge: evidenceAge(evidenceRows), rows }
 }
 
-/**
- * Every stored evidence row decided under the live rules and under the live rules
- * with `proposed` upserted; the people whose derived home differs. `unchecked`
- * counts population members the preview cannot speak for: no evidence, or a failed
- * lookup.
- */
+export async function loadPlacementCheck(db: Db, opts: { today: string; view?: PlacementCheckView }): Promise<PlacementCheckResponse> {
+  const { rows, ...head } = await decidePlacementCheck(db, opts)
+  return buildPlacementCheckPage(head, rows, opts.view ?? PLACEMENT_FIRST_VIEW)
+}
+
+export async function loadPlacementApplySet(
+  db: Db,
+  opts: { today: string; groups: readonly PlacementGroupKey[]; manualIds: readonly string[] },
+): Promise<PlacementApplyRow[]> {
+  const { rows } = await decidePlacementCheck(db, opts)
+  return rowsToApply(rows, opts.groups, new Set(opts.manualIds)).map((r) => ({
+    teammateId: r.teammateId,
+    verdict: r.verdict,
+    current: { regionId: r.current.regionId, orgUnitId: r.current.orgUnitId },
+    derived: { regionId: r.derived.regionId, orgUnitId: r.derived.orgUnitId },
+    seen: r.seen,
+  }))
+}
+
 export async function previewPlacementRule(
   db: Db,
   proposed: { attribute: RegionAttributeKey; matchMode: MatchMode; value: string; target: RuleTarget },

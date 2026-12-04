@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * publish.sh echoes its --remote and derives the release slug from it, so a
- * URL carrying a token would print the token. It must refuse such a remote
- * before doing anything, and without echoing it. tools/publish is
- * internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -17,8 +11,6 @@ const TOKEN = 'tok9a1e0000placeholder'
 
 async function run(remote: string): Promise<{ code: number; out: string }> {
   try {
-    // --validate bogus makes an accepted remote stop at the next check, so
-    // nothing past argument validation ever runs.
     const r = await exec('bash', [PUBLISH, '--remote', remote, '--validate', 'bogus'], { timeout: 30_000 })
     return { code: 0, out: `${r.stdout}${r.stderr}` }
   } catch (err) {

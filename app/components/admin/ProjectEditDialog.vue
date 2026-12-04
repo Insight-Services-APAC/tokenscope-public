@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * ProjectEditDialog — edit a project's budget-owning metadata from the
- * top-level Admin → Projects page. Modelled on TagSessionDialog for the a11y
- * contract (role="dialog" + aria-modal + aria-labelledby, Escape closes, first
- * field focused on open, focus trap, error as aria-live alert).
- *
- * Submits only the changed fields to PATCH /api/v1/admin/projects/{id}; the
- * parent owns the success toast + list refresh via the `saved` emit.
- */
 import { ref, computed, watch, type Ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import UiAuxFetchError from '../ui/AuxFetchError.vue'
@@ -29,11 +20,6 @@ export interface ProjectEditTarget {
 const props = defineProps<{
   project: ProjectEditTarget | null
   couOptions: { id: string; display_name: string }[]
-  /*
-   * The caller's org-units read failed. Without this the unit picker renders
-   * empty and reads as "this region has no units" — the false empty D2 forbids
-   * (docs/design/admin-nav-responsiveness.md).
-   */
   couOptionsError?: unknown
 }>()
 const emit = defineEmits<{ close: []; saved: []; retryCouOptions: [] }>()
@@ -54,7 +40,6 @@ const titleId = 'project-edit-title'
 const normalisedType = (t: string): 'billable' | 'pursuit' | 'internal' =>
   t === 'pursuit' || t === 'internal' ? t : 'billable'
 
-// Shared dialog a11y; onOpen prefills the form from the project being edited.
 useModalA11y({
   isOpen: () => !!props.project,
   dialogEl,
@@ -75,23 +60,10 @@ useModalA11y({
 
 const canSubmit = computed(() => !saving.value && displayName.value.trim().length > 0)
 
-/*
- * ── MIGRATE ──────────────────────────────────────────────────────────────────
- * Changing the Business Unit here only affects FUTURE usage: the BU is stamped
- * onto each usage row when it is written and never refreshed. That default is
- * right for a reorg and wrong for a correction, and the product used to give no
- * hint which you were getting — a BU owner homed four projects and watched the
- * page stay at $0.00 while listing those projects' real totals.
- *
- * So the moment the unit actually changes, we say what will happen to the spend
- * already recorded, and offer to bring it along. PREVIEW FIRST, always: money
- * changing home is not something to discover afterwards.
- */
 const buChanged = computed(
   () => !!couId.value && couId.value !== (props.project?.cost_owning_unit_id ?? ''),
 )
 const migrateSpend = ref(false)
-/** '' = everything recorded; otherwise a YYYY-MM-DD floor. */
 const migrateFrom = ref('')
 interface MigratePreview {
   affected: { periodMonth: string; rows: number; usd: number }[]
@@ -117,8 +89,6 @@ async function runPreview() {
   previewError.value = null
   preview.value = null
   try {
-    // Explicitly typed, and the path widened to `string`: Nuxt's route-literal
-    // inference recurses to "excessive stack depth" on a templated admin path.
     preview.value = await $fetch<MigratePreview>(
       `/api/v1/admin/projects/${p.id}/migrate-preview` as string,
       { method: 'POST', body: { to_cost_owning_unit_id: couId.value, range: migrateRange() } },
@@ -130,35 +100,26 @@ async function runPreview() {
   }
 }
 
-// A preview describes ONE proposed move. Change any input and it is stale, so
-// it is dropped rather than left on screen next to different numbers.
 watch([couId, migrateFrom, migrateSpend], () => {
   preview.value = null
   previewError.value = null
 })
 
-/** Applying without previewing would defeat the point of previewing. */
 const migrateReady = computed(() => !migrateSpend.value || !!preview.value)
 
 async function save() {
   const p = props.project
   if (!p) return
-  // Build a patch of only the changed fields.
   const body: Record<string, unknown> = {}
   const nextName = displayName.value.trim()
   if (nextName !== (p.display_name ?? '')) body.display_name = nextName
   const nextClient = clientFacingName.value.trim()
   if (nextClient !== (p.client_facing_name ?? '')) body.client_facing_name = nextClient
   const nextWbs = wbsCode.value.trim()
-  if (nextWbs !== (p.wbs_code ?? '')) body.wbs_code = nextWbs // '' clears it server-side
+  if (nextWbs !== (p.wbs_code ?? '')) body.wbs_code = nextWbs
   if (type.value !== normalisedType(p.type)) body.type = type.value
   if (couId.value && couId.value !== (p.cost_owning_unit_id ?? '')) body.cost_owning_unit_id = couId.value
   if (isAuthorised.value !== !!p.is_authorised) body.is_authorised = isAuthorised.value
-  /*
-   * The token binds this write to the row set the admin was SHOWN. If ingest or
-   * a close has moved the picture since, the server 409s with the current plan
-   * instead of writing something nobody agreed to.
-   */
   if (migrateSpend.value && buChanged.value && preview.value) {
     body.migrate_spend = migrateRange()
     body.migrate_expect_token = preview.value.token
@@ -176,14 +137,6 @@ async function save() {
     emit('saved')
   } catch (e: unknown) {
     error.value = apiErrorDetail(e, 'Save failed')
-    /*
-     * A stale-token 409 ships the CURRENT plan precisely so the admin can
-     * re-confirm against what is true now, rather than re-previewing blind.
-     * Swapping it in replaces the figures they were shown with the figures that
-     * refused them — which for the commonest case (a migration that committed
-     * after the browser stopped waiting) reads "0 record(s) · $0.00", the
-     * evidence for the sentence above it.
-     */
     const fresh = (e as { data?: { data?: { current_plan?: MigratePreview } } })?.data?.data?.current_plan
     if (fresh) preview.value = fresh
   } finally {
@@ -279,10 +232,6 @@ async function save() {
           />
         </div>
 
-        <!--
-          MIGRATE. Only once the unit has actually changed — until then there is
-          nothing to say, and a permanently-visible warning is one nobody reads.
-        -->
         <div
           v-if="buChanged"
           class="mb-3 -mt-1 rounded-md border border-rag-amber/50 bg-rag-amber/5 px-3 py-2.5"
@@ -320,7 +269,6 @@ async function save() {
               {{ previewError }}
             </p>
 
-            <!-- The impact, stated before the write, never after. -->
             <div v-if="preview" class="mt-2 text-[11px] text-carbon" data-testid="pe-migrate-preview-result">
               <p class="font-semibold">
                 {{ preview.totalRows }} record(s) · ${{ preview.totalUsd.toFixed(2) }} would move to the new {{ BU_LABEL }}.
@@ -329,9 +277,6 @@ async function save() {
                 Nothing recorded in that range is on a different {{ BU_LABEL }}.
               </p>
               <ul v-if="preview.refused.length" class="mt-1 text-carbon-2">
-                <!-- `archived` is the only refusal left: a recorded month is a
-                     snapshot, not a lock, so nothing is refused for being
-                     closed any more. -->
                 <li v-for="r in preview.refused" :key="r.periodMonth + r.reason">
                   {{ r.periodMonth.slice(0, 7) }}: {{ r.rows }} record(s) left alone —
                   archived; the detail behind it is no longer stored

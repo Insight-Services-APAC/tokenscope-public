@@ -1,14 +1,5 @@
-/*
- * Every inbox category the server writes has words and a filter group (#546).
- *
- * The list of what the server writes is READ from the server, not copied:
- * the InboxCategory union in server/notifications/dispatch.ts, plus any
- * `'x' as InboxCategory` cast anywhere in server/ (went-silent writes one the
- * union does not name). A new category with no label or group fails here.
- */
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { ALERT_KINDS, RETIRED_CATEGORIES } from '../../../server/alerts/kinds'
 import {
   INBOX_CATEGORY_GROUPS,
   INBOX_CATEGORY_INFO,
@@ -20,33 +11,14 @@ import {
 } from '../../../shared/inbox/categories'
 import { INBOX_CATEGORIES } from '../../../shared/schemas/inbox'
 
-const ROOT = resolve(__dirname, '../../..')
-
-function walk(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    const p = join(dir, name)
-    if (statSync(p).isDirectory()) walk(p, out)
-    else if (p.endsWith('.ts')) out.push(p)
-  }
-  return out
-}
-
 function serverCategories(): string[] {
-  const dispatch = readFileSync(join(ROOT, 'server/notifications/dispatch.ts'), 'utf8')
-  const start = dispatch.indexOf('export type InboxCategory =')
-  const end = dispatch.indexOf('\n\n', start)
-  const union = dispatch.slice(start, end)
-  const found = new Set([...union.matchAll(/^\s*\|\s*'([a-z][a-z-]*)'/gm)].map((m) => m[1]!))
-  for (const f of walk(join(ROOT, 'server'))) {
-    for (const m of readFileSync(f, 'utf8').matchAll(/'([a-z][a-z-]*)' as InboxCategory/g)) found.add(m[1]!)
-  }
-  return [...found].sort()
+  return [...new Set<string>([...ALERT_KINDS.map((k) => k.kind), ...RETIRED_CATEGORIES])].sort()
 }
 
 describe('inbox categories', () => {
   const written = serverCategories()
 
-  it('finds what the server writes (the scan is live)', () => {
+  it('finds what the module declares (the list is live)', () => {
     expect(written.length).toBeGreaterThan(20)
     expect(written).toContain('went-silent')
     expect(written).toContain('ops-alert')

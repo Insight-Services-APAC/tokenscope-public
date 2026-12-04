@@ -1,15 +1,4 @@
-/*
- * The words and "what happens when" of TokenScope, for the people who use it
- * (#604). The /help page reads this file; docs/wiki/Using-TokenScope.md holds
- * the same sentences and a test pins that the two agree.
- *
- * Every sentence here is a claim about the product. Change one only after
- * checking the code it describes (CLAUDE.md rule 17). No role codes, no admin
- * terms and no em dashes. Usage and Chargeback are two separate questions:
- * neither is used to explain the other.
- */
 export interface HelpEntry {
-  /** The URL fragment on /help, and the wiki heading's slug. */
   id: string
   term: string
   body: string[]
@@ -86,6 +75,38 @@ export const HELP_TERMS: HelpEntry[] = [
       'An item you have decided to leave unallocated, so it stops asking for a decision. The usage stays in your unallocated total. You can restore it from the Dismissed list. If its cost later grows by more than $1, it comes back to your list of usage to tag.',
     ],
   },
+  {
+    id: 'not-the-providers-number',
+    term: "Why is my number not the provider's?",
+    body: [
+      "TokenScope shows two different things and keeps them apart. Usage is what your tools did, worked out from what your devices report and from the provider's per-day figures. Chargeback is what the provider bills, and it is what each Business Unit pays. Usage does not have to add up to a bill, and a bill does not have to add up to your usage.",
+      "For example, your devices report $40 for a day and the provider's own figure for you that day is $52. Your Usage shows $52, with the extra $12 listed as a provider-recorded day for you to tag. The provider's invoice can still read another amount, because it covers every person and tool on the account and is issued on the provider's own timetable.",
+    ],
+  },
+  {
+    id: 'estimated-figures',
+    term: 'Estimated figures',
+    body: [
+      "Some figures are worked out by TokenScope and not read from the provider. Your devices report how many tokens were used, and TokenScope prices them from the provider's published rates. Usage from Copilot, usage sent again later to fill a gap, and usage from a Claude organisation TokenScope does not check against the provider's figures are marked indicative for this reason.",
+      "For example, a session of one million input tokens at a list rate of $3 per million reads $3.00. If your contract rate or a discount is different, the provider's figure for the same session will be different too.",
+    ],
+  },
+  {
+    id: 'not-settled-yet',
+    term: 'Figures not settled yet',
+    body: [
+      "A figure keeps changing for a while after its day ends. Devices send late, and each provider finishes its own figures on its own timetable: about 30 days after the day for Anthropic, and some time after the month ends for GitHub Copilot. A day that is still filling is drawn partial and left out of trends and averages, so it never looks like a dip.",
+      "For example, on the 3rd of the month, last month's chargeback still reads Estimated. The same month read after the provider has settled can be higher or lower, and that later figure is the one to compare with the bill.",
+    ],
+  },
+  {
+    id: 'utc-days',
+    term: 'Days are UTC',
+    body: [
+      'Every day in TokenScope runs from 00:00 to 24:00 UTC, because the providers report and bill in UTC days. A month and a budget period follow the same days. The time of a single event, such as when a session ran, shows in your own time; only the days are UTC.',
+      'For example, work you finish at 9am on 1 December in Sydney (UTC+11) happened at 22:00 on 30 November UTC, so it counts on 30 November and in the November total.',
+    ],
+  },
 ]
 
 export const HELP_WHAT_HAPPENS: HelpEntry[] = [
@@ -93,7 +114,7 @@ export const HELP_WHAT_HAPPENS: HelpEntry[] = [
     id: 'over-a-budget',
     term: 'I go over a budget',
     body: [
-      'Nothing stops you or your tools. The project reads Over on My projects, and the people responsible for it, and those who used it, get inbox alerts as it nears and passes its budget.',
+      'Nothing stops you or your tools. The project reads Over on My projects. Its managers and the owners of its Business Unit see it counted on My projects and on their Business Unit, as it nears and passes its budget; nobody gets an inbox item for it.',
     ],
   },
   {

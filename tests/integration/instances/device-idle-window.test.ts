@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * A device's 90-day lifetime is an IDLE window, not an age (ADR-0005 update,
- * 2026-09-23). Before this, `ts_expected_end` and a bound credential's
- * `refresh_expires_at` were both fixed at enrolment + 90d, so session-gc closed
- * every device on its 90th day while it was still emitting ("Session ended").
- *
- * Renewal paths under test: refresh (credential), /bearer (device),
- * re-provision reuse (device). Reclaim under test: session-gc still closes an
- * IDLE device, and never renews what it should not.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -63,10 +53,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-/**
- * A device enrolled `ageDays` ago under the pre-fix shape: ts_expected_end fixed
- * at enrolment + 90d. `expectedEnd` overrides it (null = legacy row).
- */
 async function enrolDevice(
   teammateId: string,
   ageDays: number,
@@ -86,7 +72,6 @@ async function enrolDevice(
   return instanceId
 }
 
-/** A credential bound to `instanceId`, its refresh expiry pinned `expiresInDays` out. */
 async function boundCredential(teammateId: string, instanceId: string, expiresInDays = 1) {
   const cred = await t.db.transaction((tx) =>
     issueInstanceEmitCredentialTx(tx as never, teammateId, instanceId, issueEmitCredential),
@@ -142,11 +127,6 @@ function bearerEvent(instanceId: string, token: string) {
 
 const FULL_WINDOW_DAYS = REFRESH_TOKEN_TTL_MS / DAY_MS
 
-/**
- * Resolves once another backend is waiting on a lock, i.e. the competing
- * statement really is parked behind the transaction the caller holds open.
- * Polls the server instead of sleeping, so the race tests order by fact.
- */
 async function untilBlockedOnRowLock(timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -217,7 +197,6 @@ describe('refresh: an unbound credential keeps its fixed expiry; a bound one nee
     const instanceId = await enrolDevice(ownerId, 10)
     const cred = await boundCredential(ownerId, instanceId)
     await t.client.begin(async (tx) => {
-      // A purged-but-open row is impossible since mig 0144; build it to cover the defence-in-depth arm.
       await tx`ALTER TABLE instance_attestation DISABLE TRIGGER instance_attestation_purge_only_ended`
       await tx`UPDATE instance_attestation SET ts_purged = now() WHERE instance_id = ${instanceId}::uuid`
       await tx`ALTER TABLE instance_attestation ENABLE TRIGGER instance_attestation_purge_only_ended`
@@ -263,7 +242,6 @@ describe('re-provisioning a live device renews its window', () => {
   it('a PURGED device id is never reused: re-provisioning mints a fresh device', async () => {
     const instanceId = await enrolDevice(ownerId, 10)
     await t.client.begin(async (tx) => {
-      // A purged-but-open row is impossible since mig 0144; build it to cover the defence-in-depth arm.
       await tx`ALTER TABLE instance_attestation DISABLE TRIGGER instance_attestation_purge_only_ended`
       await tx`UPDATE instance_attestation SET ts_purged = now() WHERE instance_id = ${instanceId}::uuid`
       await tx`ALTER TABLE instance_attestation ENABLE TRIGGER instance_attestation_purge_only_ended`
@@ -281,7 +259,6 @@ describe('session-gc never closes a device that is being renewed', () => {
     await t.client.begin(async (tx) => {
       await tx`UPDATE instance_attestation SET ts_expected_end = now() + interval '90 days'
                 WHERE instance_id = ${instanceId}::uuid`
-      // Completes while the renewal is still uncommitted: SKIP LOCKED, not a wait.
       await runSessionGc(t.db, new Date())
     })
     expect(await isEnded(instanceId)).toBe(false)
@@ -291,8 +268,7 @@ describe('session-gc never closes a device that is being renewed', () => {
 describe("session-gc's idle scan is index-backed (mig 0142)", () => {
   it("the worker's own predicate plans onto the partial open-row index", async () => {
     const plan = await t.db.transaction(async (tx) => {
-      // A small test table would otherwise be seq-scanned whatever the index;
-      // disabling that asks the planner only whether the predicate CAN use it.
+      // why(perf): a small test table is seq-scanned whatever the index; disabling that asks only whether the predicate can use it.
       await tx.execute(sql`SET LOCAL enable_seqscan = off`)
       return tx.execute<{ 'QUERY PLAN': string }>(
         sql`EXPLAIN SELECT instance_id FROM instance_attestation WHERE ${idleDevicePredicate(new Date())} LIMIT 500`,
@@ -300,7 +276,6 @@ describe("session-gc's idle scan is index-backed (mig 0142)", () => {
     })
     const text = [...plan].map((r) => r['QUERY PLAN']).join('\n')
     expect(text).toContain('instance_attestation_open_last_sign_idx')
-    // The KEY is used, not merely the partial index walked as a filter.
     expect(text).toMatch(/Index Cond: \(COALESCE\(last_bearer_at, ts_start\) </)
   })
 })
@@ -337,14 +312,13 @@ describe('session-gc closes a large idle cohort in committed chunks', () => {
 })
 
 describe('a device session-gc ends mid-request is never renewed or re-issued', () => {
-  /** Run `fn` while an uncommitted close holds the device's row, then commit the close. */
   async function underConcurrentClose<T>(instanceId: string, fn: () => Promise<T>): Promise<T> {
     let pending: Promise<T> | undefined
     await t.client.begin(async (tx) => {
       await tx`UPDATE instance_attestation SET ts_actual_end = now() WHERE instance_id = ${instanceId}::uuid`
       pending = fn()
-      pending.catch(() => {}) // settled below, after the close commits
-      await untilBlockedOnRowLock() // fn is now waiting on this row lock
+      pending.catch(() => {})
+      await untilBlockedOnRowLock()
     })
     return pending!
   }
@@ -438,7 +412,6 @@ describe('mig 0142: open devices get their horizon renewed, so a pre-change sess
     await t.client.unsafe(
       readFileSync(join(process.cwd(), 'drizzle', 'migrations', '0142_open_instance_idle_idx.sql'), 'utf8'),
     )
-    // The OLD session-gc closed on ts_expected_end alone; it must now read "open".
     expect(await expectedEndInDays(instanceId)).toBeGreaterThan(FULL_WINDOW_DAYS - 2)
   })
 })
@@ -457,7 +430,6 @@ describe('session-gc: a legacy row with no ts_expected_end is judged by its last
   })
 })
 
-// Guard against a vacuous suite: the bound-credential fixture must really bind.
 it('fixture sanity: boundCredential produces an instance-bound emit row', async () => {
   const instanceId = await enrolDevice(ownerId, 1)
   const cred = await boundCredential(ownerId, instanceId)

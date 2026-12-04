@@ -1,7 +1,3 @@
-/*
- * DrawerBodyProjectRequest — the requester's decision item names the project
- * as the admin created it, which may differ from what was asked for.
- */
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DrawerBodyProjectRequest from '../../../app/components/inbox/DrawerBodyProjectRequest.vue'

@@ -1,15 +1,3 @@
-/*
- * GET /api/v1/plugin/marketplace.json — this deployment's own Claude Code
- * marketplace (docs/design/self-served-marketplace.md).
- *
- *   /plugin marketplace add https://<deployment>/api/v1/plugin/marketplace.json
- *
- * Anonymous: Claude Code fetches it without credentials, and it holds nothing
- * the public repository does not. The origin is the one the server vouches for
- * (trustedPublicOrigin), never the request's Host. no-store, because the sha256
- * pin changes with each image and a cached copy would name a zip no replica
- * serves any more.
- */
 import { createError, defineEventHandler, setHeader } from 'h3'
 import { trustedPublicOrigin } from '../../../utils/public-url'
 import { PluginArchiveError, pluginArchiveFor, servedMarketplace } from '../../../utils/plugin-marketplace'

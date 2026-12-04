@@ -1,29 +1,12 @@
-/*
- * GithubCopilotClient App-mode unit tests (no DB; resilientFetch fully mocked).
- *
- * Drives the NEW App-mode methods (getUserDailyCredits + consumedLicenses) through a
- * single mocked resilientFetch that routes by URL — covering BOTH the App-auth calls
- * (installation lookup + token exchange, which GithubAppAuth makes through the same
- * resilientFetch) AND the data reads. Asserts the request URLs, the installation-token
- * Authorization, and the pinned X-GitHub-Api-Version on every enterprise surface.
- *
- * The legacy PAT methods are NOT exercised here — their behaviour is unchanged and
- * covered by the existing github tests (back-compat).
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { generateKeyPairSync } from 'node:crypto'
-
-// Mock the shared outbound chokepoint; the client AND GithubAppAuth both call it.
-// vi.mock is hoisted above these imports, so they must follow it — the import/first
-// rule is disabled for exactly that vitest idiom.
-vi.mock('../../../server/utils/resilient-fetch', () => ({
-  resilientFetch: vi.fn(),
-}))
-/* eslint-disable import/first */
 import { resilientFetch } from '../../../server/utils/resilient-fetch'
 import { GithubCopilotClient } from '../../../server/reconciliation/adapters/github-client'
 import { GithubAppAuth } from '../../../server/reconciliation/adapters/github-app-auth'
-/* eslint-enable import/first */
+
+vi.mock('../../../server/utils/resilient-fetch', () => ({
+  resilientFetch: vi.fn(),
+}))
 
 const mockFetch = resilientFetch as unknown as ReturnType<typeof vi.fn>
 
@@ -40,16 +23,10 @@ function jsonRes(status: number, body: unknown): Response {
   return { ok: status >= 200 && status < 300, status, json: async () => body } as unknown as Response
 }
 
-// A text/NDJSON response (the metrics report's signed download files, and error bodies
-// the client reads via res.text() on a non-OK response).
 function textRes(status: number, text: string): Response {
   return { ok: status >= 200 && status < 300, status, text: async () => text } as unknown as Response
 }
 
-/*
- * A canned-response router keyed by URL substring. Records every (url, headers) so the
- * assertions can inspect pinned versions + the installation-token Authorization.
- */
 interface Recorded {
   url: string
   headers: Record<string, string>
@@ -85,10 +62,10 @@ describe('getUserDailyCredits (Enterprise Copilot metrics read)', () => {
     const ndjson = [
       JSON.stringify({ user_login: 'octocat', user_id: 1, day: '2026-06-29', ai_credits_used: 562.57 }),
       JSON.stringify({ user_login: 'qkfang', day: '2026-06-29', ai_credits_used: 10 }),
-      JSON.stringify({ user_login: 'nocredits', day: '2026-06-29' }), // ai_credits_used absent → 0
-      JSON.stringify({ user_id: 99, ai_credits_used: 5 }), // no user_login → skipped
-      '', // blank line tolerated
-      '{ not valid json', // unparseable line skipped, never fatal
+      JSON.stringify({ user_login: 'nocredits', day: '2026-06-29' }),
+      JSON.stringify({ user_id: 99, ai_credits_used: 5 }),
+      '',
+      '{ not valid json',
     ].join('\n')
     const seen = installRouter([
       { match: `/enterprises/${ENT}/installation`, res: () => jsonRes(200, { id: 77, suspended_at: null }) },
@@ -113,8 +90,6 @@ describe('getUserDailyCredits (Enterprise Copilot metrics read)', () => {
     expect(reportCall.headers.Authorization).toBe(`Bearer ${INSTALL_TOKEN}`)
     expect(reportCall.headers['X-GitHub-Api-Version']).toBe('2026-03-10')
 
-    // The signed download URL is fetched WITHOUT the installation bearer (it can break the
-    // pre-signed blob signature).
     const dlCall = seen.find((s) => s.url.includes('blob.example'))!
     expect(dlCall.headers.Authorization).toBeUndefined()
   })
@@ -179,38 +154,10 @@ describe('getUserDailyCredits (Enterprise Copilot metrics read)', () => {
       statusCode: 502,
       data: { detail: expect.stringContaining('non-HTTPS') },
     })
-    // The insecure link is never fetched.
     expect(seen.some((s) => s.url.includes('blob.example'))).toBe(false)
   })
 })
 
-/*
- * rawUserDailyCreditsPage — the DIAGNOSTIC two-step read behind the wire-shape
- * probe's 'github-user-daily-credits' surface.
- *
- * Two properties are load-bearing and both are asserted below:
- *   1. It is BOUNDED and reports its bound. One report, one link, a line cap —
- *      and linksAvailable/linksRead/linesCapped so a sample cannot read as a
- *      census.
- *   2. The SIGNED LINK never escapes through TEXT THIS METHOD BUILDS. download_links
- *      values are capability URLs, and the failure paths are where one escapes:
- *      a blob store's error body and a transport error's message both quote the
- *      request URL. `envelope.body` is a deliberate exception — it is the report
- *      verbatim, which is the point of a raw accessor, and it is the shape
- *      summariser's key denylist that withholds those values from the report an
- *      operator reads (proved in provider-wire-probe-two-step.test.ts and
- *      provider-wire-shape.test.ts, not here).
- */
-
-/*
- * UserMetricsRecordSchema's declared dimensions (task #48).
- *
- * The schema is not exported, so every assertion here drives it through the REAL
- * consumer (`getUserDailyCredits`), which is where the risk actually lives: that
- * method parses each NDJSON line inside a try/catch that SKIPS the line, so a
- * declaration that fails on a shape surprise silently costs a user-day's credits.
- * A test against the exported schema object could not see that at all.
- */
 describe('the declared dimensions never cost a record its credits (#48)', () => {
   const day = '2026-08-01'
   const routes = (ndjson: string) => [
@@ -224,14 +171,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
   ]
 
   it('parses the model dimension and the CLI token sums onto the record', async () => {
-    /*
-     * The shapes are the OBSERVED ones —
-     * docs/design/provider-wire-captures/2026-08-02-provider-wire-shape.json.
-     * MUTATION: drop `totals_by_model_feature` from UserMetricsRecordSchema →
-     * `.passthrough()` still carries the value, but it is `unknown` rather than
-     * the declared array, and the typed read below stops compiling; delete the
-     * field from the FIXTURE instead and the first expect goes red.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -256,20 +195,10 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
     expect(raw.totals_by_model_feature![0]!.model).toBe('gpt-5')
     expect(raw.totals_by_model_feature![0]!.user_initiated_interaction_count).toBe(7)
     expect(raw.totals_by_cli!.token_usage!.prompt_tokens_sum).toBe(900)
-    // Undeclared engagement fields still ride through .passthrough().
     expect((row!.raw as { totals_by_cli: { prompt_count: number } }).totals_by_cli.prompt_count).toBe(4)
   })
 
   it('parses the Copilot App token sums as a surface distinct from the CLI', async () => {
-    /*
-     * `totals_by_copilot_app` is the second harness surface (capture 2026-08-19,
-     * 2/74 records). Both subtrees carry the same token_usage shape, so the risk
-     * is reading one and silently attributing it to the other.
-     *
-     * A ROUND-TRIP check only: the root schema is `.passthrough()`, so this passes
-     * with or without the declaration. What the declaration buys is pinned by the
-     * wrong-shape test below — do not read this one as proving it exists.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -292,16 +221,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
   })
 
   it('keeps the credits AND normalises the subtree to absent when Copilot App arrives in the WRONG SHAPE', async () => {
-    /*
-     * Two mutations, and the pair is the point — either alone leaves a hole:
-     *   - remove `.catch(undefined)` → the record fails to parse, the line is
-     *     skipped, and this user-day's credits vanish. First assertion goes red.
-     *   - delete the `totals_by_copilot_app` declaration outright → the root
-     *     `.passthrough()` carries the bad array through verbatim, so the subtree
-     *     is NOT normalised to absent. Last assertion goes red.
-     * Without the second assertion the declaration can be deleted with every test
-     * still green (measured), because passthrough hides its absence.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -320,17 +239,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
   })
 
   it('keeps the credits when a declared dimension arrives in the WRONG SHAPE', async () => {
-    /*
-     * The hazard #48 introduces, in its sharpest form. `totals_by_cli` as an
-     * ARRAY and `totals_by_model_feature` as a STRING are both type violations
-     * of the new declarations. Without `.catch(undefined)` on each field the
-     * record fails to parse, `getUserDailyCredits` skips the line, and this
-     * user's whole day of AI credits disappears from reconciliation — a money
-     * loss caused by wanting to read a dimension.
-     *
-     * MUTATION: remove `.catch(undefined)` from either field → the record is
-     * dropped and `rows` is empty, so this goes red on the first assertion.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -347,7 +255,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
     expect(rows).toHaveLength(1)
     expect(rows[0]!.login).toBe('octocat')
     expect(rows[0]!.credits).toBe(562.57)
-    // The dimension degrades to absent — never a fabricated empty array.
     expect((rows[0]!.raw as { totals_by_model_feature?: unknown }).totals_by_model_feature).toBeUndefined()
     expect((rows[0]!.raw as { totals_by_cli?: unknown }).totals_by_cli).toBeUndefined()
   })
@@ -359,18 +266,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
   })
 
   it('parses the W0b engagement fields onto the record (D7 — LOC sums, activity counts, language arrays)', async () => {
-    /*
-     * The observed shapes (2026-08-02 capture: the scalars are "number, 100%";
-     * the language arrays inventory model/language keys). The per-entry
-     * interaction count on the language arrays is the D9 CANDIDATE measure —
-     * declared nullish, so a wire that sends it gets typed weights and a wire
-     * that does not still parses (the ladder degrades read-side).
-     *
-     * MUTATION: drop any engagement scalar from UserMetricsRecordSchema → it
-     * still rides .passthrough(), so delete it from the FIXTURE and the typed
-     * expect goes red; drop `totals_by_language_model` from the schema and the
-     * declared-entry expects stop compiling.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -386,7 +281,7 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
           user_initiated_interaction_count: 33,
           totals_by_language_model: [
             { language: 'typescript', model: 'gpt-5', user_initiated_interaction_count: 21 },
-            { language: 'python', model: 'gpt-5' }, // measure absent — must still parse
+            { language: 'python', model: 'gpt-5' },
           ],
           totals_by_language_feature: [
             { language: 'typescript', feature: 'chat', user_initiated_interaction_count: 18 },
@@ -425,22 +320,11 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
     expect(raw.totals_by_language_model).toHaveLength(2)
     expect(raw.totals_by_language_model![0]!.language).toBe('typescript')
     expect(raw.totals_by_language_model![0]!.user_initiated_interaction_count).toBe(21)
-    // The measure-less entry parses with the candidate measure absent.
     expect(raw.totals_by_language_model![1]!.user_initiated_interaction_count).toBeUndefined()
     expect(raw.totals_by_language_feature![0]!.user_initiated_interaction_count).toBe(18)
   })
 
   it('keeps the credits when the W0b engagement fields arrive in the WRONG SHAPE (the #48 catch discipline)', async () => {
-    /*
-     * Same hazard as the model/CLI test above, for every field W0b declares: a
-     * string where a number is declared, an object where an array is declared.
-     * Without `.catch(undefined)` on EACH the record fails to parse,
-     * getUserDailyCredits skips the line, and the day's credits vanish because
-     * we wanted to read an engagement dimension.
-     *
-     * MUTATION: remove `.catch(undefined)` from any engagement field → the
-     * record is dropped and the first assertion goes red.
-     */
     installRouter(
       routes(
         JSON.stringify({
@@ -461,7 +345,6 @@ describe('the declared dimensions never cost a record its credits (#48)', () => 
     expect(rows).toHaveLength(1)
     expect(rows[0]!.credits).toBe(77.5)
     const raw = rows[0]!.raw as Record<string, unknown>
-    // Every wrongly-shaped dimension degrades to ABSENT — never a fabricated value.
     expect(raw.loc_added_sum).toBeUndefined()
     expect(raw.loc_suggested_to_add_sum).toBeUndefined()
     expect(raw.code_generation_activity_count).toBeUndefined()
@@ -485,9 +368,6 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
 
   it('reads the envelope and ONE file unparsed, and states every bound it applied', async () => {
     const lines = [
-      // An UNDECLARED field on the first record. Zod would keep it (passthrough)
-      // but getUserDailyCredits throws the record away bar two fields, which is
-      // exactly why the probe needs its own accessor.
       JSON.stringify({ user_login: 'a', day: '2026-06-29', ai_credits_used: 1, ai_adoption_phase: 'power' }),
       JSON.stringify({ user_login: 'b', day: '2026-06-29', ai_credits_used: 2 }),
       '',
@@ -505,25 +385,19 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
 
     expect(raw.envelope.ok).toBe(true)
     if (!raw.envelope.ok) return
-    // The envelope arrives UNPARSED — MetricsReportSchema would have dropped any
-    // key it does not declare, and the probe exists to see those.
     expect(raw.envelope.body).toMatchObject({ report_day: '2026-06-29' })
     expect(raw.path).toBe(`/enterprises/${ENT}/copilot/metrics/reports/users-1-day`)
     expect(raw.params).toEqual([['day', '2026-06-29']])
 
     const nd = raw.ndjson!
     expect(nd.linksAvailable).toBe(2)
-    // ONE link followed, not both — the second file's marker proves it.
     expect(nd.linksRead).toBe(1)
     expect(seen.some((s) => s.url.includes('report-b.ndjson'))).toBe(false)
-    // Three non-blank lines consumed of four, then the cap stopped the read.
     expect(nd.lineLimit).toBe(3)
     expect(nd.linesRead).toBe(3)
     expect(nd.linesCapped).toBe(true)
     expect(nd.linesUnparseable).toBe(1)
     expect(nd.error).toBeNull()
-    // The unparseable line is skipped, the ones before it survive verbatim, and
-    // the fourth record is beyond the cap and absent.
     expect(nd.records).toEqual([
       { user_login: 'a', day: '2026-06-29', ai_credits_used: 1, ai_adoption_phase: 'power' },
       { user_login: 'b', day: '2026-06-29', ai_credits_used: 2 },
@@ -531,9 +405,6 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
   })
 
   it('reports an unbounded-looking read honestly when the file fits inside the cap', async () => {
-    // The sibling of the case above: `linesCapped` must be FALSE for a file the
-    // cap did not touch, or every run claims truncation and the flag stops meaning
-    // anything (the same reasoning as the stored scan's `capped`).
     installRouter([
       ...installRoutes,
       envelopeRoute({ download_links: [LINK_A], report_day: '2026-06-29' }),
@@ -545,8 +416,6 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
   })
 
   it('never returns the signed link when the download fails, and does return the provider text', async () => {
-    // A blob store quotes the request URL back in its error body. That is the
-    // realistic way a capability URL escapes into an operator-facing report.
     installRouter([
       ...installRoutes,
       envelopeRoute({ download_links: [LINK_A], report_day: '2026-06-29' }),
@@ -560,20 +429,13 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
     expect(nd.error?.status).toBe(403)
     expect(nd.records).toEqual([])
     expect(nd.linksRead).toBe(0)
-    // The provider's own cause survives — a classified reason would hide it...
     expect(nd.error?.bodyText).toContain('AuthenticationFailed')
-    // ...but the signature it quoted back does not.
     expect(nd.error?.bodyText).not.toContain('SIGNED_A')
-    // Nor anywhere else this method builds. `envelope` is excluded because it is
-    // the provider's body verbatim, by design (see this describe's header).
     const built = { path: raw.path, params: raw.params, ndjson: raw.ndjson }
     expect(JSON.stringify(built)).not.toContain('SIGNED_A')
   })
 
   it('never returns the signed link when the download throws before a response', async () => {
-    // undici puts the request URL on the error's `cause`, and a caller that
-    // stringifies the error is one line away from emitting it. The message is
-    // scrubbed against the link regardless of where it came from.
     installRouter([
       ...installRoutes,
       envelopeRoute({ download_links: [LINK_A], report_day: '2026-06-29' }),
@@ -606,9 +468,6 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
   })
 
   it('reports an envelope with no links as a clean empty read, not an error', async () => {
-    // The report is generated asynchronously, so "not ready yet" is expected.
-    // getUserDailyCredits fails the DAY for it (never book a silent zero); the
-    // probe has nothing to book and the envelope's own shape is still evidence.
     installRouter([...installRoutes, envelopeRoute({ report_day: '2026-06-29' })])
     const nd = (await client().rawUserDailyCreditsPage('2026-06-29', { lineLimit: 3 })).ndjson!
     expect(nd.linksAvailable).toBe(0)
@@ -631,7 +490,6 @@ describe('rawUserDailyCreditsPage (wire-shape probe two-step read)', () => {
     expect(raw.envelope.status).toBe(403)
     expect(raw.envelope.bodyText).toContain('Resource not accessible by integration')
     expect(raw.envelope.bodyText).not.toContain(INSTALL_TOKEN)
-    // No envelope means no link to follow — the second step never ran.
     expect(raw.ndjson).toBeNull()
   })
 
@@ -654,7 +512,7 @@ describe('consumedLicenses (Enterprise administration read)', () => {
           jsonRes(200, {
             users: [
               { github_com_login: 'octocat', github_com_saml_name_id: 'veli@example.com' },
-              { github_com_login: 'no-sso', github_com_saml_name_id: null }, // skipped
+              { github_com_login: 'no-sso', github_com_saml_name_id: null },
             ],
           }),
       },
@@ -687,27 +545,17 @@ describe('App-mode methods reject a PAT-mode client', () => {
 })
 
 describe('rawAiCreditUsagePage (diagnostics) refuses an App-mode client', () => {
-  /*
-   * This method returns a RAW provider error body and promises the credential has
-   * been scrubbed out of it. An App-mode client holds no PAT, so there would be
-   * nothing to scrub and the promise would be vacuous. The wire-shape probe
-   * already declines to call it in App mode — but that is a property of one
-   * caller, and the requirement belongs to the method. Asserted here so the
-   * unreachability is enforced rather than assumed.
-   */
   it('throws a 500 instead of issuing a call with no credential to scrub', async () => {
     const appClient = GithubCopilotClient.withApp(ENT, new GithubAppAuth(APP_ID, base64Pem))
     mockFetch.mockClear()
     await expect(
       appClient.rawAiCreditUsagePage('octocat', { year: 2026, month: 7, day: 30 }),
     ).rejects.toMatchObject({ statusCode: 500 })
-    // It refused BEFORE reaching the network, not after.
     expect(mockFetch).not.toHaveBeenCalled()
   })
 
   it('a PAT-mode client is unaffected', async () => {
     const patClient = GithubCopilotClient.withPat(ENT, 'ghp_classic_pat_1234567890')
-    // readRawPage reads the body as TEXT before any schema touches it.
     mockFetch.mockImplementation(async () => textRes(200, JSON.stringify({ usageItems: [] })))
     const out = await patClient.rawAiCreditUsagePage('octocat', { year: 2026, month: 7, day: 30 })
     expect(out.page.ok).toBe(true)
@@ -750,8 +598,8 @@ describe('listOrgCopilotSeats (App mode, per-org Copilot seats)', () => {
 
     const seats = await client().listOrgCopilotSeats(ORG)
     expect(seats).toEqual([
-      { login: 'octocat', org: ORG },
-      { login: 'qkfang', org: ORG },
+      { login: 'octocat', org: ORG, lastActivityAt: null, createdAt: null },
+      { login: 'qkfang', org: ORG, lastActivityAt: null, createdAt: null },
     ])
 
     const seatsCall = seen.find((s) => s.url.includes('/copilot/billing/seats'))!
@@ -778,13 +626,6 @@ describe('listOrgCopilotSeats (App mode, per-org Copilot seats)', () => {
   })
 })
 
-/*
- * UF-19: the per-org seat pull's diagnostics. `listOrgCopilotSeats()` returns a plain
- * array, so "the App is not installed on this org" (roster UNKNOWN) and "this org holds
- * no seats" (roster KNOWN, empty) are the same `[]` — and the Copilot flat-seat writer
- * DELETEs stale showback rows based on that roster. These pin that the two states are
- * distinguishable, and that a capped pull says so.
- */
 describe('listOrgCopilotSeatsWithDiagnostics (App mode — installed + pagination diagnostics)', () => {
   it('App-only: rejects a PAT-mode client, exactly like the array surface', async () => {
     const patClient = GithubCopilotClient.withPat(ENT, 'ghp_classic_pat')
@@ -798,12 +639,12 @@ describe('listOrgCopilotSeatsWithDiagnostics (App mode — installed + paginatio
       { match: `/orgs/${ORG}/copilot/billing/seats`, res: () => jsonRes(200, { seats: [{ assignee: { login: 'octocat' } }] }) },
     ])
     expect(await client().listOrgCopilotSeatsWithDiagnostics(ORG)).toEqual({
-      seats: [{ login: 'octocat', org: ORG }],
+      seats: [{ login: 'octocat', org: ORG, lastActivityAt: null, createdAt: null }],
       installed: true,
       pagesCapped: false,
       shortPageBreak: true,
-      // A complete one-seat roster: short page, but no evidence of truncation.
       rosterIncomplete: false,
+      reportedEmpty: false,
     })
   })
 
@@ -820,11 +661,18 @@ describe('listOrgCopilotSeatsWithDiagnostics (App mode — installed + paginatio
     ])
     const emptyButKnown = await client().listOrgCopilotSeatsWithDiagnostics(ORG)
     expect(emptyButKnown).toEqual({ seats: [], rosterIncomplete: false,
-      installed: true, pagesCapped: false, shortPageBreak: true })
+      installed: true, pagesCapped: false, shortPageBreak: true, reportedEmpty: false })
 
-    // The array surface collapses both to the same value — which is exactly why the
-    // diagnostics surface exists and why the prune must not read the array form.
     expect(notInstalled.seats).toEqual(emptyButKnown.seats)
+  })
+
+  it('reportedEmpty is true only when GitHub itself states total_seats 0', async () => {
+    installRouter([
+      { match: `/orgs/${ORG}/installation`, res: () => jsonRes(200, { id: 88, suspended_at: null }) },
+      tokenRoute,
+      { match: `/orgs/${ORG}/copilot/billing/seats`, res: () => jsonRes(200, { total_seats: 0, seats: [] }) },
+    ])
+    expect((await client().listOrgCopilotSeatsWithDiagnostics(ORG)).reportedEmpty).toBe(true)
   })
 
   it('hits the 100-page hard cap when every page is full (pagesCapped:true, never an unbounded loop)', async () => {
@@ -833,7 +681,6 @@ describe('listOrgCopilotSeatsWithDiagnostics (App mode — installed + paginatio
       if (url.endsWith('/installation')) return jsonRes(200, { id: 88, suspended_at: null })
       if (url.includes('/access_tokens')) return jsonRes(201, { token: INSTALL_TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() })
       seatPages += 1
-      // Every page full ⇒ pagination never sees a natural end signal.
       return jsonRes(200, { seats: Array.from({ length: 100 }, (_, i) => ({ assignee: { login: `u-${seatPages}-${i}` } })) })
     })
     const out = await client().listOrgCopilotSeatsWithDiagnostics(ORG)
@@ -897,22 +744,17 @@ describe('listInstallableOrganizations (Workstream D — bounded census paginati
       if (url.includes('/enterprises') && url.endsWith('/installation')) return jsonRes(200, { id: 5, suspended_at: null })
       if (url.includes('/access_tokens')) return jsonRes(201, { token: INSTALL_TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() })
       call += 1
-      // `[?&]page=` (not a bare /page=/) — `per_page=100` would otherwise match the
-      // unanchored pattern FIRST (capturing "100" from "per_page=100"), never reaching
-      // the real `&page=N` parameter at all.
       const page = Number(/[?&]page=(\d+)/.exec(url)?.[1] ?? '1')
       if (page < 3) {
-        // Full 100-org pages.
         return jsonRes(200, Array.from({ length: 100 }, (_, i) => ({ id: (page - 1) * 100 + i, login: `org-${page}-${i}` })))
       }
-      // Short final page (page 3): ends pagination naturally.
       return jsonRes(200, [{ id: 9999, login: 'org-last' }])
     })
     const result = await client().listInstallableOrganizations()
-    expect(result.organizations).toHaveLength(201) // 100 + 100 + 1
+    expect(result.organizations).toHaveLength(201)
     expect(result.pagesCapped).toBe(false)
     expect(result.shortPageBreak).toBe(true)
-    expect(call).toBe(3) // exactly 3 pages fetched, not more
+    expect(call).toBe(3)
   })
 
   it('hits the 100-page hard cap when every page is full (pagesCapped: true, never an unbounded loop)', async () => {
@@ -925,15 +767,12 @@ describe('listInstallableOrganizations (Workstream D — bounded census paginati
       if (url.includes('/enterprises') && url.endsWith('/installation')) return jsonRes(200, { id: 5, suspended_at: null })
       if (url.includes('/access_tokens')) return jsonRes(201, { token: INSTALL_TOKEN, expires_at: new Date(Date.now() + 3600_000).toISOString() })
       calls += 1
-      // EVERY page returns a full 100 — pagination never sees a natural end signal.
       return jsonRes(200, Array.from({ length: 100 }, (_, i) => ({ id: i, login: `org-${calls}-${i}` })))
     })
     const result = await client().listInstallableOrganizations()
-    expect(result.organizations).toHaveLength(10_000) // 100 pages × 100 orgs — the hard cap, not more
+    expect(result.organizations).toHaveLength(10_000)
     expect(result.pagesCapped).toBe(true)
     expect(result.shortPageBreak).toBe(false)
-    // Exactly 100 census pages fetched (+ the install lookup + token mint) — bounded,
-    // never an unbounded loop even though the server never signalled "end of list".
     expect(calls).toBe(100)
   })
 
@@ -984,7 +823,7 @@ describe('listSamlIdentities (App mode, per-org externalIdentities via the org t
                     pageInfo: { hasNextPage: false, endCursor: null },
                     nodes: [
                       { samlIdentity: { nameId: 'veli@example.com' }, user: { login: 'octocat' } },
-                      { samlIdentity: { nameId: null }, user: { login: 'no-sso' } }, // no email → skipped
+                      { samlIdentity: { nameId: null }, user: { login: 'no-sso' } },
                     ],
                   },
                 },
@@ -1021,16 +860,6 @@ describe('listSamlIdentities (App mode, per-org externalIdentities via the org t
   })
 })
 
-/*
- * Roster-integrity detection (external review, sprint 3). The seat-convergence prune
- * is a DELETE on a money table gated on the roster being trustworthy. Two payload
- * shapes prove it is NOT, and both used to be invisible: a 200 whose `seats` key is
- * absent (which `z.array().default([])` flattened into a clean empty page), and a
- * `total_seats` larger than what we actually collected.
- *
- * shortPageBreak deliberately does NOT imply rosterIncomplete — it is true for every
- * roster under 100 seats, so treating it as evidence would block convergence forever.
- */
 describe('pullSeats roster-integrity diagnostics', () => {
   const PAT = 'ghp-test'
   const seatsOf = (n: number, from = 0) =>

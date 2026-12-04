@@ -1,0 +1,11 @@
+-- Cache-read tokens apart in the daily rollup, so a reader can measure use without them.
+-- `tokens` stays the sum of every token type (telemetry counts input, output,
+-- cache-write and cache-read; provider rows count input and output only), and
+-- cache_read_tokens is the cache-read part of it: zero on provider rows.
+--
+-- Rows written before this column read zero. The repair (working the provider
+-- remainders out again, then rebuilding the recent rollup) is queued by the new
+-- code's usage-rollup run, not here: this migration runs while the previous
+-- revision still serves, and its workers would drain a repair queued now with
+-- the old rules (server/usage/cache-reads-handoff.ts).
+ALTER TABLE usage_rollup_daily ADD COLUMN IF NOT EXISTS cache_read_tokens bigint NOT NULL DEFAULT 0;

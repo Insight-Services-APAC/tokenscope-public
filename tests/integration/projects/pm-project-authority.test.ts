@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * A Project Manager on their OWN project (docs/design/project-requests/00-spec.md
- * §4, amendments A1, A2, A5), through the real route handlers.
- *
- * RBAC matrix: member, developer-role PM, org-role manager who is not the PM,
- * region admin (own / other region), platform-admin, non-member — on the routes
- * the PM gate widens (consumption, allocations POST/PATCH/split, assignments)
- * and the new end-date route. Plus A2 (no directory provisioning on the PM arm)
- * and the last-PM rule, including two PMs demoting themselves concurrently.
- * A PM removed while their request waits on the project lock is judged at the
- * post-lock instant, on every locked route, as approve and decline are.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -35,9 +23,9 @@ let otherRegionId = ''
 let pracId = ''
 
 const U = (n: number) => `9a1e0000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
-const PM_DEV = U(1) // developer role, PM of P
+const PM_DEV = U(1)
 const MEMBER = U(2)
-const MGR = U(3) // org-role manager in scope, NOT a PM of P
+const MGR = U(3)
 const ADMIN = U(4)
 const ADMIN_OTHER = U(5)
 const PLATFORM = U(6)
@@ -46,10 +34,10 @@ const PM_A = U(8)
 const PM_B = U(9)
 const PLACEHOLDER = U(10)
 
-let P = '' // PM_DEV manages it
-let Q = '' // PM_DEV is only a member
-let L = '' // PM_DEV is its only PM
-let C = '' // two PMs, for the concurrent case
+let P = ''
+let Q = ''
+let L = ''
+let C = ''
 let poolP = ''
 let poolQ = ''
 
@@ -136,7 +124,7 @@ async function status(p: Promise<unknown>): Promise<number> {
 }
 
 beforeAll(async () => {
-  delete process.env.NUXT_GRAPH_DIRECTORY_MODE // mock directory
+  delete process.env.NUXT_GRAPH_DIRECTORY_MODE
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
   const [r] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('pma', 'PMA') RETURNING id::text AS id`
@@ -186,7 +174,6 @@ describe('existing routes: today’s gate OR PM of this project (A1)', () => {
     expect(await status(call(consumptionGet as Handler, as(MEMBER), { id: P }, undefined, 'GET'))).toBe(403)
     expect(await status(call(consumptionGet as Handler, as(OUTSIDER), { id: P }, undefined, 'GET'))).toBe(403)
     expect(await status(call(consumptionGet as Handler, as(PM_DEV), { id: Q }, undefined, 'GET'))).toBe(403)
-    // An org-role manager in scope keeps today's access.
     expect(await status(call(consumptionGet as Handler, as(MGR), { id: P }, undefined, 'GET'))).toBe(200)
   })
 
@@ -235,7 +222,6 @@ describe('existing routes: today’s gate OR PM of this project (A1)', () => {
     expect(await status(call(assignmentsPost as Handler, as(PM_DEV), { id: P }, { teammate_id: PLACEHOLDER }))).toBe(403)
     const [n] = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM teammate WHERE entra_oid = 'dir-oid-0001'`
     expect(n!.n).toBe(0)
-    // The org-role manager in scope keeps directory provisioning (A1: nothing taken away).
     const out = (await call(assignmentsPost as Handler, as(MGR), { id: P }, { oid: 'dir-oid-0001' })) as { provisioned: boolean }
     expect(out.provisioned).toBe(true)
   })
@@ -323,12 +309,10 @@ describe('project page payload: viewer.can_manage drives the Manage section', ()
     for (const who of [ADMIN, PLATFORM]) {
       const out = await page(who)
       expect(out.viewer).toMatchObject({ can_manage: true, access: 'admin' })
-      // Aggregates only, like a cou-owner: no named per-member rows.
       expect(out.team.members).toEqual([])
     }
     expect(await status(page(ADMIN_OTHER))).toBe(404)
     expect(await status(page(OUTSIDER))).toBe(404)
-    // An org-role manager in scope is not an admin: still 404 off the membership.
     expect(await status(page(MGR))).toBe(404)
   })
 })
@@ -354,7 +338,7 @@ describe('project page payload: the budget in effect reaches Manage, baseline or
   it('top-ups only: no baseline id (the editor would treat a top-up as the total), the latest top-up instead', async () => {
     const id = await mkProject('PMA-TOPONLY')
     await assign(id, PM_DEV, 'manager')
-    await mkRow(id, 'baseline', 500, '[2026-01-01T00:00:00Z,2026-02-01T00:00:00Z)') // expired
+    await mkRow(id, 'baseline', 500, '[2026-01-01T00:00:00Z,2026-02-01T00:00:00Z)')
     const older = await mkRow(id, 'top-up', 1000, '[2026-01-01T00:00:00Z,2099-01-01T00:00:00Z)')
     const latest = await mkRow(id, 'top-up', 2000, '[2026-03-01T00:00:00Z,2099-01-01T00:00:00Z)')
     const out = await page('PMA-TOPONLY')
@@ -421,7 +405,6 @@ describe('last-PM rule (A5)', () => {
     expect(del).toBe(409)
     const demote = await status(call(assignmentPatch as Handler, as(PM_DEV), { id: L, teammateId: PM_DEV }, { role: 'member' }, 'PATCH'))
     expect(demote).toBe(409)
-    // An org-role manager in scope is not an admin either.
     expect(await status(call(assignmentDelete as Handler, as(MGR), { id: L, teammateId: PM_DEV }, undefined, 'DELETE'))).toBe(409)
     const [pm] = await t.client<{ role: string; open: boolean }[]>`
       SELECT role, upper_inf(effective) AS open FROM project_assignment WHERE project_id = ${L}::uuid AND teammate_id = ${PM_DEV}::uuid`
@@ -441,7 +424,6 @@ describe('last-PM rule (A5)', () => {
     const [pm] = await t.client<{ role: string }[]>`
       SELECT role FROM project_assignment WHERE project_id = ${id}::uuid AND teammate_id = ${PM_DEV}::uuid`
     expect(pm!.role).toBe('manager')
-    // Making an open-ended member PM first, then stepping down, is allowed.
     await call(assignmentPatch as Handler, as(PM_DEV), { id, teammateId: MEMBER }, { role: 'manager' }, 'PATCH')
     expect(await status(call(assignmentPatch as Handler, as(PM_DEV), { id, teammateId: PM_DEV }, { role: 'member' }, 'PATCH'))).toBe(200)
   })
@@ -462,14 +444,6 @@ describe('last-PM rule (A5)', () => {
   })
 })
 
-/*
- * A PM is demoted by an admin while they act. The admin's transaction holds the
- * project row lock (as the role-change route does) with the demotion written but
- * not committed; the PM's request starts inside that window. Each route must
- * wait for the lock and only then read the PM's standing, so it sees the
- * demotion: without the lock it reads the old, committed "manager" row and goes
- * through.
- */
 describe('a PM demoted concurrently cannot act on the project (lock before the gate)', () => {
   const blockedBackends = async () => {
     const [r] = await t.client<{ n: number }[]>`
@@ -493,8 +467,6 @@ describe('a PM demoted concurrently cannot act on the project (lock before the g
     await isLocked
     let settled = false
     const result = status(act()).finally(() => (settled = true))
-    // Wait until the PM's request is queued behind the lock, or has finished
-    // without waiting (the unfixed route) — either way, then commit the demotion.
     for (let i = 0; i < 400 && !settled && (await blockedBackends()) < 1; i++) {
       await new Promise((r) => setTimeout(r, 25))
     }
@@ -563,8 +535,6 @@ describe('a PM demoted concurrently cannot act on the project (lock before the g
         effective: '[2026-01-01T00:00:00Z,2099-01-01T00:00:00Z)',
       }),
     )
-    // PM_A still manages another project (PMA-C), so the coarse pre-gate passes
-    // and the project's own gate, read under the lock, refuses with 404.
     expect(code).toBe(404)
     const [n] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM allocation WHERE scope_id = ${p.id}::uuid AND allocation_kind = 'top-up'`
@@ -591,21 +561,12 @@ describe('a PM removed while their request waits on the project lock is refused 
     return r!.n
   }
 
-  // The request clock is read lazily, on first use, so a route that first reads
-  // it after the lock would pass these tests by accident. Pinning it before the
-  // request blocks, as any early read in the handler would, makes every test
-  // here fail on a route that judges PM standing at the request clock.
   const callPinned = (h: Handler, session: Session, params: Record<string, string>, body?: unknown, method?: string) => {
     const e = ev({ session, params, body, method }) as unknown as { context: Record<string, unknown> }
     e.context.serverClock = resolveServerClock(new Date())
     return h(e as never)
   }
 
-  // Hold the project lock until the request is queued behind it, then end
-  // `who`'s assignment at the database clock, as a removal committed after the
-  // request clock was read does. (The remove route ends it at its own
-  // transaction's start, NOW(); clock_timestamp() is later still, the harder
-  // case.) Judged at the pinned request clock, the removed PM would still count.
   async function duringRemoval(projectId: string, who: string, act: () => Promise<unknown>): Promise<number> {
     let release!: () => void
     const released = new Promise<void>((r) => (release = r))
@@ -624,8 +585,6 @@ describe('a PM removed while their request waits on the project lock is refused 
     for (let i = 0; i < 400 && !settled && (await blockedBackends()) < 1; i++) {
       await new Promise((r) => setTimeout(r, 25))
     }
-    // The request must really be waiting on the lock: one that failed before
-    // reaching it (a bad fixture, a 404 for another reason) proves nothing.
     const waited = !settled && (await blockedBackends()) >= 1
     release()
     await admin
@@ -718,8 +677,6 @@ describe('a PM removed while their request waits on the project lock is refused 
         effective: '[2026-01-01T00:00:00Z,2099-01-01T00:00:00Z)',
       }),
     )
-    // PM_A still manages other projects, so the coarse pre-gate passes and the
-    // project's own gate, judged after the lock, refuses with 404.
     expect(code).toBe(404)
     const [n] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM allocation WHERE scope_id = ${p.id}::uuid AND allocation_kind = 'top-up'`

@@ -66,9 +66,9 @@ param managedRuleAction string = 'Log'
 @description('Log Analytics workspace resource id for Front Door access, health-probe and WAF logs. Empty = no diagnostic setting.')
 param logAnalyticsId string = ''
 
-@description('Requests per IP per 5 minutes before the WAF rate-limit rule blocks. Everyone behind one NAT address shares a budget.')
+@description('Requests per IP per 5 minutes before the WAF rate-limit rule blocks (all paths, page assets included). Everyone behind one NAT address shares a budget.')
 @minValue(10)
-param rateLimitPerIpPer5Min int = 100
+param rateLimitPerIpPer5Min int = 6000
 
 @description('Tags applied to every resource that accepts the tags property.')
 param tags object = {}
@@ -494,8 +494,8 @@ var staticRules = [
     ]
   }
   // ── Rate limit per IP (edge-level) ──────────────────────────────────
-  // 100 reqs / 5 min. Catches abusive automated
-  // traffic before it reaches the container app.
+  // Flood stop only: every request reaching it counts, assets included; one NAT
+  // address shares it. Sizing: docs/DEPLOY-AZURE.md.
   {
     name: 'RateLimitPerIP'
     priority: 100
@@ -508,8 +508,10 @@ var staticRules = [
       {
         matchVariable: 'RemoteAddr'
         operator: 'IPMatch'
+        // Both families: with IPv4 alone, IPv6 callers skipped the limit.
         matchValue: [
           '0.0.0.0/0'
+          '::/0'
         ]
         negateCondition: false
       }

@@ -1,10 +1,3 @@
-/**
- * #475: a folder's default activity, `tokenscope.activity` in its
- * `.claude/settings.local.json`, rides telemetry as the `tokenscope.activity`
- * resource attribute (Claude via the repo tag the SessionStart hook writes,
- * Copilot via the forwarder's payload). The server keeps it only when it names a
- * standard activity type; here it only has to be a plain label.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -90,7 +83,6 @@ describe('the activity in the resource attributes', () => {
     expect(attrs).toBe(`tokenscope.instance_id=${INST},tool=claude-code,tokenscope.activity=Code%20review`)
   })
 
-  // Copilot review on PR 496: `.` and parentheses survive encodeURIComponent.
   it('backfill keeps a label with a dot or parentheses', () => {
     const enc = encodeURIComponent('Review (v2.1)')
     local({ env: { OTEL_RESOURCE_ATTRIBUTES: `tokenscope.instance_id=${INST},tool=claude-code,tokenscope.activity=${enc}` } })
@@ -105,8 +97,6 @@ describe('the activity in the resource attributes', () => {
   })
 })
 
-// External review (HIGH): a folder default must not untag a repo whose tag has no
-// .tokenscope behind it, and removing the default must clear it from the tag.
 describe('repoTagPlan', () => {
   const HASH = 'b'.repeat(64)
   it('keeps an existing project hash when only an activity is added', () => {

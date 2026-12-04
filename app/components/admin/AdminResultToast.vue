@@ -1,16 +1,4 @@
 <script setup lang="ts">
-/*
- * AdminResultToast: the one way an admin page shows the result of an action
- * (#544). Both live regions are always in the page, empty until a result
- * lands: a region inserted together with its text is often not announced.
- * Success goes in role="status" (polite), a refusal in role="alert".
- *
- * Each message is keyed on its `seq`, so a repeat of the same text replaces
- * the node and is announced again rather than read as no change.
- *
- * `testid` keeps each page's existing hook: the message renders as
- * `${testid}-ok` or `${testid}-err`.
- */
 import type { ResultToast } from '../../composables/useResultToast'
 
 defineProps<{

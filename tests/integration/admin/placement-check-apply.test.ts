@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/admin/placement-check/apply (spec P7): one guarded write per
- * person, real Postgres. Each refusal is reached with every other guard passing.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -12,7 +8,7 @@ import applyHandler from '../../../server/api/v1/admin/placement-check/apply.pos
 import orgUnitHandler from '../../../server/api/v1/admin/users/[id]/org-unit.patch'
 import provisionHandler from '../../../server/api/v1/admin/teammates.post'
 import { provenanceOf } from '../../../server/reconciliation/placement-provenance'
-import { loadPlacementCheck } from '../../../server/reconciliation/placement-check-read'
+import { decidePlacementCheck } from '../../../server/reconciliation/placement-check-read'
 import { bulkSelectablePlacementIds } from '../../../app/utils/placement-check-view'
 import type { PlacementApplyItem, PlacementApplyResponse, PlacementSeen, WalkEnd } from '../../../shared/placement/placement-check'
 
@@ -81,7 +77,6 @@ async function unit(rid: string, path: string, opts: { costOwning?: boolean; ret
   return r!.id
 }
 
-/** A teammate on `orgUnitId` with stored evidence. */
 async function subject(opts: {
   orgUnitId: string
   regionId?: string
@@ -336,7 +331,6 @@ describe('placement-check apply: refusals', () => {
       await t.client`UPDATE directory_region_rule SET org_unit_id = ${a4}::uuid WHERE match_value = 'dept-a4'`
     }
 
-    // The first item's audit row re-targets the rule the second item derives from.
     await t.client.unsafe(`
       CREATE FUNCTION pca_rule_flip() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
       BEGIN
@@ -372,7 +366,6 @@ describe('placement-check apply: refusals', () => {
   })
 
   it('derivation-changed when the target still matches but the verdict is no longer applicable', async () => {
-    // A manager below the Region leader now owns two units: still region B, but ambiguous-owner.
     const multiId = randomUUID()
     await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, is_active)
       VALUES (${multiId}::uuid, 'oid-pca-multi', 'pca-multi@x.test', 'Multi', ${regionA}::uuid, ${a1}::uuid, true)`
@@ -463,7 +456,7 @@ describe('placement-check: a home chosen at provisioning is manual', () => {
               ${JSON.stringify([{ oid: row!.oid, name: 'P', email: null }])}::jsonb, 'top-of-chart')`
   }
   const rowOf = async (id: string) =>
-    (await loadPlacementCheck(t.db, { today: '2026-10-21' })).rows.find((r) => r.teammateId === id)!
+    (await decidePlacementCheck(t.db, { today: '2026-10-21' })).rows.find((r) => r.teammateId === id)!
   const provision = (body: Record<string, string>) =>
     provisionHandler(ev({ session: platform(), body: { region_id: regionA, org_unit_id: a1, role: 'developer', ...body } })) as Promise<{
       id: string

@@ -1,25 +1,19 @@
 <script setup lang="ts">
-/*
- * ReportPrintHeader — the one line a printed report carries (#583). Hidden on
- * screen; shown only in print. Facts come from the active view (print-facts.ts);
- * the time is the server clock's `now`, an instant, so it renders in the
- * viewer's zone. It is the server's time when the page loaded, and says so: a
- * figure fetched later (a changed window) was read after it, so "figures as
- * of" would overclaim. The browser's own clock is never consulted.
- */
 import { computed } from 'vue'
 import { LENS_WORD, printPeriod, settlingLine, type ReportPrintFacts } from './print-facts'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 const props = defineProps<{
   facts: ReportPrintFacts | null
-  /** The server clock's `now` (ISO instant), or null until it lands. */
   asOf: string | null
 }>()
 
 const asOfText = computed(() =>
   props.asOf
-    ? fmtInstant(props.asOf)
+    ? fmtInstant(props.asOf, viewerZone.value)
     : null,
 )
 const settling = computed(() => (props.facts ? settlingLine(props.facts.settling) : ''))

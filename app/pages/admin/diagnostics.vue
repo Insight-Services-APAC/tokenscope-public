@@ -1,36 +1,22 @@
 <script setup lang="ts">
+import M365DiagnosticsRow from '../../components/m365/DiagnosticsRow.vue'
 import { statsWindowLabel, analyzeLabel } from '~/utils/db-stats-labels'
-/*
- * Admin → Diagnostics (Wave VI). Operational health snapshot.
- *
- * MOSTLY read-only. The probes are all reads; the exceptions are the deliberate,
- * audited operator actions this page grew because the alternative was a shell
- * nobody has: worker enable/disable (mig 0090) and the widened-read telemetry
- * recovery (mig 0093). Anything mutating here is RBAC'd, reason-carrying and
- * audited server-side. (This header used to claim "read-only, no buttons"; that
- * stopped being true with the worker toggle and is corrected rather than kept.)
- * The Refresh button re-fetches the endpoint, giving the operator a
- * quick "is it back yet" loop without a full page reload.
- *
- * Cards are individually defensive: a Postgres miss doesn't break the
- * Redis card (the endpoint already wraps each probe in try/catch).
- */
 
 import { computed, ref } from 'vue'
 import type { AbDecompositionTermName } from '#shared/usage/ab-decomposition-terms'
 import type { UnhomedCause } from '#shared/usage/unhomed-causes'
-// The role vocabulary, shared with the report-visibility policy pane rather than
-// re-typed here — see PERSONA_LABEL below.
 import { REPORT_VISIBILITY_PERSONAS } from '#shared/auth/report-visibility'
-import { fmtInstant } from '../../composables/useFormat'
+import { fmtInstant, fmtTimeAgo } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
+import { workRollup, workerCountersInWords, type AreaStatus } from '#shared/diagnostics/health-rollup'
+import { directoryReadWords } from '#shared/admin/directory-read-health'
+import { workerLabel } from '#shared/workers/worker-labels'
+import { blankIfEmpty } from '#shared/admin/names'
+
+const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
-/**
- * Whether one independently-fallible server-side read answered. Mirrors
- * `ReadAvailability` in server/utils/redact-probe-error.ts; `error` is a
- * classified reason code (never a driver message) and the correlation id ties
- * it to the full-fidelity server log line.
- */
 interface ReadAvailability {
   available: boolean
   error?: string
@@ -64,12 +50,9 @@ interface DiagResp {
     ageMinutes: number | null
     startedAgeMinutes: number | null
     consecutiveFailures: number
-    // The attribution-stall evidence from the latest run (server: index.get.ts).
-    // null = the run recorded no such figure, shown as "?" (unknown), not 0.
     rowsAffected: number | null
     sessionsProcessed: number | null
     newEventsSeen: number | null
-    // The ingest-side coverage verdict the stall alerts gate on + its metrics.
     sourceCoverage: string | null
     sourceRowsReceived: number | null
     sourceRowsDropped: number | null
@@ -79,11 +62,9 @@ interface DiagResp {
   }[]
   dispatchBudgetMs: number
   lastSync: { source: string; ts: string | null }[]
-  // Per-read availability (server: index.get.ts `reads`). An empty `workers` /
-  // `lastSync` and an unknown `pipeline` are the SAME bytes whether the query
-  // found nothing or failed — this is the only thing that separates them, and
-  // every panel below keys its "unavailable" state on it.
+  directoryRead: { readAt: string | null; now: string } | null
   reads?: {
+    directoryRead?: ReadAvailability
     lastSync?: ReadAvailability
     pipeline?: ReadAvailability
     workers?: ReadAvailability
@@ -92,13 +73,7 @@ interface DiagResp {
   containerInfo: { revision: string | null }
 }
 
-// GET /api/v1/admin/diagnostics/costing — the 7-day fact-table aggregates,
-// split off the snapshot so its panel can land on its own (D4).
 interface DiagCostingResp {
-  // migs 0045/0091: our rate-card ESTIMATE vs the provider's own figure over the
-  // last 7 days (v_cost_drift), across both cost vintages — pre-cutover rows
-  // where cost_usd is the estimate, and provider-priced rows where the estimate
-  // rides in metadata. spansCompared=0 until comparable emission accrues.
   costDrift: {
     spansCompared: number
     meanAbsDriftPct: number | null
@@ -113,39 +88,24 @@ interface DiagCostingResp {
       pricedBy: string
     } | null
   } | null
-  // Present only for a region admin: v_cost_drift has no region, so the server
-  // withholds the drift section and says why (costDrift is null, reads has no
-  // costDrift entry).
   costDriftScopedOut?: { reason: 'platform-admin-only'; detail: string }
-  // Which rung of the costing ladder priced real spend
-  // (docs/design/provider-cost-precedence.md). A healthy fleet is ENTIRELY
-  // provider-priced — `rateCard > 0` is an ALERT, not a statistic.
   costingRungs: {
     windowDays: number
     spans: number
     provider: number
     rateCard: number
     other: number
-    // provider + rateCard — the spans the ladder priced, and the denominator of
-    // rateCardPct (backfill traffic must not dilute the fallback share).
     ladderSpans: number
     rateCardPct: number | null
     fallbackModels: { model: string; spans: number }[]
   }
-  // Per-read availability (server: costing.get.ts `reads`). Both shapes above
-  // fall back to ZEROES on a failed query, which the cards would otherwise draw
-  // as "no spans" / "no comparable spans" — a healthy-looking nothing.
   reads?: {
     costDrift?: ReadAvailability
     costingRungs?: ReadAvailability
   }
 }
 
-// GET /api/v1/admin/diagnostics/probes — the network-bound probes, each raced
-// against a 5 s budget server-side; split off the snapshot for the same reason.
 interface DiagProbesResp {
-  // TCP reachability of each provisioned private endpoint — the same probe the
-  // boot pre-flight runs (scripts/preflight.ts).
   services: {
     name: string
     critical: boolean
@@ -156,21 +116,14 @@ interface DiagProbesResp {
     error?: string
     reason?: string
   }[]
-  // Log Analytics query reachability (a trivial KQL via the configured reader).
   telemetryRead: { ok: boolean; kind: string; latencyMs: number | null; error?: string }
 }
 
-// Card A — Private Link / DNS validation (GET /api/v1/admin/diagnostics/network).
-// Per provisioned host: does DNS resolve to a private address (zone linked) and
-// is the TCP port reachable? itReport is the plain-text artefact for networking.
-// Platform-admin only (region admins 403) — this returns
-// infrastructure topology (private IPs, internal host:port pairs), the same
-// class of exposure otel-logs.get.ts is gated on.
 interface NetCheckReport {
   generatedNote: string
   vnetHint: string
   summary: { total: number; ok: number; dnsOnly: number; zoneNotLinked: number; unreachable: number; dnsFail: number; notWired: number }
-  itReport: string // multi-line plain text
+  itReport: string
   records: Array<{
     service: string
     category: 'data-plane' | 'azure-monitor' | 'reference'
@@ -188,9 +141,6 @@ interface NetCheckReport {
   }>
 }
 
-// Card B — OTel telemetry read path (GET /api/v1/admin/diagnostics/otel-logs).
-// Platform-admin only (region admins 403). Each KQL probe carries its raw Azure
-// error packet on failure — operators need the un-truncated packet.
 interface OtelDiag {
   config: { telemetryReader: string | null; workspaceIdSet: boolean; miClientId: string | null; logsEndpointHost: string | null }
   hours: number
@@ -213,8 +163,6 @@ interface OtelDiag {
   fatalError?: Record<string, unknown>
 }
 
-// The admin middleware guarantees the session before this page instantiates;
-// nothing here awaits the network (docs/design/admin-nav-responsiveness.md D1).
 const { session } = useSession()
 
 const isAdmin = computed(() => {
@@ -222,31 +170,17 @@ const isAdmin = computed(() => {
   return r === 'admin' || r === 'platform-admin'
 })
 
-/*
- * The §A/§B decomposition is estate-wide and its endpoint is gated to
- * platform-admin (see server/api/v1/admin/diagnostics/ab-decomposition.get.ts).
- * A region admin passes `isAdmin` but would get a deterministic 403, so the card
- * must not fetch or render for them: an empty panel with no explanation reads as
- * a broken diagnostic, which is the opposite of what a diagnostics page is for.
- */
 const canSeeEstateFinance = computed(() => {
   const r = session.value?.role
   return r === 'platform-admin'
 })
 
-/*
- * Every read on this page is declared lazily with a `null` default and no
- * await, so navigation paints the shell at once and each panel renders exactly
- * one of skeleton / error / data keyed on `!error && data == null` — never on
- * `pending`, which only drives the refresh controls (D2). `server: false`:
- * the page is authenticated and unindexed, and SSR data would cost the same
- * seconds as TTFB on a hard reload.
- */
-const { data, refresh, pending, error } = useLazyFetch<DiagResp | null>('/api/v1/admin/diagnostics', {
+const { data, refresh, pending: snapshotLoading, error } = useLazyFetch<DiagResp | null>('/api/v1/admin/diagnostics', {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
 })
+const pending = useBusyAfterMount(snapshotLoading)
 const {
   data: probesData,
   refresh: refreshProbes,
@@ -254,7 +188,7 @@ const {
 } = useLazyFetch<DiagProbesResp | null>('/api/v1/admin/diagnostics/probes', {
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
 const {
   data: costingData,
@@ -263,16 +197,9 @@ const {
 } = useLazyFetch<DiagCostingResp | null>('/api/v1/admin/diagnostics/costing', {
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
 
-/*
- * "Nothing happened" vs "we could not find out" — the distinction every panel
- * below has to make. A read that FAILED server-side still returns its zero /
- * empty shape (so consumers keep working), so the numbers alone cannot tell the
- * two apart; `reads.<name>.available` can. Returns the operator-facing line for
- * an unavailable read, or null when the read answered.
- */
 function unavailable(r: ReadAvailability | undefined): string | null {
   if (!r || r.available !== false) return null
   const id = r.errorCorrelationId ? ` · correlation ${r.errorCorrelationId}` : ''
@@ -285,17 +212,15 @@ const driftUnavailable = computed(() => unavailable(costingData.value?.reads?.co
 const rungsUnavailable = computed(() => unavailable(costingData.value?.reads?.costingRungs))
 
 const pgBadge = computed(() => {
-  if (!data.value?.postgres) return { kind: 'neutral' as const, label: '—' }
+  if (!data.value?.postgres) return { kind: 'neutral' as const, label: 'None' }
   return data.value.postgres.reachable
     ? { kind: 'rag-green' as const, label: 'ok' }
     : { kind: 'rag-red' as const, label: 'down' }
 })
 
-// Overall RAG for the private-endpoint reachability card: red if a boot-critical
-// PE is down, amber if a non-critical PE is down, green otherwise.
 const servicesBadge = computed(() => {
   const svc = probesData.value?.services ?? []
-  if (!svc.length) return { kind: 'neutral' as const, label: '—' }
+  if (!svc.length) return { kind: 'neutral' as const, label: 'None' }
   if (svc.some((s) => s.critical && s.status === 'unreachable')) return { kind: 'rag-red' as const, label: 'critical down' }
   if (svc.some((s) => s.status === 'unreachable')) return { kind: 'rag-amber' as const, label: 'degraded' }
   return { kind: 'rag-green' as const, label: 'ok' }
@@ -315,7 +240,7 @@ const queuesUnavailable = computed(() =>
 )
 
 function fmtTs(v: string | null): string {
-  return fmtInstant(v)
+  return blankIfEmpty(fmtInstant(v, viewerZone.value))
 }
 
 function fmtAge(min: number | null): string {
@@ -326,8 +251,6 @@ function fmtAge(min: number | null): string {
 }
 
 const pipelineBadge = computed(() => {
-  // A failed read is amber 'unavailable', never the neutral 'no data' that a
-  // genuinely quiet pipeline earns.
   if (pipelineUnavailable.value) return { kind: 'rag-amber' as const, label: 'unavailable' }
   const s = data.value?.pipeline?.status
   if (s === 'ok') return { kind: 'rag-green' as const, label: 'flowing' }
@@ -336,9 +259,6 @@ const pipelineBadge = computed(() => {
   return { kind: 'neutral' as const, label: 'no data' }
 })
 
-// Any worker with a trailing failure streak turns the whole Workers card
-// red — this is the chip that would have shown the joiner failing while the
-// freshness panel still read green.
 const workersBadge = computed(() => {
   if (workersUnavailable.value) return { kind: 'rag-amber' as const, label: 'unavailable' }
   const ws = data.value?.workers ?? []
@@ -353,42 +273,13 @@ function workerChip(
 ): { kind: 'rag-green' | 'rag-red' | 'rag-amber' | 'neutral'; label: string } {
   if (rag === 'ok') return { kind: 'rag-green', label: '✓ ok' }
   if (rag === 'failing') return { kind: 'rag-red', label: '✗ failing' }
-  // Amber for stale — consistent with the card badge (LOW-4); the per-row chip
-  // previously rendered stale as neutral/grey.
   if (rag === 'stale') return { kind: 'rag-amber', label: '— stale' }
-  // Admin has the worker switched off (its runs record 'skipped'): not a
-  // failure, not a success — nothing ran.
   if (rag === 'disabled') return { kind: 'neutral', label: '— disabled' }
   return { kind: 'neutral', label: '? unknown' }
 }
 
-/*
- * The stall evidence, as one line under the reader's row. This is the line an
- * operator paged by attribution-stall / read-path-stale opens the page for. It
- * reads "source <verdict> (N received[, D dropped]) · reader saw M new · wrote R
- * · N selected": `source` is the ingest-coverage verdict the alert GATES on
- * (rows-arrived = the DCR received rows we did not land = the fault; no-rows =
- * idle; unknown = the probe could not measure, so the alert fell back to the
- * bearer gate); "new" (JoinResult.newEventsSeen) is the reader-side middle term;
- * "selected" is the selection size, which an idle open editor keeps at >= 1, so
- * it is context, not evidence. A null renders "?" — a run recorded before the
- * field existed, which is unknown and must not read as zero. Only the reader
- * records these, so only its row carries the line.
- */
 function stallEvidence(w: DiagResp['workers'][number]): string | null {
-  if (
-    w.rowsAffected === null &&
-    w.sessionsProcessed === null &&
-    w.newEventsSeen === null &&
-    w.sourceCoverage === null
-  )
-    return null
-  const n = (v: number | null) => (v === null ? '?' : String(v))
-  const received = w.sourceRowsReceived === null ? '' : ` (${w.sourceRowsReceived} received`
-  const dropped = received && w.sourceRowsDropped ? `, ${w.sourceRowsDropped} dropped` : ''
-  const close = received ? ')' : ''
-  const cov = `source ${w.sourceCoverage ?? '?'}${received}${dropped}${close}`
-  return `${cov} · reader saw ${n(w.newEventsSeen)} new · wrote ${n(w.rowsAffected)} · ${n(w.sessionsProcessed)} selected`
+  return workerCountersInWords(w)
 }
 
 function fmtWorkerRun(durationMs: number | null, ageMinutes: number | null): string {
@@ -396,15 +287,7 @@ function fmtWorkerRun(durationMs: number | null, ageMinutes: number | null): str
   return durationMs == null ? age : `${age} · ${durationMs}ms`
 }
 
-// Drift RAG: <1% green (rounding noise), <5% amber (check the card),
-// >=5% red (rate card is stale / mispriced).
 //
-// Since the provider-cost cutover this is NOT a money-accuracy alarm: for a
-// provider-priced span the booked total IS the provider's number regardless of
-// how far the card has drifted. What drift still governs is the per-token-type
-// SLICE (the card decides how a span total is divided, never how big it is) and
-// the forecasting/validation uses of the card. Amber/red therefore means "the
-// card needs a rate line", not "the bill is wrong".
 const driftScopedOut = computed(() => costingData.value?.costDriftScopedOut ?? null)
 const driftBadge = computed(() => {
   if (driftScopedOut.value) return { kind: 'neutral' as const, label: 'scoped out' }
@@ -417,43 +300,15 @@ const driftBadge = computed(() => {
   return { kind: 'rag-red' as const, label: 'stale rates' }
 })
 
-// Costing-rung RAG. Deliberately NOT a proportional gauge: the design's bar is
-// that a healthy fleet is ENTIRELY provider-priced, so ONE rate-card-priced span
-// is already an anomaly and goes straight to red. Grading it (amber under 5%,
-// say) would teach operators that a bit of fallback is normal, which is exactly
-// the silent mispricing this whole change exists to stop — a new model priced at
-// the wrong model's rates looks like a small percentage right up until it isn't.
 const costingBadge = computed(() => {
-  // The alert this card carries cannot be allowed to read as a clean fleet when
-  // the query behind it failed — that is the same false-green the rung counter
-  // exists to prevent, one layer up.
   if (rungsUnavailable.value) return { kind: 'rag-amber' as const, label: 'unavailable' }
   const c = costingData.value?.costingRungs
   if (!c || c.spans === 0) return { kind: 'neutral' as const, label: 'no spans' }
-  // Guard on ladderSpans (provider + rateCard), NOT spans (which also counts
-  // `other`, i.e. backfill/telemetry-only). A window holding ONLY backfill spans
-  // has nothing on the costing ladder to judge, and going green there would
-  // claim a clean bill of health from no evidence — the failure this card exists
-  // to prevent, inverted.
   if (c.ladderSpans === 0) return { kind: 'neutral' as const, label: 'no priced spans' }
   if (c.rateCard > 0) return { kind: 'rag-red' as const, label: 'rate-card fallback' }
   return { kind: 'rag-green' as const, label: 'provider-priced' }
 })
 
-/* --- Card: database performance (GET /api/v1/admin/diagnostics/db-performance)
- *
- * LAUNCHABLE, not on page load. This probe reads six statistics views and this
- * page is already the slowest in the product; running it on every navigation
- * would charge every operator for a question almost none of them are asking.
- * `immediate: false` + a button is the whole design decision — the panel still
- * renders exactly one of idle / skeleton / error / data per
- * docs/design/admin-nav-responsiveness.md D2, with `dbPerfHasRun` separating
- * "not asked yet" from "asked, nothing back yet" (under immediate:false the two
- * are otherwise the same `data == null`).
- *
- * Platform-admin only, like the network and RLS cards; a region admin gets a
- * calm scoped-out note rather than an empty panel.
- */
 interface DbPerfStatementRow {
   query: string
   truncated: boolean
@@ -497,8 +352,6 @@ const {
   default: () => null,
   immediate: false,
 })
-// "Not asked yet" vs "asked, still waiting" — under immediate:false both are
-// `data == null`, and only one of them should draw a skeleton.
 const dbPerfHasRun = ref(false)
 function launchDbPerf() {
   dbPerfHasRun.value = true
@@ -511,9 +364,8 @@ const dbPerfUnusedUnavailable = computed(() => unavailable(dbPerfData.value?.rea
 const dbPerfSizesUnavailable = computed(() => unavailable(dbPerfData.value?.reads?.sizes))
 const dbPerfSettingsUnavailable = computed(() => unavailable(dbPerfData.value?.reads?.settings))
 
-/** Binary units, because that is what Postgres counts in. */
 function fmtBytes(n: number): string {
-  if (!Number.isFinite(n)) return '—'
+  if (!Number.isFinite(n)) return ''
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
   let v = n
   let i = 0
@@ -525,40 +377,29 @@ function fmtBytes(n: number): string {
 }
 function fmtMs(n: number): string {
   return n >= 1000
-    ? `${(n / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })}s`
-    : `${n.toLocaleString(undefined, { maximumFractionDigits: 1 })}ms`
+    ? `${(n / 1000).toLocaleString('en-US', { maximumFractionDigits: 1 })}s`
+    : `${n.toLocaleString('en-US', { maximumFractionDigits: 1 })}ms`
 }
 function fmtRatio(r: number | null): string {
-  return r == null ? '—' : `${(r * 100).toFixed(1)}%`
+  return r == null ? '' : `${(r * 100).toFixed(1)}%`
 }
-/*
- * The finding this section exists to surface: a BIG table walked sequentially
- * while its indexes go unused. Tiny lookup tables legitimately seq-scan (the
- * planner prefers it under a page or two), so a row is only flagged past a
- * live-tuple floor — otherwise every reference table would read as a problem
- * and the section would train the operator to ignore it.
- */
 const SEQ_SCAN_TUPLE_FLOOR = 10000
 function seqScanPressure(r: { seqTupRead: number; idxScan: number; liveTuples: number }): boolean {
   return r.liveTuples >= SEQ_SCAN_TUPLE_FLOOR && r.seqTupRead > 0 && r.seqTupRead > r.idxScan
 }
 
-// --- Card A: Private Link / DNS validation -------------------------------
-// Defensive: this fetch is independent of the main diagnostics fetch, so a
-// failure here cannot blank the rest of the page (its own error ref is shown).
 const {
   data: netData,
   refresh: refreshNet,
-  pending: netPending,
+  pending: netLoading,
   error: netError,
 } = useLazyFetch<NetCheckReport | null>('/api/v1/admin/diagnostics/network', {
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
+const netPending = useBusyAfterMount(netLoading)
 
-// Surface failures first: anything that is not clean (ok / public-ok / not-wired /
-// dns-only — the verdicts verdictBadge renders green or neutral) floats up.
 const netRecords = computed(() => {
   const recs = netData.value?.records ?? []
   const clean = (v: string) => (v === 'ok' || v === 'public-ok' || v === 'not-wired' || v === 'dns-only' ? 1 : 0)
@@ -568,11 +409,7 @@ const netRecords = computed(() => {
 function verdictBadge(
   v: NetCheckReport['records'][number]['verdict'],
 ): { kind: 'rag-green' | 'rag-red' | 'neutral'; label: string } {
-  // Neutral state for deliberately-unwired services (server/azure/network-check.ts).
   if (v === 'not-wired') return { kind: 'neutral', label: 'not mapped / not implemented' }
-  // Resolved private, deliberately not dialled: an AMPLS member we never call.
-  // Green because the DNS answer is the good one, labelled so nobody reads it
-  // as a reachability result we did not measure.
   if (v === 'dns-only') return { kind: 'rag-green', label: 'dns ok · not dialled' }
   return v === 'ok' || v === 'public-ok'
     ? { kind: 'rag-green', label: v }
@@ -584,7 +421,7 @@ function privBadge(isPrivate: boolean | undefined): { kind: 'rag-green' | 'rag-r
 }
 
 function reachText(r: NetCheckReport['records'][number]): string {
-  if (r.reachable === null) return '—'
+  if (r.reachable === null) return ''
   if (r.reachable) return `✓ ${r.tcpLatencyMs ?? '?'}ms`
   return '✗'
 }
@@ -604,30 +441,19 @@ async function copyItReport() {
   }
 }
 
-// --- Card B: OTel telemetry (Log Analytics) ------------------------------
-// Platform-admin only; a region admin gets a 403 which lands in otelError and
-// is rendered as a status message rather than throwing.
 const {
   data: otelData,
   refresh: refreshOtel,
-  pending: otelPending,
+  pending: otelLoading,
   error: otelError,
 } = useLazyFetch<OtelDiag | null>('/api/v1/admin/diagnostics/otel-logs', {
   query: { hours: 6 },
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
+const otelPending = useBusyAfterMount(otelLoading)
 
-// --- RLS enforcement posture --------------------------------------------
-// The MEASUREMENT that replaces an assumption. Enabling RLS enforcement
-// (docs/design/rls-enforcement.md) needs a non-owner database role, and the plan
-// for creating it rests on Azure's documentation saying the migration runner's
-// admin login can. Nobody can reach the dev database from outside the VNet, so
-// this card is the only place that claim can be checked. Platform-admin only; a
-// 403 renders as a calm scoped-out note, like the two cards above.
-// Shape mirrors scripts/preflight-rls.ts::RlsPostureReport (the page's own
-// convention — see NetCheckReport above).
 interface RlsPostureResp {
   measuredAt: string
   capability: {
@@ -685,32 +511,25 @@ interface RlsPostureResp {
 const {
   data: rlsData,
   refresh: refreshRls,
-  pending: rlsPending,
+  pending: rlsLoading,
   error: rlsError,
 } = useLazyFetch<RlsPostureResp | null>('/api/v1/admin/diagnostics/rls-posture', {
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
+const rlsPending = useBusyAfterMount(rlsLoading)
 
-/*
- * Reading order, top-down: the BOOTSTRAP tables first (they are step 0 of the
- * runbook — they must be DISABLED before the app switches role, or every device
- * fails to authenticate), then anything whose policies are not executing, then
- * the rest alphabetically.
- */
 const rlsTables = computed(() => {
   const rows = rlsData.value?.tables ?? []
   return [...rows].sort(
     (a, b) =>
       Number(b.bootstrap) - Number(a.bootstrap) ||
       Number(a.policiesApply) - Number(b.policiesApply) ||
-      a.table.localeCompare(b.table),
+      a.table.localeCompare(b.table, 'en'),
   )
 })
 
-// "0 of 23 enforced" is the state the design doc opens with, so it is amber
-// (known, expected, not yet done) rather than red (something broke).
 const rlsEnforcementBadge = computed<{ kind: 'rag-green' | 'rag-amber' | 'neutral'; label: string }>(
   () => {
     const s = rlsData.value?.summary
@@ -723,10 +542,6 @@ const rlsEnforcementBadge = computed<{ kind: 'rag-green' | 'rag-amber' | 'neutra
   },
 )
 
-// --- Card C: attribution gaps (devices emitting but not attributing) ------
-// The operator surface for the silent-attribution outage class. Calls the SAME
-// predicate the attribution-gap worker alerts on, so this list and the alert can
-// never disagree — an operator uses this to judge whether an alert is real.
 interface AttributionGapInstance {
   instanceId: string
   email: string | null
@@ -743,26 +558,20 @@ interface AttributionGapsResp {
 const {
   data: gapsData,
   refresh: refreshGaps,
-  pending: gapsPending,
+  pending: gapsLoading,
   error: gapsError,
 } = useLazyFetch<AttributionGapsResp | null>('/api/v1/admin/diagnostics/attribution-gaps', {
   server: false,
   default: () => null,
-  immediate: isAdmin.value,
+  immediate: false,
 })
+const gapsPending = useBusyAfterMount(gapsLoading)
 
 function gapDays(hours: number): string {
   const d = hours / 24
   return d >= 1 ? `${d.toFixed(1)}d` : `${hours.toFixed(1)}h`
 }
 
-// --- Card: §A/§B decomposition (the Workstream A gate) --------------------
-// The gate has two halves. CORRECTNESS (does the delta decompose to a zero
-// residual?) is settled by integration tests against synthesised data. MAGNITUDE
-// (do non-Code surfaces actually dominate?) is a question about production
-// numbers, and since nobody can run SQL against Dev the only way to answer it is
-// to render it here. The endpoint computes the verdict rather than leaving an
-// operator to eyeball a table of signed numbers and guess.
 interface UnhomedCauseRow {
   cause: UnhomedCause
   usd: string
@@ -794,7 +603,6 @@ interface UnhomedMonthRow {
   unhomedUsd: string | null
   chargeableUsd: string | null
   sharePct: number | null
-  /** null = this month's snapshot read failed. Renders "Unknown", never inferred. */
   recorded: boolean | null
   selected: boolean
   partial: boolean
@@ -802,8 +610,6 @@ interface UnhomedMonthRow {
 interface UnhomedProbe {
   unhomedUsd: string
   chargeableUsd: string
-  /** Chargeable SOURCE ROWS in the window — what "empty month" is decided on. Both
-   *  money figures are signed sums and cancel; a row count cannot. */
   sourceRows: number
   causes: UnhomedCauseRow[]
   residualUsd: string
@@ -837,8 +643,6 @@ interface AbDecompositionResp {
   }
   verdict: 'residual-non-zero' | 'no-delta' | 'non-code-dominates' | 'non-code-does-not-dominate'
   nonCodeShareOfExplained: number | null
-  // The cause split behind the unhomed figure. null = the sub-probe failed and
-  // the section must say "No reading" rather than render a plausible zero.
   unhomed: UnhomedProbe | null
   unhomedError: string | null
   unhomedWorklistCap: number
@@ -849,9 +653,6 @@ interface AbDecompositionResp {
   }
 }
 
-/** Default to LAST month: the current month is always partial, and a partial
- *  month reads as a spurious gap because §B lands on a monthly billing cadence
- *  while §A accrues continuously. */
 function lastMonthParam(): string {
   const d = new Date()
   d.setUTCDate(1)
@@ -864,32 +665,19 @@ const {
   data: abData,
   error: abError,
   refresh: refreshAb,
-  pending: abPending,
+  pending: abLoading,
 } = useLazyFetch<AbDecompositionResp | null>('/api/v1/admin/diagnostics/ab-decomposition', {
   query: { from: abMonth },
   server: false,
   default: () => null,
-  immediate: canSeeEstateFinance.value,
+  immediate: false,
 })
+const abPending = useBusyAfterMount(abLoading)
 
-/*
- * A zero non-Code term and a small-but-present one produce the SAME
- * 'non-code-does-not-dominate' verdict and the same 0%, but they mean opposite
- * things: the first is a null result (the gate's question has nothing to bite
- * on), the second is evidence against the design. The verdict cannot carry the
- * distinction because it is a share, so the card reads the term itself.
- */
 const abNonCodeIsZero = computed(
   () => Number(abData.value?.terms?.nonCodeSurfaces ?? 0) === 0,
 )
 
-/*
- * Keyed by the term UNION, not by `string`. The module goes to some trouble to
- * make the term list undriftable (adding a term is a compile error in every
- * consumer); typing these as Record<string, string> left the one surface an
- * operator actually reads as the exception, where an eleventh term would have
- * rendered its raw key and a blank hint.
- */
 const AB_TERM_LABELS: Record<AbDecompositionTermName, string> = {
   nonCodeSurfaces: 'Non-Code Claude surfaces',
   licenceLanes: 'Copilot licence lanes',
@@ -924,25 +712,16 @@ const AB_TERM_HINTS: Record<AbDecompositionTermName, string> = {
 }
 
 function abUsd(v: string | undefined): string {
-  if (v === undefined) return '—'
+  if (v === undefined) return ''
   const n = Number(v)
   const sign = n < 0 ? '−' : ''
-  return `${sign}$${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  return `${sign}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-/*
- * --- The unhomed cause split -------------------------------------------------
- * Same voice as AB_TERM_HINTS above: every line says what the number IS and what
- * it MEANS. A labelled table of four dollar amounts would be a regression
- * against the surface it extends.
- */
 const UNHOMED_LABELS: Record<UnhomedCause, string> = {
   'no-region': 'Teammate has no region',
   'region-no-unit': 'Teammate is in a region but not in a unit',
   'no-cost-owning-ancestor': 'Unit has no Business Unit above it',
-  // NAMED FOR WHAT IT MEASURES. The bucket reads the Copilot pooled bill and its
-  // overage allocation and nothing else; calling it "pooled provider" promised a
-  // generality the query has never had (see shared/usage/unhomed-causes.ts).
   'pooled-copilot': 'Pooled Copilot spend with no Business Unit',
 }
 const UNHOMED_HINTS: Record<UnhomedCause, string> = {
@@ -955,22 +734,12 @@ const UNHOMED_HINTS: Record<UnhomedCause, string> = {
   'pooled-copilot':
     'COPILOT invoice lines billed to the enterprise as a pool rather than to a person, whose provider organisation is not homed to a Business Unit. This is not a placement failure and placing people will not move it — the organisation is what needs homing. Copilot is the only pooled provider this bucket covers: another one would not appear here, it would land in the residual and suppress this whole breakdown.',
 }
-/*
- * ROLE NAMES COME FROM THE SHARED PERSONA LIST, never re-typed here. The scope
- * vocabulary was lifted to shared/auth/report-visibility.ts precisely so this
- * card and the policy pane cannot drift — and then the OWNER labels three lines
- * below were typed as free text ("Region admin", "Global finance"), which is a
- * second vocabulary for the same roles on the same card. Rename a persona there
- * and this panel follows.
- */
 const PERSONA_LABEL = Object.fromEntries(
   REPORT_VISIBILITY_PERSONAS.map((p) => [p.key, p.label]),
 ) as Record<(typeof REPORT_VISIBILITY_PERSONAS)[number]['key'], string>
 
-/** The one admin role owns every fix here, and is the one reading this page. */
 const ORG_WIDE_LABEL = PERSONA_LABEL['platform-admin']
 
-/* Each cause names its ACTION and its OWNER. */
 const UNHOMED_ACTIONS: Record<UnhomedCause, { action: string; owner: string }> = {
   'no-region': {
     action:
@@ -983,7 +752,7 @@ const UNHOMED_ACTIONS: Record<UnhomedCause, { action: string; owner: string }> =
   },
   'no-cost-owning-ancestor': {
     action:
-      'Mark a unit in that ancestry as a Business Unit, or un-retire the unit that carried it. (Setting a unit’s directory cost-centre code has no admin surface today — see the counters below.)',
+      'Mark a unit in that ancestry as a Business Unit, or un-retire the unit that carried it. (A unit’s directory code, the value people carry in the directory’s costCenter field, has no admin surface today — see the counters below.)',
     owner: ORG_WIDE_LABEL,
   },
   'pooled-copilot': {
@@ -1002,10 +771,9 @@ const UNHOMED_SECONDARY_NOUNS: Record<'teammates' | 'regions', [string, string]>
 }
 
 function plural(n: number, nouns: [string, string]): string {
-  return `${n.toLocaleString()} ${n === 1 ? nouns[0] : nouns[1]}`
+  return `${n.toLocaleString('en-US')} ${n === 1 ? nouns[0] : nouns[1]}`
 }
 
-/** "$X, N people across R regions" — never a row count (PB-5). */
 function unhomedCounts(c: UnhomedCauseRow): string {
   const primary = plural(c.count, UNHOMED_COUNT_NOUNS[c.countKind])
   if (c.secondaryKind === null || c.secondaryCount === null) return primary
@@ -1014,63 +782,25 @@ function unhomedCounts(c: UnhomedCauseRow): string {
 
 const unhomedProbe = computed(() => abData.value?.unhomed ?? null)
 
-/*
- * The one thing that makes the other five numbers trustworthy. A split that does
- * not add back to the figure it decomposes is worse than no split: it invites an
- * operator to size a remediation against a bucket that is quietly missing money.
- */
 const unhomedReconciles = computed(() => unhomedProbe.value?.reconciles === true)
 
-/*
- * A month with NOTHING TO SPLIT — "$0.00 unhomed (0%)" would be a lie.
- *
- * DECIDED ON SOURCE ROWS, NEVER ON THE SUMS. Both money figures are signed: a
- * credit note nets chargeable to $0.00 over homed money, and two unhomed rows of
- * opposite sign net BOTH figures to $0.00 with the split behind them full of
- * people. Requiring both sums to be zero caught only the first of those and still
- * printed "nothing to home" over the second — the exact money this panel exists
- * to show. A row count cannot cancel: 0 rows is the only thing that means empty.
- */
 const unhomedNothingToSplit = computed(
   () => unhomedProbe.value != null && unhomedProbe.value.sourceRows === 0,
 )
 
-/*
- * Only the lists with something in them. An empty bucket has nothing to drill
- * into, and rendering its heading anyway would read as "we looked and found
- * nothing to fix" beside a bucket that is simply $0.00 — the cause table above
- * already says that, in words.
- */
 const unhomedVisibleWorklists = computed<UnhomedWorklist[]>(() =>
   (unhomedProbe.value?.worklists ?? []).filter((w) => w.rows.length > 0),
 )
 
 function unhomedMonthLabel(month: string): string {
   const [y, m] = month.split('-').map(Number) as [number, number]
-  return new Date(Date.UTC(y, m - 1, 1)).toLocaleString(undefined, {
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-GB', {
     month: 'long',
     year: 'numeric',
     timeZone: 'UTC',
   })
 }
 
-/*
- * RECORDING A MONTH FREEZES NOTHING — narrower again than this used to say, and
- * the narrowing has gone all the way to zero.
- *
- * It once claimed a close froze everything; it was corrected to "only the
- * governance VERDICTS, not homing"; and now a snapshot records what a month read
- * and locks nothing at all. Verdicts recompute on any month, the provider's bill
- * always lands, and placing someone today still moves a recorded month's figure.
- * What a snapshot buys is that the month can SAY it moved.
- */
-/*
- * RECORDED / NOT RECORDED / UNKNOWN. This used to be Open / Closed, where
- * "Closed" meant the month's verdicts were FROZEN and a correction needed an
- * audited reopen or restate. Nothing freezes any more: closing records what a
- * month read, and a month that subsequently moves reports the difference. So
- * the word had to change with the thing.
- */
 const snapshotConsequence: Record<'recorded' | 'not-recorded' | 'unknown', string> = {
   recorded:
     'Recorded — a snapshot of this month exists. It is not frozen: remediation you do today still moves this figure, and the month will report the difference against what was recorded.',
@@ -1080,7 +810,6 @@ const snapshotConsequence: Record<'recorded' | 'not-recorded' | 'unknown', strin
     'Unknown — the snapshot read for this month failed. This is not “not recorded”: whether a record exists is unanswered.',
 }
 
-/** A failed read is its own state, never silently "not recorded". */
 function snapshotKey(recorded: boolean | null): 'recorded' | 'not-recorded' | 'unknown' {
   return recorded === null ? 'unknown' : recorded ? 'recorded' : 'not-recorded'
 }
@@ -1091,10 +820,6 @@ const SNAPSHOT_WORD: Record<'recorded' | 'not-recorded' | 'unknown', string> = {
 }
 
 
-// "This device is N days behind" leaves the operator with one question and no
-// way to ask it: is the telemetry in ingest at all? IN-but-unattributed is ours
-// (the joiner); ABSENT is the client's. The workspace is NSP-locked to the app's
-// managed identity, so this can only be asked from inside the product.
 interface InstanceTelemetryResp {
   instanceId: string
   windowHours: number
@@ -1103,14 +828,9 @@ interface InstanceTelemetryResp {
     teammateEmail: string | null
     lastBearerAt: string | null
     endedAt: string | null
-    // CLIENT-ASSERTED (mig 0092) — a diagnostic hint, never a basis for a
-    // decision. null = this device has never reported, i.e. it is running a
-    // build older than the one that reports.
     clientPluginVersion: string | null
     clientCliVersion: string | null
     clientVersionAt: string | null
-    // Same trust model (mig 0150): `<os>-<arch>`, launch surface, and the mode
-    // of the latest setup redeem (full | emit-only).
     clientPlatform: string | null
     clientSurface: string | null
     setupMode: string | null
@@ -1130,9 +850,6 @@ const diagnosis = ref<Record<string, InstanceTelemetryResp | { failed: string }>
 async function diagnoseInstance(instanceId: string, gapHours: number) {
   diagnosing.value = instanceId
   try {
-    // Window = the gap plus a day of headroom, so the probe covers the period the
-    // detector is complaining about rather than a fixed guess that could miss it
-    // entirely. Bounded to the 90-day retention ceiling the API enforces.
     const hours = Math.min(Math.max(Math.ceil(gapHours) + 24, 1), 24 * 90)
     diagnosis.value = {
       ...diagnosis.value,
@@ -1141,8 +858,6 @@ async function diagnoseInstance(instanceId: string, gapHours: number) {
       }),
     }
   } catch (err) {
-    // Show the failure rather than leaving the row silent — an unrun probe must
-    // never look like a conclusive answer.
     diagnosis.value = {
       ...diagnosis.value,
       [instanceId]: { failed: err instanceof Error ? err.message : String(err) },
@@ -1157,8 +872,6 @@ function telemetryVerdictBadge(verdict: string): { kind: 'rag-green' | 'rag-ambe
     case 'absent-from-ingest':
       return { kind: 'rag-red', label: 'Client side' }
     case 'ingested-without-usage':
-      // Also the client: exporting, but not usage events. A re-read cannot help,
-      // so it must NOT read as the joiner's amber.
       return { kind: 'rag-red', label: 'Client side (no usage events)' }
     case 'ingested-not-attributed':
       return { kind: 'rag-amber', label: 'Our side (telemetry join)' }
@@ -1167,17 +880,10 @@ function telemetryVerdictBadge(verdict: string): { kind: 'rag-green' | 'rag-ambe
     case 'attributed-beyond-ingest-window':
       return { kind: 'neutral', label: 'Window too wide' }
     default:
-      // Including 'unanswerable' — an unread probe is NOT a green light and must
-      // never be styled as one.
       return { kind: 'neutral', label: 'Unanswerable' }
   }
 }
 
-// --- Card C(b): the widened-read recovery lever ---------------------------
-// The reader accepts a lookback up to 90 days but nothing an admin could touch
-// ever passed it, so a backlog older than a week was unrecoverable from the
-// product. Enqueue-only: a 90-day read cannot be served inside the ~120s worker
-// gateway, so the telemetry-recovery worker drains it in resumable slices.
 interface RecoveryRequestRow {
   id: string
   status: string
@@ -1198,44 +904,42 @@ interface RecoveryRequestRow {
 const {
   data: recoveryData,
   refresh: refreshRecovery,
-  pending: recoveryPending,
+  pending: recoveryLoading,
 } = useLazyFetch<{ requests: RecoveryRequestRow[]; inFlight: boolean } | null>(
   '/api/v1/admin/diagnostics/telemetry-recovery',
-  { server: false, default: () => null, immediate: isAdmin.value },
+  { server: false, default: () => null, immediate: false },
 )
+const recoveryPending = useBusyAfterMount(recoveryLoading)
 
-/*
- * The page-level Refresh re-issues every read this page declares (the
- * estate-finance decomposition only where the caller can see it — refreshing
- * a read whose card is hidden would just be a deterministic 403).
- */
-function refreshAll() {
-  return Promise.all([
-    refresh(),
-    refreshProbes(),
-    refreshCosting(),
-    refreshNet(),
-    refreshOtel(),
-    refreshRls(),
-    refreshGaps(),
-    refreshRecovery(),
-    ...(canSeeEstateFinance.value ? [refreshAb()] : []),
-  ])
+const loadedAreas = new Set<string>()
+function loadOnce(key: string, load: () => unknown) {
+  if (!isAdmin.value || loadedAreas.has(key)) return
+  loadedAreas.add(key)
+  void load()
+}
+const loadCosting = () => loadOnce('costing', refreshCosting)
+const loadProbes = () => loadOnce('probes', refreshProbes)
+const loadNetwork = () => loadOnce('network', refreshNet)
+const loadOtel = () => loadOnce('otel', refreshOtel)
+const loadRls = () => loadOnce('rls', refreshRls)
+const loadGaps = () => loadOnce('gaps', () => Promise.all([refreshGaps(), refreshRecovery()]))
+const loadAb = () => {
+  if (canSeeEstateFinance.value) loadOnce('ab', refreshAb)
 }
 
-/*
- * Enqueueing is platform-admin-only (it is not region-bounded and it spends Log
- * Analytics query budget); the Diagnose probe above is open to the wider admin
- * tier. Gate the control rather than letting a region admin press a button that
- * can only 403 — an operator mid-incident should not have to discover their own
- * permissions from an error.
- */
+function refreshAll() {
+  const jobs: Promise<unknown>[] = [refresh()]
+  if (loadedAreas.has('probes')) jobs.push(refreshProbes())
+  if (loadedAreas.has('costing')) jobs.push(refreshCosting())
+  if (loadedAreas.has('network')) jobs.push(refreshNet())
+  if (loadedAreas.has('otel')) jobs.push(refreshOtel())
+  if (loadedAreas.has('rls')) jobs.push(refreshRls())
+  if (loadedAreas.has('gaps')) jobs.push(refreshGaps(), refreshRecovery())
+  if (loadedAreas.has('ab')) jobs.push(refreshAb())
+  return Promise.all(jobs)
+}
+
 const canRecover = computed(() => {
-  // MUST match the POST endpoint's requireRole exactly (platform-admin only).
-  // This previously also allowed platform-admin, which the endpoint rejects — so
-  // the button rendered and deterministically 403'd, the precise thing the note
-  // above says not to do. If platform-admin should be able to enqueue a
-  // recovery, widen the ENDPOINT deliberately and change both together.
   return session.value?.role === 'platform-admin'
 })
 
@@ -1259,8 +963,6 @@ async function requestRecovery() {
       '/api/v1/admin/diagnostics/telemetry-recovery',
       { method: 'POST', body: { instanceIds, lookbackDays: recoveryLookbackDays.value, reason } },
     )
-    // Deliberately does NOT say "recovered". Acceptance is not completion — that
-    // conflation is the bug class this whole panel exists to remove.
     recoveryMessage.value = `Queued ${res.instanceCount} device(s). ${res.note}`
     await refreshRecovery()
   } catch (err) {
@@ -1270,17 +972,6 @@ async function requestRecovery() {
   }
 }
 
-/* --- Card D: Provider wire shape ------------------------------------------
- * What do the providers actually send? Every claim we had came from our own Zod
- * schemas, and two of the three are permissive enough to parse identically
- * whether a field arrives, arrives null, or never arrives — so they are not
- * evidence. This card reports the SHAPE of real payloads: paths, types, and how
- * often each key is present. It never renders a response body.
- *
- * NOT fetched on mount. The live mode issues real provider calls, so it is
- * button-triggered; the free stored scan is the default so a mis-click cannot
- * spend provider budget.
- */
 interface WirePathStat {
   path: string
   types: string[]
@@ -1355,11 +1046,6 @@ interface WireShapeResp {
   stored: WireSurface[]
 }
 
-/*
- * MUST match the POST endpoint's requireRole exactly (platform-admin only). A
- * button that renders for a role the endpoint rejects can only 403 — the same
- * mismatch the recovery control's comment above records.
- */
 const canProbeWireShape = computed(() => session.value?.role === 'platform-admin')
 
 const wireData = ref<WireShapeResp | null>(null)
@@ -1384,14 +1070,11 @@ async function runWireShape(mode: 'stored' | 'both') {
   }
 }
 
-// Live surfaces first, then the stored scan of the same surfaces — the delta
-// between the two is the point, so they read best adjacent.
 const wireSurfaces = computed<WireSurface[]>(() => [
   ...(wireData.value?.live ?? []),
   ...(wireData.value?.stored ?? []),
 ])
 
-/** Total undeclared paths across every surface — the headline number. */
 const wireUndeclaredTotal = computed(() =>
   wireSurfaces.value.reduce((n, s) => n + (s.undeclared?.paths.length ?? 0), 0),
 )
@@ -1402,14 +1085,8 @@ function wireStatusBadge(s: WireSurface): { kind: 'neutral' | 'rag-green' | 'rag
   return { kind: 'rag-green', label: 'ok' }
 }
 
-/*
- * The badge names WHAT the payload was compared against, and that is a property
- * of the baseline, not a constant: a 'schema-derived' baseline records what our
- * Zod assumes, a 'live-capture' one records what a previous run observed.
- * Hardcoding "schema" would mislabel every comparison against a capture.
- */
 function wireDriftBadge(d?: WireDrift): { kind: 'neutral' | 'rag-green' | 'rag-amber' | 'rag-red'; label: string } {
-  if (!d) return { kind: 'neutral', label: '—' }
+  if (!d) return { kind: 'neutral', label: 'None' }
   const ref = d.baseline?.provenance === 'live-capture' ? 'last capture' : 'schema'
   if (d.status === 'drift') return { kind: 'rag-red', label: `differs from ${ref}` }
   if (d.status === 'match') return { kind: 'rag-green', label: `matches ${ref}` }
@@ -1418,9 +1095,8 @@ function wireDriftBadge(d?: WireDrift): { kind: 'neutral' | 'rag-green' | 'rag-a
   return { kind: 'neutral', label: 'no baseline' }
 }
 
-/** Presence as a percentage, or an em dash when the denominator is zero. */
 function wirePct(present: number, total: number): string {
-  if (total === 0) return '—'
+  if (total === 0) return ''
   return `${Math.round((present / total) * 100)}%`
 }
 
@@ -1435,11 +1111,6 @@ function toggleWireSurface(key: string) {
   wireExpanded.value[key] = !wireExpanded.value[key]
 }
 
-/*
- * Copy the whole report as JSON. This is how a baseline gets refreshed: paste a
- * surface's `summary` into server/diagnostics/baselines/<id>.json, convert the
- * counts to rates and set provenance to 'live-capture'.
- */
 async function copyWireReport() {
   if (!wireData.value) return
   try {
@@ -1453,9 +1124,6 @@ async function copyWireReport() {
   }
 }
 
-// --- Worker enable/disable (mig 0090) -------------------------------------
-// Activation used to be infra-only: stopping a misbehaving scheduled worker meant
-// editing bicep and redeploying. This makes it a runtime, audited admin decision.
 const expandedQueries = ref<Record<string, boolean>>({})
 function toggleQuery(label: string) {
   expandedQueries.value[label] = !expandedQueries.value[label]
@@ -1468,6 +1136,54 @@ function pretty(obj: unknown): string {
     return String(obj)
   }
 }
+const badgeStatus = (kind: string): AreaStatus =>
+  kind === 'rag-green' ? 'ok' : kind === 'rag-red' || kind === 'rag-amber' ? 'problem' : 'unknown'
+
+const pipelineArea = computed(() => ({
+  status: badgeStatus(pipelineBadge.value.kind),
+  summary: pipelineUnavailable.value
+    ? 'could not be read'
+    : `last usage seen ${fmtAge(data.value?.pipeline?.usageAgeMinutes ?? null)}`,
+}))
+const workArea = computed(() => workRollup(data.value?.workers, !!workersUnavailable.value))
+const lastSyncArea = computed(() => {
+  const unavailableWhy = unavailable(data.value?.reads?.directoryRead)
+  if (unavailableWhy) return { status: 'problem' as AreaStatus, summary: 'could not be read' }
+  const d = data.value?.directoryRead
+  if (!d) return { status: 'unknown' as AreaStatus, summary: 'the company directory has not been read yet' }
+  return directoryReadWords(d.readAt, d.now, fmtTimeAgo)
+})
+const databaseArea = computed(() => ({
+  status: badgeStatus(pgBadge.value.kind),
+  summary: data.value?.postgres.reachable ? `database answers in ${data.value.postgres.latencyMs} ms` : 'database is not answering',
+}))
+const costingArea = computed(() => {
+  if (!costingData.value) return { status: 'unknown' as AreaStatus, summary: 'checked when opened' }
+  const s = [badgeStatus(costingBadge.value.kind), badgeStatus(driftBadge.value.kind)]
+  return s.includes('problem')
+    ? { status: 'problem' as AreaStatus, summary: 'needs a look' }
+    : { status: 'ok' as AreaStatus, summary: 'prices come from the provider' }
+})
+const probesArea = computed(() => {
+  if (!probesData.value) return { status: 'unknown' as AreaStatus, summary: 'checked when opened' }
+  const st = badgeStatus(servicesBadge.value.kind)
+  return { status: st, summary: st === 'ok' ? 'every service answers' : 'a service is not answering' }
+})
+const lineStatuses = computed<AreaStatus[]>(() => [
+  pipelineArea.value.status, lastSyncArea.value.status, workArea.value.status, 'unknown', databaseArea.value.status,
+  costingArea.value.status, probesArea.value.status, 'unknown', ...(session.value?.role === 'platform-admin' ? ['unknown' as AreaStatus] : []),
+])
+const healthyLines = computed(() => lineStatuses.value.filter((x) => x === 'ok').length)
+const uncheckedLines = computed(() => lineStatuses.value.filter((x) => x === 'unknown').length)
+const okHeading = computed(() => (anyAreaProblem.value ? 'Other checks' : uncheckedLines.value > 0 ? 'Everything else' : 'Everything else is healthy'))
+const okSub = computed(() =>
+  uncheckedLines.value > 0
+    ? `${healthyLines.value} of ${lineStatuses.value.length} lines are healthy; ${uncheckedLines.value} run their check when you open them. Open a line for the detail.`
+    : 'One line per area. Open a line for the detail.',
+)
+const anyAreaProblem = computed(() =>
+  [pipelineArea.value.status, workArea.value.status, lastSyncArea.value.status, databaseArea.value.status, costingArea.value.status, probesArea.value.status].includes('problem'),
+)
 </script>
 
 <template>
@@ -1478,9 +1194,9 @@ function pretty(obj: unknown): string {
     data-admin-page="/admin/diagnostics"
   >
     <UiPageHead
-      eyebrow="Administration"
-      title="Diagnostics"
-      sub="Health probes, plus the audited operator actions that follow from them, such as telemetry recovery. Workers are turned on and off on Worker controls."
+      eyebrow="Operations"
+      title="Health"
+      sub="What needs attention first, then what is healthy, then the engineer checks. Workers are turned on and off on Worker controls."
     >
       <template #actions>
         <UiButton
@@ -1495,23 +1211,23 @@ function pretty(obj: unknown): string {
       </template>
     </UiPageHead>
 
+    <AlertsAlertList menu="admin-diagnostics" variant="health" />
+
     <UiFetchErrorBanner :error="error" label="the health snapshot" @retry="refresh" />
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-      <!-- The DB-only snapshot (GET /diagnostics). Skeleton while its data is
-           ABSENT, never a spinner over stale figures (D2). -->
-      <div v-if="!error && data == null" class="lg:col-span-2" data-testid="admin-diag-snapshot-skeleton">
-        <AdminPageSkeleton :rows="4" :toolbar="false" />
-      </div>
-      <template v-if="data">
-      <!-- Pipeline freshness (emit -> gather). The signal that flags a silent
-           emission outage: 'last usage seen' going stale while the joiner runs. -->
+    <div v-if="!error && data == null" data-testid="admin-diag-snapshot-skeleton">
+      <AdminPageSkeleton :rows="4" :toolbar="false" />
+    </div>
+    <section v-if="data" class="mb-8" data-testid="admin-health-ok">
+      <h2 class="text-[15px] font-bold text-carbon mb-1" data-testid="admin-health-ok-heading">{{ okHeading }}</h2>
+      <p class="text-[13px] text-carbon-3 mb-2" data-testid="admin-health-ok-sub">{{ okSub }}</p>
+      <UiCard>
+        <AdminHealthFold :title="'Usage from devices reaches reports'" :status="pipelineArea.status" :summary="pipelineArea.summary"  testid="admin-health-pipeline">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="harmony" class="lg:col-span-2" data-testid="admin-diag-pipeline">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Attribution pipeline</UiEyebrow>
           <UiBadge :kind="pipelineBadge.kind" data-testid="admin-diag-pipeline-badge">{{ pipelineBadge.label }}</UiBadge>
         </div>
-        <!-- The read failed. "never" in both figures would be an idle pipeline,
-             which is a completely different operational conclusion. -->
         <template v-if="pipelineUnavailable">
           <h2 class="text-lg font-bold text-carbon-2">Freshness could not be read</h2>
           <p class="mt-1 text-xs text-brand-hunger font-mono" data-testid="admin-diag-pipeline-unavailable">
@@ -1548,30 +1264,52 @@ function pretty(obj: unknown): string {
         </p>
         </template>
       </UiCard>
-
-      <!-- Worker execution health. The card the freshness panel CANNOT be:
-           a worker cron failing every run while ts_recorded still advances.
-           This is the card that would have shown the joiner red. -->
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Directory syncs'" :status="lastSyncArea.status" :summary="lastSyncArea.summary"  testid="admin-health-last-sync">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <UiCard accent="hunger" data-testid="admin-diag-last-sync">
+        <UiEyebrow>Last sync</UiEyebrow>
+        <h2 class="text-lg font-bold text-carbon mt-1 mb-3">Per-source recency</h2>
+        <div v-if="lastSyncUnavailable">
+          <p class="text-xs text-brand-hunger font-mono" data-testid="admin-diag-last-sync-unavailable">
+            {{ lastSyncUnavailable }}
+          </p>
+          <p class="text-xs text-carbon-3 mt-1">
+            The per-source recency query failed — not the same thing as a manual-mode
+            region with no sync rows.
+          </p>
+        </div>
+        <dl v-else-if="data.lastSync.length" class="space-y-2 text-sm">
+          <div v-for="s in data.lastSync" :key="s.source" class="flex items-center justify-between">
+            <dt class="text-carbon-2 font-mono">{{ s.source }}</dt>
+            <dd class="font-mono text-xs text-carbon">{{ fmtTs(s.ts) }}</dd>
+          </div>
+        </dl>
+        <p v-else class="text-sm text-carbon-3 italic">No sync rows yet. Manual-mode region.</p>
+      </UiCard>
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="workArea.title" :status="workArea.status" :summary="workArea.off ? `${workArea.off} switched off` : ''"  testid="admin-health-workers">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="harmony" class="lg:col-span-2" data-testid="admin-diag-workers">
         <div class="flex items-center justify-between mb-3">
-          <UiEyebrow>Worker execution health</UiEyebrow>
+          <UiEyebrow>Scheduled work</UiEyebrow>
           <UiBadge :kind="workersBadge.kind" data-testid="admin-diag-workers-badge">{{ workersBadge.label }}</UiBadge>
         </div>
         <p class="text-xs text-carbon-3 mb-3">
-          Outcome of each scheduled worker dispatch. A worker can be
-          <strong>failing every run</strong> while the pipeline above still
-          reads green — a partial run advances data recency. This is the signal
-          that catches a silently-failing cron.
+          The outcome of each scheduled job. A job can be
+          <strong>failing every run</strong> while the usage line above still
+          reads green, because a partial run advances data recency. This is the signal
+          that catches a silently failing schedule.
         </p>
-        <!-- An empty list is what a failed read returns too, and it draws as the
-             reassuring "no runs yet" below. Say which one this is. -->
         <div v-if="workersUnavailable">
-          <p class="text-sm font-bold text-carbon-2">Worker health could not be read</p>
+          <p class="text-sm font-bold text-carbon-2">Scheduled work could not be read</p>
           <p class="mt-1 text-xs text-brand-hunger font-mono" data-testid="admin-diag-workers-unavailable">
             {{ workersUnavailable }}
           </p>
           <p class="text-xs text-carbon-3 mt-1">
-            No conclusion can be drawn about the workers from this page right now — in
+            No conclusion can be drawn about the workers from this page right now. In
             particular, this is NOT "nothing has run".
           </p>
         </div>
@@ -1582,16 +1320,14 @@ function pretty(obj: unknown): string {
             class="py-2"
             :data-testid="`admin-diag-worker-${w.worker}`"
           >
-            <div class="flex items-center justify-between">
-            <div class="flex items-center gap-3 min-w-0">
+            <div class="flex items-start justify-between gap-3">
+            <div class="flex items-start gap-3 min-w-0">
               <UiBadge :kind="workerChip(w.rag).kind">{{ workerChip(w.rag).label }}</UiBadge>
-              <span class="font-mono text-sm text-carbon truncate">{{ w.worker }}</span>
-              <!-- The ledger and the platform can disagree: a run that OVERRUNS the
-                   dispatch budget finishes and records success here, while the cron
-                   trigger gives up waiting and the platform reports a FAILED
-                   execution and retries it. Without this chip that worker reads
-                   'ok' on this card and red in Azure, and only someone holding both
-                   views can tell. -->
+              <div class="min-w-0">
+                <span class="text-sm font-semibold text-carbon">{{ workerLabel(w.worker)?.title ?? w.worker }}</span>
+                <span class="ml-2 font-mono text-[11px] text-carbon-3" :data-testid="`admin-diag-worker-${w.worker}-code`">{{ w.worker }}</span>
+                <p v-if="workerLabel(w.worker)" class="text-xs text-carbon-3 max-w-3xl">{{ workerLabel(w.worker)!.summary }}</p>
+              </div>
               <UiBadge
                 v-if="w.dispatchBudget === 'over' || w.dispatchBudget === 'near'"
                 :kind="w.dispatchBudget === 'over' ? 'rag-red' : 'rag-amber'"
@@ -1600,7 +1336,7 @@ function pretty(obj: unknown): string {
                 {{ w.dispatchBudget === 'over' ? 'over dispatch budget' : 'near dispatch budget' }}
               </UiBadge>
             </div>
-            <div class="text-right">
+            <div class="text-right shrink-0">
               <div class="text-xs text-carbon-3">{{ fmtWorkerRun(w.durationMs, w.ageMinutes) }}</div>
               <div
                 v-if="w.consecutiveFailures > 0"
@@ -1618,11 +1354,9 @@ function pretty(obj: unknown): string {
             >
               {{ w.dispatchBudgetReason }}
             </p>
-            <!-- The stall evidence (ingest coverage · reader saw new · wrote ·
-                 selected). Only the reader records it, so only its row shows it. -->
             <p
               v-if="stallEvidence(w)"
-              class="mt-1 text-[11px] font-mono text-carbon-3"
+              class="mt-1 text-[11px] text-carbon-3"
               :data-testid="`admin-diag-worker-${w.worker}-evidence`"
             >
               {{ stallEvidence(w) }}
@@ -1634,9 +1368,6 @@ function pretty(obj: unknown): string {
         </p>
       </UiCard>
 
-      <!-- Turning a worker on/off is an ACTION and lives on its own Operations
-           page; this page observes. The link stays because the two questions are
-           adjacent: you disable a worker because its health here is bad. -->
       <p class="lg:col-span-2 text-xs text-carbon-3 -mt-1">
         To turn a worker off, go to
         <NuxtLink to="/admin/workers" class="text-brand-harmony underline" data-testid="link-worker-controls">
@@ -1644,11 +1375,83 @@ function pretty(obj: unknown): string {
         </NuxtLink>. A disabled worker keeps recording a
         <span class="font-mono">skipped</span> run above, so it never looks like a silent gap.
       </p>
-
-      </template>
-
-      <!-- 7-day costing aggregates (GET /diagnostics/costing): its own read, its
-           own skeleton, so the snapshot above never waits on a fact-table scan. -->
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Alert emails'" :status="'unknown'" :lazy="true"  testid="admin-health-mail">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<AdminMailStatusLine part="status" class="lg:col-span-2" />
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Database and queues'" :status="databaseArea.status" :summary="databaseArea.summary"  testid="admin-health-database">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <UiCard accent="harmony" data-testid="admin-diag-postgres">
+        <div class="flex items-center justify-between mb-3">
+          <UiEyebrow>Postgres</UiEyebrow>
+          <UiBadge :kind="pgBadge.kind">{{ pgBadge.label }}</UiBadge>
+        </div>
+        <h2 class="text-lg font-bold text-carbon">{{ data.postgres.latencyMs }}ms</h2>
+        <p class="text-xs text-carbon-3 mt-1">SELECT 1 round-trip via withRequestRls.</p>
+        <dl class="mt-4 space-y-2 text-sm">
+          <div class="flex items-center justify-between">
+            <dt class="text-carbon-2">Active migration</dt>
+            <dd class="font-mono text-[11px] text-carbon break-all max-w-[60%] text-right">
+              {{ data.postgres.activeMigration ?? 'None' }}
+            </dd>
+          </div>
+        </dl>
+        <p v-if="data.postgres.error" class="mt-3 text-xs text-brand-hunger font-mono">
+          {{ data.postgres.error }}
+        </p>
+      </UiCard>
+      <UiCard accent="vision" data-testid="admin-diag-redis">
+        <div class="flex items-center justify-between mb-3">
+          <UiEyebrow>Redis</UiEyebrow>
+          <UiBadge :kind="redisUnavailable ? 'neutral' : 'rag-green'">
+            {{ redisUnavailable ? 'unavailable' : 'ok' }}
+          </UiBadge>
+        </div>
+        <template v-if="redisUnavailable">
+          <h2 class="text-lg font-bold text-carbon-2">Not wired</h2>
+          <p class="text-xs text-carbon-3 mt-1">
+            {{ ('unavailable' in (data.redis ?? {})) ? (data.redis as { reason: string }).reason : 'Redis client not yet installed in MVP-Final.' }}
+          </p>
+        </template>
+        <template v-else>
+          <h2 class="text-lg font-bold text-carbon">
+            {{ (data.redis as { latencyMs: number }).latencyMs }}ms
+          </h2>
+        </template>
+      </UiCard>
+      <UiCard accent="zeal" data-testid="admin-diag-queues">
+        <div class="flex items-center justify-between mb-3">
+          <UiEyebrow>Queues</UiEyebrow>
+          <UiBadge :kind="queuesUnavailable ? 'neutral' : 'rag-green'">
+            {{ queuesUnavailable ? 'unavailable' : 'live' }}
+          </UiBadge>
+        </div>
+        <template v-if="queuesUnavailable">
+          <h2 class="text-lg font-bold text-carbon-2">Not wired</h2>
+          <p class="text-xs text-carbon-3 mt-1">
+            BullMQ workers land in a later slice. No queue surface to probe.
+          </p>
+        </template>
+        <template v-else>
+          <dl class="space-y-2 text-sm">
+            <div
+              v-for="(v, name) in (data.queues as Record<string, { depth: number }>)"
+              :key="name"
+              class="flex items-center justify-between"
+            >
+              <dt class="text-carbon-2 font-mono">{{ name }}</dt>
+              <dd class="font-mono text-xs text-carbon">depth: {{ v.depth }}</dd>
+            </div>
+          </dl>
+        </template>
+      </UiCard>
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Costing checks'" :status="costingArea.status" :summary="costingArea.summary" :lazy="true"  testid="admin-health-costing" @open="loadCosting">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <div v-if="costingError" class="lg:col-span-2">
         <UiFetchErrorBanner :error="costingError" label="the costing aggregates" @retry="refreshCosting" />
       </div>
@@ -1656,21 +1459,12 @@ function pretty(obj: unknown): string {
         <AdminPageSkeleton :rows="3" :toolbar="false" />
       </div>
       <template v-else>
-      <!-- Costing rungs. The ladder is: 1) the provider's reported cost,
-           2) the rate card, 3) skip the span. A healthy fleet is ENTIRELY
-           provider-priced, so any rate-card-priced span is an ALERT state, not
-           a statistic — a model the provider stopped pricing is billed from our
-           own table and stays wrong until someone writes a rate line. -->
       <UiCard accent="vision" class="lg:col-span-2" data-testid="admin-diag-costing-rungs">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Costing rungs (who priced the span)</UiEyebrow>
           <UiBadge :kind="costingBadge.kind" data-testid="admin-diag-costing-badge">{{ costingBadge.label }}</UiBadge>
         </div>
 
-        <!-- A failed rungs read returns all-zero, which the "No Claude spans in
-             the window" branch below draws as a quiet, healthy fleet. That is the
-             false green this whole card exists to prevent, so it gets its own
-             state rather than sharing the empty one. -->
         <template v-if="rungsUnavailable">
           <h2 class="text-lg font-bold text-carbon-2" data-testid="admin-diag-costing-headline">
             Costing rungs could not be read
@@ -1684,17 +1478,13 @@ function pretty(obj: unknown): string {
           </p>
         </template>
         <template v-else-if="costingData.costingRungs?.spans > 0">
-          <!-- The alert state comes FIRST and loudest when it is live. -->
           <template v-if="costingData.costingRungs.rateCard > 0">
             <h2 class="text-lg font-bold text-brand-hunger" data-testid="admin-diag-costing-headline">
-              {{ costingData.costingRungs.rateCard.toLocaleString() }}
+              {{ costingData.costingRungs.rateCard.toLocaleString('en-US') }}
               span{{ costingData.costingRungs.rateCard === 1 ? '' : 's' }} fell back to the rate card
-              <!-- The share is OF THE LADDER-PRICED SPANS (provider + rate-card),
-                   not of every span in the window: backfill traffic lands in
-                   `other` and must not be able to dilute a real fallback rate. -->
               <span class="text-sm font-medium text-carbon-3">
                 — {{ costingData.costingRungs.rateCardPct ?? 0 }}% of
-                {{ costingData.costingRungs.ladderSpans.toLocaleString() }} priced
+                {{ costingData.costingRungs.ladderSpans.toLocaleString('en-US') }} priced
                 ({{ costingData.costingRungs.windowDays }}d)
               </span>
             </h2>
@@ -1720,13 +1510,12 @@ function pretty(obj: unknown): string {
                 >
                   <span class="font-mono text-carbon truncate">{{ m.model }}</span>
                   <span class="text-xs text-brand-hunger font-bold">
-                    {{ m.spans.toLocaleString() }} span{{ m.spans === 1 ? '' : 's' }}
+                    {{ m.spans.toLocaleString('en-US') }} span{{ m.spans === 1 ? '' : 's' }}
                   </span>
                 </li>
               </ul>
             </div>
           </template>
-          <!-- Nothing on the ladder: say so rather than report a vacuous all-clear. -->
           <template v-else-if="costingData.costingRungs.ladderSpans === 0">
             <h2 class="text-lg font-bold text-carbon" data-testid="admin-diag-costing-headline">
               No spans were priced in the last {{ costingData.costingRungs.windowDays }} days
@@ -1738,7 +1527,7 @@ function pretty(obj: unknown): string {
           </template>
           <template v-else>
             <h2 class="text-lg font-bold text-carbon" data-testid="admin-diag-costing-headline">
-              All {{ costingData.costingRungs.provider.toLocaleString() }} priced spans came from the provider
+              All {{ costingData.costingRungs.provider.toLocaleString('en-US') }} priced spans came from the provider
               <span class="text-sm font-medium text-carbon-3">
                 (last {{ costingData.costingRungs.windowDays }} days)
               </span>
@@ -1749,17 +1538,14 @@ function pretty(obj: unknown): string {
             </p>
           </template>
 
-          <!-- Every span in the window is accounted for, so the numbers add up
-               and no bucket can hide. `other` is the backfill / telemetry-only
-               provenance lane — neither rung, and not an alert. -->
           <div class="mt-3 flex flex-wrap items-center gap-2 text-xs" data-testid="admin-diag-costing-counts">
             <UiBadge :kind="costingData.costingRungs.provider > 0 ? 'rag-green' : 'neutral'">
-              provider {{ costingData.costingRungs.provider.toLocaleString() }}
+              provider {{ costingData.costingRungs.provider.toLocaleString('en-US') }}
             </UiBadge>
             <UiBadge :kind="costingData.costingRungs.rateCard > 0 ? 'rag-red' : 'neutral'">
-              rate card {{ costingData.costingRungs.rateCard.toLocaleString() }}
+              rate card {{ costingData.costingRungs.rateCard.toLocaleString('en-US') }}
             </UiBadge>
-            <UiBadge kind="neutral">other {{ costingData.costingRungs.other.toLocaleString() }}</UiBadge>
+            <UiBadge kind="neutral">other {{ costingData.costingRungs.other.toLocaleString('en-US') }}</UiBadge>
           </div>
         </template>
         <template v-else>
@@ -1772,11 +1558,6 @@ function pretty(obj: unknown): string {
         </template>
       </UiCard>
 
-      <!-- Cost drift (migs 0045/0091): our rate-card ESTIMATE vs the provider's
-           own figure per span, last 7 days, across both cost vintages. Since the
-           cutover this no longer governs the booked total (that IS the provider's
-           number) — it governs the per-token-type SLICE and tells us when the
-           card needs a rate line. -->
       <UiCard accent="vision" class="lg:col-span-2" data-testid="admin-diag-cost-drift">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Cost drift (rate card vs provider)</UiEyebrow>
@@ -1799,12 +1580,12 @@ function pretty(obj: unknown): string {
         <template v-else-if="costingData.costDrift && costingData.costDrift.spansCompared > 0">
           <h2 class="text-lg font-bold text-carbon">
             {{ costingData.costDrift.meanAbsDriftPct ?? 0 }}% mean drift
-            <span class="text-sm font-medium text-carbon-3">across {{ costingData.costDrift.spansCompared.toLocaleString() }} spans (7d)</span>
+            <span class="text-sm font-medium text-carbon-3">across {{ costingData.costDrift.spansCompared.toLocaleString('en-US') }} spans (7d)</span>
           </h2>
           <p class="text-xs text-carbon-3 mt-2" data-testid="admin-diag-drift-vintages">
-            <span class="font-bold">{{ costingData.costDrift.providerPricedSpans.toLocaleString() }}</span>
+            <span class="font-bold">{{ costingData.costDrift.providerPricedSpans.toLocaleString('en-US') }}</span>
             provider-priced ·
-            <span class="font-bold">{{ costingData.costDrift.rateCardPricedSpans.toLocaleString() }}</span>
+            <span class="font-bold">{{ costingData.costDrift.rateCardPricedSpans.toLocaleString('en-US') }}</span>
             rate-card-priced. Both vintages are compared the same way — our estimate against the
             provider's figure — so the number stays meaningful as history ages out.
           </p>
@@ -1827,371 +1608,10 @@ function pretty(obj: unknown): string {
         </template>
       </UiCard>
       </template>
-
-      <template v-if="data">
-      <!-- Postgres -->
-      <UiCard accent="harmony" data-testid="admin-diag-postgres">
-        <div class="flex items-center justify-between mb-3">
-          <UiEyebrow>Postgres</UiEyebrow>
-          <UiBadge :kind="pgBadge.kind">{{ pgBadge.label }}</UiBadge>
-        </div>
-        <h2 class="text-lg font-bold text-carbon">{{ data.postgres.latencyMs }}ms</h2>
-        <p class="text-xs text-carbon-3 mt-1">SELECT 1 round-trip via withRequestRls.</p>
-        <dl class="mt-4 space-y-2 text-sm">
-          <div class="flex items-center justify-between">
-            <dt class="text-carbon-2">Active migration</dt>
-            <dd class="font-mono text-[11px] text-carbon break-all max-w-[60%] text-right">
-              {{ data.postgres.activeMigration ?? '—' }}
-            </dd>
           </div>
-        </dl>
-        <p v-if="data.postgres.error" class="mt-3 text-xs text-brand-hunger font-mono">
-          {{ data.postgres.error }}
-        </p>
-      </UiCard>
-
-      <!-- Redis -->
-      <UiCard accent="vision" data-testid="admin-diag-redis">
-        <div class="flex items-center justify-between mb-3">
-          <UiEyebrow>Redis</UiEyebrow>
-          <UiBadge :kind="redisUnavailable ? 'neutral' : 'rag-green'">
-            {{ redisUnavailable ? 'unavailable' : 'ok' }}
-          </UiBadge>
-        </div>
-        <template v-if="redisUnavailable">
-          <h2 class="text-lg font-bold text-carbon-2">Not wired</h2>
-          <p class="text-xs text-carbon-3 mt-1">
-            {{ ('unavailable' in (data.redis ?? {})) ? (data.redis as { reason: string }).reason : 'Redis client not yet installed in MVP-Final.' }}
-          </p>
-        </template>
-        <template v-else>
-          <h2 class="text-lg font-bold text-carbon">
-            {{ (data.redis as { latencyMs: number }).latencyMs }}ms
-          </h2>
-        </template>
-      </UiCard>
-
-      </template>
-
-      <!-- Database performance — LAUNCHABLE. Not fetched on page load: it reads
-           six statistics views and this page is already the slowest in the
-           product. `aria-busy` rides the card region while the read is in
-           flight (D2's loading-state contract). -->
-      <UiCard
-        accent="harmony"
-        class="lg:col-span-2"
-        data-testid="admin-diag-db-performance"
-        :aria-busy="dbPerfPending ? 'true' : 'false'"
-      >
-        <div class="flex items-center justify-between mb-3">
-          <UiEyebrow>Database performance</UiEyebrow>
-          <UiButton
-            kind="secondary"
-            size="sm"
-            :disabled="dbPerfPending"
-            data-testid="admin-diag-db-performance-run"
-            @click="launchDbPerf()"
-          >
-            {{ dbPerfPending ? 'Running…' : dbPerfHasRun ? 'Run database check again' : 'Run database check' }}
-          </UiButton>
-        </div>
-        <p class="text-xs text-carbon-3 mb-3">
-          The database's own statistics views, read by the app's connection —
-          slowest statements, sequential-scan pressure, cache behaviour, unused
-          indexes, sizes and the server settings that govern them. Read-only and
-          bounded; nothing here resets a counter. Every row rolls partitions up to
-          their parent table.
-        </p>
-
-        <!-- 403: platform-admin only, like the network and RLS cards. -->
-        <p
-          v-if="dbPerfError && dbPerfError.statusCode === 403"
-          class="text-sm text-carbon-3"
-          data-testid="admin-diag-db-performance-scoped"
-        >
-          Scoped out — this probe names every table, index and server setting in the
-          estate, so it is Admin only. The rest of this page is unaffected.
-        </p>
-        <!-- Wrapped rather than testid'd directly: a fallthrough `data-testid`
-             would REPLACE the banner's own `fetch-error-banner` marker. -->
-        <div v-else-if="dbPerfError" data-testid="admin-diag-db-performance-error">
-          <UiFetchErrorBanner
-            :error="dbPerfError"
-            label="the database performance probe"
-            @retry="launchDbPerf"
-          />
-        </div>
-
-        <!-- Idle: asked for nothing yet. Distinct from the skeleton below. -->
-        <p
-          v-else-if="!dbPerfHasRun"
-          class="text-sm text-carbon-2"
-          data-testid="admin-diag-db-performance-idle"
-        >
-          Not run. This check is launched on demand, not on page load.
-        </p>
-
-        <!-- Asked, nothing back yet. -->
-        <div v-else-if="dbPerfData == null" data-testid="admin-diag-db-performance-skeleton">
-          <AdminPageSkeleton :rows="4" :toolbar="false" />
-        </div>
-
-        <template v-else>
-          <p class="text-[11px] text-carbon-3 font-mono mb-4">
-            {{ dbPerfData.generatedAt.slice(0, 19) }}Z · top {{ dbPerfData.topN }} ·
-            {{ dbPerfData.budget.elapsedMs }}ms of a {{ dbPerfData.budget.deadlineMs }}ms budget ·
-            statement timeout {{ dbPerfData.budget.statementTimeoutMs }}ms
-          </p>
-
-          <!-- 1. Slowest statements -->
-          <div class="mb-5">
-            <div class="flex items-center justify-between mb-2">
-              <h3 class="text-sm font-bold text-carbon">Slowest statements (total time)</h3>
-              <UiBadge :kind="dbPerfData.statements.extension.ready ? 'rag-green' : 'neutral'">
-                {{ dbPerfData.statements.extension.ready ? 'pg_stat_statements loaded' : 'pg_stat_statements not loaded' }}
-              </UiBadge>
-            </div>
-            <p
-              v-if="dbPerfStatementsUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-statements-unavailable"
-            >
-              {{ dbPerfStatementsUnavailable }}
-            </p>
-            <template v-else>
-              <p
-                v-if="!dbPerfData.statements.extension.ready"
-                class="text-xs text-carbon-3"
-                data-testid="admin-diag-db-performance-statements-note"
-              >
-                {{ dbPerfData.statements.extension.note }}
-              </p>
-              <template v-else>
-                <p class="text-[11px] text-carbon-3 mb-2">
-                  {{ dbPerfData.statements.extension.note }}
-                </p>
-                <ul
-                  v-if="dbPerfData.statements.rows.length"
-                  class="divide-y divide-calm-2"
-                  data-testid="admin-diag-db-performance-statements"
-                >
-                  <li v-for="(s, i) in dbPerfData.statements.rows" :key="i" class="py-2">
-                    <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-carbon-2">
-                      <span class="font-bold text-carbon">{{ fmtMs(s.totalMs) }} total</span>
-                      <span>{{ s.calls.toLocaleString() }} calls</span>
-                      <span>mean {{ fmtMs(s.meanMs) }}</span>
-                      <span>max {{ fmtMs(s.maxMs) }}</span>
-                      <span>{{ s.rows.toLocaleString() }} rows</span>
-                    </div>
-                    <p class="mt-1 text-[11px] font-mono text-carbon-3 break-all">
-                      {{ s.query }}<span v-if="s.truncated">…</span>
-                    </p>
-                  </li>
-                </ul>
-                <p v-else class="text-xs text-carbon-3">
-                  No statements recorded yet for this database.
-                </p>
-              </template>
-            </template>
-          </div>
-
-          <!-- 2. Sequential-scan pressure -->
-          <div class="mb-5">
-            <h3 class="text-sm font-bold text-carbon mb-2">Sequential-scan pressure</h3>
-            <p
-              v-if="dbPerfSeqUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-seq-unavailable"
-            >
-              {{ dbPerfSeqUnavailable }}
-            </p>
-            <template v-else>
-              <p class="text-[11px] text-carbon-3 mb-2">
-                Highlighted when a table over {{ SEQ_SCAN_TUPLE_FLOOR.toLocaleString() }} live rows is
-                read sequentially more than it is read by index. A small lookup table
-                seq-scanning is the planner being right, not a finding.
-                <span class="font-mono" data-testid="admin-diag-db-performance-stats-window">
-                  {{ statsWindowLabel(dbPerfData.statsWindow, dbPerfData.generatedAt) }}
-                  A major-version upgrade resets them, and a single table or index can be reset on
-                  its own without moving that date.
-                </span>
-              </p>
-              <ul
-                v-if="dbPerfData.sequentialScans.length"
-                class="divide-y divide-calm-2"
-                data-testid="admin-diag-db-performance-seq"
-              >
-                <li
-                  v-for="t in dbPerfData.sequentialScans"
-                  :key="t.table"
-                  class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
-                  :data-testid="`admin-diag-db-performance-seq-${t.table}`"
-                >
-                  <span :class="seqScanPressure(t) ? 'text-brand-hunger font-bold' : 'text-carbon-2'">
-                    {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
-                  </span>
-                  <span class="text-carbon-3">
-                    seq {{ t.seqScan.toLocaleString() }} · rows read {{ t.seqTupRead.toLocaleString() }} ·
-                    idx {{ t.idxScan.toLocaleString() }} · live {{ t.liveTuples.toLocaleString() }}
-                    <span
-                      v-if="analyzeLabel(t, dbPerfData.generatedAt)"
-                      class="text-carbon-3"
-                      :data-testid="`admin-diag-db-performance-analyze-${t.table}`"
-                    >· {{ analyzeLabel(t, dbPerfData.generatedAt) }}</span>
-                  </span>
-                </li>
-              </ul>
-              <p v-else class="text-xs text-carbon-3">No user tables reported.</p>
-            </template>
-          </div>
-
-          <!-- 3. Cache behaviour -->
-          <div class="mb-5">
-            <h3 class="text-sm font-bold text-carbon mb-2">Cache behaviour (block hits vs reads)</h3>
-            <p
-              v-if="dbPerfCacheUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-cache-unavailable"
-            >
-              {{ dbPerfCacheUnavailable }}
-            </p>
-            <ul
-              v-else-if="dbPerfData.cache.length"
-              class="divide-y divide-calm-2"
-              data-testid="admin-diag-db-performance-cache"
-            >
-              <li
-                v-for="t in dbPerfData.cache"
-                :key="t.table"
-                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
-              >
-                <span class="text-carbon-2">
-                  {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
-                </span>
-                <span class="text-carbon-3">
-                  hit ratio <span class="text-carbon font-bold">{{ fmtRatio(t.hitRatio) }}</span> ·
-                  heap {{ t.heapHit.toLocaleString() }}/{{ t.heapRead.toLocaleString() }} ·
-                  idx {{ t.idxHit.toLocaleString() }}/{{ t.idxRead.toLocaleString() }}
-                </span>
-              </li>
-            </ul>
-            <p v-else class="text-xs text-carbon-3">No I/O statistics reported.</p>
-          </div>
-
-          <!-- 4. Unused indexes -->
-          <div class="mb-5">
-            <h3 class="text-sm font-bold text-carbon mb-2">Unused indexes</h3>
-            <p
-              v-if="dbPerfUnusedUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-unused-unavailable"
-            >
-              {{ dbPerfUnusedUnavailable }}
-            </p>
-            <template v-else>
-              <p class="text-[11px] text-carbon-3 mb-2">
-                Never scanned and at least {{ fmtBytes(dbPerfData.unusedIndexes.minBytes) }}. They cost
-                every write and their storage for nothing. Unique, primary-key AND
-                exclusion-constraint indexes are excluded — they back a constraint, and an
-                exclusion index is enforced on write rather than scanned.
-                <span class="font-mono" data-testid="admin-diag-db-performance-unused-caveat">
-                  "Never" reaches back no earlier than the last database-wide reset, and an
-                  individual index may have been reset more recently.
-                  {{ statsWindowLabel(dbPerfData.statsWindow, dbPerfData.generatedAt) }}
-                  Over a short window an index used weekly looks identical to a dead one, so do
-                  not drop on this alone.
-                </span>
-              </p>
-              <ul
-                v-if="dbPerfData.unusedIndexes.rows.length"
-                class="divide-y divide-calm-2"
-                data-testid="admin-diag-db-performance-unused"
-              >
-                <li
-                  v-for="ix in dbPerfData.unusedIndexes.rows"
-                  :key="ix.index"
-                  class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
-                  :data-testid="`admin-diag-db-performance-unused-${ix.index}`"
-                >
-                  <span class="text-carbon-2">{{ ix.index }} <span class="text-carbon-3">on {{ ix.table }}</span></span>
-                  <span class="text-carbon font-bold">{{ fmtBytes(ix.bytes) }}</span>
-                </li>
-              </ul>
-              <p v-else class="text-xs text-carbon-3">
-                None — every index over the floor has been scanned at least once.
-              </p>
-            </template>
-          </div>
-
-          <!-- 5. Sizes -->
-          <div class="mb-5">
-            <h3 class="text-sm font-bold text-carbon mb-2">Largest tables</h3>
-            <p
-              v-if="dbPerfSizesUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-sizes-unavailable"
-            >
-              {{ dbPerfSizesUnavailable }}
-            </p>
-            <ul
-              v-else-if="dbPerfData.sizes.length"
-              class="divide-y divide-calm-2"
-              data-testid="admin-diag-db-performance-sizes"
-            >
-              <li
-                v-for="t in dbPerfData.sizes"
-                :key="t.table"
-                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
-                :data-testid="`admin-diag-db-performance-size-${t.table}`"
-              >
-                <span class="text-carbon-2">
-                  {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
-                </span>
-                <span class="text-carbon-3">
-                  <span class="text-carbon font-bold">{{ fmtBytes(t.totalBytes) }}</span> total ·
-                  table {{ fmtBytes(t.tableBytes) }} · indexes {{ fmtBytes(t.indexBytes) }}
-                </span>
-              </li>
-            </ul>
-            <p v-else class="text-xs text-carbon-3">No user tables reported.</p>
-          </div>
-
-          <!-- 6. Server settings -->
-          <div>
-            <h3 class="text-sm font-bold text-carbon mb-2">Server settings</h3>
-            <p
-              v-if="dbPerfSettingsUnavailable"
-              class="text-xs text-brand-hunger font-mono"
-              data-testid="admin-diag-db-performance-settings-unavailable"
-            >
-              {{ dbPerfSettingsUnavailable }}
-            </p>
-            <ul
-              v-else-if="dbPerfData.settings.length"
-              class="divide-y divide-calm-2"
-              data-testid="admin-diag-db-performance-settings"
-            >
-              <li
-                v-for="st in dbPerfData.settings"
-                :key="st.name"
-                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
-                :data-testid="`admin-diag-db-performance-setting-${st.name}`"
-              >
-                <span class="text-carbon-2">{{ st.name }}</span>
-                <span class="text-carbon-3">
-                  <span class="text-carbon font-bold">{{ st.display || '(empty)' }}</span>
-                  · {{ st.source }}
-                  <span v-if="st.pendingRestart" class="text-brand-hunger">· restart pending</span>
-                </span>
-              </li>
-            </ul>
-            <p v-else class="text-xs text-carbon-3">No settings reported.</p>
-          </div>
-        </template>
-      </UiCard>
-
-      <!-- Network-bound probes (GET /diagnostics/probes): each raced against a
-           5 s budget server-side; its own read and skeleton here. -->
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Private endpoints and telemetry read'" :status="probesArea.status" :summary="probesArea.summary" :lazy="true"  testid="admin-health-probes" @open="loadProbes">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <div v-if="probesError" class="lg:col-span-2">
         <UiFetchErrorBanner :error="probesError" label="the reachability probes" @retry="refreshProbes" />
       </div>
@@ -2199,7 +1619,6 @@ function pretty(obj: unknown): string {
         <AdminPageSkeleton :rows="3" :toolbar="false" />
       </div>
       <template v-else>
-      <!-- Private-endpoint reachability (same TCP probe the boot pre-flight runs) -->
       <UiCard accent="harmony" data-testid="admin-diag-services">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Private endpoints</UiEyebrow>
@@ -2229,7 +1648,6 @@ function pretty(obj: unknown): string {
         <p v-else class="mt-3 text-sm text-carbon-2">No probes reported.</p>
       </UiCard>
 
-      <!-- Telemetry read path (Log Analytics query, incl. the AMPLS private endpoint) -->
       <UiCard accent="vision" data-testid="admin-diag-telemetry-read">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Telemetry read (LAW)</UiEyebrow>
@@ -2250,59 +1668,223 @@ function pretty(obj: unknown): string {
         </p>
       </UiCard>
       </template>
-
-      <template v-if="data">
-      <!-- Queues -->
-      <UiCard accent="zeal" data-testid="admin-diag-queues">
-        <div class="flex items-center justify-between mb-3">
-          <UiEyebrow>Queues</UiEyebrow>
-          <UiBadge :kind="queuesUnavailable ? 'neutral' : 'rag-green'">
-            {{ queuesUnavailable ? 'unavailable' : 'live' }}
-          </UiBadge>
-        </div>
-        <template v-if="queuesUnavailable">
-          <h2 class="text-lg font-bold text-carbon-2">Not wired</h2>
-          <p class="text-xs text-carbon-3 mt-1">
-            BullMQ workers land in a later slice. No queue surface to probe.
-          </p>
-        </template>
-        <template v-else>
-          <dl class="space-y-2 text-sm">
-            <div
-              v-for="(v, name) in (data.queues as Record<string, { depth: number }>)"
-              :key="name"
-              class="flex items-center justify-between"
-            >
-              <dt class="text-carbon-2 font-mono">{{ name }}</dt>
-              <dd class="font-mono text-xs text-carbon">depth: {{ v.depth }}</dd>
-            </div>
-          </dl>
-        </template>
-      </UiCard>
-
-      <!-- Last sync -->
-      <UiCard accent="hunger" data-testid="admin-diag-last-sync">
-        <UiEyebrow>Last sync</UiEyebrow>
-        <h2 class="text-lg font-bold text-carbon mt-1 mb-3">Per-source recency</h2>
-        <div v-if="lastSyncUnavailable">
-          <p class="text-xs text-brand-hunger font-mono" data-testid="admin-diag-last-sync-unavailable">
-            {{ lastSyncUnavailable }}
-          </p>
-          <p class="text-xs text-carbon-3 mt-1">
-            The per-source recency query failed — not the same thing as a manual-mode
-            region with no sync rows.
-          </p>
-        </div>
-        <dl v-else-if="data.lastSync.length" class="space-y-2 text-sm">
-          <div v-for="s in data.lastSync" :key="s.source" class="flex items-center justify-between">
-            <dt class="text-carbon-2 font-mono">{{ s.source }}</dt>
-            <dd class="font-mono text-xs text-carbon">{{ fmtTs(s.ts) }}</dd>
           </div>
-        </dl>
-        <p v-else class="text-sm text-carbon-3 italic">No sync rows yet. Manual-mode region.</p>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Usage arriving today'" :status="'unknown'" :lazy="true"  testid="admin-health-arrivals">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<AdminArrivalsTodayLine :enabled="isAdmin" />
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold v-if="session?.role === 'platform-admin'" :title="'Microsoft 365'" :status="'unknown'" :lazy="true"  testid="admin-health-m365">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<M365DiagnosticsRow />
+          </div>
+        </AdminHealthFold>
       </UiCard>
+    </section>
 
-      <!-- Environment -->
+    <section class="mb-8" data-testid="admin-health-support">
+      <h2 class="text-[15px] font-bold text-carbon mb-1">For support</h2>
+      <p class="text-[13px] text-carbon-3 mb-2">Engineer checks. Nothing here needs attention unless support asks for it.</p>
+      <UiCard>
+        <AdminHealthFold :title="'Devices behind: diagnose and recover'" :status="'unknown'" :lazy="true"  testid="admin-support-gaps" @open="loadGaps">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <UiCard accent="hunger" class="lg:col-span-2" data-testid="admin-diag-attribution-gaps">
+        <div class="flex items-start justify-between gap-4 mb-3">
+          <div>
+            <h2 class="text-sm font-bold text-carbon">Attribution gaps</h2>
+            <p class="text-xs text-carbon-3 mt-0.5">
+              Devices minting ingest credentials (so they are emitting) whose attributed spend has
+              fallen days behind. Azure accepting an export does not mean it was attributed.
+            </p>
+          </div>
+          <UiButton kind="secondary" size="sm" :disabled="gapsPending" @click="refreshGaps()">
+            {{ gapsPending ? 'Checking…' : 'Re-check' }}
+          </UiButton>
+        </div>
+
+        <UiFetchErrorBanner v-if="gapsError" :error="gapsError" label="attribution gaps" @retry="refreshGaps" />
+        <template v-else-if="gapsData">
+          <p v-if="!gapsData.reachable" class="text-sm text-brand-hunger">
+            Probe failed: {{ gapsData.error }}
+          </p>
+          <p v-else-if="gapsData.count === 0" class="text-sm text-brand-harmony">
+            No gaps — every live device has attributed spend within the window.
+          </p>
+          <div v-else>
+            <p class="text-sm font-bold text-brand-hunger mb-2">
+              {{ gapsData.count }} device{{ gapsData.count === 1 ? '' : 's' }} emitting without attribution
+            </p>
+            <table class="w-full text-xs">
+              <thead>
+                <tr class="text-carbon-3 text-left">
+                  <th scope="col" class="py-1 pr-3 font-medium">Teammate</th>
+                  <th scope="col" class="py-1 pr-3 font-medium">Device</th>
+                  <th scope="col" class="py-1 pr-3 font-medium">Last emitted</th>
+                  <th scope="col" class="py-1 pr-3 font-medium">Last attributed</th>
+                  <th scope="col" class="py-1 pr-3 font-medium">Behind by</th>
+                  <th scope="col" class="py-1 font-medium">Client vs server</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="i in gapsData.instances" :key="i.instanceId">
+                  <tr class="border-t border-calm-2">
+                    <td class="py-1 pr-3">{{ i.email ?? '' }}</td>
+                    <td class="py-1 pr-3 font-mono">{{ i.instanceId.slice(0, 8) }}</td>
+                    <td class="py-1 pr-3">{{ i.lastBearerAt?.slice(0, 16) }}</td>
+                    <td class="py-1 pr-3">{{ i.lastAttributedAt?.slice(0, 16) ?? 'never' }}</td>
+                    <td class="py-1 pr-3 font-bold text-brand-hunger">{{ gapDays(i.gapHours) }}</td>
+                    <td class="py-1">
+                      <UiButton
+                        kind="secondary"
+                        size="sm"
+                        :disabled="diagnosing === i.instanceId"
+                        :data-testid="`admin-diag-diagnose-${i.instanceId}`"
+                        @click="diagnoseInstance(i.instanceId, i.gapHours)"
+                      >
+                        {{ diagnosing === i.instanceId ? 'Checking ingest…' : 'Diagnose' }}
+                      </UiButton>
+                    </td>
+                  </tr>
+                  <tr v-if="diagnosis[i.instanceId]" class="border-t border-calm-2 bg-calm-1/40">
+                    <td colspan="6" class="py-2 px-2">
+                      <template v-if="'failed' in diagnosis[i.instanceId]!">
+                        <p class="text-xs text-brand-hunger">
+                          Probe failed — this is NOT evidence about the device:
+                          {{ (diagnosis[i.instanceId] as { failed: string }).failed }}
+                        </p>
+                      </template>
+                      <template v-else>
+                        <div class="flex items-center gap-2 mb-1">
+                          <UiBadge :kind="telemetryVerdictBadge((diagnosis[i.instanceId] as InstanceTelemetryResp).verdict).kind">
+                            {{ telemetryVerdictBadge((diagnosis[i.instanceId] as InstanceTelemetryResp).verdict).label }}
+                          </UiBadge>
+                          <span class="text-[11px] text-carbon-3">
+                            window {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).windowHours }}h
+                          </span>
+                        </div>
+                        <p class="text-xs text-carbon-2 mb-1">
+                          {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).interpretation }}
+                        </p>
+                        <p class="text-[11px] text-carbon-3 font-mono">
+                          ingest:
+                          <template v-if="(diagnosis[i.instanceId] as InstanceTelemetryResp).ingest.reachable">
+                            {{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { records: number }).records }} record(s),
+                            {{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { usageRecords: number }).usageRecords }} usage
+                          </template>
+                          <template v-else>
+                            unreadable ({{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { error: string | null }).error }})
+                          </template>
+                          &nbsp;·&nbsp; ledger: {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.records }} record(s)
+                        </p>
+                        <p class="text-[11px] text-carbon-3 mt-1">
+                          client claims — plugin
+                          <strong>{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientPluginVersion ?? 'not reported' }}</strong>,
+                          CLI
+                          <strong>{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientCliVersion ?? 'not reported' }}</strong>,
+                          platform
+                          <strong data-testid="client-platform">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientPlatform ?? 'not reported' }}</strong>,
+                          surface
+                          <strong data-testid="client-surface">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientSurface ?? 'not reported' }}</strong>
+                          <template v-if="(diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientVersionAt">
+                            (as of {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance!.clientVersionAt!.slice(0, 16) }})
+                          </template>
+                          · last setup
+                          <strong data-testid="setup-mode">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.setupMode ?? 'not reported' }}</strong>
+                          — self-reported, not attested.
+                        </p>
+                      </template>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+
+            <div class="mt-4 pt-3 border-t border-calm-2" data-testid="admin-diag-recovery">
+              <div v-if="canRecover" class="flex flex-wrap items-center gap-3">
+                <div>
+                  <label class="text-xs text-carbon-3 mr-2" for="recovery-lookback">Re-read window (days)</label>
+                  <input
+                    id="recovery-lookback"
+                    v-model.number="recoveryLookbackDays"
+                    type="number"
+                    min="1"
+                    max="90"
+                    class="w-20 text-xs border border-calm rounded px-2 py-1"
+                  >
+                </div>
+                <UiButton
+                  kind="primary"
+                  size="sm"
+                  :disabled="recoverySubmitting || recoveryData?.inFlight || gapsData.count === 0"
+                  data-testid="admin-diag-recovery-submit"
+                  @click="requestRecovery()"
+                >
+                  {{ recoverySubmitting ? 'Queueing…' : `Re-read these ${gapsData.count} device(s)` }}
+                </UiButton>
+                <p v-if="recoveryData?.inFlight" class="text-xs text-carbon-3">
+                  An operator recovery is already in flight. They run one at a time; the
+                  daily pass yields to them between ticks.
+                </p>
+              </div>
+              <p v-else class="text-xs text-carbon-3">
+                Requesting a re-read needs the Admin role — it is not region-bounded and
+                it spends Log Analytics query budget. Diagnose above is available to you; the
+                progress below is read-only.
+              </p>
+              <p class="text-[11px] text-carbon-3 mt-2">
+                Re-reads the listed devices at a wider ingest window with a full re-scan, so
+                already-ingested spend older than the usual 7-day window can be joined.
+                Queued and drained in slices — <strong>accepted is not recovered</strong>; the
+                progress below is what says whether anything was actually written.
+              </p>
+              <p v-if="recoveryMessage" class="text-xs text-carbon-2 mt-2">{{ recoveryMessage }}</p>
+
+              <div v-if="recoveryData?.requests?.length" class="mt-3">
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-xs font-medium text-carbon-3">Recent recoveries</span>
+                  <UiButton kind="secondary" size="sm" :disabled="recoveryPending" @click="refreshRecovery()">
+                    {{ recoveryPending ? 'Refreshing…' : 'Refresh' }}
+                  </UiButton>
+                </div>
+                <table class="w-full text-[11px]">
+                  <thead>
+                    <tr class="text-carbon-3 text-left">
+                      <th scope="col" class="py-1 pr-3 font-medium">Requested</th>
+                      <th scope="col" class="py-1 pr-3 font-medium">Window</th>
+                      <th scope="col" class="py-1 pr-3 font-medium">Status</th>
+                      <th scope="col" class="py-1 pr-3 font-medium">Progress</th>
+                      <th scope="col" class="py-1 pr-3 font-medium">Rows written</th>
+                      <th scope="col" class="py-1 font-medium">Errors</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in recoveryData.requests" :key="r.id" class="border-t border-calm-2">
+                      <td class="py-1 pr-3">{{ r.requestedAt?.slice(0, 16) }}</td>
+                      <td class="py-1 pr-3">{{ r.lookbackDays }}d<span v-if="r.kind === 'scheduled'"> · daily pass</span></td>
+                      <td class="py-1 pr-3">{{ r.status }}<span v-if="r.error"> — {{ r.error }}</span></td>
+                      <td class="py-1 pr-3">{{ r.instancesProcessed }}/{{ r.instanceCount }} ({{ r.percentComplete }}%)</td>
+                      <td class="py-1 pr-3 font-bold">{{ r.rowsWritten }}</td>
+                      <td class="py-1">{{ r.errors }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </template>
+        <AdminPageSkeleton v-else :rows="3" :toolbar="false" />
+      </UiCard>
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Secret writer check'" :status="'unknown'"  testid="admin-support-secret-writer">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<AdminMailStatusLine part="support" class="lg:col-span-2" />
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Runtime environment'" :status="'unknown'"  testid="admin-support-env">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+<template v-if="data">
       <UiCard data-testid="admin-diag-env">
         <UiEyebrow>Environment</UiEyebrow>
         <h2 class="text-lg font-bold text-carbon mt-1 mb-3">Runtime</h2>
@@ -2313,20 +1895,15 @@ function pretty(obj: unknown): string {
           </div>
           <div class="flex items-center justify-between">
             <dt class="text-carbon-2">Container revision</dt>
-            <dd class="font-mono text-xs text-carbon">{{ data.containerInfo.revision ?? '—' }}</dd>
+            <dd class="font-mono text-xs text-carbon">{{ data.containerInfo.revision ?? 'None' }}</dd>
           </div>
         </dl>
       </UiCard>
-      </template>
-    </div>
-
-    <!-- Dev-troubleshooting cards. Independent of the main /diagnostics fetch:
-         each owns its own fetch + error state so one failing (or a 403) cannot
-         blank the other card or the rest of the page. -->
-    <div class="grid grid-cols-1 gap-5 mt-5">
-      <!-- Card A — Private Link / DNS validation. Per provisioned host: does DNS
-           resolve to a private address (zone linked) and is the port reachable?
-           The "Copy IT report" button hands a plain-text artefact to networking. -->
+</template>
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Private Link and DNS check'" :status="'unknown'" :lazy="true"  testid="admin-support-network" @open="loadNetwork">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="harmony" class="lg:col-span-2" data-testid="admin-diag-network">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Private Link / DNS validation</UiEyebrow>
@@ -2358,10 +1935,6 @@ function pretty(obj: unknown): string {
           endpoint, so their DNS answer is the evidence, not a dial.
         </p>
 
-        <!-- A 403 here is EXPECTED for a region admin (this
-             probe is now platform-admin-only, matching the OTel card) —
-             render it as a calm scoped-out note, not an alarming error.
-             Genuine failures (500 / network) keep the red treatment. -->
         <p v-if="netError && netError.statusCode === 403" class="text-sm text-carbon-3" data-testid="admin-diag-network-scoped">
           Scoped out — this probe is Admin only, so your role can't read private-link/DNS
           validation. Nothing is wrong; every other card above still applies to your region.
@@ -2414,7 +1987,6 @@ function pretty(obj: unknown): string {
                   <td class="px-3 py-2 font-mono text-[11px] text-carbon break-all">{{ r.host }}:{{ r.port }}</td>
                   <td class="px-3 py-2 font-mono text-[11px] text-carbon break-all">
                     <span v-if="r.addresses.length">{{ r.addresses.join(', ') }}</span>
-                    <span v-else class="text-carbon-3">—</span>
                     <div v-if="r.dnsError" class="text-[10px] text-brand-hunger break-all">{{ r.dnsError }}</div>
                   </td>
                   <td class="px-3 py-2">
@@ -2438,10 +2010,10 @@ function pretty(obj: unknown): string {
         </template>
         <AdminPageSkeleton v-else :rows="3" :toolbar="false" />
       </UiCard>
-
-      <!-- Card B — OTel telemetry (Log Analytics). Platform-admin only; a region
-           admin gets a 403 which renders as a status message. Failed KQL probes
-           show the raw, un-truncated Azure error packet for the operator. -->
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Device usage query (Log Analytics)'" :status="'unknown'" :lazy="true"  testid="admin-support-otel" @open="loadOtel">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="vision" class="lg:col-span-2" data-testid="admin-diag-otel">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>OTel telemetry (Log Analytics)</UiEyebrow>
@@ -2460,9 +2032,6 @@ function pretty(obj: unknown): string {
           Log Analytics query path the worker reads telemetry from.
         </p>
 
-        <!-- A 403 here is EXPECTED for a region admin (platform-admin-only
-             probe) — render it as a calm scoped-out note, not an alarming
-             error. Genuine failures (500 / network) keep the red treatment. -->
         <p v-if="otelError && otelError.statusCode === 403" class="text-sm text-carbon-3" data-testid="admin-diag-otel-scoped">
           Scoped out — this probe is Admin only, so your role can't read the Log Analytics
           query path. Nothing is wrong; every other card above still applies to your region.
@@ -2475,11 +2044,10 @@ function pretty(obj: unknown): string {
           @retry="refreshOtel"
         />
         <template v-else-if="otelData">
-          <!-- config + queryEndpointNote key/value block -->
           <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
             <div class="flex items-center justify-between gap-2">
               <dt class="text-carbon-2">Telemetry reader</dt>
-              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.telemetryReader ?? '—' }}</dd>
+              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.telemetryReader ?? 'None' }}</dd>
             </div>
             <div class="flex items-center justify-between gap-2">
               <dt class="text-carbon-2">Workspace id set</dt>
@@ -2487,11 +2055,11 @@ function pretty(obj: unknown): string {
             </div>
             <div class="flex items-center justify-between gap-2">
               <dt class="text-carbon-2">MI client id</dt>
-              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.miClientId ?? '—' }}</dd>
+              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.miClientId ?? 'None' }}</dd>
             </div>
             <div class="flex items-center justify-between gap-2">
               <dt class="text-carbon-2">Logs endpoint host</dt>
-              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.logsEndpointHost ?? '—' }}</dd>
+              <dd class="font-mono text-[11px] text-carbon break-all text-right">{{ otelData.config.logsEndpointHost ?? 'None' }}</dd>
             </div>
             <div class="flex items-center justify-between gap-2">
               <dt class="text-carbon-2">Window</dt>
@@ -2500,7 +2068,6 @@ function pretty(obj: unknown): string {
           </dl>
           <p class="text-xs text-carbon-3 mt-2">{{ otelData.queryEndpointNote }}</p>
 
-          <!-- DNS rows -->
           <div v-if="otelData.dns?.length" class="mt-4">
             <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 mb-1">DNS</div>
             <ul class="divide-y divide-calm-2">
@@ -2508,7 +2075,7 @@ function pretty(obj: unknown): string {
                 <span class="font-mono text-[11px] text-carbon break-all">{{ d.host }}</span>
                 <span class="flex items-center gap-2 min-w-0">
                   <span class="font-mono text-[11px] text-carbon-2 break-all text-right">
-                    {{ d.error ? d.error : (d.addresses?.join(', ') || '—') }}
+                    {{ d.error ? d.error : (d.addresses?.join(', ') || 'None') }}
                   </span>
                   <UiBadge v-if="!d.error" :kind="privBadge(d.resolvesPrivate).kind">{{ privBadge(d.resolvesPrivate).label }}</UiBadge>
                   <UiBadge v-else kind="rag-red">dns-fail</UiBadge>
@@ -2517,7 +2084,6 @@ function pretty(obj: unknown): string {
             </ul>
           </div>
 
-          <!-- Per-query collapsible rows -->
           <div class="mt-4">
             <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 mb-1">Queries</div>
             <ul class="divide-y divide-calm-2">
@@ -2538,7 +2104,6 @@ function pretty(obj: unknown): string {
                 </button>
                 <div v-if="expandedQueries[q.label]" class="mt-2">
                   <pre class="text-[10px] text-carbon-3 font-mono whitespace-pre-wrap break-all bg-calm-2/40 rounded-md p-2">{{ q.kql }}</pre>
-                  <!-- success: compact table of rows -->
                   <div v-if="q.ok && q.columns?.length" class="mt-2 overflow-x-auto">
                     <table class="w-full text-sm">
                       <thead>
@@ -2560,14 +2125,13 @@ function pretty(obj: unknown): string {
                             :key="c"
                             class="px-3 py-2 font-mono text-[11px] text-carbon break-all"
                           >
-                            {{ row[c] ?? '—' }}
+                            {{ row[c] ?? '' }}
                           </td>
                         </tr>
                       </tbody>
                     </table>
                     <p v-if="!(q.rows?.length)" class="text-xs text-carbon-3 italic mt-1">No rows in window.</p>
                   </div>
-                  <!-- failure: raw Azure error packet, un-truncated -->
                   <div v-else-if="!q.ok && (q.error || q.partialError)" class="mt-2">
                     <p class="text-xs text-brand-hunger mb-1">
                       <span v-if="q.error?.code" class="font-mono">code: {{ q.error.code }}</span>
@@ -2580,19 +2144,16 @@ function pretty(obj: unknown): string {
             </ul>
           </div>
 
-          <!-- top-level client / fatal error packets -->
           <div v-if="otelData.clientError || otelData.fatalError" class="mt-3">
             <pre class="text-[10px] text-brand-heart font-mono whitespace-pre-wrap break-all bg-brand-hunger-lite/40 rounded-md p-2">{{ pretty(otelData.fatalError ?? otelData.clientError) }}</pre>
           </div>
         </template>
         <AdminPageSkeleton v-else :rows="3" :toolbar="false" />
       </UiCard>
-
-      <!-- RLS enforcement posture. The measurement that replaces "Azure docs say
-           the admin login can create roles": can THIS connection provision the
-           non-owner app role, does that role exist yet, and how much of the
-           policy set actually executes. Read-only — the probe runs catalog
-           SELECTs only and changes nothing. -->
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Row-level security posture'" :status="'unknown'" :lazy="true"  testid="admin-support-rls" @open="loadRls">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="harmony" class="lg:col-span-2" data-testid="admin-diag-rls">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>RLS enforcement posture</UiEyebrow>
@@ -2643,9 +2204,6 @@ function pretty(obj: unknown): string {
             </UiBadge>
           </div>
 
-          <!-- The provisioning question, spelled out. This is the story: whether
-               the deploy pipeline can create the role itself, or whether the org
-               needs a database administrator it does not have. -->
           <dl
             class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-2 text-xs"
             data-testid="admin-diag-rls-capability"
@@ -2734,7 +2292,7 @@ function pretty(obj: unknown): string {
                   </td>
                   <td class="px-3 py-2">
                     <UiBadge :kind="row.rlsForced ? 'rag-green' : 'neutral'">
-                      {{ row.rlsForced ? 'forced' : '—' }}
+                      {{ row.rlsForced ? 'forced' : 'not forced' }}
                     </UiBadge>
                   </td>
                   <td class="px-3 py-2 font-mono text-[11px] text-carbon">{{ row.policyCount }}</td>
@@ -2753,23 +2311,10 @@ function pretty(obj: unknown): string {
         </template>
         <AdminPageSkeleton v-else :rows="3" :toolbar="false" />
       </UiCard>
-
-      <!--
-        Attribution gaps — devices that ARE emitting while their spend is not
-        being attributed. This is the outage class that hid for 19 days: emit
-        auth green, Azure accepting exports (204), nothing landing. Same
-        predicate the attribution-gap worker alerts on.
-      -->
-      <!--
-        §A/§B decomposition — the Workstream A gate.
-
-        A single "chargeable exceeds attributed by $X" number invites the wrong
-        conclusion (money is leaking). It usually is not: most of the gap is
-        surfaces Claude Code never emits for. The card's job is to show the gap
-        already ACCOUNTED FOR, term by term, and to state whether the residual
-        closes. A non-zero residual is the only figure here that means something
-        is actually wrong.
-      -->
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold v-if="canSeeEstateFinance" :title="'Chargeable vs attributed'" :status="'unknown'" :lazy="true"  testid="admin-support-ab" @open="loadAb">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard
         v-if="canSeeEstateFinance"
         accent="vision"
@@ -2908,12 +2453,6 @@ function pretty(obj: unknown): string {
               should be understood before Workstream A ships.
             </p>
 
-            <!--
-              Unconditional, for the same reason as the unhomed line below: the
-              quarantine row above points here, and a pointer that disappears
-              exactly when the value is zero is a dangling reference in the most
-              common case.
-            -->
             <p class="text-xs text-carbon-3 mt-2" data-testid="admin-diag-ab-quarantined">
               <template v-if="Number(abData.diagnostics.quarantinedOtelUsd) !== 0">
                 {{ abUsd(abData.diagnostics.quarantinedOtelUsd) }} of telemetry was quarantined as
@@ -2943,13 +2482,6 @@ function pretty(obj: unknown): string {
               </template>
             </p>
 
-            <!--
-              Rendered UNCONDITIONALLY, including at zero. The homing-loss row above tells the
-              operator its own $0.00 is uninformative and points here; hiding this line when it
-              happens to be zero turns that pointer into a dangling reference in the exact case
-              it is most likely to fire. A zero here is also a real answer: every chargeable
-              dollar homes to a cost-owning unit.
-            -->
             <p class="text-xs text-carbon-3 mt-2" data-testid="admin-diag-ab-unhomed">
               <template v-if="Number(abData.diagnostics.unhomedChargeUsd) !== 0">
                 {{ abUsd(abData.diagnostics.unhomedChargeUsd) }} of chargeable spend has no
@@ -2962,23 +2494,6 @@ function pretty(obj: unknown): string {
               </template>
             </p>
 
-            <!--
-              THE CAUSE SPLIT of the figure immediately above. Exactly ONE
-              unhomed total is rendered on this card — the line above — and
-              everything below decomposes it. Both come from ONE definition
-              (unhomedByMonthSql), but they are TWO statements: the headline is
-              computed with §B, the split with its own buckets. On a quiescent
-              estate they are byte-identical and the suite pins that; a placement
-              committed between the two reads moves one and not the other, and no
-              residual on this card can see it. The copy below says so — an
-              earlier version of this comment claimed there was "no second query
-              that could disagree", which was not true.
-
-              The split's own arithmetic is held to the same bar as the card's:
-              it must add back to the total the split itself measured, and a
-              non-zero residual suppresses the breakdown rather than presenting
-              four plausible numbers that do not add up.
-            -->
             <div class="mt-4 pt-3 border-t border-calm-2" data-testid="admin-diag-unhomed-causes">
               <h3 class="text-sm font-bold text-carbon">Why this spend has no Business Unit</h3>
               <p class="text-xs text-carbon-3 mt-0.5 mb-2">
@@ -3003,15 +2518,6 @@ function pretty(obj: unknown): string {
                 unaffected.
               </p>
 
-              <!--
-                An EMPTY month is decided by COUNTING SOURCE ROWS, never by two
-                sums netting to zero. Chargeable spend is signed, so a credit note
-                can net a month to $0.00 with real billed rows inside it, and the
-                sentence below would then hide the money the panel exists to show.
-                A zero row count is the only thing that actually means "nothing
-                arrived". Keep the predicate and this sentence saying the SAME
-                thing — they drifted apart once already.
-              -->
               <p
                 v-else-if="unhomedNothingToSplit"
                 class="text-sm text-carbon-3"
@@ -3076,14 +2582,6 @@ function pretty(obj: unknown): string {
                         </td>
                       </tr>
                     </tbody>
-                    <!--
-                      Separated on purpose (not a fifth row of the same list):
-                      pooled money is a DESIGNED residual, not a placement
-                      failure. Presented as a peer, a large percentage reads as
-                      one problem with one fix, and an operator would size a
-                      placement campaign against money no amount of placing can
-                      move. It still counts toward the same reconciled total.
-                    -->
                     <tbody class="border-t-2 border-calm">
                       <tr
                         v-for="c in unhomedProbe.causes.filter((x) => !x.placementFailure)"
@@ -3107,14 +2605,6 @@ function pretty(obj: unknown): string {
                           <template v-else>
                             {{ UNHOMED_HINTS[c.cause] }}
                             <span class="block mt-0.5 text-carbon-2">
-                              <!--
-                                NO REMEDIATION LINK. This card is a read-only
-                                probe and says so; a "Fix org homing →" button
-                                inside it was an action on a surface that states
-                                it has none. The fix is NAMED above and lives on
-                                the reconciliation surface, which is where it is
-                                done.
-                              -->
                               Fix: {{ UNHOMED_ACTIONS[c.cause].action }}
                               <strong>Owner: {{ UNHOMED_ACTIONS[c.cause].owner }}.</strong>
                             </span>
@@ -3131,21 +2621,6 @@ function pretty(obj: unknown): string {
                           {{ abUsd(unhomedProbe.residualUsd) }}
                         </td>
                         <td class="py-1 pr-3" />
-                        <!--
-                          SAYS EXACTLY WHAT THIS PROVES, and no more. The residual
-                          is total − Σ(causes): it detects money that is in the
-                          total and in NO cause. Two things it CANNOT detect, both
-                          of which an earlier draft of this copy claimed it could:
-                          money in the WRONG cause (moving a dollar between two
-                          causes leaves the sum unchanged — the card's own
-                          absorption sweep found four such moves with the residual
-                          at zero throughout), and a dollar dropped from one cause
-                          alongside a dollar double-counted in another, because
-                          those cancel inside a single equation over signed sums.
-                          Presenting $0.00 as proof the split is complete and
-                          un-doubled would be an overstatement on a governance
-                          surface. Say only that the causes sum.
-                        -->
                         <td class="py-1 text-carbon-3 font-normal">
                           Should be $0.00. Anything else means a dollar is unhomed for a reason
                           none of the causes above describes. The split is then incomplete and must
@@ -3164,15 +2639,6 @@ function pretty(obj: unknown): string {
                     </tbody>
                   </table>
 
-                  <!--
-                    THE WORKLIST. Row type follows the CAUSE, because the thing
-                    you would actually fix differs per cause: the two
-                    holding-node causes put every teammate on the same one or two
-                    nodes, so a unit-keyed row there would name something no
-                    admin surface can act on. Every list is capped and SAYS SO,
-                    with the money shown against the money in the bucket — a
-                    truncated list must never read as the whole bucket.
-                  -->
                   <div
                     v-for="w in unhomedVisibleWorklists"
                     :key="`wl-${w.cause}`"
@@ -3214,19 +2680,12 @@ function pretty(obj: unknown): string {
                   </div>
                 </template>
 
-                <!--
-                  What is NOT in the figure. Stops an operator chasing a
-                  discrepancy between this number and the unallocated dollars on
-                  the reconciliation surface, and stops them concluding the split
-                  is wrong when it is merely scoped.
-                -->
                 <p class="text-[11px] text-carbon-3 mb-3" data-testid="admin-diag-unhomed-scope">
                   This figure covers CHARGEABLE spend only. Unclassified provider bill lines and
                   chargeback-exempt spend can also carry no Business Unit; both are outside this
                   number by design and are reported elsewhere.
                 </p>
 
-                <!-- ── Can automatic placement work at all? ─────────────────── -->
                 <div class="mb-3" data-testid="admin-diag-unhomed-config">
                   <h4 class="text-xs font-bold text-carbon mb-1">Can automatic placement work at all?</h4>
                   <template v-if="!unhomedProbe.placementConfig">
@@ -3254,7 +2713,7 @@ function pretty(obj: unknown): string {
                       <template v-else-if="unhomedProbe.placementConfig.unitsWithCostCentreCode === 0">
                         <strong>None of the
                           {{ unhomedProbe.placementConfig.activeCostOwningUnits }} active
-                          Business Units carries a directory cost-centre code</strong>, so
+                          Business Units carries a directory code</strong> (the directory’s costCenter field), so
                         the DIRECT match on that code can never fire. That is one of two automatic
                         routes: the manager-chain walk below needs no codes and may still place
                         people. If both are unavailable, every bill-driven person lands on a
@@ -3263,8 +2722,8 @@ function pretty(obj: unknown): string {
                       <template v-else>
                         <strong>{{ unhomedProbe.placementConfig.unitsWithCostCentreCode }} of
                           {{ unhomedProbe.placementConfig.activeCostOwningUnits }} active
-                          Business Units carry a directory cost-centre code.</strong>
-                        A person is placed automatically only when their directory cost centre
+                          Business Units carry a directory code.</strong>
+                        A person is placed automatically only when the code in their directory record
                         matches one of these codes — a unit without a code can never be matched,
                         however correct the rest of the tree is.
                       </template>
@@ -3279,7 +2738,7 @@ function pretty(obj: unknown): string {
                         units.</strong>
                       An owner is the person accountable for a unit’s spend, and ownership is also
                       the signal that places someone by their manager chain when
-                      their directory cost-centre code does not match. With no owners, neither the accountability nor that placement
+                      their directory code does not match. With no owners, neither the accountability nor that placement
                       path exists.
                       <template v-if="unhomedProbe.placementConfig.activeOwners > 0">
                         {{ unhomedProbe.placementConfig.ownersWithDirectoryIdentity }} of them carry
@@ -3290,7 +2749,6 @@ function pretty(obj: unknown): string {
                   </template>
                 </div>
 
-                <!-- ── Who can see Business Unit reporting right now ──────────── -->
                 <div class="mb-3" data-testid="admin-diag-unhomed-visibility">
                   <h4 class="text-xs font-bold text-carbon mb-1">Who can see Business Unit reporting right now</h4>
                   <p class="text-[11px] text-carbon-3 mb-1">
@@ -3323,17 +2781,8 @@ function pretty(obj: unknown): string {
                   </table>
                 </div>
 
-                <!-- ── Is this getting worse? ───────────────────────────────── -->
                 <div data-testid="admin-diag-unhomed-history">
                   <h4 class="text-xs font-bold text-carbon mb-1">Is this getting worse?</h4>
-                  <!--
-                    No "could not be read" branch: the trend's money comes out of
-                    the SAME statement as the figure above it, so a history that
-                    could not be read is a probe that could not be read, and the
-                    section-level "No reading" above already says so. What CAN
-                    fail on its own is a month's finance period, and that is a
-                    per-month "Unknown" rather than a blanked trend.
-                  -->
                   <p class="text-[11px] text-carbon-3 mb-1">
                     Unhomed chargeable spend by month, against total chargeable spend for the same
                     month. The series is <strong>half live, half snapshot</strong>. Per-teammate
@@ -3363,14 +2812,6 @@ function pretty(obj: unknown): string {
                           <template v-if="h.state === 'measured'">
                             {{ abUsd(h.unhomedUsd ?? undefined) }} unhomed of
                             {{ abUsd(h.chargeableUsd ?? undefined) }}
-                            <!--
-                              A month whose chargeable NETS to $0.00 (a credit
-                              note, a negative reconciliation) still has real
-                              unhomed dollars inside it, and its share is
-                              UNDEFINED — not 0%, not Infinity%. Printing an
-                              invented percentage here would replace one false
-                              statement with another.
-                            -->
                             <template v-if="h.sharePct !== null">({{ h.sharePct.toFixed(1) }}%)</template>
                             <template v-else>· share undefined: this month’s chargeable nets to $0.00</template>
                             <span v-if="h.partial" class="text-carbon-3">· month still in progress</span>
@@ -3405,217 +2846,10 @@ function pretty(obj: unknown): string {
         </template>
         <AdminPageSkeleton v-else :rows="4" :toolbar="false" />
       </UiCard>
-
-      <UiCard accent="hunger" class="lg:col-span-2" data-testid="admin-diag-attribution-gaps">
-        <div class="flex items-start justify-between gap-4 mb-3">
-          <div>
-            <h2 class="text-sm font-bold text-carbon">Attribution gaps</h2>
-            <p class="text-xs text-carbon-3 mt-0.5">
-              Devices minting ingest credentials (so they are emitting) whose attributed spend has
-              fallen days behind. Azure accepting an export does not mean it was attributed.
-            </p>
           </div>
-          <UiButton kind="secondary" size="sm" :disabled="gapsPending" @click="refreshGaps()">
-            {{ gapsPending ? 'Checking…' : 'Re-check' }}
-          </UiButton>
-        </div>
-
-        <UiFetchErrorBanner v-if="gapsError" :error="gapsError" label="attribution gaps" @retry="refreshGaps" />
-        <template v-else-if="gapsData">
-          <p v-if="!gapsData.reachable" class="text-sm text-brand-hunger">
-            Probe failed: {{ gapsData.error }}
-          </p>
-          <p v-else-if="gapsData.count === 0" class="text-sm text-brand-harmony">
-            No gaps — every live device has attributed spend within the window.
-          </p>
-          <div v-else>
-            <p class="text-sm font-bold text-brand-hunger mb-2">
-              {{ gapsData.count }} device{{ gapsData.count === 1 ? '' : 's' }} emitting without attribution
-            </p>
-            <table class="w-full text-xs">
-              <thead>
-                <tr class="text-carbon-3 text-left">
-                  <th scope="col" class="py-1 pr-3 font-medium">Teammate</th>
-                  <th scope="col" class="py-1 pr-3 font-medium">Device</th>
-                  <th scope="col" class="py-1 pr-3 font-medium">Last emitted</th>
-                  <th scope="col" class="py-1 pr-3 font-medium">Last attributed</th>
-                  <th scope="col" class="py-1 pr-3 font-medium">Behind by</th>
-                  <th scope="col" class="py-1 font-medium">Client vs server</th>
-                </tr>
-              </thead>
-              <tbody>
-                <template v-for="i in gapsData.instances" :key="i.instanceId">
-                  <tr class="border-t border-calm-2">
-                    <td class="py-1 pr-3">{{ i.email ?? '—' }}</td>
-                    <td class="py-1 pr-3 font-mono">{{ i.instanceId.slice(0, 8) }}</td>
-                    <td class="py-1 pr-3">{{ i.lastBearerAt?.slice(0, 16) }}</td>
-                    <td class="py-1 pr-3">{{ i.lastAttributedAt?.slice(0, 16) ?? 'never' }}</td>
-                    <td class="py-1 pr-3 font-bold text-brand-hunger">{{ gapDays(i.gapHours) }}</td>
-                    <td class="py-1">
-                      <UiButton
-                        kind="secondary"
-                        size="sm"
-                        :disabled="diagnosing === i.instanceId"
-                        :data-testid="`admin-diag-diagnose-${i.instanceId}`"
-                        @click="diagnoseInstance(i.instanceId, i.gapHours)"
-                      >
-                        {{ diagnosing === i.instanceId ? 'Checking ingest…' : 'Diagnose' }}
-                      </UiButton>
-                    </td>
-                  </tr>
-                  <!--
-                    The answer to the ONE question that splits the outage in half:
-                    is this device's telemetry in ingest at all for the gap window?
-                    Rendered under the row it belongs to so the evidence and the
-                    verdict are never read apart.
-                  -->
-                  <tr v-if="diagnosis[i.instanceId]" class="border-t border-calm-2 bg-calm-1/40">
-                    <td colspan="6" class="py-2 px-2">
-                      <template v-if="'failed' in diagnosis[i.instanceId]!">
-                        <p class="text-xs text-brand-hunger">
-                          Probe failed — this is NOT evidence about the device:
-                          {{ (diagnosis[i.instanceId] as { failed: string }).failed }}
-                        </p>
-                      </template>
-                      <template v-else>
-                        <div class="flex items-center gap-2 mb-1">
-                          <UiBadge :kind="telemetryVerdictBadge((diagnosis[i.instanceId] as InstanceTelemetryResp).verdict).kind">
-                            {{ telemetryVerdictBadge((diagnosis[i.instanceId] as InstanceTelemetryResp).verdict).label }}
-                          </UiBadge>
-                          <span class="text-[11px] text-carbon-3">
-                            window {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).windowHours }}h
-                          </span>
-                        </div>
-                        <p class="text-xs text-carbon-2 mb-1">
-                          {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).interpretation }}
-                        </p>
-                        <p class="text-[11px] text-carbon-3 font-mono">
-                          ingest:
-                          <template v-if="(diagnosis[i.instanceId] as InstanceTelemetryResp).ingest.reachable">
-                            {{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { records: number }).records }} record(s),
-                            {{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { usageRecords: number }).usageRecords }} usage
-                          </template>
-                          <template v-else>
-                            unreadable ({{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { error: string | null }).error }})
-                          </template>
-                          &nbsp;·&nbsp; ledger: {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.records }} record(s)
-                        </p>
-                        <!--
-                          Client-asserted (mig 0092, 0150). Shown because it is the first
-                          thing you want once the verdict says "client side" — and
-                          "not reported" is itself the answer: the device is on a
-                          build older than the one that reports its version.
-                        -->
-                        <p class="text-[11px] text-carbon-3 mt-1">
-                          client claims — plugin
-                          <strong>{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientPluginVersion ?? 'not reported' }}</strong>,
-                          CLI
-                          <strong>{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientCliVersion ?? 'not reported' }}</strong>,
-                          platform
-                          <strong data-testid="client-platform">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientPlatform ?? 'not reported' }}</strong>,
-                          surface
-                          <strong data-testid="client-surface">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientSurface ?? 'not reported' }}</strong>
-                          <template v-if="(diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.clientVersionAt">
-                            (as of {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance!.clientVersionAt!.slice(0, 16) }})
-                          </template>
-                          · last setup
-                          <strong data-testid="setup-mode">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.setupMode ?? 'not reported' }}</strong>
-                          — self-reported, not attested.
-                        </p>
-                      </template>
-                    </td>
-                  </tr>
-                </template>
-              </tbody>
-            </table>
-
-            <!--
-              The recovery lever. The reader has always accepted a lookback up to
-              90 days; nothing an admin could touch ever passed it, so a backlog
-              older than a week was unrecoverable from the product. Enqueue-only:
-              a 90-day read cannot be served inside the ~120s worker gateway.
-            -->
-            <div class="mt-4 pt-3 border-t border-calm-2" data-testid="admin-diag-recovery">
-              <div v-if="canRecover" class="flex flex-wrap items-center gap-3">
-                <div>
-                  <label class="text-xs text-carbon-3 mr-2" for="recovery-lookback">Re-read window (days)</label>
-                  <input
-                    id="recovery-lookback"
-                    v-model.number="recoveryLookbackDays"
-                    type="number"
-                    min="1"
-                    max="90"
-                    class="w-20 text-xs border border-calm rounded px-2 py-1"
-                  >
-                </div>
-                <UiButton
-                  kind="primary"
-                  size="sm"
-                  :disabled="recoverySubmitting || recoveryData?.inFlight || gapsData.count === 0"
-                  data-testid="admin-diag-recovery-submit"
-                  @click="requestRecovery()"
-                >
-                  {{ recoverySubmitting ? 'Queueing…' : `Re-read these ${gapsData.count} device(s)` }}
-                </UiButton>
-                <p v-if="recoveryData?.inFlight" class="text-xs text-carbon-3">
-                  An operator recovery is already in flight. They run one at a time; the
-                  daily pass yields to them between ticks.
-                </p>
-              </div>
-              <p v-else class="text-xs text-carbon-3">
-                Requesting a re-read needs the Admin role — it is not region-bounded and
-                it spends Log Analytics query budget. Diagnose above is available to you; the
-                progress below is read-only.
-              </p>
-              <p class="text-[11px] text-carbon-3 mt-2">
-                Re-reads the listed devices at a wider ingest window with a full re-scan, so
-                already-ingested spend older than the usual 7-day window can be joined.
-                Queued and drained in slices — <strong>accepted is not recovered</strong>; the
-                progress below is what says whether anything was actually written.
-              </p>
-              <p v-if="recoveryMessage" class="text-xs text-carbon-2 mt-2">{{ recoveryMessage }}</p>
-
-              <div v-if="recoveryData?.requests?.length" class="mt-3">
-                <div class="flex items-center justify-between mb-1">
-                  <span class="text-xs font-medium text-carbon-3">Recent recoveries</span>
-                  <UiButton kind="secondary" size="sm" :disabled="recoveryPending" @click="refreshRecovery()">
-                    {{ recoveryPending ? 'Refreshing…' : 'Refresh' }}
-                  </UiButton>
-                </div>
-                <table class="w-full text-[11px]">
-                  <thead>
-                    <tr class="text-carbon-3 text-left">
-                      <th scope="col" class="py-1 pr-3 font-medium">Requested</th>
-                      <th scope="col" class="py-1 pr-3 font-medium">Window</th>
-                      <th scope="col" class="py-1 pr-3 font-medium">Status</th>
-                      <th scope="col" class="py-1 pr-3 font-medium">Progress</th>
-                      <th scope="col" class="py-1 pr-3 font-medium">Rows written</th>
-                      <th scope="col" class="py-1 font-medium">Errors</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="r in recoveryData.requests" :key="r.id" class="border-t border-calm-2">
-                      <td class="py-1 pr-3">{{ r.requestedAt?.slice(0, 16) }}</td>
-                      <td class="py-1 pr-3">{{ r.lookbackDays }}d<span v-if="r.kind === 'scheduled'"> · daily pass</span></td>
-                      <td class="py-1 pr-3">{{ r.status }}<span v-if="r.error"> — {{ r.error }}</span></td>
-                      <td class="py-1 pr-3">{{ r.instancesProcessed }}/{{ r.instanceCount }} ({{ r.percentComplete }}%)</td>
-                      <!-- Kept visually distinct from progress: 100% processed with
-                           zero rows is a real, informative outcome, not a failure. -->
-                      <td class="py-1 pr-3 font-bold">{{ r.rowsWritten }}</td>
-                      <td class="py-1">{{ r.errors }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </template>
-        <AdminPageSkeleton v-else :rows="3" :toolbar="false" />
-      </UiCard>
-
-      <!-- Card D — Provider wire shape. Platform-admin only; button-triggered
-           because the live mode issues real provider calls. Shape only: a
-           successful response body is never rendered. -->
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Provider wire shape'" :status="'unknown'"  testid="admin-support-wire">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="vision" class="lg:col-span-2" data-testid="admin-diag-wire-shape">
         <div class="flex items-center justify-between mb-3">
           <UiEyebrow>Provider wire shape</UiEyebrow>
@@ -3680,10 +2914,6 @@ function pretty(obj: unknown): string {
             </p>
             <p class="text-xs text-carbon-3 mt-1">{{ wireData.note }}</p>
 
-            <!-- The headline result. These are key paths the payload carries and
-                 our Zod schema does not declare — fields TokenScope receives and
-                 ignores. This is the defect class the whole card exists for, so
-                 it renders above the per-surface detail, never inside it. -->
             <div class="mt-4" data-testid="admin-diag-wire-undeclared">
               <div class="flex items-center gap-2 mb-2">
                 <h2 class="text-sm font-bold text-carbon">Received but not declared by our schema</h2>
@@ -3716,7 +2946,6 @@ function pretty(obj: unknown): string {
               </div>
             </div>
 
-            <!-- Per-surface detail. -->
             <div class="mt-5 space-y-3">
               <div
                 v-for="s in wireSurfaces"
@@ -3737,9 +2966,6 @@ function pretty(obj: unknown): string {
                 </div>
                 <div class="text-[11px] font-mono text-carbon-3 break-all mt-1">{{ s.endpoint }}</div>
 
-                <!-- Not configured is a NEUTRAL expected state, not a failure:
-                     an environment wired to one Anthropic variant legitimately
-                     has no org for the other. -->
                 <p v-if="s.status === 'not-configured'" class="text-xs text-carbon-2 mt-2">
                   {{ s.reason }}
                 </p>
@@ -3749,8 +2975,6 @@ function pretty(obj: unknown): string {
                     HTTP <span class="font-mono font-bold">{{ s.error?.status }}</span>
                     <span v-if="s.error?.status === 0"> — no response received (transport failure)</span>
                   </p>
-                  <!-- Raw provider error text, deliberately: a classified reason
-                       hides the cause. Credentials are removed; long bodies cut. -->
                   <pre class="mt-1 text-[11px] font-mono bg-calm-1 text-carbon p-2 rounded overflow-x-auto whitespace-pre-wrap break-all">{{ s.error?.bodyText }}</pre>
                   <p v-if="s.error?.truncated" class="text-[11px] text-carbon-3">Body truncated.</p>
                 </template>
@@ -3768,8 +2992,6 @@ function pretty(obj: unknown): string {
                     <div class="mt-1">{{ s.request.note }}</div>
                   </div>
 
-                  <!-- Bound AND scope of the stored scan, stated rather than silently
-                       applied: which rows were read is as load-bearing as how many. -->
                   <p v-if="s.scan" class="mt-2 text-[11px] text-carbon-3">
                     Scanned <strong>{{ s.scan.rowsScanned }}</strong> of at most {{ s.scan.rowLimit }}
                     <span class="font-mono">{{ s.scan.source }}</span> rows from the last
@@ -3779,9 +3001,6 @@ function pretty(obj: unknown): string {
                     </span>
                   </p>
 
-                  <!-- Zero rows scanned is at least three different facts, and they
-                       demand different actions. The unfiltered counts are what tells
-                       "nothing was written" apart from "rows exist, none matched". -->
                   <p
                     v-if="s.scan?.unfiltered"
                     class="mt-1 text-[11px] text-carbon-2"
@@ -3794,9 +3013,6 @@ function pretty(obj: unknown): string {
                     <span class="block text-carbon-3">{{ s.scan.unfiltered.note }}</span>
                   </p>
 
-                  <!-- A two-step read (report envelope + one signed NDJSON file).
-                       The bound is stated for the same reason the stored scan states
-                       its row cap: a silent cap reads as "we looked at everything". -->
                   <p
                     v-if="s.fetchBound"
                     class="mt-2 text-[11px] text-carbon-2"
@@ -3815,9 +3031,6 @@ function pretty(obj: unknown): string {
                     <span class="block text-carbon-3">{{ s.fetchBound.note }}</span>
                   </p>
 
-                  <!-- The stored mode reads PARSED payloads, so a stripping Zod object
-                       hides anything nested inside it. Say so, or "no undeclared
-                       fields here" reads as evidence of absence. -->
                   <p
                     v-if="s.unobservable?.paths.length"
                     class="mt-2 text-[11px] text-carbon-2"
@@ -3828,8 +3041,6 @@ function pretty(obj: unknown): string {
                     — {{ s.unobservable.note }}
                   </p>
 
-                  <!-- data_refreshed_at: we parse it on both Enterprise reports
-                       and have never read it. Rows after it are an incomplete tail. -->
                   <p v-if="s.freshness" class="mt-2 text-[11px] text-carbon-2">
                     <strong>data_refreshed_at:</strong>
                     <span class="font-mono">{{ s.freshness.dataRefreshedAt ?? 'absent' }}</span>
@@ -3881,9 +3092,6 @@ function pretty(obj: unknown): string {
                     </div>
                   </div>
 
-                  <!-- Absent AND optional. Reported, but not as drift: our schema
-                       makes no presence claim for these, so calling their absence
-                       a change would put a red badge on every run. -->
                   <p
                     v-if="s.drift?.absentOptional?.length"
                     class="mt-2 text-[11px] text-carbon-3"
@@ -3927,7 +3135,6 @@ function pretty(obj: unknown): string {
                           <td class="px-3 py-2 text-[11px] text-carbon-2 break-all">
                             <span v-if="p.distinctValues" class="font-mono">{{ p.distinctValues.join(', ') }}</span>
                             <span v-else-if="p.valuesWithheld" class="text-carbon-3 italic">{{ wireWithheldLabel(p.valuesWithheld) }}</span>
-                            <span v-else class="text-carbon-3">—</span>
                           </td>
                         </tr>
                       </tbody>
@@ -3943,9 +3150,318 @@ function pretty(obj: unknown): string {
           </p>
         </template>
       </UiCard>
-    </div>
+          </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Database performance'" :status="'unknown'"  testid="admin-support-dbperf">
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <UiCard
+        accent="harmony"
+        class="lg:col-span-2"
+        data-testid="admin-diag-db-performance"
+        :aria-busy="dbPerfPending ? 'true' : 'false'"
+      >
+        <div class="flex items-center justify-between mb-3">
+          <UiEyebrow>Database performance</UiEyebrow>
+          <UiButton
+            kind="secondary"
+            size="sm"
+            :disabled="dbPerfPending"
+            data-testid="admin-diag-db-performance-run"
+            @click="launchDbPerf()"
+          >
+            {{ dbPerfPending ? 'Running…' : dbPerfHasRun ? 'Run database check again' : 'Run database check' }}
+          </UiButton>
+        </div>
+        <p class="text-xs text-carbon-3 mb-3">
+          The database's own statistics views, read by the app's connection —
+          slowest statements, sequential-scan pressure, cache behaviour, unused
+          indexes, sizes and the server settings that govern them. Read-only and
+          bounded; nothing here resets a counter. Every row rolls partitions up to
+          their parent table.
+        </p>
+
+        <p
+          v-if="dbPerfError && dbPerfError.statusCode === 403"
+          class="text-sm text-carbon-3"
+          data-testid="admin-diag-db-performance-scoped"
+        >
+          Scoped out — this probe names every table, index and server setting in the
+          estate, so it is Admin only. The rest of this page is unaffected.
+        </p>
+        <div v-else-if="dbPerfError" data-testid="admin-diag-db-performance-error">
+          <UiFetchErrorBanner
+            :error="dbPerfError"
+            label="the database performance probe"
+            @retry="launchDbPerf"
+          />
+        </div>
+
+        <p
+          v-else-if="!dbPerfHasRun"
+          class="text-sm text-carbon-2"
+          data-testid="admin-diag-db-performance-idle"
+        >
+          Not run. This check is launched on demand, not on page load.
+        </p>
+
+        <div v-else-if="dbPerfData == null" data-testid="admin-diag-db-performance-skeleton">
+          <AdminPageSkeleton :rows="4" :toolbar="false" />
+        </div>
+
+        <template v-else>
+          <p class="text-[11px] text-carbon-3 font-mono mb-4">
+            {{ dbPerfData.generatedAt.slice(0, 19) }}Z · top {{ dbPerfData.topN }} ·
+            {{ dbPerfData.budget.elapsedMs }}ms of a {{ dbPerfData.budget.deadlineMs }}ms budget ·
+            statement timeout {{ dbPerfData.budget.statementTimeoutMs }}ms
+          </p>
+
+          <div class="mb-5">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="text-sm font-bold text-carbon">Slowest statements (total time)</h3>
+              <UiBadge :kind="dbPerfData.statements.extension.ready ? 'rag-green' : 'neutral'">
+                {{ dbPerfData.statements.extension.ready ? 'pg_stat_statements loaded' : 'pg_stat_statements not loaded' }}
+              </UiBadge>
+            </div>
+            <p
+              v-if="dbPerfStatementsUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-statements-unavailable"
+            >
+              {{ dbPerfStatementsUnavailable }}
+            </p>
+            <template v-else>
+              <p
+                v-if="!dbPerfData.statements.extension.ready"
+                class="text-xs text-carbon-3"
+                data-testid="admin-diag-db-performance-statements-note"
+              >
+                {{ dbPerfData.statements.extension.note }}
+              </p>
+              <template v-else>
+                <p class="text-[11px] text-carbon-3 mb-2">
+                  {{ dbPerfData.statements.extension.note }}
+                </p>
+                <ul
+                  v-if="dbPerfData.statements.rows.length"
+                  class="divide-y divide-calm-2"
+                  data-testid="admin-diag-db-performance-statements"
+                >
+                  <li v-for="(s, i) in dbPerfData.statements.rows" :key="i" class="py-2">
+                    <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono text-carbon-2">
+                      <span class="font-bold text-carbon">{{ fmtMs(s.totalMs) }} total</span>
+                      <span>{{ s.calls.toLocaleString('en-US') }} calls</span>
+                      <span>mean {{ fmtMs(s.meanMs) }}</span>
+                      <span>max {{ fmtMs(s.maxMs) }}</span>
+                      <span>{{ s.rows.toLocaleString('en-US') }} rows</span>
+                    </div>
+                    <p class="mt-1 text-[11px] font-mono text-carbon-3 break-all">
+                      {{ s.query }}<span v-if="s.truncated">…</span>
+                    </p>
+                  </li>
+                </ul>
+                <p v-else class="text-xs text-carbon-3">
+                  No statements recorded yet for this database.
+                </p>
+              </template>
+            </template>
+          </div>
+
+          <div class="mb-5">
+            <h3 class="text-sm font-bold text-carbon mb-2">Sequential-scan pressure</h3>
+            <p
+              v-if="dbPerfSeqUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-seq-unavailable"
+            >
+              {{ dbPerfSeqUnavailable }}
+            </p>
+            <template v-else>
+              <p class="text-[11px] text-carbon-3 mb-2">
+                Highlighted when a table over {{ SEQ_SCAN_TUPLE_FLOOR.toLocaleString('en-US') }} live rows is
+                read sequentially more than it is read by index. A small lookup table
+                seq-scanning is the planner being right, not a finding.
+                <span class="font-mono" data-testid="admin-diag-db-performance-stats-window">
+                  {{ statsWindowLabel(dbPerfData.statsWindow, dbPerfData.generatedAt) }}
+                  A major-version upgrade resets them, and a single table or index can be reset on
+                  its own without moving that date.
+                </span>
+              </p>
+              <ul
+                v-if="dbPerfData.sequentialScans.length"
+                class="divide-y divide-calm-2"
+                data-testid="admin-diag-db-performance-seq"
+              >
+                <li
+                  v-for="t in dbPerfData.sequentialScans"
+                  :key="t.table"
+                  class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
+                  :data-testid="`admin-diag-db-performance-seq-${t.table}`"
+                >
+                  <span :class="seqScanPressure(t) ? 'text-brand-hunger font-bold' : 'text-carbon-2'">
+                    {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
+                  </span>
+                  <span class="text-carbon-3">
+                    seq {{ t.seqScan.toLocaleString('en-US') }} · rows read {{ t.seqTupRead.toLocaleString('en-US') }} ·
+                    idx {{ t.idxScan.toLocaleString('en-US') }} · live {{ t.liveTuples.toLocaleString('en-US') }}
+                    <span
+                      v-if="analyzeLabel(t, dbPerfData.generatedAt)"
+                      class="text-carbon-3"
+                      :data-testid="`admin-diag-db-performance-analyze-${t.table}`"
+                    >· {{ analyzeLabel(t, dbPerfData.generatedAt) }}</span>
+                  </span>
+                </li>
+              </ul>
+              <p v-else class="text-xs text-carbon-3">No user tables reported.</p>
+            </template>
+          </div>
+
+          <div class="mb-5">
+            <h3 class="text-sm font-bold text-carbon mb-2">Cache behaviour (block hits vs reads)</h3>
+            <p
+              v-if="dbPerfCacheUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-cache-unavailable"
+            >
+              {{ dbPerfCacheUnavailable }}
+            </p>
+            <ul
+              v-else-if="dbPerfData.cache.length"
+              class="divide-y divide-calm-2"
+              data-testid="admin-diag-db-performance-cache"
+            >
+              <li
+                v-for="t in dbPerfData.cache"
+                :key="t.table"
+                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
+              >
+                <span class="text-carbon-2">
+                  {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
+                </span>
+                <span class="text-carbon-3">
+                  hit ratio <span class="text-carbon font-bold">{{ fmtRatio(t.hitRatio) }}</span> ·
+                  heap {{ t.heapHit.toLocaleString('en-US') }}/{{ t.heapRead.toLocaleString('en-US') }} ·
+                  idx {{ t.idxHit.toLocaleString('en-US') }}/{{ t.idxRead.toLocaleString('en-US') }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="text-xs text-carbon-3">No I/O statistics reported.</p>
+          </div>
+
+          <div class="mb-5">
+            <h3 class="text-sm font-bold text-carbon mb-2">Unused indexes</h3>
+            <p
+              v-if="dbPerfUnusedUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-unused-unavailable"
+            >
+              {{ dbPerfUnusedUnavailable }}
+            </p>
+            <template v-else>
+              <p class="text-[11px] text-carbon-3 mb-2">
+                Never scanned and at least {{ fmtBytes(dbPerfData.unusedIndexes.minBytes) }}. They cost
+                every write and their storage for nothing. Unique, primary-key AND
+                exclusion-constraint indexes are excluded — they back a constraint, and an
+                exclusion index is enforced on write rather than scanned.
+                <span class="font-mono" data-testid="admin-diag-db-performance-unused-caveat">
+                  "Never" reaches back no earlier than the last database-wide reset, and an
+                  individual index may have been reset more recently.
+                  {{ statsWindowLabel(dbPerfData.statsWindow, dbPerfData.generatedAt) }}
+                  Over a short window an index used weekly looks identical to a dead one, so do
+                  not drop on this alone.
+                </span>
+              </p>
+              <ul
+                v-if="dbPerfData.unusedIndexes.rows.length"
+                class="divide-y divide-calm-2"
+                data-testid="admin-diag-db-performance-unused"
+              >
+                <li
+                  v-for="ix in dbPerfData.unusedIndexes.rows"
+                  :key="ix.index"
+                  class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
+                  :data-testid="`admin-diag-db-performance-unused-${ix.index}`"
+                >
+                  <span class="text-carbon-2">{{ ix.index }} <span class="text-carbon-3">on {{ ix.table }}</span></span>
+                  <span class="text-carbon font-bold">{{ fmtBytes(ix.bytes) }}</span>
+                </li>
+              </ul>
+              <p v-else class="text-xs text-carbon-3">
+                None — every index over the floor has been scanned at least once.
+              </p>
+            </template>
+          </div>
+
+          <div class="mb-5">
+            <h3 class="text-sm font-bold text-carbon mb-2">Largest tables</h3>
+            <p
+              v-if="dbPerfSizesUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-sizes-unavailable"
+            >
+              {{ dbPerfSizesUnavailable }}
+            </p>
+            <ul
+              v-else-if="dbPerfData.sizes.length"
+              class="divide-y divide-calm-2"
+              data-testid="admin-diag-db-performance-sizes"
+            >
+              <li
+                v-for="t in dbPerfData.sizes"
+                :key="t.table"
+                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
+                :data-testid="`admin-diag-db-performance-size-${t.table}`"
+              >
+                <span class="text-carbon-2">
+                  {{ t.table }}<span v-if="t.partitions" class="text-carbon-3"> ({{ t.partitions }} partitions)</span>
+                </span>
+                <span class="text-carbon-3">
+                  <span class="text-carbon font-bold">{{ fmtBytes(t.totalBytes) }}</span> total ·
+                  table {{ fmtBytes(t.tableBytes) }} · indexes {{ fmtBytes(t.indexBytes) }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="text-xs text-carbon-3">No user tables reported.</p>
+          </div>
+
+          <div>
+            <h3 class="text-sm font-bold text-carbon mb-2">Server settings</h3>
+            <p
+              v-if="dbPerfSettingsUnavailable"
+              class="text-xs text-brand-hunger font-mono"
+              data-testid="admin-diag-db-performance-settings-unavailable"
+            >
+              {{ dbPerfSettingsUnavailable }}
+            </p>
+            <ul
+              v-else-if="dbPerfData.settings.length"
+              class="divide-y divide-calm-2"
+              data-testid="admin-diag-db-performance-settings"
+            >
+              <li
+                v-for="st in dbPerfData.settings"
+                :key="st.name"
+                class="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px] font-mono"
+                :data-testid="`admin-diag-db-performance-setting-${st.name}`"
+              >
+                <span class="text-carbon-2">{{ st.name }}</span>
+                <span class="text-carbon-3">
+                  <span class="text-carbon font-bold">{{ st.display || '(empty)' }}</span>
+                  · {{ st.source }}
+                  <span v-if="st.pendingRestart" class="text-brand-hunger">· restart pending</span>
+                </span>
+              </li>
+            </ul>
+            <p v-else class="text-xs text-carbon-3">No settings reported.</p>
+          </div>
+        </template>
+      </UiCard>
+          </div>
+        </AdminHealthFold>
+      </UiCard>
+    </section>
   </div>
   <div v-else class="max-w-[1600px] mx-auto px-10 py-16 text-center" data-admin-page="/admin/diagnostics">
     <div class="text-lg font-bold text-carbon">Admin access required.</div>
   </div>
 </template>
+

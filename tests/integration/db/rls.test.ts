@@ -1,13 +1,3 @@
-/*
- * RLS — region + org-path scoping enforce visibility on attribution_record
- * + project; admin/global-finops bypass.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 2 testing: "RLS scope enforcement".
- *
- * Critical PostgreSQL behaviour: RLS policies don't apply to the table's
- * OWNER by default — we explicitly create a non-owner role inside the
- * test and run scoped queries as that role.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
@@ -23,9 +13,6 @@ let scopedDb: PostgresJsDatabase<typeof schema>
 beforeAll(async () => {
   t = await startTestDb()
 
-  // Create a non-owner role so RLS actually applies. Roles are CLUSTER-global
-  // (not per-database): on a fresh testcontainer they never pre-exist, but on
-  // a shared TEST_PG_URL server they survive between runs — tolerate that.
   await t.client.unsafe(`
     DO $$ BEGIN
       CREATE ROLE tokenscope_app NOLOGIN;
@@ -45,7 +32,6 @@ beforeAll(async () => {
   scopedClient = postgres(url.toString(), { max: 2, idle_timeout: 5 })
   scopedDb = drizzle(scopedClient, { schema })
 
-  // ── Two regions, two org units, two teammates, two projects, two records ──
   await t.client.unsafe(`
     INSERT INTO region (id, code, display_name) VALUES
       ('11111111-1111-1111-1111-111111111111', 'apac', 'APAC'),
@@ -148,13 +134,6 @@ describe('RLS — region + org_unit scope on attribution_record', () => {
     expect(rows.length).toBe(2)
   })
 
-  // S11 (b): `admin` is a REGION-scoped role (rbac.ts:44, requireRegionScope) —
-  // migration 0098 converges the region/org bypass disjuncts from
-  // `IN ('global-finops', 'admin')` to `IN ('global-finops', 'platform-admin')`.
-  // This assertion previously read "admin sees both regions", which certified
-  // the BUG (a region admin bypassing every other region) rather than the
-  // intended contract. Corrected here in lockstep with the migration that
-  // fixes it — see the migration header for why that pairing matters.
   it('admin (region-scoped) sees only their own region — not a cross-region bypass', async () => {
     const rows = await withRlsContext(
       scopedDb,
@@ -170,18 +149,11 @@ describe('RLS — region + org_unit scope on attribution_record', () => {
     expect(rows[0]!.region_id).toBe('11111111-1111-1111-1111-111111111111')
   })
 
-  // S11 (a): the tests above connect as a NON-OWNER role specifically so the
-  // policies execute — but production does not have that role. The app
-  // connects to Postgres as the table OWNER (infra/modules/keyvault-secrets.bicep
-  // administratorLogin), and a table owner bypasses RLS entirely unless FORCE ROW
-  // LEVEL SECURITY is set (it deliberately is not — see 0098's migration header).
-  // Without this case, CI certifies a control production does not have: every
-  // test above could pass while the real deployed app enforces nothing.
   it('the OWNER connection bypasses RLS entirely — matches production topology', async () => {
     const rows = await t.client<{ region_id: string }[]>`
       SELECT region_id::text FROM attribution_record
     `
-    expect(rows.length).toBe(2) // both regions — the owner sees everything above
+    expect(rows.length).toBe(2)
   })
 })
 
@@ -207,8 +179,6 @@ describe('applyRlsContext — single-statement GUC installation (request-floor-p
       user_teammate_id: ctx.userTeammateId,
     })
 
-    // `true` (transaction-local) scoping: outside the tx none of the values
-    // survive — a later checkout must never inherit an identity.
     const after = await scopedDb.execute(sql`SELECT
       current_setting('app.user_region_id', true)   AS user_region_id,
       current_setting('app.user_teammate_id', true) AS user_teammate_id`)
@@ -247,14 +217,7 @@ describe('RLS — org_unit (S11 c): mirrors orgSubtreeScopePredicate(), recursio
     expect(rows.length).toBe(2)
   })
 
-  // THE RECURSION HAZARD the story calls out explicitly: placed_below_region_root()
-  // queries org_unit FROM INSIDE org_unit's own policy. If that function were not
-  // SECURITY DEFINER, Postgres would raise "infinite recursion detected in policy
-  // for relation org_unit" the moment a non-owner role queries this table with a
-  // non-admin, non-global-finops role (the only arm that calls the function). The
-  // fixture's org_unit rows have parent_id = NULL (they ARE the region root), so
-  // placed_below_region_root() correctly returns false and this developer sees
-  // zero rows — the assertion that matters is that the query does not throw.
+  // why(rls): placed_below_region_root() reads org_unit from inside org_unit's own policy, so it must be SECURITY DEFINER or the query recurses infinitely.
   it('does not recurse for a developer/manager role (the arm that calls placed_below_region_root())', async () => {
     await expect(
       withRlsContext(
@@ -303,11 +266,6 @@ describe('RLS — teammate (S11 c): same role-split contract as org_unit, self a
 })
 
 describe('RLS drift guard', () => {
-  // Catches the OTHER half of the coverage bug: a table with RLS enabled but NO
-  // policy at all denies every row to every non-owner role (silent all-deny),
-  // rather than being correctly scoped. rls-policy-coverage.test.ts checks the
-  // 'admin' role-list convergence; this checks the structural invariant that
-  // makes any policy's role list meaningful in the first place.
   it('every RLS-enabled table has at least one policy', async () => {
     const rows = await t.client<{ relname: string }[]>`
       SELECT c.relname
@@ -322,16 +280,10 @@ describe('RLS drift guard', () => {
     expect(rows.map((r) => r.relname)).toEqual([])
   })
 
-  // Fixed list of tables that MUST carry RLS (every table a migration has ever
-  // ENABLEd, per drizzle/migrations/*.sql, plus S11's three new ones). A future
-  // migration that drops RLS from one of these (e.g. a careless DROP TABLE /
-  // recreate, as happened to attribution_record during partitioning) fails this
-  // test instead of silently regressing coverage.
   it('every must-be-scoped table still has RLS enabled', async () => {
     const MUST_BE_SCOPED = [
       'attribution_record',
       'attribution_aggregate',
-      // session_attestation was renamed to instance_attestation in migration 0019.
       'instance_attestation',
       'allocation',
       'limit_policy',

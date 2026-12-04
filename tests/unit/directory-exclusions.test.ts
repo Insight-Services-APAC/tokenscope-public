@@ -1,9 +1,3 @@
-/*
- * directory-exclusions matcher — the pure policy logic (no DB). Locks in the
- * two load-bearing safety properties: FAIL-OPEN (empty patterns / null upn
- * match nothing → the cleanup worker deactivates nothing) and the MATCH-ALL
- * FOOTGUN guard (a one-char pattern can't empty every picker).
- */
 import { describe, it, expect } from 'vitest'
 import {
   isExcludedUpn,
@@ -76,17 +70,13 @@ describe('upnGlobMatches', () => {
 describe('upnGlobToSqlLike (DB-side match count)', () => {
   it('translates * → % and escapes LIKE metacharacters in literals', () => {
     expect(upnGlobToSqlLike('*@contoso.onmicrosoft.com')).toBe('%@contoso.onmicrosoft.com')
-    expect(upnGlobToSqlLike('svc_*@app.example.com')).toBe('svc\\_%@app.example.com') // _ escaped
+    expect(upnGlobToSqlLike('svc_*@app.example.com')).toBe('svc\\_%@app.example.com')
     expect(upnGlobToSqlLike('a*b*c@x.io')).toBe('a%b%c@x.io')
   })
 })
 
 describe('escapeLikeLiteral — the ILIKE search-term escaper the admin typeaheads bind (server/utils/sql-like.ts)', () => {
   it('escapes a literal underscore so ILIKE cannot read it as a single-character wildcard', () => {
-    // Unescaped, `_` is a LIKE/ILIKE single-char wildcard: an ILIKE search for
-    // 'a_b' would ALSO match 'axb'. Escaped, the term is a literal — pair with
-    // `ESCAPE ${LIKE_ESCAPE}` bound as a parameter (never `ESCAPE '\'` written
-    // into the template — see sql-like.ts's header for that trap).
     expect(escapeLikeLiteral('a_b')).toBe('a\\_b')
     expect(escapeLikeLiteral('a_b')).not.toBe('axb')
   })
@@ -112,7 +102,7 @@ describe('validateExclusionPattern — match-all footgun guard', () => {
   })
 
   it('rejects a domain with no literal label', () => {
-    expect(validateExclusionPattern('*@*.com')).not.toBeNull() // no real domain label
+    expect(validateExclusionPattern('*@*.com')).not.toBeNull()
   })
 
   it('rejects overly long patterns', () => {

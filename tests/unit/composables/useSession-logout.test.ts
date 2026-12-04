@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Sign-out must reach the provider logout even when the sidecar-clear POST
- * fails; otherwise the OIDC cookie survives a "signed out" click.
- *
- * The navigation itself sits behind `import.meta.client`, which is undefined
- * under plain Vitest, so this asserts what gates it: logout() completes and
- * clears the session instead of rejecting before reaching the redirect.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ref } from 'vue'
 

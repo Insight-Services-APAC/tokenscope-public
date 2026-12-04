@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Anthropic adapter — the ENTERPRISE-ANALYTICS branch (mig 0063 api_kind).
- * In-process Enterprise Analytics API stub + testcontainers Postgres.
- *
- * Proves:
- *   - scope.apiKind='enterprise-analytics' pulls user_usage_report + user_cost_report
- *     and emits ONE model_tokens ReconciledLine per (teammate, day): quantity = Σ
- *     total_tokens, amountUsd = Σ(cost ÷ 100), periodDate = bucket day, spendClass
- *     'estimated', subject = the EXACT (non-provisional) teammate.
- *   - the PER-PRODUCT breakdown is preserved in `raw` (engine collapses to per-day).
- *   - nullable / deleted actor emails are carried forward (skipped), not guessed.
- *   - scope.apiKind branch selection: 'claude-code-admin' (or unset) does NOT hit the
- *     enterprise endpoints.
- */
 import { createServer, type Server } from 'node:http'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -41,9 +27,7 @@ const usageActor = (email: string | null, deleted = false) => ({
   deleted,
 })
 
-// Tracks which endpoints the adapter hit (branch-selection assertion).
 let usagePathHit = false
-/** group_by[] as the ADAPTER actually sent it, per report. */
 const costGroupBySeen: string[][] = []
 const usageGroupBySeen: string[][] = []
 let costPathHit = false
@@ -75,7 +59,6 @@ beforeAll(async () => {
           data_refreshed_at: `${SPEND_DATE}T06:00:00Z`,
           data: onDay
             ? [
-                // Known dev, TWO products → two usage rows for one (teammate, day).
                 {
                   actor: usageActor(TEAM_EMAIL),
                   product: 'claude_code',
@@ -98,7 +81,6 @@ beforeAll(async () => {
                   total_tokens: 200,
                   requests: 1,
                 },
-                // Unknown email → carried forward (skip).
                 {
                   actor: usageActor('ghost@nowhere.com'),
                   product: 'claude_code',
@@ -106,7 +88,6 @@ beforeAll(async () => {
                   total_tokens: 999,
                   requests: 1,
                 },
-                // Deleted actor → carried forward (skip), even though email present.
                 {
                   actor: usageActor(TEAM_EMAIL, true),
                   product: 'claude_code',
@@ -122,16 +103,6 @@ beforeAll(async () => {
     }
     if (u.pathname === '/v1/organizations/analytics/user_cost_report') {
       costPathHit = true
-      /*
-       * Record what the ADAPTER asked for. The stub returns cost_type whatever
-       * the request says, so without this a caller that stopped requesting
-       * cost_type would leave every test green while production got null back
-       * and folded web-search cost into per-developer model_tokens.
-       *
-       * The poller has the same coverage; this is its sibling. The two callers
-       * build the array independently, so one being right proves nothing about
-       * the other.
-       */
       costGroupBySeen.push(u.searchParams.getAll('group_by[]'))
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(
@@ -141,7 +112,6 @@ beforeAll(async () => {
           next_page: null,
           data: onDay
             ? [
-                // claude_code: 250 cents -> $2.50
                 {
                   actor: usageActor(TEAM_EMAIL),
                   currency: 'USD',
@@ -151,7 +121,6 @@ beforeAll(async () => {
                   product: 'claude_code',
                   requests: 3,
                 },
-                // claude_api: 50 cents -> $0.50
                 {
                   actor: usageActor(TEAM_EMAIL),
                   currency: 'USD',
@@ -161,8 +130,6 @@ beforeAll(async () => {
                   product: 'claude_api',
                   requests: 1,
                 },
-                // web_search tool cost: 100 cents -> $1.00. Routes to its OWN category
-                // line (NOT folded into model_tokens) — consistent with the admin path.
                 {
                   actor: usageActor(TEAM_EMAIL),
                   currency: 'USD',
@@ -203,24 +170,19 @@ describe('Anthropic enterprise-analytics adapter branch', () => {
     const lines = await adapter.pull({ startDate: SPEND_DATE, endDate: SPEND_DATE })
 
     const model = lines.filter((l) => l.category === 'model_tokens')
-    expect(model).toHaveLength(1) // collapsed to ONE per-teammate-day line
+    expect(model).toHaveLength(1)
     const line = model[0]!
     expect(line.subject).toEqual({ kind: 'teammate', teammateId })
     expect(line.periodDate).toBe(SPEND_DATE)
     expect(line.spendClass).toBe('estimated')
-    // tokens: 1500 (claude_code) + 200 (claude_api) = 1700.
     expect(line.unit).toEqual({ quantity: 1700, unitType: 'tokens' })
-    // USD: (250 + 50) cents ÷ 100 = $3.00 — token cost ONLY (web_search excluded).
     expect(Number(line.amountUsd)).toBeCloseTo(3.0, 6)
 
-    // web_search tool cost routes to its OWN ORG-GRAIN category line (§8.5: not
-    // pro-rata'd onto developers — matches the admin path), NOT folded into model_tokens.
     const ws = lines.filter((l) => l.category === 'web_search')
     expect(ws).toHaveLength(1)
     expect(ws[0]!.subject).toEqual({ kind: 'org', costOwningUnitId: null })
     expect(Number(ws[0]!.amountUsd)).toBeCloseTo(1.0, 6)
 
-    // PER-PRODUCT breakdown preserved in raw.
     const raw = line.raw as { day: string; perProduct: Array<{ product: string; tokens: number; usd: number }> }
     expect(raw.day).toBe(SPEND_DATE)
     const byProduct = Object.fromEntries(raw.perProduct.map((p) => [p.product, p]))
@@ -233,7 +195,7 @@ describe('Anthropic enterprise-analytics adapter branch', () => {
   it('binds the REAL teammate, never a provisional shadow sharing the email', async () => {
     await t.client`
       INSERT INTO teammate (id, entra_oid, email, region_id, org_unit_id, provisional)
-      SELECT gen_random_uuid(), 'provisional:ea-shadow', ${TEAM_EMAIL}, region_id, org_unit_id, true
+      SELECT '00000000-0000-0000-0000-000000000001'::uuid, 'provisional:ea-shadow', ${TEAM_EMAIL}, region_id, org_unit_id, true
         FROM teammate WHERE entra_oid = 'oid-ea'`
     const adapter = createAnthropicAdapter(t.db, {
       externalRef: 'org-ea',
@@ -250,9 +212,6 @@ describe('Anthropic enterprise-analytics adapter branch', () => {
   it('api_kind branch selection: claude-code-admin / unset does NOT hit the enterprise endpoints', async () => {
     usagePathHit = false
     costPathHit = false
-    // claude-code-admin scope -> the legacy path (claude_code/cost_report). The stub
-    // 404s those, so the adapter yields no enterprise lines and never touches the
-    // analytics endpoints.
     const adapter = createAnthropicAdapter(t.db, {
       externalRef: 'org-ea',
       credential: { ...CRED_ENT, apiKind: 'claude-code-admin' },
@@ -266,13 +225,6 @@ describe('Anthropic enterprise-analytics adapter branch', () => {
 
 describe('the group_by the reconciliation adapter ACTUALLY sends', () => {
   it('asks the cost report for cost_type, and does not ask the usage report for it', () => {
-    /*
-     * The sibling of the poller's assertion. `cost_type` is what makes the
-     * adapter's org-grain aggregation reachable at all -- the field is null on
-     * every row until it is grouped, so `toolCostByCategory` had never once
-     * populated and web-search / code-execution cost folded into per-developer
-     * totals instead.
-     */
     expect(costGroupBySeen.length).toBeGreaterThan(0)
     for (const g of costGroupBySeen) expect(g).toContain('cost_type')
     for (const g of usageGroupBySeen) expect(g).not.toContain('cost_type')

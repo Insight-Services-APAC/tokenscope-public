@@ -1,29 +1,12 @@
 // @vitest-environment node
-/*
- * Budget requests (quota_request, mig 0165) through the real route handlers —
- * docs/design/project-requests/00-spec.md §5 and amendments A6/A7, A8, A9, A10,
- * A12.
- *
- * Pins:
- *   - only current members file; one pending per (project, requester);
- *   - who decides: the project's PM or an admin in scope, never an org-role
- *     manager who is not the PM;
- *   - approving raises the project total by EXACTLY $Y and the requester's
- *     personal figure by $Y, read through the real readers
- *     (fetchProjectAllocation, getMyUsage), on a shared-pool AND a per-developer
- *     project;
- *   - a second decision is 409, sequential or concurrent; ended project 409; no
- *     budget 409 — each leaving the request pending;
- *   - inbox: managers notified, their items resolved on the decision, requester
- *     told; no PM → the region's admins;
- *   - project delete still works with requests on it (cascade).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import { fetchProjectAllocation } from '../../../server/usage/consumption'
 import { getMyUsage } from '../../../server/utils/me-queries'
+import { withRlsContext, rlsRoleFor, type RlsContext } from '../../../server/db/rls'
+import { countsForViewer } from '../../../server/alerts'
 import listGet from '../../../server/api/v1/projects/[id]/budget-requests/index.get'
 import filePost from '../../../server/api/v1/projects/[id]/budget-requests/index.post'
 import withdrawPost from '../../../server/api/v1/projects/[id]/budget-requests/[reqId]/withdraw.post'
@@ -40,20 +23,20 @@ let otherRegionId = ''
 let pracId = ''
 
 const U = (n: number) => `9a1e0000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
-const PM = U(1) // developer-role PM of every project below
+const PM = U(1)
 const MEMBER = U(2)
-const MEMBER2 = U(3) // per-dev project: no cap row
-const MGR = U(4) // org-role manager in scope, not a PM
+const MEMBER2 = U(3)
+const MGR = U(4)
 const ADMIN = U(5)
 const ADMIN_OTHER = U(6)
 const PLATFORM = U(7)
 const OUTSIDER = U(8)
 
-let S = '' // shared pool
-let D = '' // per-developer
-let N = '' // no budget
-let E = '' // ended
-let X = '' // no PM
+let S = ''
+let D = ''
+let N = ''
+let E = ''
+let X = ''
 let poolS = ''
 
 type Handler = (e: never) => Promise<unknown>
@@ -163,7 +146,6 @@ async function mkAllocation(projectId: string, budget: number, teammateId: strin
   return a!.id
 }
 
-/** The two readers A7 names: the project total and the requester's own figure. */
 async function readers(projectId: string, code: string, teammateId: string) {
   const projectTotal = await fetchProjectAllocation(t.db, projectId)
   const usage = await getMyUsage(t.db, teammateId)
@@ -172,9 +154,37 @@ async function readers(projectId: string, code: string, teammateId: string) {
 }
 
 const inboxFor = (recipient: string, category: string) =>
-  t.client<{ ack_state: string; body: Record<string, unknown> }[]>`
-    SELECT ack_state, body FROM inbox_item WHERE recipient_teammate_id = ${recipient}::uuid AND category = ${category}
+  t.client<{ id: string; ack_state: string; subject: string; body: Record<string, unknown> }[]>`
+    SELECT id::text AS id, ack_state, subject, body FROM inbox_item
+     WHERE recipient_teammate_id = ${recipient}::uuid AND category = ${category}
+       AND ack_state IN ('unread', 'read', 'acknowledged')
     ORDER BY created_at DESC`
+
+const waitingCondition = (requestId: string) =>
+  t.client<{ project_id: string; region_id: string | null; teammate_id: string; cleared: boolean; facts: Record<string, unknown> }[]>`
+    SELECT project_id::text AS project_id, region_id::text AS region_id, teammate_id::text AS teammate_id,
+           cleared_at IS NOT NULL AS cleared, facts
+      FROM alert_condition WHERE kind = 'quota-request' AND subject_key = ${'quota-request:' + requestId}
+     ORDER BY opened_at`
+
+const decidedNotices = (requestId: string) =>
+  t.client<{ notice_id: string; teammate_id: string; facts: Record<string, unknown>; item_id: string | null; recipient: string | null }[]>`
+    SELECT n.id::text AS notice_id, n.teammate_id::text AS teammate_id, n.facts,
+           i.id::text AS item_id, i.recipient_teammate_id::text AS recipient
+      FROM alert_notice n
+      LEFT JOIN alert_delivery d ON d.alert_notice_id = n.id AND d.removed_at IS NULL
+      LEFT JOIN inbox_item i ON i.id = d.inbox_item_id AND i.category = 'quota-request-decided'
+     WHERE n.kind = 'quota-request-decided' AND n.subject_key = ${'quota-request:' + requestId}`
+
+const lineOf = (body: Record<string, unknown>, noticeId: string) =>
+  (body.lines as { noticeId: string | null; facts: Record<string, unknown> }[]).find((l) => l.noticeId === noticeId)
+
+const menuCount = async (who: string, menu: string): Promise<number> => {
+  const r = ROLE_OF[who]!
+  const ctx: RlsContext = { userTeammateId: who, userRole: rlsRoleFor(r.role), userRegionId: r.region(), userOrgPath: r.orgPath }
+  const counts = await withRlsContext(t.db, ctx, (tx) => countsForViewer(tx))
+  return counts[menu] ?? 0
+}
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -192,8 +202,8 @@ beforeAll(async () => {
     VALUES (${otherRegionId}::uuid, 'brb', 'default', 'BRB', 'bu', true) RETURNING id::text AS id`
   for (const [id, rr] of Object.entries(ROLE_OF)) {
     const unit = rr.region() === regionId ? pracId : root2!.id
-    await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role)
-      VALUES (${id}::uuid, ${'oid-' + id}, ${id + '@x.test'}, ${'Name ' + id.slice(-2)}, ${rr.region()}::uuid, ${unit}::uuid, ${rr.role})`
+    await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role, signed_in_at)
+      VALUES (${id}::uuid, ${'oid-' + id}, ${id + '@x.test'}, ${'Name ' + id.slice(-2)}, ${rr.region()}::uuid, ${unit}::uuid, ${rr.role}, now())`
   }
 
   S = await mkProject('BR-S')
@@ -219,11 +229,24 @@ afterAll(async () => {
 }, 30_000)
 
 describe('filing', () => {
-  it('a member files; the PM gets an inbox item; the request is audited', async () => {
+  it('a member files; the PM sees it as a count on My projects; the request is audited', async () => {
+    const pmBefore = await menuCount(PM, 'my-projects')
     const row = await file(MEMBER, S, { amount_usd: '50', reason: 'Load testing week' })
     expect(row).toMatchObject({ status: 'pending', amount_usd: '50.00' })
-    const items = await inboxFor(PM, 'quota-request')
-    expect(items[0]!.body).toMatchObject({ quota_request_id: row.id, project_code: 'BR-S', amount_usd: '50' })
+    const episodes = await waitingCondition(row.id)
+    expect(episodes).toHaveLength(1)
+    expect(episodes[0]).toMatchObject({ project_id: S, region_id: regionId, teammate_id: MEMBER, cleared: false })
+    expect(episodes[0]!.facts).toMatchObject({
+      quota_request_id: row.id,
+      project_code: 'BR-S',
+      amount_usd: '50',
+      line: 'Budget request on BR-S',
+      href: '/projects/BR-S',
+    })
+    expect(await menuCount(PM, 'my-projects')).toBe(pmBefore + 1)
+    expect(await menuCount(ADMIN, 'admin-project-requests')).toBe(0)
+    expect(await menuCount(MGR, 'my-projects')).toBe(0)
+    expect((await inboxFor(PM, 'quota-request')).length).toBe(0)
     const [a] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM audit_event WHERE event_type = 'budget-request-filed' AND subject_id = ${row.id}::uuid`
     expect(a!.n).toBe(1)
@@ -237,10 +260,19 @@ describe('filing', () => {
     expect(await status(file(MEMBER, E, { amount_usd: '10', reason: 'ended' }))).toBe(409)
   })
 
-  it('a project with no PM notifies its region’s admins', async () => {
-    await file(MEMBER, X, { amount_usd: '20', reason: 'nobody manages this' })
-    expect((await inboxFor(ADMIN, 'quota-request')).length).toBe(1)
-    expect((await inboxFor(ADMIN_OTHER, 'quota-request')).length).toBe(0)
+  it('a project with no PM shows on its region’s admins’ Project requests count (and platform admins’)', async () => {
+    const before = {
+      admin: await menuCount(ADMIN, 'admin-project-requests'),
+      platform: await menuCount(PLATFORM, 'admin-project-requests'),
+      pm: await menuCount(PM, 'my-projects'),
+    }
+    const row = await file(MEMBER, X, { amount_usd: '20', reason: 'nobody manages this' })
+    expect(await menuCount(ADMIN, 'admin-project-requests')).toBe(before.admin + 1)
+    expect(await menuCount(PLATFORM, 'admin-project-requests')).toBe(before.platform + 1)
+    expect(await menuCount(ADMIN_OTHER, 'admin-project-requests')).toBe(0)
+    expect(await menuCount(PM, 'my-projects')).toBe(before.pm)
+    expect((await waitingCondition(row.id)).map((c) => c.cleared)).toEqual([false])
+    expect((await inboxFor(ADMIN, 'quota-request')).length).toBe(0)
   })
 })
 
@@ -274,6 +306,7 @@ describe('approving: exact amounts through the real readers (A7)', () => {
   it('shared pool: a different amount, $40 of $50 asked — project total and personal figure both rise by exactly $40', async () => {
     const [req] = (await list(PM, S)).pending!
     const before = await readers(S, 'BR-S', MEMBER)
+    const pmBefore = await menuCount(PM, 'my-projects')
     const out = await approve(PM, S, req!.id, { amount_usd: '40', note: 'Half now' })
     expect(out).toMatchObject({ status: 'approved', approved_amount_usd: '40.00' })
     const after = await readers(S, 'BR-S', MEMBER)
@@ -289,12 +322,22 @@ describe('approving: exact amounts through the real readers (A7)', () => {
       FROM audit_event WHERE event_type = 'allocation-topup-added' AND subject_id = ${poolS}::uuid`
     expect(topupAudit).toEqual({ via: 'project-manager', qr: req!.id })
 
-    // The manager's item is resolved; the requester is told.
-    expect((await inboxFor(PM, 'quota-request'))[0]!.ack_state).toBe('resolved')
-    expect((await inboxFor(MEMBER, 'quota-request-decided'))[0]!.body).toMatchObject({
+    expect((await waitingCondition(req!.id)).map((c) => c.cleared)).toEqual([true])
+    expect(await menuCount(PM, 'my-projects')).toBe(pmBefore - 1)
+    const notices = await decidedNotices(req!.id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ teammate_id: MEMBER, recipient: MEMBER })
+    const items = await inboxFor(MEMBER, 'quota-request-decided')
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ id: notices[0]!.item_id, ack_state: 'unread', subject: 'Budget request approved on BR-S' })
+    expect(items[0]!.body).toMatchObject({
+      module: true,
+      quota_request_id: req!.id,
+      project_code: 'BR-S',
       decision: 'approved',
       approved_amount_usd: '40.00',
     })
+    expect(lineOf(items[0]!.body, notices[0]!.notice_id)).toBeDefined()
   })
 
   it('a second decision on the same request is 409, approve or reject', async () => {
@@ -321,7 +364,7 @@ describe('approving: exact amounts through the real readers (A7)', () => {
     await assign(D2, PM, 'manager')
     await assign(D2, MEMBER, 'member')
     await assign(D2, MEMBER2, 'member')
-    const pool = await mkAllocation(D2, 1000) // over PERIOD
+    const pool = await mkAllocation(D2, 1000)
     await split(PM, pool, {
       mode: 'per_dev_fixed',
       caps: [
@@ -329,7 +372,6 @@ describe('approving: exact amounts through the real readers (A7)', () => {
         { teammate_id: MEMBER2, budget_usd: '100' },
       ],
     })
-    // Shorten the pool: a cap left on the old period would reach past it.
     await patchPool(PM, pool, { budget_usd: '1000', effective: '[2026-01-01T00:00:00Z,2098-01-01T00:00:00Z)' })
     const capRanges = () =>
       t.client<{ same: boolean }[]>`
@@ -339,7 +381,6 @@ describe('approving: exact amounts through the real readers (A7)', () => {
     expect((await capRanges()).map((r) => r.same)).toEqual([true, true])
     expect((await editor(PM, pool)).per_dev_caps.length).toBe(2)
 
-    // A re-split after the edit replaces the caps (it used to collide: 500).
     expect(await status(split(PM, pool, { mode: 'per_dev_fixed', caps: [{ teammate_id: MEMBER, budget_usd: '200' }] }))).toBe(200)
 
     const req = await file(MEMBER, D2, { amount_usd: '20', reason: 'After the edit' })
@@ -404,25 +445,28 @@ describe('reject and withdraw', () => {
     expect(await status(reject(PM, N, req!.id, { note: '' }))).toBe(400)
     const out = await reject(PM, N, req!.id, { note: 'Not this month' })
     expect(out.status).toBe('rejected')
-    expect((await inboxFor(MEMBER2, 'quota-request-decided'))[0]!.body).toMatchObject({ decision: 'rejected', note: 'Not this month' })
+    expect((await waitingCondition(req!.id)).map((c) => c.cleared)).toEqual([true])
+    const notices = await decidedNotices(req!.id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ teammate_id: MEMBER2, recipient: MEMBER2 })
+    expect(notices[0]!.facts).toMatchObject({ decision: 'rejected', note: 'Not this month', line: 'Budget request declined on BR-N' })
+    const items = await inboxFor(MEMBER2, 'quota-request-decided')
+    expect(items).toHaveLength(1)
+    expect(items[0]!.id).toBe(notices[0]!.item_id)
+    expect(lineOf(items[0]!.body, notices[0]!.notice_id)?.facts).toMatchObject({ decision: 'rejected', note: 'Not this month' })
   })
 
   it('the requester withdraws; then an approval is 409; someone else cannot withdraw it (404)', async () => {
     const req = await file(MEMBER, S, { amount_usd: '7', reason: 'maybe' })
     expect(await status(withdraw(OUTSIDER, S, req.id))).toBe(404)
     expect((await withdraw(MEMBER, S, req.id)).status).toBe('withdrawn')
+    expect((await waitingCondition(req.id)).map((c) => c.cleared)).toEqual([true])
+    expect(await decidedNotices(req.id)).toEqual([])
     expect(await status(approve(PM, S, req.id))).toBe(409)
     expect(await status(withdraw(MEMBER, S, req.id))).toBe(409)
   })
 })
 
-/*
- * A change commits while a budget-request write waits on the project row lock.
- * The holder takes the lock first, the request starts and queues behind it, and
- * only then does the holder end an assignment, at the database's clock — later
- * than the instant the waiting request read before it waited, as a real remove
- * (which ends the range at its own now()) would be.
- */
 describe('a change committed while the request waited on the project lock', () => {
   const blockedBackends = async () => {
     const [r] = await t.client<{ n: number }[]>`
@@ -498,12 +542,13 @@ describe('a change committed while the request waited on the project lock', () =
     expect(code).toBe(403)
     const [n] = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM quota_request WHERE project_id = ${id}::uuid`
     expect(n!.n).toBe(0)
+    const [c] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM alert_condition WHERE kind = 'quota-request' AND project_id = ${id}::uuid`
+    expect(c!.n).toBe(0)
   }, 30_000)
 
   it('project delete waits on the project lock before touching any child row (no deadlock with approval)', async () => {
     const id = await lockProject('BR-L4')
-    // An approval holds the project lock and then writes allocation rows. The
-    // delete must not hold those rows while it waits for the project.
     let childRows = 'not checked'
     const code = await whileLocked(
       id,
@@ -522,10 +567,6 @@ describe('a change committed while the request waited on the project lock', () =
   }, 30_000)
 })
 
-/*
- * The personal figure on a per-developer project after one pool period ended
- * mid-month and the next began (me-queries.ts). Read at a pinned instant.
- */
 describe('personal figure across a mid-month change of pool period', () => {
   const NOW = new Date('2026-10-20T12:00:00Z')
   const P1 = '[2026-10-01T00:00:00Z,2026-10-15T00:00:00Z)'
@@ -547,9 +588,9 @@ describe('personal figure across a mid-month change of pool period', () => {
     const id = await mkProject('BR-G1', { mode: 'per_dev_fixed' })
     await assign(id, MEMBER2, 'member')
     await row(id, 500, P1, null)
-    await row(id, 100, P1, MEMBER2) // expired on the 15th
+    await row(id, 100, P1, MEMBER2)
     await row(id, 800, P2, null)
-    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(1300, 2) // was 100
+    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(1300, 2)
     await row(id, 40, P2, null, 'top-up')
     expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(1340, 2)
   })
@@ -561,7 +602,7 @@ describe('personal figure across a mid-month change of pool period', () => {
     await row(id, 150, P1, MEMBER2)
     await row(id, 800, P2, null)
     await row(id, 200, P2, MEMBER2)
-    expect(await personal(MEMBER2, 'BR-G2')).toBeCloseTo(200, 2) // was 350
+    expect(await personal(MEMBER2, 'BR-G2')).toBeCloseTo(200, 2)
   })
 })
 
@@ -573,5 +614,35 @@ describe('deletion (A12)', () => {
     expect(out.deleted).toBe(true)
     const [after] = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM quota_request WHERE project_id = ${S}::uuid`
     expect(after!.n).toBe(0)
+  })
+})
+
+describe('approving a request over the top-up warning line', () => {
+  const WARN = 'This top-up is $60,000. Check the amount.'
+  const overrideRows = () =>
+    t.client<{ sentence: string }[]>`SELECT payload->>'sentence' AS sentence FROM audit_event WHERE event_type = 'human-override' AND subject_kind = 'quota_request'`
+
+  let W = ''
+  beforeAll(async () => {
+    W = await mkProject('BR-W')
+    await assign(W, PM, 'manager')
+    await assign(W, MEMBER, 'member')
+    await mkAllocation(W, 1000)
+  })
+
+  it('needs the exact warning acknowledged, saves nothing without it, and then writes one audit sentence', async () => {
+    const [row] = await t.client<{ id: string }[]>`
+      INSERT INTO quota_request (project_id, requester_teammate_id, amount_usd, reason)
+      VALUES (${W}::uuid, ${MEMBER}::uuid, 60000, 'a big one') RETURNING id::text AS id`
+    await expect(approve(PM, W, row!.id)).rejects.toMatchObject({ statusCode: 409, data: { warning: WARN } })
+    await expect(approve(PM, W, row!.id, { acknowledged_warning: 'This top-up is $1. Check the amount.' })).rejects.toMatchObject({ statusCode: 409 })
+    const [still] = await t.client<{ status: string }[]>`SELECT status FROM quota_request WHERE id = ${row!.id}::uuid`
+    expect(still!.status).toBe('pending')
+    expect(await overrideRows()).toHaveLength(0)
+    const out = await approve(PM, W, row!.id, { acknowledged_warning: WARN })
+    expect(out).toMatchObject({ status: 'approved', approved_amount_usd: '60000.00' })
+    const rows = await overrideRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.sentence).toContain(`after seeing this warning: "${WARN}"`)
   })
 })

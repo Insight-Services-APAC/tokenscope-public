@@ -1,7 +1,3 @@
-/*
- * useReportState — the pure parse/serialise core (the composable is the SOLE
- * owner of the reporting URL query; these functions are its validated heart).
- */
 import { describe, it, expect } from 'vitest'
 import {
   parseReportQuery,
@@ -42,14 +38,6 @@ describe('parseReportQuery', () => {
   })
 })
 
-/*
- * The retired `?scope=` values (04-prototype-delta.md §6 acceptance).
- *
- * A saved URL is the one artefact of a scope that outlives it: bookmarks, Slack
- * links, a runbook. Falling back to the default scope would be worse than a 404 —
- * `?scope=across` would silently land on ONE region's figures under the same
- * headline, and nothing on the page would say the width had changed.
- */
 describe('parseReportQuery — retired scopes map, they do not fall back', () => {
   it('?scope=across → ?scope=region AND region=all (the whole-company width)', () => {
     const s = parseReportQuery({ scope: 'across' })
@@ -68,9 +56,6 @@ describe('parseReportQuery — retired scopes map, they do not fall back', () =>
   })
 
   it('a stray region beside ?scope=across does NOT narrow it — across meant whole-company', () => {
-    // The Across scope never had a region param, so a `region` riding along is a
-    // stale key from another scope. Honouring it would clamp an export/report whose
-    // whole point was that it was not clamped.
     expect(parseReportQuery({ scope: 'across', region: 'r1' }).region).toBe('all')
   })
 
@@ -125,7 +110,6 @@ describe('buildReportQuery', () => {
   it('emits lane only for chargeback (usage is the default → dropped from the URL)', () => {
     const cb: ReportState = { scope: 'region', month: null, lane: 'chargeback', region: null, ou: null, cc: null }
     expect(buildReportQuery(cb)).toEqual({ scope: 'region', lane: 'chargeback' })
-    // 'usage' + undefined both stay out of the URL.
     const usage: ReportState = { scope: 'region', month: null, lane: 'usage', region: null, ou: null, cc: null }
     expect(buildReportQuery(usage)).toEqual({ scope: 'region' })
     expect(parseReportQuery(buildReportQuery(cb)).lane).toBe('chargeback')

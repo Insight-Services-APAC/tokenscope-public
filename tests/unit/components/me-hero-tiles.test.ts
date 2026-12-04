@@ -1,23 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * T14/T15 (component half) — MeHeroTiles (developer-pages W2 D17).
- *
- * The /usage hero is four ScopeKpiTile's (NOT ScopeHero — its prop is a
- * reports shape). Pins:
- *  - per-tile deltas: money keeps the percentage, a count is absolute, and
- *    every delta names its basis;
- *  - the two NAMED deltaEmpty reasons render verbatim (day-1 fixture: "too
- *    early to compare"; custom range: "no month-on-month for a custom range");
- *  - the quota tile in the chargeback lane is "—" WITH its stated reason —
- *    never a silently empty tile (T15);
- *  - a custom range states the quota's month basis the same way;
- *  - the spark has NO floor and spans the whole month (F2/D7): a 3-day series
- *    draws three days and dots the rest, never "not enough days yet".
- *
- * MUTATIONS these pin: swap the delta reasons → the reason tests go red;
- * render the quota tile silently empty → the stated-reason tests go red;
- * put any floor back on the spark → the month-frame test goes red.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import MeHeroTiles from '../../../app/components/me/MeHeroTiles.vue'
@@ -30,8 +11,6 @@ const monthWindow: MeHeroWindowWire = {
   month: '2026-07',
   days_elapsed: 14,
   days_in_month: 31,
-  // The sparks run to min(window end, today), so on the in-progress month their
-  // last point is today. The SERVER states it — the frame cannot (r2).
   spark_partial: true,
 }
 
@@ -116,7 +95,7 @@ describe('MeHeroTiles — four tiles, each with its OWN delta (T14)', () => {
     expect(days.text()).toContain('of 14 so far')
     const delta = days.find('[data-testid="kpi-delta"]').text()
     expect(delta).toContain('2')
-    expect(delta).not.toContain('%') // never "↑13% of a headcount"
+    expect(delta).not.toContain('%')
   })
 
   it('the budgeted tile spells its three operands out', () => {
@@ -129,7 +108,6 @@ describe('MeHeroTiles — four tiles, each with its OWN delta (T14)', () => {
   })
 
   it('a withheld delta names its reason — both vocabularies verbatim', () => {
-    // Day-1: 'too early to compare'.
     const early = usageTiles.map((t) =>
       t.key === 'quota' ? t : { ...t, delta_pct: null, delta_abs: null, delta_empty_reason: 'too early to compare' },
     )
@@ -137,7 +115,6 @@ describe('MeHeroTiles — four tiles, each with its OWN delta (T14)', () => {
     expect(w1.find('[data-testid="me-tile-attributed"] [data-testid="kpi-delta-empty"]').text()).toBe(
       'too early to compare',
     )
-    // Custom range: 'no month-on-month for a custom range'.
     const range = usageTiles.map((t) =>
       t.key === 'quota'
         ? { ...t, quota_basis: 'custom-range' as const }
@@ -152,14 +129,6 @@ describe('MeHeroTiles — four tiles, each with its OWN delta (T14)', () => {
     )
   })
 
-  /*
-   * RED ON REVERT (r2): restore MonthSpark's `partial ?? span > n` inference and
-   * drop `:spark-partial` from the tile — the FINISHED case below then draws the
-   * still-accruing mark on a completed day (14 points inside a 31-day frame reads
-   * as "days to come, so the last one is today"), and the no-flag case invents a
-   * claim where the payload made none. The frame is not evidence about the last
-   * point; only the server's own statement is.
-   */
   it('the spark endpoint is the SERVER\u2019s claim: still filling on the in-progress month', () => {
     const w = mountTiles()
     const end = w
@@ -192,7 +161,6 @@ describe('MeHeroTiles — four tiles, each with its OWN delta (T14)', () => {
     const tile = w.find('[data-testid="me-tile-attributed"]')
     expect(tile.find('[data-testid="month-spark-line"]').exists()).toBe(true)
     expect(tile.text()).not.toContain('not enough days yet')
-    // 31-day month, 3 elapsed days → 28 days still to come, as baseline dots.
     expect(tile.findAll('[data-testid="month-spark-dot"]')).toHaveLength(28)
   })
 })
@@ -201,10 +169,10 @@ describe('MeHeroTiles — the quota tile states its basis (T14/T15)', () => {
   it('window-month: run-rate value, quota operands and the exhaustion warning', () => {
     const w = mountTiles()
     const t = w.find('[data-testid="me-tile-quota"]')
-    expect(t.text()).toContain('~$440.00') // linear run-rate on the headline
-    expect(t.text()).toContain('$500.00') // quota
-    expect(t.text()).toContain('$100.00') // allowance
-    expect(t.text()).toContain('$400.00') // allocations
+    expect(t.text()).toContain('~$440.00')
+    expect(t.text()).toContain('$500.00')
+    expect(t.text()).toContain('$100.00')
+    expect(t.text()).toContain('$400.00')
     expect(t.text()).toContain('day 14 of 31')
     expect(t.find('[data-testid="quota-exhaustion"]').text()).toContain('around 18 Jul')
     expect(t.find('[data-testid="quota-exhausted"]').exists()).toBe(false)
@@ -229,7 +197,6 @@ describe('MeHeroTiles — the quota tile states its basis (T14/T15)', () => {
       { key: 'active_days', count: 9, days_so_far: 14, delta_abs: null, delta_empty_reason: 'too early to compare' },
     ]
     const w = mountTiles({ tiles: chargebackTiles, lane: 'chargeback', quota: null })
-    // Chargeable leads.
     const tiles = w.findAll('[data-testid^="me-tile-"]')
     expect(tiles[0]!.attributes('data-testid')).toBe('me-tile-chargeable')
     expect(tiles[0]!.text()).toContain('$6.12')
@@ -249,5 +216,71 @@ describe('MeHeroTiles — the quota tile states its basis (T14/T15)', () => {
     const q = w.find('[data-testid="me-tile-quota"]')
     expect(q.text()).toContain('—')
     expect(q.find('[data-testid="kpi-delta-empty"]').text()).toContain('calendar-month measure')
+  })
+})
+
+describe('MeHeroTiles: usage on assigned projects (issue 676)', () => {
+  it('the quota tile measures the figure the server counted, at its run-rate, and says what it left out', () => {
+    const w = mountTiles({
+      quota: {
+        ...quota,
+        counted: {
+          usd: '98.72',
+          assigned_usd: '100.00',
+          run_rate: { ...runRate, projected_month_end_usd: '218.59' },
+        },
+      } as never,
+    })
+    const t = w.find('[data-testid="me-tile-quota"]').text()
+    expect(t).toContain('~$218.59')
+    expect(t).not.toContain('~$440.00')
+    expect(t).toContain('leaves out $100.00 on assigned projects')
+  })
+
+  it('so far (no projection today): the counted amount, not the headline', () => {
+    const w = mountTiles({
+      quota: {
+        ...quota,
+        counted: { usd: '98.72', assigned_usd: '100.00', run_rate: { ...runRate, is_projection: false } },
+      } as never,
+    })
+    const t = w.find('[data-testid="me-tile-quota"]').text()
+    expect(t).toContain('$98.72')
+    expect(t).not.toContain('$198.72')
+  })
+
+  it('without it the tile is exactly as before and names nothing left out', () => {
+    const t = mountTiles().find('[data-testid="me-tile-quota"]').text()
+    expect(t).toContain('~$440.00')
+    expect(t).not.toContain('leaves out')
+  })
+
+  it('the tile is the Claude quota: it says so, measures the server\'s Claude figure and names nothing left out when nothing is (issue 849)', () => {
+    const w = mountTiles({
+      quota: {
+        ...quota,
+        counted: { usd: '120.00', assigned_usd: '0.00', run_rate: { ...runRate, projected_month_end_usd: '300.00' } },
+        basis: 'claude',
+      } as never,
+    })
+    const t = w.find('[data-testid="me-tile-quota"]').text()
+    expect(t).toContain('Claude quota pace')
+    expect(t).toContain('~$300.00')
+    expect(t).not.toContain('~$440.00')
+    expect(t).toContain('$500.00 Claude quota')
+    expect(t).not.toContain('leaves out')
+  })
+
+  it('with the preview off the tile keeps its old words', () => {
+    const t = mountTiles().find('[data-testid="me-tile-quota"]').text()
+    expect(t).toContain('Quota pace')
+    expect(t).not.toContain('Claude quota')
+  })
+
+  it('the budgeted tile names the assigned amount as its own operand, only when there is some', () => {
+    const tiles = usageTiles.map((x) => (x.key === 'budgeted' ? { ...x, assigned_usd: '100.00' } : x))
+    const t = mountTiles({ tiles }).find('[data-testid="me-tile-budgeted"]').text()
+    expect(t).toContain('$54.01 no budget · $100.00 assigned · $22.10 untagged')
+    expect(mountTiles().find('[data-testid="me-tile-budgeted"]').text()).not.toContain('assigned')
   })
 })

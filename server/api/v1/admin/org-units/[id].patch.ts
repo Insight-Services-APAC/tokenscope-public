@@ -1,22 +1,4 @@
-/*
- * PATCH /api/v1/admin/org-units/:id — edit an org unit's descriptive
- * fields (admin org-units tab, design-notes §Screen 5).
- *
- * Fields: display_name, unit_type, is_cost_owning_unit and code. It never
- * changes parent_id; RE-PARENTING lives in POST .../org-units/:id/move.
- *
- * A code change rewrites the unit's last path label and its whole subtree's
- * paths in one statement, as Move does. Projects, owners and directory unit
- * rules point at the unit's id, so they follow it. The region's `default` unit
- * and its holding node keep their codes, and no unit takes either reserved
- * code. The new path must not be held by any other unit in the region, active
- * or retired: paths have no unique constraint and subtree queries ignore
- * retirement (docs/design/org-setup/01-second-run-fixes.md, item 3).
- *
- * Admin / platform-admin only; a region admin is bound to the unit's own
- * region (we load the unit first, then requireRegionScope to it).
- */
-import { defineEventHandler, createError, getRouterParam, getRequestIP, getHeader } from 'h3'
+import { createError, getRouterParam, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
@@ -36,20 +18,25 @@ import {
   lockRegionUnitPaths,
   orgUnitProblem as problem,
 } from '../../../../db/org-unit-create'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
+
+const FINANCE_CODE_MAX = 64
 
 const Body = z
   .object({
     display_name: z.string().min(1).max(200).optional(),
     unit_type: z.string().min(1).max(40).optional(),
     is_cost_owning_unit: z.boolean().optional(),
+    finance_code: z.string().trim().max(FINANCE_CODE_MAX).nullable().optional(),
     code: z.string().min(ORG_UNIT_CODE_MIN).max(ORG_UNIT_CODE_MAX).regex(ORG_UNIT_CODE_PATTERN, 'invalid org unit code').optional(),
   })
   .refine(
-    (b) => b.display_name !== undefined || b.unit_type !== undefined || b.is_cost_owning_unit !== undefined || b.code !== undefined,
+    (b) => b.display_name !== undefined || b.unit_type !== undefined || b.is_cost_owning_unit !== undefined || b.code !== undefined || b.finance_code !== undefined,
     { message: 'At least one field must be provided' },
   )
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
 
@@ -57,7 +44,7 @@ export default defineEventHandler(async (event) => {
   if (!idParse.success) throw createError({ statusCode: 400, statusMessage: 'Invalid org unit id' })
   const unitId = idParse.data
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -70,33 +57,17 @@ export default defineEventHandler(async (event) => {
       display_name: string
       unit_type: string
       is_cost_owning_unit: boolean
+      finance_code: string | null
     }>(sql`
       SELECT id::text AS id, region_id::text AS region_id, parent_id::text AS parent_id, path::text AS path,
-             code, display_name, unit_type, is_cost_owning_unit
+             code, display_name, unit_type, is_cost_owning_unit, finance_code
       FROM org_unit WHERE id = ${unitId}::uuid LIMIT 1
     `)
     const existing = [...existingRows][0]
     if (!existing) throw createError({ statusCode: 404, statusMessage: 'Org unit not found' })
 
-    // Region admin is bound to the unit's region.
     await requireRegionScope(event, existing.region_id)
 
-    /*
-     * Guard rail, in TWO parts, because the effective-value check alone has a
-     * bypass that defeats it:
-     *
-     *   1. an existing holding node's TYPE cannot be changed at all. Without
-     *      this, `{ unit_type: 'team', is_cost_owning_unit: true }` produces an
-     *      effective row that is no longer a holding node, so (2) passes and the
-     *      node becomes a cost centre with all 290 people still on it — the exact
-     *      outcome (2) exists to prevent, reached by relabelling. The two-step
-     *      (retype, then enable) needs the same first step, so this refusal kills
-     *      that path too.
-     *   2. a holding node may never become cost-owning — evaluated against the
-     *      EFFECTIVE values this PATCH would produce, not the submitted ones: a
-     *      body that only sets is_cost_owning_unit leaves unit_type at its
-     *      existing value, and checking the body alone would wave it through.
-     */
     assertHoldingNodeTypeImmutable({
       existingUnitType: existing.unit_type,
       requestedUnitType: body.unit_type,
@@ -110,7 +81,6 @@ export default defineEventHandler(async (event) => {
     let newPath: string | null = null
     if (recode !== null) {
       await lockRegionUnitPaths(tx, existing.region_id)
-      // A concurrent move or code change above this unit may have re-pathed it before we locked.
       const [fresh] = [...await tx.execute<{ path: string }>(sql`
         SELECT path::text AS path FROM org_unit WHERE id = ${existing.id}::uuid`)]
       existing.path = fresh!.path
@@ -129,7 +99,6 @@ export default defineEventHandler(async (event) => {
       const labels = existing.path.split('.')
       labels[labels.length - 1] = deriveLabel(recode)
       newPath = labels.join('.')
-      // Any other unit at the new path, or beneath it, would share a subtree with this one.
       const [collision] = [...await tx.execute<{ code: string }>(sql`
         SELECT code FROM org_unit
         WHERE region_id = ${existing.region_id}::uuid AND path <@ ${newPath}::ltree
@@ -149,8 +118,9 @@ export default defineEventHandler(async (event) => {
         WHERE region_id = ${existing.region_id}::uuid AND path <@ ${existing.path}::ltree`)
     }
 
-    // Build the dynamic SET list from only the provided fields.
+    const financeCode = body.finance_code === undefined ? undefined : body.finance_code === null || body.finance_code === '' ? null : body.finance_code
     const sets: SQL[] = []
+    if (financeCode !== undefined) sets.push(sql`finance_code = ${financeCode}`)
     if (recode !== null) sets.push(sql`code = ${recode}`)
     if (body.display_name !== undefined) sets.push(sql`display_name = ${body.display_name}`)
     if (body.unit_type !== undefined) sets.push(sql`unit_type = ${body.unit_type}`)
@@ -162,11 +132,12 @@ export default defineEventHandler(async (event) => {
       display_name: string
       unit_type: string
       is_cost_owning_unit: boolean
+      finance_code: string | null
     }>(sql`
       UPDATE org_unit
       SET ${sql.join(sets, sql`, `)}
       WHERE id = ${unitId}::uuid
-      RETURNING id::text AS id, code, display_name, unit_type, is_cost_owning_unit
+      RETURNING id::text AS id, code, display_name, unit_type, is_cost_owning_unit, finance_code
     `)
     const updated = [...updatedRows][0]
     if (!updated) throw createError({ statusCode: 500, statusMessage: 'org unit update returned no row' })
@@ -190,6 +161,9 @@ export default defineEventHandler(async (event) => {
           ...(body.is_cost_owning_unit !== undefined
             ? { is_cost_owning_unit: { from: existing.is_cost_owning_unit, to: updated.is_cost_owning_unit } }
             : {}),
+          ...(financeCode !== undefined && financeCode !== existing.finance_code
+            ? { finance_code: { from: existing.finance_code, to: updated.finance_code } }
+            : {}),
           ...(recode !== null
             ? { code: { from: existing.code, to: updated.code }, path: { from: existing.path, to: newPath } }
             : {}),
@@ -205,6 +179,7 @@ export default defineEventHandler(async (event) => {
       display_name: updated.display_name,
       unit_type: updated.unit_type,
       is_cost_owning_unit: updated.is_cost_owning_unit,
+      finance_code: updated.finance_code,
     }
   })
 })

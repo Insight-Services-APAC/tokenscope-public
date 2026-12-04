@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ActivityDetailDrawer — the tag/activity drill-down over
- * GET /api/v1/me/activity/{activity}. Contract: opening fetches the endpoint
- * and renders the totals + model mix + session list; a session row hands off
- * via `open-session`; closed = nothing rendered + no fetch; error surfaces.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ActivityDetailDrawer from '../../../app/components/activity/DetailDrawer.vue'

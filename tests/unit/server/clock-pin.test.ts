@@ -1,32 +1,10 @@
 // @vitest-environment node
-/*
- * The clock pin's REJECTION contract (server/utils/clock-pin.ts).
- *
- * The module promises one thing about bad input: "inside a demo-capable env a
- * malformed pin is loud". These assertions are the ways that promise used to be
- * broken — each one is a distinct escape from the shape regex, and each one had
- * a DIFFERENT wrong outcome, which is why they are pinned separately:
- *
- *   - `?clock=` (empty)          — silently ignored, so the request answered on
- *                                  the wall clock (or the cookie) under a URL
- *                                  that named an instant.
- *   - `2026-02-30T00:00:00Z`     — parsed, and NORMALISED to 2026-03-02: the
- *                                  capture is filed under a day it does not show.
- *   - `2026-13-01T00:00:00Z`     — Invalid Date, which reached `toISOString()`
- *                                  and became a RangeError (a 500) on the path
- *                                  whose contract is a 400.
- *
- * The cookie half self-heals rather than 400s (the browser is replaying a value
- * the server minted), so the same inputs must produce `clear`, never a throw and
- * never "some clock".
- */
 import { describe, it, expect } from 'vitest'
 import { resolveClockPin, CLOCK_PIN_OFF } from '../../../server/utils/clock-pin'
 
 const pin = (query: string | undefined, cookie?: string) =>
   resolveClockPin({ demoCapable: true, query, cookie })
 
-/** Shape-valid (the regex passes) but not a real instant, or not the one asked for. */
 const MALFORMED = [
   '', // ?clock= — present, unhonourable
   '   ',
@@ -57,7 +35,6 @@ describe('clock pin — rejection is TOTAL, and never a 500', () => {
   })
 
   it('an impossible date is REJECTED, not normalised into a different day', () => {
-    // The proof that a shape check alone is insufficient: this input parses.
     expect(new Date('2026-02-30T00:00:00Z').toISOString()).toBe('2026-03-02T00:00:00.000Z')
     const v = pin('2026-02-30T00:00:00Z')
     expect(v.action).toBe('reject')
@@ -65,7 +42,6 @@ describe('clock pin — rejection is TOTAL, and never a 500', () => {
   })
 
   it('a present-but-empty `?clock=` does NOT fall through to the cookie', () => {
-    // A good cookie is on the request; the empty parameter must still lose.
     expect(pin('', '2026-08-01T09:00:00Z')).toMatchObject({ action: 'reject' })
   })
 
@@ -83,7 +59,6 @@ describe('clock pin — the good paths still work', () => {
       setCookie: true,
       clock: { now: '2026-08-01T09:00:00.000Z', today: '2026-08-01', settledThrough: '2026-07-31' },
     })
-    // Fractional seconds are 1-3 digits on the way in, always 3 on the way out.
     expect(pin('2026-08-01T09:00:00.5Z')).toMatchObject({
       action: 'pin',
       clock: { now: '2026-08-01T09:00:00.500Z' },

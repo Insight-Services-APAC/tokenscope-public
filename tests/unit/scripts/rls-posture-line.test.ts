@@ -1,14 +1,3 @@
-/*
- * The boot line is the whole deliverable of the pre-flight half of this probe:
- * one line in a deploy log that says whether the app is on the owner connection,
- * how much of the policy set actually executes, and whether the non-owner app
- * role exists yet. Nobody reads a JSON blob out of a container log.
- *
- * The states below are the ones the integration suite cannot cheaply
- * manufacture against a real database — a forced-and-enforced estate, and a
- * bootstrap set still enabled while the app is already on the app role (the
- * fleet-stop shape). Pure function, so they are asserted directly.
- */
 import { describe, it, expect } from 'vitest'
 import {
   formatRlsPostureLine,
@@ -18,7 +7,6 @@ import {
 
 type Report = Omit<RlsPostureReport, 'line'>
 
-/** A posture report in the state this branch starts from, with overrides. */
 function report(
   patch: {
     lane?: Report['connection']['lane']

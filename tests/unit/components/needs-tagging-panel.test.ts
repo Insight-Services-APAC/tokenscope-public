@@ -1,14 +1,8 @@
 // @vitest-environment happy-dom
-/*
- * HomeNeedsTaggingPanel — the needs-tagging worklist as a decision queue.
- * Contract: both item kinds carry their own subtotal, one selection spans them,
- * the quick-selectors only BUILD a selection (they never decide), dismiss +
- * restore post the bulk endpoint, and tagging is handed up to the page.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import NeedsTaggingPanel from '../../../app/components/home/NeedsTaggingPanel.vue'
-import type { WorklistDay, WorklistSession } from '../../../shared/schemas/worklist'
+import type { WorklistDay, WorklistM365Session, WorklistSession } from '../../../shared/schemas/worklist'
 import { stubServerClock } from '../../helpers/server-clock'
 
 const session = (id: string, cost: string): WorklistSession => ({
@@ -67,7 +61,6 @@ function mountPanel(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
   vi.restoreAllMocks()
   vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ action: 'dismiss', total: 1 }))
-  // The fixtures' items are all in this month unless a test says otherwise.
   stubServerClock('2026-07-25T12:00:00Z')
 })
 
@@ -80,7 +73,6 @@ describe('NeedsTaggingPanel — where the money actually is', () => {
 
   it('counts items (not "sessions") and never claims a hidden tail that does not exist', () => {
     const w = mountPanel()
-    // The header is now figures, not a sentence: the queue total and its count.
     expect(w.find('[data-testid="undecided-total"]').exists()).toBe(true)
     expect(w.text()).toContain('4 items')
     expect(w.text()).not.toContain('more this month not shown')
@@ -103,9 +95,6 @@ describe('NeedsTaggingPanel — selection', () => {
   })
 
   it('shows the header checkbox as indeterminate on a partial selection', async () => {
-    // The dash state is a DOM PROPERTY, not an attribute — asserting it here is
-    // what stops a binding regression from rendering a plain unchecked box that
-    // silently claims "nothing selected" while the action bar says otherwise.
     const w = mountPanel()
     const all = w.find<HTMLInputElement>('[data-testid="worklist-select-all"]')
     expect(all.element.indeterminate).toBe(false)
@@ -124,8 +113,6 @@ describe('NeedsTaggingPanel — selection', () => {
     vi.stubGlobal('$fetch', fetchMock)
     const w = mountPanel()
     await w.find('[data-testid="worklist-select-small"]').trigger('click')
-    // Only the $0.01 session is under the $0.10 line — the $0.69 day is not
-    // swept up just because it is the smallest of its kind.
     expect(w.find('[data-testid="worklist-action-bar"]').text()).toContain('1 selected')
     expect(w.find('[data-testid="worklist-select-small"]').text()).toContain('Select the 1 under $0.10')
     expect(fetchMock).not.toHaveBeenCalled()
@@ -186,9 +173,6 @@ describe('NeedsTaggingPanel — decisions', () => {
     await w.find('[data-testid="dismiss-conv-tiny"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="worklist-error"]').text()).toContain('not yours')
-    // A rejection usually means the card is stale (someone else tagged it). The
-    // refetch is what removes the now-invalid item; without it the developer can
-    // only click the same failing button again.
     expect(w.emitted('changed')).toHaveLength(1)
   })
 
@@ -218,9 +202,6 @@ describe('NeedsTaggingPanel — an empty list is not automatically good news', (
   })
 
   it('does not celebrate an empty queue while a rejected decision is on screen', async () => {
-    // The shape reported from dev: a deploy invalidated the session, the dismiss
-    // came back 401, the refetch returned nothing — and the card cheerfully said
-    // everything was tagged.
     vi.stubGlobal('$fetch', vi.fn().mockRejectedValue({ data: { detail: 'Sign in to access this resource.' } }))
     const w = mountPanel()
     await w.find('[data-testid="dismiss-conv-tiny"]').trigger('click')
@@ -229,18 +210,11 @@ describe('NeedsTaggingPanel — an empty list is not automatically good news', (
 
     expect(w.find('[data-testid="worklist-error"]').text()).toContain('Sign in')
     expect(w.find('[data-testid="worklist-empty"]').exists()).toBe(false)
-    // And it says the RIGHT thing. Suppressing the 🎉 was only half the job: the
-    // fetch here SUCCEEDED, so blaming the load is a second false statement
-    // replacing the first. Asserting only the absence of the celebration is what
-    // let that through.
     expect(w.find('[data-testid="worklist-unknown"]').exists()).toBe(false)
     expect(w.find('[data-testid="worklist-stale"]').text()).toContain('may be out of date')
   })
 
   it('blames the load, not the last action, when BOTH have failed', async () => {
-    // A load failure is the bigger unknown: if the list never arrived, "your
-    // change didn't go through" understates it. Precedence is asserted so the
-    // two branches cannot silently swap order.
     vi.stubGlobal('$fetch', vi.fn().mockRejectedValue({ data: { detail: 'nope' } }))
     const w = mountPanel()
     await w.find('[data-testid="dismiss-conv-tiny"]').trigger('click')
@@ -259,8 +233,6 @@ describe('NeedsTaggingPanel — dismissed drawer', () => {
   it('keeps dismissals visible (and honest about the money) without putting them in the queue', async () => {
     const w = mountPanel({ dismissed, summary: dismissedSummary })
     expect(w.find('[data-testid="dismissed-section"]').exists()).toBe(false)
-    // The pill describes the RESTORABLE set it opens — count and cost of the
-    // items in the drawer, not a month figure the drawer doesn't contain.
     const toggle = w.find('[data-testid="dismissed-toggle"]')
     expect(toggle.text()).toContain('2 dismissed')
     expect(toggle.text()).toContain('$1.52')
@@ -268,7 +240,6 @@ describe('NeedsTaggingPanel — dismissed drawer', () => {
     await toggle.trigger('click')
     expect(w.find('[data-testid="dismissed-section"]').text()).toContain('stays unallocated on your Business Unit')
     expect(w.find('[data-testid="dismissed-conv-old"]').exists()).toBe(true)
-    // A dismissed provider-recorded day reads "1 Jul", never ISO (#617).
     expect(w.find('[data-testid="dismissed-day-day-9"]').text()).toContain('1 Jul · ')
     expect(w.find('[data-testid="dismissed-day-day-9"]').text()).not.toContain('2026-07-01')
   })
@@ -296,15 +267,8 @@ describe('NeedsTaggingPanel — dismissed drawer', () => {
 })
 
 describe('NeedsTaggingPanel — the queue is shown, not described', () => {
-  /*
-   * This header used to be a month-scoped figure plus a 32-word byline carrying
-   * four numbers, so "how much is undecided" and "how much of it is old" both
-   * had to be assembled out of prose. It is now the queue total and a two-part
-   * split. These assert the SHAPE, which is what changed.
-   */
   it('leads with the whole queue, not the month', () => {
     const w = mountPanel()
-    // $39.94 listed across 4 items — the queue, not summary.untagged_cost_usd.
     expect(w.find('[data-testid="undecided-total"]').text()).toBe('$39.94')
     expect(w.text()).toContain('4 items')
   })
@@ -323,8 +287,8 @@ describe('NeedsTaggingPanel — the queue is shown, not described', () => {
     expect(split).toContain('This month')
     expect(split).toContain('$2.00')
     expect(split).toContain('Earlier months')
-    expect(split).toContain('$37.94')   // 39.94 listed - 2.00 this month
-    expect(split).toContain('3')        // 4 listed - 1 this month
+    expect(split).toContain('$37.94')
+    expect(split).toContain('3')
   })
 
   it('says nothing about a backlog when the list holds only this month', () => {
@@ -339,11 +303,6 @@ describe('NeedsTaggingPanel — the queue is shown, not described', () => {
   })
 })
 
-/*
- * #577: a session row says WHEN it ran and on WHICH device, in the viewer's
- * zone, and keeps the session id only as a tooltip. Provider-recorded days stay
- * bare UTC dates.
- */
 describe('HomeNeedsTaggingPanel — when and where a session ran (#577)', () => {
   const BNE = 'Australia/Brisbane'
   function inZone(zone: string) {
@@ -356,7 +315,6 @@ describe('HomeNeedsTaggingPanel — when and where a session ran (#577)', () => 
     ...session('conv-named', '18.40'),
     instance_id: '9a1e0000-0000-4000-8000-000000000001',
     device_name: 'Work laptop',
-    // The whole conversation; the untagged slice started later (tagged at first).
     session_first: '2026-11-09T04:05:00.000Z',
     session_last: '2026-11-09T06:40:00.000Z',
     first_event: '2026-11-09T05:30:00.000Z',
@@ -377,17 +335,19 @@ describe('HomeNeedsTaggingPanel — when and where a session ran (#577)', () => 
     await flushPromises()
     expect(w.find('[data-testid="untagged-when-conv-named"]').text()).toBe('Mon 9 Nov, 14:05 to 16:40')
     expect(w.find('[data-testid="untagged-device-conv-named"]').text()).toContain('Work laptop')
-    // The id is demoted to a tooltip, not printed in the row.
     expect(w.find('[data-testid="untagged-conv-named"]').text()).not.toContain('conv-named')
     expect(w.find('[data-testid="untagged-conv-named"] [title="Session conv-named"]').exists()).toBe(true)
   })
 
-  it('a session that crosses midnight shows both dates (from the API\'s Postgres text timestamps); an unnamed device reads as tool and short id', async () => {
+  it('a session that crosses midnight shows both dates (from the API\'s Postgres text timestamps); an unnamed device reads as the tool once, then the short id', async () => {
     inZone(BNE)
     const w = mountPanel({ sessions: [overnight] })
     await flushPromises()
     expect(w.find('[data-testid="untagged-when-conv-night"]').text()).toBe('Fri 6 Nov, 23:10 to Sat 7 Nov, 00:25')
-    expect(w.find('[data-testid="untagged-device-conv-night"]').text()).toContain('Claude Code · 9e8d7c6b')
+    const dev = w.find('[data-testid="untagged-device-conv-night"]').text()
+    expect(dev).toContain('unnamed device')
+    expect(dev).toContain('9e8d7c6b')
+    expect(dev.match(/Claude Code/g)).toHaveLength(1)
   })
 
   it('a provider-recorded day row reads "24 Jul" (#610): the UTC day, never converted, never a time', async () => {
@@ -492,5 +452,94 @@ describe('NeedsTaggingPanel: earlier months fold away (#596)', () => {
     const w = mountPanel(fixtures)
     expect(w.find('[data-testid="sessions-earlier-toggle"]').exists()).toBe(false)
     expect(w.find('[data-testid="untagged-old-may"]').exists()).toBe(true)
+  })
+})
+
+describe('NeedsTaggingPanel: what a dismissal kept (issue 676)', () => {
+  it('says "N kept: on a budget that has ended" when the server kept some', async () => {
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ action: 'dismiss', total: 4, kept_on_ended: 2 }))
+    const w = mountPanel()
+    await w.find('[data-testid="dismiss-conv-tiny"]').trigger('click')
+    await flushPromises()
+    const kept = w.find('[data-testid="worklist-kept"]')
+    expect(kept.attributes('role')).toBe('status')
+    expect(kept.text()).toContain('2 kept: on a budget that has ended')
+  })
+
+  it('says nothing when everything asked for was done', async () => {
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ action: 'dismiss', total: 1, kept_on_ended: 0 }))
+    const w = mountPanel()
+    await w.find('[data-testid="dismiss-conv-tiny"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="worklist-kept"]').exists()).toBe(false)
+  })
+})
+
+describe('NeedsTaggingPanel: Microsoft 365 Copilot sessions (#709)', () => {
+  const M1 = '9a1e0000-0000-4000-8000-000000000001'
+  const M2 = '9a1e0000-0000-4000-8000-000000000002'
+  const m365 = (id: string, d: string, credits: string, cost: string, at: string | null): WorklistM365Session => ({
+    id,
+    day: d,
+    tool: 'm365-copilot',
+    credits,
+    cost_usd: cost,
+    first_at: at,
+    last_at: at,
+    assign_url: `/api/v1/me/m365/sessions/${id}/assign`,
+  })
+  const MS = [m365(M1, '2026-07-24', '1200.0000', '12.0000', '2026-07-24T09:00:00.000Z'), m365(M2, '2026-07-23', '150.0000', '1.5000', null)]
+
+  it('without them the card is what it was', () => {
+    const w = mountPanel()
+    expect(w.find('[data-testid="m365-sessions-section"]').exists()).toBe(false)
+  })
+
+  it('lists them with credits, dollars and a day when Microsoft gave no time', () => {
+    const w = mountPanel({ m365Sessions: MS })
+    expect(w.find('[data-testid="m365-subtotal"]').text()).toContain('$13.50')
+    expect(w.find(`[data-testid="m365-untagged-${M1}"]`).text()).toContain('1,200 credits')
+    expect(w.find(`[data-testid="m365-when-${M2}"]`).text()).toContain('time not reported')
+    expect(w.find('[data-testid="undecided-total"]').text()).toContain('$53.44')
+  })
+
+  it('one selection spans them: dismiss and bulk tag name them as m365_sessions', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ action: 'dismiss', total: 6 })
+    vi.stubGlobal('$fetch', fetchMock)
+    const w = mountPanel({ m365Sessions: MS })
+    await w.find('[data-testid="worklist-select-all"]').setValue(true)
+    await w.find('[data-testid="worklist-tag-selected"]').trigger('click')
+    expect(w.emitted('tagBulk')?.[0]?.[0]).toMatchObject({ m365_sessions: [M1, M2], count: 6 })
+    await w.find('[data-testid="worklist-dismiss-selected"]').trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/me/worklist/bulk', {
+      method: 'POST',
+      body: { action: 'dismiss', sessions: ['conv-big', 'conv-tiny'], unaccounted: ['day-1', 'day-2'], m365_sessions: [M1, M2] },
+    })
+  })
+
+  it('tags one through the page, and restores a dismissed one', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ action: 'restore', total: 1 })
+    vi.stubGlobal('$fetch', fetchMock)
+    const w = mountPanel({ m365Sessions: [MS[0]], dismissed: { sessions: [], unaccounted: [], m365_sessions: [MS[1]] } })
+    await w.find(`[data-testid="m365-tag-${M1}"]`).trigger('click')
+    expect(w.emitted('tagM365')?.[0]?.[0]).toMatchObject({ id: M1 })
+    await w.find('[data-testid="dismissed-toggle"]').trigger('click')
+    await w.find(`[data-testid="restore-m365-${M2}"]`).trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/me/worklist/bulk', {
+      method: 'POST',
+      body: { action: 'restore', sessions: [], unaccounted: [], m365_sessions: [M2] },
+    })
+  })
+
+  it('a session of a month with no credit price reads "not priced yet", never $0.00, and is not small (D11)', async () => {
+    const unpriced = { ...m365(M1, '2026-07-24', '5.0000', '0.0000', null), dollars_incomplete: 'dollars incomplete: no credit price for 2026-07' }
+    const w = mountPanel({ m365Sessions: [unpriced] })
+    const row = w.find(`[data-testid="m365-untagged-${M1}"]`)
+    expect(row.text()).toContain('not priced yet')
+    expect(row.text()).not.toContain('$0.00')
+    await w.find('[data-testid="worklist-select-small"]').trigger('click')
+    expect(w.find(`[data-testid="select-m365-${M1}"]`).element).toHaveProperty('checked', false)
   })
 })

@@ -1,10 +1,5 @@
-/*
- * The Nuxt auto-imports ActivityCard reads (#578): the route (its filters live
- * in the address), the router, its own lazy read of your projects, and the
- * server clock (the date picker's upper bound). All are bare globals at
- * runtime, so a mounted test stubs them here.
- */
 import { computed, reactive, ref } from 'vue'
+import { stubUseFetchViaFetch } from './use-fetch-via-fetch'
 import { vi } from 'vitest'
 
 export interface ActivityCardEnv {
@@ -12,6 +7,7 @@ export interface ActivityCardEnv {
   query: Record<string, string>
   replace: ReturnType<typeof vi.fn>
   projects: { id: string; code: string; display_name: string }[]
+  m365Urls: string[]
 }
 
 export function stubActivityCardEnv(
@@ -20,6 +16,8 @@ export function stubActivityCardEnv(
     projects?: { id: string; code: string; display_name: string }[]
     projectsError?: unknown
     today?: string | null
+    features?: string[]
+    m365Coverage?: 'per-person' | 'company' | 'none'
   } = {},
 ): ActivityCardEnv {
   const route = reactive({ query: { ...(opts.query ?? {}) } as Record<string, string> })
@@ -33,17 +31,29 @@ export function stubActivityCardEnv(
   ]
   vi.stubGlobal('useRoute', () => route)
   vi.stubGlobal('useRouter', () => ({ replace }))
-  vi.stubGlobal('useLazyFetch', () => ({
-    data: ref({ projects }),
-    error: ref(opts.projectsError ?? null),
-    pending: ref(false),
-    refresh: vi.fn(),
-  }))
+  stubUseFetchViaFetch()
+  const m365Urls: string[] = []
+  vi.stubGlobal('useLazyFetch', (url?: string) => {
+    if (url?.includes('/m365')) m365Urls.push(url)
+    return {
+      data: ref(
+        url === '/api/v1/me/capabilities'
+          ? { features: opts.features ?? [] }
+          : url === '/api/v1/me/m365'
+            ? { coverage: opts.m365Coverage ?? 'per-person' }
+            : { projects },
+      ),
+      error: ref(opts.projectsError ?? null),
+      pending: ref(false),
+      status: ref('success'),
+      refresh: vi.fn(),
+    }
+  })
   const today = opts.today === undefined ? '2026-11-11' : opts.today
   vi.stubGlobal('useServerClock', () => ({
     clock: computed(() => null),
     today: computed(() => today),
     settledThrough: computed(() => today),
   }))
-  return { route, query: route.query, replace, projects }
+  return { route, query: route.query, replace, projects, m365Urls }
 }

@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Governance dials (mig 0049): seeded platform defaults, the resolver's
- * region-over-platform precedence + fail-loud missing-key contract, and the
- * admin PUT's allowlist / bounds / scope-authority / audit behaviour.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -22,6 +17,7 @@ import {
 } from '../../../server/utils/governance-settings'
 import adminGet from '../../../server/api/v1/admin/governance-settings/index.get'
 import adminPut from '../../../server/api/v1/admin/governance-settings/index.put'
+import adminDelete from '../../../server/api/v1/admin/governance-settings/index.delete'
 import resolvedGet from '../../../server/api/v1/governance/settings.get'
 
 let t: TestDb
@@ -65,16 +61,16 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-function ev(opts: { method: string; body?: unknown; session: Session }) {
+function ev(opts: { method: string; body?: unknown; session: Session; url?: string }) {
   const headers: Record<string, string> = { host: 'localhost:3450', origin: 'http://localhost:3450' }
   const e = {
     method: opts.method,
-    path: '/x',
+    path: opts.url ?? '/x',
     context: { params: {} },
     node: {
       req: {
         method: opts.method,
-        url: '/x',
+        url: opts.url ?? '/x',
         body: opts.body,
         socket: { remoteAddress: '127.0.0.1' },
         get headers() {
@@ -124,9 +120,7 @@ describe('resolver precedence + fail-loud', () => {
     }))
     expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD, regionId)).toBe(0.5)
     expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD, otherRegionId)).toBe(0.25)
-    // No regionId → platform.
     expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD)).toBe(0.25)
-    // The snapshot resolver agrees.
     const fn = await loadGovernanceSettingResolver(t.db, GOV_VELOCITY_SPIKE_THRESHOLD)
     expect(fn(regionId)).toBe(0.5)
     expect(fn(otherRegionId)).toBe(0.25)
@@ -147,15 +141,12 @@ describe('PUT validation + scope authority', () => {
   })
 
   it('rejects out-of-bounds values with 400 (exclusive minimums included)', async () => {
-    // spike threshold is (0, 10] — zero is OUT.
     await expect(
       adminPut(ev({ method: 'PUT', body: { key: GOV_VELOCITY_SPIKE_THRESHOLD, scope_type: 'platform', value: 0 }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 400 })
-    // gap threshold is (0, 1].
     await expect(
       adminPut(ev({ method: 'PUT', body: { key: GOV_RECONCILIATION_GAP_THRESHOLD, scope_type: 'platform', value: 1.5 }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 400 })
-    // lag hours is [0, 720] — zero is IN, 721 is out.
     await expect(
       adminPut(ev({ method: 'PUT', body: { key: GOV_RECONCILIATION_LAG_BUFFER_HOURS, scope_type: 'platform', value: 721 }, session: finops() })),
     ).rejects.toMatchObject({ statusCode: 400 })
@@ -171,7 +162,7 @@ describe('PUT validation + scope authority', () => {
     await expect(
       adminPut(ev({
         method: 'PUT',
-        body: { key: GOV_RECONCILIATION_GAP_THRESHOLD, scope_type: 'region', region_id: otherRegionId, value: 0.2 },
+        body: { key: GOV_VELOCITY_SPIKE_THRESHOLD, scope_type: 'region', region_id: otherRegionId, value: 0.2 },
         session: admin(),
       })),
     ).rejects.toMatchObject({ statusCode: 403 })
@@ -181,7 +172,7 @@ describe('PUT validation + scope authority', () => {
     await expect(
       adminPut(ev({
         method: 'PUT',
-        body: { key: GOV_RECONCILIATION_GAP_THRESHOLD, scope_type: 'region', region_id: '00000000-0000-0000-0000-000000000001', value: 0.2 },
+        body: { key: GOV_VELOCITY_SPIKE_THRESHOLD, scope_type: 'region', region_id: '00000000-0000-0000-0000-000000000001', value: 0.2 },
         session: finops(),
       })),
     ).rejects.toMatchObject({ statusCode: 404 })
@@ -204,10 +195,70 @@ describe('PUT validation + scope authority', () => {
       ORDER BY ts_recorded
     `
     expect(audits.length).toBe(2)
-    expect(audits[0]!.payload.before).toBe(0.01) // the seeded default
+    expect(audits[0]!.payload.before).toBe(0.01)
     expect(audits[0]!.payload.after).toBe(0.05)
     expect(audits[1]!.payload.before).toBe(0.05)
     expect(audits[1]!.payload.after).toBe(0.02)
+  })
+})
+
+describe('whole numbers only where the page offers whole numbers (issue 845)', () => {
+  it('refuses 1.5 hours and 2.5 people with 400, accepts whole values', async () => {
+    await expect(
+      adminPut(ev({ method: 'PUT', body: { key: GOV_RECONCILIATION_LAG_BUFFER_HOURS, scope_type: 'platform', value: 1.5 }, session: finops() })),
+    ).rejects.toMatchObject({ statusCode: 400 })
+    await expect(
+      adminPut(ev({ method: 'PUT', body: { key: 'placement.default_unit_warn_threshold', scope_type: 'platform', value: 2.5 }, session: finops() })),
+    ).rejects.toMatchObject({ statusCode: 400 })
+    await adminPut(ev({ method: 'PUT', body: { key: GOV_RECONCILIATION_LAG_BUFFER_HOURS, scope_type: 'platform', value: 48 }, session: finops() }))
+  })
+})
+
+describe('DELETE removes one region value (use the company default, issue 845)', () => {
+  const del = (session: Session, key: string, region: string) =>
+    adminDelete(ev({ method: 'DELETE', url: `/x?key=${key}&region_id=${region}`, session }))
+
+  afterAll(async () => {
+    await adminPut(ev({
+      method: 'PUT',
+      body: { key: GOV_VELOCITY_SPIKE_THRESHOLD, scope_type: 'region', region_id: regionId, value: 0.5 },
+      session: admin(),
+    }))
+  })
+
+  it('removes the region value, audits before/after, leaves the company default and other regions alone', async () => {
+    for (const rid of [regionId, otherRegionId]) {
+      await adminPut(ev({
+        method: 'PUT',
+        body: { key: GOV_VELOCITY_SPIKE_THRESHOLD, scope_type: 'region', region_id: rid, value: 0.4 },
+        session: finops(),
+      }))
+    }
+    const platformBefore = await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD)
+    await del(admin(), GOV_VELOCITY_SPIKE_THRESHOLD, regionId)
+    expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD, regionId)).toBe(platformBefore)
+    expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD, otherRegionId)).toBe(0.4)
+    const audits = await t.client<{ payload: { before: number; after: number | null; region_id: string } }[]>`
+      SELECT payload::jsonb AS payload FROM audit_event
+      WHERE event_type = 'governance-setting-cleared' AND payload->>'key' = ${GOV_VELOCITY_SPIKE_THRESHOLD}
+    `
+    expect(audits.length).toBe(1)
+    expect(audits[0]!.payload).toMatchObject({ before: 0.4, after: null, region_id: regionId })
+    await del(finops(), GOV_VELOCITY_SPIKE_THRESHOLD, otherRegionId)
+  })
+
+  it('404 when there is nothing to remove; a region admin cannot remove another region (403); a developer cannot (403)', async () => {
+    await expect(del(admin(), GOV_VELOCITY_SPIKE_THRESHOLD, regionId)).rejects.toMatchObject({ statusCode: 404 })
+    await expect(del(admin(), GOV_VELOCITY_SPIKE_THRESHOLD, otherRegionId)).rejects.toMatchObject({ statusCode: 403 })
+    await expect(del(dev(), GOV_VELOCITY_SPIKE_THRESHOLD, regionId)).rejects.toMatchObject({ statusCode: 403 })
+  })
+
+  it('400 for an unknown key or a missing region; the company default row is never removed', async () => {
+    await expect(del(finops(), 'velocity.bogus', regionId)).rejects.toMatchObject({ statusCode: 400 })
+    await expect(
+      adminDelete(ev({ method: 'DELETE', url: `/x?key=${GOV_VELOCITY_SPIKE_THRESHOLD}`, session: finops() })),
+    ).rejects.toMatchObject({ statusCode: 400 })
+    expect(await resolveGovernanceSetting(t.db, GOV_VELOCITY_SPIKE_THRESHOLD)).toBe(0.25)
   })
 })
 
@@ -237,7 +288,46 @@ describe('projects.pm_own_region_only — a platform-only switch (A4)', () => {
   it('the admin GET marks it as a platform-only switch', async () => {
     const got = (await adminGet(ev({ method: 'GET', session: finops() }))) as { switch_keys: string[]; platform_only_keys: string[] }
     expect(got.switch_keys).toEqual([KEY])
-    expect(got.platform_only_keys).toEqual([KEY])
+    expect(got.platform_only_keys).toContain(KEY)
+  })
+})
+
+describe('the three reconciliation dials are company-wide only (issue 638)', () => {
+  const KEYS = [GOV_RECONCILIATION_GAP_THRESHOLD, GOV_RECONCILIATION_EPSILON_USD, GOV_RECONCILIATION_LAG_BUFFER_HOURS]
+
+  it('refuses a region value for each, with a plain reason, from platform-admin too', async () => {
+    for (const key of KEYS) {
+      await expect(
+        adminPut(ev({ method: 'PUT', body: { key, scope_type: 'region', region_id: regionId, value: 1 }, session: finops() })),
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        data: { detail: expect.stringContaining('cannot be overridden per region') },
+      })
+    }
+    const rows = await t.client`SELECT 1 FROM governance_setting WHERE key LIKE 'reconciliation.%' AND scope_type = 'region'`
+    expect(rows.length).toBe(0)
+  })
+
+  it('the admin GET lists them as platform-only; Spending fast is not', async () => {
+    const got = (await adminGet(ev({ method: 'GET', session: finops() }))) as { platform_only_keys: string[] }
+    for (const key of KEYS) expect(got.platform_only_keys).toContain(key)
+    expect(got.platform_only_keys).not.toContain(GOV_VELOCITY_SPIKE_THRESHOLD)
+  })
+
+  it('an old region row for one is not served as an override', async () => {
+    await t.client`
+      INSERT INTO governance_setting (key, scope_type, scope_id, value_numeric)
+      VALUES (${GOV_RECONCILIATION_EPSILON_USD}, 'region', ${regionId}::uuid, 0.5)`
+    try {
+      const got = (await resolvedGet(ev({ method: 'GET', session: dev() }))) as {
+        settings: Record<string, number>
+        scope: { overrides: string[] }
+      }
+      expect(got.settings[GOV_RECONCILIATION_EPSILON_USD]).toBe(await resolveGovernanceSetting(t.db, GOV_RECONCILIATION_EPSILON_USD))
+      expect(got.scope.overrides).toEqual([GOV_VELOCITY_SPIKE_THRESHOLD])
+    } finally {
+      await t.client`DELETE FROM governance_setting WHERE key = ${GOV_RECONCILIATION_EPSILON_USD} AND scope_type = 'region'`
+    }
   })
 })
 
@@ -248,7 +338,6 @@ describe('read endpoints', () => {
       scope: { region_id: string; overrides: string[] }
     }
     expect(got.scope.region_id).toBe(regionId)
-    // The region override set above wins; the rest are platform values.
     expect(got.settings[GOV_VELOCITY_SPIKE_THRESHOLD]).toBe(0.5)
     expect(got.settings[GOV_RECONCILIATION_GAP_THRESHOLD]).toBe(0.1)
     expect(got.scope.overrides).toEqual([GOV_VELOCITY_SPIKE_THRESHOLD])
@@ -259,10 +348,6 @@ describe('read endpoints', () => {
       platform: { key: string; value: number }[]
       region_overrides: { key: string; region_id: string; value: number }[]
     }
-    // Every allowlisted dial must have a seeded platform baseline — the
-    // resolver throws rather than inventing one, so a missing seed is a broken
-    // deploy. Asserted against the key list rather than a literal, so adding a
-    // dial cannot make this pass by being forgotten here.
     expect(got.platform.map((p) => p.key).sort()).toEqual([...GOVERNANCE_SETTING_KEYS].sort())
     expect(got.region_overrides).toHaveLength(1)
     expect(got.region_overrides[0]).toMatchObject({

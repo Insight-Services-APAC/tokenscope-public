@@ -1,23 +1,13 @@
-/*
- * #449: the Claude lane's state dir is keyed by Claude config folder. Claude
- * Desktop runs the same `claude-code` tool from its own CLAUDE_CONFIG_DIR, so a
- * store keyed by tool alone was shared by both installs and the last setup
- * supplied both credentials. The default ~/.claude keeps ~/.tokenscope.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, parse } from 'node:path'
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { claudeStateDir, helperStateDir, claudeInstallStateDir, trustedStateDir, realHome } = await import(
   '../../../plugin/scripts/plugin-runtime.mjs'
 )
 
 const { buildHelperCommand } = await import('../../../plugin/scripts/env-builder.mjs')
 
-// Built the way setup builds it, for this platform: a hand-written sh command
-// wrapping a Windows path in double quotes reads its backslashes as escapes.
 const helperCmd = (stateDir?: string) =>
   buildHelperCommand(
     { tool: 'claude-code', platform: process.platform, ...(stateDir ? { stateDir } : {}) },
@@ -26,7 +16,6 @@ const helperCmd = (stateDir?: string) =>
 
 let fixture: string
 beforeAll(() => {
-  // Under the passwd home: a --state-dir outside it is refused, like redeem's.
   fixture = mkdtempSync(join(realHome(), '.ts-claude-state-dir-'))
 })
 afterAll(() => {
@@ -64,7 +53,6 @@ describe('helperStateDir', () => {
   })
 
   it('a --state-dir outside the passwd home is not followed', () => {
-    // The filesystem root, not tmpdir(): on Windows the temp dir is inside the home.
     const outside = join(parse(realHome()).root, 'ts-state-outside-449')
     expect(helperStateDir(helperCmd(outside), desktop())).toBe(claudeStateDir(desktop()))
   })

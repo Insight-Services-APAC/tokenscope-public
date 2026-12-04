@@ -1,12 +1,4 @@
 <script setup lang="ts">
-/*
- * UiConfidenceCharm — decorative stacked-circles charm.
- *
- * Per design-notes §Charms: used in empty-state hero positions
- * (empty inbox, "nothing to see" states). Three concentric circles in
- * brand colours; aria-hidden because it's pure decoration.
- */
-
 withDefaults(
   defineProps<{
     size?: number

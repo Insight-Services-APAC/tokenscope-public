@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * The fake-azure-monitor's REAL ingest route (`POST /v1/logs`).
- *
- * This stub plays both collector and queryable store for the local stack, and
- * its failure mode is uniquely nasty: an unrecognised resource attribute makes
- * it drop every record while still answering `200 { records_normalised: 0 }`.
- * The dev stack then looks healthy and simply never produces attribution, which
- * is exactly what happened when the stub still keyed on the retired
- * `tokenscope.session_id` attribute after the wire renamed it.
- *
- * Every existing journey drives `/admin/ingest` (the SIMULATED path), so none of
- * them would notice. This drives the production-shaped path end to end: POST the
- * OTLP envelope Claude Code actually emits, then read the record back out.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -27,7 +13,6 @@ const SERVER = fileURLToPath(
 let child: ChildProcess
 let base: string
 
-/** An ephemeral port, obtained by letting the OS pick one and releasing it. */
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const s = createServer()
@@ -67,11 +52,6 @@ afterAll(() => {
   child?.kill()
 })
 
-/**
- * The envelope Claude Code emits: token counts ride an `api_request` LOG event,
- * and the instance binding is a RESOURCE attribute (see
- * docs/development/claude-code-telemetry-contract.md).
- */
 function otlpPayload(instanceAttr: string, instanceId: string, convId: string) {
   return {
     resourceLogs: [
@@ -122,29 +102,19 @@ describe('fake-azure-monitor POST /v1/logs (the real OTLP path)', () => {
       otlpPayload('tokenscope.instance_id', 'inst-current', 'conv-current'),
     )
     expect(status).toBe(200)
-    // The whole point: not merely accepted, actually normalised. A 200 with
-    // zero records is the silent-drop failure this test exists to catch. Two,
-    // not one: the stub emits one row per token type, mirroring the sandbox
-    // KQL mv-expand, so input_tokens and output_tokens are separate records.
     expect(body.records_normalised).toBe(2)
 
-    // Keyed on the INSTANCE, which is the attribute the read joiner joins on;
-    // session.id rides the record as a field rather than being the store key.
     const usage = (await fetch(`${base}/v1/sessions/inst-current/usage`).then((r) => r.json())) as {
       usage: Array<{ tokenType: string; claudeSessionId: string; projectCodeHash: string; activity: string }>
     }
     expect(usage.usage).toHaveLength(2)
     expect(usage.usage.map((u) => u.tokenType).sort()).toEqual(['input', 'output'])
-    // The two attributes attribution depends on must survive normalisation.
     expect(new Set(usage.usage.map((u) => u.claudeSessionId))).toEqual(new Set(['conv-current']))
     expect(new Set(usage.usage.map((u) => u.projectCodeHash))).toEqual(new Set(['abc123']))
-    // The folder default activity (#475) rides through raw; the joiner gates it.
     expect(new Set(usage.usage.map((u) => u.activity))).toEqual(new Set(['research']))
   })
 
   it('still accepts the retired tokenscope.session_id attribute', async () => {
-    // Backwards compatibility is deliberate, so an old capture replayed against
-    // the stub keeps working. Pin it, or a future cleanup silently breaks it.
     const { body } = await postLogs(
       otlpPayload('tokenscope.session_id', 'inst-legacy', 'conv-legacy'),
     )
@@ -159,14 +129,9 @@ describe('fake-azure-monitor POST /v1/logs (the real OTLP path)', () => {
     expect(body.records_normalised).toBe(0)
   })
 
-  // Clients send http/protobuf (the emit bundle pins OTEL_EXPORTER_OTLP_LOGS_PROTOCOL,
-  // and the Copilot extension encodes with the plugin encoder), so this is the
-  // shape real local traffic arrives in.
   it('normalises the same envelope sent as http/protobuf, gzipped or not', async () => {
     for (const [id, gzip] of [['inst-proto', false], ['inst-proto-gz', true]] as const) {
       const payload = otlpPayload('tokenscope.instance_id', id, `conv-${id}`)
-      // A fixed instant: a broken fixed64 decode falls back to "now", which a
-      // Date.now() fixture could not tell apart.
       payload.resourceLogs[0].scopeLogs[0].logRecords[0].timeUnixNano = '1700000000123000000'
       const raw = encodeExportLogsServiceRequest(payload)
       const res = await fetch(`${base}/v1/logs`, {

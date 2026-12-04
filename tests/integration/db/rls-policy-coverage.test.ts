@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * RLS policy role-list coverage — S11 (b): `admin` is a REGION-scoped role
- * (server/auth/rbac.ts:44, requireRegionScope) and must never appear in an
- * UNSCOPED region/org bypass disjunct — that grants a region admin reach into
- * every OTHER region, which is exactly the bug migration
- * drizzle/migrations/0098_rls_policy_convergence.sql converges away.
- *
- * This asserts against pg_policies (not fixture data — a structural check, no
- * non-owner role needed) that every policy 0098 touched now reads
- * ('global-finops', 'platform-admin') and never a bare 'admin' in that
- * position.
- *
- * Scope note: this checks the EXPLICIT set of policies 0098 converged, not
- * every policy in the schema. Two known, deliberate exclusions:
- *   - session_quarantine_self_scope (0032) legitimately keeps 'admin' in its
- *     OWN region-AND-scoped arm (region_id = ... AND role IN (...)) — that
- *     arm was never the bug; only its separate unconditional bypass arm was,
- *     and that one IS covered below.
- *   (directory_exclusion_pattern_write used to be the second: 0083 admitted a
- *   bare 'admin'. Migration 0167 narrowed it to the Admin scope (#493), so it
- *   is covered below like the others.)
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 
@@ -41,15 +19,13 @@ interface PolicyRow {
   with_check: string | null
 }
 
-// [table, policy] pairs migration 0098 converged FROM a bare 'admin' bypass TO
-// ('global-finops', 'platform-admin'). Kept in the same order as the migration
-// for easy cross-reference.
 const CONVERGED_POLICIES: Array<[string, string]> = [
   ['attribution_record', 'attribution_record_region_scope'],
   ['attribution_record', 'attribution_record_org_scope'],
   ['attribution_aggregate', 'attribution_aggregate_admin_only'],
-  // session_attestation was renamed to instance_attestation in migration 0019,
-  // which also renamed this policy — target the LIVE names.
+  ['copilot_seat_roster', 'copilot_seat_roster_admin_only'],
+  ['system_client', 'system_client_admin_only'],
+  ['system_client_rate', 'system_client_rate_admin_only'],
   ['instance_attestation', 'instance_attestation_region_scope'],
   ['allocation', 'allocation_admin_only'],
   ['limit_policy', 'limit_policy_admin_only'],
@@ -57,7 +33,6 @@ const CONVERGED_POLICIES: Array<[string, string]> = [
   ['spill_record', 'spill_record_admin_only'],
   ['project', 'project_region_scope'],
   ['repo_project_map', 'repo_project_map_admin_only'],
-  // 0167: company-wide config with no region_id; writes are Admin only (#493).
   ['directory_exclusion_pattern', 'directory_exclusion_pattern_write'],
   ['audit_event', 'audit_event_admin_only'],
   ['inbox_item', 'inbox_item_self'],
@@ -68,14 +43,10 @@ const CONVERGED_POLICIES: Array<[string, string]> = [
   ['unaccounted_usage', 'unaccounted_usage_org_scope'],
   ['over_emission', 'over_emission_owner'],
   ['over_emission', 'over_emission_org_scope'],
-  // 0136 — born converged (never carried the bare-'admin' bypass).
   ['usage_rollup_daily', 'usage_rollup_daily_admin_only'],
+  ['usage_session_daily', 'usage_session_daily_admin_only'],
 ]
 
-// session_quarantine_self_scope: 'admin' legitimately remains in the middle
-// (region-AND-scoped) arm; only the FINAL unconditional-bypass arm converged.
-// Checked separately below with a shape-aware assertion instead of a blanket
-// "no 'admin' anywhere" rule, which would false-positive on the legitimate arm.
 const PARTIALLY_CONVERGED: [string, string] = ['session_quarantine', 'session_quarantine_self_scope']
 
 async function fetchPolicies(client: TestDb['client'], pairs: Array<[string, string]>): Promise<PolicyRow[]> {
@@ -108,9 +79,6 @@ describe('RLS policy role-list coverage — no converged policy admits a bare ad
     expect(missing, `expected policies not found in pg_policies: ${missing.join(', ')}`).toEqual([])
     expect(stillAdmits, `policies still admitting a bare 'admin' bypass: ${stillAdmits.join(', ')}`).toEqual([])
 
-    // Every converged policy DOES still admit 'global-finops' + 'platform-admin'
-    // (the correct list) — a policy that lost the bypass entirely would be an
-    // over-correction, not the intended fix.
     const wrongList: string[] = []
     for (const [table, policy] of CONVERGED_POLICIES) {
       const row = byKey.get(`${table}.${policy}`)!
@@ -122,24 +90,32 @@ describe('RLS policy role-list coverage — no converged policy admits a bare ad
     expect(wrongList, `policies missing the expected ('global-finops','platform-admin') list: ${wrongList.join(', ')}`).toEqual([])
   })
 
+  it("usage_session_daily_own admits only the person's own rows: no role bypass of any kind", async () => {
+    const rows = await fetchPolicies(t.client, [['usage_session_daily', 'usage_session_daily_own']])
+    const row = rows.find((r) => r.policyname === 'usage_session_daily_own')
+    expect(row, 'usage_session_daily.usage_session_daily_own not found').toBeTruthy()
+    const text = `${row!.qual ?? ''} ${row!.with_check ?? ''}`
+    expect(text).toMatch(/teammate_id.*current_setting\('app\.user_teammate_id'/s)
+    expect(text).not.toMatch(/'admin'|global-finops|platform-admin|app\.user_role/)
+  })
+
+  it("insight_trial_self admits only the person's own trials: insights stay private, so no role bypass", async () => {
+    const rows = await fetchPolicies(t.client, [['insight_trial', 'insight_trial_self']])
+    const all = await t.client<{ policyname: string }[]>`SELECT policyname FROM pg_policies WHERE tablename = 'insight_trial'`
+    expect(all.map((r) => r.policyname)).toEqual(['insight_trial_self'])
+    const text = `${rows[0]?.qual ?? ''} ${rows[0]?.with_check ?? ''}`
+    expect(text).toMatch(/teammate_id.*current_setting\('app\.user_teammate_id'/s)
+    expect(text).not.toMatch(/'admin'|global-finops|platform-admin|app\.user_role/)
+  })
+
   it("session_quarantine_self_scope: 'admin' survives only inside the region-AND-scoped arm, not the unconditional bypass", async () => {
     const [table, policy] = PARTIALLY_CONVERGED
     const rows = await fetchPolicies(t.client, [PARTIALLY_CONVERGED])
     const row = rows.find((r) => r.tablename === table && r.policyname === policy)
     expect(row, `${table}.${policy} not found`).toBeTruthy()
     const text = row!.qual ?? ''
-    // The legitimate arm: 'admin' appears together with a region_id equality
-    // check in the SAME breath (an AND, not a bare OR-bypass). pg_policies
-    // renders literals with an explicit ::text cast and no whitespace
-    // guarantees, so this matches loosely (dotAll) rather than assuming exact
-    // punctuation.
     expect(text).toMatch(/region_id.*current_setting\('app\.user_region_id'.*'admin'/s)
 
-    // The final disjunct (the one that WAS the bug) is the LAST
-    // current_setting('app.user_role', ...) comparison in the expression — it
-    // must admit 'platform-admin' and must NOT contain a bare 'admin' literal
-    // (the exact-quoted substring 'admin' does not match inside
-    // 'platform-admin', which has '-' immediately before "admin").
     const roleChecks = text.split("current_setting('app.user_role'")
     expect(roleChecks.length, `expected 2 role checks (region-scoped arm + bypass arm); got: ${text}`).toBe(3)
     const finalArm = roleChecks[roleChecks.length - 1]!
@@ -159,10 +135,6 @@ describe('RLS policy role-list coverage — no converged policy admits a bare ad
       const row = byKey.get(`${table}.${policy}`)
       expect(row, `${table}.${policy} not found`).toBeTruthy()
       const text = `${row!.qual ?? ''} ${row!.with_check ?? ''}`
-      // 'admin' legitimately appears here ONLY inside a region-clamped conjunct
-      // (`region_id = ... AND role = 'admin'`), never as a bare disjunct
-      // alongside 'global-finops' — assert the specific bug shape is absent:
-      // a role list literal containing BOTH 'admin' and 'global-finops'.
       expect(text).not.toMatch(/\(\s*'global-finops'\s*,\s*'admin'\s*\)/)
       expect(text).not.toMatch(/\(\s*'admin'\s*,\s*'global-finops'\s*\)/)
     }

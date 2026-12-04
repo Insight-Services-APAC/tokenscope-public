@@ -1,8 +1,3 @@
-/*
- * region-attributes — the shared catalog of directory attributes that can drive
- * region derivation. Pure data + normalisers; guards the precedence contract and
- * the match-value normalisation the engine relies on.
- */
 import { describe, it, expect } from 'vitest'
 import {
   REGION_ATTRIBUTES,

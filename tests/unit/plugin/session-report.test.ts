@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * #494: the SessionStart hook tells TokenScope which install a session runs on,
- * from this install's own settings and credential. These pin what is sent, to
- * where, and that every failure is a quiet reason rather than a throw.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'

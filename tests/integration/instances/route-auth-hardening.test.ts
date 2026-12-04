@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * AUTH-7 + AUTH-6 (robustness-review-2026-06-09) — instance-route hardening.
- *
- *   AUTH-7: malformed instanceId → clean 400 (was a raw ZodError 500), and the
- *   bearer is authenticated BEFORE the existence lookup — an unauthenticated
- *   caller gets the SAME status (401) for an existing and a non-existing
- *   instance id (no existence oracle at a DB round-trip per probe).
- *
- *   AUTH-6: a rejected token only opens the bearer-auth-failed disaster signal
- *   when it actually carries tokenscope.emit — a valid-but-read-scoped token
- *   presented at /bearer (misconfigured helper) must NOT forge a "your emit
- *   credential failed" health row.
- *
- * Harness mirrors tests/integration/instances/bearer-oauth.test.ts.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -190,8 +175,6 @@ describe('AUTH-7 — no unauthenticated existence oracle', () => {
 describe('AUTH-6 — only a rejected EMIT credential opens the disaster signal', () => {
   it('a valid-but-READ-scoped token of the OWNER at /bearer → 401 but NO bearer-auth-failed row', async () => {
     const instanceId = await enrolInstance()
-    // A read/tag token for the owner (a misconfigured helper presenting the MCP
-    // credential instead of the emit credential).
     const clientId = await ensureEmitClient(t.db as never)
     const readTokens = await issueTokens(t.db as never, {
       teammateId: ownerId,

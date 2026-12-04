@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * searchDirectory builds a Graph `$search` of quoted phrases. Backslash is
- * Graph's escape character inside a phrase, so a term ending in `\` would
- * escape the closing quote and reshape the expression: the outbound `$search`
- * must carry neither `"` nor `\` from the caller.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { searchDirectory, _resetGraphTokenCache, _resetOrgDataLatch } from '../../../server/azure/directory'
 

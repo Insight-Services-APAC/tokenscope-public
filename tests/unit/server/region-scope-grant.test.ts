@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * Region absorbs Across — the landing invariant (04-prototype-delta.md §6/§7),
- * re-grounded on the report-access GRANTS model (mig 0129) in place of the
- * retired three-mode admin dial.
- *
- * THE INVARIANT, STATED POSITIVELY: every (role × cost-centre ownership × held
- * permission-subset) combination resolves to EXACTLY ONE landing scope, and —
- * when that scope is Region — exactly one landing WIDTH. None resolves to zero.
- *
- * That is not a stylistic preference. Before the merge, Across-Regions and Regional
- * were separately-granted tabs, and the shell picked the first granted one. Deleting
- * the Across tab without a total mapping strands whoever the remaining rules do not
- * name — most obviously a caller holding `across: false`, who had a Regional tab to
- * fall back to and now must be given a width of the merged one. "Nowhere to go" is a
- * blank page behind a tab that renders, not a 403, so nothing else in the stack
- * would report it.
- *
- * The assertions run over the FULL cross product (every role literal × both
- * ownership states × all 4 permission subsets = 48), not just the six named
- * personas, so a role that never appears in the persona list still has to land
- * somewhere.
- */
 import { describe, it, expect } from 'vitest'
 import {
   REPORT_VISIBILITY_PERSONAS,
@@ -36,14 +14,9 @@ import {
 import { REPORT_SCOPES, type ReportScope } from '../../../shared/reports/types'
 import { ROLES, type Role } from '../../../shared/auth/roles'
 
-/**
- * The shell's own rule, restated here rather than imported: tabs are REPORT_SCOPES
- * filtered by grant, and the landing scope is the first survivor. Keeping a local
- * copy is what makes this a test of the RULE and not of one implementation of it —
- * `/reports/meta` computing `scopes[0]` differently would show up here.
- */
 function landingScope(g: ReportScopeGrants): ReportScope | null {
   const tabs: Record<ReportScope, boolean> = {
+    'ai-budget': false,
     region: regionScopeGrant(g).tab,
     'cost-centre': g.costCentre !== false,
     finance: g.finance,
@@ -71,18 +44,16 @@ describe('every (role × ownership × permission-subset) lands on exactly one sc
       const scope = landingScope(g)
       const label = `${role}/owns=${ownsCostCentre}/[${permissions.join(',')}]`
 
-      // NEVER ZERO. A caller with no granted scope at all has no reporting area to
-      // open, which is the strand this merge could have created.
       expect(scope, `${label} has NO landing scope`).not.toBeNull()
 
-      // EXACTLY ONE. `landingScope` returns the first, so the real assertion is that
-      // the first is well-defined: it must be a scope this caller is actually granted.
       const granted = REPORT_SCOPES.filter((s) =>
-        s === 'region'
-          ? regionScopeGrant(g).tab
-          : s === 'cost-centre'
-            ? g.costCentre !== false
-            : g.finance,
+        s === 'ai-budget'
+          ? false
+          : s === 'region'
+            ? regionScopeGrant(g).tab
+            : s === 'cost-centre'
+              ? g.costCentre !== false
+              : g.finance,
       )
       expect(granted).toContain(scope)
       expect(granted[0]).toBe(scope)
@@ -95,13 +66,11 @@ describe('the Region tab always resolves exactly one landing WIDTH', () => {
     it(`${role} × owns=${ownsCostCentre} × [${permissions.join(',')}]`, () => {
       const rg = regionScopeGrant(effectiveReportGrants({ role, ownsCostCentre, permissions }))
       if (rg.tab) {
-        // One landing, and it is a width this caller may actually be served.
         expect(rg.landing).not.toBeNull()
         expect(['all-regions', 'own-region']).toContain(rg.landing)
         if (rg.landing === 'all-regions') expect(rg.allRegions).toBe(true)
         if (rg.landing === 'own-region') expect(rg.ownRegion).toBe(true)
       } else {
-        // No tab ⇒ no landing width, and no width may be served either.
         expect(rg.landing).toBeNull()
         expect(rg.allRegions).toBe(false)
         expect(rg.ownRegion).toBe(false)
@@ -140,24 +109,10 @@ describe('regionScopeGrant — pinned to the hand-written WHO_SEES_WHAT_REGION_B
   })
 })
 
-/** `baselineGrants` isn't imported here on purpose — `effectiveReportGrants` with
- * an empty permission set IS the baseline (pinned by report-visibility.test.ts),
- * so reusing it keeps this file's only dependency on the two producer functions. */
 function baselineOf(role: Role, ownsCostCentre: boolean): ReportScopeGrants {
   return effectiveReportGrants({ role, ownsCostCentre, permissions: [] })
 }
 
-/*
- * The §6 grant table, transcribed. Each row is a caller's held grants and the
- * selector those grants buy. The first three are the rows §6 writes out; the last
- * three are the combinations today's role matrix never produces, pinned so the
- * mapping stays TOTAL — the point of the merge is that no held-grant combination is
- * left without an answer.
- *
- * UNCHANGED by the grants-model migration (mig 0129): this table exercises
- * `regionScopeGrant` directly over raw `ReportScopeGrants` literals and never
- * touches a mode or a permission.
- */
 const SELECTOR_TABLE: Array<{
   name: string
   grants: Pick<ReportScopeGrants, 'across' | 'regional'>
@@ -214,11 +169,8 @@ describe('§6 grant table — the selector options ARE the grant', () => {
     for (const row of SELECTOR_TABLE) {
       const g: ReportScopeGrants = { ...row.grants, costCentre: false, finance: false, teammate: false, project: 'membership' }
       const rg = regionScopeGrant(g)
-      // "All regions" IS `across` — never inferred from a regional grant.
       expect(rg.allRegions).toBe(g.across === true)
-      // "any region" IS `regional: 'all-regions'` — never inferred from `across`.
       expect(rg.crossRegion).toBe(g.regional === 'all-regions')
-      // A caller with `regional: false` is offered no single region, even holding across.
       if (g.regional === false) expect(rg.ownRegion).toBe(false)
     }
   })
@@ -229,10 +181,6 @@ describe('grantsToScopes — ONE Region line, never a retired Across one', () =>
     for (const { role, ownsCostCentre, permissions } of EVERY_CALLER) {
       const scopes = grantsToScopes(effectiveReportGrants({ role, ownsCostCentre, permissions }))
       expect(scopes.join(' · ')).not.toMatch(/Across regions|Regional \(/)
-      // Exactly one Region line — the tab is one tab. `baselineGrants` sets
-      // `regional: 'own-region'` on EVERY role's every arm (including the
-      // fail-closed default), and `unionGrants` only ever widens, so the
-      // Region tab is always present regardless of held permissions.
       expect(scopes.filter((s) => s.startsWith('Region ')).length).toBe(1)
     }
   })

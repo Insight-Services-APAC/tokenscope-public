@@ -1,17 +1,4 @@
-/*
- * PATCH /api/v1/admin/reconciliation/enterprises/{id} — update a
- * provider_enterprise's mutable fields: externalId, displayName,
- * reconciliationMode, billing, credentialSecretName, notes.
- *
- * provider is IMMUTABLE (it flips the credential env-prefix + the api_kind
- * relationship of any linked orgs). externalId, when supplied, is re-canonicalised
- * the same way as create (anthropic auto-lowercase; github mixed-case rejected) so
- * the mig-0062 lowercase CHECK never trips, and the case-insensitive UNIQUE is
- * pre-checked for a clean 409.
- *
- * RBAC: requireRole(platform-admin) + assertSameOrigin. Audited.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -33,6 +20,7 @@ import {
   canonicaliseExternalId,
   type Provider,
 } from '../../../../../reconciliation/provider-validation'
+import { clientAddress } from '../../../../../utils/client-address'
 
 const Body = z
   .object({
@@ -41,16 +29,9 @@ const Body = z
     reconciliationMode: reconciliationModeSchema.optional(),
     billing: billingSchema.optional(),
     credentialSecretName: credentialSecretNameSchema.nullish(),
-    // ADR-0010 D1/D2 (Copilot only): whole-month flat seat price + per-user included
-    // allowance, both USD. null clears (disables that bill component). FORECAST/SHOWBACK
-    // reference only — see server/governance/copilot-rate-plan.ts for the period-aware,
-    // effective-dated source computations actually use.
     flatSeatPriceUsd: z.number().min(0).max(1_000_000).nullish(),
     includedAllowanceUsd: z.number().min(0).max(1_000_000).nullish(),
-    // ADR-0011 D10 — configurable per-enterprise pooled-overage allocation policy.
     overageAllocationPolicy: overageAllocationPolicySchema.optional(),
-    // Optional GitHub App id (mig 0078). Supply to opt into App mode; supply null to
-    // clear it (revert to PAT). Absent key = unchanged. github-only (enforced below).
     githubAppId: githubAppIdSchema.nullish(),
     notes: z.string().max(2000).nullish(),
   })
@@ -75,12 +56,11 @@ interface CurrentRow extends Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event) => {
-  // provider_enterprise has no region column, so platform-admin is the only clamp.
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'provider-enterprise id')
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   const has = (k: keyof typeof body) => Object.prototype.hasOwnProperty.call(body, k)
@@ -107,9 +87,6 @@ export default defineEventHandler(async (event) => {
     }
     const provider = cur.provider as Provider
 
-    // App mode is github-only (the App-id pairs with an installed GitHub App). Reject a
-    // non-null github_app_id on an anthropic enterprise loudly. (A null is always fine —
-    // it clears App mode.)
     if (has('githubAppId') && body.githubAppId != null && provider !== 'github') {
       badRequest('github_app_id is only valid for a github enterprise')
     }
@@ -119,7 +96,6 @@ export default defineEventHandler(async (event) => {
       const canon = canonicaliseExternalId(provider, body.externalId!)
       if ('error' in canon) badRequest(canon.error)
       nextExternalId = canon.value
-      // Pre-check the case-insensitive UNIQUE against OTHER rows (exclude self).
       const dupe = await tx.execute<{ id: string }>(sql`
         SELECT id::text AS id FROM provider_enterprise
         WHERE provider = ${provider}
@@ -148,8 +124,6 @@ export default defineEventHandler(async (event) => {
     if (has('billing')) sets.push(sql`billing = ${body.billing}`)
     if (has('credentialSecretName'))
       sets.push(sql`credential_secret_name = ${body.credentialSecretName ?? null}`)
-    // Bind money as a fixed-scale STRING, not a JS float, into numeric(14,6) — float
-    // artifacts (e.g. 39.1) have no place in a finance column.
     if (has('flatSeatPriceUsd'))
       sets.push(sql`flat_seat_price_usd = ${body.flatSeatPriceUsd != null ? body.flatSeatPriceUsd.toFixed(6) : null}::numeric`)
     if (has('includedAllowanceUsd'))
@@ -202,30 +176,10 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    // A `billing` edit recomputes the rows this enterprise governs, in every
-    // period, NEWEST FIRST in the request for up to GOVERNANCE_PATCH_BUDGET_MS,
-    // so the current month reflects it on commit (design §4.1) — unless a month
-    // it touches is locked elsewhere, in which case the in-request recompute is
-    // skipped rather than waited for. Either way, rows this request does not
-    // reach (`complete: false`) are converged by the governance-recompute
-    // worker's ascending sweep, which revisits every row within
-    // (ceil(N / R) + 1) × 15 min (the bound its header derives). The billing
-    // edit commits regardless. Pre-activation this is a no-op (the legacy
-    // heuristic ignores `billing` entirely).
     const governanceRecompute = has('billing')
       ? await recomputeScopeNewestFirst(tx, { providerEnterpriseId: id })
       : { complete: true }
 
-    // ADR-0011 D7 ("dead governance is a defect... ships with the reader that
-    // consumes it"): an `overageAllocationPolicy` edit must change the persisted
-    // distribution for every month this enterprise already has a bill for,
-    // immediately — never wait for the next bill-refresh tick.
-    //
-    // EVERY month, including recorded ones. This used to skip closed months on
-    // the grounds that persistCopilotOverageAllocation would refuse them anyway;
-    // it no longer refuses, because a policy edit that cannot reach the months
-    // it applies to is a policy edit that silently did not happen. A recorded
-    // month that moves reports its delta.
     if (has('overageAllocationPolicy')) {
       const months = await tx.execute<{ month: string }>(sql`
         SELECT DISTINCT b.month::text AS month
@@ -245,8 +199,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // `governanceRecompute` is always present (additive): `complete: true` when
-    // billing was not edited, since no recompute is owed by this request.
     return { id, updated: true, governanceRecompute }
   })
 })

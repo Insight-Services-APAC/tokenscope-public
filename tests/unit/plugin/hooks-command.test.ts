@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * The SessionStart hook command (plugin/hooks/hooks.json) on a device WITHOUT
- * Node (#408 S5). Claude Code runs a shell-form hook with `sh -c` on POSIX, Git
- * Bash on Windows, or PowerShell on Windows without Git Bash; a non-zero exit is
- * a visible "hook error" notice every session, exit 0 sends stderr to the debug
- * log only (https://code.claude.com/docs/en/hooks). The command is a sh/PowerShell
- * polyglot (explained in plugin/hooks/session-start.mjs's header). Pinned here,
- * per shell:
- *   - `node` absent  -> exit 0
- *   - `node` present -> node's own exit code and stdout pass through unchanged
- *
- * `node` is a stub on a PATH we control, so "absent" is real. The PowerShell
- * leg runs pwsh 7 locally and Windows PowerShell 5.1 on the Windows CI job (the
- * production target). TOKENSCOPE_PWSH / TOKENSCOPE_SKIP_PWSH as in
- * otel-helper-conformance.test.ts: a missing pwsh FAILS, never skips silently.
- * On Windows the sh/bash legs run Git for Windows' shells (what Claude Code
- * uses there); a leg whose shell is absent is skipped with a logged reason.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -40,19 +22,15 @@ const WIN = process.platform === 'win32'
 
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'ts-hook-cmd-'))
-  pluginRoot = join(tmp, 'plugin root') // a space, as under "C:\Users\First Last"
+  pluginRoot = join(tmp, 'plugin root')
   mkdirSync(join(pluginRoot, 'hooks'), { recursive: true })
   withNode = join(tmp, 'bin-node')
   withoutNode = join(tmp, 'bin-empty')
   mkdirSync(withNode)
   mkdirSync(withoutNode)
-  // The stub stands in for node: echoes the script it was given, exits $STUB_EXIT.
   const stub = join(withNode, 'node')
   writeFileSync(stub, '#!/bin/sh\nprintf "ran:%s\\n" "$1"\nexit "${STUB_EXIT:-0}"\n')
   chmodSync(stub, 0o755)
-  // PowerShell on Windows resolves a command through PATHEXT, so its stub is a
-  // .cmd, in a directory of its own so the extensionless sh stub is never the
-  // file it picks. PowerShell elsewhere runs the sh stub directly.
   withNodeCmd = withNode
   if (WIN) {
     withNodeCmd = join(tmp, 'bin-node-cmd')
@@ -63,7 +41,6 @@ beforeAll(() => {
 })
 afterAll(() => rmSync(tmp, { recursive: true, force: true }))
 
-// Claude Code substitutes the placeholder before the shell sees the command.
 const expanded = () => COMMAND.split('${CLAUDE_PLUGIN_ROOT}').join(pluginRoot)
 
 type Shell = 'sh' | 'bash' | 'pwsh'
@@ -77,7 +54,6 @@ function run(shell: Shell, withStub: boolean, stubExit = 0) {
   } else {
     r = spawnSync(resolvePosixShell(shell) as string, ['-c', expanded()], { encoding: 'utf8', env })
   }
-  // cmd.exe's echo ends a line with CRLF.
   return { ...r, stdout: (r.stdout ?? '').replace(/\r\n/g, '\n') }
 }
 
@@ -98,8 +74,6 @@ describe.each(SHELLS)('SessionStart hook command under %s', (shell) => {
   it.skipIf(absent(shell))('runs session-start.mjs through node and passes a clean exit through', () => {
     const r = run(shell, true, 0)
     expect(r.status).toBe(0)
-    // The literal argument the command passes: the substituted root, then the
-    // forward-slashed tail from hooks.json (on Windows too).
     expect(r.stdout).toBe(`ran:${pluginRoot}/hooks/session-start.mjs\n`)
   })
 

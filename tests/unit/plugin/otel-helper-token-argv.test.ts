@@ -1,19 +1,9 @@
-/*
- * otel-headers-helper.sh — the emit ACCESS token never rides on curl's argv
- * (cpl:auth:0003 / SS-CP-3 / cpl:ts:0001): argv is readable by every local user
- * via `ps` and /proc. It goes to curl on stdin (`-H @-`), as the refresh token
- * already does (`--data-binary @-`).
- *
- * Driven with a stub `curl` that logs its argv AND its stdin, for both vendored
- * copies of the helper.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-// Windows (#430): skipped on win32 because this file drives the POSIX .sh helper, which Windows does not run; the PowerShell twin is covered by otel-helper-conformance, claude-redeem-ps1 and status-ps1.
 const POSIX_ONLY = process.platform === 'win32'
 
 const HELPERS = {
@@ -23,7 +13,6 @@ const HELPERS = {
 
 const ACCESS = 'stub-access-SECRET-7f3a'
 
-// Logs "ARGV <argv>" and, for the /bearer call, "STDIN <stdin>".
 const STUB = `#!/bin/sh
 a="$*"
 printf 'ARGV %s\\n' "$a" >> "$STUB_LOG"
@@ -54,8 +43,6 @@ beforeEach(() => {
   writeFileSync(log, '')
   writeFileSync(join(stubDir, 'curl'), STUB)
   chmodSync(join(stubDir, 'curl'), 0o755)
-  // Point the passwd-home lookup at an empty temp home, so the developer's real
-  // enrolment is never read.
   const passwdHome = join(tmp, 'passwd-home')
   mkdirSync(passwdHome, { recursive: true })
   writeFileSync(join(stubDir, 'id'), `#!/bin/sh\nprintf 'tsprobe\\n'\n`)

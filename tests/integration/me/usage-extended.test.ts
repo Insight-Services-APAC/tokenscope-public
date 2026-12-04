@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Epic 11 /api/v1/me/home extension — SQL-contract integration test.
- *
- * Validates the contract that the handler relies on:
- *   - allocation_total_usd per bucket = SUM(allocation.budget_usd) for
- *     scope_type='project', scope_id=project.id, allocation_kind IN
- *     ('baseline','top-up') with effective @> monthStart
- *   - is_active_now = true iff there's an attribution_record for the
- *     user+project within the last 30 minutes
- *   - top-level total_allocation_usd = SUM of bucket allocations
- *
- * Hits the SQL the handler emits, not the Nitro transport — matches
- * the existing inbox/endpoints.test.ts pattern.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -31,9 +17,6 @@ const monthStart = new Date('2026-05-01T00:00:00Z').toISOString()
 
 beforeAll(async () => {
   t = await startTestDb()
-  // The handler test (below) invokes the real handler, which connects via
-  // getDb()/withRequestRls reading these env vars; the SQL-contract tests use
-  // t.db directly and don't need them.
   process.env.DATABASE_URL = t.url
   process.env.NUXT_SESSION_SECRET = 'usage-test-padded-to-thirty-two-characters'
   process.env.NUXT_HMAC_SESSION_KEY = 'usage-test-hmac-key-padded-well-beyond-32-chars-xyz'
@@ -104,9 +87,6 @@ beforeAll(async () => {
     },
   ])
 
-  // Allocations: P1 baseline + top-up + a BURST that must be excluded.
-  // Use a fresh audit_event per row (FK requirement) — values aren't
-  // load-bearing for this test.
   async function newAuditId(): Promise<string> {
     const [e] = await t.db
       .insert(schema.auditEvent)
@@ -131,8 +111,6 @@ beforeAll(async () => {
       auditEventId: await newAuditId(),
     },
     {
-      // Top-ups in production are typically backdated to cover the
-      // existing period so they count toward "this month's allocation".
       scopeType: 'project',
       scopeId: proj1Id,
       budgetUsd: '2500.00',
@@ -184,13 +162,11 @@ describe('Epic 11 /me/home allocation rollup contract', () => {
     expect(rowList.length).toBe(2)
     const p1Row = rowList.find((r) => r.project_id === proj1Id)
     const p2Row = rowList.find((r) => r.project_id === proj2Id)
-    // P1 baseline 10000 + top-up 2500 = 12500 (burst 9999 EXCLUDED)
     expect(Number(p1Row!.allocation_total_usd)).toBe(12500)
     expect(Number(p2Row!.allocation_total_usd)).toBe(4000)
   })
 
   it('is_active_now flips true when an attribution_record exists inside the window', async () => {
-    // Create a session attestation + an attribution_record 10 min ago for proj1.
     const recentTs = new Date(Date.now() - 10 * 60_000).toISOString()
     const sessionId = randomUUID()
     await t.db.insert(schema.instanceAttestation).values({
@@ -251,7 +227,6 @@ describe('Epic 11 /me/home allocation rollup contract', () => {
   })
 })
 
-// GET event mock with an injected session (mirrors enrolment.test.ts).
 function evForSession(session: Session) {
   const headers: Record<string, string> = { host: 'localhost:3450' }
   const e = {
@@ -283,11 +258,8 @@ function evForSession(session: Session) {
 
 describe('/me/home quota model — base allowance + unattributed gap (handler)', () => {
   it('returns base allowance, unattributed gap, total quota and total spend', async () => {
-    // base allowance via env (proves the config path; deterministic)
     process.env.NUXT_BASE_ALLOWANCE_USD = '150'
 
-    // Seed everything in the CURRENT month so the handler's runtime
-    // new Date() month window picks it up regardless of the run date.
     const now = new Date()
     const mStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
     const mEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
@@ -336,7 +308,6 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       auditEventId: aud!.id,
     })
 
-    // attributed $300 this month
     const sid = randomUUID()
     await t.db.insert(schema.instanceAttestation).values({
       instanceId: sid,
@@ -373,7 +344,6 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       costBasis: 'estimated',
       tsEvent: now,
     })
-    // Anthropic actuals $380 this month → unattributed = max(0, 380 - 300) = 80
     await t.db.insert(schema.actualSpend).values({
       teammateId: quinn!.id,
       date: todayDate,
@@ -396,12 +366,10 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       evForSession(session) as unknown as Parameters<typeof usageHandler>[0],
     )
 
-    expect(res.total_cost_usd).toBe('300.00') // budgeted (project-attributed)
+    expect(res.total_cost_usd).toBe('300.00')
     expect(res.total_allocation_usd).toBe('1000.00')
     expect(res.base_allowance_usd).toBe('150.00')
-    expect(res.total_quota_usd).toBe('1150.00') // base 150 + allocations 1000
-    // Unallocated spend is sourced from the ledger via /me/sessions/untagged
-    // (project_id IS NULL), not recomputed here.
+    expect(res.total_quota_usd).toBe('1150.00')
   })
 
   it('computes total quota = base allowance + project allocations', async () => {
@@ -454,7 +422,7 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
     const res = await usageHandler(evForSession(session) as unknown as Parameters<typeof usageHandler>[0])
 
     expect(res.total_cost_usd).toBe('200.00')
-    expect(res.total_quota_usd).toBe('650.00') // 150 base + 500 allocation
+    expect(res.total_quota_usd).toBe('650.00')
     expect(res.base_allowance_usd).toBe('150.00')
   })
 
@@ -475,8 +443,6 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       .from(schema.rateCard)
       .limit(1)
 
-    // One unassigned device instance; conversations differ by claude_session_id
-    // (attribution_record.instance_id has an FK → instance_attestation).
     const instId = randomUUID()
     await t.db.insert(schema.instanceAttestation).values({
       instanceId: instId,
@@ -490,10 +456,6 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       attestationState: 'unassigned',
     })
 
-    // Insert an UNALLOCATED (project_id NULL) row for a conversation, optional
-    // activity. Each row gets a distinct (this-month) ts_event so two rows in the
-    // SAME conversation don't collide on the (instance, conv, ts, token_type,
-    // model) unique key — they still roll up to ONE session.
     let seq = 0
     async function unalloc(conv: string, activity: string | null, cost: string, tool = 'claude-code') {
       seq += 1
@@ -518,16 +480,13 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
         activity,
       })
     }
-    // Presentations: ONE conversation, two rows ($10 + $8 = $18, 1 session).
     await unalloc('conv-pres', 'Presentations', '10.00')
     await unalloc('conv-pres', 'Presentations', '8.00')
-    await unalloc('conv-wiq', 'WorkIQ', '5.00') // claude-code session, $5
-    await unalloc('conv-wiq-cop', 'WorkIQ', '2.00', 'copilot-cli') // copilot-cli session, $2 → WorkIQ is multi-tool
-    await unalloc('conv-u1', null, '4.00') // untagged
-    await unalloc('conv-u2', null, '3.00') // untagged → 2 conversations need tagging, $7
-    // A prior-month untagged row that MUST be excluded by the month scope.
-    await unalloc('conv-old', null, '999.00') // moved to LAST month below → must be excluded
-    // Prior-month date derived from `now` (not hard-coded) so this doesn't flake in January.
+    await unalloc('conv-wiq', 'WorkIQ', '5.00')
+    await unalloc('conv-wiq-cop', 'WorkIQ', '2.00', 'copilot-cli')
+    await unalloc('conv-u1', null, '4.00')
+    await unalloc('conv-u2', null, '3.00')
+    await unalloc('conv-old', null, '999.00')
     const priorMonthIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 86_400_000).toISOString()
     await t.db.execute(
       sql`UPDATE attribution_record SET ts_event = ${priorMonthIso}::timestamptz WHERE claude_session_id = 'conv-old' AND teammate_id = ${uma!.id}::uuid`,
@@ -543,18 +502,15 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
     }
     const res = await usageHandler(evForSession(session) as unknown as Parameters<typeof usageHandler>[0])
 
-    expect(res.unallocated.total_cost_usd).toBe('32.00') // 18 + 5 + 2 + 4 + 3 (prior-month 999 excluded)
-    expect(res.unallocated.tagged_cost_usd).toBe('25.00') // 18 + (5 + 2)
-    expect(res.unallocated.untagged_cost_usd).toBe('7.00') // 4 + 3
-    expect(res.unallocated.needs_tagging_count).toBe(2) // two untagged conversations
+    expect(res.unallocated.total_cost_usd).toBe('32.00')
+    expect(res.unallocated.tagged_cost_usd).toBe('25.00')
+    expect(res.unallocated.untagged_cost_usd).toBe('7.00')
+    expect(res.unallocated.needs_tagging_count).toBe(2)
     expect(res.unallocated.soft_cap_usd).toBe('100.00')
-    expect(res.unallocated.over_soft_cap).toBe(false) // 32 < 100
-    // tagged_spend grouped by activity, cost desc; per-conversation session counts.
+    expect(res.unallocated.over_soft_cap).toBe(false)
     expect(res.tagged_spend.map((s) => s.activity)).toEqual(['Presentations', 'WorkIQ'])
     expect(res.tagged_spend[0]).toMatchObject({ activity: 'Presentations', cost_usd: '18.00', sessions: 1 })
     expect(res.tagged_spend[1]).toMatchObject({ activity: 'WorkIQ', cost_usd: '7.00', sessions: 2 })
-    // per-activity contributing clients (drives the brand marks): the DISTINCT union
-    // across conversations, ordered. Presentations is claude-only; WorkIQ is multi-tool.
     expect(res.tagged_spend[0].tools).toEqual(['claude-code'])
     expect(res.tagged_spend[1].tools).toEqual(['claude-code', 'copilot-cli'])
   })

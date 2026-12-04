@@ -1,18 +1,3 @@
-/*
- * reconciliation-backfill worker — drains the on-demand backfill queue (mig 0074/0075).
- *
- * The steady-state reconciliation-sync pulls only [yesterday, today]. This worker lets an admin
- * pull a HISTORICAL window for one credential scope so §A surfaces unaccounted usage for older days.
- *
- * RESUMABLE BY DAY CHUNK: a GitHub pull is per-seat-PER-DAY, so a wide window (days × seats) blows
- * past any single request budget. The worker therefore pulls the window in CHUNK_DAYS-day slices
- * within a wall-clock BUDGET, persisting cursor_date after each slice; if the budget runs out it
- * returns with status still 'running' and the NEXT invocation resumes from cursor_date. When the
- * cursor passes end_date the window is fully pulled, so it runs the §A reconcile over the whole
- * window and marks 'succeeded'. Single-flight via the per-worker dispatch lock; chunks are
- * idempotent (engine + actual_spend/reconciliation_record upserts), so a crash mid-slice just
- * re-pulls that slice. Claims an in-progress 'running' row preferentially (continue before start).
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
@@ -29,19 +14,8 @@ import { detectOverEmission } from '../usage/over-emission-detection'
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/*
- * Slice sizing — load-bearing. The worker runs via the run-worker HTTP endpoint behind the
- * gateway, whose response timeout (~120s observed: a 187s slice 504'd; an 81s sync run returned
- * cleanly) is a HARD ceiling on an invocation. A GitHub pull is per-seat-PER-DAY, so one DAY for a
- * 54-seat enterprise is ~40s. CHUNK_DAYS=1 keeps the slice (the smallest re-pullable unit) well
- * under the ceiling for enterprises up to ~150 seats; the BUDGET then packs as many day-slices as
- * fit ~30s before returning, so small enterprises drain fast and large ones stay safe. A single
- * DAY that exceeds the gateway (a very large enterprise) is the ceiling of this HTTP-triggered
- * model — the follow-up is to run the worker IN-PROCESS in the job container (bounded by the
- * 30-min replica timeout, no gateway). The cron drains the queue incrementally either way.
- */
+// why(perf): the run-worker gateway times out near 120s, so each invocation pulls in budgeted slices
 export const BACKFILL_CHUNK_DAYS = 1
-/** Per-invocation pulling budget (ms). After each slice, stop once exceeded — stays well under the gateway. */
 export const BACKFILL_BUDGET_MS = 30_000
 
 export interface ReconcileBackfillResult {
@@ -74,9 +48,6 @@ export async function runReconciliationBackfill(
   const runId = opts?.runId ?? null
   const budgetMs = opts?.budgetMs ?? BACKFILL_BUDGET_MS
 
-  // Claim a request: prefer an in-progress 'running' row (continue it) over a fresh 'pending' one.
-  // SKIP LOCKED + the per-worker dispatch lock keep this single-flight. cursor_date defaults to
-  // start_date on the first claim; started_at is set once.
   const claimedRows = await db.execute<ClaimedRequest>(sql`
     UPDATE reconciliation_backfill_request
     SET status = 'running', claimed_at = now(), started_at = COALESCE(started_at, now()),
@@ -99,7 +70,6 @@ export async function runReconciliationBackfill(
     const epsilonUsd = dials[GOV_RECONCILIATION_EPSILON_USD]
     const lagBufferHours = dials[GOV_RECONCILIATION_LAG_BUFFER_HOURS]
 
-    // Resolve the credential + build the adapter once (mirrors reconciliation-sync per provider).
     let credential: ResolvedCredential | null
     let adapter: ReturnType<NonNullable<typeof ADAPTER_FACTORIES.github>>
     if (req.provider === 'anthropic') {
@@ -116,10 +86,6 @@ export async function runReconciliationBackfill(
       adapter = factory(db, { externalRef: req.external_ref, credential })
     }
 
-    // PULL PHASE: advance cursor_date through end_date in CHUNK_DAYS slices. The budget LIMITS how
-    // many slices a claim does, but the check is AFTER a slice so a claim ALWAYS makes ≥1 slice of
-    // progress — even if pre-loop latency already ate the budget (otherwise a slow claim could
-    // livelock: pull nothing, return 'running', repeat forever).
     let cursor = req.cursor_date
     let rowsThisRun = 0
     const deadline = now.getTime() + budgetMs
@@ -129,27 +95,21 @@ export async function runReconciliationBackfill(
       const lines = await adapter.pull({ startDate: cursor, endDate: sliceEnd })
       const r = await runReconcileEngine(db, lines, { now, runId, epsilonUsd, lagBufferHours })
       rowsThisRun += r.recordsWritten
-      cursor = addDays(sliceEnd, 1) // persisted below (AFTER the write) so a crash resumes from here
+      cursor = addDays(sliceEnd, 1)
       await db.execute(sql`
         UPDATE reconciliation_backfill_request
         SET cursor_date = ${cursor}::date, rows_written = rows_written + ${r.recordsWritten}, claimed_at = now()
         WHERE id = ${req.id}::uuid`)
-      if (Date.now() >= deadline) break // budget spent — resume the rest next invocation
+      if (Date.now() >= deadline) break
     }
 
     if (cursor > req.end_date) {
-      // WINDOW COMPLETE: close the §A loop over the whole window so older days surface as
-      // unaccounted / over-emission, then mark succeeded.
       const window = { startDate: req.start_date, endDate: req.end_date }
       await reconcileUnaccountedUsage(db, window)
-      // Historical backfills still compute integrity signals, but must not
-      // flood a teammate's current inbox with one personal-subscription prompt
-      // for every old month traversed by an administrative replay.
       await detectOverEmission(db, { ...window, dispatchPersonalPrompts: false })
       await db.execute(sql`UPDATE reconciliation_backfill_request SET status = 'succeeded', finished_at = now() WHERE id = ${req.id}::uuid`)
       return { claimed: 1, requestId: req.id, status: 'succeeded', rowsWritten: rowsThisRun }
     }
-    // Budget exhausted before the window finished — leave 'running'; the next invocation resumes.
     return { claimed: 1, requestId: req.id, status: 'running', rowsWritten: rowsThisRun }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)

@@ -1,27 +1,3 @@
-/*
- * run-worker.ts — dev/ops CLI to invoke any registered worker directly,
- * without going through the HMAC HTTP endpoint.
- *
- * Usage:
- *   npm run worker -- <name> [--opts '<json>']
- *   tsx scripts/run-worker.ts <name> [--opts '<json>']
- *   tsx scripts/run-worker.ts --list
- *
- * Examples:
- *   tsx scripts/run-worker.ts reconciliation
- *   tsx scripts/run-worker.ts analytics-poll --opts '{"startingAt":"2026-01-01","endingAt":"2026-06-30"}'
- *   tsx scripts/run-worker.ts --list
- *
- * `--opts` takes the same JSON shape as the signed run-worker HTTP body and is
- * validated by the same workerOptsSchema (malformed → hard error here, unlike
- * the fail-soft HTTP path — an operator typo on a one-off invocation should
- * fail loudly, not silently take the default behaviour).
- *
- * Why a separate CLI instead of curling the HTTP endpoint locally:
- *   - No HMAC signing dance for one-off invocations
- *   - Direct DB connection (does not require Nuxt running)
- *   - Friendly output (per-worker result printed as JSON)
- */
 import 'dotenv/config'
 import { createWorkerDb } from '../server/db/worker-db'
 import { getWorker, listWorkerNames, WORKERS, type WorkerRunContext } from '../server/workers/registry'
@@ -45,7 +21,6 @@ async function main() {
     console.error(`Known: ${listWorkerNames().join(', ')}`)
     process.exit(2)
   }
-  // Optional per-dispatch options, same shape + schema as the signed HTTP body.
   let ctx: WorkerRunContext | undefined
   const optsFlag = args.indexOf('--opts')
   if (optsFlag !== -1) {
@@ -73,22 +48,8 @@ async function main() {
     console.error('DATABASE_URL not set')
     process.exit(2)
   }
-  // THE WORKER LANE'S CONNECTION CONFIG — the same one the in-process dispatch
-  // uses (server/db/worker-db.ts). Two things ride on it, and this CLI had
-  // NEITHER:
-  //   - the estate-wide `app.user_role=global-finops` RLS identity, without
-  //     which a worker run from here reads part of the estate under FORCE and
-  //     reports success (docs/design/rls-enforcement.md §2);
-  //   - `TimeZone: 'UTC'`. This line used to be `createDbClient(url)` with NO
-  //     options at all, so the CLI ran every worker on a connection in the
-  //     SERVER's timezone while the app pool (server/db/index.ts:30) pins UTC.
-  //     ~23 bare `timestamptz::date` day-bucket casts are correct only because
-  //     of that pin (docs/design/clock-rot-audit.md §A), so `npm run worker --
-  //     aggregate-rollup` on a non-UTC host wrote rollup cells keyed to the
-  //     wrong day — silently, and differently from the same worker run by cron.
-  // Pool size is left at the lane default (max 10), NOT narrowed to 1: several
-  // workers open a transaction and issue other statements alongside it, which a
-  // single-connection pool would deadlock rather than merely slow down.
+  // why(rls): the worker lane config carries the estate-wide app.user_role=global-finops identity; without it a run reads part of the estate
+  // why(invariant): the pool stays at the default max 10 so nested statements do not deadlock.
   const { client, db } = await createWorkerDb(url)
   const startedAt = Date.now()
   try {

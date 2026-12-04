@@ -1,39 +1,25 @@
-/*
- * GET /api/v1/me/projects/{code}/team/export — CSV of the project page's
- * Team-contribution table (developer-pages W3 D27.5, fix 10: "Export CSV on
- * the tables people take to meetings").
- *
- * ── SAME GATE, SAME ROWS, SAME WINDOW AS THE PAGE ────────────────────────────
- * Membership-gated exactly like the page (requireProjectMembership; a
- * non-member is indistinguishable from a missing project — 404). One tighter
- * conjunct: the export carries NAMED per-member rows, which a `cou-owner`
- * viewer never sees on screen (R2 F1) — so a cou-owner gets the SAME 404
- * shape rather than an empty file that confirms the project exists with rows
- * it withheld.
- *
- * Rows come from the SAME seam read as the table
- * (`completeProjectSpendByMember`, same window vocabulary, same provisional
- * option), so the file can never disagree with the screen it was exported
- * from. `csvEscape()` mitigates formula injection (security-audit sweep).
- *
- * `?lane=chargeback` exports the page's chargeback contributors instead, in
- * bill dollars (`v_finance_project_overlay`), under the same gate. The lane
- * is echoed in the `x-spend-lane` header.
- */
 import { createError, defineEventHandler, getRouterParam, getValidatedQuery, setHeader } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../../auth/rbac'
 import { withRequestRls } from '../../../../../../db/request-rls'
 import { requireProjectMembership } from '../../../../../../usage/consumption'
+import { projectAssignedLines } from '../../../../../../assignments/read'
+import { peopleGrant } from '../../../../../../assignments/http'
+import { assignmentWho, peopleCount } from '../../../../../../../shared/usage/assignment-label'
 import {
-  completeProjectSpendByMember,
+  ONE_PROJECT_PAGE,
+  completeProjectPeople,
+  projectAssignedFreshness,
+  type ProjectAssignedFreshness,
   type SpendWindow,
 } from '../../../../../../usage/complete-spend'
 import { resolveReportWindow } from '../../../../../../reporting/params'
 import { csvEscape } from '../../../../../../utils/csv-escape'
 import { MONTH_REGEX } from '../../../../../../utils/period'
 import { requestClock } from '../../../../../../utils/request-clock'
+import { resolveProjectOwnGate } from '../../../../../../usage/rollup-gate'
 import { parseSpendLens } from '../../../../../../../shared/usage/lens'
+import { assignedFreshnessText } from '../../../../../../../shared/usage/assigned-freshness'
 import { fetchProjectChargebackContributors } from '../../../../../../reporting/project-chargeback'
 
 const ExportWindowQuery = z.object({
@@ -49,6 +35,7 @@ const ExportWindowQuery = z.object({
   lane: z.unknown().optional(),
 })
 
+// why(rbac): non-members, observers and cou-owners all get this 404, so the CSV never names people the page hides.
 const NOT_FOUND = {
   statusCode: 404,
   statusMessage: 'Project not found',
@@ -72,14 +59,12 @@ export default defineEventHandler(async (event) => {
   }
   const query = await getValidatedQuery(event, (d) => ExportWindowQuery.parse(d))
   const lane = parseSpendLens(query.lane)
-  const win = resolveReportWindow(query, { now: new Date(requestClock(event).now) })
+  const clock = requestClock(event)
+  const win = resolveReportWindow(query, { now: new Date(clock.now) })
   const window: SpendWindow = { startIso: win.startIso, endIso: win.endIso }
 
   return await withRequestRls(event, async (tx) => {
     const project = await requireProjectMembership(tx, session.teammateId, codeParsed.data)
-    // The page shows a cou-owner aggregates WITHOUT named rows (R2 F1); a CSV
-    // of named rows has no aggregate rendering to fall back to, so the
-    // observer path gets the member-indistinguishable 404, not an empty file.
     if (!project || project.access !== 'member') {
       throw createError(NOT_FOUND)
     }
@@ -88,7 +73,6 @@ export default defineEventHandler(async (event) => {
     setHeader(event, 'content-type', 'text/csv; charset=utf-8')
     setHeader(event, 'x-spend-lane', lane)
 
-    // Chargeback lens: the same named rows the page shows, in bill dollars.
     if (lane === 'chargeback') {
       const rows = await fetchProjectChargebackContributors(tx, project.id, window)
       const cbTotal = rows.reduce((a, r) => a + Number(r.usd), 0)
@@ -112,10 +96,53 @@ export default defineEventHandler(async (event) => {
       )
     }
 
-    const members = await completeProjectSpendByMember(tx, project.id, window, {
-      excludeProvisional: true,
-    })
-    const total = members.reduce((a, m) => a + m.costUsd, 0)
+    const own = await resolveProjectOwnGate(tx, clock.now, project.id, [window.startIso])
+    const [people, freshness] = await Promise.all([
+      completeProjectPeople(tx, project.id, window, { ...ONE_PROJECT_PAGE, own }),
+      projectAssignedFreshness(tx, project.id, window),
+    ])
+    const members = people.members
+    const asOf = assignedAsOfNote(freshness)
+    const { lines: assigned, other } = await projectAssignedLines(tx, people.assigned, clock.today, () =>
+      peopleGrant(event, tx, session),
+    )
+    interface AssignedRow { label: string; costUsd: number; tokens: number; lastEvent: string | null }
+    const latest = (ls: ReadonlyArray<{ lastEvent: string | null }>) =>
+      ls.reduce<string | null>((a, l) => (l.lastEvent && (!a || l.lastEvent > a) ? l.lastEvent : a), null)
+    const count = (n: number) => (n === 1 ? '1 assignment' : `${n} assignments`)
+    const assignedUsd = assigned.reduce((a, l) => a + l.costUsd, 0)
+    const shown = assigned.filter((l) => l.amountShown)
+    const assignedRows: AssignedRow[] =
+      assigned.length === 0
+        ? []
+        : shown.length === assigned.length || other
+          ? [
+              ...shown.map((l) => ({
+                label: `Assigned: ${assignmentWho(l.units, l.namedCount)} (${peopleCount(l.people)})${asOf}`,
+                costUsd: l.costUsd,
+                tokens: l.tokens,
+                lastEvent: l.lastEvent,
+              })),
+              ...(other
+                ? [
+                    {
+                      label: `Assigned: other assignments (${count(other.assignments)})${asOf}`,
+                      costUsd: other.costUsd,
+                      tokens: other.tokens,
+                      lastEvent: other.lastEvent,
+                    },
+                  ]
+                : []),
+            ]
+          : [
+              {
+                label: `Assigned usage (${count(assigned.length)})${asOf}`,
+                costUsd: assignedUsd,
+                tokens: assigned.reduce((a, l) => a + l.tokens, 0),
+                lastEvent: latest(assigned),
+              },
+            ]
+    const total = members.reduce((a, m) => a + m.costUsd, 0) + assignedUsd
 
     const csvLines = [
       'member,email,cost_usd,tokens,active_days,cost_per_active_day,share_pct,last_activity',
@@ -131,6 +158,21 @@ export default defineEventHandler(async (event) => {
           csvEscape(m.lastEvent ?? ''),
         ].join(','),
       ),
+      ...assignedRows.map((r) =>
+        [
+          csvEscape(r.label),
+          '',
+          r.costUsd.toFixed(2),
+          String(r.tokens),
+          '',
+          '',
+          total > 0 ? ((r.costUsd / total) * 100).toFixed(1) : '0.0',
+          csvEscape(r.lastEvent ? new Date(r.lastEvent).toISOString().slice(0, 10) : ''),
+        ].join(','),
+      ),
+      ...(assignedRows.length === 0 && freshness && freshness.state !== 'current'
+        ? [[csvEscape(`Assigned usage${asOf}`), '', '', '', '', '', '', ''].join(',')]
+        : []),
     ]
 
     setHeader(
@@ -139,5 +181,12 @@ export default defineEventHandler(async (event) => {
       `attachment; filename="tokenscope-project-${project.code}-team-${windowStamp}.csv"`,
     )
     return csvLines.join('\n') + '\n'
-  })
+  }, { isolationLevel: 'repeatable read' })
 })
+
+function assignedAsOfNote(f: ProjectAssignedFreshness | null): string {
+  if (!f) return ''
+  const at = f.asOf ? `${f.asOf.slice(0, 16).replace('T', ' ')} UTC` : null
+  const text = assignedFreshnessText(f.state, at, 'assigned')
+  return text ? `; ${text}` : ''
+}

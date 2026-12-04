@@ -1,7 +1,3 @@
-/*
- * verdict — pure resolver unit tests (no DB). Design §9: "activation gate",
- * "post-activation heuristic ignored", "unresolved never chargeable".
- */
 import { describe, it, expect } from 'vitest'
 import {
   resolveGithubVerdict,
@@ -57,7 +53,7 @@ describe('resolveGithubVerdict — post-activation (governance is data)', () => 
     const c = ctx({
       activated: true,
       enterpriseBillingById: new Map([['ent-1', 'billed']]),
-      legacyExemptOrgs: new Set(), // heuristic would still match 'acme-demo' below if consulted
+      legacyExemptOrgs: new Set(),
     })
     const v = resolveGithubVerdict(c, { providerEnterpriseId: 'ent-1', enterpriseSlug: 'acme', licenseOrg: 'acme-demo' })
     expect(v.exempt).toBe(false)

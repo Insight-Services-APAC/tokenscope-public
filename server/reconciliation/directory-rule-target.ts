@@ -1,8 +1,3 @@
-/*
- * Resolve a directory rule's target: a unit rule's region is the unit's own (read,
- * never supplied), and the unit must be able to receive spend. Shared by the rule
- * upsert and the placement-check rule preview.
- */
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -25,7 +20,6 @@ function unprocessable(detail: string): never {
   })
 }
 
-/** Takes the unit FOR SHARE, so a writer's assert holds until its commit. */
 export async function resolveDirectoryRuleTarget(
   tx: Tx,
   body: { region_id?: string; org_unit_id?: string },

@@ -1,14 +1,4 @@
 <script setup lang="ts">
-/*
- * ConfirmActionDialog: ask first before an admin action that cannot simply be
- * undone (#543): a role change, a region move, the governance cutover,
- * recording a month, removing a directory exclusion. Same shape as
- * PlaceTeammateDialog (the Business Unit move), with the body in the slot.
- *
- * useModalA11y traps focus, closes on Escape (as Cancel) and returns focus to
- * the control that opened it. Focus lands on Cancel, so a stray Enter does
- * nothing it should not.
- */
 import { ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
@@ -18,7 +8,6 @@ const props = defineProps<{
   eyebrow: string
   title: string
   confirmLabel: string
-  /** data-testid prefix: `${testid}-dialog`, `${testid}-cancel`, `${testid}-confirm`. */
   testid: string
 }>()
 

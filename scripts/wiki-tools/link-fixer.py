@@ -28,12 +28,9 @@ def fix_toc_anchors(path):
     text = path.read_text()
     headings = HEADING_RE.findall(text)
     valid = {slugify(h[1]) for h in headings}
-    # Compute fuzzy mapping: condensed-no-extra-hyphens form -> real slug
     condensed = {}
     for h in headings:
         s = slugify(h[1])
-        # Remove all standalone single hyphens between digits and "feb"/"mar" etc.
-        # Or more usefully: drop hyphens entirely as a normalised key
         c = s.replace("-", "")
         condensed[c] = s
     edits = 0
@@ -45,7 +42,6 @@ def fix_toc_anchors(path):
         anchor = target.lstrip("#")
         if anchor in valid:
             return m.group(0)
-        # Try condensed match (drop all hyphens, find equivalent)
         c = anchor.replace("-", "")
         if c in condensed:
             edits += 1
@@ -63,28 +59,21 @@ def fix_non_wiki_paths(findings):
     for f in findings:
         if f["kind"] != "non-wiki-path":
             continue
-        # Only handle ../../../<path> or ../../<path> style
         target = f["target"]
-        # Strip leading ../ sequences and resolve against repo root
         m = re.match(r"^((?:\.\./)+)(.+)$", target)
         if not m:
             continue
-        # Hop count = number of ../ segments
         hops = len(m.group(1)) // 3
         rest = m.group(2)
-        # Source file is at docs/wiki/<source>. Need to resolve target absolute repo path.
         src_path = WIKI / f["source"]
-        # Resolve up `hops` levels from src_path.parent
         cur = src_path.parent
         for _ in range(hops):
             cur = cur.parent
-        # Now rest is relative to repo root (or wherever)
         try:
             absolute = (cur / rest).resolve()
             repo_rel = absolute.relative_to(REPO_ROOT)
         except ValueError:
             continue
-        # Build github.com URL — keep any anchor
         anchor = ""
         rest_path = str(repo_rel)
         if "#" in rest_path:
@@ -109,7 +98,6 @@ def fix_non_wiki_paths(findings):
 
 def main():
     detail = json.loads((REPORTS / "link-audit-latest.json").read_text())
-    # 1. TOC anchors — apply across all files that have anchor-missing-self findings
     files_with_anchor_issues = {
         WIKI / f["source"] for f in detail["findings"] if f["kind"] == "anchor-missing-self"
     }
@@ -121,7 +109,6 @@ def main():
             total_anchor_fixes += n
     print(f"Total TOC anchor fixes: {total_anchor_fixes}")
 
-    # 2. Non-wiki paths -> github.com blob URLs
     n_external = fix_non_wiki_paths(detail["findings"])
     print(f"Non-wiki-path -> github.com URL conversions: {n_external}")
 

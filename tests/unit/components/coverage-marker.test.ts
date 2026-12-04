@@ -1,13 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * CoverageMarker — the GitHub enterprise-org coverage marker (requirement 5,
- * Workstream D `meta.coverage`). Pins:
- *  - not applicable (no GitHub enterprise registered) → renders nothing;
- *  - a known denominator → an honest "N of M" read, never a fabricated ratio;
- *  - an UNKNOWN/STALE denominator → an explicit amber marker, NEVER a bare
- *    omission that could read as "fully covered" (requirement 9: "unknown
- *    coverage no ratio").
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import CoverageMarker from '../../../app/components/reporting/CoverageMarker.vue'

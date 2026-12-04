@@ -1,15 +1,10 @@
 // @vitest-environment node
-/*
- * The telemetry-cap read (docs/design/scaling-to-1000-users.md 0.5): one typed,
- * bounded method on the reader that returns the trailing 24 hours' billable
- * ingestion in MB (always at least the usage since the cap's last reset).
- *
- * Pinned: the exact KQL, the bound on both ends (client abort + server timeout,
- * as healthCheck does), and that every way of not knowing the number comes back
- * as `megabytes: null` rather than 0. A 0 would read as "a quiet day" and clear a
- * held cap warning.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import {
+  BILLABLE_INGESTION_LAST_24H_KQL,
+  LocalCollectorReader,
+  LogAnalyticsReader,
+} from '../../../server/azure/reader'
 
 const queryWorkspace = vi.fn()
 vi.mock('@azure/monitor-query', () => ({
@@ -22,14 +17,6 @@ vi.mock('@azure/monitor-query', () => ({
 vi.mock('@azure/identity', () => ({
   DefaultAzureCredential: vi.fn(),
 }))
-
-/* eslint-disable import/first */
-import {
-  BILLABLE_INGESTION_LAST_24H_KQL,
-  LocalCollectorReader,
-  LogAnalyticsReader,
-} from '../../../server/azure/reader'
-/* eslint-enable import/first */
 
 const success = (value: unknown) => ({ status: 'Success', tables: [{ rows: [[value]], columnDescriptors: [] }] })
 

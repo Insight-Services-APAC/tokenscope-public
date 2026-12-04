@@ -1,27 +1,4 @@
 // @vitest-environment node
-/*
- * Intent: ADR-0011 D10 (design §5.4, §9 test strategy) — configurable
- * pooled-overage allocation, persisted. Covers:
- *   (A) consumption-share (default): weight = usage, proportional split.
- *   (B) excess-share: weight = max(0, usage - perSeatShare); a CoU with zero
- *       excess gets no row.
- *   (C) excess-equal: equal weight across everyone over the per-seat share.
- *   (D) seat-share: equal weight per active seat (the roster, not usage).
- *   (E) deterministic remainder: an uneven 3-way split is stable across a
- *       rerun with unchanged inputs (§9 R1-M7 "ties broken by a stable key").
- *   (F) conservation asserted AFTER persistence (a fresh read-back), not just
- *       in memory.
- *   (G) idempotent rerun: re-running with unchanged inputs does not duplicate
- *       or drift the persisted rows.
- *   (H) zero attributable weight -> one explicit unallocated row for the
- *       WHOLE overage net.
- *   (I) a CLOSED month still accepts the write.
- *   (J) a login bound only by self-claim weighs as unallocated, in usage and
- *       seat policies; an admin bind homes it on the next recompute.
- *   (K) a teammate on a plain team node homes on its Business Unit.
- *   (L) the recipient is the teammate's CURRENT Business Unit, not the staged one.
- *   (M) no cost-owning ancestor → unallocated, never an invented home.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -108,7 +85,6 @@ type Lane = 'enterprise' | 'self'
 
 const loginOf = (teammateId: string) => `gh-${teammateId.slice(0, 8)}`
 
-/** Bind the teammate's GitHub login: the directory/admin lane (this enterprise) or the self lane. */
 async function bindLogin(teammateId: string, lane: Lane): Promise<void> {
   await t.client`
     INSERT INTO teammate_identity_map (teammate_id, system, identifier, identifier_kind, enterprise_slug, source, verified_at)
@@ -207,7 +183,6 @@ describe('copilot-overage-allocation', () => {
     expect(byou.get(null)).toBe(50)
     expect(await sumAllocated()).toBe(100)
 
-    // An admin bind (the enterprise lane, as map.post writes it) verifies the login.
     await bindLogin(tmC, 'enterprise')
     const after = new Map((await run()).recipients.map((r) => [r.costOwningUnitId, r.allocatedUsd]))
     expect(after.get(couB)).toBe(50)
@@ -258,15 +233,10 @@ describe('copilot-overage-allocation', () => {
     expect(result.recipients.map((r) => [r.costOwningUnitId, r.allocatedUsd])).toEqual([[couA, 70]])
   })
 
-  /*
-   * (L)/(M) current-org lens §3.3: the split reads the Business Unit the teammate
-   * sits in WHEN IT RUNS. The staged rows' own unit (cost_owning_unit_id, written
-   * at ingest) is recorded placement and must not decide the recipient.
-   */
   it('(L) consumption-share: a teammate staged under unit A who now sits in B is allocated to B', async () => {
     const mover = await mkTeammate(couB)
     const stayer = await mkTeammate(couA)
-    await seedUsage(mover, couA, 60) // staged while they sat in A
+    await seedUsage(mover, couA, 60)
     await seedUsage(stayer, couA, 20)
     await seedBill(80)
     const result = await t.db.transaction((tx) =>
@@ -298,7 +268,7 @@ describe('copilot-overage-allocation', () => {
       .values({ regionId, path: `cz${randomUUID().slice(0, 6)}`, code: `ca-orphan-${randomUUID().slice(0, 6)}`, displayName: 'orphan', unitType: 'team', isCostOwningUnit: false })
       .returning()
     const tm = await mkTeammate(orphan!.id)
-    await seedUsage(tm, couA, 30) // staged under A
+    await seedUsage(tm, couA, 30)
     await t.client`UPDATE provider_enterprise SET overage_allocation_policy = 'consumption-share' WHERE id = ${entId}::uuid`
     await seedBill(30)
     const result = await t.db.transaction((tx) =>
@@ -318,8 +288,8 @@ describe('copilot-overage-allocation', () => {
     await t.client`UPDATE provider_enterprise SET overage_allocation_policy = 'excess-share' WHERE id = ${entId}::uuid`
     const tmA = await mkTeammate(couA)
     const tmB = await mkTeammate(couB)
-    await seedUsage(tmA, couA, 120) // excess 70 (perSeatShare = 100/2 = 50)
-    await seedUsage(tmB, couB, 40) // excess 0 (below share) — excluded entirely
+    await seedUsage(tmA, couA, 120)
+    await seedUsage(tmB, couB, 40)
     await seedBill(70, { includedAllowanceUsd: 100, seats: 2 })
 
     const result = await t.db.transaction((tx) =>
@@ -333,9 +303,9 @@ describe('copilot-overage-allocation', () => {
 
   it('(C) excess-equal: equal weight across everyone over the per-seat share, regardless of HOW FAR over', async () => {
     await t.client`UPDATE provider_enterprise SET overage_allocation_policy = 'excess-equal' WHERE id = ${entId}::uuid`
-    const tmA = await mkTeammate(couA) // usage 120 — over
-    const tmB = await mkTeammate(couB) // usage 80 — over
-    const tmC = await mkTeammate(couC) // usage 40 — NOT over (share is 50)
+    const tmA = await mkTeammate(couA)
+    const tmB = await mkTeammate(couB)
+    const tmC = await mkTeammate(couC)
     await seedUsage(tmA, couA, 120)
     await seedUsage(tmB, couB, 80)
     await seedUsage(tmC, couC, 40)
@@ -365,8 +335,8 @@ describe('copilot-overage-allocation', () => {
       persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
     )
     const byou = new Map(result.recipients.map((r) => [r.costOwningUnitId, r.allocatedUsd]))
-    expect(byou.get(couA)).toBe(60) // 2/3 of 90
-    expect(byou.get(couB)).toBe(30) // 1/3 of 90
+    expect(byou.get(couA)).toBe(60)
+    expect(byou.get(couB)).toBe(30)
     expect(await sumAllocated()).toBe(90)
   })
 
@@ -377,7 +347,7 @@ describe('copilot-overage-allocation', () => {
     await seedUsage(tmA, couA, 100)
     await seedUsage(tmB, couB, 100)
     await seedUsage(tmC, couC, 100)
-    await seedBill(100) // equal weight -> 33.33 each, one cent must go somewhere
+    await seedBill(100)
 
     const run = () =>
       t.db.transaction((tx) =>
@@ -401,7 +371,6 @@ describe('copilot-overage-allocation', () => {
     await t.db.transaction((tx) =>
       persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
     )
-    // Independent read-back (a NEW query, not the function's return value).
     const [row] = await t.client<{ s: string; overage: string }[]>`
       SELECT SUM(allocated_usd)::text AS s, MAX(overage_net_usd)::text AS overage FROM copilot_overage_allocation
       WHERE provider_enterprise_id = ${entId}::uuid AND month = ${MONTH}::date`
@@ -429,7 +398,6 @@ describe('copilot-overage-allocation', () => {
   })
 
   it('(H) zero attributable weight -> one explicit unallocated row for the WHOLE overage net', async () => {
-    // Paid overage but NO usage/seat data at all for this enterprise+month.
     await seedBill(450)
     const result = await t.db.transaction((tx) =>
       persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
@@ -441,33 +409,15 @@ describe('copilot-overage-allocation', () => {
     expect(await sumAllocated()).toBe(450)
   })
 
-  /*
-   * (H2) The same zero-weight path on a net that lands on an exact HALF-CENT.
-   *
-   * (H) above passes on any implementation, because 450 renders identically
-   * however you round it. The unallocated branch used to write the raw net and
-   * let the INSERT's toFixed(2) round it, while the conservation check compares
-   * against Math.round(net * 100) — and those disagree at a half-cent. 1000.005
-   * wrote 1000.00 against an expected 100001c and threw `conservation broken`,
-   * rolling back the whole (enterprise, month) bill write on every retry, with
-   * only a consola.warn to show for it.
-   *
-   * Reverting the branch to `allocatedUsd: overageNetUsd` makes this throw.
-   * The weighted case is asserted alongside it because it ALREADY handled the
-   * same net correctly (it routes through allocateCents), which is what
-   * identified the branch as the defect rather than the check.
-   */
   it('(H2) a half-cent overage net conserves in BOTH the zero-weight and weighted branches', async () => {
     await seedBill(1000.005)
     const unweighted = await t.db.transaction((tx) =>
       persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
     )
     expect(unweighted.unallocated).toBe(true)
-    // Rounded ONCE, by the same Math.round(x*100) the conservation check uses.
     expect(unweighted.recipients[0]!.allocatedUsd).toBe(1000.01)
     expect(await sumAllocated()).toBe(1000.01)
 
-    // Same net, now with attributable weight: the branch that was always correct.
     const tmA = await mkTeammate(couA)
     await seedUsage(tmA, couA, 10)
     const weighted = await t.db.transaction((tx) =>
@@ -492,7 +442,6 @@ describe('copilot-overage-allocation', () => {
         AND subject_id = ${entId}::uuid
     `
 
-    // The bill is corrected to $0 overage (e.g. a re-pull) — the stale allocation must clear.
     await t.client`UPDATE copilot_pool_bill SET overage_net_usd = 0 WHERE provider_enterprise_id = ${entId}::uuid AND month = ${MONTH}::date`
     const result = await t.db.transaction((tx) =>
       persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
@@ -510,19 +459,6 @@ describe('copilot-overage-allocation', () => {
   })
 
   it('(I) a month that has been CLOSED still accepts the write — the bill always lands', async () => {
-    /*
-     * THE INVERSION. This used to assert the opposite: a closed period REFUSED
-     * the write and the operator had to reopen or restate first.
-     *
-     * The timeline that killed that rule: we close at +2 after month end, the
-     * provider corrects its billing rows at +6, the bill lands at +10 — and the
-     * product rejected the authoritative source because of a state we set
-     * ourselves. TokenScope is not the billing system of record. Refusing the
-     * bill never protected the month; it guaranteed the month stayed wrong.
-     *
-     * Closing now records what was reported and blocks nothing, so what used to
-     * be the refusal is the proof that the correction is accepted.
-     */
     const tmA = await mkTeammate(couA)
     await seedUsage(tmA, couA, 100)
     await seedBill(50)

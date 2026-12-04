@@ -1,10 +1,6 @@
-/*
- * The unsaved Org setup choices (region leaders, new units), the server preview of
- * what they change, and saving them. Every "what this changes" number on the page is
- * `preview`, fetched with the unsaved choices (docs/design/org-setup/00-spec.md).
- */
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { apiErrorDetail } from './useApiError'
+import { looseFetch } from '../utils/loose-fetch'
 import type {
   OrgSetupPreviewResponse,
   OrgSetupUnitItem,
@@ -45,10 +41,8 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
   }))
 
   const preview = ref<OrgSetupPreviewResponse | null>(null)
-  /** True from the moment a choice changes until its preview lands. */
   const previewing = ref(false)
   const previewError = ref<string | null>(null)
-  /** Previews run only while a setup step is open. */
   const active = ref(false)
   let timer: ReturnType<typeof setTimeout> | null = null
   let seq = 0
@@ -60,7 +54,7 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       timer = null
       const token = ++seq
       try {
-        const res = await $fetch<OrgSetupPreviewResponse>('/api/v1/admin/org-setup/preview', {
+        const res = await looseFetch<OrgSetupPreviewResponse>('/api/v1/admin/org-setup/preview', {
           method: 'POST',
           body: proposed.value,
         })
@@ -89,7 +83,6 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
     if (timer) clearTimeout(timer)
     seq++
   })
-  /** Asks again now: the way out when a preview failed and no choice has changed since. */
   function refreshPreview() {
     requestPreview(0)
   }
@@ -113,10 +106,8 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
   const leaderErrors = ref<Record<string, string>>({})
   const unitErrors = ref<Record<string, string>>({})
   const saveError = ref<string | null>(null)
-  /** Draft key → the unit id it became, for every unit this draft created. */
   const createdUnits = ref<Record<string, string>>({})
 
-  /** Revokes changed leaders, then assigns the new picks. True when every change saved. */
   async function saveLeaders(): Promise<boolean> {
     const submitted = leaderChoices.value
     const { revoke, assign } = leaderDiff(opts.nodes(), submitted)
@@ -130,11 +121,11 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       try {
         let rows = listed.get(r.regionId)
         if (!rows) {
-          rows = (await $fetch<{ leaders: LeaderRow[] }>(regionUrl(r.regionId))).leaders ?? []
+          rows = (await looseFetch<{ leaders?: LeaderRow[] }>(regionUrl(r.regionId))).leaders ?? []
           listed.set(r.regionId, rows)
         }
         const row = rows.find((l) => l.leader_oid === r.oid)
-        if (row) await $fetch(`${regionUrl(r.regionId)}/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
+        if (row) await looseFetch(`${regionUrl(r.regionId)}/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
       } catch (e: unknown) {
         errors[r.oid] = apiErrorDetail(e, 'Could not remove them as a region leader.')
       }
@@ -146,7 +137,7 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
         continue
       }
       try {
-        await $fetch(regionUrl(a.regionId), {
+        await looseFetch(regionUrl(a.regionId), {
           method: 'POST',
           body: { leader_oid: a.node.oid, leader_email: a.node.email, kind: 'region-svp', display_name: a.node.name ?? undefined },
         })
@@ -154,8 +145,6 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
         errors[a.node.oid] = apiErrorDetail(e, `Could not make ${nodeLabel(a.node)} a region leader.`)
       }
     }
-    // Only a choice that saved, and still reads as it was sent, leaves the draft: one
-    // picked or changed while the requests ran is not saved yet and goes with the next save.
     const kept: LeaderChoices = {}
     for (const [oid, regionId] of Object.entries(leaderChoices.value)) {
       const saved = !errors[oid] && oid in submitted && submitted[oid] === regionId
@@ -172,13 +161,12 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
     return Object.keys(errors).length === 0
   }
 
-  /** Creates the drafted units. True when every one was created. */
   async function saveUnits(): Promise<boolean> {
     if (!Object.keys(draftUnits.value).length) return true
     saving.value = 'units'
     saveError.value = null
     const { results, error } = await saveDraftUnits(opts.nodes(), draftUnits.value, (items: OrgSetupUnitItem[]) =>
-      $fetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', { method: 'POST', body: { items } }),
+      looseFetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', { method: 'POST', body: { items } }),
     )
     const errors: Record<string, string> = {}
     const created: string[] = []
@@ -190,9 +178,6 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       } else errors[oid] = r.detail || r.reason
     }
     createdUnits.value = ids
-    // A created unit leaves the draft whatever its row reads now: the unit exists,
-    // and sending it again is refused (its owner already owns one). A unit ticked
-    // while the request ran was not sent and stays.
     draftUnits.value = without(draftUnits.value, created)
     unitErrors.value = errors
     if (error) saveError.value = apiErrorDetail(error, 'Saving stopped. The units still ticked here were not created; untick or save them again.')
@@ -202,8 +187,6 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       saving.value = null
       if (active.value) requestPreview(0)
     }
-    // A save whose reply was lost still committed: when the refreshed tree shows the
-    // owner owning a unit in the draft's region, that draft is done.
     const settled = settledDrafts()
     if (settled.length) {
       for (const [oid, unit] of settled) ids[newUnitKey(oid)] = unit.orgUnitId

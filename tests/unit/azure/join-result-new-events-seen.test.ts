@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * JoinResult.newEventsSeen / usageRowsFetched — the DIAGNOSTIC producer counters
- * (folded from PR #316). They are NOT the stall gate any more (that is the
- * ingest-side sourceCoverage, server/azure/dcr-metrics.ts); they are the middle
- * term of the operator narrative "source received N · reader saw M new · wrote R".
- * This pins what the PRODUCER records, and that runReadJoiner ECHOES the caller's
- * sourceCoverage verdict without probing itself.
- *
- * Same fake-db seam as telemetry-only-spend.test.ts: untagged Copilot records
- * take the simplest write path. The second `execute` call is the watermark batch
- * query, so that is where the fixture's MAX(ts_event) is returned.
- */
 import { describe, it, expect, vi } from 'vitest'
 import type { TelemetryReader, UsageRecord, SessionSummary, ReaderHealth } from '../../../server/azure/reader'
 import { countNewerThanWatermark, runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -57,7 +45,6 @@ function copilotRecord(tsEvent: string): UsageRecord {
   return { tokens: 100, tokenType: 'input', model: 'gpt-4o', tsEvent, nanoAiu: 1_000_000_000 }
 }
 
-/** Returns a fixed set of records and remembers what watermark it was asked for. */
 class FixedReader implements TelemetryReader {
   readonly calls: Array<Date | undefined> = []
   constructor(private readonly records: UsageRecord[]) {}
@@ -73,8 +60,6 @@ class FixedReader implements TelemetryReader {
   }
 }
 
-// One below the watermark (inside the lookback the reader re-reads), one AT it,
-// one past it. Only the last is new work.
 const THREE = [
   copilotRecord('2026-07-01T11:27:00.000Z'),
   copilotRecord(WATERMARK_ISO),
@@ -129,13 +114,13 @@ describe('runReadJoiner — diagnostics counters and the sourceCoverage echo', (
     const db = makeFakeDb('2026-07-01 11:30:00+00')
     const reader = new FixedReader(THREE)
     const result = await runReadJoiner(db as never, reader, { sessionIds: [INSTANCE_ID], now: NOW, deepRescan: true })
-    expect(reader.calls).toEqual([undefined]) // full-window read
-    expect(result.newEventsSeen).toBe(1) // measured against the watermark regardless
+    expect(reader.calls).toEqual([undefined])
+    expect(result.newEventsSeen).toBe(1)
   })
 
   it('the idle laptop, as the producer records it: selected 1, fetched N, new 0', async () => {
     const db = makeFakeDb('2026-07-01 12:00:00+00')
-    const reader = new FixedReader(THREE) // nothing newer than 12:00
+    const reader = new FixedReader(THREE)
     const result = await runReadJoiner(db as never, reader, { sessionIds: [INSTANCE_ID], now: NOW })
     expect(result.sessionsProcessed).toBe(1)
     expect(result.usageRowsFetched).toBe(3)

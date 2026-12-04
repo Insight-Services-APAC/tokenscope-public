@@ -1,35 +1,13 @@
 #!/usr/bin/env node
-/*
- * check-workflow-pins.mjs — CI guard.
- *
- * Every third-party `uses:` in .github/workflows/*.yml must be pinned to a
- * 40-hex commit SHA (`owner/repo@<sha> # vX.Y.Z`), not a floating tag like
- * `@v4` — a tag can be retargeted by the action's maintainer (or an attacker
- * who compromises their account) to point at different code without the
- * version string changing. .github/workflows/wiki-publish.yml already does
- * this correctly (`actions/checkout@de0fac2...  # v6.0.0`); this check stops
- * a NEW workflow (or a re-edited existing one) from regressing back to a
- * floating tag.
- *
- * Local composite actions (`uses: ./path`) and Docker image references
- * (`uses: docker://image:tag`) are exempt — there is no upstream tag to spoof.
- *
- * Run: npm run check:workflow-pins
- */
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-// The example workflows are copied into forks as-is, so they are held to the same rule.
 const WORKFLOW_DIRS = [resolve(root, '.github/workflows'), resolve(root, 'examples/github-actions')]
 
 const SHA_RE = /^[0-9a-f]{40}$/
 
-/**
- * Find every `uses:` value in a workflow file and report the ones that are
- * not pinned to a 40-hex commit SHA. Exported for the unit test.
- */
 export function findUnpinnedUses(content) {
   const problems = []
   const lines = content.split('\n')
@@ -37,7 +15,6 @@ export function findUnpinnedUses(content) {
     const m = line.match(/^\s*(?:-\s*)?uses:\s*(\S+)/)
     if (!m) return
     const ref = m[1]
-    // Local composite action or Docker image reference — no upstream tag to pin.
     if (ref.startsWith('./') || ref.startsWith('docker://')) return
 
     const at = ref.lastIndexOf('@')
@@ -80,7 +57,6 @@ function main() {
   console.log(`✓ every uses: in ${files.length} workflow file(s) is pinned to a commit SHA`)
 }
 
-// Allow import for unit testing without running main().
 if (import.meta.url === `file://${process.argv[1]}`) {
   main()
 }

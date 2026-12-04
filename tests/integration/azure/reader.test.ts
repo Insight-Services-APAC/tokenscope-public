@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * LocalCollectorReader — interface against the telemetry store HTTP shape.
- *
- * Spins a tiny in-process HTTP server matching the store's contract
- * (GET /v1/sessions/:sid/usage); verifies the reader parses and returns
- * UsageRecords correctly.
- */
 import { createServer, type Server } from 'node:http'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { LocalCollectorReader } from '../../../server/azure/reader'
@@ -63,9 +56,6 @@ describe('LocalCollectorReader', () => {
   })
 
   it('ING-10: rejects a non-UUID-shaped session id before any network call', async () => {
-    // Charset guard — only DB-sourced UUIDs are legitimate; anything carrying a
-    // quote/backslash could break out of the KQL string literal in the
-    // LogAnalyticsReader twin, so both implementations refuse at the top.
     const reader = new LocalCollectorReader(url)
     await expect(reader.getSessionUsage('any')).rejects.toThrow(/36-char UUID/)
     await expect(reader.getSessionUsage(`' | union OTelLogs | where 1==1 --pad`)).rejects.toThrow(/36-char UUID/)

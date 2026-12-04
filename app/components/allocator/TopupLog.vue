@@ -1,16 +1,12 @@
 <script setup lang="ts">
-/*
- * TopupLog — append-only top-up log + inline "Add top-up" form
- * (per design-notes §Screen 4).
- *
- * The list is read-only — top-ups never edit or delete (the
- * underlying allocation row is immutable once written). The inline
- * form reveals on click; submit emits `add` with the form payload.
- */
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtInstant, fmtUsd } from '../../composables/useFormat'
 import { budgetPeriodWords } from '#shared/budgets/period-words'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { formatUsd, topupWarning, TOPUP_WARN_DEFAULT_USD } from '#shared/override-warnings'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 export interface TopupRow {
   id: string
@@ -19,7 +15,6 @@ export interface TopupRow {
   created_at: string | null
   actor_display_name: string | null
   reason: string | null
-  /* #633: the period, parsed by the server; the browser never reads the range text. */
   effective_from?: string | null
   effective_to?: string | null
 }
@@ -27,44 +22,27 @@ export interface TopupRow {
 const props = withDefaults(
   defineProps<{
     topups: TopupRow[]
-    /*
-     * Inbox-driven deep-link: when an over-budget alert's "Add top-up"
-     * action navigates here with ?focus=topup, the allocator page
-     * forwards `initiallyExpanded=true` so the form opens immediately
-     * + the amount input gets focus + the section scrolls into view.
-     */
     initiallyExpanded?: boolean
-    /*
-     * FE-6: the parent owns the POST. While `submitting` is true the form is
-     * locked; when it flips back to false the form resets + collapses ONLY if
-     * `submitError` is null — a rejected POST keeps the user's input visible
-     * alongside the error.
-     */
     submitting?: boolean
     submitError?: string | null
+    warnAboveUsd?: number
+    serverWarning?: string | null
   }>(),
-  { initiallyExpanded: false, submitting: false, submitError: null },
+  { initiallyExpanded: false, submitting: false, submitError: null, warnAboveUsd: TOPUP_WARN_DEFAULT_USD, serverWarning: null },
 )
 
 const emit = defineEmits<{
-  add: [{ budget_usd: string; effective_from: string; effective_to: string; reason: string }]
+  add: [{ budget_usd: string; effective_from: string; effective_to: string; reason: string; acknowledged_warning?: string }]
+  edit: []
 }>()
 
 const expanded = ref(props.initiallyExpanded)
 const sectionRef = ref<HTMLElement | null>(null)
 
-/*
- * Used when ?focus=topup is in the URL: once the form is on screen, scroll the
- * section into view and focus the amount input. The form waits for the server
- * clock (#633), so this runs when the form first renders, whether the clock was
- * ready at mount or arrives later (Copilot, PR 639).
- */
 let deepLinkFocused = false
 function focusDeepLink() {
   if (!props.initiallyExpanded || deepLinkFocused || !serverToday.value || !expanded.value) return
   void nextTick(() => {
-    // This component's own input, and the flag only once it is focused, so a
-    // cancel while the clock was pending cannot spend the deep link.
     const amount = sectionRef.value?.querySelector<HTMLInputElement>('[data-testid="topup-amount"]')
     if (!amount) return
     deepLinkFocused = true
@@ -74,11 +52,6 @@ function focusDeepLink() {
 }
 onMounted(focusDeepLink)
 watch(expanded, focusDeepLink)
-/*
- * #633: the default period is the SERVER's current UTC month (first day to the
- * first day of the next), never the browser's clock (CLAUDE.md "The clock").
- * The form opens only once the clock has answered; until then it says so.
- */
 const { today: serverToday, error: clockError, refresh: refreshClock } = useServerClock()
 function defaultFromIso(): string {
   const t = serverToday.value
@@ -97,7 +70,6 @@ const form = ref({
   effective_to: defaultToIso(),
   reason: '',
 })
-// Fill the defaults when the clock answers, unless the person already chose dates.
 watch(serverToday, () => {
   if (!form.value.effective_from) form.value.effective_from = defaultFromIso()
   if (!form.value.effective_to) form.value.effective_to = defaultToIso()
@@ -114,14 +86,18 @@ const canSubmit = computed(() => {
   )
 })
 
+const typedWarning = computed(() =>
+  /^\d+(\.\d{1,2})?$/.test(form.value.budget_usd) ? topupWarning(Number(form.value.budget_usd), props.warnAboveUsd) : null,
+)
+
+const amountWarning = computed(() => props.serverWarning ?? typedWarning.value)
+watch(() => form.value.budget_usd, () => emit('edit'))
+
 function submit() {
   if (!canSubmit.value || props.submitting) return
-  emit('add', { ...form.value })
+  emit('add', { ...form.value, acknowledged_warning: amountWarning.value ?? undefined })
 }
 
-// Reset + collapse only after the parent signals success (FE-6): submitting
-// flipped true→false with no error. On failure the input stays put so the
-// user can fix and retry.
 watch(
   () => props.submitting,
   (now, was) => {
@@ -136,7 +112,6 @@ watch(
   },
 )
 
-/* The top-up's period in UTC days: "1 to 31 Oct 2026". Absent bounds (an older server) show nothing. */
 function periodWords(t: TopupRow): string | null {
   return t.effective_from || t.effective_to ? budgetPeriodWords(t.effective_from, t.effective_to) : null
 }
@@ -156,8 +131,6 @@ function periodWords(t: TopupRow): string | null {
       </UiButton>
     </header>
 
-    <!-- The clock read failed: say so and offer a retry; the form stays
-         hidden until the server has answered (Copilot, PR 639). -->
     <div
       v-if="expanded && !serverToday && clockError"
       class="border border-brand-hunger/40 bg-brand-hunger-sheer rounded-lg p-4 mb-3 text-xs text-brand-heart flex items-center justify-between gap-3"
@@ -193,7 +166,9 @@ function periodWords(t: TopupRow): string | null {
             placeholder="500.00"
             class="w-full px-2.5 py-1.5 text-sm border border-calm-2 rounded-md font-mono focus:border-brand-harmony"
             data-testid="topup-amount"
+            aria-describedby="topup-amount-hint"
           >
+          <span id="topup-amount-hint" class="block mt-1 text-carbon-3" data-testid="topup-warn-default">Warns above {{ formatUsd(warnAboveUsd) }}</span>
         </label>
         <label class="text-xs">
           <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">From</span>
@@ -214,6 +189,7 @@ function periodWords(t: TopupRow): string | null {
           >
         </label>
       </div>
+      <UiWarning v-if="amountWarning" data-testid="topup-warning">{{ amountWarning }}</UiWarning>
       <label class="text-xs block">
         <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">Reason (optional)</span>
         <input
@@ -257,7 +233,7 @@ function periodWords(t: TopupRow): string | null {
         <div class="text-sm text-carbon">
           {{ t.reason ?? '—' }}
           <div class="text-[11px] text-carbon-3">
-            Added by {{ t.actor_display_name ?? 'system' }}<template v-if="t.created_at">, {{ fmtInstant(t.created_at) }}</template>
+            Added by {{ t.actor_display_name ?? 'system' }}<template v-if="t.created_at">, {{ fmtInstant(t.created_at, viewerZone) }}</template>
           </div>
         </div>
         <span class="text-right text-sm font-bold text-rag-green" style="font-variant-numeric: tabular-nums">

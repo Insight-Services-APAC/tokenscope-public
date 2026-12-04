@@ -1,10 +1,3 @@
-/*
- * Persona-override sidecar cookie — encode, decode, tamper-detect.
- *
- * Same HMAC envelope as the legacy ts_session cookie; tests cover the
- * round-trip + the signature-verification path that protects against
- * a browser-side mutation flipping the impersonator identity.
- */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest'
 import { createHmac } from 'node:crypto'
 import {
@@ -12,12 +5,14 @@ import {
   readPersonaOverrideCookie,
   clearPersonaOverrideCookie,
   PERSONA_OVERRIDE_COOKIE_NAME,
+  PERSONA_OVERRIDE_MAX_AGE_SECONDS,
+  personaOverrideIsFresh,
   type PersonaOverridePayload,
 } from '../../../server/utils/persona-override-cookie'
 
 const VALID: PersonaOverridePayload = {
   targetTeammateId: '00000000-0000-0000-0000-000000000001',
-  issuedAt: '2026-01-01T00:00:00.000Z',
+  issuedAt: new Date().toISOString(),
   impersonatorOid: 'oid-real-admin',
   impersonatorEmail: 'admin@example.com',
 }
@@ -90,7 +85,7 @@ describe('persona-override sidecar cookie encode/decode', () => {
     const event = makeEvent()
     const devOnly: PersonaOverridePayload = {
       targetTeammateId: '00000000-0000-0000-0000-000000000002',
-      issuedAt: '2026-02-01T00:00:00.000Z',
+      issuedAt: new Date().toISOString(),
     }
     setPersonaOverrideCookie(event as unknown as Parameters<typeof setPersonaOverrideCookie>[0], devOnly)
     const got = readPersonaOverrideCookie(event as unknown as Parameters<typeof readPersonaOverrideCookie>[0])
@@ -113,9 +108,6 @@ describe('persona-override sidecar cookie encode/decode', () => {
     const dot = raw.indexOf('.')
     const payload = raw.slice(0, dot)
     const sig = raw.slice(dot + 1)
-    // Flip the target teammate id — would let a browser-side mutation
-    // re-aim the override at a different persona without invalidating
-    // the OIDC identity. The HMAC verification must catch this.
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
     decoded.targetTeammateId = '99999999-9999-9999-9999-999999999999'
     const tampered = Buffer.from(JSON.stringify(decoded), 'utf8').toString('base64url')
@@ -123,6 +115,29 @@ describe('persona-override sidecar cookie encode/decode', () => {
 
     const got = readPersonaOverrideCookie(event as unknown as Parameters<typeof readPersonaOverrideCookie>[0])
     expect(got).toBeNull()
+  })
+})
+
+describe('persona-override sidecar cookie age', () => {
+  it('refuses a validly signed cookie whose issuedAt is older than its maximum age', () => {
+    const event = makeEvent()
+    const old = new Date(Date.now() - (PERSONA_OVERRIDE_MAX_AGE_SECONDS + 60) * 1000).toISOString()
+    setPersonaOverrideCookie(event as unknown as Parameters<typeof setPersonaOverrideCookie>[0], { ...VALID, issuedAt: old })
+    expect(readPersonaOverrideCookie(event as unknown as Parameters<typeof readPersonaOverrideCookie>[0])).toBeNull()
+  })
+
+  it('refuses a cookie issued in the future, and one with no usable issuedAt', () => {
+    const future = new Date(Date.now() + 3_600_000).toISOString()
+    for (const issuedAt of [future, 'not-a-date', '']) {
+      const event = makeEvent()
+      setPersonaOverrideCookie(event as unknown as Parameters<typeof setPersonaOverrideCookie>[0], { ...VALID, issuedAt })
+      expect(readPersonaOverrideCookie(event as unknown as Parameters<typeof readPersonaOverrideCookie>[0])).toBeNull()
+    }
+  })
+
+  it('treats a recent issuedAt as fresh', () => {
+    expect(personaOverrideIsFresh(new Date().toISOString())).toBe(true)
+    expect(personaOverrideIsFresh(new Date(Date.now() - 3_600_000).toISOString())).toBe(true)
   })
 })
 
@@ -134,12 +149,6 @@ describe('persona-override sidecar cookie — NUXT_SESSION_SECRET strength floor
     else process.env.NUXT_SESSION_SECRET = ORIGINAL
   })
 
-  /**
-   * Hand-mint the wire format directly (bypassing encode(), which is
-   * allowed to throw loudly on a weak secret — see getSecret()'s doc
-   * comment in persona-override-cookie.ts) so these tests exercise
-   * ONLY decode()'s fail-closed contract, independent of encode()'s.
-   */
   function mintRaw(secret: string, payload: PersonaOverridePayload): string {
     const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
     const sig = createHmac('sha256', secret).update(body).digest('hex')
@@ -147,8 +156,6 @@ describe('persona-override sidecar cookie — NUXT_SESSION_SECRET strength floor
   }
 
   it("a 32-char LOW-ENTROPY secret ('a'.repeat(32)) is REJECTED — decode() fails closed (returns null), never throws", () => {
-    // Length passes (32 chars) but entropy does not — the exact shape
-    // the pre-existing length-only check would have missed.
     const weakSecret = 'a'.repeat(32)
     process.env.NUXT_SESSION_SECRET = weakSecret
     const event = makeEvent()
@@ -174,9 +181,6 @@ describe('persona-override sidecar cookie — NUXT_SESSION_SECRET strength floor
     const shortSecret = 'too-short'
     process.env.NUXT_SESSION_SECRET = shortSecret
     const event = makeEvent()
-    // A cookie must be PRESENT for decode()/getSecret() to even run —
-    // readPersonaOverrideCookie short-circuits to null on a missing
-    // cookie before ever touching the secret.
     event.cookies.set(PERSONA_OVERRIDE_COOKIE_NAME, mintRaw(shortSecret, VALID))
     expect(() =>
       readPersonaOverrideCookie(event as unknown as Parameters<typeof readPersonaOverrideCookie>[0]),

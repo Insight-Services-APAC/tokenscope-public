@@ -1,39 +1,4 @@
 // @vitest-environment node
-/*
- * USER COPY SAYS WHAT THE PRODUCT SAYS (issue 489, REMAINING C1, C2, C9).
- *
- * Three classes of word kept reaching users after each was fixed by hand:
- *
- *   1. "Cost centre" / "Cost-owning unit" for the thing the product reports on.
- *      The user-facing word is **Business Unit** (AGENTS.md banner). "Cost
- *      centre" is a DIFFERENT object here: an optional finance code tag on a
- *      BU. The finance-code sense is the only one allowed on screen.
- *   2. Internal notation: section signs ("§A", "§B"), Σ, ADR numbers. They are
- *      the design docs' shorthand and mean nothing to a reader.
- *   3. Raw role codes and retired role names ("platform-admin", "Platform admin
- *      access required."). `shared/auth/roles.ts` `roleLabel` owns the words.
- *
- * Every fix was right and the class came back, because a rename is never one
- * site (CLAUDE.md rule 14). So this walks the sources a user can read and
- * fails on a NEW occurrence.
- *
- * ── WHAT COUNTS AS USER COPY ────────────────────────────────────────────────
- * Parsed, not grepped, so comments never count and identifiers never match:
- *   - `.vue` templates: text nodes, static attribute values (except the
- *     non-visible ones in HIDDEN_ATTRS) and every string literal inside a
- *     binding or interpolation;
- *   - every string and template literal in `app/` and `shared/` scripts and in
- *     `server/` (statusMessage, labels, hints and CSV headers are all read by
- *     someone). SQL comment lines inside a literal are dropped first.
- * A string with no whitespace that is all lower-case identifier characters
- * (`'cost-centre'`, `cost-centres/drill`) is a key, route or testid and is
- * skipped; a hyphenated fragment inside prose (`cost-centre-owner`) is too.
- *
- * ── ALLOWLIST ───────────────────────────────────────────────────────────────
- * The finance-code sense ("cost-centre code", a teammate's DIRECTORY cost
- * centre, which is the real finance attribute from Entra) is always allowed.
- * Anything else needs an entry in ALLOW with the reason it is not user copy.
- */
 import { describe, it, expect } from 'vitest'
 import { globSync, readFileSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
@@ -43,7 +8,6 @@ import { parse as parseSfc } from '@vue/compiler-sfc'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
-/** Attributes a reader never sees. */
 const HIDDEN_ATTRS = new Set([
   'class', 'style', 'id', 'to', 'href', 'src', 'name', 'key', 'ref', 'anchor', 'type', 'kind',
   'size', 'role', 'for', 'is', 'lang', 'setup', 'scope', 'tab', 'value', 'method', 'target',
@@ -67,9 +31,7 @@ function literalsFromTs(code: string, file: string, lineOffset: number): Found[]
       const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf))
       out.push({ file, line: line + 1 + lineOffset, text: (n as ts.LiteralLikeNode).text })
     }
-    // Import specifiers are paths, never copy.
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return
-    // A server log line is read by an operator in the log stream, not by a user.
     if (
       ts.isCallExpression(n) &&
       ts.isPropertyAccessExpression(n.expression) &&
@@ -124,7 +86,6 @@ function stringsOf(rel: string): Found[] {
   return rel.endsWith('.vue') ? stringsFromVue(src, rel) : literalsFromTs(src, rel, 0)
 }
 
-/** SQL comments inside a literal are for the next engineer, not the reader. */
 const dropSqlComments = (s: string) =>
   s
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
@@ -139,26 +100,17 @@ const RULES: Rule[] = [
   { name: 'section sign', re: /§/g },
   { name: 'sigma', re: /Σ/g },
   { name: 'ADR number', re: /\bADR[- ]?\d+/g },
-  // A quoted code ('platform-admin' in SQL or a comparison) is a value, not copy.
   {
     name: 'raw or retired role name',
     re: /(?<![-\w/'])(?:platform-admin|global-finops)(?![-\w/'])|\b[Pp]latform admin\b|\bGlobal finance access\b|\bOrg-wide admin\b/g,
   },
 ]
 
-/** The finance-code sense: the only "cost centre" a user may read. */
 const FINANCE_CODE = /[Cc]ost[ -]cent(?:re|er)s?(?= code)|(?<=directory )[Cc]ost[ -]cent(?:re|er)s?/g
-/** A standards citation in a protocol error, written for the client developer. */
 const RFC_CITATION = /RFC \d+ §[\d.]+/g
 
-/**
- * Explicit exceptions: [file, substring of the string, why it is not user copy].
- * Keep this short; every entry is a place the gate is blind.
- */
 const ALLOW: Array<[string, string, string]> = [
   ['shared/auth/roles.ts', '', 'owns the role labels and codes'],
-  // Worker descriptions: returned by the enablement API for operators, rendered
-  // by no page. They cite design sections on purpose.
   ['server/workers/registry.ts', '', 'worker descriptions, not rendered'],
   ['shared/workers/unscheduled.ts', '', 'worker descriptions, not rendered'],
   ['server/db/rls-bootstrap.ts', '', 'RLS exemption reasons for engineers, not rendered'],
@@ -227,7 +179,6 @@ const s = 'Script string'
   })
 
   it('no user-facing string uses a retired word or internal notation', () => {
-    // Joined, so a failure prints every offender rather than a truncated array.
     expect(offenders().join('\n')).toBe('')
   })
 })

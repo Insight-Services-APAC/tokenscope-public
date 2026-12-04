@@ -1,32 +1,3 @@
-/*
- * reporting/project-depth — the PROJECT at reports depth, for a viewer who is
- * NOT a member (developer pages build D37; annex :563-574, C3 :399).
- *
- * ── WHY THIS IS A PARALLEL READ AND NOT A THIRD ADMISSION ARM ───────────────
- * The brief sketched `requireProjectMembership` gaining a reports-grant arm
- * (00-brief.md:79-81). That is NOT taken, and the decision is recorded here
- * because this file is where someone would otherwise re-open it:
- *
- *   - `me/*` is the ONE namespace the visibility policy keeps grants-free.
- *     Importing `reportGrants` into it creates a second, unproven RBAC path —
- *     the exact drift the annex warns about (:557-561) and the whole reason the
- *     teammate drill lives under `/reports` at all (00-brief.md:39-49).
- *   - `me/projects/{code}` keeps its deliberate 404 posture: a non-member is
- *     indistinguishable from a missing project. A third arm would have had to
- *     break that posture or hide inside it.
- *   - A read HERE lands inside the per-literal-endpoint 200/403 suite and the
- *     lane firewall for free.
- *
- * Precedent for the same move in the opposite direction: `/api/v1/me/cost-centres`
- * runs the personal query functions at owner scope (annex :497-499).
- *
- * ── C3: THE ROWS FOOT TO THE WHOLE PROJECT ─────────────────────────────────
- * Named rows are the contributors inside the viewer's PEOPLE scope; everyone
- * else folds into ONE aggregate remainder, so `Σ(named) + remainder` is the
- * project total over ALL members — never over visible ones. Suppressing a
- * single-person remainder is an OPEN owner decision (brief :94-97); the build
- * renders it unsuppressed and T34 pins that as the CURRENT behaviour.
- */
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { SQL } from 'drizzle-orm'
@@ -36,9 +7,11 @@ import type { ReportScopeGrants } from '../../shared/auth/report-visibility'
 import { namedContributionRow, teammateDrillAdmission } from '../../shared/auth/report-visibility'
 import { orgSubtreeScopePredicate } from '../auth/org-subtree-scope'
 import { costCentreScopeOpts } from '../auth/report-scope'
+import { oneProjectRowsSql, type ProjectAssignedSpend } from '../usage/complete-spend'
 import { scopeSql, type UsageScope } from './engine/scope'
-import { TEAMMATE_DRILL_FACTS_AGG, teammateDrillFacts } from './teammate-drill-facts'
+import { TEAMMATE_DRILL_FACTS, teammateDrillFacts } from './teammate-drill-facts'
 import type { UsageWindow } from './params'
+import { liveOf } from '../usage/m365-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -51,36 +24,11 @@ export interface ProjectRef {
 
 export interface ProjectReportsAdmission {
   project: ProjectRef
-  /**
-   * The viewer's PEOPLE scope as a predicate over an `org_unit` alias — which
-   * contributors may be NAMED. `null` means "everyone" (a region-wide grant).
-   */
   peopleScope: SQL | null
-  /** Cache-key material: the resolved admission, not the request. */
   key: string
 }
 
-/**
- * The ROOTS that define a scoped viewer's people scope, as a stable fingerprint.
- *
- * ── WHY THIS IS CACHE-KEY MATERIAL AND NOT A DETAIL (r3-H1) ─────────────────
- * The response contains NAMED contributors, and which contributors may be named
- * is decided by {@link viewerPeopleScope} — a predicate over the viewer's own
- * org subtree OR any cost-owning unit they ACTIVELY own. The key used to record
- * only `people:scoped`, i.e. THAT the viewer had a scope, never WHICH roots
- * defined it. So a viewer owning CC-A and CC-B who warmed a project naming
- * contributors from both, then lost CC-A while CC-B still admitted the project,
- * re-resolved admission LIVE (correctly) to an identical key — and was served
- * the revoked scope's names and dollars for the rest of the TTL.
- *
- * The cost-centre cache already sets this precedent by folding its visible-CC
- * ids into the key. The subtree half needs no separate term: its GUC inputs
- * (org path, region, role) are already in `identityKey(session)`.
- *
- * PATH and REGION ride alongside the id because ownership of a MOVED subtree is
- * a different people scope with the same row id, and `owned.path <@` is what the
- * predicate actually tests.
- */
+// why(security): the cache key carries the roots of the viewer's people scope, so a revoked scope is never served from cache.
 async function ownershipRootFingerprint(tx: Tx): Promise<string> {
   const rows = await tx.execute<{ fp: string }>(sql`
     SELECT owned.id::text || ':' || owned.path::text || ':' || owned.region_id::text AS fp
@@ -92,13 +40,7 @@ async function ownershipRootFingerprint(tx: Tx): Promise<string> {
   return [...rows].map((r) => r.fp).join(',')
 }
 
-/**
- * The ONE 403 this depth speaks. A project that does not exist, a project
- * outside the viewer's scope, and a viewer with no project grant all collapse
- * to it — otherwise the endpoint answers "does a project with this code exist
- * somewhere I cannot see", which is an existence oracle over project codes
- * (T35 pins the collapse).
- */
+// why(security): missing, out-of-scope and ungranted projects share one 403, so project codes are no existence oracle.
 function forbid(): never {
   throw createError({
     statusCode: 403,
@@ -112,22 +54,7 @@ function forbid(): never {
   })
 }
 
-/**
- * The viewer's PEOPLE scope over an `org_unit` alias: their own least-privilege
- * subtree (the GUC-driven clamp every other surface uses) OR any cost-owning
- * unit they actively own.
- *
- * `null` for a caller whose grants are region-wide — there is no clamp, and
- * expressing "everyone" as a `TRUE` predicate would make the two cases
- * indistinguishable in the cache key.
- *
- * `ownerOnly` (costCentreScopeOpts) drops the subtree arm: for an org-wide
- * role the GUC predicate's `'global-finops'` disjunct is unconditionally TRUE
- * (org-subtree-scope.ts:49, request-rls.ts:33 maps platform-admin onto it), so
- * an UNGRANTED org-wide caller holding project depth solely via cou_owner
- * would otherwise collapse this clause to TRUE and read any project in the
- * company. Same seal the Business-Unit resolvers apply.
- */
+// why(security): ownerOnly drops the subtree arm; for an org-wide role the GUC predicate is always TRUE and would admit any project.
 export function viewerPeopleScope(
   grants: ReportScopeGrants,
   alias: string,
@@ -149,17 +76,6 @@ export function viewerPeopleScope(
   )`
 }
 
-/**
- * Admit (or refuse) one reports-depth project read.
- *
- * `'region-wide'`     → any existing project (their regional width is the whole
- *                       company today; when E1 narrows it, narrow it HERE).
- * `'member-in-scope'` → a project with ≥1 CURRENT member inside the viewer's
- *                       people scope (annex :563-574). Membership, not
- *                       contribution: a project whose people are the viewer's
- *                       is theirs to see even in a window nobody spent in.
- * anything else       → 403.
- */
 export async function resolveProjectReportsAdmission(
   tx: Tx,
   session: Session,
@@ -193,11 +109,6 @@ export async function resolveProjectReportsAdmission(
      LIMIT 1`)
   const p = [...rows][0]
   if (!p) forbid()
-  // WHICH roots define the scope, not merely THAT there is one (r3-H1). Resolved
-  // in the same live authz transaction as the admission above, so a revocation
-  // re-keys on the very next request rather than at TTL expiry.
-  // Owner-only scope keys distinctly from subtree scope: the same teammate can
-  // move between the two classes (role change) inside one cache TTL.
   const roots =
     peopleScope == null
       ? 'all'
@@ -213,54 +124,17 @@ export interface ProjectContributionRow {
   teammateId: string
   displayName: string
   usd: number
-  /** `teammate.is_active` — the drill-admission conjunct the client needs (D34). */
   isActive: boolean
-  /**
-   * SERVER-RESOLVED drill admission FOR THE CARRIED FRAME (r3-M4).
-   *
-   * Naming and linking are decided by DIFFERENT predicates on this surface, and
-   * that asymmetry is the whole reason this field exists. A row is NAMED when
-   * the subject is anywhere in the viewer's PEOPLE scope — every cost centre
-   * they own, plus their own subtree. A LINK, though, carries exactly one
-   * `?src=` frame, and the target recomputes D34's in-frame conjunct against
-   * THAT frame alone. A viewer owning CC-A and CC-B who enters with `src=cc:A`
-   * therefore sees contributors named through CC-B whose drill correctly 403s —
-   * the live-looking dead button `drill-contract.ts` exists to forbid, produced
-   * by the client assuming `hasInScopeWindowRow: true`.
-   *
-   * So the SERVER answers it: `false` ⇒ the client renders plain text. It is the
-   * same rule (`teammateDrillAdmission`), evaluated where the frame's scope
-   * predicate can actually be run.
-   */
   canDrill: boolean
 }
 
 export interface ProjectContribution {
-  /** Named rows: contributors inside the viewer's people scope. */
   named: ProjectContributionRow[]
-  /** The ONE aggregate remainder so the rows foot to the project total (C3). */
   remainder: { members: number; usd: number }
-  /** Σ over ALL members — the figure `named` + `remainder` reconcile to. */
+  assigned: { people: number; usd: number }
   totalUsd: number
 }
 
-/**
- * Per-contributor spend on ONE project for the window, split by the row-naming
- * rule.
- *
- * The SQL returns every contributor with a flag saying whether they fall inside
- * the viewer's people scope; the SPLIT itself is then made by the exported rule
- * {@link namedContributionRow}, not by the query. That is deliberate: the rule
- * is the thing the admin preview renders and the tests pin, so a second,
- * SQL-shaped statement of it is the divergence D38 exists to prevent.
- *
- * PROVISIONAL SPEND IS EXCLUDED, exactly as the headline excludes it (r3-H2).
- * The headline runs `completeOneProjectSpend(..., { excludeProvisional: true })`
- * while these rows counted every identity state, so a project with $100 of
- * confirmed and $20 of provisional spend published a $100 headline over $120 of
- * rows — C3, the footing rule this whole depth is built on, broken by a
- * predicate that was on one side of the identity and not the other.
- */
 export async function fetchProjectContribution(
   tx: Tx,
   admission: ProjectReportsAdmission,
@@ -268,40 +142,80 @@ export async function fetchProjectContribution(
   viewer: {
     grants: ReportScopeGrants
     teammateId: string
-    /**
-     * The RESOLVED `?src=` frame, or `null` when the request carried no frame
-     * the viewer actually holds. Drives {@link ProjectContributionRow.canDrill}
-     * ONLY — nothing else on this response is scope-filtered by it (D37).
-     */
     drill: { scope: UsageScope; token: string } | null
   },
-): Promise<ProjectContribution> {
+): Promise<ProjectContribution & { assignedByAssignment: ProjectAssignedSpend[] }> {
   const inScopeExpr = projectPeopleScopeExpr(admission)
+  const src = oneProjectRowsSql(admission.project.id, win, 'rollup')
 
-  const rows = await tx.execute<ProjectContributorRow>(sql`
-    SELECT u.teammate_id::text AS teammate_id,
+  const rows = await tx.execute<
+    ProjectContributorRow & {
+      kind: 'person' | 'assigned' | 'assigned-all'
+      assignment_id: string | null
+      people: number | null
+      tokens: string | null
+      last_event: string | null
+    }
+  >(sql`
+    WITH cell AS MATERIALIZED (
+      SELECT u.teammate_id,
+             (u.basis = 'assigned') AS assigned,
+             CASE WHEN u.basis = 'assigned' THEN u.assignment_id END AS assignment_id,
+             COALESCE(SUM(u.cost_usd), 0) AS usd,
+             COALESCE(SUM(u.tokens), 0) AS tokens,
+             MAX(u.ts_event) AS last_event
+        FROM ${src.rows} u
+       WHERE ${src.where}
+       GROUP BY u.teammate_id, 2, 3
+    )
+    SELECT 'person' AS kind,
+           c.teammate_id::text AS teammate_id,
            COALESCE(NULLIF(t.display_name, ''), t.email) AS label,
-           COALESCE(SUM(u.cost_usd), 0)::text AS usd,
-           -- The drill facts, from the ONE shared producer (teammate-drill-facts.ts):
-           -- never a hand-rolled bool_or pair, which is how three review rounds each
-           -- found another producer that had simply forgotten one of them.
-           ${TEAMMATE_DRILL_FACTS_AGG},
-           bool_or(${inScopeExpr}) AS in_scope
-      FROM v_complete_usage u
-      JOIN teammate t ON t.id = u.teammate_id
-     WHERE u.project_id = ${admission.project.id}::uuid
-       -- The SAME identity predicate the headline applies (r3-H2) — C3 foots
-       -- only if both sides of the reconciliation count the same money.
-       AND u.identity_state IS DISTINCT FROM 'provisional'
-       AND u.ts_event >= ${win.startIso}::timestamptz
-       AND u.ts_event <  ${win.endIso}::timestamptz
-     GROUP BY u.teammate_id, t.display_name, t.email
-     ORDER BY SUM(u.cost_usd) DESC, COALESCE(NULLIF(t.display_name, ''), t.email) ASC`)
+           c.usd::text AS usd,
+           ${TEAMMATE_DRILL_FACTS},
+           ${inScopeExpr} AS in_scope,
+           NULL::text AS assignment_id, NULL::int AS people,
+           NULL::text AS tokens, NULL::text AS last_event,
+           c.usd AS sort_usd
+      FROM cell c
+      JOIN teammate t ON t.id = c.teammate_id
+     WHERE NOT c.assigned
+    UNION ALL
+    SELECT 'assigned', NULL, NULL, SUM(c.usd)::text, NULL, NULL, FALSE,
+           c.assignment_id::text, COUNT(DISTINCT c.teammate_id)::int,
+           SUM(c.tokens)::text, MAX(c.last_event)::text, SUM(c.usd)
+      FROM cell c
+     WHERE c.assigned
+     GROUP BY c.assignment_id
+    UNION ALL
+    SELECT 'assigned-all', NULL, NULL, COALESCE(SUM(c.usd), 0)::text, NULL, NULL, FALSE,
+           NULL, COUNT(DISTINCT c.teammate_id)::int, NULL, NULL, 0
+      FROM cell c
+     WHERE c.assigned
+     ORDER BY kind DESC, sort_usd DESC, label ASC, assignment_id`)
 
-  return splitProjectContribution(tx, [...rows], win, viewer)
+  const contributors: ProjectContributorRow[] = []
+  const byAssignment: ProjectAssignedSpend[] = []
+  const assigned = { people: 0, usd: 0 }
+  for (const r of [...rows]) {
+    if (r.kind === 'person') contributors.push(r)
+    else if (r.kind === 'assigned-all') {
+      assigned.people = Number(r.people ?? 0)
+      assigned.usd = Number(r.usd)
+    } else
+      byAssignment.push({
+        assignmentId: r.assignment_id ?? '',
+        people: Number(r.people ?? 0),
+        costUsd: Number(r.usd),
+        tokens: Number(r.tokens ?? 0),
+        lastEvent: r.last_event,
+      })
+  }
+
+  const split = await splitProjectContribution(tx, contributors, win, viewer)
+  return { ...split, assigned, assignedByAssignment: byAssignment, totalUsd: split.totalUsd + assigned.usd }
 }
 
-/** One contributor's window total, with the facts the naming and drill rules read. */
 export interface ProjectContributorRow extends Record<string, unknown> {
   teammate_id: string
   label: string
@@ -311,10 +225,6 @@ export interface ProjectContributorRow extends Record<string, unknown> {
   in_scope: boolean
 }
 
-/**
- * The SQL fragment that flags a contributor (alias `t` = teammate) as inside the
- * viewer's people scope.
- */
 export function projectPeopleScopeExpr(admission: ProjectReportsAdmission): SQL {
   return admission.peopleScope == null
     ? sql`TRUE`
@@ -324,10 +234,6 @@ export function projectPeopleScopeExpr(admission: ProjectReportsAdmission): SQL 
       )`
 }
 
-/**
- * Split per-contributor totals into named rows and ONE remainder by the shared
- * naming rule. Every lens of the reports-depth project page names through here.
- */
 export async function splitProjectContribution(
   tx: Tx,
   all: ProjectContributorRow[],
@@ -339,14 +245,6 @@ export async function splitProjectContribution(
   },
 ): Promise<ProjectContribution> {
 
-  /*
-   * D34's in-frame conjunct (current placement), evaluated against the CARRIED frame — the
-   * subject's in-window rows anywhere inside that frame, NOT just this
-   * project's, because that is exactly what the drill target itself recomputes
-   * (`subjectHasInScopeRow`). ONE set query for every contributor, not one
-   * EXISTS per row; a request with no held frame drills nowhere at all, so the
-   * query is skipped entirely.
-   */
   const drillable = new Set<string>()
   if (viewer.drill && all.length > 0) {
     const ids = sql.join(
@@ -355,10 +253,9 @@ export async function splitProjectContribution(
     )
     const hits = await tx.execute<{ teammate_id: string }>(sql`
       SELECT DISTINCT u.teammate_id::text AS teammate_id
-        FROM v_complete_usage_current u
+        FROM ${liveOf('v_resolved_usage_current')} u
        WHERE u.teammate_id IN (${ids})
          AND ${scopeSql(viewer.drill.scope)}
-         AND u.identity_state IS DISTINCT FROM 'provisional'
          AND u.ts_event >= ${win.startIso}::timestamptz
          AND u.ts_event <  ${win.endIso}::timestamptz`)
     for (const h of [...hits]) drillable.add(h.teammate_id)
@@ -374,17 +271,11 @@ export async function splitProjectContribution(
     totalUsd += usd
     const facts = teammateDrillFacts(r)
     const name =
-      // An UNCONFIRMED claimed identity is never a published name (r3-H2). It
-      // folds into the aggregate remainder rather than dropping out, so the
-      // rows still foot to the headline whichever identity states the project
-      // happens to carry.
+      // why(security): an unconfirmed claimed identity is never a published name; it folds into the remainder.
       !facts.isProvisional &&
       namedContributionRow(
         { grants: viewer.grants },
         { id: r.teammate_id, inPeopleScope: r.in_scope === true, isSelf: r.teammate_id === viewer.teammateId },
-        // The VIEWER is not a member — that is what makes this reports depth. The
-        // context is passed explicitly rather than assumed so the rule reads the
-        // same here as it does on a member-depth surface.
         { viewerIsMember: false },
       )
     if (name) {
@@ -392,16 +283,11 @@ export async function splitProjectContribution(
         { grants: viewer.grants },
         {
           id: r.teammate_id,
-          // The SERVER-resolved conjunct: rows inside the CARRIED frame, not
-          // inside the people scope that named the row.
           hasInScopeWindowRow: drillable.has(r.teammate_id),
           isActive: facts.isActive,
           isProvisional: facts.isProvisional,
         },
         { src: viewer.drill?.token ?? null, held: viewer.drill != null },
-        // The window the row was computed at, in the rule's `YYYY-MM-DD`
-        // vocabulary. `endIso` is the EXCLUSIVE bound, so the inclusive last day
-        // is the day before it.
         {
           from: win.startIso.slice(0, 10),
           to: new Date(Date.parse(win.endIso) - 86_400_000).toISOString().slice(0, 10),
@@ -420,14 +306,14 @@ export async function splitProjectContribution(
     }
   }
 
-  return { named, remainder: { members: remainderMembers, usd: remainderUsd }, totalUsd }
+  return {
+    named,
+    remainder: { members: remainderMembers, usd: remainderUsd },
+    assigned: { people: 0, usd: 0 },
+    totalUsd,
+  }
 }
 
-/**
- * The remainder row's words. ONE vocabulary, so the reports-depth table and any
- * later consumer say it identically — and so the count is always stated: a
- * remainder without its member count is an unattributable lump.
- */
 export function projectRemainderLabel(members: number): string {
   return `${members} member${members === 1 ? '' : 's'} outside your scope`
 }

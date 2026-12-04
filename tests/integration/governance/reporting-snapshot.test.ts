@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * reporting_snapshot — recording a month, and reporting when it moves.
- *
- * REPLACES `finance-period.test.ts`, which proved the opposite behaviour: that a
- * closed month refused edits, that reopen unlocked it and that restate was the
- * audited way back in. All of that is deleted. The timeline that ended it: we
- * close at +2 after month end, the provider corrects its rows at +6, the bill
- * lands at +10 — and the product rejected the authoritative source because of a
- * state we set ourselves.
- *
- * So the assertions here are the inverse of the ones they replace, and the most
- * important test in the file is the one proving a recorded month still accepts
- * the bill.
- */
 import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -65,9 +51,6 @@ beforeAll(async () => {
     .returning()
   orgId = org!.id
 
-  // Governance must be ACTIVATED for `provider_org.billing` to be the authority
-  // recompute derives verdicts from; without it recompute has nothing to say and
-  // the verdict test below would pass or fail for the wrong reason.
   await t.db.transaction((tx) => preflightGovernanceCutover(tx, { actorTeammateId: actorId }))
   await t.db.transaction((tx) => activateGovernanceCutover(tx, { actorTeammateId: actorId }))
 }, 60_000)
@@ -82,10 +65,6 @@ beforeEach(async () => {
   seedSeq = 0
 })
 
-/*
- * `actual_spend` is unique on (teammate, date, tool, source), so each seeded row
- * needs its own tool — two rows on one key is an upsert, not a second row.
- */
 let seedSeq = 0
 async function seedSpend(costUsd: string, exempt = false): Promise<string> {
   const [row] = await t.db
@@ -112,7 +91,7 @@ const close = () =>
 describe('recording a month', () => {
   it('records what the month reads, and who recorded it', async () => {
     await seedSpend('10.000000')
-    await seedSpend('4.000000', true) // exempt
+    await seedSpend('4.000000', true)
 
     const { snapshot } = await close()
 
@@ -123,12 +102,33 @@ describe('recording a month', () => {
     expect(snapshot.basis).toBe('project-homed')
   })
 
+  it('the per-unit charges add up to the header chargeable total', async () => {
+    await seedSpend('10.000000')
+    await seedSpend('4.000000', true)
+
+    const { snapshot } = await close()
+
+    const [row] = await t.client<{ units_recorded: boolean; units: string }[]>`
+      SELECT s.units_recorded,
+             (SELECT COALESCE(SUM(c.charge_usd), 0)::text FROM reporting_snapshot_charge c
+               WHERE c.period_month = s.period_month AND (c.tool <> 'copilot-unclassified' OR c.tool IS NULL)) AS units
+        FROM reporting_snapshot s WHERE s.period_month = ${MONTH + '-01'}::date`
+    expect(row!.units_recorded).toBe(true)
+    expect(Number(row!.units)).toBeCloseTo(snapshot.chargeableUsd, 6)
+    expect(Number(row!.units)).toBeCloseTo(10, 2)
+  })
+
+  it('a month with no spend still gets its header, with no per-unit rows', async () => {
+    const { snapshot } = await close()
+
+    expect(snapshot.chargeableUsd).toBe(0)
+    const [row] = await t.client<{ units_recorded: boolean; n: number }[]>`
+      SELECT s.units_recorded, (SELECT COUNT(*)::int FROM reporting_snapshot_charge c WHERE c.period_month = s.period_month) AS n
+        FROM reporting_snapshot s WHERE s.period_month = ${MONTH + '-01'}::date`
+    expect(row).toEqual({ units_recorded: true, n: 0 })
+  })
+
   it('refuses to record the same month twice — that would overwrite the record', async () => {
-    /*
-     * Idempotence is deliberately NOT offered. A second close would silently
-     * replace what was reported the first time, which is the one thing a
-     * snapshot exists to preserve.
-     */
     await seedSpend('10.000000')
     await close()
     await expect(close()).rejects.toBeInstanceOf(ReportingSnapshotError)
@@ -141,14 +141,6 @@ describe('recording a month', () => {
 
 describe('a recorded month is not locked', () => {
   it('THE BILL STILL LANDS — new spend can be written after the month is recorded', async () => {
-    /*
-     * The test this file exists for. Its predecessor asserted the opposite: a
-     * closed month refused the write, and the operator had to reopen or restate.
-     * A database trigger enforced it for Anthropic and a 409 for Copilot.
-     *
-     * Close at +2, the provider corrects at +6, the bill lands at +10. Refusing
-     * it never protected the month; it guaranteed the month stayed wrong.
-     */
     await seedSpend('10.000000')
     await close()
 
@@ -160,7 +152,6 @@ describe('a recorded month is not locked', () => {
   })
 
   it('an existing row can be amended and deleted after the month is recorded', async () => {
-    // The 0116 trigger refused amount-UPDATE and DELETE outright.
     const id = await seedSpend('10.000000')
     await close()
     await t.client`UPDATE actual_spend SET cost_usd = 12.5 WHERE id = ${id}::uuid`
@@ -170,12 +161,6 @@ describe('a recorded month is not locked', () => {
   })
 
   it('governance recompute reaches a recorded month', async () => {
-    /*
-     * `recomputeGovernanceVerdicts` used to structurally exclude closed months,
-     * so a rule change could never touch them. That protected our own
-     * classification by making the product unable to correct it — and a recorded
-     * month is exactly where a correction matters, being the one somebody read.
-     */
     await seedSpend('10.000000')
     await close()
 
@@ -183,17 +168,6 @@ describe('a recorded month is not locked', () => {
       recomputeGovernanceVerdicts(tx, { periodMonth: '2026-04-01' }),
     )
 
-    /*
-     * SCANNED, not the verdict value. What changed is REACHABILITY: the
-     * candidate query used to `LEFT JOIN finance_period … state = 'open'`, so a
-     * recorded month returned zero candidates and no rule change could ever
-     * touch it. Whether a given row then flips depends on the governance config
-     * this fixture would have to replicate exactly; that is verdict.ts's own
-     * business and it has its own tests.
-     *
-     * Mutation-proof in the direction that matters: restore the exclusion and
-     * this is 0.
-     */
     expect(r.scanned).toBeGreaterThan(0)
   })
 })
@@ -212,8 +186,6 @@ describe('the delta', () => {
   })
 
   it('a verdict flip shows up even though neither total moved on its own', async () => {
-    // $10 chargeable → $10 exempt. Attributed is untouched and chargeable falls
-    // by exactly what exempt gains, which is why exempt is snapshotted at all.
     const id = await seedSpend('10.000000')
     await close()
     await t.client`UPDATE actual_spend SET chargeback_exempt = true WHERE id = ${id}::uuid`
@@ -233,30 +205,17 @@ describe('the delta', () => {
   })
 
   it('REFUSES to subtract across a basis change, and says why', async () => {
-    /*
-     * A month recorded under `project-homed` and read under `person-placed` has
-     * not moved by the difference — the difference is what changing the question
-     * costs. Presenting it as movement would be a confident wrong number, so the
-     * figures are returned and only the arithmetic is withheld.
-     */
     await seedSpend('10.000000')
     await close()
 
     const d = (await reportingSnapshotDelta(t.db, MONTH, { currentBasis: 'person-placed' }))!
     expect(d.incomparableReason).toBe('basis-changed')
     expect(d.deltaUsd).toBeNull()
-    expect(d.snapshot.chargeableUsd).toBeCloseTo(10, 2) // both still reported
+    expect(d.snapshot.chargeableUsd).toBeCloseTo(10, 2)
     expect(d.current.chargeableUsd).toBeCloseTo(10, 2)
   })
 
   it('a LEGACY month reports its figures as absent, not as zero', async () => {
-    /*
-     * A pre-0128 `finance_period` row stored a state machine and no totals, so
-     * the migration's zero defaults would render as "this month read $0.00" —
-     * a fabricated figure rather than a missing one. Version 0 is the explicit
-     * marker, and it makes the delta incomparable rather than subtracting
-     * against invented numbers.
-     */
     await seedSpend('10.000000')
     await close()
     await t.client`UPDATE reporting_snapshot SET snapshot_version = 0 WHERE period_month = '2026-04-01'::date`
@@ -265,7 +224,7 @@ describe('the delta', () => {
     expect(d.snapshotVersion).toBe(0)
     expect(d.incomparableReason).toBe('version-changed')
     expect(d.deltaUsd).toBeNull()
-    expect(d.current.chargeableUsd).toBeCloseTo(10, 2) // what it reads NOW is still real
+    expect(d.current.chargeableUsd).toBeCloseTo(10, 2)
   })
 
   it('a month with no snapshot has no delta', async () => {

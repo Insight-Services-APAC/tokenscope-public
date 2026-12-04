@@ -1,7 +1,3 @@
-/*
- * A minimal same-origin h3 event for calling a route handler directly, with the
- * session injected (the shape the admin route tests build inline).
- */
 import type { H3Event } from 'h3'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'

@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * DATABASE_URL TLS posture — S11 (mitm:0001-0003, config:asvs-0003/0015).
- *
- * postgres@3.4.9 only authenticates the server for the literal string
- * sslmode=verify-full (connection.js:283-286 special-cases
- * require/allow/prefer to rejectUnauthorized=false; every other string,
- * including verify-full, falls through to Node's default
- * rejectUnauthorized=true + hostname verification). scripts/preflight.ts's
- * checkDatabaseUrlTls / warnOnInsecureDatabaseTls surface a non-conforming
- * URL as a boot-time WARNING (never a throw — see the file for why).
- *
- * The second half is a static assertion over
- * infra/modules/keyvault-secrets.bicep's constructed database-url value, in
- * the style of scripts/check-persona-override-params.mjs: read the file as
- * text and assert the single upstream cause (the literal sslmode) is
- * correct, rather than only asserting the runtime guard's behaviour.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -49,8 +32,6 @@ describe('checkDatabaseUrlTls', () => {
   })
 
   it('warns for a docker/compose-network hostname (not loopback, even though "local")', () => {
-    // .env.example's local default — a WARN here is harmless (never blocks boot);
-    // "must not break local dev" only constrains a throw, which this is not.
     const r = checkDatabaseUrlTls('postgresql://tokenscope:tokenscope@tokenscope-postgres:5432/tokenscope')
     expect(r.insecure).toBe(true)
   })

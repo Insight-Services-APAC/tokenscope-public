@@ -1,9 +1,3 @@
-/*
- * GET /api/v1/admin/governance-cutover — current cutover state (status,
- * preflight snapshot, timestamps). platform-admin ONLY (mirrors the
- * ab-decomposition diagnostics precedent — this is estate-wide, irreversible-
- * adjacent state, not a region-scoped admin concern).
- */
 import { defineEventHandler } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'

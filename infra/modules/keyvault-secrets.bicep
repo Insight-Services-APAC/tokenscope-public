@@ -9,6 +9,8 @@
 // ── SAFETY CONTRACT ─────────────────────────────────────────────────
 // Every secret write below is wrapped in `if (!empty(<param>))`. An
 // empty parameter is a NO-OP and leaves the existing KV value intact.
+// EXCEPTION: mail-smtp-password and mail-stop-link-secret (issue 737) are created only when absent
+// (@onlyIfNotExists) instead, see their param block.
 // NEVER remove these guards — a bicep run with empty params would
 // otherwise clobber every stored secret with an empty value. TokenScope's HMAC + session keys protect signed
 // state across revisions. Clobbering them on an empty re-run would
@@ -160,6 +162,32 @@ param githubAppKeyPartnerDemo string = ''
 @description('ntfy topic URL for operator push alerts (read at runtime as NUXT_OPS_ALERT_NTFY_URL). Supplied at apply time (e.g. from a CI secret OPS_ALERT_NTFY_URL). Empty = NO-OP (alerting disabled on envs without the secret; existing KV value untouched).')
 @secure()
 param opsAlertNtfyUrl string = ''
+
+// ── Alert email secrets (issues 693, 723, 737) ──────────────────────
+// mail-smtp-password and mail-stop-link-secret are the two secrets admins may set from the app
+// (Admin, System). They are NOT governed by the empty-is-a-no-op contract above: each is created
+// ONLY WHEN IT DOES NOT EXIST YET (@onlyIfNotExists, evaluated by Azure at deploy time), and is
+// never written again by any deploy. A rotation in admin, or a value put into the vault by hand,
+// therefore survives every redeploy, retry and vault recovery. The seed parameters below only
+// choose what the FIRST creation holds; a seed given on a later deploy is ignored (rotate in admin).
+// Both secrets are always created, because the per-secret write role needs a scope to attach to.
+@description('Seed for mail-smtp-password (the SMTP relay password). Used only when the secret does not exist yet. Empty = create it as a placeholder tagged tokenscope-state=unset, which the app reports as "not set".')
+@secure()
+param mailSmtpPassword string = ''
+
+@description('Seed for mail-stop-link-secret (signs alert email stop links, at least 32 characters). Used only when the secret does not exist yet. Empty = use mailStopLinkSecretGenerated.')
+@secure()
+param mailStopLinkSecret string = ''
+
+@description('Generated value for mail-stop-link-secret on its first creation when no seed is given. main.bicep supplies it from newGuid(); it is never an output.')
+@secure()
+param mailStopLinkSecretGenerated string = ''
+
+@description('Deploy the custom secret-writer role and its per-secret assignments (needs Microsoft.Authorization/roleDefinitions/write on the resource group).')
+param deployRbac bool = false
+
+@description('Principal id of the secret-writer managed identity. Empty = no role assignment.')
+param writerPrincipalId string = ''
 
 @description('Entra OIDC client secret for nuxt-oidc-auth confidential flow.')
 @secure()
@@ -385,6 +413,87 @@ resource secretOpsAlertNtfyUrl 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = 
   name: 'ops-alert-ntfy-url'
   properties: {
     value: opsAlertNtfyUrl
+  }
+}
+
+// ── Alert email secrets: created once, never overwritten (see the param block) ──
+// A seed is written with tokenscope-set-by=deploy so Admin can say "set at deploy"; the stop-link
+// key falls back to the generated value; the password falls back to a placeholder that the
+// tokenscope-state=unset tag marks as not set. The placeholder is derived from the vault name only
+// and protects nothing: it is never a usable credential.
+var mailStopLinkValue = !empty(mailStopLinkSecret) ? mailStopLinkSecret : mailStopLinkSecretGenerated
+
+@onlyIfNotExists()
+resource secretMailStopLink 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+  parent: keyVault
+  name: 'mail-stop-link-secret'
+  tags: {
+    'tokenscope-set-by': !empty(mailStopLinkSecret) ? 'deploy' : 'deploy-generated'
+  }
+  properties: {
+    value: mailStopLinkValue
+  }
+}
+
+@onlyIfNotExists()
+resource secretMailSmtpPassword 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+  parent: keyVault
+  name: 'mail-smtp-password'
+  tags: !empty(mailSmtpPassword) ? {
+    'tokenscope-set-by': 'deploy'
+  } : {
+    'tokenscope-state': 'unset'
+  }
+  properties: {
+    value: !empty(mailSmtpPassword) ? mailSmtpPassword : 'unset-${uniqueString(keyVault.id, 'mail-smtp-password')}'
+  }
+}
+
+// ── The secret-writer role (issue 737) ──────────────────────────────
+// A second managed identity, used only by the web app to write a NEW VERSION of an allow-listed
+// secret. The custom role holds exactly one data action (set secret) and is assigned on each
+// allow-listed secret, not on the vault: the writer cannot read any secret, and cannot write one
+// that is not listed. Role assignments are idempotent and recreated by every deploy (this also
+// covers a recovered vault, whose secrets exist again but whose assignments were purged).
+// Needs Microsoft.Authorization/roleDefinitions/write: Owner, or Contributor + User Access
+// Administrator (docs/DEPLOY-AZURE.md, Alert email).
+resource secretWriterRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = if (deployRbac && !empty(writerPrincipalId)) {
+  name: guid(resourceGroup().id, 'tokenscope-secret-writer')
+  properties: {
+    roleName: 'TokenScope Secret Writer ${uniqueString(resourceGroup().id)}'
+    description: 'Write a new version of a Key Vault secret. Cannot read secrets.'
+    type: 'CustomRole'
+    permissions: [
+      {
+        actions: []
+        dataActions: [
+          'Microsoft.KeyVault/vaults/secrets/setSecret/action'
+        ]
+      }
+    ]
+    assignableScopes: [
+      resourceGroup().id
+    ]
+  }
+}
+
+resource secretWriterOnSmtpPassword 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployRbac && !empty(writerPrincipalId)) {
+  name: guid(secretMailSmtpPassword.id, writerPrincipalId, 'tokenscope-secret-writer')
+  scope: secretMailSmtpPassword
+  properties: {
+    roleDefinitionId: secretWriterRole.id
+    principalId: writerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource secretWriterOnStopLink 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployRbac && !empty(writerPrincipalId)) {
+  name: guid(secretMailStopLink.id, writerPrincipalId, 'tokenscope-secret-writer')
+  scope: secretMailStopLink
+  properties: {
+    roleDefinitionId: secretWriterRole.id
+    principalId: writerPrincipalId
+    principalType: 'ServicePrincipal'
   }
 }
 

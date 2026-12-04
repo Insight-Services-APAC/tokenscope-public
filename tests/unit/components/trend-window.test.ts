@@ -1,18 +1,3 @@
-/*
- * T6 — both trend charts share ONE x-extent.
- *
- * `ScopeRegional.vue` and `ScopeAcrossRegions.vue` each carried a byte-duplicate
- * `todayMs()` / `daysAgo()` pair and each built the rolling window's right edge
- * from the browser's today. Two HIGH findings, one cause: a copy. The reader
- * compares the regional trend and the whole-company trend side by side, so two
- * independently-computed edges is two charts that can name different "now"s —
- * and a fix landing on one copy leaves the other silently wrong.
- *
- * The proof has two halves, because a behavioural test alone would pass on two
- * copies that happen to agree:
- *   1. the function is deterministic and ends at the SETTLED edge;
- *   2. neither container computes a window of its own any more.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -45,7 +30,6 @@ describe('rollingTrendWindow', () => {
   })
 
   it('both scopes calling it with the same clock get the SAME extent', () => {
-    // The property the two byte-duplicate copies could not offer.
     const regional = rollingTrendWindow(clock, 60)
     const across = rollingTrendWindow(clock, 60)
     expect(regional).toEqual(across)
@@ -61,15 +45,11 @@ describe('neither container defines a window of its own', () => {
 
   it.each(CONTAINERS)('%s no longer holds its own todayMs/daysAgo pair', (rel) => {
     const src = readFileSync(resolve(ROOT, rel), 'utf8')
-    // The exact duplicated helpers the audit named. Their return is the browser's
-    // today, so their presence IS the second clock.
     expect(src).not.toMatch(/function\s+todayMs\s*\(/)
     expect(src).not.toMatch(/function\s+daysAgo\s*\(/)
   })
 
   it('both containers use the SAME rolling span, so the two extents are comparable', () => {
-    // A shared function with two different `days` arguments would still draw two
-    // different x-extents; the constant is part of the contract.
     const spans = CONTAINERS.map((rel) => {
       const src = readFileSync(resolve(ROOT, rel), 'utf8')
       return /const ROLLING_DAYS = (\d+)/.exec(src)?.[1]

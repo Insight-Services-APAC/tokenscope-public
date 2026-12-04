@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * scripts/check-handler-rls-context.mjs — the guard that stops a NEW API handler
- * reaching the platform pool without an RLS lane.
- *
- * The source says `callsGetDbDirectly` is "exported for the unit test" and there was
- * no unit test; the export comment was a claim about a file that did not exist. This
- * is that test, and it exists specifically to pin the detector against the bypasses
- * an external review of sprint 3 raised: the original `/\bgetDb\s*\(/` matched the
- * literal call and nothing else, so an aliased import, an optional call or a rebound
- * reference all reached `getDb()` while the check reported "every handler carries an
- * RLS lane".
- *
- * This is a drift guard, not a security boundary — someone determined to route around
- * it still can. The bar is that an ordinary handler written next week does not slip
- * through by accident, and the literal-call-only form did not clear it.
- */
 import { describe, it, expect } from 'vitest'
 import { callsGetDbDirectly, ALLOWLIST } from '../../../scripts/check-handler-rls-context.mjs'
 

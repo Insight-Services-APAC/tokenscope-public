@@ -1,6 +1,3 @@
-/*
- * buildExportUrl — the CSV export querystring assembler (ExportCsvButton core).
- */
 import { describe, it, expect } from 'vitest'
 import { buildExportUrl } from '../../../app/components/reporting/export-url'
 

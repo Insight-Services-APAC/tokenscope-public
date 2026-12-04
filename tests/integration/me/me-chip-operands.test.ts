@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * D11 (developer-pages W0c) — the me payloads carry the REPORTING freshness
- * operands for the W1 settlement/coverage chip row, against real Postgres via
- * the REAL handlers (AGENTS.md §"Never mock Drizzle").
- *
- * `/me/usage` and `/me/projects/{code}` gain:
- *   - `providerStates` — providerStatesForWindow's pure settling clock for the
- *     month the MTD payload describes: one entry per vendor axis
- *     (anthropic / github / usage), each in an honest settling state. The
- *     current (open) month is ALWAYS 'estimated' — the payloads are MTD.
- *   - `coverage` — reportCoverageMeta's persisted GitHub org-coverage marker;
- *     with nothing persisted it is the honest "cannot claim completeness"
- *     shape (applicable: false), never a fabricated denominator.
- *
- * Both are the exact helpers the reports-depth composites feed their `meta`
- * legs with — real operands, not re-derived prose (r1-H8's me-page leg).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -112,13 +95,10 @@ afterAll(async () => {
   if (t) await stopTestDb(t)
 }, 30_000)
 
-/** The chip-row operand assertions, identical for both payloads (D14 mounts
- *  one chip row on both pages, so the operands must carry one shape). */
 function expectChipOperands(payload: {
   providerStates?: Array<{ vendor: string; state: string; closeRun: boolean }>
   coverage?: { applicable: boolean; denominator: number | null; stale: boolean }
 }) {
-  // One settling clock per vendor axis, in the shared vocabulary.
   expect(payload.providerStates).toBeDefined()
   expect(payload.providerStates!.map((s) => s.vendor).sort()).toEqual([
     'anthropic',
@@ -126,13 +106,9 @@ function expectChipOperands(payload: {
     'usage',
   ])
   for (const s of payload.providerStates!) {
-    // MTD payloads describe the OPEN month → always 'estimated', and the close
-    // never ran (there is no close run anywhere yet — settling.ts's contract).
     expect(s.state).toBe('estimated')
     expect(s.closeRun).toBe(false)
   }
-  // Coverage: nothing persisted in this fixture → the honest
-  // cannot-claim-completeness shape, never a fabricated denominator.
   expect(payload.coverage).toEqual({
     applicable: false,
     denominator: null,
@@ -146,7 +122,6 @@ describe('/me/usage — chip-row operands (D11)', () => {
   it('carries providerStates + coverage from the reporting helpers', async () => {
     const payload = (await usageHandler(ev())) as Record<string, unknown>
     expectChipOperands(payload as Parameters<typeof expectChipOperands>[0])
-    // Additive: the pre-W0c payload legs are untouched beside the new ones.
     expect(payload.month).toBeDefined()
     expect(payload.page_freshness).toBeDefined()
   })

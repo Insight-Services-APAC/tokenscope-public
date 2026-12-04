@@ -1,26 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * T27 + T28 — the two capability losses from #237, restored on /projects/[code].
- *
- * T27 (D27) — the advisory-spend disclosure returns, and returns in the RIGHT
- *             REGISTER. The dev-pages prototype settles the placement in one
- *             sentence: "as a chart footer, not a tile sub." So these assert the
- *             element's POSITION as well as its text — a correct sentence in the
- *             wrong place is the defect the note exists to prevent, and a test
- *             that only greps the string would pass on it.
- *
- * T28 (D28) — the 30/90 trailing window returns, on the parameter `/usage`
- *             already documents (`?window=`, shared/schemas/usage.ts::WindowQuery),
- *             disclosed the way /usage discloses its: same control, same (i)
- *             sentence, and it moves NOTHING else on the page.
- *
- * Both are owner-ruled restorations; D28 is one of the three recorded departures
- * from the original drawings (with D6 and D7), so the amended prototypes already
- * show it and it must not be "corrected" back.
- *
- * Mounting idiom: project-detail-member-depth.test.ts, with the real
- * UsageWindowToggle and the real InfoDot.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -30,7 +8,6 @@ import UsageWindowToggle from '../../../app/components/usage/WindowToggle.vue'
 
 type Payload = Record<string, unknown>
 
-/** The pinned server instant: 10 August, so the settled edge is the 9th. */
 const TODAY = '2026-08-10T12:00:00Z'
 
 const payload = (over: Payload = {}): Payload => ({
@@ -61,7 +38,6 @@ const payload = (over: Payload = {}): Payload => ({
     settled_to: '2026-08-09',
     to: '2026-08-10',
     series_by_model: [
-      // Reaches back into JULY — a trailing window does not reset on the 1st.
       { day: '2026-07-28', model: 'claude-fable-5', cost_usd: '12.00' },
       { day: '2026-08-02', model: 'claude-fable-5', cost_usd: '40.00' },
     ],
@@ -89,11 +65,12 @@ const payload = (over: Payload = {}): Payload => ({
   lane_coverage: {
     otel_usd: '400.00',
     reconciled_usd: '0.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], member_count: 0, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 0, concentration_top2_share: null },
   untagged_pressure: { conversations: 0, cost_usd: '0.00', tokens: 0 },
   page_freshness: { aggregate_minutes_ago: 14 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
@@ -102,6 +79,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -123,11 +101,6 @@ const fmtPct = (v: number) => `${Math.round(v * 100)}%`
 const fmtTokens = (v: number) => String(v)
 const fmtTimeAgo = () => 'just now'
 
-/**
- * The reactive `query` the page hands `useFetch` for the member-depth payload —
- * T28's wire half. Held as the REF, not a snapshot: the assertion is about what
- * a 30↔90 click re-asks for, which is only visible if it is re-read.
- */
 let memberQuery: { value?: Record<string, unknown> } | null = null
 const q = () => memberQuery?.value ?? {}
 
@@ -150,11 +123,9 @@ async function mountPage(data: Payload) {
   }))
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
   vi.stubGlobal('useFetch', (_url: unknown, opts?: { query?: { value?: Record<string, unknown> } }) => {
-    // The MEMBER-depth fetch is the one under test. The reports-depth fetch
-    // carries `src` in its query — that is how the two are told apart here
-    // without reaching for the (lazily-evaluated) URL function.
     const snapshot = opts?.query && 'value' in opts.query ? (opts.query.value ?? null) : null
-    if (snapshot && !('src' in snapshot)) memberQuery = opts!.query!
+    const u = typeof _url === 'function' ? (_url as () => string)() : String(_url)
+    if (snapshot && !('src' in snapshot) && !u.endsWith('/outlook')) memberQuery = opts!.query!
     return { data: ref(data), pending: ref(false), error: ref(null), refresh: vi.fn() }
   })
   const Parent = defineComponent({
@@ -183,17 +154,10 @@ describe('T27 — the advisory-spend disclosure returns (D27)', () => {
     expect(el.exists()).toBe(true)
     expect(el.text()).toContain('$318.90')
     expect(el.text()).toContain('is indicative')
-    // The window is NAMED, and it is the CHART's window (30d), not the page's.
     expect(el.text()).toContain('of the last 30 days')
   })
 
   it('is a CHART FOOTER, not a hero-tile sub-line', async () => {
-    /*
-     * The prototype's `advisory` note is explicit about the register: on a hero
-     * tile it would be "a month-windowed sentence sitting under a trailing
-     * figure with nothing saying which of the two it means". So the placement is
-     * the assertion — inside the burn card, and inside no tile.
-     */
     const w = await mountPage(payload())
     expect(w.find('[data-testid="burn-card"] [data-testid="burn-advisory"]').exists()).toBe(true)
     for (const tile of w.findAll('[data-testid^="tile-"]')) {
@@ -202,8 +166,6 @@ describe('T27 — the advisory-spend disclosure returns (D27)', () => {
   })
 
   it('renders NOTHING at zero advisory — never "$0.00"', async () => {
-    // A zero here would assert a measurement we have not made. The recurring
-    // NULL-is-not-0 defect, in its display costume.
     const w = await mountPage(
       payload({
         burn: {
@@ -234,8 +196,6 @@ describe('T28 — the 30/90 rolling view returns (D28)', () => {
     await w.find('[data-testid="window-90"]').trigger('click')
     await flushPromises()
     expect(q().window).toBe(90)
-    // The PAGE window is untouched — that is the invariant #237's retirement was
-    // really protecting, and the restoration keeps it.
     expect({ month: q().month, from: q().from, to: q().to }).toEqual(before)
   })
 
@@ -243,17 +203,10 @@ describe('T28 — the 30/90 rolling view returns (D28)', () => {
     const w = await mountPage(payload())
     const stack = w.find('[data-testid="stacked-bars-stub"]')
     expect(stack.attributes('data-window-days')).toBe('30')
-    // The page window is August. A July day on this chart can only have come
-    // from the burn block — folding the chart back onto the page window loses it.
     expect(stack.attributes('data-days')).toContain('2026-07-28')
   })
 
   it('discloses the second window the way /usage does — the same sentence', async () => {
-    /*
-     * "Two windows on one page is only a defect when one of them is SILENT."
-     * The card names its own period and carries the (i) sentence verbatim, so
-     * the reader is never left to infer which period a figure covers.
-     */
     const card = (await mountPage(payload())).find('[data-testid="burn-card"]')
     expect(card.text()).toContain('trailing 30d')
     expect(card.text()).toContain('Rolls with the days, whatever month is chosen above.')

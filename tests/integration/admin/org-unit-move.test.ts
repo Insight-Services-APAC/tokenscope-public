@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/admin/org-units/:id/move — within-region reparent. Validates the ltree subtree
- * re-path (root + descendants), the cycle + cross-region guards, and no-op. There is no top level
- * to move to, and the region's `default` unit and holding node stay where they are
- * (docs/design/org-setup/01-second-run-fixes.md, item 1).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -46,7 +40,6 @@ beforeAll(async () => {
   t = await startTestDb(); process.env.DATABASE_URL = t.url
   const [r] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('mv', 'MV') RETURNING id::text AS id`; regionId = r!.id
   const [r2] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('mv2', 'MV2') RETURNING id::text AS id`; region2Id = r2!.id
-  // The actor teammate must exist (audit FK). Home it in a persistent region/unit beforeEach never wipes.
   const [rx] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('mvx', 'MVX') RETURNING id::text AS id`
   const [ux] = await t.client<{ id: string }[]>`INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit) VALUES (${rx!.id}::uuid, NULL, 'mvx'::ltree, 'admin-home', 'Admin Home', 'bu', false) RETURNING id::text AS id`
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role) VALUES (${ADMIN_ID}::uuid, 'oid-mv-admin', 'mv-admin@x.test', 'Admin', ${rx!.id}::uuid, ${ux!.id}::uuid, 'admin')`
@@ -55,7 +48,6 @@ afterAll(async () => { if (t) await stopTestDb(t) }, 30_000)
 
 beforeEach(async () => {
   await t.client`DELETE FROM org_unit WHERE region_id IN (${regionId}::uuid, ${region2Id}::uuid)`
-  // mv:  bu-a → prac-1 → sub-1 ;  bu-b           |  mv2: other
   const mk = async (region: string, parent: string | null, p: string, code: string, cou = false, type = 'bu') => {
     const [row] = await t.client<{ id: string }[]>`
       INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
@@ -78,10 +70,10 @@ describe('org-unit move (within-region reparent)', () => {
     expect(res.moved).toBe(true)
     expect(res.path).toBe('mv.bu_b.prac_1')
     expect(await path('prac-1')).toBe('mv.bu_b.prac_1')
-    expect(await path('sub-1')).toBe('mv.bu_b.prac_1.sub_1') // descendant followed
-    expect(await parentOf('prac-1')).toBe(ids['bu-b']) // root repointed
-    expect(await parentOf('sub-1')).toBe(ids['prac-1']) // descendant parent unchanged
-    expect(await path('bu-a')).toBe('mv.bu_a') // the old parent's own path is untouched
+    expect(await path('sub-1')).toBe('mv.bu_b.prac_1.sub_1')
+    expect(await parentOf('prac-1')).toBe(ids['bu-b'])
+    expect(await parentOf('sub-1')).toBe(ids['prac-1'])
+    expect(await path('bu-a')).toBe('mv.bu_a')
   })
 
   it('REFUSES a move to the top level (new_parent_id null) — even for a unit already at the top (400)', async () => {
@@ -102,7 +94,6 @@ describe('org-unit move (within-region reparent)', () => {
   })
 
   it("REFUSES moving the region's default unit or its holding node (400)", async () => {
-    // A destination outside default's subtree, so the cycle guard cannot be what refuses it.
     const [outside] = await t.client<{ id: string }[]>`
       INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
       VALUES (${regionId}::uuid, NULL, 'mv_outside'::ltree, 'outside', 'Outside', 'bu', false) RETURNING id::text AS id`
@@ -144,13 +135,12 @@ describe('org-unit move (within-region reparent)', () => {
   })
 
   it('REJECTS a move that would COLLIDE on the destination path (distinct codes, same ltree label) → 409', async () => {
-    // bu-b already has a child whose code 'prac_1' folds to the SAME ltree label as 'prac-1'.
     await t.client`INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
       VALUES (${regionId}::uuid, ${ids['bu-b']}::uuid, 'mv.bu_b.prac_1'::ltree, 'prac_1', 'Collider', 'bu', false)`
     await expect(
       handler(ev({ session: admin(), unitId: ids['prac-1']!, body: { new_parent_id: ids['bu-b'] } })),
     ).rejects.toMatchObject({ statusCode: 409 })
-    expect(await path('prac-1')).toBe('mv.bu_a.prac_1') // unmoved — no partial corruption
+    expect(await path('prac-1')).toBe('mv.bu_a.prac_1')
   })
 
   it('REJECTS a collision even with a RETIRED occupant at the destination (retire is path-soft) → 409', async () => {
@@ -162,17 +152,16 @@ describe('org-unit move (within-region reparent)', () => {
   })
 
   it('a region-scoped move does NOT touch a same-path unit in ANOTHER region (clamp is load-bearing)', async () => {
-    // region 2 carries a unit whose path equals region-1 prac-1's OLD path.
     await t.client`INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
       VALUES (${region2Id}::uuid, NULL, 'mv.bu_a.prac_1'::ltree, 'r2-collider', 'R2', 'bu', false)`
     await handler(ev({ session: admin(), unitId: ids['prac-1']!, body: { new_parent_id: ids['bu-b'] } }))
     const [r2] = await t.client<{ path: string }[]>`SELECT path::text AS path FROM org_unit WHERE region_id=${region2Id}::uuid AND code='r2-collider'`
-    expect(r2!.path).toBe('mv.bu_a.prac_1') // untouched by the region-1 UPDATE
+    expect(r2!.path).toBe('mv.bu_a.prac_1')
   })
 
   it('is a no-op when already under the requested parent', async () => {
     const res = (await handler(ev({ session: admin(), unitId: ids['prac-1']!, body: { new_parent_id: ids['bu-a'] } }))) as { moved: boolean }
     expect(res.moved).toBe(false)
-    expect(await path('prac-1')).toBe('mv.bu_a.prac_1') // unchanged
+    expect(await path('prac-1')).toBe('mv.bu_a.prac_1')
   })
 })

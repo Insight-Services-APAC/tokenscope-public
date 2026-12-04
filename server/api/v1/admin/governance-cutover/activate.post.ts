@@ -1,14 +1,9 @@
-/*
- * POST /api/v1/admin/governance-cutover/activate — flips ALL money paths to
- * read governance data authoritatively (ADR-0011 D1/D2), ignoring name/env
- * heuristics from this point on. Only succeeds from a verified preflight; a
- * defensive re-verify runs first (design §8.1). platform-admin ONLY.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { activateGovernanceCutover, CutoverError } from '../../../../governance/cutover'
+import { clientAddress } from '../../../../utils/client-address'
 
 const STATUS_BY_CODE: Record<CutoverError['code'], number> = {
   'wrong-state': 409,
@@ -20,7 +15,7 @@ const STATUS_BY_CODE: Record<CutoverError['code'], number> = {
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

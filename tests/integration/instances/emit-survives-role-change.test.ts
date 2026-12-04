@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * #414 — a benign role or region change must not stop a device emitting.
- *
- * Granting a teammate a role bumped teammate.revoked_at, ended their devices and
- * revoked every oauth_token, and refreshAccessToken refused the device's emit
- * refresh token: the device went silent until a full re-enrolment. The emit
- * anchor is now teammate.emit_revoked_at (mig 0152), which only revoke-sessions
- * and retirement bump. Interactive credentials still die on a role change.
- *
- * Each scenario drives the REAL admin handler, then presents the device's
- * credentials at the real refresh function and the real /bearer route.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -95,9 +83,7 @@ async function enrolDevice(teammateId: string): Promise<string> {
 interface Fixture {
   teammateId: string
   instanceId: string
-  /** The device's bound emit credential, with an access token minted while live. */
   device: { clientId: string; refreshToken: string; accessToken: string }
-  /** An interactive read credential (the MCP consent shape). */
   read: { clientId: string; refreshToken: string; accessToken: string }
 }
 
@@ -108,10 +94,8 @@ async function fixture(): Promise<Fixture> {
     issueInstanceEmitCredentialTx(tx as never, teammateId, instanceId, issueEmitCredential),
   )
   const { access_token } = await refreshAccessToken(t.db as never, bound.refreshToken, bound.clientId)
-  const emitClient = await issueEmitCredential(t.db as never, teammateId) // only to reuse its client id
+  const emitClient = await issueEmitCredential(t.db as never, teammateId)
   const readTokens = await issueTokens(t.db as never, { teammateId, clientId: emitClient.clientId, scope: 'tokenscope.read' })
-  // Every anchor comparison is strict (>), so make sure the admin action lands
-  // strictly after issuance.
   await new Promise((r) => setTimeout(r, 5))
   return {
     teammateId,
@@ -221,21 +205,17 @@ describe('#414 — a benign admin change leaves the device emitting', () => {
     const f = await fixture()
     await rolePatchHandler(adminEvent('PATCH', f.teammateId, { role: 'manager' }))
 
-    // Interactive access is re-validated exactly as before.
     expect(await anchors(f.teammateId)).toEqual({ revoked: true, emit_revoked: false })
     expect(await tokenRevoked(f.read.refreshToken)).toBe(true)
     expect(await readTokenWorks(f.read.accessToken)).toBe(false)
     expect(await refreshes(f.read)).toBeNull()
 
-    // The device is untouched: the access token minted BEFORE the grant still
-    // mints, the refresh still works, and a token from that refresh mints too.
     expect(await deviceEnded(f.instanceId)).toBe(false)
     expect(await tokenRevoked(f.device.refreshToken)).toBe(false)
     expect(await mintsBearer(f, f.device.accessToken)).toBe(true)
     const fresh = await refreshes(f.device)
     expect(fresh).not.toBeNull()
     expect(await mintsBearer(f, fresh!)).toBe(true)
-    // ...and what it emits is still attributed: the joiner keeps selecting it.
     expect(await joinable(f.instanceId)).toBe(true)
   })
 
@@ -276,14 +256,10 @@ describe('#414 — the events that must end emission still do', () => {
   })
 
   it('the emit anchor alone refuses the device (no eager cascade to lean on)', async () => {
-    // revoke-sessions also ends the device and revokes the token rows, so the
-    // test above passes on the cascade alone. Bump only emit_revoked_at here to
-    // prove the anchor is a gate in its own right on refresh AND on /bearer.
     const f = await fixture()
     await t.client`UPDATE teammate SET emit_revoked_at = now() WHERE id = ${f.teammateId}::uuid`
     expect(await refreshes(f.device)).toBeNull()
     expect(await mintsBearer(f, f.device.accessToken)).toBe(false)
-    // revoked_at was never touched, so interactive credentials are unaffected.
     expect(await readTokenWorks(f.read.accessToken)).toBe(true)
   })
 
@@ -295,7 +271,6 @@ describe('#414 — the events that must end emission still do', () => {
   })
 })
 
-/** A reader that serves a fixed record list per device, like the real one. */
 function readerOf(byDevice: Map<string, UsageRecord[]>): TelemetryReader {
   return { getSessionUsage: async (id: string) => byDevice.get(id) ?? [] } as unknown as TelemetryReader
 }
@@ -322,7 +297,6 @@ describe('#414 — a region move takes the live device with it', () => {
       .returning()
     await regionPatchHandler(adminEvent('PATCH', f.teammateId, { region_id: regionBId, org_unit_id: ouB!.id }))
 
-    // The live device moved with the teammate; the ended one did not.
     const devices = await t.client<{ id: string; region_id: string; org_unit_id: string }[]>`
       SELECT instance_id::text AS id, region_id::text AS region_id, org_unit_id::text AS org_unit_id
         FROM instance_attestation WHERE instance_id IN (${f.instanceId}::uuid, ${ended}::uuid)`
@@ -330,13 +304,11 @@ describe('#414 — a region move takes the live device with it', () => {
     expect(byId.get(f.instanceId)).toMatchObject({ region_id: regionBId, org_unit_id: ouB!.id })
     expect(byId.get(ended)).toMatchObject({ region_id: regionAId, org_unit_id: ouAId })
 
-    // The move is audited with the devices it re-placed.
     const [audit] = await t.client<{ ids: string[] }[]>`
       SELECT payload->'rehomedInstanceIds' AS ids FROM audit_event
        WHERE event_type = 'teammate-region-reassigned' AND subject_id = ${f.teammateId}::uuid`
     expect(audit!.ids).toEqual([f.instanceId])
 
-    // The reader re-serves the old record too (the joiner's overlap re-read).
     const after = record(10, 222)
     await runReadJoiner(t.db as never, readerOf(new Map([[f.instanceId, [before, after]]])), { sessionIds: [f.instanceId] })
     const rows = await t.client<{ tokens: string; region_id: string; org_unit_id: string }[]>`
@@ -347,7 +319,6 @@ describe('#414 — a region move takes the live device with it', () => {
       { tokens: '222', region_id: regionBId, org_unit_id: ouB!.id },
     ])
 
-    // Region B's admin lists the device; region A's no longer does.
     const [admB] = await t.db
       .insert(schema.teammate)
       .values({ entraOid: `oid-esr-admb-${randomUUID().slice(0, 8)}`, email: `esr-admb-${randomUUID().slice(0, 8)}@x.test`, role: 'admin', regionId: regionBId, orgUnitId: ouB!.id })

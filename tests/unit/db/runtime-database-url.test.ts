@@ -1,11 +1,3 @@
-/*
- * `runtimeDatabaseUrl()` is the whole rollback story for RLS enforcement.
- *
- * The cutover is "set TOKENSCOPE_APP_DATABASE_URL"; the rollback is "unset it".
- * No code change, no migration to reverse, no revision to roll back — which is
- * only true if unsetting it really does restore today's behaviour, byte for
- * byte. That is one `if`, and this is the test that keeps it honest.
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import { runtimeDatabaseUrl } from '../../../drizzle/connect'
 
@@ -30,9 +22,6 @@ describe('runtimeDatabaseUrl', () => {
   })
 
   it('treats an empty or whitespace value as unset rather than connecting to ""', () => {
-    // An unset Bicep param arrives as an empty string, not as an absent
-    // variable. Falling through to DATABASE_URL is what makes a half-applied
-    // template a no-op instead of an outage.
     process.env.DATABASE_URL = OWNER
     for (const blank of ['', '   ']) {
       process.env.TOKENSCOPE_APP_DATABASE_URL = blank

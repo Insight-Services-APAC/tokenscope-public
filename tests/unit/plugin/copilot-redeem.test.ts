@@ -1,21 +1,3 @@
-/**
- * copilot-redeem — credential separation unit tests
- *
- * Pins the invariant that after writeTokenscopeConfig():
- *   1. ~/.tokenscope/config.json contains oauth_refresh_token (required by mintBearer).
- *   2. ~/.tokenscope/oauth-access.json does NOT contain oauth_refresh_token —
- *      otel-headers-helper.sh overwrites that file on every bearer refresh
- *      with {access_token, expires_at}, so storing the refresh_token there
- *      would destroy it on first mint (was bug B2).
- *   3. Cross-environment transition robustness: when the redeem points at a
- *      DIFFERENT deployment (the bearer-endpoint host changed — Sandbox→Dev,
- *      Dev→Prod), config.json is written CLEAN so stale credentials/endpoints
- *      from the OLD environment cannot survive at rest; on a SAME-environment
- *      re-run the credential/endpoint fields are refreshed in place while any
- *      legitimately user-set (non-managed) key is preserved.
- *
- * Also pins basic shell-RC block idempotency for completeness.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, readdirSync, statSync, symlinkSync, chmodSync, lstatSync, mkdirSync } from 'node:fs'
@@ -23,23 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readBoundAccessToken } from '../../../plugin/scripts/device-store.mjs'
 
-// Windows (#430): skipped on win32 because this file asserts POSIX file mode 0600; Windows reports 0666.
 const POSIX_ONLY = process.platform === 'win32'
 
-// ── helpers: dynamically import the CJS-like MJS helpers ────────────────────
-// writeTokenscopeConfig is a module-private helper; we test via the public API
-// by driving main() through its internal fn. Instead, reach in via a thin
-// re-export shim or test the public surface: write files in a temp dir and
-// verify their contents by invoking the relevant node APIs on the temp files.
-//
-// copilot-redeem.mjs has no named exports, but we can isolate the helpers
-// by extracting them as pure functions. Since changing the module shape
-// would require a spec change, instead we test the invariant at the
-// integration boundary: invoke writeTokenscopeConfig by building a minimal
-// mock bundle and checking the written files.
-
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const {
   writeTokenscopeConfig, removeBlock, armUsageExtension, enableExtensionsFeature, copilotSettingsPath, legacyProjectDirs, detectShellRcTargets, detectEnvChange, emitEnvLabel,
   assertSafeRedeemBundle,
@@ -54,9 +21,6 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-// A bundle the helper would ACCEPT: instance-shaped bearer, and attributes that
-// name this instance and this tool. Writers now refuse anything less, because a
-// store written inconsistently is one the helper refuses forever.
 const FAKE_INSTANCE = 'bbbaaaaa-0000-0000-0000-000000000001'
 const FAKE_BUNDLE = {
   instance_id: FAKE_INSTANCE,
@@ -67,14 +31,6 @@ const FAKE_BUNDLE = {
   OTEL_RESOURCE_ATTRIBUTES: `tokenscope.instance_id=${FAKE_INSTANCE},tool=copilot-cli`,
 }
 
-// ── S2: validate the server-supplied endpoint bundle BEFORE persisting ─────────
-// Mirrors claude-redeem.test.ts's assertClaudeRedeemResponse coverage — S1's fix 3
-// said "both redeem paths"; this is the second one. A compromised/MITM'd redeem
-// response could otherwise plant a plaintext (or malformed) endpoint into
-// config.json; every SUBSEQUENT bearer mint (otel-headers-helper.sh) or span
-// forward (copilot-forwarder.mjs) would then send the durable credential / span
-// data wherever that endpoint points. assertSafeRedeemBundle must refuse it
-// BEFORE writeTokenscopeConfig ever writes it to disk.
 describe.skipIf(POSIX_ONLY)('assertSafeRedeemBundle — S2: no unsafe endpoint reaches config.json', () => {
   it('does not throw for an all-https bundle', () => {
     expect(() => assertSafeRedeemBundle(FAKE_BUNDLE)).not.toThrow()
@@ -119,11 +75,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — credential separation', (
     expect(config.instance_id).toBe(FAKE_BUNDLE.instance_id)
   })
 
-  /*
-   * The access-token cache has ONE writer, the helper. A redeem never creates,
-   * resets or clears it: a cache from another deployment is bound to that
-   * deployment's bearer endpoint and fails the binding on its own.
-   */
   it('never creates the access-token cache', () => {
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt_super_secret', 'client-abc', dir)
     expect(existsSync(join(dir, 'oauth-access.copilot-cli.json'))).toBe(false)
@@ -138,9 +89,7 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — credential separation', (
 
 
   it('both files are created even when the dir already exists', () => {
-    // First write
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt1', 'client-abc', dir)
-    // Second write (same dir, new token)
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt2', 'client-abc', dir)
     const config = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
     expect(config.oauth_refresh_token).toBe('rt2')
@@ -148,10 +97,8 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — credential separation', (
 
   it('re-redeem does NOT clobber an existing oauth-access.json (live helper cache — PLG-2)', () => {
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt1', 'client-abc', dir)
-    // Simulate otel-headers-helper.sh having populated the access-token cache.
     const live = { access_token: 'live-access-token', expires_at: 9999999999 }
     writeFileSync(join(dir, 'oauth-access.copilot-cli.json'), JSON.stringify(live))
-    // Re-redeem (credential rotation) must rotate config.json but keep the cache.
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt2', 'client-abc', dir)
     expect(JSON.parse(readFileSync(join(dir, 'oauth-access.copilot-cli.json'), 'utf8'))).toEqual(live)
     expect(JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8')).oauth_refresh_token).toBe('rt2')
@@ -164,16 +111,7 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — credential separation', (
   })
 })
 
-// ── cross-environment transition robustness ────────────────────────────────────
-// Re-provisioning a device from one TokenScope deployment to another (Sandbox→Dev,
-// Dev→Prod) must NOT leave the OLD deployment's bearer/logs endpoints or OAuth
-// credential at rest in config.json. The change is detected from the bearer host.
 describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — refuses to write a store the helper would refuse', () => {
-  /*
-   * The helper refuses an inconsistent envelope on read. Without this, a bad
-   * bundle was WRITTEN successfully, setup reported success, and every later
-   * mint failed with nothing able to repair the file.
-   */
   it('throws on a bundle whose attributes name another instance, and writes nothing', () => {
     const bad = { ...FAKE_BUNDLE, OTEL_RESOURCE_ATTRIBUTES: 'tokenscope.instance_id=someone-else,tool=copilot-cli' }
     expect(() => writeTokenscopeConfig(bad, 'rt', 'client-abc', dir)).toThrow(/instance/)
@@ -182,7 +120,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — refuses to write a store 
 })
 
 describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transition', () => {
-  // A SANDBOX bundle (the device's first/old enrolment).
   const SANDBOX_BUNDLE = {
     instance_id: 'sandbox-inst-0000',
     TOKENSCOPE_BEARER_ENDPOINT:
@@ -191,7 +128,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
     TOKENSCOPE_OAUTH_TOKEN_ENDPOINT: 'https://ep-tokenscope-sandbox-aue.example.com/oauth/token',
     OTEL_RESOURCE_ATTRIBUTES: 'tokenscope.instance_id=sandbox-inst-0000,tool=copilot-cli',
   }
-  // A DEV bundle — a DIFFERENT deployment (bearer host differs from SANDBOX_BUNDLE).
   const DEV_BUNDLE = {
     instance_id: 'dev-inst-0000',
     TOKENSCOPE_BEARER_ENDPOINT: 'https://tokenscope.example.com/api/v1/instances/dev-inst-0000/bearer',
@@ -201,19 +137,15 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
   }
 
   it('writes a CLEAN config on an environment change — stale old-env endpoints/creds are GONE', () => {
-    // First enrol on Sandbox (writes config.json with Sandbox endpoints + a Sandbox cred,
-    // plus an unrelated key the old deployment happened to carry).
     writeTokenscopeConfig(SANDBOX_BUNDLE, 'sandbox_rt', 'sandbox-client', dir)
     const stale = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
     stale.stale_old_env_field = 'should-not-survive'
     writeFileSync(join(dir, 'config.copilot-cli.json'), JSON.stringify(stale, null, 2) + '\n')
 
-    // Re-provision onto Dev (a different deployment).
     const change = writeTokenscopeConfig(DEV_BUNDLE, 'dev_rt', 'dev-client', dir)
     const cfg = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
 
     expect(change.changed).toBe(true)
-    // Endpoints + credential are the NEW (Dev) environment's.
     expect(cfg.bearer_endpoint).toBe(DEV_BUNDLE.TOKENSCOPE_BEARER_ENDPOINT)
     expect(cfg.logs_endpoint).toBe(DEV_BUNDLE.TOKENSCOPE_LOGS_ENDPOINT)
     expect(cfg.oauth_token_endpoint).toBe(DEV_BUNDLE.TOKENSCOPE_OAUTH_TOKEN_ENDPOINT)
@@ -221,8 +153,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
     expect(cfg.oauth_client_id).toBe('dev-client')
     expect(cfg.instance_id).toBe(DEV_BUNDLE.instance_id)
     expect(cfg.otel_resource_attributes).toBe(DEV_BUNDLE.OTEL_RESOURCE_ATTRIBUTES)
-    // NOTHING from the OLD environment survives — not its endpoints, not its cred,
-    // not any extra field it carried.
     expect(cfg.bearer_endpoint).not.toBe(SANDBOX_BUNDLE.TOKENSCOPE_BEARER_ENDPOINT)
     expect(cfg.logs_endpoint).not.toBe(SANDBOX_BUNDLE.TOKENSCOPE_LOGS_ENDPOINT)
     expect(cfg.oauth_refresh_token).not.toBe('sandbox_rt')
@@ -248,24 +178,16 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
     writeTokenscopeConfig(DEV_BUNDLE, 'dev_rt', 'dev-client', dir)
     const cache = JSON.parse(readFileSync(join(dir, 'oauth-access.copilot-cli.json'), 'utf8'))
     expect(cache).toEqual(live)
-    // What actually retires it: no consumer will present it to the Dev endpoint.
     expect(readBoundAccessToken(cache, DEV_BUNDLE.TOKENSCOPE_BEARER_ENDPOINT)).toBeNull()
     expect(readBoundAccessToken(cache, SANDBOX_BUNDLE.TOKENSCOPE_BEARER_ENDPOINT)).toBe('sandbox-access-token')
   })
 
-  /*
-   * A store copied or renamed from the other lane declares tool: 'claude-code',
-   * and the helper refuses it. Re-running setup is the documented repair, so the
-   * v2 envelope has to be REPLACED, not preserved. It was missing from
-   * MANAGED_CONFIG_KEYS, so this branch copied the stale value straight back
-   * over the fresh one and setup could not fix the one thing it exists to fix.
-   */
   it('SAME environment: REPAIRS a wrong-lane v2 envelope rather than preserving it', () => {
     writeFileSync(
       join(dir, 'config.copilot-cli.json'),
       JSON.stringify({
         version: 1,
-        tool: 'claude-code', // copied from the other lane
+        tool: 'claude-code',
         bearer_endpoint: FAKE_BUNDLE.TOKENSCOPE_BEARER_ENDPOINT,
         logs_endpoint: FAKE_BUNDLE.TOKENSCOPE_LOGS_ENDPOINT,
         keep_me: 'operator-set',
@@ -275,24 +197,20 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
     const cfg = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
     expect(cfg.tool).toBe('copilot-cli')
     expect(cfg.version).toBe(2)
-    expect(cfg.keep_me).toBe('operator-set') // genuinely user-set keys still survive
+    expect(cfg.keep_me).toBe('operator-set')
   })
 
   it('SAME environment: refreshes credential/endpoint fields, PRESERVES user-set keys', () => {
-    // Enrol, then a user/tool adds an unrelated key to config.json.
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt1', 'client-abc', dir)
     const cfg0 = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
     cfg0.my_custom_setting = 'keep-me'
     writeFileSync(join(dir, 'config.copilot-cli.json'), JSON.stringify(cfg0, null, 2) + '\n')
 
-    // Same-deployment re-run (same bearer host) with a rotated credential.
     const change = writeTokenscopeConfig(FAKE_BUNDLE, 'rt2', 'client-abc', dir)
     const cfg1 = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
 
     expect(change.changed).toBe(false)
-    // Credential refreshed in place.
     expect(cfg1.oauth_refresh_token).toBe('rt2')
-    // User-set key preserved.
     expect(cfg1.my_custom_setting).toBe('keep-me')
   })
 
@@ -301,7 +219,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
     const live = { access_token: 'live-access-token', expires_at: 9999999999 }
     writeFileSync(join(dir, 'oauth-access.copilot-cli.json'), JSON.stringify(live))
     writeTokenscopeConfig(FAKE_BUNDLE, 'rt2', 'client-abc', dir)
-    // Same-env re-run keeps a perfectly valid cached access token (PLG-2 behaviour).
     expect(JSON.parse(readFileSync(join(dir, 'oauth-access.copilot-cli.json'), 'utf8'))).toEqual(live)
   })
 
@@ -313,7 +230,6 @@ describe.skipIf(POSIX_ONLY)('writeTokenscopeConfig — cross-environment transit
   it('ignores an unparseable existing config (treats as fresh, writes clean valid JSON)', () => {
     writeFileSync(join(dir, 'config.copilot-cli.json'), '{ not valid json')
     const change = writeTokenscopeConfig(FAKE_BUNDLE, 'rt1', 'client-abc', dir)
-    // No prior bearer host to compare → not an env change; the corrupt file is replaced.
     expect(change.changed).toBe(false)
     const cfg = JSON.parse(readFileSync(join(dir, 'config.copilot-cli.json'), 'utf8'))
     expect(cfg.oauth_refresh_token).toBe('rt1')
@@ -355,12 +271,6 @@ describe.skipIf(POSIX_ONLY)('detectEnvChange — bearer-host comparison', () => 
 
 describe.skipIf(POSIX_ONLY)('emitEnvLabel — host classification (mirrors statusline)', () => {
   it('classifies the known product tokens from the bearer host', () => {
-    // `.example.com`, not the real internal host, and deliberately so: the public
-    // mirror's publish step rewrites `tokenscope.example.com` wholesale to
-    // `tokenscope.example.com` (tools/publish/substitutions.txt), which strips the
-    // `-dev` token this function classifies on — rewriting the INPUT while leaving
-    // the expected `'Dev'` alone, so the assertion failed on every public release.
-    // The two lines below were already written this way and always passed.
     expect(emitEnvLabel('https://tokenscope-dev.example.com/bearer')).toBe('Dev')
     expect(emitEnvLabel('https://ep-tokenscope-sandbox-aue.example.com/bearer')).toBe('Sandbox')
     expect(emitEnvLabel('https://tokenscope-production.example.com/bearer')).toBe('Prod')
@@ -422,7 +332,7 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(cleaned).toContain('# mine')
     expect(cleaned).toContain("alias ll='ls -l'")
     expect(statSync(without).mtimeMs).toBe(before)
-    expect(existsSync(join(home, '.zshrc'))).toBe(false) // never creates an rc
+    expect(existsSync(join(home, '.zshrc'))).toBe(false)
     expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'load_only' } })
     expect(statSync(settingsPath).mode & 0o777).toBe(0o600)
   })
@@ -452,15 +362,12 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
 
   it("sets load_only (the agent cannot create or load extensions) unless the user chose a mode, and never overrides 'disabled'", () => {
     const settingsPath = join(home, 'settings.json')
-    // Already enabled, no mode: tightened to load_only.
     writeFileSync(settingsPath, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
     expect(enableExtensionsFeature(settingsPath)).toBe('enabled')
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).extensions).toEqual({ mode: 'load_only' })
-    // A mode the user chose is kept.
     writeFileSync(settingsPath, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'load_and_augment' } }))
     expect(enableExtensionsFeature(settingsPath)).toBe('already')
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).extensions.mode).toBe('load_and_augment')
-    // 'disabled' is the user's choice and capture needs extensions: manual, file untouched.
     const off = JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'disabled' } })
     writeFileSync(settingsPath, off)
     expect(enableExtensionsFeature(settingsPath)).toBe('manual')
@@ -472,7 +379,7 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     writeFileSync(join(home, 'config.json'), JSON.stringify({ extensions: { mode: 'disabled' } }))
     const logs: string[] = []
     expect(enableExtensionsFeature(settingsPath, { log: (m: string) => logs.push(m) })).toBe('manual')
-    expect(existsSync(settingsPath)).toBe(false) // nothing written that config.json would shadow
+    expect(existsSync(settingsPath)).toBe(false)
     expect(logs.join(' ')).toMatch(/config\.json defines/)
     writeFileSync(join(home, 'config.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
     expect(enableExtensionsFeature(settingsPath)).toBe('already')
@@ -485,7 +392,6 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(enableExtensionsFeature(settingsPath, { log: (m: string) => logs.push(m) })).toBe('enabled')
     expect(logs.join(' ')).toMatch(/extension mode: load_and_augment/)
     expect(logs.join(' ')).not.toMatch(/load_only/)
-    // A symlinked file with the flag on and no mode: 'already', and it says the mode is the default.
     const target = join(home, 'linked.json')
     writeFileSync(target, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
     const linked = join(home, 'linked-settings.json')
@@ -532,7 +438,7 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
 
   it('a settings file that cannot be written is the manual path, with the same guidance, never a throw', () => {
     const blocker = join(home, 'not-a-dir')
-    writeFileSync(blocker, 'x') // the settings "directory" is a file, so mkdir fails
+    writeFileSync(blocker, 'x')
     const logs: string[] = []
     expect(enableExtensionsFeature(join(blocker, 'settings.json'), { log: (m: string) => logs.push(m) })).toBe('manual')
     expect(logs.join(' ')).toMatch(/"EXTENSIONS": true/)
@@ -581,7 +487,7 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
 
   it('an rc that cannot be read is reported and skipped; the other rc files are still cleaned', () => {
     const broken = join(home, '.profile')
-    mkdirSync(broken) // EISDIR on read
+    mkdirSync(broken)
     const rc = join(home, '.bashrc')
     writeFileSync(rc, legacyRc)
     const logs: string[] = []
@@ -624,7 +530,6 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(legacyProjectDirs('/cwd/repo', join(ch, 'settings.json'))).toEqual(['/cwd/repo', '/a/repo', '/b/repo'])
     expect(readFileSync(join(ch, 'config.json'), 'utf8')).toBe(cfg)
     expect(legacyProjectDirs('/cwd/repo', join(home, 'none', 'settings.json'))).toEqual(['/cwd/repo'])
-    // Read the way every other reader reads Copilot's files: comments and trailing commas tolerated.
     writeFileSync(join(ch, 'config.json'), '// mine\n{ "trustedFolders": ["/a/repo",], }\n')
     expect(legacyProjectDirs('/cwd/repo', join(ch, 'settings.json'))).toEqual(['/cwd/repo', '/a/repo'])
   })
@@ -650,7 +555,7 @@ describe.skipIf(POSIX_ONLY)('--remove (uninstall) cleans rc files the same way m
       const block = `# mine\n# >>> TokenScope >>>\nexport COPILOT_OTEL_FILE_EXPORTER_PATH="x"\n# <<< TokenScope <<<\n`
       writeFileSync(join(home, '.bashrc'), block)
       chmodSync(join(home, '.bashrc'), 0o600)
-      writeFileSync(join(home, '.zshrc'), block) // written under another shell
+      writeFileSync(join(home, '.zshrc'), block)
       writeFileSync(join(home, 'dotfiles-profile'), block)
       symlinkSync(join(home, 'dotfiles-profile'), join(home, '.profile'))
       const r = spawnSync(process.execPath, [join(__dirname, '../../../plugin/scripts/copilot-redeem.mjs'), '--remove'], {
@@ -697,17 +602,6 @@ describe.skipIf(POSIX_ONLY)('detectShellRcTargets — cleanup reaches every rc a
   })
 })
 
-// ── the credential store's ANCHOR (audit round 2, finding 2) ────────────────
-//
-// config.json holds oauth_refresh_token, so the directory it lands in is a
-// TRUST SINK. os.homedir() consults $HOME first, so a model- or repo-set HOME
-// redirected the durable credential into a directory somebody else chose. The
-// anchor is the passwd home (realHome()), which an env var cannot move.
-//
-// The assertion is on the ANCHOR rather than on a real write, deliberately: a
-// test that let the no-override path run would write into the developer's own
-// ~/.tokenscope. TOKENSCOPE_DIR is the value writeTokenscopeConfig defaults to,
-// so pinning it pins the write.
 describe.skipIf(POSIX_ONLY)('the durable credential store does not follow a moved $HOME', () => {
   const HOME_KEYS = ['HOME', 'USERPROFILE'] as const
 
@@ -715,14 +609,9 @@ describe.skipIf(POSIX_ONLY)('the durable credential store does not follow a move
     const saved = Object.fromEntries(HOME_KEYS.map((k) => [k, process.env[k]]))
     const moved = mkdtempSync(join(tmpdir(), 'ts-moved-home-'))
     try {
-      // Set HOME *before* the import: TOKENSCOPE_DIR is resolved at module load.
       for (const k of HOME_KEYS) process.env[k] = moved
       vi.resetModules()
-      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-      // @ts-ignore — mjs import resolved by Vitest
       const mod = await import('../../../plugin/scripts/copilot-redeem.mjs')
-      // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-      // @ts-ignore — mjs import resolved by Vitest
       const { realHome } = await import('../../../plugin/scripts/real-home.mjs')
 
       expect(mod.TOKENSCOPE_DIR).toBe(join(realHome(), '.tokenscope'))
@@ -730,8 +619,6 @@ describe.skipIf(POSIX_ONLY)('the durable credential store does not follow a move
       expect(mod.TOKENSCOPE_DIR.startsWith(moved)).toBe(false)
     } finally {
       for (const k of HOME_KEYS) {
-        // Reflect.deleteProperty, not `delete` (lint: no-dynamic-delete); and never
-        // assign undefined — process.env stringifies it to the literal "undefined".
         if (saved[k] === undefined) Reflect.deleteProperty(process.env, k)
         else process.env[k] = saved[k] as string
       }
@@ -741,9 +628,6 @@ describe.skipIf(POSIX_ONLY)('the durable credential store does not follow a move
   })
 
   it('the shell-rc targets DO still follow $HOME (the shell resolves them that way)', () => {
-    // The other direction, so the anchor change is not over-applied: an rc file
-    // is executed by the user's SHELL, which finds it through $HOME. Only the
-    // credential moved to the passwd home.
     writeFileSync(join(dir, '.bashrc'), '# x\n')
     writeFileSync(join(dir, '.profile'), '# x\n')
     expect(detectShellRcTargets(undefined, dir)).toEqual([join(dir, '.bashrc'), join(dir, '.profile')])

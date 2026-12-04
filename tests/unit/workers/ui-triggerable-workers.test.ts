@@ -1,15 +1,3 @@
-/*
- * UI_TRIGGERABLE_WORKERS safelist + extractRowsAffected.
- *
- * The admin "Run now" button (admin/workers/[name]/run) is gated by this
- * safelist. Two invariants matter and are cheap to pin:
- *   1. Every safelisted name is a REAL registered worker — a typo/drift would
- *      make a button 404 (endpoint) or, worse, 500 in dispatch if the guard
- *      regressed. getWorker(name) must resolve for each.
- *   2. The set stays NARROWER than the full registry (destructive/heavy workers
- *      like soft-purge/session-gc must never be one-click) and MUST NOT contain
- *      known-dangerous names.
- */
 import { describe, it, expect } from 'vitest'
 import { getWorker, listWorkerNames, UI_TRIGGERABLE_WORKERS } from '../../../server/workers/registry'
 import { UI_MONEY_WORKER_NAMES } from '../../../shared/workers/ui-triggerable'
@@ -31,6 +19,7 @@ describe('UI_TRIGGERABLE_WORKERS', () => {
   it('never exposes destructive / money-settling workers as one-click', () => {
     for (const banned of [
       'soft-purge',
+      'archive-provider-lane',
       'session-gc',
       'pending-placement-gc',
       'reconciliation-backfill',
@@ -51,9 +40,8 @@ describe('UI_MONEY_WORKER_NAMES (double-confirm set)', () => {
   })
 
   it('classifies by what each WRITES: ledger-writers in, inbox-only reconciliation out', () => {
-    expect(UI_MONEY_WORKER_NAMES.has('reconciliation-sync')).toBe(true) // engine → reconciliation_record
-    expect(UI_MONEY_WORKER_NAMES.has('usage-reconciliation')).toBe(true) // upserts unaccounted usage
-    // 'reconciliation' only emits info inbox items (no ledger write) — must NOT confirm-gate it.
+    expect(UI_MONEY_WORKER_NAMES.has('reconciliation-sync')).toBe(true)
+    expect(UI_MONEY_WORKER_NAMES.has('usage-reconciliation')).toBe(true)
     expect(UI_MONEY_WORKER_NAMES.has('reconciliation')).toBe(false)
   })
 })
@@ -69,6 +57,6 @@ describe('extractRowsAffected', () => {
     expect(extractRowsAffected({ sessionsProcessed: 50 })).toBeNull()
     expect(extractRowsAffected(null)).toBeNull()
     expect(extractRowsAffected('nope')).toBeNull()
-    expect(extractRowsAffected({ upserts: 5 })).toBeNull() // not a recognised key
+    expect(extractRowsAffected({ upserts: 5 })).toBeNull()
   })
 })

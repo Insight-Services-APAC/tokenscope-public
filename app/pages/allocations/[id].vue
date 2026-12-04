@@ -1,26 +1,18 @@
 <script setup lang="ts">
-/*
- * Allocation editor (design-notes §Screen 4 / mvp-final-epic.md §Epic 12).
- *
- * Two-column layout: left form (mode toggle → budget+effective →
- * assigned devs → top-ups) + right context (consumption / project
- * metadata / audit trail).
- *
- * Row-vs-collection semantics: this page operates on ONE allocation
- * row (the focused baseline). Top-ups APPEND new rows via POST
- * /topups; they do NOT edit the focused baseline. The
- * ConsumptionCard sums all rows for the project (baseline + top-ups)
- * to render aggregate consumption.
- */
 import { computed, ref, watch } from 'vue'
 import AllocatorModeToggle, { type AllocatorMode } from '../../components/allocator/AllocatorModeToggle.vue'
 import DevChipPicker, { type AssignedDev } from '../../components/allocator/DevChipPicker.vue'
 import TopupLog, { type TopupRow } from '../../components/allocator/TopupLog.vue'
+import { capsOverPoolWarning } from '#shared/override-warnings'
+import { warningFromError } from '../../utils/warning-from-error'
 import ConsumptionCard from '../../components/allocator/ConsumptionCard.vue'
 import type { Crumb } from '../../components/ui/Breadcrumb.vue'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { fmtInstant } from '../../composables/useFormat'
 import { projectState, regionWords } from '../../components/allocator/project-state'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 interface FocusedAlloc {
   id: string
@@ -28,8 +20,6 @@ interface FocusedAlloc {
   scope_id: string
   budget_usd: string
   effective: string
-  // Normalised ISO-8601 bounds (FE-1) — null for unbounded range ends. The
-  // raw `effective` tstzrange text stays for display-agnostic consumers.
   effective_from?: string | null
   effective_to?: string | null
   allocation_kind: string
@@ -61,6 +51,8 @@ interface AllocDetail {
   devs: AssignedDev[]
   topups: TopupRow[]
   per_dev_caps: PerDevCap[]
+  pool_total_usd: number | null
+  topup_warn_usd: number
   audit: Array<{
     id: string
     event_type: string
@@ -70,8 +62,6 @@ interface AllocDetail {
   }>
 }
 
-// Map between the AllocatorMode hyphen vocabulary (UI) and the
-// underscore server values.
 function serverToUiMode(m: 'shared_pool' | 'per_dev_fixed'): AllocatorMode {
   return m === 'per_dev_fixed' ? 'per-dev-fixed' : 'shared-pool'
 }
@@ -81,8 +71,6 @@ function uiToServerMode(m: AllocatorMode): 'shared_pool' | 'per_dev_fixed' {
 
 const route = useRoute()
 const id = computed(() => String(route.params.id))
-// Interpolated into request URLs below, and Vue Router has already decoded it:
-// a crafted `..%2F` link must not re-route a PATCH to another resource.
 if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.value)) {
   throw createError({ statusCode: 404, statusMessage: 'Allocation not found', fatal: true })
 }
@@ -92,13 +80,6 @@ const { data, refresh, pending, error } = await useFetch<AllocDetail>(
   { default: () => null as unknown as AllocDetail },
 )
 
-/*
- * Not found, refused and failed are three answers (#548), the list page's
- * pattern (allocations/index.vue). The route answers 404 for an id outside
- * your scope as well as a missing one (existence parity, [id].get.ts), so
- * "not found" keeps its "or you don't have permission" line. Any other
- * refusal says so with its reason; no answer or a 5xx is a failure with Retry.
- */
 const loadState = computed<'not-found' | 'forbidden' | 'refused' | 'failed' | null>(() => {
   if (!error.value) return null
   const status = (error.value as { statusCode?: number }).statusCode
@@ -108,15 +89,11 @@ const loadState = computed<'not-found' | 'forbidden' | 'refused' | 'failed' | nu
 })
 const refusedDetail = computed(() => apiErrorDetail(error.value, 'none').replace(/\.$/, ''))
 
-// Form state — initialised from the loaded focused row.
 const mode = ref<AllocatorMode>('shared-pool')
 const budgetUsd = ref('')
 const fromIso = ref('')
 const toIso = ref('')
 
-// Server-normalised ISO bound → date-input value (YYYY-MM-DD). Defensive
-// (FE-1): absent/null bound (unbounded range) or an unparseable value leaves
-// the input blank instead of throwing RangeError inside the watcher.
 function isoToDateInput(v: string | null | undefined): string {
   if (!v) return ''
   const d = new Date(v)
@@ -137,9 +114,6 @@ watch(
 )
 
 const consumptionTotalUsd = computed(() => {
-  // baseline + top-ups + bursts that overlap the focused row's
-  // effective range. For Epic 12 we sum the focused row + siblings
-  // and trust the editor user has the right window.
   if (!data.value?.focused) return 0
   let total = Number(data.value.focused.budget_usd)
   for (const s of data.value.siblings) {
@@ -148,14 +122,7 @@ const consumptionTotalUsd = computed(() => {
   return total
 })
 
-// Pull project-scoped consumption (works for managers viewing
-// projects they aren't personally assigned to). Lazy-loaded only when
-// the focused row has a project_id.
 const projectIdForConsumption = computed(() => data.value?.focused?.project_id ?? null)
-// ONE LANE: this endpoint now returns the SAME figure the project page shows
-// (server/usage/complete-spend.ts). It used to be its own SUM over the raw
-// ledger, so "Manage budget →" walked a PM from one number to a different one
-// at the exact moment they decided whether to extend.
 const {
   data: consumption,
   execute: loadConsumption,
@@ -174,24 +141,11 @@ const {
     immediate: !!projectIdForConsumption.value,
   },
 )
-/*
- * With no project id at setup (the allocation read failed, #548) this request is
- * created idle, and Nuxt does not start an idle request when its URL changes.
- * When a Retry brings the id, start it: otherwise the editor would open on the
- * $0.00 default and an overspent project would read as green.
- */
 watch(projectIdForConsumption, (id, before) => {
   if (id && !before) void loadConsumption()
 })
-/*
- * The spend figure has its own answers (#548): until it loads, and when it
- * fails, the card must not show the $0.00 default, which reads as "nothing
- * used" and turns an overspent project green.
- */
 const consumptionState = computed<'loading' | 'refused' | 'failed' | 'ready'>(() => {
   if (!projectIdForConsumption.value) return 'ready'
-  // Pending first: Nuxt keeps the previous error while a Try again runs, and the
-  // reader should see the retry happening, not the old failure.
   if (consumptionPending.value) return 'loading'
   if (consumptionError.value) return isConfirmedRejection(consumptionError.value) ? 'refused' : 'failed'
   return 'ready'
@@ -204,11 +158,6 @@ const consumptionReconciledUsd = computed(() =>
 
 const crumbs = computed<Crumb[]>(() => {
   const focused = data.value?.focused
-  /*
-   * #632: the project page is the place every reader of this editor can open
-   * (a project manager who is neither a manager nor a report viewer cannot
-   * open /allocations or Reporting), so the trail runs through it.
-   */
   const list: Crumb[] = [{ label: 'My projects', to: '/projects' }]
   const name = focused?.project_display_name ?? focused?.project_code
   if (name) {
@@ -243,7 +192,6 @@ async function save() {
       method: 'PATCH',
       body: {
         budget_usd: budgetUsd.value,
-        // Pad the date to a full timestamp tstzrange — UTC midnight.
         effective: `[${fromIso.value}T00:00:00Z,${toIso.value}T00:00:00Z)`,
       },
     })
@@ -259,20 +207,16 @@ async function save() {
   }
 }
 
-/*
- * Top-up submit (FE-6): the parent owns the POST outcome. TopupLog keeps the
- * user's input until `submitting` flips back to false with no `submitError` —
- * a rejected POST (overlap 409, 403) no longer silently discards the
- * amount/dates/reason.
- */
 const topupSubmitting = ref(false)
 const topupError = ref<string | null>(null)
+const topupServerWarning = ref<string | null>(null)
 
 async function addTopup(payload: {
   budget_usd: string
   effective_from: string
   effective_to: string
   reason: string
+  acknowledged_warning?: string
 }) {
   topupSubmitting.value = true
   topupError.value = null
@@ -283,24 +227,24 @@ async function addTopup(payload: {
         budget_usd: payload.budget_usd,
         effective: `[${payload.effective_from}T00:00:00Z,${payload.effective_to}T00:00:00Z)`,
         reason: payload.reason || undefined,
+        acknowledged_warning: payload.acknowledged_warning,
       },
     })
+    topupServerWarning.value = null
     await refresh()
   } catch (err) {
-    topupError.value = apiErrorDetail(err, 'Top-up failed.')
+    const changed = warningFromError(err)
+    if (changed) {
+      topupServerWarning.value = changed
+      topupError.value = 'The warning changed. Read it above, then add again to go ahead.'
+    } else {
+      topupError.value = apiErrorDetail(err, 'Top-up failed.')
+    }
   } finally {
     topupSubmitting.value = false
   }
 }
 
-/* ── Member management ────────────────────────────────────────────── */
-
-/*
- * Existing teammates, from the scoped picker any signed-in user may call (spec
- * A13), so a developer-role PM can add members here too. Cross-region is fine:
- * project membership may span regions. Adding someone not yet in TokenScope is
- * an admin's directory pick (A2).
- */
 interface TeammateResult {
   id: string
   email: string
@@ -311,8 +255,6 @@ const addSearch = ref('')
 const addResults = ref<TeammateResult[]>([])
 const addError = ref<string | null>(null)
 
-// FE-7: ~250 ms debounce + sequence-token stale guard — out-of-order
-// responses for an earlier term can no longer overwrite the current results.
 const teammateSearch = useDebouncedSearch<TeammateResult[]>({
   search: async (term) => {
     const res = await $fetch<{ teammates: TeammateResult[] }>('/api/v1/pickers/teammates', {
@@ -331,7 +273,6 @@ const teammateSearch = useDebouncedSearch<TeammateResult[]>({
 function onAddSearch() {
   addError.value = null
   const term = addSearch.value.trim()
-  // GET /pickers/teammates refuses q shorter than 2 characters.
   if (term.length < 2) {
     teammateSearch.cancel()
     addResults.value = []
@@ -372,10 +313,6 @@ async function removeMember(teammateId: string) {
   }
 }
 
-/* ── Per-developer split ──────────────────────────────────────────── */
-
-// teammate_id → cap input string. Re-seeded from per_dev_caps whenever
-// the loaded data changes (matches the budget-input init pattern).
 const capInputs = ref<Record<string, string>>({})
 
 watch(
@@ -401,6 +338,17 @@ function splitEvenly() {
   capInputs.value = next
 }
 
+const capsWarning = computed(() => {
+  const pool = data.value?.pool_total_usd
+  if (pool == null || mode.value !== 'per-dev-fixed') return null
+  const sum = (data.value?.devs ?? []).reduce((acc, d) => acc + Math.round(Number(capInputs.value[d.teammate_id] || 0) * 100), 0)
+  return capsOverPoolWarning(sum / 100, pool)
+})
+
+const staleCapsWarning = ref<string | null>(null)
+const shownCapsWarning = computed(() => staleCapsWarning.value ?? capsWarning.value)
+watch(capInputs, () => (staleCapsWarning.value = null), { deep: true })
+
 const splitSaved = ref(false)
 const splitError = ref<string | null>(null)
 const splitting = ref(false)
@@ -414,6 +362,7 @@ async function saveSplit() {
       serverMode === 'per_dev_fixed'
         ? {
             mode: 'per_dev_fixed' as const,
+            acknowledged_warning: shownCapsWarning.value ?? undefined,
             caps: (data.value?.devs ?? []).map((d) => ({
               teammate_id: d.teammate_id,
               budget_usd: Number(capInputs.value[d.teammate_id] || 0).toFixed(2),
@@ -425,21 +374,24 @@ async function saveSplit() {
       body,
     })
     await refresh()
+    staleCapsWarning.value = null
     splitSaved.value = true
     setTimeout(() => {
       splitSaved.value = false
     }, 2200)
   } catch (err) {
-    splitError.value = apiErrorDetail(err, 'Split save failed.')
+    const changed = warningFromError(err)
+    if (changed) {
+      staleCapsWarning.value = changed
+      splitError.value = 'The warning changed. Read it above, then save again to go ahead.'
+    } else {
+      splitError.value = apiErrorDetail(err, 'Split save failed.')
+    }
   } finally {
     splitting.value = false
   }
 }
 
-/*
- * #632: every event reads as words. Unknown keys fall back to sentence case
- * ("project-updated" -> "Project updated"), never the raw key.
- */
 function humaniseEventType(eventType: string): string {
   switch (eventType) {
     case 'allocation-created':
@@ -512,7 +464,6 @@ function humaniseEventType(eventType: string): string {
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-6">
-      <!-- LEFT: form column -->
       <div class="space-y-5">
         <UiCard>
           <div class="text-sm font-bold text-carbon mb-3">Allocation mode</div>
@@ -624,6 +575,7 @@ function humaniseEventType(eventType: string): string {
           >
             {{ splitError }}
           </div>
+          <UiWarning v-if="shownCapsWarning" class="mb-3" data-testid="caps-warning">{{ shownCapsWarning }}</UiWarning>
           <div v-if="data.devs.length === 0" class="text-xs text-carbon-3 italic">
             No developers assigned yet. Add some above to set per-developer caps.
           </div>
@@ -693,22 +645,19 @@ function humaniseEventType(eventType: string): string {
         </UiCard>
 
         <UiCard>
-          <!--
-            initially-expanded comes from ?focus=topup, set when an
-            over-budget inbox alert deep-links here. The TopupLog
-            handles scroll-into-view + amount-input focus on mount.
-          -->
           <TopupLog
             :topups="data.topups"
             :initially-expanded="route.query.focus === 'topup'"
             :submitting="topupSubmitting"
             :submit-error="topupError"
+            :warn-above-usd="data.topup_warn_usd"
+            :server-warning="topupServerWarning"
+            @edit="topupServerWarning = null"
             @add="addTopup"
           />
         </UiCard>
       </div>
 
-      <!-- RIGHT: context column (sticky) -->
       <div class="space-y-5 lg:sticky lg:top-6 self-start">
         <UiCard v-if="consumptionState === 'failed'" data-testid="consumption-failed" role="alert">
           <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3">
@@ -782,7 +731,7 @@ function humaniseEventType(eventType: string): string {
           <ul v-else class="space-y-3 text-xs">
             <li v-for="e in data.audit" :key="e.id" class="grid grid-cols-[130px_1fr] gap-3">
               <span class="text-carbon-3" data-testid="audit-when">
-                {{ fmtInstant(e.ts_recorded) }}
+                {{ fmtInstant(e.ts_recorded, viewerZone) }}
               </span>
               <div>
                 <div class="text-carbon font-semibold">{{ humaniseEventType(e.event_type) }}</div>

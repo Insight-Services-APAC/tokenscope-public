@@ -1,24 +1,3 @@
-/*
- * The Postgres connection budget (docs/design/scaling-to-1000-users.md 0.4).
- *
- * Every replica can hold its request pool, its worker pool and its
- * dispatch-lock pool at once (the lock pool is per replica: both dispatch
- * surfaces lock through the one worker-lane client). So for every parameter
- * file that manages max_connections:
- *
- *   maxReplicas × (request pool + worker pool + DISPATCH_LOCK_POOL_MAX) + 15 ≤ postgresMaxConnections
- *
- * 15 is the reserve for superuser slots, migrations, the boot steps and an
- * operator's psql. Each term is read from where it is defined, so changing a
- * pool size or the replica ceiling re-checks the budget.
- *
- * The budget is for ONE revision's replicas. During a rollout the old and new
- * revisions' replicas overlap, and their pools together can exceed it. That is
- * ASSUMED to be absorbed in practice by the pools being lazy — connections are
- * opened on demand, and the dispatch-lock pool closes after 30 s idle — so an
- * overlapping replica rarely holds its full pools at once. It is an assumption,
- * not something this test (or anything else) checks.
- */
 import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -43,7 +22,6 @@ function workerPoolMax(): number {
   return Number(m![1])
 }
 
-/** maxReplicas for an environment name, evaluated from the container-app module's own expression. */
 function maxReplicasFor(env: string): number {
   const m = read('infra/modules/container-app.bicep').match(
     /maxReplicas:\s*environment == '(\w+)' \? (\d+) : (\d+)/,
@@ -57,7 +35,6 @@ function bicepparamValue(src: string, name: string): string | null {
 }
 
 const PARAM_FILES = readdirSync(resolve(ROOT, 'infra/parameters')).filter((f) => f.endsWith('.bicepparam'))
-// dev.bicepparam is internal-only: the Dev cases skip in the public snapshot.
 const HAS_DEV = !PUBLIC_SNAPSHOT
 
 describe('postgres connection budget', () => {
@@ -83,7 +60,7 @@ describe('postgres connection budget', () => {
   it.each(PARAM_FILES)('%s: every replica\'s pools plus the reserve fit under max_connections', (file) => {
     const src = read(`infra/parameters/${file}`)
     const raw = bicepparamValue(src, 'postgresMaxConnections')
-    if (raw === null) return // unmanaged: the server's own value applies
+    if (raw === null) return
     const maxConnections = Number(raw)
     expect(Number.isInteger(maxConnections), `${file}: postgresMaxConnections must be an integer literal`).toBe(true)
     if (maxConnections === 0) return
@@ -96,7 +73,6 @@ describe('postgres connection budget', () => {
   })
 
   it.skipIf(!HAS_DEV)('Dev today: 3 × (10 + 10 + 24) + 15 = 147 ≤ 200', () => {
-    // The numbers the plan states, so a drift in any one is named here too.
     expect([maxReplicasFor('dev'), requestPoolMax(), workerPoolMax(), DISPATCH_LOCK_POOL_MAX]).toEqual([3, 10, 10, 24])
     expect(Number(bicepparamValue(read('infra/parameters/dev.bicepparam'), 'postgresMaxConnections'))).toBe(200)
   })

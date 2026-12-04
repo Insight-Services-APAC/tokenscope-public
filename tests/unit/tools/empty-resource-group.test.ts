@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * tools/publish/validation/empty-resource-group.sh empties a validation
- * resource group. After a VNet deployment failed partway it twice left the
- * VNet, the registry, three private endpoints and their NICs behind, and
- * discarded every delete error, so the log never said why (#507).
- *
- * Runs the real script with `az` and `sleep` stubbed on PATH. The stub keeps
- * the group's resources in a state file and refuses a delete the way Azure
- * does: a VNet while a NIC or private endpoint is left, a NIC while its
- * endpoint is left, the registry while its endpoint is left, and a private
- * endpoint while the VNet is in the Failed state (until it is re-PUT). With
- * STUB_OLD_API set it also refuses any delete not naming that API version, the
- * way westus3 refused the CLI's newest one (NoRegisteredProviderFound).
- * tools/publish is internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -123,7 +108,6 @@ async function run(rows: string[][], env: Record<string, string> = {}) {
   }
 }
 
-// What the two failed VNet runs left, plus a database that goes in tier 2.
 const AFTER_FAILED_VNET = [
   [VNET, 'Failed'],
   [ACR, 'Succeeded'],
@@ -151,8 +135,6 @@ describe.skipIf(PUBLIC_SNAPSHOT)('empty-resource-group.sh', () => {
     expect(r.out).toContain('rg-v is empty')
     expect(r.code).toBe(0)
     expect(await readFile(state, 'utf8')).toBe('')
-    // The Failed VNet is re-applied; the endpoints go before the VNet and
-    // before the registry.
     expect(r.out).toContain('re-applied failed Microsoft.Network/virtualNetworks/vnet-v')
     const order = (await readFile(`${state}.log`, 'utf8')).trim().split('\n')
     expect(order.indexOf(VNET)).toBeGreaterThan(order.indexOf(pe('acr')))
@@ -178,7 +160,6 @@ describe.skipIf(PUBLIC_SNAPSHOT)('empty-resource-group.sh', () => {
   })
 
   it('retries a delete with the newest API version the region lists', async () => {
-    // The newest listed version is a preview; the retry takes the newest stable one.
     const r = await run(AFTER_FAILED_VNET, { STUB_OLD_API: '2026-05-01' })
     expect(r.out).toContain('rg-v is empty')
     expect(r.code).toBe(0)
@@ -199,7 +180,6 @@ describe.skipIf(PUBLIC_SNAPSHOT)('empty-resource-group.sh', () => {
   })
 
   it('never says empty when it cannot list the group, and fails', async () => {
-    // The first list (pass 1) answers; the second (pass 2) fails.
     const r = await run([[ACR, 'Succeeded']], { STUB_STUCK: ACR, STUB_LIST_FAILS_FROM: '2' })
     expect(r.code).toBe(1)
     expect(r.out).not.toContain('rg-v is empty')
@@ -238,7 +218,6 @@ describe.skipIf(PUBLIC_SNAPSHOT)('empty-resource-group.sh', () => {
   })
 
   it('with a time budget, passes on past 10 until the group is empty', async () => {
-    // pe-kv cannot go until the 12th list: more than the 10-pass limit.
     const r = await run([[pe('kv'), 'Succeeded']], { STUB_STUCK_UNTIL: '12', STUB_STUCK: pe('kv'), EMPTY_RG_BUDGET_MIN: '60' })
     expect(r.out).toContain('Pass 11: 1 resources')
     expect(r.out).toContain('rg-v is empty')

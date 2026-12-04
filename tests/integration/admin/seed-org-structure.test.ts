@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * drizzle/seed-org-structure.ts builds a region's units only while the region has none besides
- * its `default` unit and its holding node. A region that has been set up is never touched again:
- * a re-run renames nothing, un-retires nothing (the `default` unit included) and, after a code
- * change, duplicates nothing (docs/design/org-setup/01-second-run-fixes.md, item 3).
- *
- * Runs the real script the way the entrypoint does, as a child process.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -36,17 +28,14 @@ async function units(region: string) {
 
 beforeAll(async () => {
   t = await startTestDb()
-  // A region made before the seed ran, holding only its default unit and Unplaced node: still fresh.
   const [r] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('global-it', 'Global IT') RETURNING id::text AS id`
   await t.client`INSERT INTO org_unit (region_id, path, code, display_name, unit_type, is_cost_owning_unit)
     VALUES (${r!.id}::uuid, 'global_it', 'default', 'Global IT (default)', 'bu', true)`
   await makePlacementStore(t.db).unplacedOrgUnitIdForRegion(r!.id)
-  // Set up by hand before this change: a parentless, non-cost-owning team beside its default.
   const [apac] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('apac', 'APAC') RETURNING id::text AS id`
   await t.client`INSERT INTO org_unit (region_id, path, code, display_name, unit_type, is_cost_owning_unit)
     VALUES (${apac!.id}::uuid, 'apac', 'default', 'APAC (default)', 'bu', true),
            (${apac!.id}::uuid, 'legacy', 'legacy', 'Legacy team', 'team', false)`
-  // A region whose default unit an Admin retired: never seeded under, never un-retired.
   const [emea] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('emea', 'EMEA') RETURNING id::text AS id`
   await t.client`INSERT INTO org_unit (region_id, path, code, display_name, unit_type, is_cost_owning_unit, retired_at)
     VALUES (${emea!.id}::uuid, 'emea', 'default', 'EMEA (default)', 'bu', true, now())`

@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * My projects → "New project" (admins and Project Managers) or "Request a
- * project" (everyone else), and the caller's own requests with their status.
- * A pending request can be withdrawn here.
- */
 import { computed, ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import UiBadge from '../ui/Badge.vue'
@@ -88,8 +83,6 @@ const fmtUsd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFra
         >
           <div class="min-w-0 flex-1">
             <div class="text-sm text-carbon font-medium truncate">{{ r.display_name }}</div>
-            <!-- What was ASKED for. An admin may change any of it on approval,
-                 so the created project is named separately below. -->
             <div class="text-[11px] text-carbon-3" :data-testid="`my-project-request-asked-${r.id}`">
               Requested: {{ r.unit_name }} ({{ r.region_code }}), budget {{ fmtUsd(r.budget_usd) }}
               <template v-if="r.decision_note"> · “{{ r.decision_note }}”</template>

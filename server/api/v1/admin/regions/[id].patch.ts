@@ -1,15 +1,4 @@
-/*
- * PATCH /api/v1/admin/regions/:id — rename a region (admin-region-lifecycle).
- *
- * platform-admin ONLY (same rationale as POST /regions: a region is a
- * cross-region object). platform-admin and region admins 403.
- *
- * display_name is the ONLY editable field — `code` is IMMUTABLE. Region-scoped
- * queries hardcode region codes (e.g. 'apac'); changing a
- * region's code would silently break every region-scoped query that keys
- * on the code rather than the id. So we never accept a code change here.
- */
-import { defineEventHandler, createError, getRouterParam, getRequestIP, getHeader } from 'h3'
+import { createError, getRouterParam, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -17,12 +6,14 @@ import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
 const Body = z.object({
   display_name: z.string().min(1).max(120),
 })
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
 
@@ -42,7 +33,7 @@ export default defineEventHandler(async (event) => {
   const regionId = parsedId.data
 
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

@@ -1,12 +1,11 @@
 <script setup lang="ts">
-/*
- * Admin → Project requests: the work queue (spec §3, A10). Pending requests
- * are listed here whatever happened to the inbox notification. A region admin
- * sees their region's requests; a platform admin sees every region's.
- */
+import { blankIfEmpty } from '#shared/admin/names'
 import { computed, ref, watch } from 'vue'
 import { BU_LABEL } from '#shared/reports/vocabulary'
 import { fmtInstant } from '../../../composables/useFormat'
+import { useViewerZone } from '../../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -45,8 +44,6 @@ function prevPage() {
 function nextPage() {
   if (data.value?.has_more) offset.value = data.value.offset + PAGE_SIZE
 }
-// Deciding requests shrinks the queue, so a later page can come back empty
-// while earlier ones still hold requests: step back to the last page that has any.
 watch(data, (d) => {
   if (d && !d.requests.length && d.offset > 0) offset.value = d.total > 0 ? Math.floor((d.total - 1) / PAGE_SIZE) * PAGE_SIZE : 0
 })
@@ -67,6 +64,8 @@ const fmtUsd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFra
       title="Project requests"
       sub="Requests for new projects. Open one to edit the details, set the project code, and approve or reject it."
     />
+
+    <AlertsAlertList menu="admin-project-requests" />
 
     <div class="flex gap-2 mb-4">
       <UiButton :kind="status === 'pending' ? 'primary' : 'secondary'" size="sm" data-testid="project-requests-tab-pending" @click="status = 'pending'">
@@ -115,8 +114,8 @@ const fmtUsd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFra
             </td>
             <td class="py-2.5 pr-4 text-carbon-2">{{ r.requester_name ?? r.requester_email }}</td>
             <td class="py-2.5 pr-4 text-carbon-2">{{ r.unit_name }} ({{ r.region_code }})</td>
-            <td class="py-2.5 pr-4 text-right font-mono">{{ fmtUsd(r.budget_usd) }}</td>
-            <td class="py-2.5 pr-4 text-carbon-2">{{ fmtInstant(r.created_at) }}</td>
+            <td class="py-2.5 pr-4 text-right font-mono">{{ blankIfEmpty(fmtUsd(r.budget_usd)) }}</td>
+            <td class="py-2.5 pr-4 text-carbon-2">{{ blankIfEmpty(fmtInstant(r.created_at, viewerZone)) }}</td>
             <td class="py-2.5">
               <UiBadge :kind="r.status === 'pending' ? 'rag-amber' : r.status === 'approved' ? 'rag-green' : 'neutral'">
                 {{ STATUS_LABEL[r.status] }}

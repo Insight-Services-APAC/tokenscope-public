@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * The rollup path's UTC-midnight window assertion (usage-rollup-lane.md
- * R5b.2). The `ts_event` half-open window and the rollup's `day` range are
- * equivalent ONLY for exact-midnight bounds — a mid-day bound would silently
- * drop or admit part of a day — so `projectAxisRows` must THROW on a
- * non-midnight bound BEFORE touching the database (a programmer error, never
- * an undercount), and the view path must be unaffected.
- */
 import { describe, it, expect } from 'vitest'
 import { sql, type SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
@@ -15,18 +7,14 @@ import {
   completeProjectAxisPopulation,
 } from '../../../server/usage/complete-spend'
 
-/** A db whose only job is to prove the assertion fired FIRST. */
 const unreachableDb = {
   execute: async () => {
     throw new Error('the db was reached — the midnight assertion did not fire first')
   },
 } as never
 
-/** A db that answers every query with zero rows (the no-throw paths). */
 const emptyDb = { execute: async () => [] } as never
 
-/** A db that records every query so its bound params can be inspected
- *  (the vendor.test.ts PgDialect render pattern — no DB needed). */
 const capturingDb = (): { db: never; queries: SQL[] } => {
   const queries: SQL[] = []
   return {
@@ -87,10 +75,6 @@ describe("projectAxisRows source: 'rollup' — the UTC-midnight assertion", () =
   })
 
   it('an OFFSET-formatted UTC midnight passes AND binds the PARSED UTC day, never the raw digits', async () => {
-    // Both bounds are exact UTC midnights written with a non-Z offset, so
-    // their raw first-ten characters name the WRONG day: the assertion
-    // validates the parsed instant, and the day bound must come from the same
-    // parsed instant or the window silently shifts a full day (R5b.2).
     const { db, queries } = capturingDb()
     await expect(
       completeProjectAxisSpend(

@@ -1,25 +1,3 @@
-/*
- * OAuth Token Endpoint — RFC 6749 §4.1.3 (authorization_code) + §6 (refresh).
- *
- * Client-authenticated (client_secret_post). No user session. Returns the
- * RFC 6749 OAuth JSON shape { error, error_description } on every error path —
- * the MCP SDK's OAuth parser requires a string `error` (Nitro's default error
- * handler returns { error: true } which breaks it), so this handler returns
- * its own JSON rather than throwing createError.
- *
- * No assertSameOrigin — programmatic (CLI) endpoint, not a browser-cookie path.
- *
- * NO RLS LANE, by design ruling (docs/design/rls-enforcement.md §5; tracked as
- * an explicit residue in scripts/check-handler-rls-context.mjs). The teammate is
- * resolved BY the very `oauth_auth_code` / `oauth_token` lookup RLS would gate —
- * there is no identity to set before the query that discovers the identity. §5's
- * decision is that `oauth_token` is in server/db/rls-bootstrap.ts::RLS_BOOTSTRAP_TABLES and is explicitly DISABLEd before the
- * app connects as a non-owner. NOT "omitted from the FORCE set" — that protects
- * nothing, because a non-owner is filtered by ENABLE alone whatever any FORCE
- * phase says. (`oauth_client` / `oauth_auth_code` carry no RLS at all, so they
- * need nothing.) Access here is already gated by possession of a secret, and this
- * is the bootstrap path every other lane depends on.
- */
 import {
   defineEventHandler,
   readValidatedBody,
@@ -47,6 +25,7 @@ function err(event: H3Event, status: number, code: string, detail: string) {
   return { error: code, error_description: detail }
 }
 
+// why(rls): no request lane: the token or code lookup is what discovers the teammate, so oauth_token is an RLS bootstrap table.
 export default defineEventHandler(async (event) => {
   setResponseHeaders(event, {
     'Content-Type': 'application/json',
@@ -63,20 +42,15 @@ export default defineEventHandler(async (event) => {
 
   const db = getDb()
 
-  // The internal emit client (ADR-0005) is PUBLIC: it has no recoverable secret,
-  // so client_secret_post can never succeed for it. For the refresh_token grant
-  // ONLY, we authenticate it by client_id alone (auth strength rides on the
-  // refresh token + the E2 revocation cascade). It is never accepted for
-  // authorization_code, and confidential clients still require a valid secret.
   const internalEmitClient = await getClient(db, body.client_id)
   const isEmitClient = internalEmitClient?.internal === true
 
+  // why(security): the public emit client is accepted by client_id alone for the refresh grant only; never for authorization_code.
   if (isEmitClient) {
     if (body.grant_type !== 'refresh_token') {
       return err(event, 400, 'unauthorized_client', 'The emit client only supports the refresh_token grant')
     }
   } else {
-    // Client authentication (client_secret_post).
     if (!body.client_secret) {
       return err(event, 401, 'invalid_client', 'client_secret is required')
     }
@@ -120,20 +94,13 @@ async function handleAuthorizationCode(
     return err(event, 400, 'invalid_request', 'code_verifier is required (PKCE)')
   }
 
-  // ONE transaction for consume → validate → issue → audit (AUTH-4): a transient
-  // failure in issueTokens / recordAuditEvent THROWS out of the callback, rolling
-  // the consume back so the code stays exchangeable on retry (no permanently
-  // burned code, no orphaned token pair the client never received). Validation
-  // failures RETURN an error body instead — the callback completes, the consume
-  // COMMITS, and the code stays burned (replay/brute-force safety unchanged).
   return await db.transaction(async (tx) => {
-    // Consume the code (single-use, atomic). A consumed/expired/unknown code → null.
     const authCode = await consumeAuthCode(tx as never, body.code!)
     if (!authCode) {
       return err(event, 400, 'invalid_grant', 'Authorization code is invalid, expired, or already used')
     }
 
-    // Code must have been issued to THIS client (prevents cross-client theft).
+    // why(security): a code is only exchangeable by the client it was issued to, which blocks cross-client code theft.
     if (authCode.clientId !== body.client_id) {
       consola.warn('[oauth:token] auth code client mismatch', {
         expected: authCode.clientId,
@@ -142,7 +109,6 @@ async function handleAuthorizationCode(
       return err(event, 400, 'invalid_grant', 'Authorization code was not issued to this client')
     }
 
-    // redirect_uri must match the one bound at authorization (RFC 6749 §4.1.3).
     if (!body.redirect_uri || body.redirect_uri !== authCode.redirectUri) {
       return err(
         event,
@@ -152,7 +118,6 @@ async function handleAuthorizationCode(
       )
     }
 
-    // PKCE.
     if (!validatePkce(body.code_verifier!, authCode.codeChallenge, authCode.codeChallengeMethod)) {
       consola.warn('[oauth:token] PKCE validation failed', {
         clientId: body.client_id,

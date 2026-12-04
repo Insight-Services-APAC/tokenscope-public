@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * §A slice 2 — tagging a per-day "unaccounted usage" record + the needs-tagging list
- * union. Mirrors the session-assign contract: ownership + membership gate, then set the
- * project/activity tag. docs/design/provider-billing-attribution-model.md §A.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -53,7 +48,6 @@ beforeAll(async () => {
   const [tm] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-ua', email: 'ua@x.test', regionId, orgUnitId }).returning(); teammateId = tm!.id
   const [p] = await t.db.insert(schema.project).values({ code: 'UA-P', codeHash: 'h-ua-p', displayName: 'UA P', type: 'billable', regionId, costOwningUnitId: orgUnitId }).returning(); projectId = p!.id
   const [fp] = await t.db.insert(schema.project).values({ code: 'UA-F', codeHash: 'h-ua-f', displayName: 'UA F', type: 'billable', regionId, costOwningUnitId: orgUnitId }).returning(); foreignProjectId = fp!.id
-  // The dev is a member of projectId only (not foreignProjectId).
   await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective) VALUES (${projectId}::uuid, ${teammateId}::uuid, tstzrange(now() - interval '1 day', NULL))`
 }, 180_000)
 

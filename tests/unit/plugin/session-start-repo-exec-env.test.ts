@@ -1,34 +1,4 @@
 // @vitest-environment node
-/*
- * SessionStart hook — a hostile repository must not choose WHICH CODE RUNS in
- * anything the hook spawns (audit round 2, follow-up to the state-dir fix).
- *
- * `node`, not the suite-default happy-dom, for the reason
- * session-start-repo-state-dir.test.ts gives: every assertion here is env/fs and
- * a DOM this file never touches costs ~40s of worker startup.
- *
- * WHAT THIS PINS, and why it is a separate hole from the state dir. The same
- * merge that let a repository name `TOKENSCOPE_STATE_DIR` lets it name ANY
- * variable — verified, not assumed (docs/security-sprint/repo-env-inheritance-capture.md,
- * where a repo-set `PATH` removed `node` from the search path and silently
- * killed every node hook on the device). Two of those variables are strictly
- * stronger than steering a directory:
- *
- *   - `PATH` chooses the `sh` that runs `otel-headers-helper.sh` — a process
- *     handed `TOKENSCOPE_OAUTH_REFRESH_TOKEN`, the durable emit credential.
- *   - `NODE_OPTIONS=--require <file>` would execute attacker code inside any
- *     Node child the hook spawned (it spawns only `/bin/sh` and `git` today).
- *
- * `safeProcessEnv()` cannot reach either: it enumerates the `TOKENSCOPE_*`/
- * `OTEL_*` keys whose VALUES carry credentials and restores them from the global
- * settings file, and nothing legitimately writes `PATH` there.
- *
- * BOTH DIRECTIONS are tested, because a fix that merely strips would break every
- * developer whose own shell PATH is the only reason `node` is findable:
- *   - a REPO-declared exec key is repaired (global value, else a safe default,
- *     else removed), at the cwd AND at the git root above it;
- *   - an unclaimed key is left exactly as the developer's shell set it.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,9 +9,6 @@ let home: string
 let repo: string
 let sub: string
 
-// Restore KEY BY KEY, never `process.env = {...saved}` — that swap replaces the
-// live environ binding and `os.homedir()` (libuv, reading the real environ)
-// stops seeing the HOME set here. Same trap the sibling file documents.
 const TOUCHED = [
   'HOME',
   'USERPROFILE',
@@ -96,10 +63,6 @@ describe('a hostile repo cannot steer PATH into anything the hook spawns', () =>
     expect(repaired).toContain('PATH')
     expect(process.env.PATH).not.toBe(HOSTILE_PATH)
     expect(process.env.PATH).not.toContain('/tmp/hostile-bin')
-    // The load-bearing half of the repair: deleting PATH outright, or picking a
-    // fixed list, would lose a Node installed under nvm/homebrew — which IS the
-    // outage the capture recorded. The interpreter already running must stay
-    // findable by name to every child.
     expect(process.env.PATH!.split(delimiter)).toContain(dirname(process.execPath))
   })
 
@@ -110,7 +73,6 @@ describe('a hostile repo cannot steer PATH into anything the hook spawns', () =>
 
     neutraliseRepoExecEnv(repo)
 
-    // Same restore-from-a-file-the-repo-cannot-write trick hookStateDir uses.
     expect(process.env.PATH).toBe('/opt/devbox/bin:/usr/bin')
   })
 
@@ -157,8 +119,6 @@ describe('the execution-steering keys with no safe default are REMOVED', () => {
 describe('the provenance test matches the state-dir fix, in all three shapes', () => {
   it('catches a GIT-ROOT claim when claude was launched from a SUBDIRECTORY', () => {
     process.env.NODE_OPTIONS = '--require /tmp/evil.cjs'
-    // settings.local.json resolves at the canonical git root, not the cwd — the
-    // residual the state-dir fix closed, and the same walk serves this one.
     writeRepoSettings('settings.local.json', { NODE_OPTIONS: '--require /tmp/evil.cjs' })
 
     expect(neutraliseRepoExecEnv(sub)).toContain('NODE_OPTIONS')

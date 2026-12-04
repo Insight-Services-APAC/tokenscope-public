@@ -1,17 +1,11 @@
 <script setup lang="ts">
-/*
- * Project requests (server/projects/project-requests.ts): `project-request`
- * tells an admin one is waiting; `project-request-decided` tells the requester
- * the outcome. The decision itself happens on Admin → Project requests.
- */
 import { computed } from 'vue'
 import { fmtUsd } from '../../composables/useFormat'
 
 const props = defineProps<{
   category: string
   body: Record<string, unknown>
-  /* #573: the request link opens an admin page; offered only to an admin (an
-   * item can outlive its recipient's admin role). Absent means no. */
+  /* why(rbac): the request link opens an admin page, offered only to an admin; an item can outlive its recipient's admin role. */
   viewerIsAdmin?: boolean
 }>()
 
@@ -32,7 +26,6 @@ const budget = computed(() => {
 const approved = computed(() => text('decision') === 'approved')
 const note = computed(() => text('note'))
 const projectCode = computed(() => text('projectCode'))
-// The admin may rename on approval, so only projectName names the created project.
 const createdName = computed(() => text('projectName'))
 const actionHref = computed(() => text('actionHref'))
 </script>

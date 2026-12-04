@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * The folder's default activity (#475) through the read joiner.
- *
- * The plugins emit `tokenscope.activity` as a resource attribute. It is a CLAIM:
- * the joiner stamps it only when it names an active activity_type that is global
- * or the teammate's region's, in the vocabulary's spelling, and a manual tag of
- * the session always wins, including against a tag committed mid-join.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -36,7 +28,6 @@ const DEV_B = '9a1e0000-0000-4000-8000-000000000b03'
 const INST_A = '9a1e0000-0000-4000-8000-000000000a04'
 const INST_B = '9a1e0000-0000-4000-8000-000000000b04'
 
-/** One provider-priced span: deterministic cost, its own ledger row. */
 function span(o: { conv: string; runId: string; ts: string; activity?: string }): UsageRecord {
   return {
     tokens: 1000,
@@ -115,7 +106,6 @@ describe('folder default activity (#475)', () => {
       span({ conv: 'conv-a1', runId: 'a1-upper', ts: '2026-07-02T09:00:00Z', activity: 'TESTING' }),
       span({ conv: 'conv-a2', runId: 'a1-spaced', ts: '2026-07-02T09:01:00Z', activity: '  development ' }),
     ])
-    // The seed is 'testing'; the pickers offer (and a manual tag stores) 'Testing'.
     expect(await activityOf('a1-upper')).toBe('Testing')
     expect(await activityOf('a1-spaced')).toBe('Development')
   })
@@ -129,7 +119,6 @@ describe('folder default activity (#475)', () => {
     expect(await activityOf('a3-client')).toBeNull()
     expect(await activityOf('a3-inactive')).toBeNull()
     expect(await activityOf('a3-none')).toBeNull()
-    // The emitted string never reaches storage anywhere.
     const [leak] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM attribution_record WHERE activity ILIKE '%contoso%'`
     expect(leak!.n).toBe(0)
@@ -154,8 +143,6 @@ describe('folder default activity (#475)', () => {
     expect(await activityOf('a7-after')).toBe('Documentation')
   })
 
-  // External review (HIGH): with no manual tag yet, a project-axis tag must not
-  // record the folder default as the session's own activity.
   it('a project-only tag leaves a folder default a default', async () => {
     const conv = 'conv-a8'
     await join(INST_A, [span({ conv, runId: 'a8-1', ts: '2026-07-06T09:00:00Z', activity: 'research' })])
@@ -175,20 +162,6 @@ describe('folder default activity (#475)', () => {
     expect(await activityOf('a8-1')).toBe('Research')
   })
 
-  /*
-   * THE RACE. A tag that commits while the joiner is between reading the
-   * session's activity and inserting its rows must reach those rows.
-   *
-   * The tag's transaction is held open after tagSessionTx (lock held, UPDATE
-   * done, not committed) while the joiner runs:
-   *   - WITH the fix, the joiner's write transaction waits on the same advisory
-   *     lock; the test sees it waiting, commits the tag, and the joiner then
-   *     reads 'Documentation' under the lock.
-   *   - WITHOUT it (no lock, or the read outside the lock), the joiner does not
-   *     wait: it reads no committed manual tag, stamps the default 'Research'
-   *     and commits; the tag's UPDATE already ran, before that row existed. The
-   *     row keeps 'Research' and both assertions below go red.
-   */
   it('a tag committed while a join is in flight is not lost on the joined rows', async () => {
     const conv = 'conv-a8'
     await join(INST_A, [span({ conv, runId: 'a8-first', ts: '2026-07-06T09:00:00Z', activity: 'research' })])
@@ -224,7 +197,6 @@ describe('folder default activity (#475)', () => {
   })
 })
 
-/** Resolves 'blocked' once some backend in this database waits on an advisory lock. */
 async function waitForAdvisoryWaiter(poll: { stop: boolean }): Promise<'blocked' | 'timed-out'> {
   const deadline = Date.now() + 10_000
   while (!poll.stop && Date.now() < deadline) {

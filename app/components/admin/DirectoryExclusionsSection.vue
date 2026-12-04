@@ -1,18 +1,4 @@
 <script setup lang="ts">
-/*
- * DirectoryExclusionsSection — the editable directory-exclusion policy on
- * Admin → Settings, backed by GET/POST/DELETE /api/v1/admin/directory-exclusions
- * (mig 0083, server/utils/directory-exclusions.ts).
- *
- * Org-wide config: accounts whose sign-in name (UPN) matches a pattern are
- * hidden from every people-picker and refused on assign — the mechanism for
- * keeping privileged/service accounts (e.g. an admin's `-cld@…onmicrosoft.com`)
- * from ever becoming teammates. Portable: a fresh install has NO patterns and
- * excludes nobody; each org opts in to its own conventions.
- *
- * Extracted so the render logic is unit-testable with the plain
- * @vue/test-utils harness: rows arrive via props; only the mutations use $fetch.
- */
 import AdminResultToast from './AdminResultToast.vue'
 import ConfirmActionDialog from './ConfirmActionDialog.vue'
 import { focusIfLost } from '../../utils/focus-fallback'
@@ -32,7 +18,6 @@ export interface DirectoryExclusionRow {
 
 defineProps<{
   rows: DirectoryExclusionRow[]
-  /** platform-admin — only they may edit (org-wide config). */
   orgWide: boolean
 }>()
 
@@ -57,7 +42,7 @@ async function add() {
     draftNote.value = ''
     const warn =
       res.matched_existing_count > 0
-        ? ` — heads up: it matches ${res.matched_existing_count} existing teammate(s), who will be hidden from pickers (run privileged-identity-cleanup to retire inert ones).`
+        ? `. Heads up: it matches ${res.matched_existing_count} existing ${res.matched_existing_count === 1 ? 'teammate, who is' : 'teammates, who are'} now left out of the lists you pick people from. An administrator of the whole company can retire accounts that are no longer needed with the privileged account clean-up.`
         : ''
     flash('ok', `Added "${res.pattern}"${warn}`)
     emit('changed')
@@ -68,7 +53,6 @@ async function add() {
   }
 }
 
-/* Removing a pattern asks first (#543): Cancel sends nothing. */
 const pendingRemove = ref<DirectoryExclusionRow | null>(null)
 
 function askRemove(row: DirectoryExclusionRow) {
@@ -80,7 +64,6 @@ async function confirmRemove() {
   pendingRemove.value = null
   if (!row) return
   await remove(row)
-  // The row (and the Remove button that opened the dialog) leaves the list.
   await nextTick()
   focusIfLost('[data-testid="exclusion-pattern-input"]')
 }
@@ -103,13 +86,13 @@ async function remove(row: DirectoryExclusionRow) {
 <template>
   <UiCard accent="harmony" data-testid="settings-directory-exclusions">
     <UiEyebrow>Directory</UiEyebrow>
-    <h2 class="text-lg font-bold text-carbon mt-1 mb-1">Directory exclusions</h2>
+    <h2 class="text-lg font-bold text-carbon mt-1 mb-1">Who to leave out</h2>
     <p class="text-xs text-carbon-3 mb-4 leading-relaxed">
-      Accounts whose sign-in name (UPN) matches one of these patterns are hidden from people-pickers
-      and can't be assigned as owners/members — use it to keep privileged/service accounts (e.g. an
-      admin's <span class="font-mono">-cld@…onmicrosoft.com</span> account) from becoming teammates.
-      <span class="font-semibold">*</span> is a wildcard. A fresh install has none (excludes nobody).
-      Recommended for Entra: your privileged domain, e.g.
+      An account whose sign-in name matches one of these patterns is left out of the lists you pick people
+      from, so it cannot be made an owner or a member. Use this to keep privileged or service accounts,
+      such as an administrator's separate sign-in, from becoming teammates. A star (*) matches any text.
+      A fresh install has no patterns, so nobody is left out. For Microsoft Entra, we recommend leaving
+      out your privileged domain, for example
       <span class="font-mono">*@yourtenant.onmicrosoft.com</span>.
     </p>
 
@@ -133,11 +116,11 @@ async function remove(row: DirectoryExclusionRow) {
         </UiButton>
       </li>
     </ul>
-    <p v-else class="text-[12px] text-carbon-3 mb-4">No exclusion patterns — every non-guest directory account is pickable.</p>
+    <p v-else class="text-[12px] text-carbon-3 mb-4">No patterns yet. Every account in the directory, apart from guests, can be picked.</p>
 
     <div v-if="orgWide" class="flex flex-col gap-2 sm:flex-row sm:items-end">
       <div class="flex-1">
-        <label for="exclusion-pattern" class="text-[12px] font-semibold text-carbon block mb-1">Pattern</label>
+        <label for="exclusion-pattern" class="text-[12px] font-semibold text-carbon block mb-1">Sign-in name pattern</label>
         <input
           id="exclusion-pattern"
           v-model="draftPattern"
@@ -154,7 +137,7 @@ async function remove(row: DirectoryExclusionRow) {
           id="exclusion-note"
           v-model="draftNote"
           type="text"
-          placeholder="Privileged/CLD admin accounts"
+          placeholder="Privileged administrator accounts"
           class="w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white"
           data-testid="exclusion-note-input"
           @keyup.enter="add"
@@ -175,9 +158,8 @@ async function remove(row: DirectoryExclusionRow) {
       @confirm="confirmRemove"
     >
       <p>
-        Accounts whose sign-in name matches it show in people-pickers again and can be made owners
-        or members, unless another exclusion also matches them. You can add the pattern back at
-        any time.
+        Accounts whose sign-in name matches it can be picked again and made owners or members,
+        unless another pattern also matches them. You can add the pattern back at any time.
       </p>
     </ConfirmActionDialog>
   </UiCard>

@@ -1,19 +1,4 @@
-# claude-config-dir.ps1 - the Claude Code config folder and the Claude lane's
-# state folder, for the PowerShell scripts (claude-redeem.ps1, status.ps1): the
-# twins of claude-config-dir.mjs resolveClaudeConfigDir and plugin-runtime.mjs
-# claudeStateDir / helperStateDir (#449). Dot-source it; it defines functions
-# only. It loads ps-json.ps1 itself for the project-settings check.
-#
-# Claude Desktop runs Claude Code with its own CLAUDE_CONFIG_DIR, so a setup
-# that always wrote <profile>\.claude gave the credential to the wrong install.
-# The variable can also reach these scripts from a repository's settings env,
-# and the folder decides where a durable credential is written, so it is
-# honoured only when it is absolute, is inside the profile (not the profile
-# itself), has no link below the profile, is not inside a git work tree, is a
-# folder if it exists, and no project settings file from the working directory
-# up names it.
-#
-# Windows PowerShell 5.1 syntax, ASCII only. Runs under pwsh 7 for the tests.
+# why(security): CLAUDE_CONFIG_DIR can come from a repository's env, so it is honoured only when absolute, inside the profile, link-free, outside a git work tree and unnamed by project settings
 
 . ([System.IO.Path]::Combine($PSScriptRoot, 'ps-json.ps1'))
 
@@ -26,14 +11,12 @@ function Get-TsPathComparison {
   return [System.StringComparison]::Ordinal
 }
 
-# An error whose message is safe to print: it names, never echoes, a value.
 function New-TsError([string]$Message, [string]$Reason) {
   $e = New-Object System.Exception -ArgumentList $Message
   $e.Data['reason'] = $Reason
   return $e
 }
 
-# argv-guard.mjs safeToken: a rejected token rendered in a fixed character set.
 function Get-TsSafeToken([string]$Token) {
   $t = $Token
   if ($t.Length -gt 40) { $t = $t.Substring(0, 40) }
@@ -46,8 +29,6 @@ function Get-TsProfileRoot {
   return [System.IO.Path]::GetFullPath($root).TrimEnd([System.IO.Path]::DirectorySeparatorChar)
 }
 
-# Does a directory entry exist at $Path, WITHOUT following a link? A dangling
-# link is an entry. Returns its attributes, or $null.
 function Get-TsEntryAttributes([string]$Path) {
   try {
     $a = (New-Object System.IO.FileInfo -ArgumentList $Path).Attributes
@@ -63,13 +44,7 @@ function Test-TsUnder([string]$Path, [string]$Root) {
   return ($Path.StartsWith($Root + $sep, (Get-TsPathComparison)))
 }
 
-# argv-guard.mjs assertConfinedPath, for a script that has no realpath.
-#
-# Node resolves symlinks and then checks containment. Windows PowerShell 5.1
-# cannot resolve a junction or symlink target without P/Invoke, so this is
-# STRICTER: any existing link (reparse point) below the profile root is
-# refused, which is fail-closed for the same threat (a link that leads out of
-# the profile, or into a repository).
+# why(security): stricter than Node: any link below the profile root is refused, since PowerShell 5.1 cannot resolve a junction target
 function Resolve-TsConfinedPath([string]$Value, [string]$Flag, [string[]]$AllowedBasenames, [bool]$RefuseInsideRepo) {
   $root = Get-TsProfileRoot
   $sep = [System.IO.Path]::DirectorySeparatorChar
@@ -83,7 +58,6 @@ function Resolve-TsConfinedPath([string]$Value, [string]$Flag, [string[]]$Allowe
   if (-not ($full.Equals($root, $cmp) -or (Test-TsUnder $full $root))) {
     throw (New-TsError "$(Get-TsSafeToken $Flag) must name a path inside your home directory ($root), and must not be a symlink out of it" 'outside-home')
   }
-  # Every EXISTING component below the root must be a plain entry.
   $rel = $full.Substring($root.Length).TrimStart($sep)
   $cur = $root
   if ($rel) {
@@ -105,8 +79,6 @@ function Resolve-TsConfinedPath([string]$Value, [string]$Flag, [string[]]$Allowe
   if ($RefuseInsideRepo) {
     $dir = $full
     if ($AllowedBasenames -and $AllowedBasenames.Count -gt 0) { $dir = [System.IO.Path]::GetDirectoryName($full) }
-    # The root itself is EXCLUSIVE, as in Node: a version-controlled profile
-    # does not refuse every path.
     while ($dir -and (Test-TsUnder $dir $root)) {
       if ($null -ne (Get-TsEntryAttributes ([System.IO.Path]::Combine($dir, '.git')))) {
         throw (New-TsError "$(Get-TsSafeToken $Flag) must not name a path inside a git repository - it receives a durable credential, and a repository publishes what is written into it" 'inside-repository')
@@ -119,10 +91,6 @@ function Resolve-TsConfinedPath([string]$Value, [string]$Flag, [string[]]$Allowe
   return $full
 }
 
-# claude-config-dir.mjs projectSetsEnvKey: does a PROJECT settings file
-# (.claude\settings.json or settings.local.json, from $Cwd up to the root) name
-# $Key in its env? A present file that cannot be read as JSON counts as naming
-# it (fail closed). $UserFile, the user's own settings file, is not a project file.
 function Test-TsProjectSetsEnvKey([string]$Key, [string]$Cwd, [string]$UserFile) {
   $cmp = Get-TsPathComparison
   $dir = [System.IO.Path]::GetFullPath($Cwd)
@@ -150,8 +118,6 @@ function Test-TsProjectSetsEnvKey([string]$Key, [string]$Cwd, [string]$UserFile)
   return $true
 }
 
-# claude-config-dir.mjs resolveClaudeConfigDir: @{ Dir; Source; Refused }.
-# Refused is $null, or the reason a set CLAUDE_CONFIG_DIR was not used.
 function Resolve-TsClaudeConfigDir([string]$ProfileRoot) {
   $default = [System.IO.Path]::Combine($ProfileRoot, '.claude')
   $raw = [string]$env:CLAUDE_CONFIG_DIR
@@ -173,10 +139,6 @@ function Resolve-TsClaudeConfigDir([string]$ProfileRoot) {
   return @{ Dir = $full; Source = 'env'; Refused = $null }
 }
 
-# plugin-runtime.mjs claudeStateDir: <profile>\.tokenscope for the default
-# config folder, else <profile>\.tokenscope\claude-config\<12 hex of sha256 of
-# the folder> (lower-cased on Windows, as Node keys it), so Desktop's install
-# and the CLI's keep separate device stores.
 function Get-TsClaudeStateDir([string]$ConfigDir, [string]$ProfileRoot) {
   $trusted = [System.IO.Path]::Combine($ProfileRoot, '.tokenscope')
   $dir = [System.IO.Path]::GetFullPath($ConfigDir).TrimEnd([System.IO.Path]::DirectorySeparatorChar)
@@ -193,17 +155,11 @@ function Get-TsClaudeStateDir([string]$ConfigDir, [string]$ProfileRoot) {
   return [System.IO.Path]::Combine([System.IO.Path]::Combine($trusted, 'claude-config'), $hex.Substring(0, 12))
 }
 
-# plugin-runtime.mjs helperStateDir: the --state-dir the settings helper
-# command names, when it is a confined path; the default <profile>\.tokenscope
-# for a helper without one (an install enrolled before #449); else, with no
-# helper yet, Get-TsClaudeStateDir.
 function Get-TsHelperStateDir([string]$HelperCommand, [string]$ConfigDir, [string]$ProfileRoot) {
   if ($HelperCommand -match '(?:^|\s)--state-dir\s+(?:"((?:[^"\\]|\\.)*)"|(\S+))') {
     $quoted = $Matches[1]
     $named = $Matches[2]
     if ($quoted) {
-      # env-builder.mjs quoteCmd on Windows (no escapes; only a trailing
-      # backslash run is doubled) and quoteSh elsewhere (\ escapes).
       if (Test-TsWindows) { $named = $quoted.TrimEnd('\') } else { $named = $quoted -replace '\\(.)', '$1' }
     }
     try {

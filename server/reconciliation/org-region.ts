@@ -1,23 +1,6 @@
-/*
- * Intent: ADR-0010 D4 — "attribution is by GitHub org → region".
- *
- * regionForLicenseOrg resolves a GitHub license-org (the seat's billing org) to its
- * mapped region_id (provider_org.region_id, mig 0071). The bill-driven provisioner
- * uses it as the FLOOR for a Copilot seat-holder who can't be placed into a practice
- * by Entra: every seat's cost still lands in the right region. NULL when the org is
- * unregistered or unmapped → the provisioner falls back to the global holding node
- * (today's behaviour), so this is inert until an admin maps the org.
- *
- * Case-insensitive on external_org_id to match the canonical-lowercase read convention
- * used across the GitHub surfaces (mig 0064).
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-/* Widened to the generic row type so this works with BOTH a pool handle (getDb(), the worker
- * callers) and a request TRANSACTION handle. A request handler must not check out a second
- * connection while holding one: with a bounded pool that deadlocks under concurrency instead of
- * queueing. Only raw `execute` is used here, so the schema generic buys nothing. Mirrors
- * server/utils/directory-exclusions.ts, which is called from both surfaces for the same reason. */
+// why(perf): Row-generic handle so a pool and a request transaction both work; a handler must not take a second connection while holding one.
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
 export async function regionForLicenseOrg(

@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * Pick an existing teammate by name or email (GET /api/v1/pickers/teammates).
- * Never provisions from the directory: a person who has not signed in yet is
- * not offered.
- */
 import { ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useDebouncedSearch } from '../../composables/useDebouncedSearch'

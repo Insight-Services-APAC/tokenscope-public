@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Joiner project-lifecycle spill (D2): events past end_date + grace are written
- * UNALLOCATED (project_id/cou nulled), per-event, so a conversation spanning the
- * boundary SPLITS — pre-end events keep the project, post-end events spill.
- * grace comes from the project's region policy (platform default 2h here).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -13,10 +7,9 @@ import { WATERMARK_LOOKBACK_MS, type TelemetryReader, type UsageRecord } from '.
 let t: TestDb
 const INSTANCE = '66666666-6666-6666-6666-666666666666'
 const PROJECT = '44444444-4444-4444-4444-444444444444'
-// end_date 2026-06-01T00:00 + platform grace 2h → boundary 2026-06-01T02:00.
-const PRE = '2026-05-31T23:00:00Z' // before end → attributed
-const IN_GRACE = '2026-06-01T01:00:00Z' // within grace → attributed
-const POST = '2026-06-01T05:00:00Z' // past boundary → spilled
+const PRE = '2026-05-31T23:00:00Z'
+const IN_GRACE = '2026-06-01T01:00:00Z'
+const POST = '2026-06-01T05:00:00Z'
 
 class StubReader {
   constructor(public readonly map: Map<string, UsageRecord[]>) {}
@@ -93,9 +86,6 @@ describe('runReadJoiner — end_date spill', () => {
   })
 
   it('honors a REGION grace=0 override — an in-grace event that stayed attributed now spills', async () => {
-    // Region grace=0 override: the boundary collapses to end_date itself, so the
-    // IN_GRACE event (end+1h) that stayed attributed under the 2h platform grace
-    // now spills. Proves the joiner resolves grace by the project's region (D9).
     await t.client.unsafe(`
       INSERT INTO project_lifecycle_policy (scope_type, scope_id, grace_hours, warn_days)
       VALUES ('region', '11111111-1111-1111-1111-111111111111', 0, 7)`)
@@ -113,31 +103,34 @@ describe('runReadJoiner — end_date spill', () => {
       new Map([[inst2, [{ tokens: 1000, tokenType: 'output', model: 'claude-sonnet-4-7', tsEvent: IN_GRACE, projectCodeHash: 'h-afl-aii' }]]]),
     ) as unknown as TelemetryReader
     const res = await runReadJoiner(t.db, reader, { sessionIds: [inst2] })
-    expect(res.spansSpilledEnded).toBe(1) // grace=0 → end+1h is past the boundary
+    expect(res.spansSpilledEnded).toBe(1)
     const spilled = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM attribution_record WHERE instance_id = ${inst2}::uuid AND project_id IS NULL`
     expect(Number(spilled[0]!.n)).toBe(1)
   })
 
   it('re-run does NOT re-count, re-audit, or re-notify (gated on newly-written rows)', async () => {
+    const noticesBefore = await t.client<{ n: string }[]>`
+      SELECT COUNT(*)::text AS n FROM alert_notice WHERE kind = 'project-ended-retag'`
+    expect(Number(noticesBefore[0]!.n)).toBe(1)
     const inboxBefore = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM inbox_item WHERE category = 'project-ended-retag'`
     const auditBefore = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM audit_event WHERE event_type = 'attribution-spill-ended'`
-    // Re-feed the already-written POST event. It conflicts (onConflictDoNothing),
-    // so nothing is newly written → the counter, the append-only audit, and the
-    // inbox must all stay put. This guards the R1 ins.length gating directly.
     const reader = new StubReader(
       new Map([[INSTANCE, [{ tokens: 1000, tokenType: 'output', model: 'claude-sonnet-4-7', tsEvent: POST, projectCodeHash: 'h-afl-aii' }]]]),
     ) as unknown as TelemetryReader
     const res = await runReadJoiner(t.db, reader, { sessionIds: [INSTANCE] })
-    expect(res.spansSpilledEnded).toBe(0) // re-read row is not newly written
+    expect(res.spansSpilledEnded).toBe(0)
 
     const inboxAfter = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM inbox_item WHERE category = 'project-ended-retag'`
     const auditAfter = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM audit_event WHERE event_type = 'attribution-spill-ended'`
-    expect(Number(inboxAfter[0]!.n)).toBe(Number(inboxBefore[0]!.n)) // not re-emitted
-    expect(Number(auditAfter[0]!.n)).toBe(Number(auditBefore[0]!.n)) // not re-audited
+    expect(Number(inboxAfter[0]!.n)).toBe(Number(inboxBefore[0]!.n))
+    const noticesAfter = await t.client<{ n: string }[]>`
+      SELECT COUNT(*)::text AS n FROM alert_notice WHERE kind = 'project-ended-retag'`
+    expect(Number(noticesAfter[0]!.n)).toBe(1)
+    expect(Number(auditAfter[0]!.n)).toBe(Number(auditBefore[0]!.n))
   })
 })

@@ -1,5 +1,6 @@
 // @ts-check
 import withNuxt from './.nuxt/eslint.config.mjs'
+import tokenscope from './eslint-rules/index.mjs'
 
 export default withNuxt(
   // Spike prototypes and captured evidence in docs/background/ are not
@@ -10,12 +11,31 @@ export default withNuxt(
   { ignores: ['docs/background/**', '**/*.gen.ts'] },
   {
     rules: {
-      // Project §Coding standards: never `console.log` — `consola` only.
-      'no-console': ['warn', { allow: ['warn', 'error'] }],
+      // Logging goes through consola; tools and scripts are exempt below.
+      'no-console': ['error', { allow: ['warn', 'error'] }],
 
-      // AGENTS.md §Coding standards rule 9: no `any`.
+      // No `any`: use `unknown` and narrow.
       '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+
+      // A failure must not read as "nothing". Existing hits are in eslint-suppressions.json.
+      'no-empty': 'error',
+      'no-useless-catch': 'error',
+    },
+  },
+  {
+    // Local rules (eslint-rules/). Existing hits are in eslint-suppressions.json;
+    // scripts/check-quality-ratchet.mjs keeps that file from growing.
+    files: ['**/*.{ts,mts,cts,js,mjs,cjs,vue}'],
+    plugins: { tokenscope },
+    rules: {
+      'tokenscope/catch-returns-default': 'error',
+    },
+  },
+  {
+    files: ['server/**/*.ts', 'shared/**/*.ts'],
+    rules: {
+      'tokenscope/bounded-array-bind': 'error',
     },
   },
   {
@@ -37,6 +57,15 @@ export default withNuxt(
     files: ['plugin/scripts/**', 'copilot-plugin/scripts/**', 'scripts/**', 'tools/**'],
     rules: {
       'no-console': 'off',
+    },
+  },
+  {
+    // The same convention as @typescript-eslint/no-unused-vars above, for the
+    // JavaScript files the core rule checks: a parameter kept for its callers
+    // is named with a leading underscore. TypeScript files keep the TS rule only.
+    files: ['plugin/scripts/**/*.{js,mjs,cjs}', 'copilot-plugin/scripts/**/*.{js,mjs,cjs}', 'scripts/**/*.{js,mjs,cjs}', 'tools/**/*.{js,mjs,cjs}'],
+    rules: {
+      'no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
     },
   },
 )

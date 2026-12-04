@@ -40,8 +40,8 @@ decided in one place. Showing usage is not the same as charging for it.
 
 **3. Trust the developer; track every token; let the budget teach.**
 TokenScope is not a lockdown. It governs by *financial gravity* — a base
-allowance for exploration, real budgets for real work, and velocity/volume
-limits that inform rather than block. The goal is a team that understands its own
+allowance for exploration, real budgets for real work, and alerts on budget
+use and sudden spend spikes that inform rather than block. The goal is a team that understands its own
 consumption, not one that games a quota.
 
 **4. Tag proposes, membership disposes.**

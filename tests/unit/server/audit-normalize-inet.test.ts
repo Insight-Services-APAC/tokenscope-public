@@ -1,9 +1,3 @@
-/*
- * normalizeInet — coerces a client address into something the `inet` audit
- * column accepts. Regression for the dev 500: h3's getRequestIP returned
- * `10.80.12.36:46306` (dev's WAF forwards the source port), and Postgres `inet`
- * rejects a port, 500ing every browser-driven admin action.
- */
 import { describe, it, expect } from 'vitest'
 import { normalizeInet } from '../../../server/db/audit'
 

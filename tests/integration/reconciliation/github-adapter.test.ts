@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * GitHub Copilot adapter — DB path against testcontainers Postgres.
- *
- * Exercises pull() end to end with a STUBBED GitHub client (no live calls): a
- * resolved login produces ReconciledLines bound to its teammate; an unmatched
- * login is carried forward (never emitted/guessed); the license org comes from
- * the seat roster (never from telemetry); and a per-seat-day API failure is
- * isolated rather than starving the sweep.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import {
@@ -20,7 +11,6 @@ import type { ResolvedCredential } from '../../../server/reconciliation/credenti
 
 let t: TestDb
 let teammateId = ''
-// A SECOND teammate — the enterprise-lane binding target for the self-link precedence test.
 let teammateId2 = ''
 const ENT = 'acme-partner-demo'
 const RESOLVED_LOGIN = 'octocat'
@@ -62,7 +52,6 @@ async function linkLogin(login: string, licenseOrg: string): Promise<void> {
       (${teammateId}, 'github', ${login}, 'username', ${login}, ${ENT}, ${licenseOrg}, 'veli@example.com', 'directory-sync')`
 }
 
-/* An ENTERPRISE-lane binding to a SPECIFIC teammate (the authoritative directory/admin lane). */
 async function linkEnterprise(login: string, tmId: string, licenseOrg: string): Promise<void> {
   await t.client`
     INSERT INTO teammate_identity_map
@@ -71,8 +60,6 @@ async function linkEnterprise(login: string, tmId: string, licenseOrg: string): 
       (${tmId}, 'github', ${login}, 'username', ${login}, ${ENT}, ${licenseOrg}, 'directory-sync')`
 }
 
-/* A SELF-SERVICE link exactly as POST /api/v1/me/identities writes it: source='self',
- * enterprise_slug NULL (the separate self lane), unverified. */
 async function selfLink(login: string, tmId: string): Promise<void> {
   await t.client`
     INSERT INTO teammate_identity_map
@@ -118,15 +105,11 @@ describe('GithubAdapter.pull (DB path)', () => {
     expect(lines[0]!.subject).toEqual({ kind: 'teammate', teammateId })
     expect(lines[0]!.licenseOrg).toBe('acme-prod')
     expect(lines[0]!.unit).toEqual({ quantity: 100, unitType: 'ai-credits' })
-    // Usage is only fetched for the resolved seat — the unmatched login is skipped early.
     expect(getAiCreditUsage).toHaveBeenCalledTimes(1)
     expect(getAiCreditUsage).toHaveBeenCalledWith(RESOLVED_LOGIN, expect.objectContaining({ day: 7 }))
   })
 
   it('a multi-org user is staged ONCE per login (usage is per-user — no Nx inflation)', async () => {
-    // ai_credit/usage is per-USER; a user holding seats in two orgs must NOT have the same
-    // usage pulled + emitted per seat (the engine's conflict-key aggregation, which excludes
-    // license_org, would SUM them → Nx inflation). The adapter dedups per login. (ADR-0010)
     await linkLogin(RESOLVED_LOGIN, 'acme-prod')
     const getAiCreditUsage = vi.fn(async () => usage(100, 1))
     const listSeats = vi.fn(async () => [seat(RESOLVED_LOGIN, 'acme-prod'), seat(RESOLVED_LOGIN, 'acme-demo')])
@@ -134,15 +117,12 @@ describe('GithubAdapter.pull (DB path)', () => {
 
     const lines = await adapter.pull({ startDate: '2026-06-07', endDate: '2026-06-07' })
 
-    expect(lines).toHaveLength(1) // ONE line, not two
-    expect(getAiCreditUsage).toHaveBeenCalledTimes(1) // usage pulled once, not per seat
-    expect(Number(lines[0]!.amountUsd)).toBeCloseTo(1, 6) // 1× the user's usage, not 2×
+    expect(lines).toHaveLength(1)
+    expect(getAiCreditUsage).toHaveBeenCalledTimes(1)
+    expect(Number(lines[0]!.amountUsd)).toBeCloseTo(1, 6)
   })
 
   it('uses the roster license org (acme-prod) regardless of any telemetry org', async () => {
-    // The identity map says acme-prod (a real, non-NFR org). v1 holds ALL Copilot
-    // indicative (copilot-pre-billing) until the F2 billing worker promotes it, so it
-    // must NOT cross-charge. The roster org is still authoritative for licenseOrg.
     await linkLogin(RESOLVED_LOGIN, 'acme-prod')
     const adapter = createGithubAdapterWithClient(
       t.db,
@@ -156,7 +136,6 @@ describe('GithubAdapter.pull (DB path)', () => {
   })
 
   it('classes a finance/chargeback-exempt (NFR/demo) license org as indicative', async () => {
-    // No env config set -> the partner-bootstrap heuristic classes a *-demo org exempt.
     await linkLogin(RESOLVED_LOGIN, 'insight-apac-demo')
     const adapter = createGithubAdapterWithClient(
       t.db,
@@ -169,8 +148,6 @@ describe('GithubAdapter.pull (DB path)', () => {
   })
 
   it('keys finance exclusion by ORG: org in the exempt set -> excluded; org not in set -> reportable-eligible', async () => {
-    // The generalised primitive: an explicit allow-list excludes EXACTLY the listed orgs
-    // from the finance/chargeback report; an unlisted org is chargeback-eligible.
     process.env.NUXT_GITHUB_CHARGEBACK_EXEMPT_ORGS = 'exempt-org'
     try {
       await linkLogin(RESOLVED_LOGIN, 'exempt-org')
@@ -182,10 +159,6 @@ describe('GithubAdapter.pull (DB path)', () => {
       const [exemptLine] = await exemptAdapter.pull({ startDate: '2026-06-07', endDate: '2026-06-07' })
       expect(exemptLine!.indicativeReason).toBe('chargeback-exempt')
 
-      // An org NOT in the set and NOT nfr/demo-named is chargeback-eligible
-      // (copilot-pre-billing). Under the UNION fix an *-demo org would STILL be exempt
-      // even with a list present — so use a plain prod name here to exercise the eligible
-      // path. (A demo-named org staying exempt is the mis-charge footgun the fix removes.)
       await t.client`DELETE FROM teammate_identity_map WHERE system = 'github'`
       await linkLogin(RESOLVED_LOGIN, 'unlisted-prod-team')
       const eligibleAdapter = createGithubAdapterWithClient(
@@ -203,7 +176,6 @@ describe('GithubAdapter.pull (DB path)', () => {
   it('isolates a per-seat-day API failure instead of throwing', async () => {
     await linkLogin(RESOLVED_LOGIN, 'acme-prod')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    // Day 7 succeeds, day 8 throws — the sweep must keep the good day.
     const getAiCreditUsage = vi.fn(async (_login: string, date: { day: number }) => {
       if (date.day === 8) throw new Error('boom')
       return usage(100, 1)
@@ -234,13 +206,6 @@ describe('GithubAdapter.pull (DB path)', () => {
   })
 })
 
-/*
- * identity-tail layer 2 (MONEY PATH): the Copilot roster reader resolves BOTH the
- * enterprise/directory-sync lane AND the self-service lane (enterprise_slug NULL,
- * source='self'), with the ENTERPRISE lane authoritative when both hold the same login.
- * These lock the exact precedence: no login can resolve to two teammates, and a self-link
- * never overrides the authoritative binding — it only ADDS the residual tail.
- */
 describe('resolveGithubRoster (two-lane self-service + enterprise precedence)', () => {
   beforeEach(async () => {
     await t.client`DELETE FROM teammate_identity_map WHERE system = 'github'`
@@ -253,13 +218,10 @@ describe('resolveGithubRoster (two-lane self-service + enterprise precedence)', 
   })
 
   it('the ENTERPRISE lane WINS over a self-link for the same login (self can only ADD, never override)', async () => {
-    // Self-link points at teammate #1; the authoritative enterprise binding points at #2.
     await selfLink(RESOLVED_LOGIN, teammateId)
     await linkEnterprise(RESOLVED_LOGIN, teammateId2, 'acme-prod')
     const roster = await resolveGithubRoster(t.db, ENT)
-    // Exactly ONE entry for the login, and it is the enterprise-lane teammate.
     expect(roster.get(RESOLVED_LOGIN)).toBe(teammateId2)
-    // Precedence is order-independent: insert the enterprise row FIRST, self-link SECOND.
     await t.client`DELETE FROM teammate_identity_map WHERE system = 'github'`
     await linkEnterprise(RESOLVED_LOGIN, teammateId2, 'acme-prod')
     await selfLink(RESOLVED_LOGIN, teammateId)
@@ -273,16 +235,12 @@ describe('resolveGithubRoster (two-lane self-service + enterprise precedence)', 
   })
 
   it('a self-link for a DIFFERENT enterprise still resolves (self lane is enterprise-agnostic by design)', async () => {
-    // The self lane carries NO enterprise_slug, so a self-link resolves under ANY enterprise ref —
-    // this is intended: a self-link is "this github login is me", not scoped to one enterprise.
     await selfLink(RESOLVED_LOGIN, teammateId)
     const roster = await resolveGithubRoster(t.db, 'some-other-enterprise')
     expect(roster.get(RESOLVED_LOGIN)).toBe(teammateId)
   })
 
   it('a self-linked login now ATTRIBUTES through adapter.pull (end-to-end money path)', async () => {
-    // The literal gap this change closes: pre-change a self-link was INVISIBLE to Copilot
-    // attribution (the enterprise-slug filter excluded NULL). Now the seat's usage attributes.
     await selfLink(RESOLVED_LOGIN, teammateId)
     const adapter = createGithubAdapterWithClient(
       t.db,
@@ -295,13 +253,6 @@ describe('resolveGithubRoster (two-lane self-service + enterprise precedence)', 
   })
 })
 
-/*
- * org -> enterprise keying readiness (F2 activation-time logic). The Copilot emit carries
- * the repo org; resolveEnterpriseForOrg maps org -> provider_org.provider_enterprise_id ->
- * provider_enterprise.external_id (the credential/reconciliation lane). It is a no-op until
- * a provider_org row is LINKED to a provider_enterprise (the F2 onboarding seed is a
- * template), so it returns null for an unlinked or unknown org and never invents a slug.
- */
 describe('resolveEnterpriseForOrg (org -> enterprise keying)', () => {
   const ENT_SLUG = 'acme-partner-demo'
   const LINKED_ORG = 'partner-demo-org'
@@ -326,7 +277,6 @@ describe('resolveEnterpriseForOrg (org -> enterprise keying)', () => {
       INSERT INTO provider_org (provider, external_org_id, display_name, provider_enterprise_id)
       VALUES ('github', ${LINKED_ORG}, 'Partner Demo Org', ${entId}::uuid)`
     expect(await resolveEnterpriseForOrg(t.db, LINKED_ORG)).toBe(ENT_SLUG)
-    // Casing-robust: GitHub slugs/logins are canonically lowercase; a caller's mixed case resolves.
     expect(await resolveEnterpriseForOrg(t.db, 'Partner-Demo-Org')).toBe(ENT_SLUG)
   })
 

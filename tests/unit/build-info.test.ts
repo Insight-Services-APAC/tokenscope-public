@@ -1,10 +1,3 @@
-/*
- * Build stamp composition — the string that replaced a hand-typed
- * "APAC · v0.1.0 · MVP-Lite first slice" that was wrong on all three fields.
- * The rules that keep it honest: never render a field we don't have, and don't
- * tell someone they're on production (they know) while always telling them when
- * they're not (they often don't).
- */
 import { describe, it, expect } from 'vitest'
 import { formatBuildStamp, shortCommit } from '../../shared/build-info'
 
@@ -17,7 +10,6 @@ describe('shortCommit', () => {
     expect(shortCommit(null)).toBeNull()
     expect(shortCommit(undefined)).toBeNull()
     expect(shortCommit('')).toBeNull()
-    // The Dockerfile ARG default; rendering it would be worse than rendering nothing.
     expect(shortCommit('unknown')).toBeNull()
   })
 })

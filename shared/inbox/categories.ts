@@ -1,15 +1,3 @@
-/*
- * Every inbox category, its words and its filter group (#546).
- *
- * The inbox used to filter on 7 of the categories the server writes and print
- * the rest as raw keys ("read-path-stale"). Every category the server can
- * write is listed here once: tests/unit/shared/inbox-categories.test.ts reads
- * server/notifications/dispatch.ts (the InboxCategory union, plus any
- * `'x' as InboxCategory` cast) and fails if one has no label or no group.
- *
- * Six groups people recognise; the list route filters on them (`group=`).
- */
-
 export const INBOX_CATEGORY_GROUPS = [
   'budgets',
   'requests',
@@ -29,17 +17,27 @@ export const INBOX_GROUP_LABELS: Record<InboxCategoryGroup, string> = {
   other: 'Other',
 }
 
-/** Category key → what a person reads, and the group it filters under. */
 export const INBOX_CATEGORY_INFO = {
   'over-budget': { label: 'Over budget', group: 'budgets' },
   'budget-nearly-used': { label: 'Budget nearly used', group: 'budgets' },
   'velocity-warning': { label: 'Spending fast', group: 'budgets' },
+  'base-allowance': { label: 'Near your base allowance', group: 'budgets' },
+  'ai-budget-tool-forecast': { label: 'Tool forecast over budget', group: 'budgets' },
+  'ai-budget-company-forecast': { label: 'Company forecast over budget', group: 'budgets' },
+  'ai-budget-unit-over': { label: 'Business Unit over budget', group: 'budgets' },
+  'ai-budget-unit-over-owner': { label: 'Your Business Unit over budget', group: 'budgets' },
+  'ai-budget-unused-seats': { label: 'Unused seats', group: 'budgets' },
   'project-request': { label: 'Project request', group: 'requests' },
   'project-request-decided': { label: 'Project decision', group: 'requests' },
   'quota-request': { label: 'Budget request', group: 'requests' },
   'quota-request-decided': { label: 'Budget decision', group: 'requests' },
+  'added-to-project': { label: 'Added to a project', group: 'projects' },
   'project-ending-soon': { label: 'Project ending soon', group: 'projects' },
   'project-ended-retag': { label: 'Project ended', group: 'projects' },
+  'assignment-waiting': { label: 'Assignment to accept', group: 'requests' },
+  'assignment-decided': { label: 'Assignment decision', group: 'requests' },
+  'assignment-confirm': { label: 'Assignment to confirm', group: 'projects' },
+  'assignment-ending': { label: 'Assignment ending soon', group: 'projects' },
   'untagged-backlog': { label: 'Usage not recorded', group: 'data-health' },
   'sync-conflict': { label: 'Sync conflict', group: 'data-health' },
   'structural-conflict': { label: 'Structure conflict', group: 'data-health' },
@@ -54,8 +52,13 @@ export const INBOX_CATEGORY_INFO = {
   'ops-alert': { label: 'Service alert', group: 'data-health' },
   'copilot-bill-unsettled': { label: 'Copilot bill not settled', group: 'copilot-billing' },
   'copilot-bill-unclassified': { label: 'Copilot spend unclassified', group: 'copilot-billing' },
+  'm365-prepaid-runout': { label: 'Prepaid Copilot credits running out', group: 'copilot-billing' },
+  'm365-overage': { label: 'Copilot credits in paid overage', group: 'copilot-billing' },
+  'm365-report-changed': { label: 'Copilot report changed shape', group: 'data-health' },
+  'm365-near-limit': { label: 'Near your Microsoft 365 Copilot limit', group: 'copilot-billing' },
   'personal-subscription-prompt': { label: 'Personal subscription', group: 'other' },
   'over-emission-escalated': { label: 'Usage not confirmed by provider', group: 'other' },
+  'sent-to-you': { label: 'Sent to you', group: 'other' },
 } as const satisfies Record<string, { label: string; group: InboxCategoryGroup }>
 
 export type KnownInboxCategory = keyof typeof INBOX_CATEGORY_INFO
@@ -69,22 +72,18 @@ function info(category: string): { label: string; group: InboxCategoryGroup } | 
   return (INBOX_CATEGORY_INFO as Record<string, { label: string; group: InboxCategoryGroup }>)[category] ?? null
 }
 
-/** The kind, in words. An unknown category never prints its key. */
 export function inboxCategoryLabel(category: string): string {
   return info(category)?.label ?? 'Notice'
 }
 
-/** The group a category filters under; anything unknown is Other. */
 export function inboxCategoryGroup(category: string): InboxCategoryGroup {
   return info(category)?.group ?? 'other'
 }
 
-/** The badge: "Requests · Budget request". */
 export function inboxCategoryBadge(category: string): string {
   return `${INBOX_GROUP_LABELS[inboxCategoryGroup(category)]} · ${inboxCategoryLabel(category)}`
 }
 
-/** What an item is about, in words; null for a kind with no plain name (an ops condition key). */
 const ENTITY_LABELS: Record<string, string> = {
   project: 'Project',
   project_request: 'Project request',
@@ -99,7 +98,6 @@ export function inboxEntityLabel(kind: string | null | undefined): string | null
   return kind ? (ENTITY_LABELS[kind] ?? null) : null
 }
 
-/** An item's state, in words. */
 export const INBOX_ACK_STATE_LABELS: Record<string, string> = {
   unread: 'Unread',
   read: 'Read',

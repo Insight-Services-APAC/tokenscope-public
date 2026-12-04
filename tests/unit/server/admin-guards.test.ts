@@ -1,20 +1,9 @@
 // @vitest-environment node
-/*
- * admin-guards — pure decision unit tests.
- *
- * Mirrors the pattern in tests/integration/auth/persona-override.test.ts
- * §"pure-gate decisions": the function is total + DB-free, so we can
- * exhaust the matrix of (caller, target, newRole) without booting Nitro
- * or a testcontainer.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { evaluateRoleChange, evaluateRevokeSessions } from '../../../server/auth/admin-guards'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 
-// The network probe itself (real DNS/TCP) is exercised elsewhere — mocked
-// here so this stays a fast, DB-free RBAC-boundary check, matching the rest
-// of this file's philosophy.
 vi.mock('../../../server/azure/network-check', () => ({
   runNetworkCheck: vi.fn().mockResolvedValue({
     generatedNote: 'x',
@@ -55,9 +44,6 @@ describe('evaluateRoleChange — pure verdicts', () => {
   })
 
   it('admin "demoting" themselves to admin (no-op) → refused 400 same-role-noop (self check only fires on a genuine role-change)', () => {
-    // R1 F3: self-role-change predicate is `caller.id === target.id &&
-    // caller.role !== newRole`. If newRole equals caller.role the
-    // predicate is false and we fall through to same-role-noop.
     const v = evaluateRoleChange(CALLER_ADMIN, TARGET('admin-1', 'admin'), 'admin')
     expect(v.allowed).toBe(false)
     if (!v.allowed) {
@@ -67,10 +53,6 @@ describe('evaluateRoleChange — pure verdicts', () => {
   })
 
   it('platform-admin self-demote IS blocked (R1 F3 — both privileged roles get self-protection)', () => {
-    // Earlier scope blocked only admin self-demote; that left global-
-    // finops with the same lock-out vector. The brief was "Both checks
-    // (Recommended)" — interpret strictly: any self-role-change by a
-    // privileged caller is refused; a peer must perform it.
     const v = evaluateRoleChange(CALLER_FINOPS, TARGET('finops-1', 'platform-admin'), 'developer')
     expect(v.allowed).toBe(false)
     if (!v.allowed) {
@@ -80,8 +62,6 @@ describe('evaluateRoleChange — pure verdicts', () => {
   })
 
   it('admin self-promoting (admin → platform-admin) is also blocked — same-id changes require a peer', () => {
-    // R1 F3: self-promote is a privilege-escalation foot-gun. A peer
-    // mutator should grant it, not the caller themselves.
     const v = evaluateRoleChange(CALLER_ADMIN, TARGET('admin-1', 'admin'), 'platform-admin')
     expect(v.allowed).toBe(false)
     if (!v.allowed) {
@@ -108,12 +88,6 @@ describe('evaluateRoleChange — pure verdicts', () => {
     expect(v).toEqual({ allowed: true })
   })
 
-  // Anchor: see Wave-VII brief Item A — auto-revoke is a CONSEQUENCE of
-  // every allowed role change, not a separate verdict. The role-change
-  // verdict matrix is unchanged; the handler appends the revocation
-  // inside the same tx. These cases re-assert the unchanged shape so a
-  // regression that erroneously starts blocking allowed mutations (e.g.
-  // a future "don't revoke admins" rule) trips here.
   it('Wave-VII: an allowed role change verdict is unchanged (auto-revoke is a handler concern, not a verdict mode)', () => {
     const v = evaluateRoleChange(CALLER_FINOPS, TARGET('tm-2', 'developer'), 'manager')
     expect(v).toEqual({ allowed: true })
@@ -137,12 +111,7 @@ describe('evaluateRoleChange — pure verdicts', () => {
   })
 })
 
-// ── evaluateRevokeSessions (Wave VII) ─────────────────────────────────
 //
-// Pure decision for POST /api/v1/admin/users/:id/revoke-sessions. Per
-// brief Item B: no last-admin-protection (revocation doesn't change
-// role); self-revoke IS allowed. The one refusal is a region admin acting
-// on a higher-role holder.
 describe('evaluateRevokeSessions — pure verdicts (Wave VII)', () => {
   const TARGET_R = (
     id: string,
@@ -171,9 +140,6 @@ describe('evaluateRevokeSessions — pure verdicts (Wave VII)', () => {
   })
 
   it('admin revoking the sole admin in their region → allowed (revocation does NOT change role)', () => {
-    // R1-style anti-regression: the role-change "last-admin-protected"
-    // gate must NOT bleed into revoke-sessions. The revoked user can
-    // sign back in; the role column is untouched.
     const v = evaluateRevokeSessions(CALLER_ADMIN, TARGET_R('only-admin'))
     expect(v).toEqual({ allowed: true })
   })
@@ -189,14 +155,7 @@ describe('evaluateRevokeSessions — pure verdicts (Wave VII)', () => {
   })
 })
 
-// ── GET /api/v1/admin/diagnostics/network — tier matrix ────────────────────
 //
-// This route used to accept admin/platform-admin; it now matches
-// otel-logs.get.ts's platform-admin-only tier (it exposes the same class of
-// infrastructure-topology detail: private IPs, internal host:port pairs).
-// injectTestSession is DB-free (it pre-populates tryAuth's per-event cache
-// directly — see tests/helpers/auth.ts), so this exercises the REAL
-// requireRole gate without a testcontainer.
 function fakeEvent(session: Session) {
   const event = { context: {} } as Parameters<typeof injectTestSession>[0]
   injectTestSession(event, session)
@@ -214,7 +173,6 @@ describe('GET /api/v1/admin/diagnostics/network — tier matrix', () => {
     const handler = (await import('../../../server/api/v1/admin/diagnostics/network.get')).default
     await expect(handler(fakeEvent(adminSession()) as never)).rejects.toMatchObject({ statusCode: 403 })
   })
-
 
   it('platform-admin is allowed (200-shaped response)', async () => {
     const handler = (await import('../../../server/api/v1/admin/diagnostics/network.get')).default

@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * Epic 13 admin endpoints — cross-region RBAC contract.
- *
- * Pins: an `admin` role with home region A must NOT see region B's
- * data. A `platform-admin` role can see any region. This is the
- * server-side gate behind the admin 6-tab page.
- *
- * Tests run the SQL through the handlers indirectly via the
- * requireAuth + assertion logic; the contract here is the SQL row
- * filter, exercised against testcontainers.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -35,7 +24,6 @@ beforeAll(async () => {
   regionAId = a!.id
   regionBId = b!.id
 
-  // 1 BU + 2 teammates per region.
   for (const [r, label] of [[regionAId, 'a'], [regionBId, 'b']] as const) {
     const [bu] = await t.db
       .insert(schema.orgUnit)
@@ -120,8 +108,6 @@ function ev(opts: { session: Session; body: unknown }) {
   return e as unknown as Parameters<typeof mapPost>[0]
 }
 
-// Lazy: adminAId/finopsId/regionAId are only populated once beforeAll has run,
-// which is guaranteed by the time any `it()` body calls these.
 const adminASession = (): Session => ({
   teammateId: adminAId,
   email: 'admin-a@example.com',
@@ -149,11 +135,8 @@ describe('admin region SQL contract', () => {
     `)
     const aList = [...rowsA].map((r) => r.email)
     const bList = [...rowsB].map((r) => r.email)
-    // Region A also carries the admin / platform-admin fixtures used by the
-    // github/map region-clamp tests below (admin-a@, finops-a@).
     expect(aList).toEqual(['admin-a@example.com', 'finops-a@example.com', 'one-a@example.com', 'two-a@example.com'])
     expect(bList).toEqual(['one-b@example.com', 'two-b@example.com'])
-    // No leakage.
     expect(aList.some((e) => e.endsWith('-b@example.com'))).toBe(false)
     expect(bList.some((e) => e.endsWith('-a@example.com'))).toBe(false)
   })
@@ -177,8 +160,6 @@ describe('admin region SQL contract', () => {
     const list = [...counts]
     expect(list.length).toBe(2)
     const byRegion = new Map(list.map((r) => [r.region_id, Number(r.count)]))
-    // Region A: the 2 base fixtures + the admin/platform-admin fixtures added for
-    // the github/map region-clamp tests below. Region B: the 2 base fixtures only.
     expect(byRegion.get(regionAId)).toBe(4)
     expect(byRegion.get(regionBId)).toBe(2)
   })
@@ -214,22 +195,18 @@ describe('github/map region clamp — both ends (server-api-app:idor:0004 / T3-x
   })
 
   it('region-A admin re-maps a login currently bound to a region-B teammate → 403, binding unchanged', async () => {
-    // platform-admin binds it to the region-B teammate first (the SOURCE binding).
     await mapPost(ev({
       session: orgWideSession(),
       body: { enterpriseId: ghEnterpriseId, teammateId: teammateOneBId, login: 'octo-bound-b' },
     }))
     expect(await boundTeammateId('octo-bound-b')).toBe(teammateOneBId)
 
-    // region-A admin tries to pull it to their OWN (region-A) teammate — denied even though the
-    // TARGET is in-region, because the CURRENTLY-bound teammate is region B (the mirror-image leak).
     await expect(
       mapPost(ev({
         session: adminASession(),
         body: { enterpriseId: ghEnterpriseId, teammateId: teammateOneAId, login: 'octo-bound-b' },
       })),
     ).rejects.toMatchObject({ statusCode: 403 })
-    // The binding must be untouched — still region B.
     expect(await boundTeammateId('octo-bound-b')).toBe(teammateOneBId)
   })
 
@@ -259,7 +236,6 @@ describe('github/map region clamp — both ends (server-api-app:idor:0004 / T3-x
   })
 
   it('platform-admin re-maps a login bound to a region-B teammate over to a region-A teammate → succeeds', async () => {
-    // Bound to region B by the previous test; platform-admin can freely re-bind across regions.
     const res = (await mapPost(ev({
       session: orgWideSession(),
       body: { enterpriseId: ghEnterpriseId, teammateId: teammateOneAId, login: 'octo-finops-b' },

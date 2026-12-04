@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * aggregate-rollup materializer (brief §6.1) — the consumption-dashboard
- * read path. Gates (night sprint N1):
- *   - parity: aggregate sums re-add EXACTLY to ledger sums per scope
- *   - idempotency: re-run rewrites identical cells (no drift, no dupes)
- *   - empty-table self-bootstrap reports mode='backfill'
- *   - re-tag correctness: moving a conversation to a project after the
- *     day was materialised updates BOTH project-scope and removes nothing
- *     from teammate scope
- *   - advisory split: tier-2 cost lands in advisory_cost_usd
- *   - RLS bridge (mig 0046): teammate sees own cells; project members see
- *     project cells; non-members see none
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
@@ -23,9 +10,7 @@ import { runAggregateRollup } from '../../../server/workers/aggregate-rollup'
 import { withRlsContext } from '../../../server/db/rls'
 
 let t: TestDb
-// Non-owner role so RLS actually applies (owners bypass policies). Role names
-// are test-local (NOT tokenscope_app) so this file never collides with
-// rls.test.ts on a shared cluster; dropped in afterAll.
+// why(rls): a non-owner role, because owners bypass policies.
 let scopedClient: ReturnType<typeof postgres>
 let scopedDb: PostgresJsDatabase<typeof schema>
 let devId: string
@@ -87,20 +72,11 @@ beforeAll(async () => {
     costOwningUnitId: orgUnitId,
   })
 
-  // Ledger fixture, recent days (inside the incremental ts_recorded window):
-  //   - tagged conversation on AGG-P1: two models × two token types, one
-  //     tier-2 row for the advisory split
-  //   - untagged conversation (no project) for the re-tag scenario
   const now = Date.now()
-  // "today-ish": now - 2h, but clamped to the start of the current UTC day so a
-  // run in the first two UTC hours doesn't push this back into YESTERDAY. That
-  // bug left no current-day aggregate cell, so the partial-backfill test's
-  // "today's cells survive the `< today` delete" assertion saw 0 rows and failed
-  // (only between 00:00–02:00 UTC). Outside that window this is exactly now - 2h.
   const todayStartUtc = new Date(now)
   todayStartUtc.setUTCHours(0, 0, 0, 0)
-  const day0 = new Date(Math.max(todayStartUtc.getTime(), now - 2 * 3_600_000)) // today (UTC)
-  const day1 = new Date(now - 26 * 3_600_000) // yesterday-ish
+  const day0 = new Date(Math.max(todayStartUtc.getTime(), now - 2 * 3_600_000))
+  const day1 = new Date(now - 26 * 3_600_000)
   const rows: Array<{
     conv: string
     proj: string | null
@@ -208,9 +184,6 @@ describe('runAggregateRollup', () => {
   })
 
   it('idempotency: re-run leaves identical cells (no dupes, no drift)', async () => {
-    // Mode is gated on worker_run (not row count): record the completed
-    // backfill the dispatcher would have persisted, so this run goes
-    // incremental — exactly the production transition.
     await t.client`
       INSERT INTO worker_run (worker_name, status, result, started_at)
       VALUES ('aggregate-rollup', 'success', '{"backfillComplete":true}'::jsonb, now())
@@ -228,9 +201,6 @@ describe('runAggregateRollup', () => {
   })
 
   it('re-tag: assigning an old conversation to a project re-keys its days into project scope', async () => {
-    // Simulate the assign endpoint: ledger UPDATE (incl. the ts_recorded bump
-    // tagSessionTx does, which is the incremental recompute signal) +
-    // session_assignment write.
     await t.client`
       UPDATE attribution_record SET project_id = ${projectId}::uuid,
              cost_owning_unit_id = ${orgUnitId}::uuid, ts_recorded = now()
@@ -253,11 +223,9 @@ describe('runAggregateRollup', () => {
       SELECT COALESCE(SUM(cost_usd), 0)::text AS cost
       FROM attribution_record WHERE project_id = ${projectId}::uuid
     `
-    // Project scope now includes the re-tagged conversation's spend.
     expect(Number(aggP!.cost)).toBeCloseTo(Number(ledgerP!.cost), 6)
-    expect(Number(aggP!.cost)).toBeGreaterThan(0.7) // 0.76 fixture total
+    expect(Number(aggP!.cost)).toBeGreaterThan(0.7)
 
-    // Teammate scope unchanged by the re-tag (teammate axis is stable).
     const [aggT] = await t.client<{ cost: string }[]>`
       SELECT SUM(total_cost_usd)::text AS cost
       FROM attribution_aggregate WHERE scope_type = 'teammate' AND scope_id = ${devId}::uuid
@@ -289,25 +257,16 @@ describe('runAggregateRollup', () => {
       )
 
     const dev = await asUser(devId)
-    expect(dev.own).toBeGreaterThan(0) // self cells visible
-    expect(dev.proj).toBeGreaterThan(0) // member sees project cells
+    expect(dev.own).toBeGreaterThan(0)
+    expect(dev.proj).toBeGreaterThan(0)
 
     const stranger = await asUser(otherId)
-    expect(stranger.own).toBe(0) // dev's teammate cells invisible to other
-    expect(stranger.proj).toBe(0) // non-member sees no project cells
+    expect(stranger.own).toBe(0)
+    expect(stranger.proj).toBe(0)
   })
 
-  // S11 (a): the case above connects as a NON-OWNER role specifically so the
-  // policies execute — production has no such role. The app connects as the
-  // table OWNER (infra/modules/keyvault-secrets.bicep administratorLogin), which
-  // bypasses RLS entirely unless FORCE ROW LEVEL SECURITY is set (deliberately
-  // not set this sprint — see drizzle/migrations/0098_rls_policy_convergence.sql).
-  // Without this case, this file would certify a control production does not
-  // have: the "stranger denied" assertion above could pass while the real
-  // deployed app enforces nothing at all.
+  // why(rls): production connects as the table owner, which bypasses RLS; the non-owner cases alone would certify a control production lacks.
   it('the OWNER connection bypasses RLS entirely — matches production topology', async () => {
-    // Same query the "stranger" sub-case above ran and was DENIED for, run as
-    // the owner (t.client, not scopedClient/scopedDb) — it must see it.
     const own = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM attribution_aggregate
       WHERE scope_type = 'teammate' AND scope_id = ${devId}::uuid
@@ -316,10 +275,6 @@ describe('runAggregateRollup', () => {
   })
 
   it('partial-backfill recovery: a non-empty table with NO completion marker re-backfills (no permanent gap)', async () => {
-    // Reproduce the crash: wipe the completion marker and delete a swathe of
-    // already-materialised days, leaving the table non-empty but incomplete.
-    // The OLD row-count gate would flip to incremental (2d ts_recorded) and
-    // strand these old days forever; the worker_run gate must re-backfill.
     await t.client`DELETE FROM worker_run WHERE worker_name = 'aggregate-rollup'`
     await t.client`
       DELETE FROM attribution_aggregate
@@ -328,14 +283,12 @@ describe('runAggregateRollup', () => {
     const remaining = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM attribution_aggregate
     `
-    // table is non-empty (today's cells survive) but missing yesterday's
     expect(Number(remaining[0]!.n)).toBeGreaterThan(0)
 
     const result = await runAggregateRollup(t.db)
-    expect(result.mode).toBe('backfill') // re-entered backfill, not incremental
+    expect(result.mode).toBe('backfill')
     expect(result.backfillComplete).toBe(true)
 
-    // Full horizon restored: aggregate teammate total == ledger again.
     const [ledgerT] = await t.client<{ cost: string }[]>`
       SELECT SUM(cost_usd)::text AS cost FROM attribution_record WHERE teammate_id = ${devId}::uuid
     `

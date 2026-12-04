@@ -1,23 +1,3 @@
-/*
- * journey-emit — the "attribute a session" seam for the end-to-end
- * journey E2E, driven through the REAL ingestion pipeline (no shortcut
- * straight into attribution_record):
- *
- *   1. mint a instance_attestation row for (teammate, project) — the same
- *      shape POST /api/v1/instances/attest writes
- *   2. POST deterministic token spans to fake-azure-monitor /admin/ingest
- *      (the stand-in for Claude Code's OTel export → Azure Monitor)
- *   3. run the REAL azure-monitor-read joiner, which binds the spans to
- *      the attested identity, prices them against the seeded rate card,
- *      and writes attribution_record rows
- *
- * Everything but the OTel source is production code. Called from the
- * Playwright journey spec (Node context) between browser steps.
- *
- * Deterministic spans: 4,000,000 input + 2,000,000 output tokens →
- * $12.00 + $30.00 = $42.00 against the 0004 default rate card. Visible,
- * stable, and well under the lead developer's $600 cap.
- */
 import { createHash, randomUUID } from 'node:crypto'
 import postgres from 'postgres'
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -42,7 +22,6 @@ function sha256Hex(input: string): string {
   return createHash('sha256').update(input).digest('hex')
 }
 
-/** Resolve seeded teammate ids by email (the browser doesn't know ids). */
 export async function resolveTeammateIds(emails: string[]): Promise<Record<string, string>> {
   const dbUrl = process.env.DATABASE_URL
   if (!dbUrl) throw new Error('journey-emit: DATABASE_URL not set')
@@ -75,23 +54,10 @@ interface ResolvedAssignment {
   cost_owning_unit_id: string
 }
 
-/**
- * Emit a real attributed session for one (teammate, project). The
- * teammate need not be assigned to the project — cross-team contribution
- * is allowed by the model — but BOTH must exist.
- */
 export async function emitSessionForAssignment(opts: {
   teammateEmail: string
   projectCode: string
   spans?: Array<{ tokens: number; tokenType: string }>
-  /*
-   * When the spans are dated. Defaults to now, which is what the original
-   * caller wanted — but "now" is TODAY, and today is the still-filling day that
-   * reporting surfaces deliberately treat as unsettled
-   * (docs/design/clock-and-day-boundary.md). A spec that asserts on a reporting
-   * total therefore has to emit into a SETTLED day or it will read a legitimate
-   * zero and look like a pipeline break.
-   */
   at?: Date
 }): Promise<EmitResult> {
   const dbUrl = process.env.DATABASE_URL
@@ -132,14 +98,10 @@ export async function emitSessionForAssignment(opts: {
       model: MODEL,
       tsEvent: new Date(baseTs - i * 1000).toISOString(),
       sourceRunId: `journey-${sessionId.slice(0, 8)}-${i}`,
-      // B′ (ADR-0004): the joiner attributes by the EMITTED project hash and
-      // SKIPS records without one. Stamp it (mirrors scripts/emit-data.ts) — the
-      // attestation's hash alone isn't enough. (This helper predates B′.)
       projectCodeHash: a.project_code_hash,
       claudeSessionId: sessionId,
     }))
 
-    // 1) push spans to the fake Azure Monitor (the OTel-source stand-in)
     const res = await fetch(`${endpoint}/admin/ingest`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -149,7 +111,6 @@ export async function emitSessionForAssignment(opts: {
       throw new Error(`journey-emit: /admin/ingest HTTP ${res.status}: ${await res.text()}`)
     }
 
-    // 2) mint the attestation row (same shape as the attest endpoint)
     await db.execute(sql`
       INSERT INTO instance_attestation
         (instance_id, principal_oid, principal_email, teammate_id,
@@ -163,7 +124,6 @@ export async function emitSessionForAssignment(opts: {
       ON CONFLICT (instance_id) DO NOTHING
     `)
 
-    // 3) run the REAL joiner scoped to this session
     const joiner = await runReadJoiner(db, reader, { sessionIds: [sessionId] })
 
     return {

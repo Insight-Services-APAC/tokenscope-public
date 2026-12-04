@@ -1,19 +1,4 @@
-/*
- * POST /api/v1/admin/reconciliation/enterprises/{id}/copilot-rate-plans —
- * create a new effective-dated Copilot rate plan (ADR-0011 D9, design §5.3).
- *
- * Body (zod): { validFrom: ISO date/timestamp, validTo?: ISO date/timestamp | null,
- *   flatSeatPriceUsd?: number | null, includedAllowanceUsd?: number | null, notes?: string }.
- *
- * FORECAST/SHOWBACK input ONLY — never reconstructs copilot_pool_bill's bill-anchored
- * license/overage figures (those stay read straight off the enterprise billing usage
- * report). Non-overlapping per enterprise: a live open-ended plan starting before
- * `validFrom` is auto-truncated to end at `validFrom` in the SAME audited write (the
- * ordinary "this plan supersedes the current one" workflow); any OTHER overlap 409s.
- *
- * RBAC: requireRole(platform-admin) + assertSameOrigin. Audited.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole } from '../../../../../../auth/rbac'
@@ -26,6 +11,7 @@ import {
   createCopilotRatePlan,
   CopilotRatePlanError,
 } from '../../../../../../governance/copilot-rate-plan'
+import { clientAddress } from '../../../../../../utils/client-address'
 
 const Body = z.object({
   validFrom: z.string().datetime({ offset: true }).or(z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isRealUtcDay, 'not a real calendar day')),
@@ -40,12 +26,11 @@ const Body = z.object({
 })
 
 export default defineEventHandler(async (event) => {
-  // provider_enterprise has no region column, so platform-admin is the only clamp.
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const providerEnterpriseId = requireUuidParam(event, 'id', 'provider-enterprise id')
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

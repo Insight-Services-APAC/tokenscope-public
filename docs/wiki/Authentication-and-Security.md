@@ -47,7 +47,7 @@ resolved by `requireReportScope`.
 5. Every request carries that cookie to `tryAuth`.
 6. `tryAuth` decrypts it and reads the claims. Without `oid` or `email` there is no session.
 7. One query loads the teammate by `entra_oid`, together with `revoked_at` and `is_active`.
-8. On first sign-in only: a UPN on the directory-exclusion list is refused with 403; a bill-provisioned row with the same email is adopted; otherwise the teammate is inserted (`ON CONFLICT (entra_oid) DO NOTHING`) as `platform-admin` if the email matches `NUXT_BOOTSTRAP_ADMIN_EMAIL`, else `developer`, homed on the first region's `__UNPLACED__` unit, with a `teammate-jit-created` audit row.
+8. On first sign-in only: a UPN on the directory-exclusion list, or a missing or blank UPN while exclusion patterns exist (the token must carry the UPN claim), is refused with 403; a bill-provisioned row with the same email is adopted only when the directory maps that email to the signing-in oid; otherwise the teammate is inserted (`ON CONFLICT (entra_oid) DO NOTHING`) as `platform-admin` if the email matches `NUXT_BOOTSTRAP_ADMIN_EMAIL` and the directory confirms it for that oid (unset the variable once an admin exists; while the directory can't be reached that first sign-in is refused and creates no row, and a later try succeeds), else `developer`, homed from the directory (a 3-second lookup: the unit of the nearest manager-chain owner, or the region from the directory region rules, on that region's `__UNPLACED__` unit) and falling back to the first region's `__UNPLACED__` unit when the person is not in the directory, no rule matches, or the lookup fails or times out, with a `teammate-jit-created` audit row.
 9. The session survives only if `is_active` is true and the cookie's login time is not earlier than `revoked_at`.
 10. The handler gets a frozen `Session` cached on the request, or `requireAuth` returns 401.
 
@@ -267,7 +267,7 @@ the `revoke-all` lever mig 0130 added was removed by mig 0158 (owner ruling
 2026-10-15).
 
 **To grant report access** (requires Admin — the
-roster is org-wide only): **Admin → Policies → Report access** → search the
+roster is org-wide only): **Admin → Settings → Report access** → search the
 teammate by name or email → pick the permission (*Operational reporting* or
 *Finance reporting*, table below) → optionally set an expiry → confirm. It is enforced on the teammate's very next report request; the
 *Reporting* entry appears (or disappears) in their navigation on their next page
@@ -395,7 +395,7 @@ grants are the per-person widenings on top.
   gate) with **no region-admin read access at all**: a per-teammate grant
   roster is company-wide PII. POST is CSRF-protected, requires
   an active non-provisional target, and 409s on a live duplicate; DELETE is a
-  soft revoke (history preserved). Editable at Admin → Policies → Report
+  soft revoke (history preserved). Editable at Admin → Settings → Report
   access; `/admin/policies/report-visibility` redirects there. A role demotion does **not** retract an already-active grant
   (designed persistence — a grant is keyed on teammate id alone); the roster
   shows each holder's current role so a stale grant is visible, and
@@ -588,6 +588,37 @@ went-silent) **feeds** the revoke decision — it never performs it.
 - `verifyInternalRequest` (`server/auth/internal-request.ts`). Key `NUXT_INTERNAL_WORKER_HMAC_KEY` is **deliberately separate** from `NUXT_HMAC_SESSION_KEY` — blast-radius separation (leaked worker key can't replay user sessions, vice-versa).
 - Both keys require ≥32 chars and ≥3.5 bits/byte Shannon entropy (long-but-trivial keys rejected).
 
+## System identities: the project cost feed
+
+A second way in besides a person's session and a device's emit credential: a **system
+identity** is the credential a timesheet or project system presents to `GET /api/v1/feed/project-costs`
+(see [Project Cost Feed](Project-Cost-Feed.md)).
+
+- **Token.** `tsk_` plus 32 random bytes in base64url, shown once at creation. Only its HMAC-SHA-256
+  hash (the session HMAC key, `hashSessionToken`) and its last four characters are stored in `system_client`.
+  The shape is checked before any lookup.
+- **Session key.** The hash uses `NUXT_HMAC_SESSION_KEY`. Rotating that key invalidates **every** system token at once
+  (each call is then refused as "not recognised", and nothing is audited because the token matches no identity). After a
+  rotation, create new identities and give their tokens to the calling systems.
+- **Lookup.** `system_client` is admin-only by the routes (`requireRole`) and no identity exists when a token is presented, so the
+  lookup is `system_client_lookup(hash)` (migration 0211): `SECURITY DEFINER`, empty `search_path`, one hash in,
+  at most one client out with its creator's RLS context. Every read after that runs under the creator's identity.
+- **Scope.** Named regions or named projects (a `CHECK` makes it one kind, non-empty), enforced in the SQL of the
+  feed (`scopedProjects` in `server/system-access/project-costs.ts`): a region scope is `project.region_id`, a project scope
+  is `project.id`, and everything else reads only the ids that come back.
+- **Revocation.** `revoked_at` is read on every call, so a revoked token is refused on the next one (401, audited).
+- **Rate limit.** Per identity per UTC minute (default 10, 1 to 20), counted in one statement; over it is a 429
+  with `Retry-After`. It runs before the revoked check, so a revoked token cannot write audit rows without bound. The platform's
+  limiters apply as well and sit well above it (the app at 1,200 calls per token and 3,000 per address per 5 minutes, counted per replica; with
+  Front Door, its WAF at 6,000 per address by default). Their refusals are not in the feed's problem shape.
+- **Creator.** The identity keeps working when its creator is demoted or leaves: nothing checks the creator after creation, and the
+  creator's role is only the context the queries run under. Admins revoke the identities of departed creators.
+- **Audit.** `system-client-created` and `system-client-revoked` (by the admin), and per call `system-client-read`,
+  `system-client-failed` (the read errored; no error text) or
+  `system-client-denied` (reasons `revoked`, `rate-limited`, `bad-request`, `bad-window`), actor `system-client:<id>`.
+  The token and its hash are never written to the audit trail. A token that matches nothing is logged, not audited.
+- **Admin.** Listing, creating and revoking are `platform-admin` only; the list never returns the token or hash.
+
 ## CSRF protection
 
 `assertSameOrigin` (`server/auth/csrf.ts`) on `POST`/`PUT`/`PATCH`/`DELETE`:
@@ -650,15 +681,13 @@ your WAF/edge) is the edge control:
   it: it has to be set on the revision by hand, and the next apply drops it.
 - `/api/health` is **exempt** — Container Apps' internal LB probes it directly (blocking it would loop-restart replicas).
 - Plain equality compare (the AFD ID is not a secret: it is in deployment outputs, workflow inputs and parameter files); logs record only path + a coarse header-present signal, never the expected/received ID.
-- With `frontDoorId` set, the rate limiter keys on Front Door's `X-Azure-SocketIP`
-  (`NUXT_SECURITY_RATE_LIMITER_IP_HEADER`), the TCP peer Front Door saw, instead
-  of the spoofable first `X-Forwarded-For` hop. Not `X-Azure-ClientIP`, which
-  follows a caller's `X-Forwarded-For`.
+- One helper (`server/utils/client-address.ts`) gives the client address to the rate limiter (`server/middleware/rate-limit.ts`) and to the audit rows that record an address. With `frontDoorId` set it is Front Door's `X-Azure-SocketIP`, the TCP peer Front Door saw. Not `X-Azure-ClientIP`, which follows a caller's `X-Forwarded-For`. Without Front Door it is the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` places from the right (default 1; 0 when nothing is in front), else the socket peer.
+- Signed-in requests are counted on their session (or bearer credential), anonymous ones on the address; a forged credential still counts against a per-address ceiling. Limits are the `RATE_LIMIT_*` settings in [Configuration](../CONFIGURATION.md) and apply per replica.
 
 ## Audit logging
 
 - All security-relevant actions go through `recordAuditEvent` (`server/db/audit.ts`), the single allocation point for the **append-only** `audit_event` table. A DB trigger blocks `UPDATE`/`DELETE` — written rows are immutable. Handlers must never insert directly.
-- Events: `teammate-jit-created`, `session-attested`, `emit-handoff-minted`, `emit-provisioned`, `persona-impersonation`, `report-access-granted`, `report-access-revoked` (incl. an `expired-superseded` reason on an automatic re-grant supersede), `report-scope-denied` (payload carries `permissions`), `project-manager-granted` / `project-manager-revoked`, admin mutations (incl. grant revocation). Writes a PM makes on their own project record `via: 'project-manager'` in the payload. Each row carries actor (teammate id or system), subject, payload, optional IP / user-agent.
+- Events: `teammate-jit-created`, `session-attested`, `emit-handoff-minted`, `emit-provisioned`, `persona-impersonation`, `report-access-granted`, `report-access-revoked` (incl. an `expired-superseded` reason on an automatic re-grant supersede), `report-scope-denied` (payload carries `permissions`), `project-manager-granted` / `project-manager-revoked`, `system-client-created` / `system-client-revoked` / `system-client-read` / `system-client-failed` / `system-client-denied`, admin mutations (incl. grant revocation). Writes a PM makes on their own project record `via: 'project-manager'` in the payload. Each row carries actor (teammate id or system), subject, payload, optional IP / user-agent.
 
 ## Known gaps
 
@@ -666,7 +695,7 @@ Each of these has a disposition in the [Security Overview](Security-Overview.md)
 risk register; this is the mechanism-level view of the same list.
 
 - **CSP `style-src` allows `'unsafe-inline'`** (`nuxt.config.ts`) — baseline gap `@nuxt/ui` v4 requires for injected styles. Rest of CSP is tighter: `frame-ancestors 'none'` (clickjacking — never iframed by design), constrained `img-src`/`font-src`.
-- **Origin enforcement depends on configuration.** The header check runs only once `frontDoorId` is set; until then (and in the own-WAF shape) the network perimeter is the control, and nuxt-security's global rate limiter stays keyed on the first `X-Forwarded-For` hop, which a caller can spoof. On the public sandbox posture with Front Door Standard there is no network perimeter: between the apply that adds Front Door and the one that sets `frontDoorId` the app is reachable directly, and afterwards a direct caller holding the (non-secret) Front Door ID still skips the WAF and chooses the `X-Azure-SocketIP` the limiter keys on. Accepted for the example deployment.
+- **Origin enforcement depends on configuration.** The header check runs only once `frontDoorId` is set; until then (and in the own-WAF shape) the network perimeter is the control, and the rate limiter and the recorded audit address use the `X-Forwarded-For` entry `TRUSTED_PROXY_HOPS` names, which a caller can choose when nothing trusted is in front (set it to 0 there). On the public sandbox posture with Front Door Standard there is no network perimeter: between the apply that adds Front Door and the one that sets `frontDoorId` the app is reachable directly, and afterwards a direct caller holding the (non-secret) Front Door ID still skips the WAF and chooses the `X-Azure-SocketIP` the limiter and audit rows use (it selects their own bucket and address, nothing else). Accepted for the example deployment.
 - **Postgres connections encrypt but do not authenticate the server.** The `verify-full` change and a single connection factory are in code and the pre-flight **warns**; it takes effect only on an apply of `main.bicep` that rewrites the `DATABASE_URL` secret.
 - **The anonymous OAuth registration ceiling is per-process.** The per-source sliding window is an in-memory counter, so it is one ceiling per replica, not one per deployment. The global client cap and the 1-hour abandonment sweep are what actually bound it.
 - **A live emit handoff code appears in the agent transcript** for its ~5-minute, single-use, instance-bound life. That is the accepted cost of keeping the *durable* credential out of the LLM channel entirely.

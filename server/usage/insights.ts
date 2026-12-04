@@ -1,28 +1,10 @@
-/*
- * Insights engine — evidence-based usage findings + personalised lever
- * estimates (brief §4.2, adapted from AEUF's pattern-detector / R-lever
- * architecture with per-dev thresholds and OUR rate cards).
- *
- * Product principles enforced here:
- *   - evidence before advice: a lever shows a $ estimate ONLY when its
- *     detector fired on the dev's own 28-day window;
- *   - personalised: estimates derive from the dev's own cells × rate-card
- *     lines (a documented list-ratio fallback covers wildcard-only cards);
- *   - honest: every estimate carries its method in `evidence`, and
- *     conservatism factors are explicit constants, not vibes.
- *
- * Pure core: detectors take pre-fetched cells/catalog/rates and return
- * Finding[] — unit-testable with zero DB. Fetch helpers live at the bottom.
- */
 import { sql } from 'drizzle-orm'
+import { PgTransaction } from 'drizzle-orm/pg-core'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { classifyQuerySource } from '../../shared/usage/query-source'
+import { classifyQuerySource, MAIN_EXACT, MAIN_PREFIXES } from '../../shared/usage/query-source'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-// ── Shapes ───────────────────────────────────────────────────────────────
-
-/** One aggregate cell (teammate scope, daily grain) inside the window. */
 export interface InsightCell {
   day: string
   tool: string
@@ -39,11 +21,6 @@ export interface CatalogEntry {
   sort_order: number
 }
 
-/**
- * One behavioural-signal aggregate cell (teammate scope, 28-day window),
- * grouped by (tool, signal_name) with count/sum/min/max — the NON-billing lane
- * (mig 0065). avg = sum/count. Detectors read these; tokens never mix in.
- */
 export interface SignalCell {
   tool: string
   signal_name: string
@@ -53,7 +30,6 @@ export interface SignalCell {
   max_value: number
 }
 
-/** Flattened rate_line (active card). model NULL = wildcard default. */
 export interface RateLineLite {
   unit: string
   model: string | null
@@ -63,18 +39,17 @@ export interface RateLineLite {
 
 export type PracticeGroup = 'tool-mastery' | 'context-management' | 'session-hygiene'
 
-/** Every detector id — the ack endpoint's allowlist (single source). */
 export const FINDING_IDS = [
   'cache-hit-starvation',
   'cache-write-churn',
   'frontier-overreliance',
   'model-concentration',
   'aux-overhead',
-  // Copilot behavioural-signal detectors (mig 0065 lane; design:
-  // docs/design/copilot-usage-signals.md). Informational (no $ estimate).
   'tool-surface-bloat',
   'context-saturation',
   'turn-churn',
+  'thinking-on-routine-work',
+  'subagents-on-frontier',
 ] as const
 export type FindingId = (typeof FINDING_IDS)[number]
 
@@ -83,72 +58,47 @@ export interface Finding {
   severity: 'low' | 'medium'
   group: PracticeGroup
   headline: string
-  /** Structured metrics backing the headline — every number the UI shows. */
   evidence: Record<string, number | string | null>
-  /** Playbook levers this finding is evidence for (R1–R6). */
   related_levers: string[]
-  /** Personalised $/month estimate; null = informational finding. */
   estimated_monthly_savings_usd: string | null
 }
 
-// ── Thresholds (brief §4.2 — sign-off 2026-06-10) ───────────────────────
-
 export const THRESHOLDS = {
-  /** cache-hit-starvation: hit ratio below this on enough prompt volume. */
   CACHE_HIT_MIN_RATIO: 0.25,
   CACHE_HIT_MIN_PROMPT_TOKENS: 2_000_000,
-  /** Savings model: what the ratio could plausibly rise to with R2/R3. */
   CACHE_HIT_TARGET_RATIO: 0.5,
-  /** cache-write-churn: writes exceeding reads by this factor. */
   CACHE_CHURN_WRITE_OVER_READ: 1.5,
   CACHE_CHURN_MIN_CACHE_TOKENS: 2_000_000,
-  /** frontier-overreliance (per-dev floors, not AEUF's org floors). */
   FRONTIER_MIN_SHARE: 0.8,
   FRONTIER_MIN_SPEND_USD: 50,
   FRONTIER_MIN_CLASSIFIED_RATIO: 0.5,
-  /** model-concentration. */
   CONCENTRATION_TOP_SHARE: 0.9,
   CONCENTRATION_MAX_DISTINCT: 2,
   CONCENTRATION_MIN_SPEND_USD: 50,
-  /** aux-overhead: harness lanes vs everything classified. */
   AUX_MIN_TOKEN_SHARE: 0.15,
   AUX_MIN_TOKENS: 1_000_000,
-  /**
-   * aux-overhead: the FLOOR ON THE OTHER HALF OF THE RATIO. `aux_share` is
-   * aux/(main+aux), so an empty (or near-empty) main lane pins it at ~1 whatever
-   * the aux volume is — "no conversation-lane signal" wearing the costume of
-   * "all of your volume is overhead". 10k tokens is a couple of real turns: below
-   * it the main lane is noise, not a denominator, and the detector stays silent.
-   */
   AUX_MIN_MAIN_TOKENS: 10_000,
-  /** Estimate conservatism: applied to behavioural-change estimates. */
   CONSERVATISM: 0.5,
-  /** Workhorse/frontier blended-rate ratio when the rate card is
-   * wildcard-only (Anthropic list: Sonnet ≈ 1/5 of Opus per token). */
   LIST_RATIO_FALLBACK: 0.2,
-  /** Findings with an estimate at/above this are severity 'medium'. */
   MEDIUM_SEVERITY_MIN_USD: 10,
-  /** 28-day window → calendar-month scale. */
   MONTHLY_SCALE: 30 / 28,
-  // ── Copilot behavioural signals (mig 0065) — PROVISIONAL, MS/Anthropic-informed.
-  // These are sign-off constants awaiting real-data calibration (see design doc).
-  /** Min signal observations in the window before a behavioural detector fires. */
   SIGNAL_MIN_SAMPLES: 20,
-  /** tool-surface-bloat: avg tool definitions / MCP servers loaded per request. */
-  TOOL_BLOAT_AVG_TOOLS: 30, // MS field guidance: ~13 essential vs ~40 loaded
+  TOOL_BLOAT_AVG_TOOLS: 30,
   TOOL_BLOAT_AVG_MCP: 6,
-  /** context-saturation: peak AND typical % of the context window used. */
   CTX_SATURATION_MAX_PCT: 90,
   CTX_SATURATION_AVG_PCT: 60,
-  /** turn-churn: avg agent-turn iterations per invocation. */
   TURN_CHURN_AVG: 8,
+  OUTPUT_HEAVY_MIN_SHARE: 0.35,
+  OUTPUT_HEAVY_BASELINE_SHARE: 0.2,
+  OUTPUT_HEAVY_MIN_SPEND_USD: 50,
+  OUTPUT_HEAVY_MAX_AVG_TURNS: 4,
+  OUTPUT_COHORT_MIN_PEOPLE: 10,
+  SUBAGENT_FRONTIER_MIN_SHARE: 0.5,
+  SUBAGENT_MIN_SPEND_USD: 20,
 } as const
 
 const usd = (n: number) => n.toFixed(2)
 
-// ── Tier resolution ─────────────────────────────────────────────────────
-
-/** Substring match against lower(model), first match by sort_order. */
 export function resolveTier(model: string, catalog: CatalogEntry[]): CatalogEntry['tier'] | null {
   const id = model.toLowerCase()
   let best: CatalogEntry | null = null
@@ -159,9 +109,6 @@ export function resolveTier(model: string, catalog: CatalogEntry[]): CatalogEntr
   return best?.tier ?? null
 }
 
-// ── Rate helpers ─────────────────────────────────────────────────────────
-
-/** $/token for a unit, preferring an exact-model line over the wildcard. */
 function ratePerToken(lines: RateLineLite[], unit: string, model: string): number | null {
   const candidates = lines.filter((l) => l.unit === unit && l.unit_qty > 0)
   const exact = candidates.find((l) => l.model === model)
@@ -170,11 +117,6 @@ function ratePerToken(lines: RateLineLite[], unit: string, model: string): numbe
   return line.unit_cost_usd / line.unit_qty
 }
 
-/**
- * AEUF's blended $/turn (5k input / 1k output / 40% cached) over OUR rate
- * lines — used for the workhorse-vs-frontier cost ratio. Null when the card
- * has no rates for the model (caller falls back to LIST_RATIO_FALLBACK).
- */
 export function blendedCostPerTurn(lines: RateLineLite[], model: string): number | null {
   const input = ratePerToken(lines, 'input', model)
   const output = ratePerToken(lines, 'output', model)
@@ -183,9 +125,16 @@ export function blendedCostPerTurn(lines: RateLineLite[], model: string): number
   return 5000 * 0.6 * input + 5000 * 0.4 * cached + 1000 * output
 }
 
-// ── Compounding (AEUF forecast.py:87 port) ───────────────────────────────
+// why(invariant): one definition of "what a workhorse-tier turn costs against a frontier turn", used by the personal finding and the unit forecast so the two quote the same ratio.
+export function cheaperModelPriceRatio(lines: RateLineLite[], frontierModel: string): { ratio: number; method: string } {
+  const frontierTurn = blendedCostPerTurn(lines, frontierModel)
+  const workhorseTurn = blendedCostPerTurn(lines, 'claude-sonnet')
+  if (frontierTurn != null && workhorseTurn != null && workhorseTurn < frontierTurn) {
+    return { ratio: workhorseTurn / frontierTurn, method: 'blended $/turn ratio from rate card' }
+  }
+  return { ratio: THRESHOLDS.LIST_RATIO_FALLBACK, method: `list-ratio fallback (${THRESHOLDS.LIST_RATIO_FALLBACK})` }
+}
 
-/** Multiplicative compounding of savings fractions: 1 − Π(1 − sᵢ). */
 export function compoundSavings(fractions: number[]): number {
   let multiplier = 1
   for (const s of fractions) {
@@ -193,8 +142,6 @@ export function compoundSavings(fractions: number[]): number {
   }
   return 1 - multiplier
 }
-
-// ── Detectors ────────────────────────────────────────────────────────────
 
 interface LaneTotals {
   input: number
@@ -224,15 +171,13 @@ function severityFor(estimate: number | null): 'low' | 'medium' {
   return estimate !== null && estimate >= THRESHOLDS.MEDIUM_SEVERITY_MIN_USD ? 'medium' : 'low'
 }
 
-function detectCacheHitStarvation(cells: InsightCell[], lines: RateLineLite[]): Finding | null {
+function detectCacheHitStarvation(cells: InsightCell[], lines: RateLineLite[], scale: number): Finding | null {
   const t = laneTotals(cells)
   const promptTokens = t.input + t.cacheRead
   if (promptTokens < THRESHOLDS.CACHE_HIT_MIN_PROMPT_TOKENS) return null
   const hit = t.cacheRead / promptTokens
   if (hit >= THRESHOLDS.CACHE_HIT_MIN_RATIO) return null
 
-  // Savings: tokens that would move input → cache-read if the ratio rose to
-  // the target, priced at the (default-line) input-vs-cache-read delta.
   const inputRate = ratePerToken(lines, 'input', '')
   const cacheRate = ratePerToken(lines, 'cache-read', '')
   let estimate: number | null = null
@@ -240,7 +185,7 @@ function detectCacheHitStarvation(cells: InsightCell[], lines: RateLineLite[]): 
   if (inputRate != null && cacheRate != null && inputRate > cacheRate) {
     const movedTokens = (THRESHOLDS.CACHE_HIT_TARGET_RATIO - hit) * promptTokens
     estimate =
-      movedTokens * (inputRate - cacheRate) * THRESHOLDS.CONSERVATISM * THRESHOLDS.MONTHLY_SCALE
+      movedTokens * (inputRate - cacheRate) * THRESHOLDS.CONSERVATISM * scale
     method = `moved-tokens × (input − cache-read rate) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`
   }
   return {
@@ -264,16 +209,15 @@ function detectCacheHitStarvation(cells: InsightCell[], lines: RateLineLite[]): 
   }
 }
 
-function detectCacheWriteChurn(cells: InsightCell[]): Finding | null {
+function detectCacheWriteChurn(cells: InsightCell[], scale: number): Finding | null {
   const t = laneTotals(cells)
   const cacheTokens = t.cacheRead + t.cacheWrite
   if (cacheTokens < THRESHOLDS.CACHE_CHURN_MIN_CACHE_TOKENS) return null
   if (t.cacheWrite <= THRESHOLDS.CACHE_CHURN_WRITE_OVER_READ * t.cacheRead) return null
 
-  // The share of cache-write spend not "justified" by reads, conservatively.
   const justified = t.cacheWrite > 0 ? Math.min(1, t.cacheRead / t.cacheWrite) : 1
   const estimate =
-    t.cacheWriteCost * (1 - justified) * THRESHOLDS.CONSERVATISM * THRESHOLDS.MONTHLY_SCALE
+    t.cacheWriteCost * (1 - justified) * THRESHOLDS.CONSERVATISM * scale
   return {
     id: 'cache-write-churn',
     severity: severityFor(estimate),
@@ -299,6 +243,7 @@ function detectFrontierOverreliance(
   cells: InsightCell[],
   catalog: CatalogEntry[],
   lines: RateLineLite[],
+  scale: number,
 ): Finding | null {
   const byModel = new Map<string, number>()
   for (const c of cells) byModel.set(c.model, (byModel.get(c.model) ?? 0) + c.cost_usd)
@@ -321,34 +266,14 @@ function detectFrontierOverreliance(
     }
   }
   if (total < THRESHOLDS.FRONTIER_MIN_SPEND_USD) return null
-  /*
-   * DEGENERATE DENOMINATOR — refuse before dividing, not with a ternary.
-   *
-   * `share` is frontier/classified, and `classified` is only non-zero because
-   * `model_catalog` matched at least one model. An unseeded/failed catalog
-   * classifies nothing, and the finding would then be a statement about the
-   * catalog, not about the teammate. Today FRONTIER_MIN_CLASSIFIED_RATIO (0.5)
-   * makes that unreachable — which is exactly why it is stated POSITIVELY here:
-   * the invariant must not rest on the value of a threshold declared elsewhere,
-   * because setting that threshold to 0 would silently reopen it.
-   */
   if (classified <= 0) return null
   if (classified / total < THRESHOLDS.FRONTIER_MIN_CLASSIFIED_RATIO) return null
   const share = frontier / classified
   if (share <= THRESHOLDS.FRONTIER_MIN_SHARE) return null
 
-  // Workhorse/frontier blended-rate ratio from OUR rate card; documented
-  // list-ratio fallback when the card is wildcard-only (ratio would be 1).
-  const frontierTurn = blendedCostPerTurn(lines, topFrontierModel)
-  const workhorseTurn = blendedCostPerTurn(lines, 'claude-sonnet')
-  let ratio = THRESHOLDS.LIST_RATIO_FALLBACK
-  let method = `list-ratio fallback (${THRESHOLDS.LIST_RATIO_FALLBACK})`
-  if (frontierTurn != null && workhorseTurn != null && workhorseTurn < frontierTurn) {
-    ratio = workhorseTurn / frontierTurn
-    method = 'blended $/turn ratio from rate card'
-  }
+  const { ratio, method } = cheaperModelPriceRatio(lines, topFrontierModel)
   const estimate =
-    frontier * (1 - ratio) * THRESHOLDS.CONSERVATISM * THRESHOLDS.MONTHLY_SCALE
+    frontier * (1 - ratio) * THRESHOLDS.CONSERVATISM * scale
   return {
     id: 'frontier-overreliance',
     severity: severityFor(estimate),
@@ -402,11 +327,7 @@ function detectModelConcentration(cells: InsightCell[]): Finding | null {
   }
 }
 
-function detectAuxOverhead(cells: InsightCell[]): Finding | null {
-  // Unknown query_source = pre-0045 capture / attr absent — EXCLUDED from both
-  // sides so legacy data can never fabricate a finding. The main-vs-aux test is
-  // the shared classifier, NOT `=== 'main'`: no emitter sends that literal for
-  // Claude Code (shared/usage/query-source.ts).
+function detectAuxOverhead(cells: InsightCell[], scale: number): Finding | null {
   let main = 0
   let aux = 0
   let auxCost = 0
@@ -421,22 +342,11 @@ function detectAuxOverhead(cells: InsightCell[]): Finding | null {
   }
   const known = main + aux
   if (known < THRESHOLDS.AUX_MIN_TOKENS) return null
-  /*
-   * DEGENERATE DENOMINATOR — refuse, do not publish.
-   *
-   * `share` is aux/(main+aux). An empty main lane drives it to exactly 1 and
-   * turns "we have no conversation-lane signal" into the finding "100% of your
-   * volume is harness overhead", with a $/month estimate attached. Those two
-   * are not the same claim, and this detector cannot tell them apart from the
-   * ratio alone — so it declines to speak when the denominator has only one
-   * half. A missing main lane is an INGESTION question (a renamed emitter
-   * vocabulary, a dropped attribute), never a savings recommendation.
-   */
   if (main < THRESHOLDS.AUX_MIN_MAIN_TOKENS) return null
   const share = aux / known
   if (share <= THRESHOLDS.AUX_MIN_TOKEN_SHARE) return null
   const excessShare = share - THRESHOLDS.AUX_MIN_TOKEN_SHARE
-  const estimate = auxCost * (excessShare / share) * THRESHOLDS.MONTHLY_SCALE
+  const estimate = auxCost * (excessShare / share) * scale
   return {
     id: 'aux-overhead',
     severity: severityFor(estimate),
@@ -457,12 +367,6 @@ function detectAuxOverhead(cells: InsightCell[]): Finding | null {
   }
 }
 
-// ── Behavioural-signal detectors (mig 0065, Copilot lane) ────────────────────
-// These read SignalCell[] (NON-token), are informational (no $ estimate), and key
-// on the same evidence-before-advice contract. Thresholds are PROVISIONAL — see
-// docs/design/copilot-usage-signals.md. Claude emits none of these signals, so the
-// detectors are naturally inert for Claude-only teammates.
-
 interface SignalStat {
   count: number
   avg: number
@@ -470,7 +374,6 @@ interface SignalStat {
   max: number
 }
 
-/** Combined stat for a signal across cells (tool-agnostic; signals are single-tool today). */
 function signalStat(cells: SignalCell[], name: string): SignalStat | null {
   let count = 0
   let sum = 0
@@ -490,10 +393,6 @@ function signalStat(cells: SignalCell[], name: string): SignalStat | null {
 function detectToolSurfaceBloat(cells: SignalCell[]): Finding | null {
   const tools = signalStat(cells, 'tool_count')
   const mcp = signalStat(cells, 'mcp_count')
-  // Need enough samples on at least one lane to say anything.
-  // A lane only contributes (to firing AND to the headline/evidence) when it has
-  // enough samples — symmetric guards so the headline never quotes an average from
-  // a lane it deemed too thin to fire on.
   const toolsOk = !!tools && tools.count >= THRESHOLDS.SIGNAL_MIN_SAMPLES
   const mcpOk = !!mcp && mcp.count >= THRESHOLDS.SIGNAL_MIN_SAMPLES
   const toolsFire = toolsOk && tools!.avg >= THRESHOLDS.TOOL_BLOAT_AVG_TOOLS
@@ -511,7 +410,6 @@ function detectToolSurfaceBloat(cells: SignalCell[]): Finding | null {
       ' and ',
     )} are advertised to the model. Every tool's schema is re-sent as input on each request; curating to the handful you actually use trims that overhead on every turn.`,
     evidence: {
-      // null when below the sample floor — never quote an under-sampled average.
       avg_tool_count: toolsOk ? Number(tools!.avg.toFixed(1)) : null,
       max_tool_count: toolsOk ? tools!.max : null,
       avg_mcp_count: mcpOk ? Number(mcp!.avg.toFixed(1)) : null,
@@ -528,12 +426,7 @@ function detectToolSurfaceBloat(cells: SignalCell[]): Finding | null {
 function detectContextSaturation(cells: SignalCell[]): Finding | null {
   const ctx = signalStat(cells, 'ctx_pct')
   if (!ctx || ctx.count < THRESHOLDS.SIGNAL_MIN_SAMPLES) return null
-  // Fire only when the window is BOTH peaked (a real ceiling hit) AND typically
-  // high (not a single outlier) — avoids nagging on the occasional long session.
   if (ctx.max < THRESHOLDS.CTX_SATURATION_MAX_PCT || ctx.avg < THRESHOLDS.CTX_SATURATION_AVG_PCT) return null
-  // Clamp the DISPLAYED percentage at 100 (the emit-time cap lives in the
-  // transcoder; clamp again here so a hand-inserted/backfilled row can never make
-  // the headline claim "peaking at 140%"). Firing still keys off the raw value.
   const maxPct = Math.min(100, Math.round(ctx.max))
   const avgPct = Math.min(100, Number(ctx.avg.toFixed(1)))
   return {
@@ -579,31 +472,164 @@ function detectTurnChurn(cells: SignalCell[]): Finding | null {
   }
 }
 
-/**
- * Run every detector over a teammate's 28-day window. Severity-ordered
- * (medium first, then by estimate desc); the ENDPOINT applies ack filtering
- * and the max-3 display cap — the engine reports everything it sees.
- *
- * `signalCells` is the NON-token behavioural lane (mig 0065); it defaults to []
- * so token-only callers (and existing tests) are unaffected. Signal detectors are
- * informational (low severity, null estimate), so they sort below any $-bearing
- * token finding and surface when the cap has room.
- */
+// why(provider): Claude Code's api_request carries no thinking or effort field and thinking bills as output, so a conversation whose spend is mostly the model's own output on short tasks is the readable sign of a high effort dial.
+function detectThinkingOnRoutineWork(
+  cells: InsightCell[],
+  signalCells: SignalCell[],
+  catalog: CatalogEntry[],
+  cohort: OutputCohort | null,
+  scale: number,
+): Finding | null {
+  let main = 0
+  let output = 0
+  for (const c of cells) {
+    if (!isOwnConversation(c.query_source)) continue
+    main += c.cost_usd
+    if (c.token_type === 'output') output += c.cost_usd
+  }
+  if (main < THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD) return null
+  const share = output / main
+  if (share < THRESHOLDS.OUTPUT_HEAVY_MIN_SHARE) return null
+  const turns = signalStat(signalCells, 'turn_count')
+  const turnsKnown = !!turns && turns.count >= THRESHOLDS.SIGNAL_MIN_SAMPLES
+  if (turnsKnown && turns!.avg > THRESHOLDS.OUTPUT_HEAVY_MAX_AVG_TURNS) return null
+  // why(invariant): output also grows with legitimate code writing, so with a big enough cohort on the same model tier the person must sit at or above its 75th percentile, and the saving counts only the share above its median.
+  const peers = cohort && cohort.people >= THRESHOLDS.OUTPUT_COHORT_MIN_PEOPLE ? cohort : null
+  const own = peers ? mainShareOnTier(cells, catalog, peers.tier) : null
+  if (peers && own && own.share < peers.p75) return null
+  const baseline = Math.max(THRESHOLDS.OUTPUT_HEAVY_BASELINE_SHARE, peers?.median ?? 0)
+  if (share <= baseline) return null
+  const estimate = (share - baseline) * main * THRESHOLDS.CONSERVATISM * scale
+  return {
+    id: 'thinking-on-routine-work',
+    severity: severityFor(estimate),
+    group: 'tool-mastery',
+    headline: `${Math.round(share * 100)}% of your conversation spend is the model's own output${
+      turnsKnown ? `, on tasks that average ${Math.round(turns!.avg)} turns` : ''
+    }. That is likely where extended thinking and high effort land. If you have either on by default, try it off for routine edits.`,
+    evidence: {
+      output_spend_usd: usd(output),
+      main_spend_usd: usd(main),
+      output_share: Number(share.toFixed(4)),
+      threshold: THRESHOLDS.OUTPUT_HEAVY_MIN_SHARE,
+      avg_turn_count: turnsKnown ? Number(turns!.avg.toFixed(1)) : null,
+      compared_with_peers: peers ? 'yes' : 'no',
+      estimate_method: `(output share − ${peers ? 'peer median' : THRESHOLDS.OUTPUT_HEAVY_BASELINE_SHARE}, at least ${THRESHOLDS.OUTPUT_HEAVY_BASELINE_SHARE}) × conversation spend × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`,
+    },
+    related_levers: ['R5'],
+    estimated_monthly_savings_usd: usd(estimate),
+  }
+}
+
+function detectSubagentsOnFrontier(
+  cells: InsightCell[],
+  catalog: CatalogEntry[],
+  lines: RateLineLite[],
+  scale: number,
+): Finding | null {
+  let classified = 0
+  let frontier = 0
+  const byModel = new Map<string, number>()
+  for (const c of cells) {
+    if (!(c.query_source ?? '').trim().toLowerCase().startsWith('agent:')) continue
+    const tier = resolveTier(c.model, catalog)
+    if (!tier) continue
+    classified += c.cost_usd
+    if (tier === 'frontier') {
+      frontier += c.cost_usd
+      byModel.set(c.model, (byModel.get(c.model) ?? 0) + c.cost_usd)
+    }
+  }
+  if (classified < THRESHOLDS.SUBAGENT_MIN_SPEND_USD) return null
+  const share = frontier / classified
+  if (share < THRESHOLDS.SUBAGENT_FRONTIER_MIN_SHARE) return null
+  const topModel = [...byModel.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
+  const { ratio, method } = cheaperModelPriceRatio(lines, topModel)
+  const estimate = frontier * (1 - ratio) * THRESHOLDS.CONSERVATISM * scale
+  return {
+    id: 'subagents-on-frontier',
+    severity: severityFor(estimate),
+    group: 'tool-mastery',
+    headline: `${Math.round(share * 100)}% of your subagents' spend runs on frontier-tier models. Searching, reading and summarising rarely need one: give your subagents a lighter model.`,
+    evidence: {
+      subagent_frontier_spend_usd: usd(frontier),
+      subagent_spend_usd: usd(classified),
+      frontier_share: Number(share.toFixed(4)),
+      threshold: THRESHOLDS.SUBAGENT_FRONTIER_MIN_SHARE,
+      top_frontier_model: topModel,
+      rate_ratio: Number(ratio.toFixed(4)),
+      estimate_method: `subagent frontier spend × (1 − ${method}) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`,
+    },
+    related_levers: ['R9'],
+    estimated_monthly_savings_usd: usd(estimate),
+  }
+}
+
+// why(invariant): R5 is about the person's own conversation; subagent work is R9's habit, so `agent:` lanes are left out of every R5 sum and of its cohort.
+export function isOwnConversation(querySource: string | null | undefined): boolean {
+  return classifyQuerySource(querySource) === 'main' && !(querySource ?? '').trim().toLowerCase().startsWith('agent:')
+}
+
+export interface OutputCohort {
+  tier: CatalogEntry['tier']
+  people: number
+  median: number
+  p75: number
+}
+
+function mainShareOnTier(cells: InsightCell[], catalog: CatalogEntry[], tier: CatalogEntry['tier']): { share: number; spend: number } | null {
+  let spend = 0
+  let output = 0
+  for (const c of cells) {
+    if (!isOwnConversation(c.query_source) || resolveTier(c.model, catalog) !== tier) continue
+    spend += c.cost_usd
+    if (c.token_type === 'output') output += c.cost_usd
+  }
+  return spend > 0 ? { share: output / spend, spend } : null
+}
+
+// why(invariant): the person's tier is where most of their own conversation spend runs, so they are compared with people paying for the same kind of model.
+export function dominantMainTier(cells: InsightCell[], catalog: CatalogEntry[]): CatalogEntry['tier'] | null {
+  const by = new Map<CatalogEntry['tier'], number>()
+  for (const c of cells) {
+    if (!isOwnConversation(c.query_source)) continue
+    const tier = resolveTier(c.model, catalog)
+    if (tier) by.set(tier, (by.get(tier) ?? 0) + c.cost_usd)
+  }
+  return [...by.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
+}
+
+export function outputHeavyCandidate(cells: InsightCell[]): boolean {
+  let main = 0
+  let output = 0
+  for (const c of cells) {
+    if (!isOwnConversation(c.query_source)) continue
+    main += c.cost_usd
+    if (c.token_type === 'output') output += c.cost_usd
+  }
+  return main >= THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD && output / main >= THRESHOLDS.OUTPUT_HEAVY_MIN_SHARE
+}
+
 export function detectFindings(
   cells: InsightCell[],
   catalog: CatalogEntry[],
   lines: RateLineLite[],
   signalCells: SignalCell[] = [],
+  // why(invariant): the detectors read a 28-day window by default and scale it to a month; a caller reading a whole closed month passes 1, so its estimate is that month's own.
+  monthlyScale: number = THRESHOLDS.MONTHLY_SCALE,
+  outputCohort: OutputCohort | null = null,
 ): Finding[] {
   const findings = [
-    detectCacheHitStarvation(cells, lines),
-    detectCacheWriteChurn(cells),
-    detectFrontierOverreliance(cells, catalog, lines),
+    detectCacheHitStarvation(cells, lines, monthlyScale),
+    detectCacheWriteChurn(cells, monthlyScale),
+    detectFrontierOverreliance(cells, catalog, lines, monthlyScale),
     detectModelConcentration(cells),
-    detectAuxOverhead(cells),
+    detectAuxOverhead(cells, monthlyScale),
     detectToolSurfaceBloat(signalCells),
     detectContextSaturation(signalCells),
     detectTurnChurn(signalCells),
+    detectThinkingOnRoutineWork(cells, signalCells, catalog, outputCohort, monthlyScale),
+    detectSubagentsOnFrontier(cells, catalog, lines, monthlyScale),
   ].filter((f): f is Finding => f !== null)
   return findings.sort((a, b) => {
     if (a.severity !== b.severity) return a.severity === 'medium' ? -1 : 1
@@ -611,47 +637,6 @@ export function detectFindings(
       Number(b.estimated_monthly_savings_usd ?? 0) - Number(a.estimated_monthly_savings_usd ?? 0)
     )
   })
-}
-
-// ── Fetch helpers (thin; endpoints pass the RLS-bound tx) ────────────────
-
-interface CellRow extends Record<string, unknown> {
-  day: string
-  tool: string
-  model: string
-  token_type: string
-  query_source: string | null
-  tokens: string
-  cost_usd: string
-}
-
-/** A teammate's daily aggregate cells for the trailing `days` window. */
-export async function fetchInsightCells(
-  tx: Tx,
-  teammateId: string,
-  days = 28,
-): Promise<InsightCell[]> {
-  const rows = await tx.execute<CellRow>(sql`
-    SELECT (period_start AT TIME ZONE 'UTC')::date::text AS day,
-           tool, model, token_type, query_source,
-           SUM(total_tokens)::text AS tokens,
-           SUM(total_cost_usd)::text AS cost_usd
-    FROM attribution_aggregate
-    WHERE scope_type = 'teammate'
-      AND scope_id = ${teammateId}::uuid
-      AND period_kind = 'day'
-      AND period_start >= (now() - make_interval(days => ${days}))
-    GROUP BY 1, tool, model, token_type, query_source
-  `)
-  return [...rows].map((r) => ({
-    day: r.day,
-    tool: r.tool,
-    model: r.model,
-    token_type: r.token_type,
-    query_source: r.query_source,
-    tokens: Number(r.tokens),
-    cost_usd: Number(r.cost_usd),
-  }))
 }
 
 interface SignalCellRow extends Record<string, unknown> {
@@ -663,18 +648,11 @@ interface SignalCellRow extends Record<string, unknown> {
   max_value: string
 }
 
-/**
- * A teammate's behavioural-signal stats over the trailing `days` window —
- * aggregated ON READ from the raw usage_signal_record (mig 0065), grouped by
- * (tool, signal_name) with count/sum/min/max. This is the SWAP SEAM: if signal
- * volume ever needs pre-materialising, point this at a rollup table without
- * touching a detector. Filters teammate_id explicitly (read scoping is correct
- * even where RLS is bypassed, e.g. the owner connection).
- */
+// why(rls): teammate_id is filtered explicitly so the read stays scoped on the owner connection, where RLS is bypassed
 export async function fetchSignalCells(
   tx: Tx,
   teammateId: string,
-  days = 28,
+  window: { startIso: string; endIso: string },
 ): Promise<SignalCell[]> {
   const rows = await tx.execute<SignalCellRow>(sql`
     SELECT tool, signal_name,
@@ -684,7 +662,8 @@ export async function fetchSignalCells(
            MAX(value)::text        AS max_value
     FROM usage_signal_record
     WHERE teammate_id = ${teammateId}::uuid
-      AND ts_event >= (now() - make_interval(days => ${days}))
+      AND ts_event >= ${window.startIso}::timestamptz
+      AND ts_event <  ${window.endIso}::timestamptz
     GROUP BY tool, signal_name
   `)
   return [...rows].map((r) => ({
@@ -697,7 +676,20 @@ export async function fetchSignalCells(
   }))
 }
 
-export async function fetchCatalog(tx: Tx): Promise<CatalogEntry[]> {
+// why(perf): one catalog read per transaction; only a transaction is memoised, a long-lived handle reads afresh
+const catalogByTx = new WeakMap<object, Promise<CatalogEntry[]>>()
+
+export function fetchCatalog(tx: Tx): Promise<CatalogEntry[]> {
+  if (!(tx instanceof PgTransaction)) return readCatalog(tx)
+  let read = catalogByTx.get(tx)
+  if (!read) {
+    read = readCatalog(tx)
+    catalogByTx.set(tx, read)
+  }
+  return read
+}
+
+async function readCatalog(tx: Tx): Promise<CatalogEntry[]> {
   const rows = await tx.execute<Record<string, unknown>>(sql`
     SELECT model_pattern, tier, sort_order FROM model_catalog WHERE is_active = true
   `)
@@ -708,7 +700,6 @@ export async function fetchCatalog(tx: Tx): Promise<CatalogEntry[]> {
   }))
 }
 
-/** Rate lines of the ACTIVE anthropic:claude-code card (estimates only). */
 export async function fetchRateLines(tx: Tx): Promise<RateLineLite[]> {
   const rows = await tx.execute<Record<string, unknown>>(sql`
     SELECT rl.unit, rl.model, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd
@@ -724,4 +715,109 @@ export async function fetchRateLines(tx: Tx): Promise<RateLineLite[]> {
     unit_qty: Number(r.unit_qty),
     unit_cost_usd: Number(r.unit_cost_usd),
   }))
+}
+
+// why(invariant): a session spanning a card change, or one no card covers, gets no lines, so it is shown as priced for the whole session.
+export async function fetchRateLinesDuring(
+  tx: Tx,
+  startTs: string,
+  endTs: string,
+  regionId: string | null,
+): Promise<RateLineLite[]> {
+  const rows = await tx.execute<Record<string, unknown>>(sql`
+    WITH cand AS (
+      SELECT rc.id, rc.effective, rc.region_id, rc.version FROM rate_card rc
+       WHERE rc.scope_key = 'anthropic:claude-code'
+         AND rc.retired_at IS NULL
+         AND rc.cou_id IS NULL
+         AND (rc.region_id IS NULL OR rc.region_id = ${regionId}::uuid)
+    ), at_start AS (
+      SELECT id, effective, region_id, version FROM cand
+       WHERE effective @> ${startTs}::timestamptz
+       ORDER BY (region_id IS NOT NULL) DESC, version DESC LIMIT 1
+    )
+    SELECT rl.unit, rl.model, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd
+      FROM rate_line rl
+      JOIN at_start s ON s.id = rl.rate_card_id
+     WHERE s.effective @> ${endTs}::timestamptz
+       AND NOT EXISTS (
+         SELECT 1 FROM cand c
+          WHERE c.id <> s.id
+            AND c.effective && tstzrange(${startTs}::timestamptz, ${endTs}::timestamptz, '[]')
+            -- why(invariant): only a card that outranks the chosen one (own region over global, then a higher version) would price part of the session; a global card under a region card never does.
+            AND ((c.region_id IS NOT NULL AND s.region_id IS NULL)
+                 OR ((c.region_id IS NOT NULL) = (s.region_id IS NOT NULL) AND c.version > s.version))
+       )
+  `)
+  return [...rows].map((r) => ({
+    unit: String(r.unit),
+    model: r.model === null ? null : String(r.model),
+    unit_qty: Number(r.unit_qty),
+    unit_cost_usd: Number(r.unit_cost_usd),
+  }))
+}
+
+interface CohortRow extends Record<string, unknown> {
+  people: string
+  median: string | null
+  p75: string | null
+}
+
+// why(perf): the cohort is everyone's aggregate for one tier and window, so it is read once per tier and UTC day per process, and only for a person who already passes the absolute gates.
+const cohortCache = new Map<string, Promise<OutputCohort>>()
+const COHORT_CACHE_MAX = 32
+
+// why(security): the cohort is computed in aggregate and only its percentiles leave the database; no other person's figure is returned or shown.
+export function fetchOutputCohort(
+  tx: Tx,
+  tier: CatalogEntry['tier'],
+  catalog: CatalogEntry[],
+  window: { startIso: string; endIso: string },
+): Promise<OutputCohort> {
+  const key = `${tier}|${window.startIso.slice(0, 10)}|${window.endIso.slice(0, 10)}`
+  const hit = cohortCache.get(key)
+  if (hit) return hit
+  const patterns = catalog.filter((c) => c.tier === tier).map((c) => `%${c.model_pattern.toLowerCase()}%`)
+  const exact = [...MAIN_EXACT]
+  const prefixes = MAIN_PREFIXES.filter((p) => p !== 'agent:').map((p) => `${p}%`)
+  const read = (async (): Promise<OutputCohort> => {
+    if (!patterns.length) return { tier, people: 0, median: 0, p75: 0 }
+    const rows = await tx.execute<CohortRow>(sql`
+      WITH per AS (
+        SELECT scope_id,
+               SUM(total_cost_usd) AS spend,
+               SUM(total_cost_usd) FILTER (WHERE token_type = 'output') AS output
+        FROM attribution_aggregate
+        WHERE scope_type = 'teammate' AND period_kind = 'day'
+          AND period_start >= ${window.startIso}::timestamptz
+          AND period_start <  ${window.endIso}::timestamptz
+          AND lower(model) LIKE ANY (${sql.param(patterns)}::text[])
+          AND (lower(trim(query_source)) = ANY (${sql.param(exact)}::text[])
+               OR lower(trim(query_source)) LIKE ANY (${sql.param(prefixes)}::text[]))
+        GROUP BY scope_id
+        HAVING SUM(total_cost_usd) >= ${THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD}
+      )
+      SELECT COUNT(*)::text AS people,
+             percentile_cont(0.5)  WITHIN GROUP (ORDER BY COALESCE(output, 0) / spend)::text AS median,
+             percentile_cont(0.75) WITHIN GROUP (ORDER BY COALESCE(output, 0) / spend)::text AS p75
+      FROM per
+    `)
+    const r = [...rows][0]
+    return { tier, people: Number(r?.people ?? 0), median: Number(r?.median ?? 0), p75: Number(r?.p75 ?? 0) }
+  })()
+  if (cohortCache.size >= COHORT_CACHE_MAX) cohortCache.delete(cohortCache.keys().next().value as string)
+  cohortCache.set(key, read)
+  read.catch(() => cohortCache.delete(key))
+  return read
+}
+
+export async function outputCohortFor(
+  tx: Tx,
+  cells: InsightCell[],
+  catalog: CatalogEntry[],
+  window: { startIso: string; endIso: string },
+): Promise<OutputCohort | null> {
+  if (!outputHeavyCandidate(cells)) return null
+  const tier = dominantMainTier(cells, catalog)
+  return tier ? fetchOutputCohort(tx, tier, catalog, window) : null
 }

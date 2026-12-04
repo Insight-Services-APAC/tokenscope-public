@@ -1,11 +1,3 @@
-/*
- * freshnessTier — the ONE thresholds module (ops-alerting §A6.1: green ≤ 60
- * min, amber ≤ 6 h, red beyond; absent = unknown, never green).
- *
- * The BOUNDS are pinned inclusive/exclusive on purpose: 60 is fresh and 61 is
- * aging; 360 is aging and 361 is stale. A `<` where a `<=` belongs moves a
- * boundary minute into the worse tier and these go red.
- */
 import { describe, it, expect } from 'vitest'
 import {
   freshnessTier,
@@ -18,13 +10,13 @@ describe('freshnessTier — the §A6.1 bounds', () => {
   it('green ≤ 60: 0 and 60 are fresh, 61 is not', () => {
     expect(freshnessTier(0)).toBe('fresh')
     expect(freshnessTier(12)).toBe('fresh')
-    expect(freshnessTier(60)).toBe('fresh') // inclusive upper bound
+    expect(freshnessTier(60)).toBe('fresh')
     expect(freshnessTier(61)).toBe('aging')
   })
 
   it('amber ≤ 360: 61 and 360 are aging, 361 is stale', () => {
     expect(freshnessTier(61)).toBe('aging')
-    expect(freshnessTier(360)).toBe('aging') // inclusive upper bound
+    expect(freshnessTier(360)).toBe('aging')
     expect(freshnessTier(361)).toBe('stale')
     expect(freshnessTier(1440)).toBe('stale')
   })
@@ -57,7 +49,7 @@ describe('freshnessTier — absent is unknown, never a colour (§A6.1)', () => {
 
   it('a negative age within the skew tolerance is a VALUE — fresh, not unknown', () => {
     expect(freshnessTier(-1)).toBe('fresh')
-    expect(freshnessTier(-FRESHNESS_NEGATIVE_SKEW_TOLERANCE_MINUTES)).toBe('fresh') // inclusive bound
+    expect(freshnessTier(-FRESHNESS_NEGATIVE_SKEW_TOLERANCE_MINUTES)).toBe('fresh')
   })
 
   it('a negative age BELOW the skew tolerance is a malformed future timestamp — unknown, never green', () => {

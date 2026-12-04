@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/me/worklist/bulk + the dismissal read paths — the needs-tagging
- * worklist as a DECISION QUEUE (docs/design/needs-tagging-worklist.md).
- *
- * Verified against a real DB + the actual handlers:
- *   - bulk TAG across both item kinds (conversations + §A provider-recorded days)
- *   - bulk DISMISS removes items from the queue and moves their spend from the
- *     untagged bucket to the dismissed bucket — WITHOUT changing the unallocated
- *     total (the invariant that keeps "dismiss" from being "delete")
- *   - RESTORE puts them back
- *   - tagging supersedes a dismissal (dismissed_at cleared)
- *   - all-or-nothing: a membership failure or a foreign id changes NOTHING
- *   - validation: empty / oversized / axis-less tag / axes on a non-tag action
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
@@ -88,7 +74,6 @@ const worklist = () =>
 const usage = () =>
   usageHandler(ev({ session: devSession(), method: 'GET' }) as unknown as Parameters<typeof usageHandler>[0])
 
-/** Ledger + decision-record state for one conversation. */
 async function convState(conv: string) {
   const [ar] = await t.client<{ project_id: string | null; activity: string | null }[]>`
     SELECT MAX(project_id::text) AS project_id, MAX(activity) AS activity
@@ -148,17 +133,6 @@ beforeAll(async () => {
   await seedConversation(CONV_C, '0.01')
   await seedConversation(FOREIGN_CONV, '9.00', otherId)
 
-  /*
-   * TWO distinct unaccounted-usage items, separated by TOOL and not by day.
-   *
-   * They used to be `today` and `yesterday`, which is unsatisfiable on the 1st
-   * of a month: the only day that is both in the current month and not in the
-   * future is today, so `yesterday` fell out of the month-to-date window every
-   * caller of getMyUsage applies, and dayB's $10 vanished from a total the
-   * assertions add it to. The item grain is (day, tool) — the unique index says
-   * so — so two tools on one day is the same "two items" the worklist renders,
-   * and it holds on every calendar date.
-   */
   const today = new Date().toISOString().slice(0, 10)
   const [a] = await t.db.insert(schema.unaccountedUsage).values({
     teammateId: devId, regionId, orgUnitId: ouId, day: today, tool: 'copilot-cli', costUsd: '20.000000', source: 'api-reconciled',
@@ -175,22 +149,9 @@ afterAll(async () => {
 }, 30_000)
 
 describe('worklist ordering is deterministic', () => {
-  /*
-   * `ORDER BY last_event_ts DESC LIMIT n` with no unique tiebreaker returns
-   * tied rows in whatever order the scan produced, so WHICH sessions appear at
-   * all varies between identical requests — on a queue people act on, a
-   * session can stay permanently invisible. These conversations are seeded
-   * with the SAME ts_event so every row is a tie, and in ASCENDING id order so
-   * physical order is the opposite of the expected answer: a handler without
-   * the tiebreaker cannot pass by accident.
-   */
   const TIED = ['zz-tie-a', 'zz-tie-b', 'zz-tie-c', 'zz-tie-d']
 
   afterAll(async () => {
-    // This suite shares one database: rows left behind change what the sibling
-    // tests see. seedConversation writes an instance_attestation row as well as
-    // the ledger rows, so all three go — deleting the attestation LAST because
-    // attribution_record references it.
     for (const conv of TIED) {
       const rows = await t.client<{ instance_id: string }[]>`
         SELECT DISTINCT instance_id::text FROM attribution_record WHERE claude_session_id = ${conv}`
@@ -214,7 +175,6 @@ describe('worklist ordering is deterministic', () => {
     const seen = first.sessions.map((x: { session_id: string }) => x.session_id).filter((id: string) => TIED.includes(id))
     expect(seen).toEqual([...TIED].sort().reverse())
 
-    // Identical on a repeat: the whole point is that it does not drift.
     const second = await worklist()
     expect(second.sessions.map((x: { session_id: string }) => x.session_id))
       .toEqual(first.sessions.map((x: { session_id: string }) => x.session_id))
@@ -254,7 +214,7 @@ describe('worklist bulk — ownership + membership are all-or-nothing', () => {
   it("403s when the selection contains someone else's conversation, changing nothing", async () => {
     await expect(bulk({ action: 'dismiss', sessions: [CONV_A, FOREIGN_CONV] })).rejects.toMatchObject({ statusCode: 403 })
     const a = await convState(CONV_A)
-    expect(a.assignment).toBeNull() // the owned item was NOT dismissed either
+    expect(a.assignment).toBeNull()
   })
 
   it('403s on a budget the caller is not a member of, leaving every item untouched', async () => {
@@ -283,25 +243,21 @@ describe('worklist bulk — dismiss moves the queue, never the money', () => {
     const out = await bulk({ action: 'dismiss', sessions: [CONV_C], unaccounted: [dayB] })
     expect(out).toMatchObject({ action: 'dismiss', sessions: 1, unaccounted: 1, total: 2 })
 
-    // Out of the queue…
     const list = await worklist()
     expect(list.sessions.map((s) => s.session_id)).not.toContain(CONV_C)
     expect(list.unaccounted.map((u) => u.id)).not.toContain(dayB)
-    // …but still visible (and restorable) under `dismissed`.
     expect(list.dismissed.sessions.map((s) => s.session_id)).toContain(CONV_C)
     expect(list.dismissed.unaccounted.map((u) => u.id)).toContain(dayB)
 
-    // The ledger is untouched: same unallocated total, moved between buckets.
     const after = await usage()
     expect(Number(after.unallocated.total_cost_usd)).toBeCloseTo(beforeTotal, 2)
-    expect(after.unallocated.dismissed_cost_usd).toBe('10.01') // 0.01 session + 10.00 day
+    expect(after.unallocated.dismissed_cost_usd).toBe('10.01')
     expect(after.unallocated.dismissed_count).toBe(2)
     expect(Number(after.unallocated.untagged_cost_usd)).toBeCloseTo(
       Number(before.unallocated.untagged_cost_usd) - 10.01,
       2,
     )
     expect(after.unallocated.needs_tagging_count).toBe(before.unallocated.needs_tagging_count - 2)
-    // And the split names both kinds: 2 conversations left (A, B) + 1 day (A).
     expect(after.unallocated.needs_tagging_sessions).toBe(2)
     expect(after.unallocated.needs_tagging_days).toBe(1)
   })
@@ -324,7 +280,6 @@ describe('worklist bulk — dismiss moves the queue, never the money', () => {
     expect(list.dismissed.sessions).toHaveLength(0)
     expect(list.dismissed.unaccounted).toHaveLength(0)
 
-    // The dismissal-only decision row is gone rather than left behind empty.
     expect((await convState(CONV_C)).assignment).toBeNull()
     expect((await dayState(dayB)).dismissed_at).toBeNull()
 
@@ -364,7 +319,6 @@ describe('worklist bulk — tag', () => {
     const day = await dayState(dayA)
     expect(day.project_id).toBe(projMineId)
 
-    // Tagged items leave the untagged worklist entirely.
     const list = await worklist()
     expect(list.sessions.map((s) => s.session_id)).not.toContain(CONV_A)
     expect(list.unaccounted.map((u) => u.id)).not.toContain(dayA)
@@ -376,7 +330,6 @@ describe('worklist bulk — tag', () => {
   })
 
   it('tagging supersedes a dismissal', async () => {
-    // CONV_C is dismissed by the previous case.
     expect((await convState(CONV_C)).assignment?.dismissed_at).not.toBeNull()
 
     await bulk({ action: 'tag', sessions: [CONV_C], project_id: projMineId })
@@ -409,8 +362,6 @@ describe('dismissal read paths', () => {
   })
 
   it('keeps a dismissed provider-recorded day when reconciliation orphans it', async () => {
-    // A decided row (dismissed counts as decided) is zeroed, not deleted — so the
-    // decision survives the key coming back.
     const [orphan] = await t.db.insert(schema.unaccountedUsage).values({
       teammateId: devId, regionId, orgUnitId: ouId, day: '2026-02-02', tool: 'copilot-cli', costUsd: '4.000000', source: 'api-reconciled',
     }).returning({ id: schema.unaccountedUsage.id })
@@ -470,20 +421,16 @@ describe('a dismissal is about an amount, not a key', () => {
     expect(Number(snap!.dismissed_cost_usd)).toBeCloseTo(0.01, 4)
 
     const { sweepStaleDismissals } = await import('../../../server/utils/stale-dismissals')
-    // A trickle that stays under the threshold leaves the decision standing.
     await seedConversation(conv, '0.20')
     expect((await sweepStaleDismissals(t.db as never)).sessions).toBe(0)
     expect((await convState(conv)).assignment?.dismissed_at).not.toBeNull()
 
-    // Real spend on a session waved through at a cent is a different question.
     await seedConversation(conv, '9.00')
     expect((await sweepStaleDismissals(t.db as never)).sessions).toBe(1)
     expect((await convState(conv)).assignment).toBeNull()
     const list = await worklist()
     expect(list.sessions.map((s) => s.session_id)).toContain(conv)
 
-    // Reversing someone's decision is itself a decision: it has to be on the
-    // record, attributed to them, with the numbers that justified it.
     const [audit] = await t.client<{ actor_system: string; payload: Record<string, unknown> }[]>`
       SELECT actor_system, payload FROM audit_event
        WHERE event_type = 'worklist-dismissal-superseded' AND actor_teammate_id = ${devId}::uuid
@@ -494,10 +441,6 @@ describe('a dismissal is about an amount, not a key', () => {
   })
 
   it('sweeps a LEGACY instance-keyed dismissal too (it is keyed the way the card renders it)', async () => {
-    // Pre-0016 rows have no claude_session_id, so the worklist keys them by
-    // instance id. A sweep that only understood the modern key would sum such a
-    // dismissal to $0 and it could never go stale — a dismissal that absorbs
-    // spend forever, which is the one thing this mechanism exists to prevent.
     const inst = randomUUID()
     await t.client.unsafe(`
       INSERT INTO instance_attestation (instance_id, principal_oid, principal_email, teammate_id, tool, session_token_hash, ts_start, region_id, org_unit_id, attestation_state)
@@ -512,16 +455,12 @@ describe('a dismissal is about an amount, not a key', () => {
       })
     await legacyRow('0.01')
 
-    // The card offers it under the instance key, and dismissing it works.
     const before = await worklist()
     expect(before.sessions.map((x) => x.session_id)).toContain(inst)
-    // Enough spend that a $0 snapshot would look "grown" on the very next sweep.
     await legacyRow('2.00')
     await bulk({ action: 'dismiss', sessions: [inst] })
     expect((await worklist()).sessions.map((x) => x.session_id)).not.toContain(inst)
 
-    // The snapshot has to be taken on the SAME key the sweep compares against,
-    // or a legacy dismissal is judged stale immediately and never sticks.
     const [snap] = await t.client<{ dismissed_cost_usd: string }[]>`
       SELECT dismissed_cost_usd::text AS dismissed_cost_usd FROM session_assignment
        WHERE claude_session_id = ${inst} AND teammate_id = ${devId}::uuid`
@@ -555,8 +494,6 @@ describe('a dismissal is about an amount, not a key', () => {
 
 describe('worklist bulk — schema integrity', () => {
   it('the schema makes tagged-and-dismissed unrepresentable for a conversation', async () => {
-    // The application guards this (409 above); the constraint is the backstop
-    // for any future writer that forgets.
     await expect(
       t.client`UPDATE session_assignment SET dismissed_at = now()
                 WHERE teammate_id = ${devId}::uuid AND project_id IS NOT NULL`,
@@ -564,8 +501,6 @@ describe('worklist bulk — schema integrity', () => {
   })
 
   it('the schema makes tagged-and-dismissed unrepresentable for a provider-recorded day', async () => {
-    // Same invariant, sibling lane — the constraint has to cover BOTH item kinds
-    // or the guard is only as good as whichever writer was reviewed.
     const [rec] = await t.db.insert(schema.unaccountedUsage).values({
       teammateId: devId, regionId, orgUnitId: ouId, day: '2026-05-05', tool: 'copilot-cli', costUsd: '3.000000', source: 'api-reconciled',
     }).returning({ id: schema.unaccountedUsage.id })

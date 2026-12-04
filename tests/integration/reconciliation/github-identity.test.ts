@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * GitHub Copilot identity resolver — DB path against testcontainers Postgres.
- *
- * Exercises syncGithubIdentities with a STUBBED directory client: it UPSERTs
- * teammate_identity_map for a login whose SSO email matches a teammate, carries
- * forward a login with no SSO email or no matching teammate, is idempotent on a
- * second run, records a per-enterprise summary audit, and (M-3) cannot clobber a
- * human self-service link that sits in the enterprise_slug=NULL lane.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { syncGithubIdentities } from '../../../server/reconciliation/adapters/github-identity'
@@ -21,9 +12,6 @@ let t: TestDb
 let teammateId = ''
 const ENT = 'acme-partner-demo'
 
-// Set the env credential so resolveEnterpriseCredential() returns a value for the
-// seeded provider_enterprise (credential_secret_name='partner-demo'). The value is
-// never used (the client is stubbed), only its presence gates the sync.
 process.env.NUXT_GITHUB_PAT_PARTNER_DEMO = 'stub-pat-not-used'
 
 beforeAll(async () => {
@@ -64,9 +52,6 @@ function seat(login: string, org: string): GithubSeat {
   return { assignee: { login }, organization: { login: org } } as GithubSeat
 }
 
-// By default these tests DISABLE bill-driven provisioning (provisioner returns null →
-// carry-forward), so the mapping assertions stay focused. The provisioning path is
-// exercised explicitly in its own test (ADR-0010 rule 1) with a recording stub.
 const deps = (client: GithubDirectoryClient, provisionSeatHolder?: SeatHolderProvisioner) => ({
   clientFor: () => client,
   now: () => new Date('2026-06-08T00:00:00.000Z'),
@@ -87,11 +72,9 @@ describe('syncGithubIdentities (DB path)', () => {
         acme: [
           { login: 'octocat', ssoEmail: 'veli@example.com' },
           { login: 'no-teammate', ssoEmail: 'stranger@elsewhere.com' },
-          // 'no-email' is absent from SAML -> carried forward (no sso email).
         ],
       },
     )
-    // Provisioning disabled (deps default) → 'no-teammate' carries forward as before.
     const res = await syncGithubIdentities(t.db, deps(client))
     expect(res).toEqual({ provider: 'github', upserts: 1 })
 
@@ -104,21 +87,10 @@ describe('syncGithubIdentities (DB path)', () => {
       sso_email: 'veli@example.com',
       source: 'directory-sync',
     })
-    // CANONICAL CASING (P1-7 / mig 0062): enterprise_slug is written lowercase so it
-    // agrees with the unique index, the roster reader, and the credential resolver.
     expect(rows[0]!.enterprise_slug).toBe(rows[0]!.enterprise_slug.toLowerCase())
   })
 
   it('PROVISIONS a seat-holder with a SAML email but no teammate, then maps them (ADR-0010 rule 1)', async () => {
-    // The bill is proof the user exists: a login with a provider-attested SAML email but
-    // no teammate is bill-driven-PROVISIONED (region-floored to the license-org), NOT
-    // dropped. Here the provisioner stub stands in for provisionAndPlace + creates the
-    // teammate the way the real path would, and we assert (a) it was invoked with the SSO
-    // email + the license-org's region floor (null — 'acme' isn't mapped), and (b) the
-    // login is then bound to the provisioned teammate.
-    // The stub stands in for provisionAndPlace: on the SSO email it CREATES the bill
-    // teammate (as the real path does) and returns its id. Because no teammate exists for
-    // that email yet, resolveTeammateId misses first → the provisioning branch fires.
     const calls: Array<{ email: string; fallbackRegionId: string | null }> = []
     const provisioner: SeatHolderProvisioner = async ({ email, fallbackRegionId }) => {
       calls.push({ email, fallbackRegionId })
@@ -142,6 +114,23 @@ describe('syncGithubIdentities (DB path)', () => {
     const rows = await mapRows()
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ identifier: 'no-teammate', teammate_id: prov!.id, source: 'directory-sync' })
+  })
+
+  it('leaves an admin-manual mapping alone on sync', async () => {
+    const [other] = await t.client<{ id: string }[]>`
+      INSERT INTO teammate (entra_oid, email, region_id, org_unit_id)
+      SELECT 'oid-manual-other', 'other@example.com', region_id, org_unit_id FROM teammate WHERE id = ${teammateId}::uuid
+      RETURNING id::text AS id`
+    await t.client`
+      INSERT INTO teammate_identity_map (teammate_id, system, identifier, identifier_kind, github_login, enterprise_slug,
+        sso_email, billing_relationship, source, is_pinned, is_canonical)
+      VALUES (${other!.id}::uuid, 'github', 'octocat', 'username', 'octocat', ${ENT},
+        'other@example.com', 'enterprise-reconciled', 'admin-manual', false, false)`
+    const client = stubClient([seat('octocat', 'acme')], { acme: [{ login: 'octocat', ssoEmail: 'veli@example.com' } as SamlIdentity] })
+    await syncGithubIdentities(t.db, deps(client))
+    const rows = await mapRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ teammate_id: other!.id, source: 'admin-manual', sso_email: 'other@example.com' })
   })
 
   it('is idempotent and refreshes on a second run (UPSERT, not duplicate)', async () => {
@@ -186,13 +175,7 @@ describe('syncGithubIdentities (DB path)', () => {
     expect(rows.map((r) => r.identifier)).toEqual(['octocat'])
   })
 
-  // R3 M-3 anti-claim-jacking: the directory-sync UPSERT lands in its own
-  // (system, enterprise_slug, login) lane and cannot clobber a human self-service
-  // link, which lives in the enterprise_slug=NULL (COALESCE '') lane. Stream A's
-  // migration 0041 dropped the leftover narrow `teammate_identity_map_system_identifier_key`
-  // constraint that previously shadowed 0038's widened key and blocked this.
   it('cannot clobber a self-service link in the enterprise_slug=NULL lane (M-3)', async () => {
-    // A human self-service POST owns the (github, NULL-slug, login) lane.
     await t.client`
       INSERT INTO teammate_identity_map
         (teammate_id, system, identifier, identifier_kind, github_login, enterprise_slug, sso_email, source)
@@ -204,8 +187,6 @@ describe('syncGithubIdentities (DB path)', () => {
     })
     await syncGithubIdentities(t.db, deps(client))
 
-    // Two distinct rows now exist: the self-service (NULL slug) and the directory
-    // (enterprise slug) — the directory UPSERT lands in its own lane, untouched.
     const rows = await mapRows()
     expect(rows).toHaveLength(2)
     const selfRow = rows.find((r) => r.enterprise_slug === null)

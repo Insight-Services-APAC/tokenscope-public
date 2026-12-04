@@ -1,18 +1,4 @@
 <script setup lang="ts">
-/*
- * CouOwnersModal — assign / revoke Business Unit owners from the region
- * page's Business Units tab (J4, mig 0048). Mirrors ProjectMembersModal:
- *   GET    …/admin/org-units?region={id}        (owners ride the tree payload)
- *   POST   …/admin/org-units/{id}/owners        { teammate_id }
- *   DELETE …/admin/org-units/{id}/owners/{teammateId}
- *
- * The owner is typically 2-3 levels removed from the unit in the org chart and
- * may not have signed in yet — so the picker searches the Entra DIRECTORY (the
- * same people-picker as region leaders), not just existing teammates. Assigning a
- * directory person who isn't a teammate find-or-provisions them server-side;
- * only a platform admin may do that (a region admin gets the server's 403 detail).
- * Ownership grants the P&L view (/cost-centres); it does not change their role.
- */
 import { ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -21,11 +7,6 @@ interface CouOwner {
   teammate_id: string
   display_name: string | null
   email: string
-  /*
-   * C8b/C8c — whether the manager-chain walk can actually USE this owner, from
-   * the walk's own condition (server/api/v1/admin/org-units.get.ts). 'ambiguous'
-   * is the case that places NOBODY while looking identical to one that works.
-   */
   placement_status?: 'resolves' | 'ambiguous' | 'inert'
   owns_unit_count?: number
   places_count?: number
@@ -42,7 +23,6 @@ interface DirectoryHit {
   display_name: string | null
   department?: string | null
   already_member?: boolean
-  /** Teammate exists but bound to this person's OTHER Entra identity (#121) — assign converges on it. */
   teammate_via_other_identity?: boolean
 }
 
@@ -113,16 +93,11 @@ async function revoke(o: CouOwner) {
   }
 }
 
-// Re-seed on the OWNERS array too, not just the unit id: assign/revoke emit
-// `changed`, the parent refetches the tree, and the refreshed rows are the only
-// place the C8b/C8c diagnostics come from. Watching the id alone would leave an
-// owner just assigned showing no placement status until the modal was reopened.
 watch(
   () => props.cou?.owners,
   () => { owners.value = props.cou?.owners ? [...props.cou.owners] : [] },
   { immediate: true },
 )
-// The search box is per-UNIT state, so it resets only when the unit changes.
 watch(
   () => props.cou?.id,
   () => {
@@ -163,9 +138,6 @@ watch(
           data-testid="cou-owners-search"
           @input="search"
         >
-        <!-- C8a: say what the role DOES, at the point of use. Without this,
-             configuring a Region leader looks like it should be sufficient for
-             placement, and it never is. -->
         <p class="text-[11px] text-carbon-3 mt-1 leading-relaxed">
           <span class="font-bold text-carbon-2">People whose manager chain reaches this
           owner are placed into this Business Unit.</span>
@@ -209,9 +181,6 @@ watch(
               <div class="min-w-0 flex-1">
                 <div class="text-sm text-carbon truncate">{{ o.display_name ?? o.email }}</div>
                 <div class="text-[11px] text-carbon-3 truncate">{{ o.email }}</div>
-                <!-- C8b: the owner the walk skips. Stated as the CONSEQUENCE
-                     ("places nobody"), not as a category, because the category
-                     is not what an admin needs to know. -->
                 <div
                   v-if="o.placement_status === 'ambiguous'"
                   class="text-[11px] text-rag-amber leading-relaxed mt-0.5"
@@ -230,13 +199,6 @@ watch(
                   Places nobody automatically — this owner has no directory identity the
                   manager chain can match, so they hold the P&amp;L view only.
                 </div>
-                <!-- C8c: realised reach, and the label has to say which one it is.
-                     "Currently places N" reads as a live statement about today's
-                     manager chain. It is not: the number counts the placement
-                     PROVENANCE stored on each teammate, written by whichever walk
-                     placed them. Nothing re-derives it — a bill identity that never
-                     signs in is never re-walked — so an obsolete count persists
-                     indefinitely and looks current. Name the basis. -->
                 <div
                   v-else-if="o.placement_status === 'resolves'"
                   class="text-[11px] text-carbon-2 mt-0.5"

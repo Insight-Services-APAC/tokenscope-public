@@ -1,28 +1,4 @@
 // @vitest-environment node
-/*
- * A DEACTIVATED teammate's device must go silent QUIETLY.
- *
- * Two independent axes retire a teammate, and they are not interchangeable:
- * `revoked_at` is a session anchor (ADR-0005 §E2, compared against issuance),
- * while `is_active = false` is durable state written by the
- * privileged-identity-cleanup worker — whose ONLY identity mutation it is. Round
- * 2 added the `is_active` gate to the credential paths, so such a device now
- * correctly 401s at /bearer.
- *
- * THIS FILE PINS THE OTHER HALF OF THAT CHANGE. A 401 at /bearer is normally the
- * went-silent DISASTER signal — the durable emit credential was rejected, so
- * OTLP export stops with no other symptom — and the handler records it as an
- * instance-health row that surfaces to the operator. `instanceLifecycleSilent`
- * is what separates "expected" from "disaster", and it reasoned only about
- * `ts_actual_end` and `revoked_at`. So the moment deactivation started producing
- * 401s, every poll from a deliberately retired device began raising a false
- * "your emit credential failed" alert about a control working exactly as
- * designed — a regression created BY the security fix, invisible to it.
- *
- * The retirement worker runs unattended and the emit helper re-polls every
- * ~29 minutes, so this is not a one-off: it is a recurring alert per retired
- * device, on the alarm whose whole value is that it is rare.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -122,9 +98,6 @@ describe('/bearer and a deactivated teammate', () => {
   it('401s once the teammate is deactivated', async () => {
     await setActive(true)
     const instanceId = await enrolInstance()
-    // Mint while ACTIVE — issueTokens refuses outright otherwise, so this is the
-    // only way to hold a credential that was legitimately issued and is then
-    // retired underneath its holder. That is exactly what the cleanup worker does.
     const { tokens } = await issueEmitCredential(t.db as never, teammateId)
     await setActive(false)
 
@@ -134,11 +107,6 @@ describe('/bearer and a deactivated teammate', () => {
   })
 
   it('does NOT raise a bearer-auth-failed health signal for that 401', async () => {
-    // The regression this file exists for. Every other input to the recorder is
-    // satisfied — the instance is live (no ts_actual_end), the token is the
-    // owner's, it carries tokenscope.emit, it is bound here — so
-    // instanceLifecycleSilent is the ONLY thing standing between a deliberate
-    // retirement and a false "your emit credential failed" alert.
     await setActive(true)
     const instanceId = await enrolInstance()
     const { tokens } = await issueEmitCredential(t.db as never, teammateId)
@@ -152,9 +120,6 @@ describe('/bearer and a deactivated teammate', () => {
   })
 
   it('STILL raises the signal for a genuine credential failure (the alarm is not just muted)', async () => {
-    // The other direction, so a fix that simply stopped recording would fail
-    // here: an active teammate whose token has been revoked is the real
-    // went-silent disaster, and it must still surface.
     await setActive(true)
     const instanceId = await enrolInstance()
     const { tokens } = await issueEmitCredential(t.db as never, teammateId)
@@ -168,14 +133,6 @@ describe('/bearer and a deactivated teammate', () => {
   })
 })
 
-/*
- * NOT named "atomically". These cases prove the GATE (refusal + no row written);
- * they deliberately do not claim to prove the absence of a race, because a
- * sequential deactivate-then-issue would pass against the old
- * SELECT-then-INSERT implementation too. Proving atomicity needs two connections
- * with a barrier between the snapshot and the commit; the honest scope here is
- * the gate, and `issueTokens`' own comment states the residual window.
- */
 describe('issueTokens refuses to mint for a deactivated teammate', () => {
   it('raises invalid_grant and writes NO oauth_token row', async () => {
     await setActive(false)
@@ -188,10 +145,6 @@ describe('issueTokens refuses to mint for a deactivated teammate', () => {
     const after = await t.client.unsafe(
       `SELECT count(*)::int AS n FROM oauth_token WHERE teammate_id = '${teammateId}'`,
     )
-    // The gate is the INSERT's own WHERE EXISTS, so "refused" and "wrote
-    // nothing" are one statement rather than two. (That the two cannot be
-    // straddled by an application-level window is a property of the SQL, not
-    // something this sequential test observes — see the describe block above.)
     expect((after as unknown as { n: number }[])[0]!.n).toBe(
       (before as unknown as { n: number }[])[0]!.n,
     )

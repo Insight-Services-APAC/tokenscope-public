@@ -1,11 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ScopeFinanceView — the presentational Finance tree (Wave 5). Verifies
- * build-design §3's "exactly one of skeleton / error / empty / data" contract (for
- * BOTH the index and the drill), the VISIBLE Σ=bill check row states (green matched /
- * RED unsettled, with the amounts), the exempt-gap card, the per-CoU table, and the
- * INFORMATIONAL Overage Drivers panel (D-Q6, never a charge).
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { defineComponent, h, nextTick, type Ref } from 'vue'
@@ -36,7 +29,6 @@ function makeReport(over: Partial<FinanceReport> = {}): FinanceReport {
       matched: true,
       unsettled: false,
       copilotChargebackUsd: 300,
-      // V3: the Copilot §B lane split + the Anthropic per-surface split (Σ == 60).
       copilotLanes: [
         { lane: 'copilot-license', label: 'Copilot License', usd: 200 },
         { lane: 'copilot-usage', label: 'Copilot Usage', usd: 100 },
@@ -54,7 +46,6 @@ function makeReport(over: Partial<FinanceReport> = {}): FinanceReport {
     cous: [
       {
         couId: 'a', code: 'a', displayName: 'Practice A', regionCode: 'ra', anthropicUsd: 50, copilotUsd: 300, copilotPending: false, chargeableUsd: 350,
-        // #142 — the per-surface split: Σ non-copilot lanes == anthropicUsd.
         lanes: [
           { lane: 'claude', label: 'Claude Code', usd: 30 },
           { lane: 'claude-ai', label: 'Claude Chat', usd: 20 },
@@ -80,7 +71,6 @@ function makeDrill(over: Partial<FinanceDrill> = {}): FinanceDrill {
     meta,
     cou: { id: 'a', code: 'a', displayName: 'Practice A', regionCode: 'ra' },
     anthropicCharges: [
-      // V3: each teammate row carries its per-lane split (Σ lanes == chargeUsd).
       {
         teammateId: 'al',
         label: 'alice',
@@ -166,6 +156,37 @@ describe('ScopeFinanceView — the index four exclusive states', () => {
     expect(indexSeen(w)).toEqual({ skeleton: false, error: false, empty: true, data: false })
   })
 
+  it('the "next update is late" line: on the empty state and above the pack when late, absent otherwise (#671)', async () => {
+    const lateMeta = {
+      ...meta,
+      usageFreshness: { countedThrough: '2026-06-15T01:45:00.000Z', now: '2026-06-15T02:40:00.000Z', late: true },
+    }
+    const empty = makeReport({
+      meta: lateMeta,
+      cous: [],
+      billCheck: { chargebackUsd: 0, billUsd: 0, deltaUsd: 0, matched: true, unsettled: false, copilotChargebackUsd: 0, providers: [] },
+      exemptGap: { indicativeUsageUsd: 0, chargebackUsd: 0, gapUsd: 0, copilotChargebackUsd: 0 },
+    })
+    const we = mount(ScopeFinanceView, { props: { ...baseProps, report: empty, drill: null, isDrill: false, pending: false } })
+    await nextTick()
+    expect(indexSeen(we).empty).toBe(true)
+    expect(we.get('[data-testid="usage-late-line"]').text()).toContain('The next update is late.')
+
+    const wd = mount(ScopeFinanceView, {
+      props: { ...baseProps, report: makeReport({ meta: lateMeta }), drill: null, isDrill: false, pending: false },
+    })
+    await nextTick()
+    const data = wd.get('[data-testid="finance-index-data"]')
+    expect(data.element.firstElementChild?.getAttribute('data-testid')).toBe('usage-late-line')
+
+    const fresh = { ...lateMeta, usageFreshness: { ...lateMeta.usageFreshness, late: false } }
+    const wf = mount(ScopeFinanceView, {
+      props: { ...baseProps, report: makeReport({ meta: fresh }), drill: null, isDrill: false, pending: false },
+    })
+    await nextTick()
+    expect(wf.find('[data-testid="usage-late-line"]').exists()).toBe(false)
+  })
+
   it('DATA renders the Σ=bill row, exempt-gap card, per-CoU table + homing disclosure + export', () => {
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false } })
     expect(indexSeen(w)).toEqual({ skeleton: false, error: false, empty: false, data: true })
@@ -193,7 +214,7 @@ describe('ScopeFinanceView — the Σ=bill check row states', () => {
     expect(check.attributes('data-matched')).toBe('true')
     expect(w.find('[data-testid="finance-bill-check-matched"]').exists()).toBe(true)
     expect(w.find('[data-testid="finance-bill-check-unsettled"]').exists()).toBe(false)
-    expect(check.text()).toContain('$360') // chargeback = bill amount shown
+    expect(check.text()).toContain('$360')
   })
 
   it('an UNSETTLED month renders RED "unsettled" with the amounts (never a silent pass)', () => {
@@ -222,7 +243,6 @@ describe('ScopeFinanceView — the Copilot chargeback chip (index)', () => {
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report, drill: null, isDrill: false, pending: false } })
     expect(w.find('[data-testid="finance-copilot-pending-chip"]').exists()).toBe(true)
     expect(w.find('[data-testid="finance-copilot-chargeback-chip"]').exists()).toBe(false)
-    // The Copilot column reads "pending", never a leaked charge into the total.
     expect(w.find('[data-testid="finance-cou-row-a"]').text().toLowerCase()).toContain('pending')
   })
 
@@ -270,9 +290,6 @@ describe('ScopeFinanceView — the drill four exclusive states', () => {
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
     expect(w.find('[data-testid="finance-copilot-pool-card"]').exists()).toBe(true)
     expect(w.find('[data-testid="finance-copilot-pooled-lines"]').exists()).toBe(false)
-    // "pooled — pending correct writer" named an internal work item; the state a
-    // finance reader needs is that the figure is held back and the rest is an
-    // estimate.
     expect(w.find('[data-testid="finance-copilot-pending-note"]').text().toLowerCase()).toContain(
       'held back until validated',
     )
@@ -287,18 +304,15 @@ describe('ScopeFinanceView — the Overage Drivers panel is INFORMATIONAL', () =
     const panel = w.find('[data-testid="finance-overage-drivers"]')
     expect(panel.exists()).toBe(true)
     expect(panel.find('[data-testid="finance-overage-note"]').text().toLowerCase()).toContain('never a charge')
-    // The DriversTable sum-back row reconciles (Σ shares = paid overage) — not RED.
     const sumback = panel.find('[data-testid="drivers-sumback"]')
     expect(sumback.attributes('data-mismatch')).toBe('false')
   })
 })
 
-// ── M1: pool-utilisation foot-mismatch honesty (Σ=bill + exempt-gap captions) ──
 describe('ScopeFinanceView — pool-utilisation reconciling captions (M1)', () => {
   const poolUtilReport = () =>
     makeReport({
       copilot: { mode: 'pool-utilisation', pending: true },
-      // Σ=bill stays whole-truth (300 Copilot pooled net), while the CoU column holds it back.
       cous: [{ couId: 'a', code: 'a', displayName: 'Practice A', regionCode: 'ra', anthropicUsd: 60, copilotUsd: 300, copilotPending: true, chargeableUsd: 60 }],
     })
 
@@ -307,14 +321,14 @@ describe('ScopeFinanceView — pool-utilisation reconciling captions (M1)', () =
     const cap = w.find('[data-testid="finance-bill-copilot-caption"]')
     expect(cap.exists()).toBe(true)
     expect(cap.text().toLowerCase()).toContain('pending cutover')
-    expect(cap.text()).toContain('$300') // billCheck.copilotChargebackUsd
+    expect(cap.text()).toContain('$300')
   })
 
   it('pool-utilisation mode: the exempt-gap card carries the same held-back caption', () => {
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report: poolUtilReport(), drill: null, isDrill: false, pending: false } })
     const cap = w.find('[data-testid="finance-exempt-gap-copilot-caption"]')
     expect(cap.exists()).toBe(true)
-    expect(cap.text()).toContain('$300') // exemptGap.copilotChargebackUsd
+    expect(cap.text()).toContain('$300')
   })
 
   it('chargeback mode: NO reconciling captions (the Σ=bill row and the Chargeable column foot)', () => {
@@ -324,11 +338,9 @@ describe('ScopeFinanceView — pool-utilisation reconciling captions (M1)', () =
   })
 })
 
-// ── M2: unsettled CoU-month drill caveats the Chargeable headline + shows amber ──
 describe('ScopeFinanceView — unsettled CoU-month drill (M2)', () => {
   const unsettledDrill = () =>
     makeDrill({
-      // A pooled line with usage but no read license SKU → chargeableUsd drops the unread license.
       copilot: {
         mode: 'chargeback',
         pending: false,
@@ -360,7 +372,6 @@ describe('ScopeFinanceView — unsettled CoU-month drill (M2)', () => {
   })
 })
 
-// ── V3: per-lane structure within provider groups + the drill's dominant-lane badge ──
 describe('ScopeFinanceView — bill-compare per-lane structure (lane-visuals V3)', () => {
   it('renders the Anthropic surface-lane chips AND the Copilot §B lane chips (zero lanes elided)', () => {
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false } })
@@ -371,7 +382,6 @@ describe('ScopeFinanceView — bill-compare per-lane structure (lane-visuals V3)
     const copilot = w.find('[data-testid="finance-compare-copilot-lanes"]')
     expect(copilot.exists()).toBe(true)
     expect(copilot.text()).toContain('Copilot License')
-    // The $0 copilot-unclassified lane is elided (zero lanes never render).
     expect(w.find('[data-testid="finance-compare-lane-copilot-unclassified"]').exists()).toBe(false)
   })
 
@@ -392,13 +402,10 @@ describe('ScopeFinanceView — bill-compare per-lane structure (lane-visuals V3)
     })
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report, drill: null, isDrill: false, pending: false } })
     const anthropic = w.find('[data-testid="finance-compare-anthropic-lanes"]')
-    // Top-4 keep identity + ONE remainder = 5 chips; the folded two never render alone.
     expect(anthropic.findAll('[data-testid^="finance-compare-lane-"]').length).toBe(5)
     const remainder = w.find('[data-testid="finance-compare-lane-other-lanes"]')
     expect(remainder.exists()).toBe(true)
     expect(remainder.text()).toContain('Other surfaces')
-    // Conservation: the remainder carries the folded Σ (3 + 1.5 + 0.5 = 5.00 —
-    // top-4 keep identity, r1-F3) and its tooltip itemises the folded lanes.
     expect(remainder.text()).toContain('$5.00')
     expect(remainder.attributes('title')).toContain('Claude in Chrome')
     expect(remainder.attributes('title')).toContain('Claude in Slack')
@@ -412,7 +419,6 @@ describe('ScopeFinanceView — drill dominant-lane badge (lane-visuals V3, r1-F7
     const w = mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const badges = w.findAll('[data-testid="finance-drill-lane-badge"]')
     expect(badges.length).toBe(2)
-    // alice: claude 25 of 30 ≈ 83% dominant, +1 surface tooltip itemising the rest.
     expect(badges[0]!.attributes('data-lane')).toBe('claude')
     expect(badges[0]!.text()).toContain('Claude Code')
     expect(badges[0]!.text()).toContain('83%')
@@ -421,7 +427,6 @@ describe('ScopeFinanceView — drill dominant-lane badge (lane-visuals V3, r1-F7
     expect(others.text()).toContain('+1 surface')
     expect(others.attributes('title')).toContain('Claude Chat')
     expect(others.attributes('title')).toContain('$5.00')
-    // bob: single-lane row — badge at 100%, no "+N surfaces" affordance.
     expect(badges[1]!.text()).toContain('100%')
     expect(badges[1]!.find('[data-testid="finance-drill-lane-others"]').exists()).toBe(false)
   })
@@ -432,8 +437,6 @@ describe('ScopeFinanceView — drill dominant-lane badge (lane-visuals V3, r1-F7
         {
           teammateId: 'cr',
           label: 'carol',
-          // Σ lanes == chargeUsd (conservation) but one lane is a CREDIT:
-          // claude 100 / chargeUsd 70 would render "143%" — never a share.
           chargeUsd: 70,
           lanes: [
             { lane: 'claude', label: 'Claude Code', usd: 100 },
@@ -448,37 +451,20 @@ describe('ScopeFinanceView — drill dominant-lane badge (lane-visuals V3, r1-F7
     expect(badge.exists()).toBe(true)
     expect(badge.attributes('data-lane')).toBe('claude')
     expect(badge.text()).toContain('Claude Code')
-    // The dominant lane's $ replaces the share; NO percentage renders anywhere.
     expect(badge.text()).toContain('$100.00')
     expect(badge.text()).not.toContain('%')
-    // The tooltip still itemises the credit lane.
     const others = badge.find('[data-testid="finance-drill-lane-others"]')
     expect(others.exists()).toBe(true)
     expect(others.attributes('title')).toContain('Claude Chat')
   })
 })
 
-/*
- * ── THE BLANK FINANCE PAGE ────────────────────────────────────────────────────
- *
- * The four states above were only ever asserted MUTUALLY EXCLUSIVE. They were never
- * asserted EXHAUSTIVE, and they were not: `report === null` with `pending === false`
- * and no error matched none of them, so the body rendered nothing at all. That is
- * exactly the state Nuxt reports on the SERVER pass for the container's
- * `useFetch(..., { lazy: true, server: false })` — the fetch is deliberately skipped
- * during SSR, so nothing is in flight and no data has arrived — which is why the
- * page shipped its header, period control and "defaults to the last complete month"
- * line above an empty space, and then mismatched on hydration.
- *
- * "Exactly one of four" is only a guarantee if the four cover every input.
- */
 describe('ScopeFinanceView — the four states are EXHAUSTIVE (never a blank body)', () => {
   it('INDEX: renders the skeleton when there is no report, nothing in flight and no error', () => {
     const w = mount(ScopeFinanceView, {
       props: { ...baseProps, report: null, drill: null, isDrill: false, pending: false },
     })
     expect(indexSeen(w)).toEqual({ skeleton: true, error: false, empty: false, data: false })
-    // And the body is not empty — the defect was visual before it was logical.
     expect(w.find('[data-testid="scope-finance"]').element.children.length).toBeGreaterThan(0)
   })
 
@@ -519,13 +505,6 @@ describe('ScopeFinanceView — the four states are EXHAUSTIVE (never a blank bod
   })
 })
 
-/*
- * The "Bill vs chargeback" band is in the owner-signed prototype unconditionally,
- * and it lists GitHub Copilot explicitly as "Pooled net — pending cutover" at $0.00.
- * Filtering zero rows out and then gating the card on `max > 0` deleted the whole
- * band from a period whose only Copilot state was "pending" — the reader lost a
- * section of the report with nothing put in its place.
- */
 describe('FinanceBillCompare — a pending provider is shown, not dropped', () => {
   const pendingOnly = () =>
     makeReport({
@@ -551,7 +530,6 @@ describe('FinanceBillCompare — a pending provider is shown, not dropped', () =
     const w = mount(ScopeFinanceView, {
       props: { ...baseProps, report: pendingOnly(), drill: null, isDrill: false, pending: false },
     })
-    // "matched" over $0.00 vs $0.00 is true, vacuous, and reads as a settled month.
     const row = w.find('[data-testid="finance-compare-row"][data-provider="copilot"]')
     expect(row.text()).not.toContain('matched')
   })
@@ -579,5 +557,69 @@ describe('ScopeFinanceView: the printed scope names the filtered region (#583)',
     expect(await printedScope(makeReport({ region: '9a1e0000-0000-4000-8000-000000000001', regionName: null }))).toBe(
       'Finance, Business Units in the selected region (the bill check is whole-company)',
     )
+  })
+})
+
+describe('ScopeFinanceView — the Anthropic charges are a paged list', () => {
+  const paged = (total: number, restUsd: number | null, nextCursor: string | null) =>
+    makeDrill({
+      anthropicChargeableUsd: 50 + (restUsd ?? 0),
+      anthropicPeople: { total, totalUsd: 50 + (restUsd ?? 0), matched: total, restUsd, nextCursor },
+    })
+  const mountDrill = (drill: FinanceDrill) =>
+    mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
+
+  it('two of 40 on screen: the count, the more-people row, and the footer is everyone', () => {
+    const w = mountDrill(paged(40, 1_200, 'c2'))
+    expect(w.find('[data-testid="finance-charges-count"]').text()).toBe('Top 2 of 40 people')
+    expect(w.find('[data-testid="finance-charges-more-row"]').text().replace(/\s+/g, ' ')).toContain('38 more people')
+    expect(w.find('[data-testid="finance-charges-more-row"]').text()).toContain('$1,200.00')
+    expect(w.find('[data-testid="finance-charges-total"]').text()).toBe('$1,250.00')
+    expect(w.find('[data-testid="finance-charges-total-label"]').text()).toBe('Total Anthropic chargeable')
+    expect(w.find('[data-testid="finance-charges-search"]').exists()).toBe(false)
+    expect(w.find('[data-testid="finance-charges-more"]').exists()).toBe(false)
+  })
+
+  it('a list that fits on a page has no search, no more row and says "2 people"', () => {
+    const w = mountDrill(paged(2, 0, null))
+    expect(w.find('[data-testid="finance-charges-count"]').text()).toBe('2 people')
+    expect(w.find('[data-testid="finance-charges-search"]').exists()).toBe(false)
+    expect(w.find('[data-testid="finance-charges-more-row"]').exists()).toBe(false)
+  })
+})
+
+describe('ScopeFinanceView — a searched charges table', () => {
+  it('says its total is everyone\'s, not the matches\'', () => {
+    const drill = makeDrill({
+      anthropicChargeableUsd: 1_250,
+      anthropicPeople: { total: 40, totalUsd: 1_250, matched: 2, restUsd: null, nextCursor: null },
+    })
+    const w = mount(ScopeFinanceView, { props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
+    expect(w.find('[data-testid="finance-charges-more-row"]').exists()).toBe(false)
+    expect(w.find('[data-testid="finance-charges-total-label"]').text()).toContain('everyone (not only the matches)')
+  })
+})
+
+describe('ScopeFinanceView — changed since recorded', () => {
+  const props = { ...baseProps, drill: null, isDrill: false, pending: false }
+
+  it('is absent when nothing moved and present when the report carries a change', () => {
+    const none = mount(ScopeFinanceView, { props: { ...props, report: makeReport({ changedSinceRecorded: null }) } })
+    expect(none.find('[data-testid="finance-changed-since-recorded"]').exists()).toBe(false)
+
+    const moved = mount(ScopeFinanceView, {
+      props: {
+        ...props,
+        report: makeReport({
+          changedSinceRecorded: {
+            recordedAt: '2026-06-02T01:00:00Z',
+            lastLandedAt: null,
+            totalDiffUsd: 5,
+            units: [{ couId: 'a', code: 'a', displayName: 'Practice A', regionCode: 'ra', thenUsd: 345, nowUsd: 350, diffUsd: 5, lanes: [] }],
+          },
+        }),
+      },
+    })
+    expect(moved.find('[data-testid="finance-changed-since-recorded"]').exists()).toBe(true)
   })
 })

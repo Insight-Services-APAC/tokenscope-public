@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * plugin/scripts/status.ps1 — /tokenscope:status on Windows without Node (#408 S5).
- *
- * 1. SHARED FIXTURE TABLE. The same (exit, sentinel, degraded marker) inputs go
- *    through interpretEmissionProbe (status.mjs) and through status.ps1's
- *    Get-EmissionVerdict (dot-sourced under pwsh). The whole verdict must match:
- *    emitting, degraded, probe_status and the message, word for word.
- * 2. END TO END. status.ps1 runs the real otel-headers-helper.ps1 against a local
- *    stub server, in a temp profile: OK / revoked / not configured verdicts, the
- *    MCP-auth check, and no token material anywhere in its output.
- *
- * Under pwsh on Linux, [Environment]::GetFolderPath('UserProfile') answers from
- * $HOME (see otel-helper-conformance.test.ts), which is how the temp profile is
- * reached. On Windows it is SHGetKnownFolderPath and cannot be redirected, so the
- * three whole-script runs are SKIPPED there (visibly, as in that suite); the
- * child launch they depend on is still run on Windows against the real helper
- * with an explicit state dir. TOKENSCOPE_PWSH / TOKENSCOPE_SKIP_PWSH as in that
- * suite: a missing pwsh FAILS, never skips silently.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -110,7 +91,6 @@ describe.skipIf(SKIP)('status.ps1 verdicts == interpretEmissionProbe (shared fix
   })
 })
 
-// ── end to end ─────────────────────────────────────────────────────────────────
 const RT = 'rt-store-SECRET'
 const ACCESS = 'access-SECRET'
 const BEARER = 'Bearer fresh-bearer-SECRET'
@@ -177,8 +157,6 @@ describe.skipIf(SKIP)('status.ps1 end to end (real otel-headers-helper.ps1, stub
     return home
   }
 
-  // ASYNC spawn: the stub server lives in this process, and spawnSync would
-  // block the event loop that has to answer the helper.
   async function runStatus(home: string, extraEnv: Record<string, string> = {}) {
     pwshOrThrow()
     const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((done) => {
@@ -220,8 +198,6 @@ describe.skipIf(SKIP)('status.ps1 end to end (real otel-headers-helper.ps1, stub
     expect(out.mcp_authed).toBe(false)
   })
 
-  // Off Windows, .NET has no user environment store, so the app's login value
-  // reads as missing: this pins the gate and the shape, not the registry read.
   it.skipIf(WIN)('desktop_env appears only in a Claude app session', async () => {
     bearerMode = 'ok'
     const home = profile({ mcpKey: 'plugin:tokenscope:tokenscope|abc123' })
@@ -241,9 +217,6 @@ describe.skipIf(SKIP)('status.ps1 end to end (real otel-headers-helper.ps1, stub
     expect(out.probe.message).toContain('/tokenscope:setup')
   })
 
-  // The child launch the OK verdict rests on — status.ps1's own process start,
-  // environment scrub and pipe reading, then the real helper's refresh + mint —
-  // with the state dir passed explicitly, so it runs on Windows too.
   it('Invoke-EmitHelper runs the REAL helper to a mint (every OS)', async () => {
     pwshOrThrow()
     bearerMode = 'ok'
@@ -268,7 +241,6 @@ describe.skipIf(SKIP)('status.ps1 end to end (real otel-headers-helper.ps1, stub
   }, 60_000)
 })
 
-// ── the child run: timeout and environment ─────────────────────────────────────
 describe.skipIf(SKIP)('status.ps1 runs the helper bounded and with a scrubbed environment', () => {
   const runInvoke = (helperBody: string, call: string, env: NodeJS.ProcessEnv = {}) => {
     const stub = join(tmp, `stub-${Math.random().toString(36).slice(2)}.ps1`)
@@ -285,7 +257,6 @@ describe.skipIf(SKIP)('status.ps1 runs the helper bounded and with a scrubbed en
 
   it('a helper that hangs is killed at the timeout, and reads as no exit status', () => {
     pwshOrThrow()
-    // Holds stdout open the whole time: a synchronous read would wait it out.
     const r = runInvoke('[Console]::Out.Write("x"); Start-Sleep -Seconds 30', `Invoke-EmitHelper STUB '${tmp}' 'claude-code' $null 1500`)
     expect(r.stderr).toBe('')
     expect(JSON.parse(r.stdout)).toEqual({ status: null, hasAuth: false })
@@ -323,19 +294,15 @@ describe.skipIf(SKIP)('status.ps1 runs the helper bounded and with a scrubbed en
       COMPlus_EnableDiagnostics: null,
       TOKENSCOPE_STATE_DIR: null,
       TOKENSCOPE_API_BASE: null,
-      // Restored from the device's own settings, as safeProcessEnv does.
       TOKENSCOPE_BEARER_ENDPOINT: 'https://global.example/bearer',
       TOKENSCOPE_OAUTH_REFRESH_TOKEN: null,
       KEEP_ME: 'kept',
     })
     expect(seen.PSModulePath).not.toContain('/repo/mods')
-    // The scrub REMOVES keys from the inherited environment, never builds one
-    // from empty: a Windows child without SystemRoot has no working networking.
     if (WIN) expect(seen.SystemRoot).toBeTruthy()
   }, 60_000)
 })
 
-// #475: the work report reads the same folder sources as status.mjs.
 describe.skipIf(SKIP)('status.ps1 work report (Get-TsWork)', () => {
   const HASH = 'a'.repeat(64)
   const cases: Array<{ name: string; files: Record<string, string>; want: unknown }> = [
@@ -382,12 +349,6 @@ describe.skipIf(SKIP)('status.ps1 work report (Get-TsWork)', () => {
   })
 })
 
-/*
- * #503: the PowerShell status runs the project-tag check too (it used to leave
- * `project` null and list it under needs_node), with the Node path's decision
- * and words: the repo tag's hash, else the committed .tokenscope's, checked at
- * /project-resolve with this install's endpoint and its bound access token.
- */
 describe.skipIf(SKIP)('status.ps1 project-tag check (Get-TsProjectCheck, Get-TsProjectBlock)', () => {
   let srv: http.Server
   let srvBase = ''
@@ -428,7 +389,6 @@ describe.skipIf(SKIP)('status.ps1 project-tag check (Get-TsProjectCheck, Get-TsP
     return dir
   }
 
-  // ASYNC spawn: the stub server lives in this process.
   async function check(dir: string, ep: string, state: string) {
     pwshOrThrow()
     const script = [
@@ -487,7 +447,6 @@ describe.skipIf(SKIP)('status.ps1 project-tag check (Get-TsProjectCheck, Get-TsP
     expect((await check(folder({}), endpoint(), stateWith(undefined))).check).toEqual({ status: 'no-tag' })
     expect((await check(tagged, '', stateWith(undefined))).check).toEqual({ status: 'unverifiable', reason: 'not-configured' })
     expect((await check(tagged, endpoint(), stateWith(undefined))).check).toEqual({ status: 'unverifiable', reason: 'no-token' })
-    // A token minted for another endpoint is never presented.
     expect((await check(tagged, endpoint(), stateWith({ access_token: 'tok', bearer_endpoint: `${srvBase}/other/bearer` }))).check).toEqual({
       status: 'unverifiable',
       reason: 'no-token',
@@ -497,13 +456,11 @@ describe.skipIf(SKIP)('status.ps1 project-tag check (Get-TsProjectCheck, Get-TsP
       status: 'unverifiable',
       reason: 'http-401',
     })
-    // A redirect is never followed, and reads as Node's fetch reads it.
     answer = { status: 302, body: {} }
     expect((await check(tagged, endpoint(), stateWith({ access_token: 'tok', bearer_endpoint: endpoint() }))).check).toEqual({
       status: 'unverifiable',
       reason: 'fetch-failed',
     })
-    // Off-box plain http is refused before any request.
     expect((await check(tagged, 'http://tokenscope.example/api/v1/instances/x/bearer', stateWith(undefined))).check).toEqual({
       status: 'unverifiable',
       reason: 'bad-endpoint',

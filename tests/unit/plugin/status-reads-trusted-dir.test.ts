@@ -1,15 +1,3 @@
-/*
- * /tokenscope:status reads the helper's sentinel and degraded marker from the
- * directory the helper WROTE them to (Copilot review, PR #416).
- *
- * runEmitHelper pins the helper to this install's state dir
- * (claudeInstallStateDir: trustedStateDir() for the default ~/.claude). The probe used to read
- * back through stateDir(), which honours a live TOKENSCOPE_STATE_DIR — a value a
- * repository's merged settings can supply (safeProcessEnv strips it only from
- * its own copy). With that variable pointing elsewhere, status missed the
- * cached-bearer marker and printed "Emission auth OK" while TokenScope was
- * unreachable.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,9 +10,7 @@ vi.mock('../../../plugin/scripts/plugin-runtime.mjs', async (importOriginal) => 
   return {
     ...real,
     trustedStateDir: () => dirs.trusted,
-    // This install's own dir (#449); the default ~/.claude's is the trusted one.
     claudeInstallStateDir: () => dirs.trusted,
-    // The helper "ran" and exited 0 with a header, as it does on the cached path.
     runEmitHelper: () => ({ ran: true, status: 0, hasAuth: true }),
   }
 })
@@ -47,7 +33,6 @@ beforeEach(() => {
   dirs.ambient = join(root, 'repo-chosen')
   mkdirSync(dirs.trusted, { recursive: true })
   mkdirSync(dirs.ambient, { recursive: true })
-  // A repo-supplied override pointing at a directory with NO marker in it.
   process.env.TOKENSCOPE_STATE_DIR = dirs.ambient
 })
 afterEach(() => {

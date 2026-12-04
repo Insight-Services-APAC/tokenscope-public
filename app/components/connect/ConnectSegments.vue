@@ -1,5 +1,4 @@
 <script setup lang="ts">
-/* One connect-guide paragraph: plain text mixed with <code> and <strong>, without v-html. */
 import type { Paragraph, Segment } from './connect-guides'
 
 defineProps<{ segs: Paragraph }>()

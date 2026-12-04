@@ -1,33 +1,3 @@
-/*
- * WCAG 2.2 AA checks that can be made from source, without a browser (#487).
- *
- * There is no axe run in this repo: the Playwright suite does not run in CI and
- * axe-core is not a dependency. These checks pin the properties #487 fixed so
- * they cannot drift back, each by reading the files that own them:
- *
- *  1. Contrast (1.4.3): the text tokens in brand-tokens.css, computed with the
- *     WCAG formula against the surfaces they are drawn on. A token change that
- *     drops a pair below 4.5:1 fails here.
- *  2. The fill hues too light for text (vision, zeal) are never used as text;
- *     their `-ink` tokens are.
- *  3. Focus (2.4.7): no `focus:outline-none` / `focus-visible:outline-none`,
- *     and a bare `outline-none` only on a container that is not in the tab
- *     order (tabindex="-1"); main.css keeps a 2px :focus-visible outline.
- *  4. Dialogs: every `role="dialog"` in a template is wired to useModalA11y
- *     (Escape, focus trap, focus return).
- *  5. Bypass blocks (2.4.1): both layouts start with a skip link to the id of
- *     their <main>.
- *  6. Table headers (1.3.1, #549): every <th> carries a scope, so a screen
- *     reader can tie a cell to its column, and none is empty.
- *  7. Form fields (1.3.1 / 4.1.2, #550): every native <input>, <select> and
- *     <textarea> has a name: a wrapping <label>, a <label for> its id, an
- *     aria-label, or an aria-labelledby whose static target exists. A
- *     placeholder is not a name. Limits of a source scan: fields inside our own
- *     components (UiInput and the like) are not seen, and v-if branches are not
- *     evaluated, so a <label for> in one branch counts for a field with that id
- *     in another. The fields #550 did not cover are listed one by one in
- *     UNNAMED_FIELDS_LEFT; the list may only shrink.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
@@ -48,15 +18,12 @@ function walk(dir: string, ext: RegExp, out: string[] = []): string[] {
 const vueFiles = walk(APP, /\.vue$/)
 const rel = (p: string) => relative(ROOT, p)
 
-/** The <template> part of a .vue file, with comments removed by the shared scanner (a regex
- *  strip is what CodeQL's js/incomplete-multi-character-sanitization flags; see the helper). */
 function template(src: string): string {
   const start = src.indexOf('<template')
   const end = src.lastIndexOf('</template>')
   return start === -1 ? '' : stripComments(src.slice(start, end === -1 ? undefined : end))
 }
 
-// ── 1. Contrast ────────────────────────────────────────────────────────────
 const tokensCss = readFileSync(join(APP, 'assets/css/brand-tokens.css'), 'utf8')
 function token(name: string): string {
   const m = new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})\\s*;`).exec(tokensCss)
@@ -74,7 +41,6 @@ function contrast(a: string, b: string): number {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
   return (hi! + 0.05) / (lo! + 0.05)
 }
-/** `fg` at `alpha` over `bg` — what `bg-<token>/10` paints on a white card. */
 function tint(fg: string, bg: string, alpha: number): string {
   const f = rgb(fg)
   const b = rgb(bg)
@@ -123,7 +89,15 @@ describe('1.4.3 text contrast, computed from brand-tokens.css', () => {
   })
 })
 
-// ── 2. Fill hues never carry text ──────────────────────────────────────────
+describe('1.4.11 the Microsoft 365 lane mark (--lane-m365) is a chart mark: 3:1 against every surface it sits on', () => {
+  // why(invariant): the app ships one theme (brand-tokens.css has no dark block); add the dark backgrounds here if one arrives.
+  for (const bg of ['white', 'paper', 'calm', 'calm-2']) {
+    it(`against --${bg}`, () => {
+      expect(contrast(token('lane-m365'), token(bg))).toBeGreaterThanOrEqual(3)
+    })
+  }
+})
+
 describe('vision and zeal are fills; their -ink tokens carry text', () => {
   it('no text-brand-vision / text-brand-zeal (3.2:1 and 2.0:1 on white)', () => {
     const offenders: string[] = []
@@ -136,7 +110,6 @@ describe('vision and zeal are fills; their -ink tokens carry text', () => {
   })
 })
 
-// ── 3. Focus ───────────────────────────────────────────────────────────────
 describe('2.4.7 focus stays visible', () => {
   it('main.css draws a 2px :focus-visible outline for every element', () => {
     const css = readFileSync(join(APP, 'assets/css/main.css'), 'utf8')
@@ -172,25 +145,78 @@ describe('2.4.7 focus stays visible', () => {
   })
 })
 
-// ── 4. Dialogs ─────────────────────────────────────────────────────────────
-describe('every role="dialog" uses useModalA11y', () => {
+function attrs(tag: string): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const m of tag.matchAll(/\s((?:[:@#]|v-bind:)?[\w.-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g)) {
+    out.set(m[1]!.replace(/^v-bind:/, ':'), (m[2] ?? m[3] ?? '').trim())
+  }
+  return out
+}
+
+function dialogTags(tpl: string): string[] {
+  return [...tpl.matchAll(/<([a-zA-Z][\w-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/g)]
+    .filter((m) => m[1] === 'dialog' || /^(?:alert)?dialog$/.test(attrs(m[0]).get('role') ?? ''))
+    .map((m) => m[0].replace(/\s+/g, ' '))
+}
+
+function dialogProblems(tag: string, ids: Set<string>): string[] {
+  const a = attrs(tag)
+  const out: string[] = []
+  const bound = a.get(':aria-modal')
+  if (a.get('aria-modal') !== 'true' && (bound === undefined || bound === '' || bound === 'false')) out.push('aria-modal="true"')
+  const filled = (v: string | undefined) => !!v && v !== "''" && v !== '``'
+  const labelledBy = a.get('aria-labelledby')
+  const named =
+    filled(a.get('aria-label')) || filled(a.get(':aria-label')) || filled(a.get(':aria-labelledby')) ||
+    (filled(labelledBy) && labelledBy!.split(/\s+/).every((ref) => ids.has(ref)))
+  if (!named) out.push('a name (aria-labelledby pointing at an id in the template, or aria-label)')
+  return out
+}
+
+const templateIds = (tpl: string) => new Set([...tpl.matchAll(/\sid=(?:"([^"]+)"|'([^']+)')/g)].map((m) => (m[1] ?? m[2])!))
+
+describe('every dialog uses useModalA11y, is modal and has a name', () => {
   const dialogFiles = vueFiles
     .map((f) => {
       const src = readFileSync(f, 'utf8')
+      const tpl = template(src)
+      const tags = dialogTags(tpl)
       return {
         file: rel(f),
-        dialogs: (template(src).match(/role="dialog"/g) ?? []).length,
+        tags,
+        ids: templateIds(tpl),
+        dialogs: tags.length,
         wired: (src.match(/useModalA11y\(\{/g) ?? []).length,
       }
     })
     .filter((d) => d.dialogs > 0)
 
+  it('flags a dialog without aria-modal or a name (negative control)', () => {
+    const tpl = '<div role="dialog" aria-modal="true" aria-labelledby="t"><h2 id="t">T</h2></div><section role="alertdialog"></section><dialog :aria-label="x"></dialog><p role="note"></p>'
+    const ids = templateIds(tpl)
+    const tags = dialogTags(tpl)
+    expect(tags).toHaveLength(3)
+    expect(dialogProblems(tags[0]!, ids)).toEqual([])
+    expect(dialogProblems(tags[1]!, ids)).toHaveLength(2)
+    expect(dialogProblems(tags[2]!, ids)).toEqual(['aria-modal="true"'])
+    expect(dialogProblems('<div role="dialog" aria-modal="true" aria-labelledby="missing">', ids)).toHaveLength(1)
+    const odd = dialogTags(`<div role='dialog' :aria-modal="false" :aria-label="''"></div><div role="dialog" v-bind:aria-modal="open" aria-labelledby="t"></div>`)
+    expect(odd).toHaveLength(2)
+    expect(dialogProblems(odd[0]!, ids)).toHaveLength(2)
+    expect(dialogProblems(odd[1]!, ids)).toEqual([])
+  })
+
   it('finds the dialogs (the scan is live)', () => {
     expect(dialogFiles.length).toBeGreaterThan(15)
   })
 
-  it.each(dialogFiles)('$file wires each dialog it renders', ({ dialogs, wired }) => {
-    expect(wired).toBeGreaterThanOrEqual(dialogs)
+  it.each(dialogFiles)('$file wires each dialog it renders to useModalA11y', ({ dialogs, wired }) => {
+    expect(wired, 'Each dialog needs its own useModalA11y({...}) call: it owns Escape, the focus trap and focus return.').toBeGreaterThanOrEqual(dialogs)
+  })
+
+  it.each(dialogFiles)('$file marks each dialog modal and names it', ({ tags, ids }) => {
+    const missing = tags.map((t) => ({ t, lacks: dialogProblems(t, ids) })).filter((d) => d.lacks.length)
+    expect(missing, 'Add aria-modal="true" and aria-labelledby pointing at the dialog title (or aria-label).').toEqual([])
   })
 })
 
@@ -210,24 +236,20 @@ describe('4.1.3 admin result messages are announced (#544)', () => {
   })
 
   it.each(adminFiles.map((f) => [rel(f), f]))('%s renders no hand-rolled toast', (_name, f) => {
-    // A result message outside AdminResultToast is the unannounced kind this rule replaced.
     expect(template(readFileSync(f, 'utf8'))).not.toMatch(/v-if="toast"/)
   })
 })
 
-// ── 5. Skip links ──────────────────────────────────────────────────────────
 describe('2.4.1 each layout starts with a skip link to its <main>', () => {
   it.each(['default', 'admin'])('%s layout', (name) => {
     const tpl = template(readFileSync(join(APP, `layouts/${name}.vue`), 'utf8'))
     const skip = /<a\s[^>]*href="#([\w-]+)"[^>]*>\s*Skip to content\s*<\/a>/.exec(tpl)
     expect(skip, 'no skip link').not.toBeNull()
     expect(tpl).toMatch(new RegExp(`<main[^>]*\\sid="${skip![1]}"`))
-    // First focusable thing in the layout: before the header.
     expect(tpl.indexOf(skip![0])).toBeLessThan(tpl.indexOf('<NavAppHeader'))
   })
 })
 
-// ── 6. Table headers ───────────────────────────────────────────────────────
 describe('1.3.1 every table header cell has a scope and a name', () => {
   const headers = vueFiles.flatMap((f) =>
     [...template(readFileSync(f, 'utf8')).matchAll(/<th(?=[\s/>])([^>]*)>([\s\S]*?)(?=<\/th>|<th[\s/>]|<\/tr>)/g)].map((m) => ({
@@ -259,11 +281,6 @@ describe('1.3.1 every table header cell has a scope and a name', () => {
   })
 })
 
-// ── 7. Form fields ─────────────────────────────────────────────────────────
-/**
- * Unnamed fields on pages #550 did not cover, one entry per field
- * ("file: first 80 characters of its tag"). Name one, delete its line; never add one.
- */
 const UNNAMED_FIELDS_LEFT: string[] = [
   'app/components/admin/CouOwnersModal.vue: <input v-model="query" type="search" placeholder="Search the directory by name o',
   'app/components/admin/ProjectMembersModal.vue: <input v-model="query" type="search" placeholder="Search anyone in the directory',
@@ -299,7 +316,6 @@ const UNNAMED_FIELDS_LEFT: string[] = [
   'app/pages/allocations/[id].vue: <input v-model="capInputs[d.teammate_id]" type="number" step="0.01" min="0" inpu',
 ]
 
-/** Each native field in a template, and whether it has an accessible name. */
 function scanFields(tpl: string): { tag: string; named: boolean }[] {
   const labelled = new Set([...tpl.matchAll(/<label\b[^>]*\s:?for="([^"]+)"/g)].map((m) => m[1]))
   const ids = new Set([...tpl.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))

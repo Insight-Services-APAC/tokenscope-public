@@ -1,9 +1,3 @@
-/*
- * useFormat guards (FE-12 / SYS-5) — money/token/time formatters must never
- * render "$NaN" / "NaNd ago" into financial columns: missing or malformed
- * input falls back to an em-dash. Also covers the consolidated options the
- * per-page copies needed (whole-dollar mode, B token tier, signed negatives).
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   fmtUsd,
@@ -66,8 +60,6 @@ describe('fmtTokens', () => {
 
 describe('fmtDurationMs', () => {
   it('keeps milliseconds below a second — the fast run must stay legible', () => {
-    // 288 ms is ops-alert's fastest observed run; rounding it to "0.3s" would
-    // erase the distance to the 5 293 ms one that raised the alert.
     expect(fmtDurationMs(288)).toBe('288ms')
     expect(fmtDurationMs(999)).toBe('999ms')
     expect(fmtDurationMs(0)).toBe('0ms')
@@ -111,12 +103,6 @@ describe('fmtPct', () => {
   })
 })
 
-/*
- * fmtSharePct renders a PART's share of a whole, so at 0 decimal places `0%`
- * reads as "none of it" and `100%` reads as "all of it". Neither claim may be
- * manufactured by rounding — these pin BOTH bands and, just as importantly,
- * that the absolutes still reach the screen when they are true.
- */
 describe('fmtSharePct', () => {
   it('rounds to a whole percent in the ordinary middle band', () => {
     expect(fmtSharePct(0.423)).toBe('42%')
@@ -130,16 +116,12 @@ describe('fmtSharePct', () => {
   })
 
   it('a share SHORT of the whole reads ">99%", never a rounded-up "100%"', () => {
-    // 99.6% is the shape that produced the defect: $400 outside a $100,000
-    // denominator, printed as "100%" — a claim of totality with $400 left over.
     expect(fmtSharePct(0.996)).toBe('>99%')
     expect(fmtSharePct(0.9999)).toBe('>99%')
     expect(fmtSharePct(0.991)).toBe('>99%')
   })
 
   it('reserves "0%" and "100%" for the actual absolutes', () => {
-    // The guards must not swallow the two readings they exist to protect: a
-    // genuine nothing and a genuine everything are the informative cases.
     expect(fmtSharePct(0)).toBe('0%')
     expect(fmtSharePct(1)).toBe('100%')
   })
@@ -150,7 +132,6 @@ describe('fmtSharePct', () => {
   })
 
   it('falls back to an em-dash for malformed input', () => {
-    // A 0/0 share upstream must not print "NaN%" into a governance sentence.
     expect(fmtSharePct(Number.NaN)).toBe('—')
     expect(fmtSharePct(Number.POSITIVE_INFINITY)).toBe('—')
   })
@@ -192,15 +173,6 @@ describe('fmtTimeAgo', () => {
 })
 
 describe('clientMeta — the tool label', () => {
-  /*
-   * The function used to be "contains copilot ? Copilot : Claude Code", so every
-   * non-Code Claude surface rendered as Claude Code. On the surface-split card
-   * that printed "Claude Code 75% · Claude Code 25%" — one card, one subject
-   * (WHICH surface), two identical labels.
-   *
-   * Each case below fails against that implementation, which is the point of
-   * having them: the sweep survived because nothing asserted a label at all.
-   */
   it('gives every Claude surface its OWN name, not the Code one', () => {
     expect(clientMeta('claude-code').name).toBe('Claude Code')
     expect(clientMeta('claude-ai').name).toBe('Claude Chat')
@@ -218,12 +190,10 @@ describe('clientMeta — the tool label', () => {
   it('names the GitHub surfaces from the registry, and marks them GitHub', () => {
     expect(clientMeta('copilot-cli').icon).toBe('logos:github-copilot')
     expect(clientMeta('copilot-agent').icon).toBe('logos:github-copilot')
-    // Distinct: the coding agent is not the CLI.
     expect(clientMeta('copilot-agent').name).not.toBe(clientMeta('copilot-cli').name)
   })
 
   it('leaves an unknown tool as itself rather than claiming a vendor', () => {
-    // The old fallback answered "Claude Code" for literally anything.
     expect(clientMeta('some-future-surface').name).toBe('some-future-surface')
   })
 

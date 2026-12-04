@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * server/reports/coverage-meta.ts — the ReportMeta.coverage marker (Workstream D,
- * requirement 6). Real testcontainers DB (coverage-store.ts's own tables).
- *
- * Covers the cross-enterprise SUPPRESSION rule: the aggregate denominator is null
- * whenever ANY relevant enterprise's own census is unavailable/capped/stale — the
- * weakest link governs the whole report's completeness claim, never a partial "N of M"
- * that quietly drops the enterprise it could not classify.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { reportCoverageMeta } from '../../../server/reports/coverage-meta'
@@ -92,8 +83,8 @@ describe('reportCoverageMeta', () => {
     await persistEnterpriseCoverage(t.db, coverageResult(badId, 'meta-bad-ent', { available: false }))
     const meta = await reportCoverageMeta(t.db)
     expect(meta.applicable).toBe(true)
-    expect(meta.denominator).toBeNull() // the bad enterprise poisons the aggregate claim
-    expect(meta.connected).toBe(1) // per-org counts remain honest regardless
+    expect(meta.denominator).toBeNull()
+    expect(meta.connected).toBe(1)
   })
 
   it('SUPPRESSION: a CAPPED census also poisons the aggregate, even though the pull "succeeded"', async () => {

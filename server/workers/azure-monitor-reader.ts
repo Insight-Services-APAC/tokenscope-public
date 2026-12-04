@@ -1,34 +1,3 @@
-/*
- * Azure Monitor reader worker — the read joiner.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 6: "Read joiner — joins
- * instance_attestation.session_id against emitted spans, writes
- * attribution_record". Per ADR-0002 cost is derived from a rate_card
- * at write time; rate_card_id + version pinned on each row (COST-7).
- *
- * Idempotency: skip writes when an attribution_record already exists
- * for the (session_id, ts_event, token_type, model) tuple.
- *
- * Atomicity: a Claude SPAN's rows are written as one unit (transaction), and a
- * provider-costed span is reconciled against what the ledger already holds for
- * it before the remainder is sliced. Both exist so that Σ(cost_usd) over a span
- * is EXACTLY the provider's figure no matter how many passes it took to get
- * there — see the "WRITE UNITS" comment on the write loop.
- *
- * Defaults to a 24-hour scan window (R1 sweep F2 — production-scale DB
- * would otherwise scan the full instance_attestation table per tick).
- * Override via opts.sinceMs or opts.sessionIds.
- *
- * Cost computation (docs/design/provider-cost-precedence.md): the PROVIDER's
- * reported cost for the span is the number. The rate card is a fallback for
- * when the provider reported nothing, and the thing that decides how one span
- * total is SLICED across our per-token-type rows. Arithmetic lives in the pure
- * server/usage/span-costing.ts; the ladder is provider -> rate card -> skip,
- * and a span skips only when neither can price it (under-reporting beats a
- * silently-zero row — R1 sweep F1 + F3).
- *
- * Pure function; BullMQ scheduling at Epic 10.
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import { consola } from 'consola'
@@ -43,7 +12,7 @@ import {
 } from '../azure/reader'
 import type { SourceCoverage } from '../azure/dcr-metrics'
 import { recordAuditEvent } from '../db/audit'
-import { dispatchInbox, type InboxCategory } from '../notifications/dispatch'
+import { reportCondition, clearCondition, type ConditionKindName } from '../alerts'
 import { canonicaliseEmail } from '../../shared/identity/email'
 import { sweepStaleDismissals } from '../utils/stale-dismissals'
 import { loadLifecyclePolicyResolver } from '../db/project-lifecycle-policy'
@@ -66,242 +35,49 @@ import {
 } from '../usage/span-costing'
 import { describeError } from '../utils/redact-probe-error'
 
-/**
- * One (region, day) bucket of NEWLY-WRITTEN telemetry-only spend this tick —
- * see JoinResult.telemetryOnlySpend for why this exists and what it does not
- * do (it MEASURES; it does not alarm).
- */
 export interface TelemetryOnlyRegionDay {
   regionId: string
-  /** UTC calendar date of ts_event, 'YYYY-MM-DD'. */
   day: string
-  /** 6dp decimal string, matching attribution_record.cost_usd's format. */
   totalUsd: string
 }
 
 export interface JoinResult {
-  /*
-   * How many instances this run SELECTED — the size of the selection query's
-   * result, NOT how many had usage, and since the tick deadline NOT necessarily
-   * how many were read (that is devicesAttempted). The selection
-   * deliberately includes every open instance with a fresh bearer mint, and
-   * Claude Code mints one at startup and every ~29 min for as long as the editor
-   * is open, so an idle laptop is `sessionsProcessed: 1` every tick. It is
-   * evidence the reader RAN a selection, never that there was work to attribute.
-   */
   sessionsProcessed: number
   attributionRowsWritten: number
-  /*
-   * Usage records the reader RETURNED this run, summed over every session,
-   * before pricing/dedup. DIAGNOSTIC only: a healthy tick re-fetches
-   * already-attributed rows (the reader re-reads from watermark −
-   * WATERMARK_LOOKBACK_MS and onConflictDoNothing drops them), so "fetched > 0,
-   * written 0" is the NORMAL quiet shape, not a fault.
-   */
   usageRowsFetched: number
-  /*
-   * DIAGNOSTIC (folded from PR #316): usage records whose ts_event is STRICTLY
-   * NEWER than the instance watermark — MAX(attribution_record.ts_event) already
-   * written for that instance — summed over every session. It is NOT the stall
-   * gate (that is `sourceCoverage`, an ingest-side signal independent of this
-   * reader's output); it is the middle term of the operator's narrative "source
-   * received N · reader saw M new · wrote R", which names WHICH stage lost the
-   * rows. Counted at fetch time, before pricing, so a session that throws
-   * mid-write still reports what it saw. Under-counts by design (out-of-order
-   * events below the watermark, parse-rejects), only ever smaller.
-   */
   newEventsSeen: number
-  /*
-   * INGEST-SIDE COVERAGE (PR #319): the DCR platform-metric verdict for this
-   * tick's window — did the pipeline physically receive rows (RowsReceived_Count)
-   * the joiner did not land? THE work-evidence signal the two stall alerts gate
-   * on, independent of everything above (selection, watermark, parser, the LA
-   * query path). Stamped by the registry entry (server/azure/dcr-metrics.ts),
-   * threaded in via JoinOptions.sourceCoverage — runReadJoiner only echoes it.
-   * Optional/null: a run recorded before this shipped, or a caller (recovery)
-   * that ran no probe, reads as "not measured" = unknown, never as 0.
-   */
   sourceCoverage?: SourceCoverage | null
-  /*
-   * Dismissed conversations handed BACK to the needs-tagging queue because this
-   * tick's spend pushed them materially past what was dismissed (mig 0094 /
-   * sweepStaleDismissals). A dismissal is a decision about an amount, so a
-   * conversation that keeps emitting after being waved through has to be asked
-   * about again — this counter is how that is visible in worker_run.result.
-   */
   staleDismissalsReturned: number
-  /*
-   * Records dropped because NOTHING could price them (rung 3): no provider cost
-   * AND no rate line. Kept under its historic name — it is an established
-   * worker_run.result field — but note the meaning narrowed with
-   * docs/design/provider-cost-precedence.md: "no rate card" alone no longer
-   * drops a span, because the card no longer decides the amount. Counted per
-   * RECORD, unlike costingRungs below, which counts per SPAN.
-   */
   spansSkippedNoRateCard: number
-  /*
-   * ── Ingest-boundary rejects (S10) ──────────────────────────────────────
-   * Counts of rows/fields the READER's parse boundary rejected (over-length,
-   * or a control character — reader.ts's ParseCounters) before a record ever
-   * reached the pricing/write logic above. Sits BESIDE spansSkippedNoRateCard
-   * because the two count DIFFERENT failures: that field counts a record
-   * nothing could PRICE; this one counts a record whose STRINGS were
-   * rejected as unsafe before pricing was ever attempted. This is the
-   * counter half of the story's non-negotiable: bounds without it are
-   * strictly worse than no bounds — a too-strict regex would otherwise drop
-   * real spend with nothing anywhere to show it happened.
-   */
   parseCounters: ParseCounters
-  /*
-   * (C) — the measurement half of the audit's "count telemetry-only spend as
-   * a first-class unreconcilable-spend metric per (region, day)" fix. Per
-   * (region_id, day) totals of NEWLY-WRITTEN rows this tick whose cost_basis
-   * = 'telemetry-only' (an unclassified/indicative provider_org, or a
-   * /tokenscope:backfill re-emit) — spend that IS on the ledger but is
-   * structurally excluded from reconciliation (server/reconciliation/
-   * engine.ts:240 and its siblings). Alarming on its GROWTH is the audit's
-   * own suggested fix, but wiring an alarm needs a decision about WHICH
-   * surface pages an operator (a Diagnostics card, worker_run.result, or an
-   * audit_event consumer) — a product call OUT OF SCOPE for this story
-   * (UF-11). This field only makes the number visible; nothing reads it yet.
-   */
   telemetryOnlySpend: TelemetryOnlyRegionDay[]
-  // Membership gate (client-attribution-auth-spec §2): a project tag from a
-  // teammate who is NOT assigned to that project is rejected — the project
-  // attribution is withheld (it surfaces as untagged spend at reconciliation)
-  // and the rejection is audited. "Tag proposes, membership disposes."
   spansSpilledUnauthorized: number
-  /*
-   * Session-to-instance reports (#494, docs/design/session-instance-report.md).
-   * `sessionRecordsRepointed`: records booked to the instance their session's
-   * SessionStart hook reported instead of the one the record named (the two
-   * installs, CLI and Desktop, share a tagged repo's resource attributes).
-   * `sessionReportsRefused`: sessions with a report that was NOT followed: it
-   * named another teammate's instance, another tool's, or more than one
-   * instance. Counted per session per run, before dedup, like
-   * usageRowsFetched: a re-read counts again.
-   */
   sessionRecordsRepointed: number
   sessionReportsRefused: number
-  /*
-   * #497: write units rolled back because a project tag committed between
-   * grouping a read and writing it (the session's project fallback moved), and
-   * grouped again. Rare by construction; a steady count means a tagger and the
-   * joiner are fighting over one session.
-   */
   projectFallbackRetries: number
-  // Project-lifecycle spill (D2): events whose ts_event is past the project's
-  // end_date + grace are written UNALLOCATED (project/cou nulled, activity kept)
-  // — the re-tag signal. Per-event, so a boundary-spanning conversation splits.
   spansSpilledEnded: number
-  // Per-session fault isolation (ING-6): sessions whose read/join threw. One bad
-  // session (reader HTTP error, malformed value, FK violation) must not abort
-  // the whole tick and starve every remaining instance — the documented "silent
-  // attribution stop" outage class. Errored sessions retry next tick.
   errors: number
-  // Whether this run ignored the per-instance watermark and re-read its window
-  // (a forced deep read, or a telemetry-recovery instance-day).
   deepRescan: boolean
-  // Behavioural usage-signal lane (mig 0065, Copilot tool/MCP/context/turn). The
-  // signal read+land runs in its OWN per-session try/catch AFTER token attribution,
-  // so a signal-path fault never disturbs billing — it surfaces here, not in `errors`.
   signalRowsWritten: number
   signalErrors: number
-  // Instance-cap hit on this tick's pre-query (the cap value), or null. Non-null
-  // means joinable instances were NOT scanned; if the shed rows are live, their
-  // spend stops attributing silently. Persisted via worker_run.result so it is a
-  // queryable signal rather than a log line nobody reads.
   selectionCapHit?: number | null
-  // EVIDENCE OF WHAT ACTUALLY RAN, for the recovery path. A malformed signed
-  // body is dropped fail-soft, so a run intended as "90-day scoped recovery" can
-  // silently execute as "7-day full-fleet tick" and still return HTTP 200 with
-  // rows written. These make the two distinguishable after the fact, from
-  // worker_run.result alone — never infer a recovery succeeded from row counts.
   lookbackDaysApplied?: number | null
-  // True when the caller supplied explicit instance ids instead of the scheduled
-  // selection. read-path-health excludes scoped runs from its verdict.
   scoped?: boolean
-  /*
-   * Which rung of the cost-precedence ladder priced each SPAN this tick
-   * (docs/design/provider-cost-precedence.md §Making it visible). CLAUDE LANE
-   * ONLY — Copilot is priced from AI credits and never touched a rate card, so
-   * it has no ladder to report. The four counts are mutually exclusive and sum
-   * to the Claude spans considered; see CostingRungCounts for what each means.
-   *
-   * A healthy fleet is ENTIRELY `provider`. `rateCard > 0` means our own price
-   * list priced real spend, which is the unexpected case the design exists to
-   * make loud — it rides worker_run.result so it is queryable, not just a log
-   * line nobody reads.
-   */
   costingRungs: CostingRungCounts
-  /*
-   * ── Tick capacity (docs/design/scaling-to-1000-users.md, Phase 1 item 2) ──
-   * devicesSelected equals sessionsProcessed; devicesAttempted is how many of
-   * them a lane started before the deadline (JOINER_DEADLINE_MS), success or
-   * failure. deadlineHit is true when the deadline left at least one selected
-   * device unstarted. Such a device is read from its watermark on a later tick
-   * exactly as a per-tick read would be; an event arriving more than the
-   * watermark lookback late behind a newer attributed one is the existing
-   * late-arrival limit (the deep reads cover it), not something the deadline
-   * introduces. Staleness claims are made from devicesAttempted, the measured
-   * per-tick capacity.
-   */
   devicesSelected: number
   devicesAttempted: number
   deadlineHit: boolean
-  /*
-   * The largest (now - joiner_read_at), in whole minutes, over the SELECTED
-   * devices, read BEFORE this tick stamps its own reads. Devices never read by a
-   * scheduled tick (NULL) are not in it — they are counted in devicesNeverRead —
-   * and devices beyond the selection cap are in neither (selectionCapHit reports
-   * those); null when no selected device has been read.
-   */
   oldestReadAgeMinutes: number | null
-  /** Selected devices with no joiner_read_at before this tick's stamp: never read by a scheduled tick. */
   devicesNeverRead: number
-  /*
-   * The end-of-tick rotation stamp failed (logged; never fails the run). While it
-   * keeps failing the rotation does not advance: the same devices head every
-   * selection, so on a fleet larger than one tick's capacity the rest go unread.
-   */
   rotationStampFailed: boolean
-  /** Largest process heapUsed sampled after each attempted device, in MB; null when none was attempted. */
   heapUsedPeakMb: number | null
 }
 
-/** Concurrent lanes in one joiner run. Each takes a whole teammate group (see runReadJoiner). */
 export const JOINER_CONCURRENCY = 3
-/**
- * No lane starts a device later than this after the TICK started: the registry
- * passes its own start (JoinOptions.startedAtMs), so the ingest coverage probe
- * (bounded at 10 s) and the selection count against it; a direct caller that
- * passes none is measured from runReadJoiner's start. With the 45 s query abort
- * (JOINER_QUERY_ABORT_MS) and two queries per device, the last device started
- * has its queries answered or aborted by 80 + 2 x 45 = 170 s. That is NOT the
- * end of the tick: the device's own writes and the end-of-tick housekeeping
- * (rotation stamp, stale-dismissal sweep) come after and are not bounded by it.
- * Enabling the native-GenAI lane adds a third query per device and must revisit
- * this number.
- */
 export const JOINER_DEADLINE_MS = 80_000
 
-/**
- * Every Nth teammate group a lane takes is the next PROVISIONAL group, while any
- * remain. Selection puts confirmed devices first (CS-EDGE-01, at the cap); this
- * only orders processing within what was selected, so a tick whose deadline
- * cannot reach the end of its confirmed devices still attempts some provisional
- * ones.
- */
 export const JOINER_PROVISIONAL_EVERY = 10
 
-/**
- * How many of `usage` are STRICTLY newer than `watermark` — the per-instance
- * contribution to JoinResult.newEventsSeen (a diagnostic). No watermark (an
- * instance with no attribution yet) = every record is new. Strict: the watermark
- * IS the ts_event of an already-written row, so a record AT it is attributed.
- * Compared at millisecond precision on both sides. A record with an unparseable
- * ts_event (NaN) is not counted: it cannot be shown newer than anything.
- */
 export function countNewerThanWatermark(
   usage: ReadonlyArray<{ tsEvent: string }>,
   watermark: Date | undefined,
@@ -319,95 +95,27 @@ export interface JoinOptions {
   sessionIds?: string[]
   sinceMs?: number
   now?: Date
-  /*
-   * ING-1: ignore the per-instance high-water-mark and re-read each instance's
-   * FULL reader window. The watermark cursors on EVENT time with a 5-minute
-   * lookback, but OTLP batching/retry, laptop suspends, and Azure ingestion
-   * latency routinely deliver events later than that — anything older than
-   * (watermark − 5min) at read time was permanently dropped. A periodic
-   * deep read re-reads the window; onConflictDoNothing makes it free. The daily
-   * pass is telemetry-recovery's scheduled request, one instance-day at a time.
-   */
   deepRescan?: boolean
-  /** Bounds every reader call to this event-time slice (telemetry-recovery's instance-day). */
   window?: EventWindow
-  /**
-   * Cap hit from the selection that produced `sessionIds`, echoed into the
-   * result so it lands in worker_run.result. Only the caller that ran BOTH the
-   * selection and the join can honestly correlate them, so it is passed in
-   * rather than read from shared state.
-   */
   selectionCapHit?: number | null
-  /** True when `sessionIds` came from an operator override, not the selection. */
   scoped?: boolean
-  /*
-   * The ingest-side coverage verdict for this tick, measured by the caller
-   * (the registry entry) BEFORE selection so it covers the selection-dead-zone
-   * shape too, and echoed into JoinResult.sourceCoverage. Passed in rather than
-   * probed here so runReadJoiner stays a pure joiner and telemetry-recovery /
-   * the tests need no Azure metrics client.
-   */
   sourceCoverage?: SourceCoverage | null
-  /*
-   * Stamp instance_attestation.joiner_read_at on every device this run
-   * attempted. ONLY the registry's scheduled tick sets it (no operator
-   * sessionIds, no forced deep read; telemetry-recovery never does): the stamp
-   * drives the selection's rotation, and only the scheduled read is the
-   * rotation's own pass, so only it moves a device to the back.
-   */
   stampReadAt?: boolean
-  /** Monotonic-enough clock for the deadline, in epoch ms. Tests only; defaults to Date.now. */
   clock?: () => number
-  /**
-   * When the tick started, on `clock`, in epoch ms. JOINER_DEADLINE_MS is
-   * measured from it. The registry passes the time it began the tick, before the
-   * coverage probe and the selection; absent, the run's own start is used.
-   */
   startedAtMs?: number
 }
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000
 
-// Liveness window on last_bearer_at for the joiner pre-query (see
-// selectRecentJoinableSessionIds). The floor is what makes the knob safe: below
-// one tick interval plus the emit cadence, a live instance can fall between two
-// ticks and stop attributing silently — the dead-zone outage class. Widening is
-// always safe (a wasted read); narrowing is not.
 const DEFAULT_LIVE_BEARER_HOURS = 24 * 14
 const MIN_LIVE_BEARER_HOURS = 1
-// Ceiling as well as floor: Postgres throws `interval out of range` past ~1.5e12
-// hours, which would fail the WHOLE tick — the same silent attribution stop the
-// floor guards against, just from the other direction. 90d covers the longest
-// instance lifetime (the 90d credential TTL); beyond it the extra range can only
-// match rows that no longer exist.
 const MAX_LIVE_BEARER_HOURS = 24 * 90
 
-/*
- * Instance-cap hit reporting.
- *
- * A cap hit means joinable instances were NOT scanned this tick; once the shed
- * rows are live ones their spend silently stops attributing — the outage class.
- * console.warn alone is not a monitored signal (that is why read-path-health
- * exists), so it rides JoinResult → worker_run.result.
- *
- * It is threaded as a RETURN VALUE, not module state. An earlier revision parked
- * it in a module-scoped `let` that runReadJoiner consumed unconditionally — so
- * any caller passing explicit sessionIds (every test, every script, i.e. almost
- * everyone) reported whatever cap hit some unrelated earlier selection happened
- * to leave behind. Selection and join are separate calls; only the caller that
- * made both can honestly correlate them.
- */
 export interface JoinableSelection {
   ids: string[]
-  /** The cap value when the selection was truncated by it, else null. */
   capHit: number | null
 }
 
-/*
- * Fail-soft audit on the joiner hot path (ING-6): recordAuditEvent throws on
- * insert failure, which would abort the whole tick over an observability write.
- * Attribution is the product promise; the audit trail must never starve it.
- */
 async function auditFailSoft(
   db: PostgresJsDatabase<typeof schema>,
   input: Parameters<typeof recordAuditEvent>[1],
@@ -419,70 +127,18 @@ async function auditFailSoft(
   }
 }
 
-// ── Copilot AI-credit pricing constant ────────────────────────────────────────
-// 1 GitHub AI credit = $0.01 USD (one cent) — GitHub usage-based billing, 2026-06-01.
-// GUARD THE 100× TRAP: this is $0.01 (one cent), NOT 0.01¢ (one hundredth of a cent).
-// Source: official GitHub models-and-pricing docs; every plan ratio is $0.01/credit
-// (Pro 1000cr/$10, Pro+ 3900/$39, Business 1900/$19, Enterprise 3900/$39);
-// overage $0.01/cr. Cross-check: nano_aiu=9111525000 ⇒ 9.11 credits ⇒ $0.0911
-// ≈ same call priced at Sonnet 4.6 token rates. This is INDICATIVE (no billing-API
-// reconciliation in v1 — deferred to F2). Do NOT use a token rate_line for Copilot.
-const COPILOT_AI_CREDIT_USD = 0.01 // $0.01 per AI credit — VERIFIED 2026-06-01
+// why(provider): one GitHub AI credit is $0.01 (one cent), not 0.01 cent.
+const COPILOT_AI_CREDIT_USD = 0.01
 
-/**
- * Compute Copilot cost from nano_aiu: cost_usd = nano_aiu × 1e-11.
- * Equivalent to: (nano_aiu / 1e9) × COPILOT_AI_CREDIT_USD.
- * Only valid for tool='copilot-cli'; token rate cards are NOT used for Copilot.
- * Returns a 6-decimal string (matches computeCost format), or null if nano_aiu
- * is missing/non-finite/non-positive, rounds to zero, OR is OUT OF RANGE — the
- * caller (skippedNoCard) treats every null identically ("could not price this
- * record"), which is exactly right: an out-of-range nano_aiu is no more usable
- * than an absent one.
- *
- * (B) — bounds the Copilot lane the way the Claude lane is bounded by
- * MAX_COST_MICROS: an untrusted emit credential could stamp an absurd nano_aiu
- * (github.copilot.nano_aiu is client-asserted, same threat model as every
- * other emitter-controlled value this sprint bounds), and unlike the Claude
- * lane there is no rate card here to fall back to — so the guard is a
- * STORABILITY check, not a plausibility judgement (same framing as
- * span-costing.ts's MAX_COST_MICROS doc). Reuses usdToMicros rather than
- * re-deriving the ceiling, so the two lanes cannot drift apart.
- */
-// Exported ONLY for the unit test that pins the (B) storability bound —
-// every production call stays internal to this module.
 export function computeCopilotCost(nanoAiu: number | undefined): string | null {
   if (nanoAiu == null || !Number.isFinite(nanoAiu) || nanoAiu <= 0) return null
-  // cost_usd = (nano_aiu / 1e9) * $0.01 = nano_aiu * 1e-11
   const cost = (nanoAiu / 1e9) * COPILOT_AI_CREDIT_USD
-  // L10 fix: nano_aiu values 1–99 produce costs < 1e-9, which round to "0.000000"
-  // at 6dp. Compare against the toFixed(6) rounding threshold (0.0000005) rather
-  // than exact zero — IEEE 754 never represents nano_aiu*1e-11 as exactly 0.0.
-  // Real Copilot spans have nano_aiu in the billions; pathological tiny values
-  // are skipped cleanly rather than attributed as zero cost.
   if (cost < 0.0000005) return null
-  // Ceiling: reject a figure the NUMERIC(14,6) column cannot physically store
-  // (or that only "fits" by being an absurd, non-credible amount well past
-  // it — usdToMicros's bound is the same one MAX_COST_MICROS documents).
   if (usdToMicros(cost) === null) return null
   return cost.toFixed(6)
 }
 
-/*
- * ING-5's fixed cost-carrier order (TOKEN_TYPE_PRIORITY / tokenTypePriority)
- * now lives in server/usage/span-costing.ts, where the Claude carrier and the
- * largest-remainder tie-break also need it — one order, one definition, so the
- * three cannot drift apart. Imported above; the Copilot lane below is unchanged.
- */
 
-/**
- * Convert nano_aiu to the native AI-credit quantity: credit_qty = nano_aiu / 1e9.
- * This is the reconciliation operand the credit lane sums (engine ai-credits path),
- * verified 2026-06-08: GitHub billing `ai_credit/usage` reports `unitType:'ai-credits'`
- * at `pricePerUnit:$0.01`, matching nano_aiu/1e9 priced by COPILOT_AI_CREDIT_USD.
- * Persisted ONCE per span (alongside cost_usd) so summing credit_qty across the
- * four token_type rows of a span does not multiply the credits. Returns a 6-decimal
- * string, or null when nano_aiu is absent/non-positive (mirrors computeCopilotCost).
- */
 function computeCopilotCreditQty(nanoAiu: number | undefined): string | null {
   if (nanoAiu == null || !Number.isFinite(nanoAiu) || nanoAiu <= 0) return null
   const credits = nanoAiu / 1e9
@@ -490,45 +146,8 @@ function computeCopilotCreditQty(nanoAiu: number | undefined): string | null {
   return credits.toFixed(6)
 }
 
-/*
- * ── The billing lane (mig 0119) ──────────────────────────────────────────────
- * docs/design/emitting-identity-and-subscription-type.md §1, §2, §5.
- *
- *   canon(emitting_email) ∈ canon(enterprise address set)  →  provider-billed
- *   canon(emitting_email) ∉ that set                       →  self-billed
- *   emitting_email absent                                  →  unknown
- *
- * DECIDED ONCE, HERE, AND NEVER RE-EVALUATED. Three earlier drafts of this
- * design classified at READ time and each broke on temporal instability: the
- * comparison ran against a MUTABLE current value, so changing a teammate's
- * email silently rewrote every historic residual, project total and budget
- * figure. Stamping ends the class — an email change, a shadow confirmation, an
- * erasure or a subscription relabel all terminate at the stamp.
- *
- * WHAT THE LANE DOES NOT DO: it does not decide who the spend belongs to. Money
- * binds to the DEVICE (instance_attestation → teammate) and always has. A
- * record whose emitting_email belongs to somebody else still attributes to the
- * instance's teammate; the address only answers "is this dollar inside the bill
- * we reconcile against".
- */
 export type BillingLane = 'provider-billed' | 'self-billed' | 'unknown'
 
-/**
- * The teammate's enterprise address set, canonicalised (§2):
- *
- *     { teammate.email } ∪ { teammate_identity_map rows for this teammate,
- *                            system='claude-code', identifier_kind='email',
- *                            is_enterprise = true }
- *
- * `is_enterprise` is the ONE functional flag on an identity — everything else
- * there (subscription_type, monthly_cost_usd) is display. It is also the remedy
- * for the failure this design expects in the field: a vanity or acquired-company
- * domain that still routes SSO is legitimate enterprise mail which fails plain
- * equality against `teammate.email`, and fails it for everyone on that domain at
- * once. Link the alias, flag it, done — for FUTURE writes.
- *
- * Canonicalised on the way in, so the caller's `.has()` is a like-for-like test.
- */
 async function loadEnterpriseAddressSet(
   db: PostgresJsDatabase<typeof schema>,
   teammateId: string,
@@ -550,12 +169,6 @@ async function loadEnterpriseAddressSet(
   return set
 }
 
-/**
- * Stamp one record's lane. `emittingEmail` is already canonicalised by the
- * parser (server/azure/reader.ts); canonicalising again here is idempotent and
- * is kept deliberately, so this function is correct for ANY caller rather than
- * only for the one that happens to pre-canonicalise today.
- */
 export function classifyBillingLane(
   emittingEmail: string | undefined,
   enterpriseAddresses: ReadonlySet<string>,
@@ -565,7 +178,6 @@ export function classifyBillingLane(
   return enterpriseAddresses.has(canon) ? 'provider-billed' : 'self-billed'
 }
 
-/** One instance's share of a read: the records booked to `session` (see splitBySessionReport). */
 interface UsagePart {
   session: SessionRow
   usage: UsageRecord[]
@@ -580,12 +192,7 @@ interface SessionRow extends Record<string, unknown> {
   cost_owning_unit_id: string
   project_code_hash: string
   tool: string
-  // Identity provenance (mig 0057): the emitting instance's identity_state,
-  // stamped onto every attribution_record this session writes. NOT NULL with a
-  // 'confirmed' default on the attestation row, so it is always present.
   identity_state: string
-  // Seconds since a scheduled tick last attempted this device (mig 0149), as
-  // text; null when it never has. Feeds JoinResult.oldestReadAgeMinutes.
   read_age_s: string | null
 }
 
@@ -601,107 +208,16 @@ interface RateCardWithLines {
   lines: RateLine[]
 }
 
-/*
- * ── Claude span identity ──────────────────────────────────────────────────────
- *
- * One api_request = one SPAN; the KQL mv-expand fans it out into up to four
- * token-type rows (server/azure/reader.ts:399), pruning the zero-token ones.
- * Costing is per span, so the joiner must reassemble them.
- *
- * The key deliberately MIRRORS v_cost_drift's GROUP BY (mig 0045:48) minus
- * instance_id — we are already inside one instance — so the joiner's idea of a
- * span and the drift diagnostic's idea of a span are the same thing. That is
- * what makes `SUM(cost_usd) - MAX(law_cost_usd)` land at exactly 0 for a
- * provider-costed span; a finer key here (adding `model`, say) would split one
- * span into two and hand each the FULL provider figure — double-counting the
- * span in the direction that overstates the bill.
- */
 function claudeSpanKey(rec: UsageRecord): string {
   return `${rec.claudeSessionId ?? ''}\0${rec.tsEvent}\0${rec.sourceRunId ?? ''}`
 }
 
-/*
- * A row's identity WITHIN its span. Order-independent (the KQL has no ORDER BY,
- * so an array index would make the allocation depend on arrival order — the
- * exact class of bug ING-5 fixed for the Copilot carrier). model is included
- * because the span key deliberately omits it: on pathological data carrying two
- * models under one request_id this keeps the rows distinct, and the one provider
- * figure is then spread across all of them rather than counted twice.
- *
- * `claudeSpanKey` + `claudeRowKey` together are EXACTLY the attribution_record
- * unique index minus the instance — (COALESCE(emitted_instance_id, instance_id),
- * COALESCE(claude_session_id,''), ts_event, token_type, model,
- * COALESCE(source_run_id,'')), migrations 0011+0017+0035+0166 — which is what lets the joiner match a plan row to a ledger
- * row and back (see readBookedSpan).
- *
- * UNIQUENESS IS NOT GUARANTEED BY THE READER, so do not assume it. The Claude
- * KQL emits one row per (OTelLogs record, token type), but nothing dedups the
- * records themselves: a retried OTLP export re-delivers the same LogRecord with
- * the same timestamp and request_id, LocalCollectorReader returns whatever the
- * store holds, and with NUXT_COPILOT_NATIVE_OTEL on the reader CONCATENATES the
- * results of two separate queries (reader.ts getSessionUsage). Two records with
- * the same claudeRowKey therefore describe ONE ledger row — the second insert
- * conflicts and does nothing — so the costing plan is built over DEDUPED keys
- * (see dedupeSpanRows) rather than over records, or the allocation would spread
- * the span total across rows that collapse back into one on the way in and the
- * booked total would come out SHORT of the provider's figure.
- */
 function claudeRowKey(rec: UsageRecord): string {
   return `${rec.tokenType}\0${rec.model}`
 }
 
-/*
- * Anything that can run the joiner's writes: the pool handle, or a transaction
- * opened on it. Structural on purpose — the per-span transaction and the
- * single-statement fast path share one write routine, and a nominal type would
- * force a cast at exactly the seam where the two must stay interchangeable.
- */
 type JoinerExec = Pick<PostgresJsDatabase<typeof schema>, 'execute' | 'insert'>
 
-/*
- * ── Fill-only-when-missing enrichment (mig 0119, design §5) ──────────────────
- *
- * The insert above is ON CONFLICT DO NOTHING, so a REPLAY enriches nothing: a
- * row already on the ledger keeps whatever it was first written with. That is
- * correct for amounts and dimensions, and wrong for the emitting identity —
- * without a fill path, a later backfill (design step 3, replaying Log Analytics
- * within the 90-day reach) could never turn an 'unknown' row into a real lane.
- *
- * §5's clause, reproduced EXACTLY in the SET/WHERE below:
- *
- *   emitting_email  = COALESCE(existing, excluded)
- *   emitting_org_id = COALESCE(existing, excluded)
- *   billing_lane    = CASE WHEN existing = 'unknown' THEN excluded ELSE existing END
- *
- * so an 'unknown' fills exactly once and a DECIDED lane is NEVER overwritten.
- * That asymmetry is the whole design: a present-day action must not be able to
- * re-stamp history, because a re-stamp moves historic residuals, project totals
- * and budget consumption. Amounts and dimensions are not in the SET at all.
- *
- * The SET carries ONE column beyond §5's three: `ts_recorded`, bumped so the
- * incremental aggregate-rollup re-keys the enriched day. See the statement's own
- * comment — it is a consequence of enriching, not a fourth thing being stamped.
- *
- * WHY THIS IS A SEPARATE STATEMENT AND NOT AN `ON CONFLICT … DO UPDATE`:
- * Postgres requires a conflict TARGET for DO UPDATE (unlike DO NOTHING), and the
- * only unique index on attribution_record is an EXPRESSION index —
- * (COALESCE(emitted_instance_id, instance_id), COALESCE(claude_session_id,''),
- * ts_event, token_type, model, COALESCE(source_run_id,'')), mig 0166 — which
- * drizzle cannot render: its
- * `onConflictDoUpdate({ target })` takes `IndexColumn = PgColumn`, columns only.
- * The alternative was hand-writing the whole 25-column insert as raw SQL on the
- * money write path, which is a far worse trade than a second statement.
- *
- * WHAT THE SPLIT COSTS, stated plainly: insert-then-fill is two statements, so
- * it is not atomic with the insert outside the per-span transaction. It is
- * still safe, because the fill is idempotent and MONOTONE (NULL→value,
- * 'unknown'→lane, and nothing else), so two concurrent joiners converge on the
- * same result in either order, serialised by the row lock.
- *
- * Skipped entirely when there is nothing to offer — an all-'unknown' row with no
- * address cannot enrich anything, and the watermark's 5-minute overlap re-reads
- * mostly-already-written rows on every tick.
- */
 async function fillEmittingIdentity(
   exec: JoinerExec,
   values: typeof schemaImport.attributionRecord.$inferInsert,
@@ -716,39 +232,13 @@ async function fillEmittingIdentity(
       emitting_org_id = COALESCE(attribution_record.emitting_org_id, ${orgId}),
       billing_lane    = CASE WHEN attribution_record.billing_lane = 'unknown'
                              THEN ${lane} ELSE attribution_record.billing_lane END,
-      /*
-       * THE RE-KEYING BUMP. aggregate-rollup.ts:127-132 discovers its
-       * incremental day-set from ts_recorded, so a historical replay that
-       * flipped a row from 'unknown' to a decided lane WITHOUT touching
-       * ts_recorded moved live residuals while the persisted rollups stayed
-       * stale indefinitely. Same defect class as confirm-instance.ts:278-279
-       * (docs/wiki/Data-Flow.md §8 gap 6) and the same signal tagSessionTx
-       * already uses for a re-tag.
-       *
-       * It is UNCONDITIONAL here only because the WHERE below is: that clause
-       * now matches a row ONLY when this statement will actually change one of
-       * the three columns, so the bump and the change are the same event. A
-       * bump on a no-op replay would re-key the whole overlap window on every
-       * 5-minute tick, which is a rollup recompute storm, not a fix.
-       */
       ts_recorded     = now()
-    -- The dedup key (mig 0166): the instance the record NAMED, whichever one it
-    -- was booked to, so a row re-read across a session report is still found.
     WHERE COALESCE(emitted_instance_id, instance_id) = ${values.emittedInstanceId ?? values.instanceId}::uuid
       AND COALESCE(claude_session_id, '') = COALESCE(${values.claudeSessionId ?? null}, '')
       AND ts_event = ${(values.tsEvent as Date).toISOString()}::timestamptz
       AND token_type = ${values.tokenType}
       AND model = ${values.model}
       AND COALESCE(source_run_id, '') = COALESCE(${values.sourceRunId ?? null}, '')
-      /*
-       * WILL-ACTUALLY-CHANGE guard. Stronger than the plain
-       * "(email IS NULL OR org IS NULL OR lane = 'unknown')" no-op guard it
-       * replaces, and it has to be: that one matches a row with a NULL
-       * emitting_org_id on EVERY tick, because most emitters never report
-       * organization.id at all. It still never takes a row lock on a row it
-       * cannot enrich (the original guard's purpose) — it just also declines
-       * rows it could lock but would write identically.
-       */
       AND (
         (emitting_email  IS NULL AND ${email}::text IS NOT NULL)
         OR (emitting_org_id IS NULL AND ${orgId}::text IS NOT NULL)
@@ -757,40 +247,8 @@ async function fillEmittingIdentity(
   `)
 }
 
-/*
- * Advisory-lock class for "one Claude span's ledger rows".
- *
- * The TWO-INT form is deliberate. Every other advisory lock in this codebase
- * (enroll-provision, emit-provision, tag-session, dispatch-lock) uses the
- * single-bigint form with a bare `hashtext(...)`, whose 64-bit key always has an
- * all-zero (or, for a negative hash, all-one) high word. Taking our lock in a
- * distinct class puts span locks in a key range those can never reach, so a
- * hashtext collision cannot make a span wait on the SESSION-level worker
- * dispatch lock — which is held for the entire length of a worker run and would
- * hang the joiner rather than briefly serialise it. 0x7370616E is 'span'.
- */
 const SPAN_LOCK_CLASS = 0x7370616e
 
-/*
- * What the ledger already holds for ONE Claude span, read inside the span's
- * write transaction so replanAgainstBooked can land the span exactly on the
- * provider's figure whatever an earlier partial pass left behind.
- *
- * The predicate is the attribution_record unique index minus (token_type,
- * model) — the same decomposition claudeSpanKey/claudeRowKey encode — so it is
- * an index-prefix scan, not a table scan, and it sees every row of the span
- * whether or not this tick's reader returned it. `instanceId` is the instance
- * the records NAMED (mig 0166, #494): the index keys on
- * COALESCE(emitted_instance_id, instance_id), so a span booked to its session's
- * reported instance is found whichever instance it was booked to.
- *
- * THE ADVISORY LOCK IS LOAD-BEARING: this is a read followed by a write, and
- * two joiner passes on one span (a scheduled tick plus an inline assign-join,
- * or an operator re-run) must not both read "nothing booked" and then both
- * contribute rows. Held for the transaction, released on commit or rollback.
- * The value is read as exact micros (numeric x 1e6, cast in Postgres) rather
- * than as a float — the whole point of the reconciliation is exactness.
- */
 async function readBookedSpan(
   exec: JoinerExec,
   instanceId: string,
@@ -821,23 +279,8 @@ async function readBookedSpan(
   return { bookedMicros, writtenKeys }
 }
 
-/*
- * Bounds the wait for the session tag locks. Their single-argument hashtext key
- * shares a space with the SESSION-level worker dispatch lock (see SPAN_LOCK_CLASS),
- * so a collision could otherwise park a write unit for a whole worker run, or
- * forever on this run's own dispatch key. On timeout the unit is retried
- * without the tag locks (the pre-#475 behaviour) rather than wedging the device.
- */
 const TAG_LOCK_TIMEOUT = '15s'
 
-/*
- * Activity for the rows of one write unit (#475): the session's MANUAL tag
- * (session_assignment.activity) when set, else the folder default the caller
- * already put in values.activity. With `lock`, read under the lock tagSessionTx
- * takes, inside the insert transaction: a tag then either commits before this
- * read (seen here) or waits for the inserts to commit (its UPDATE covers them).
- * Sorted, and before readBookedSpan's span lock, so lock order is total.
- */
 async function applyManualActivity(
   exec: JoinerExec,
   teammateId: string,
@@ -847,7 +290,6 @@ async function applyManualActivity(
   const convs = [...new Set(pending.map((p) => p.values.claudeSessionId).filter((c): c is string => !!c))].sort()
   if (convs.length === 0) return
   if (lock) {
-    // Nothing SETs lock_timeout per session, so DEFAULT is the value before.
     await exec.execute(sql`SELECT set_config('lock_timeout', ${TAG_LOCK_TIMEOUT}, true)`)
     for (const c of convs) await exec.execute(sessionTagXactLock(c, teammateId))
     await exec.execute(sql`SET LOCAL lock_timeout TO DEFAULT`)
@@ -866,29 +308,21 @@ async function applyManualActivity(
   }
 }
 
-/** How many times one share of a read is grouped before the #497 check is dropped. */
+const PERSON_NONE_KEY = '__person_none__'
+const SESSION_SAYS_NO_PROJECT = sql`(ca.no_project OR ca.dismissed_at IS NOT NULL)`
+function fallbackOf(row: { code_hash: string | null; none: boolean } | undefined): string | null {
+  if (!row) return null
+  return row.code_hash ?? (row.none ? PERSON_NONE_KEY : null)
+}
+
 const PROJECT_FALLBACK_ATTEMPTS = 3
 
-/** A project tag moved a session's project fallback after the rows were grouped (#497). */
 class ProjectFallbackMoved extends Error {
   constructor(readonly conversationId: string) {
     super(`project fallback for session ${conversationId} moved under the tag lock`)
   }
 }
 
-/*
- * #497 — the per-session project fallback (session_assignment, used for records
- * that carry no project.code_hash) is read when a share of a read is GROUPED,
- * outside the write transaction. Called inside it, after applyManualActivity
- * has taken the tag lock tagSessionTx takes: a tag then either committed before
- * this read (seen here, and if it moved the fallback the unit is rolled back
- * and regrouped) or waits for this unit to commit (and its UPDATE covers the
- * rows). Same guarantee as #475 gives activity, without deciding membership,
- * spill and the cost-owning unit inside the lock.
- *
- * `grouped` is the conversation -> code_hash map the grouping used; only
- * conversations whose records in this unit took the fallback are checked.
- */
 async function assertProjectFallbackCurrent(
   exec: JoinerExec,
   teammateId: string,
@@ -903,30 +337,20 @@ async function assertProjectFallbackCurrent(
     ),
   ]
   if (convs.length === 0) return
-  const rows = await exec.execute<{ csid: string; code_hash: string | null }>(sql`
-    SELECT ca.claude_session_id AS csid, p.code_hash AS code_hash
+  const rows = await exec.execute<{ csid: string; code_hash: string | null; none: boolean }>(sql`
+    SELECT ca.claude_session_id AS csid, p.code_hash AS code_hash, ${SESSION_SAYS_NO_PROJECT} AS none
       FROM session_assignment ca
-      JOIN project p ON p.id = ca.project_id
+      LEFT JOIN project p ON p.id = ca.project_id
      WHERE ca.teammate_id = ${teammateId}::uuid
        AND ca.claude_session_id IN (${sql.join(convs.map((c) => sql`${c}`), sql`, `)})
   `)
   const now = new Map<string, string | null>()
-  for (const r of rows) now.set(r.csid, r.code_hash)
+  for (const r of rows) now.set(r.csid, fallbackOf(r))
   for (const c of convs) {
     if ((now.get(c) ?? null) !== (grouped.get(c) ?? null)) throw new ProjectFallbackMoved(c)
   }
 }
 
-/*
- * Collapse a span's records onto their DISTINCT ledger rows (see claudeRowKey).
- *
- * Duplicates carry the same (token_type, model) and so the same rate-line
- * lookup: computeCost's null-ness depends only on that pair, never on the token
- * count, so duplicates agree about WHETHER the card can price the row and differ
- * only in HOW MUCH. The larger estimate wins — order-independent (invariant 3),
- * and it is the conservative choice for a slice weight, which is an estimate of
- * a share and not money in its own right.
- */
 function dedupeSpanRows(rows: readonly SpanRow[]): SpanRow[] {
   const byKey = new Map<string, SpanRow>()
   for (const r of rows) {
@@ -946,198 +370,54 @@ function dedupeSpanRows(rows: readonly SpanRow[]): SpanRow[] {
   return [...byKey.values()]
 }
 
-/*
- * Scheduler pre-query (registry 'azure-monitor-read' tick): instance_attestation
- * rows that still need a (re)join. A session is joinable when it is EITHER:
- *
- *   - ACTIVE (ts_actual_end IS NULL), with ts_start within `activeMaxAgeHours`
- *     — re-scanned EVERY tick regardless of age so spend on a long-lived
- *     session (Claude sessions can run for days/weeks) keeps attributing in
- *     near-real-time, including a session tagged retroactively mid-flight via
- *     the untagged-spend UI: once an attestation exists, ongoing spend on the
- *     still-open session keeps flowing to that budget. runReadJoiner is
- *     idempotent-additive (keyed on session_id + ts_event + token_type +
- *     model), so re-scanning only adds events that landed since the last tick.
- *     The age cap is a backstop against sessions that died without an /end
- *     call; OR
- *
- *   - ACTIVE AND DEMONSTRABLY LIVE — `last_bearer_at` within `liveBearerHours`,
- *     regardless of enrolment age. An instance cannot emit without minting an
- *     ingest bearer first (/bearer stamps last_bearer_at on every mint), so a
- *     recent mint is direct evidence that records are still arriving and this
- *     instance MUST be scanned. This clause exists because enrolment age is not
- *     liveness: the 2026-07-24 dead-zone outage was an instance enrolled ~30d
- *     earlier that aged out of `activeMaxAgeHours` while still emitting, and
- *     from that moment its spend was accepted by the DCE (HTTP 204) and never
- *     joined — silently, for as long as the enrolment lived. The age cap's
- *     stated backstop ("session-gc closes inactive ones well inside it") was
- *     false: session-gc closes on ts_expected_end, which enroll/emit-provision
- *     set to REFRESH_TOKEN_TTL_MS = 90d — 3x the 30d cap — so days 30..90 were
- *     a window in which a live instance was joinable by NO clause. Liveness,
- *     not age, is the correct predicate. The two clauses OVERLAP by design: the
- *     age clause still fires for ANY open instance under the cap, whatever its
- *     last_bearer_at — the SQL encodes no "never minted" condition, so do not
- *     read one here. What it uniquely still covers is an instance that has never
- *     minted a bearer at all (last_bearer_at IS NULL, so liveness cannot match
- *     it) — a fresh enrolment that has not yet emitted; OR
- *
- *   - RECENTLY CLOSED (ts_actual_end within `windowHours`) — keep re-scanning for
- *     trailing emit so a close (session-gc / /end) does NOT instantly freeze an
- *     instance that is still emitting. This is defense-in-depth for the 2026-06-06
- *     outage: a 12h-TTL gc-close froze a live instance's attribution because a
- *     closed+already-attributed instance matched none of the clauses; OR
- *
- *   - ended/unknown but UNATTRIBUTED, with ts_start within `windowHours` — a
- *     one-shot catch-up join (e.g. a session that ended between ticks).
- *
- * A long-closed session with attribution and no recent emit naturally ages out of
- * all clauses. Purged sessions are excluded, matching runReadJoiner's window query.
- *
- * NOTE (perf): active sessions are re-SELECTED each tick (which instances to
- * scan), but runReadJoiner now bounds the per-instance READ with a per-instance
- * high-water-mark (MAX already-attributed ts_event), so the reader only pulls
- * events newer than the last-attributed one — bounded by new emission, not the
- * instance's lifetime history. This narrows the READ only; WHICH instances are
- * scanned (incl. the E2 revocation exclusions) is unchanged.
- *
- * Extracted + exported so the column/window/active contract is regression-tested
- * — the registry wrapper has no DI seam, so a stale column here fails SILENTLY
- * on every scheduled tick (exactly how `sa.created_at` slipped past the suite,
- * which only ever calls runReadJoiner directly with explicit sessionIds).
- */
 export async function selectJoinableInstances(
   db: PostgresJsDatabase<typeof schema>,
   opts: { windowHours?: number; activeMaxAgeHours?: number; liveBearerHours?: number; limit?: number } = {},
 ): Promise<JoinableSelection> {
   const windowHours = opts.windowHours ?? 24
-  // Age window for open instances. It is NOT the liveness signal (see
-  // liveBearerHours below) and carries no "never minted" condition — it fires for
-  // any open instance under the cap. What it UNIQUELY covers is an instance that
-  // has never minted a bearer, which liveness cannot match.
   const activeMaxAgeHours = opts.activeMaxAgeHours ?? 24 * 30
-  // Liveness window on last_bearer_at (14d default).
-  //
-  // What a mint actually proves — stated precisely, because the bug this clause
-  // fixes was caused by a comment asserting an unverified fact: a mint proves the
-  // CLI RAN, not that it emitted. /bearer stamps last_bearer_at for every caller,
-  // and two of them emit nothing — the SessionStart health probe (plugin/hooks/
-  // session-start.mjs → runEmitHelper, every `claude` launch) and
-  // /tokenscope:status (plugin/scripts/status.mjs). So the selected population is
-  // "every device someone launched Claude Code on within the window", a deliberate
-  // SUPERSET of "every device emitting". That superset is the safe direction: an
-  // extra watermark-bounded read for an idle-but-launched device costs one query,
-  // whereas the miss costs a SILENT total attribution stop (the dead-zone outage).
-  // Sizing therefore tracks launched-in-14d devices, NOT emitting devices — see
-  // the instance-cap warning below, which is the signal if that population grows.
-  //
-  // Guarded like `limit` below: 0/negative/NaN would make the predicate
-  // `last_bearer_at >= NOW()` (never true), silently re-opening the dead zone this
-  // clause exists to close, so a fat-fingered override must not reach the SQL.
-  // A declared-but-blank env var (routine in Container Apps / .env) is UNSET, not
-  // zero — Number('') is 0, which would otherwise warn about an override nobody
-  // made. Trim first, then treat empty as absent.
   const envRaw = process.env.NUXT_JOINER_LIVE_BEARER_HOURS?.trim()
   const envLive = envRaw ? Number(envRaw) : Number.NaN
-  // A non-empty but UNPARSEABLE env value ("abc", "14d") is a typo, not an unset
-  // knob, and must not be swallowed: CONFIGURATION.md promises out-of-range
-  // values warn, and an operator who mistyped the dead-zone guard's own window
-  // deserves to hear about it rather than silently get the default.
   if (envRaw && Number.isNaN(envLive) && opts.liveBearerHours === undefined) {
     console.warn(
       `[azure-monitor-read] NUXT_JOINER_LIVE_BEARER_HOURS="${envRaw}" is not a number; using the default ${DEFAULT_LIVE_BEARER_HOURS}h.`,
     )
   }
   const requestedLive = opts.liveBearerHours ?? envLive
-  // Asymmetric on purpose. A value BELOW the floor (0, negative, NaN, unset env)
-  // is nonsense, and honouring it literally would silently narrow the window —
-  // 0 makes the predicate `>= NOW()`, and even clamping to the 1h floor would
-  // quietly shrink a 14-day window to an hour and start missing instances. So
-  // nonsense falls back to the safe DEFAULT. A value ABOVE the ceiling expresses
-  // a real intent ("scan as wide as possible") that is merely unrepresentable —
-  // Postgres throws `interval out of range` past ~1.5e12 hours and would fail the
-  // whole tick — so it clamps to the widest meaningful window instead.
-  // Infinity is classified with the ABOVE-ceiling case, not with NaN: it is the
-  // canonical spelling of "as wide as possible", which is a real intent that is
-  // merely unrepresentable — clamping it to MAX is what the contract above says.
-  // Only NaN (unset / unparseable) takes the default-on-nonsense path.
   const liveBearerHours = Number.isNaN(requestedLive)
     ? DEFAULT_LIVE_BEARER_HOURS
     : requestedLive < MIN_LIVE_BEARER_HOURS
       ? DEFAULT_LIVE_BEARER_HOURS
       : Math.min(requestedLive, MAX_LIVE_BEARER_HOURS)
-  // Warn on any override we did not honour verbatim. NaN here means "no override
-  // was made" (unset env), which is not worth a line; every other mismatch is a
-  // value someone typed and did not get.
   if (!Number.isNaN(requestedLive) && requestedLive !== liveBearerHours) {
     console.warn(
       `[azure-monitor-read] liveBearerHours ${requestedLive} out of range; using ${liveBearerHours} (min ${MIN_LIVE_BEARER_HOURS}, max ${MAX_LIVE_BEARER_HOURS}, default ${DEFAULT_LIVE_BEARER_HOURS}).`,
     )
   }
-  // Positive-integer guard: NaN/0/empty/garbage AND negatives all fall back to 500.
-  // A negative LIMIT throws in Postgres → would fail the whole tick (silent
-  // attribution stop, the outage class), so a fat-fingered env var must not reach it.
   const envCap = Number(process.env.NUXT_JOINER_INSTANCE_CAP)
   const limit = opts.limit ?? (Number.isInteger(envCap) && envCap > 0 ? envCap : 500)
   const rows = await db.execute<{ id: string }>(sql`
     SELECT sa.instance_id::text AS id
     FROM instance_attestation sa
     WHERE sa.ts_purged IS NULL
-      AND sa.attestation_state IN ('attested', 'unassigned')  -- B′ (ADR-0004): device-enrol rows are 'unassigned' (project NULL); project comes from the emitted attr, not the row
-      -- E2 (ADR-0005): never attribute records from an instance whose teammate was
-      -- revoked AFTER enrolment (offboarding / force-revoke). Mirrors /bearer.
+      AND sa.attestation_state IN ('attested', 'unassigned')
+      -- why(security): never attribute records from an instance whose teammate was revoked after enrolment.
       AND NOT EXISTS (
         SELECT 1 FROM teammate t
          WHERE t.id = sa.teammate_id AND t.emit_revoked_at IS NOT NULL AND t.emit_revoked_at > sa.ts_start
       )
       AND (
-        -- ACTIVE (open) within the active-age cap: re-scanned every tick.
         (sa.ts_actual_end IS NULL
          AND sa.ts_start >= NOW() - (${activeMaxAgeHours} * INTERVAL '1 hour'))
-        -- ACTIVE (open) and DEMONSTRABLY LIVE: a bearer mint within the liveness
-        -- window proves records are still arriving, whatever the enrolment age.
-        -- Closes the days-30..90 dead zone in which a still-emitting instance
-        -- matched no clause and its spend was accepted but never joined.
         OR (sa.ts_actual_end IS NULL
             AND sa.last_bearer_at >= NOW() - (${liveBearerHours} * INTERVAL '1 hour'))
-        -- RECENTLY CLOSED within the window: keep re-scanning for trailing emit so a
-        -- close (session-gc / /end) does NOT instantly freeze a still-emitting
-        -- instance (defense-in-depth for the 2026-06-06 outage). The per-instance
-        -- watermark bounds the read to events newer than the last attributed one.
         OR (sa.ts_actual_end >= NOW() - (${windowHours} * INTERVAL '1 hour'))
-        -- ended/unknown but NEVER attributed, start within window: one-shot catch-up.
         OR (sa.ts_start >= NOW() - (${windowHours} * INTERVAL '1 hour')
             AND NOT EXISTS (
               SELECT 1 FROM attribution_record ar
                WHERE ar.instance_id = sa.instance_id
             ))
       )
-    -- Fair rotation (mig 0149, docs/design/scaling-to-1000-users.md Phase 1 item 2):
-    -- least recently READ first. Neither the cap nor the tick's deadline
-    -- (JOINER_DEADLINE_MS) can read the whole eligible set on a large fleet, and
-    -- the scheduled tick stamps joiner_read_at on every device it attempted. So a
-    -- device shed this tick sorts ahead of its teammate's devices that were read,
-    -- and a teammate's devices are visited in turn, one rank per teammate at a
-    -- time across the fleet (the rank key below). NULL (never read
-    -- by a scheduled tick: a new enrolment, or one only ever read by operator or
-    -- recovery runs) sorts first.
-    --
-    -- Confirmed before provisional comes BEFORE the rotation: a provisional row is
-    -- minted by the login-less enrol door, which can create one with a NULL
-    -- joiner_read_at at will, so without this key a flood of them would sort
-    -- ahead of every confirmed device (CS-EDGE-01). The cost, at the cap: a
-    -- provisional device is selected only on a tick whose eligible confirmed
-    -- devices all fit under it. Within a selection the deadline does not shut
-    -- them out: runReadJoiner gives provisional teammates every
-    -- JOINER_PROVISIONAL_EVERY-th group it takes.
-    --
-    -- Per-teammate rank comes before the rotation too: every teammate's
-    -- least-recently-read device is selected before anyone's second. A developer
-    -- can mint and end devices at will, each with a NULL joiner_read_at, so
-    -- without this key one person's churn would hold the head of the rotation.
-    --
-    -- The old order (open first, then most recent activity) breaks ties within one
-    -- read time, which in practice means among never-read devices: a new open,
-    -- emitting device is read before a dormant or closed one.
     ORDER BY (sa.identity_state <> 'provisional') DESC,
              ROW_NUMBER() OVER (
                PARTITION BY sa.teammate_id, (sa.identity_state <> 'provisional')
@@ -1148,18 +428,8 @@ export async function selectJoinableInstances(
              sa.joiner_read_at ASC NULLS FIRST,
              (sa.ts_actual_end IS NULL) DESC,
              COALESCE(sa.last_bearer_at, sa.ts_start) DESC
-    -- Over-fetch by ONE to tell "exactly at the cap" from "truncated by the cap".
-    -- rows.length === limit alone cannot: a population of exactly the cap is fully
-    -- scanned yet would report a cap hit, paging an operator and sending them to
-    -- raise a cap that is not actually biting. (Copilot review, PR #185.)
     LIMIT ${limit + 1}
   `)
-  // Observability (R2 L1): hitting the cap means some joinable instances are NOT
-  // scanned this tick. The rotation reaches a shed device on a later tick (a
-  // provisional one only on a tick whose confirmed devices all fit under the cap),
-  // but the more the eligible set exceeds what a tick reads, the longer each
-  // device waits between reads. Surface it so the cap is visible; raise
-  // NUXT_JOINER_INSTANCE_CAP / page.
   const all = [...rows]
   const capHit = all.length > limit ? limit : null
   const kept = capHit === null ? all : all.slice(0, limit)
@@ -1171,60 +441,15 @@ export async function selectJoinableInstances(
   return { ids: kept.map((r) => r.id), capHit }
 }
 
-/**
- * inbox_item.category for the selection-cap signal. `satisfies` (not a cast) so
- * adding it here without registering it in the dispatcher's union — which is
- * what decides severity and routing — fails the build rather than dispatching an
- * unrouted category to nobody.
- */
-export const JOINER_SELECTION_CAP = 'joiner-selection-cap' satisfies InboxCategory
-/**
- * The read path is a GLOBAL singleton, not one entity per row — so the signal
- * hangs off the same synthetic kind read-path-health uses, with no id.
- * dispatchInbox drops a non-UUID related_entity_id to null, so omitting it is
- * safe and routing stays category-driven.
- */
+export const JOINER_SELECTION_CAP = 'joiner-selection-cap' satisfies ConditionKindName
 const JOINER_SELECTION_CAP_KIND = 'read-path'
 
 export interface JoinerSelectionCapResult {
-  /** 1 when this call opened a new signal, else 0. */
   raised: number
-  /** 1 when a signal was already open (the 5-minute tick, deduped), else 0. */
   skippedExisting: number
-  /** Open signals closed because this run's selection fit under the cap. */
   autoResolved: number
 }
 
-/**
- * Make a selection-cap hit OBSERVABLE — the thing `selectionCapHit` was not.
- *
- * The cap has always been detected (selectJoinableInstances over-fetches by one
- * to tell "exactly at the cap" from "truncated by it"), logged, and threaded
- * into worker_run.result. Nothing READ it: no query, no panel, no alert — five
- * write sites and no reader. So the only symptom of the joiner scanning a
- * fraction of the fleet was spend quietly not appearing, which is the outage
- * class this whole file is scarred by.
- *
- * It is a real reach, not a theoretical one: the platform admits
- * DEFAULT_MAX_LIVE_EMIT_INSTANCES (50,000) live emit devices while this
- * selection scans 500 per tick, so ORGANIC GROWTH alone crosses it.
- *
- * OBSERVABILITY ONLY. It does not widen the scan: each instance costs 2-3 SERIAL
- * Log Analytics queries behind a ~120s gateway (see telemetry-recovery.ts, where
- * a 187s slice 504'd while holding the single-flight lock), so draining an
- * unbounded selection in one tick would trade a partial read for an outage. A
- * resumable cursor is an owner decision, not a side effect of an alert.
- *
- * Idempotent per EPISODE, modelled on read-path-health: one open item until the
- * selection fits again, then auto-resolved. `capHit === null` is the recovery
- * signal, so callers must only pass the result of a REAL scheduled selection —
- * an operator's scoped override ran no selection and would falsely clear a live
- * signal (the same trap read-path-health documents for scoped runs).
- *
- * CONCURRENCY: the check-then-insert below is non-atomic and is safe only under
- * the per-worker dispatch lock the run-worker endpoint holds (dispatch-lock.ts)
- * — the same contract read-path-health, went-silent and budget-alert rely on.
- */
 export async function recordJoinerSelectionCap(
   db: PostgresJsDatabase<typeof schema>,
   capHit: number | null,
@@ -1233,40 +458,14 @@ export async function recordJoinerSelectionCap(
   const now = opts.now ?? new Date()
 
   if (capHit === null) {
-    const resolved = await db.execute<{ id: string }>(sql`
-      UPDATE inbox_item
-         SET ack_state = 'resolved', ack_at = ${now.toISOString()}::timestamptz
-       WHERE category = ${JOINER_SELECTION_CAP}
-         AND related_entity_kind = ${JOINER_SELECTION_CAP_KIND}
-         AND ack_state IN ('unread', 'read', 'acknowledged')
-      RETURNING id::text AS id
-    `)
-    return { raised: 0, skippedExisting: 0, autoResolved: [...resolved].length }
+    return { raised: 0, skippedExisting: 0, autoResolved: await clearCondition(db, JOINER_SELECTION_CAP, JOINER_SELECTION_CAP_KIND) }
   }
-
-  const existing = await db.execute<{ id: string }>(sql`
-    SELECT id::text AS id FROM inbox_item
-     WHERE category = ${JOINER_SELECTION_CAP}
-       AND related_entity_kind = ${JOINER_SELECTION_CAP_KIND}
-       AND ack_state IN ('unread', 'read', 'acknowledged')
-     LIMIT 1
-  `)
-  if ([...existing].length > 0) {
-    return { raised: 0, skippedExisting: 1, autoResolved: 0 }
-  }
-
-  // Severity is the dispatcher's default for this category ('attention'), set
-  // there rather than here so there is ONE place that decides how loud a
-  // category is. Deliberately not 'urgent' like read-path-stale: the selection
-  // rotates least-recently-read first, so a shed device is read on a later tick
-  // and a cap hit does not prove spend is being lost; a device that IS starved
-  // surfaces separately (and urgently) as attribution-gap once it falls 72h
-  // behind — provided it had attributed before. This is the early capacity
-  // warning, not the outage.
-  const dispatched = await dispatchInbox(db, {
-    category: JOINER_SELECTION_CAP,
-    subject: `Attribution joiner is capped at ${capHit} devices per run — the surplus is skipped`,
-    body: {
+  const reported = await reportCondition(
+    db,
+    JOINER_SELECTION_CAP,
+    { key: JOINER_SELECTION_CAP_KIND },
+    {
+      line: `Attribution joiner is capped at ${capHit} devices per run: the surplus is skipped`,
       worker: 'azure-monitor-read',
       cap: capHit,
       summary:
@@ -1276,16 +475,10 @@ export async function recordJoinerSelectionCap(
         'Raise NUXT_JOINER_INSTANCE_CAP (default 500) above the joinable-device count and redeploy the reader; this clears itself on the first run whose selection fits. A run starts no device later than 80 s into its tick, so a larger cap does not lengthen the run; check devicesAttempted and oldestReadAgeMinutes in the run result for how far behind the reads are.',
       detectedAt: now.toISOString(),
     },
-    relatedEntityKind: JOINER_SELECTION_CAP_KIND,
-  })
-  return { raised: dispatched.length > 0 ? 1 : 0, skippedExisting: 0, autoResolved: 0 }
+  )
+  return { raised: reported.opened ? 1 : 0, skippedExisting: reported.opened ? 0 : 1, autoResolved: 0 }
 }
 
-/**
- * Ids-only convenience over selectJoinableInstances, for callers that do not
- * report the cap (tests, scripts). The scheduled tick uses the full form so the
- * cap hit reaches worker_run.result.
- */
 export async function selectRecentJoinableSessionIds(
   db: PostgresJsDatabase<typeof schema>,
   opts: { windowHours?: number; activeMaxAgeHours?: number; liveBearerHours?: number; limit?: number } = {},
@@ -1293,11 +486,6 @@ export async function selectRecentJoinableSessionIds(
   return (await selectJoinableInstances(db, opts)).ids
 }
 
-/**
- * The group order the lanes take (JOINER_PROVISIONAL_EVERY): selection order,
- * except that every Nth take is the next provisional group while any remain.
- * Returns a taker that yields each group exactly once, then undefined.
- */
 function interleaveProvisionalGroups(groups: ReadonlyArray<SessionRow[]>): () => SessionRow[] | undefined {
   const isProvisional = (g: SessionRow[]) => g[0]!.identity_state === 'provisional'
   const confirmed = groups.filter((g) => !isProvisional(g))
@@ -1319,8 +507,6 @@ export async function runReadJoiner(
   reader: TelemetryReader,
   opts: JoinOptions = {},
 ): Promise<JoinResult> {
-  // The deadline is measured on the wall clock, never on opts.now: a caller can
-  // pass a past `now` (telemetry-recovery does), and the deadline bounds elapsed time.
   const clock = opts.clock ?? Date.now
   const startedAtMs = opts.startedAtMs ?? clock()
   const now = opts.now ?? new Date()
@@ -1339,13 +525,10 @@ export async function runReadJoiner(
                  project_code_hash, tool, identity_state,
                  EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s
           FROM instance_attestation
-          -- Every gate the scheduled selection applies must be re-applied here.
-          -- This branch takes ids from its CALLER, and since the operator-scoped
-          -- recovery override those ids no longer necessarily came from
-          -- selectJoinableInstances — so its gates cannot be assumed upstream.
+          -- why(security): ids come from the caller, so every selection gate is re-applied here.
           WHERE ts_purged IS NULL
-            AND attestation_state IN ('attested', 'unassigned')  -- B′: device-enrol rows are 'unassigned'; project from the emitted attr
-            AND NOT EXISTS (  -- E2 (ADR-0005): skip revoked-teammate instances
+            AND attestation_state IN ('attested', 'unassigned')
+            AND NOT EXISTS (
               SELECT 1 FROM teammate t
                WHERE t.id = instance_attestation.teammate_id
                  AND t.emit_revoked_at IS NOT NULL AND t.emit_revoked_at > instance_attestation.ts_start
@@ -1365,31 +548,18 @@ export async function runReadJoiner(
                  EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s
           FROM instance_attestation
           WHERE ts_purged IS NULL
-            AND attestation_state IN ('attested', 'unassigned')  -- B′: include unassigned device-enrol rows
-            AND NOT EXISTS (  -- E2 (ADR-0005): skip revoked-teammate instances
+            AND attestation_state IN ('attested', 'unassigned')
+            AND NOT EXISTS (
               SELECT 1 FROM teammate t
                WHERE t.id = instance_attestation.teammate_id
                  AND t.emit_revoked_at IS NOT NULL AND t.emit_revoked_at > instance_attestation.ts_start
             )
             AND (ts_actual_end >= ${since}::timestamptz
                  OR (ts_actual_end IS NULL AND ts_start >= ${since}::timestamptz)
-                 -- Liveness: an OPEN instance that minted a bearer inside the
-                 -- window is emitting NOW, whatever its enrolment age. Without it
-                 -- this query carries the same age-is-not-liveness dead zone the
-                 -- pre-query fixes. NOTE it is bounded by "since" (the caller's
-                 -- window, 24h by default), NOT by the pre-query's much wider
-                 -- liveBearerHours — this path has no LIMIT, so widening it here
-                 -- would let one call fan out over every instance enrolled in the
-                 -- last 90 days, serially, against the worker gateway ceiling.
-                 -- Narrower is the safe asymmetry: the scheduled tick (which does
-                 -- have the cap and the wide window) is what guarantees coverage.
                  OR (ts_actual_end IS NULL AND last_bearer_at >= ${since}::timestamptz))
         `,
   )
 
-  // Keep the caller's order. For the scheduled tick that is the selection's
-  // least-recently-read-first order, and the lanes below take devices in it; the
-  // IN (...) query above returns rows in whatever order the planner chooses.
   if (explicitSessions) {
     const position = new Map(explicitSessions.map((id, i) => [id, i] as const))
     sessions.sort(
@@ -1397,43 +567,11 @@ export async function runReadJoiner(
     )
   }
 
-  // ── Per-instance high-water-mark (scalability fix) ──────────────────────
-  // For each instance about to be processed, the watermark is the MAX(ts_event)
-  // of ALREADY-WRITTEN attribution_record rows — the last event we've attributed.
-  // The reader then pulls only events newer than (watermark - lookback), so the
-  // per-tick read is bounded by new emission, not the instance's lifetime history
-  // (this is the fix for the O(active-instances × lifetime-records) full-rescan
-  // that caused live 504s once an instance reached ~4,300 records).
-  //
-  // CORRECTNESS: the watermark is MAX over already-WRITTEN rows, so no
-  // un-attributed record is ever skipped — the lookback re-reads the boundary and
-  // onConflictDoNothing dedups the overlap. An instance with NO attribution yet
-  // has no watermark → undefined → the reader does a full-window read (unchanged).
-  // Batched into ONE query (instance_id → max_ts_event) to avoid N round-trips.
-  // A deep-rescan tick (ING-1) WITHHOLDS the watermark from the reader (full
-  // re-read) but the watermarks are still LOADED, because newEventsSeen measures
-  // every fetched record against them — without that, a deep read on a quiet
-  // estate would report its whole re-read history as new work.
-  //
-  // BOUNDED to the reader's own lookback (both watermark queries): without it,
-  // MAX(ts_event) per device reads every attribution_record partition the device
-  // ever wrote to. The bound changes no read. The reader's OUTER query timespan
-  // already caps every read at now - appliedLookbackDays, so a watermark older
-  // than that narrows nothing: with it the reader reads the whole lookback, and
-  // without one (a device whose last row is outside the bound now gets none) it
-  // reads exactly the same whole lookback. For a device whose last row is inside
-  // the bound, MAX over the bounded rows is the same MAX. A reader that applies
-  // no outer bound (the local collector: appliedLookbackDays undefined) keeps
-  // the unbounded watermark, because there a missing watermark WOULD widen the read.
   const lookbackDays = reader.appliedLookbackDays
   const watermarkBound =
     lookbackDays === undefined ? sql`` : sql`AND ts_event >= now() - make_interval(days => ${lookbackDays}::int)`
   const watermarks = new Map<string, Date>()
   if (sessions.length > 0) {
-    // Keyed on the instance a row's record NAMED (#494, mig 0166), which is the
-    // instance whose read returned it: a row booked to its session's reported
-    // instance moves the watermark of the instance it was read under, not the
-    // one it was booked to. The unique index leads with this expression.
     const wmRows = await db.execute<{ instance_id: string; max_ts: string | null }>(sql`
       SELECT COALESCE(emitted_instance_id, instance_id)::text AS instance_id, MAX(ts_event)::text AS max_ts
       FROM attribution_record
@@ -1449,10 +587,6 @@ export async function runReadJoiner(
     }
   }
 
-  // Behavioural usage-signal lane watermark (mig 0065) — its OWN high-water-mark
-  // over usage_signal_record, independent of the token watermark (an invoke_agent
-  // turn emits signals but no token row, so the two lanes' frontiers can diverge).
-  // Same batched MAX(ts_event) shape; deep-rescan skips it for a full re-read.
   const signalWatermarks = new Map<string, Date>()
   if (sessions.length > 0 && !opts.deepRescan && typeof reader.getSignalUsage === 'function') {
     const swRows = await db.execute<{ instance_id: string; max_ts: string | null }>(sql`
@@ -1472,22 +606,9 @@ export async function runReadJoiner(
   let signalRowsWritten = 0
   let signalErrors = 0
 
-  // Per-run rate-card cache, keyed `${tool}|${region_id}|${UTC-day-of-event}`
-  // (mig 0050: selection is scope-aware AND temporal, so the resolved card
-  // varies by region and by event timestamp). Day granularity keeps DB hits at
-  // ~1 per (tool, region, day) per run instead of 1 per record — the joiner
-  // prices bursts of same-day events per instance. Caveat: a card whose
-  // effective boundary falls MID-day buckets that day's events with whichever
-  // card the day's first-resolved event matched; the admin flow writes
-  // day-aligned ranges, so this stays theoretical.
   const rateCardCache = new Map<string, RateCardWithLines | null>()
-  // Snapshot the (small) project-lifecycle policy table ONCE per tick → a pure
-  // (regionId) => {graceHours, warnDays} resolver. Zero per-event/per-group
-  // queries on the hot path (D9). grace is resolved by the PROJECT's region.
   const lifecyclePolicyFor = await loadLifecyclePolicyResolver(db)
   let written = 0
-  // Diagnostics (see JoinResult.usageRowsFetched / newEventsSeen). Counted at
-  // fetch time so a session that throws later (ING-6) still reports what it saw.
   let usageRowsFetched = 0
   let newEventsSeen = 0
   let skippedNoCard = 0
@@ -1497,47 +618,16 @@ export async function runReadJoiner(
   let reportsRefused = 0
   let projectFallbackRetries = 0
   let errors = 0
-  // Per-SPAN ladder tally for the Claude lane (see JoinResult.costingRungs).
   const costingRungs: CostingRungCounts = emptyCostingRungCounts()
-  // Ingest-boundary rejects (S10) — ONE accumulator for the whole tick,
-  // filled IN PLACE by every reader.getSessionUsage/getSignalUsage call below
-  // (the caller-supplied-counters shape; see reader.ts's ParseCounters). See
-  // JoinResult.parseCounters for why this is the non-negotiable counter half
-  // of the ingest bounds.
   const parseCounters: ParseCounters = emptyParseCounters()
-  // (C) — telemetry-only spend written THIS TICK, in micros, keyed
-  // `${regionId}\0${day}`. BigInt so summing many small rows cannot drift
-  // (span-costing.ts's discipline); rendered to JoinResult.telemetryOnlySpend
-  // at the very end.
   const telemetryOnlyMicros = new Map<string, bigint>()
-  /*
-   * mig 0119 — the teammate's ENTERPRISE ADDRESS SET, canonicalised, cached for
-   * this run. Keyed by teammate id, NOT by instance: one teammate can have
-   * several enrolled devices in a single tick and the set is the same for all
-   * of them. Run-scoped rather than module-scoped so an identity linked between
-   * two ticks is picked up on the next tick without a restart.
-   */
   const enterpriseAddressSets = new Map<string, Set<string>>()
-  // The standard activity vocabulary per region, read once per run and only
-  // for a session that emitted a folder default (#475).
   const activityVocabularies = new Map<string, ActivityVocabulary>()
 
-  // ING-6: per-session fault isolation — invoked per session under try/catch
-  // below (the reconciliation-sync per-scope pattern) so one bad session cannot
-  // starve every remaining instance this tick.
   const processSession = async (session: SessionRow): Promise<void> => {
-    // High-water-mark: pull only events newer than the last-attributed one
-    // (minus the reader's lookback). undefined for a first-ever scan → full window.
-    // `parseCounters` is passed so the reader's ingest-boundary rejects reach
-    // JoinResult REGARDLESS of what usage.length turns out to be — merged
-    // before the early-return below, so a session whose records were ALL
-    // rejected still reports the reject instead of vanishing silently.
     const watermark = watermarks.get(session.instance_id)
     const usage = await reader.getSessionUsage(
       session.instance_id,
-      // A deep-rescan tick re-reads the full window; the watermark is still
-      // measured against below (JoinResult.newEventsSeen), so a re-read is not
-      // mistaken for new work.
       opts.deepRescan ? undefined : watermark,
       parseCounters,
       opts.window,
@@ -1547,11 +637,6 @@ export async function runReadJoiner(
     if (usage.length === 0) return
 
     for (const part of await splitBySessionReport(session, usage)) {
-      // #497: a project tag that committed after this share was grouped rolls the
-      // write unit back (ProjectFallbackMoved); group it again against the tag
-      // now committed. Rows already written dedup on the retry. Bounded, because
-      // each retry needs another tag to commit in the gap; past the bound the
-      // last attempt runs with the check off and the next re-tag repairs it.
       for (let attempt = 1; ; attempt++) {
         try {
           await attributeUsage(part.session, part.usage, part.emittedInstanceId, attempt < PROJECT_FALLBACK_ATTEMPTS)
@@ -1564,30 +649,6 @@ export async function runReadJoiner(
     }
   }
 
-  /*
-   * #494 — book each Claude session's records to the instance its own install
-   * reported (session_instance_report), when the report can be trusted:
-   *
-   *   - among the reports by `named`'s own teammate and tool, exactly ONE,
-   *     and not `named` itself (if `named` reported the session too, both
-   *     installs claim it, and the records stay as named);
-   *   - that instance is joinable now (the selection's gates: not purged,
-   *     attested/unassigned, its teammate not emit-revoked since enrolment).
-   *
-   * Another teammate's report, or another tool's, never counts towards the
-   * decision, so posting someone else's session id from your own instance can
-   * neither move their records nor make their own report ambiguous; it is only
-   * counted. A refusal is counted once per session per read.
-   *
-   * The report is signed by the reported instance's own emit credential, and
-   * the record names an instance of the same person, so following it only
-   * moves spend between one teammate's own devices. Anything else keeps the
-   * record on the instance it named and counts the session as refused: a report
-   * can never move spend to someone else.
-   *
-   * Copilot is out of scope: only the Claude plugin reports, and a Copilot
-   * record's conversation id is not a Claude session id.
-   */
   const splitBySessionReport = async (
     named: SessionRow,
     usage: UsageRecord[],
@@ -1629,9 +690,6 @@ export async function runReadJoiner(
       const foreign = own.length !== list.length
       const only = own.length === 1 ? own[0]! : null
       if (only && only.instance_id !== named.instance_id) target.set(conv, only)
-      // Refused: someone else's report (ignored), or more than one of the
-      // teammate's own. A lone report by `named` itself is the ordinary case of
-      // an untagged folder and changes nothing.
       if (foreign || own.length > 1) reportsRefused += 1
     }
     if (target.size === 0) return asNamed
@@ -1651,30 +709,14 @@ export async function runReadJoiner(
     return [...(stay.length > 0 ? [{ session: named, usage: stay, emittedInstanceId: null }] : []), ...moved.values()]
   }
 
-  /*
-   * Price and book one instance's records. `session` is the instance they are
-   * booked to; `emittedInstanceId` is the instance they NAMED when that differs
-   * (#494, see splitBySessionReport), else null. Dedup and the span
-   * reconciliation key on the named instance, so a record re-read after its
-   * session's report arrived finds the row it was first booked as.
-   */
   const attributeUsage = async (
     session: SessionRow,
     usage: UsageRecord[],
     emittedInstanceId: string | null,
     checkProjectFallback: boolean,
   ): Promise<void> => {
-    // Planning tallies for THIS attempt (see the end of this function).
     const attemptRungs: CostingRungCounts = emptyCostingRungCounts()
     let attemptSkipped = 0
-    /*
-     * mig 0119 — the enterprise address set for THIS session's teammate, read
-     * once per teammate per run. Loaded unconditionally rather than lazily on
-     * the first record carrying an address: a session where NO record reports
-     * one is exactly the case that must stamp 'unknown', and a lazy load would
-     * make the query count depend on emitter behaviour instead of on the number
-     * of teammates in the tick.
-     */
     let enterpriseAddresses = enterpriseAddressSets.get(session.teammate_id)
     if (!enterpriseAddresses) {
       enterpriseAddresses = await loadEnterpriseAddressSet(db, session.teammate_id)
@@ -1686,55 +728,27 @@ export async function runReadJoiner(
       activityVocabularies.set(session.region_id, vocabulary)
     }
 
-    // ── ADR-0004 "B′": project from the EMITTED telemetry, not the row ──
-    // Teammate (who) still comes from the unspoofable attestation row (by
-    // session_id). Project (which) resolution ORDER, per record (§13):
-    //   1. emitted project.code_hash (B′) — the per-event .tokenscope claim;
-    //   2. ELSE a per-conversation assignment (session_assignment, keyed on
-    //      the record's claude_session_id + this teammate) — the retroactive
-    //      "assign this untagged conversation" mapping the assign endpoint writes;
-    //   3. ELSE untagged (skip).
-    // One DEVICE_SID is shared across a user's repos AND conversations, so
-    // records under it may resolve to DIFFERENT project hashes; attribution is
-    // decided PER project group, each membership-gated. The attestation row's own
-    // project_code_hash is the DEVICE's (usually NULL) and is not used here.
-    //
-    // The session_assignment fallback is resolved to a project CODE HASH
-    // (not directly to a project id) so both lanes converge on the same
-    // membership-gated grouping below — keeping the gate the single decision
-    // point and avoiding a second attribution path that could skip it.
-    //
-    // Read outside the write transaction, so a project tag can commit between
-    // here and the insert. #497: each write unit re-reads this fallback under the
-    // tag lock (assertProjectFallbackCurrent) and, if a tag moved it, rolls back
-    // and this whole share is grouped again, so membership, spill and the
-    // cost-owning unit are decided against the tag that is now committed.
     const convProjectHashCache = new Map<string, string | null>()
-    // Untagged records group under this sentinel (instead of being skipped) so
-    // they're itemised into the ledger as project-less (unallocated) rows.
     const UNTAGGED_KEY = '__untagged__'
     const groups = new Map<string, UsageRecord[]>()
     for (const rec of usage) {
       let codeHash = rec.projectCodeHash ?? null
       if (!codeHash && rec.claudeSessionId) {
-        // Fallback: an explicit per-conversation assignment for THIS teammate.
         let resolved = convProjectHashCache.get(rec.claudeSessionId)
         if (resolved === undefined) {
-          const [ca] = await db.execute<{ code_hash: string }>(sql`
-            SELECT p.code_hash AS code_hash
+          const [ca] = await db.execute<{ code_hash: string | null; none: boolean }>(sql`
+            SELECT p.code_hash AS code_hash, ${SESSION_SAYS_NO_PROJECT} AS none
             FROM session_assignment ca
-            JOIN project p ON p.id = ca.project_id
+            LEFT JOIN project p ON p.id = ca.project_id
             WHERE ca.claude_session_id = ${rec.claudeSessionId}
               AND ca.teammate_id = ${session.teammate_id}::uuid
             LIMIT 1
           `)
-          resolved = ca?.code_hash ?? null
+          resolved = fallbackOf(ca)
           convProjectHashCache.set(rec.claudeSessionId, resolved)
         }
         codeHash = resolved
       }
-      // No skip: untagged records group under the sentinel so they're itemised
-      // as project-less (unallocated) rows. attribution_record is the single ledger.
       const key = codeHash ?? UNTAGGED_KEY
       const list = groups.get(key) ?? []
       list.push(rec)
@@ -1742,31 +756,19 @@ export async function runReadJoiner(
     }
 
     for (const [key, groupUsage] of groups) {
-      // Resolve the project (NULLABLE). Untagged, unknown-project, and non-member
-      // spill all resolve to NULL = unallocated — but are STILL written to the
-      // ledger (itemised), not dropped. cost_owning_unit follows the project.
       let projectId: string | null = null
       let cou: string | null = null
-      // Per-group spill boundary in epoch-ms: events with ts_event strictly past
-      // (end_date + grace) spill to unallocated. null = no end / not applicable.
       let spillAfterMs: number | null = null
-      // ING-8: unknown-project / unauthorized-spill audits and counters are
-      // DEFERRED until after the insert loop and gated on newly-written rows —
-      // same gate as the ended-spill path. The lookback overlap re-reads these
-      // groups every tick; un-gated, the append-only audit re-fired (~12 dup
-      // rows/hour per active unauthorized tagger) even when every insert
-      // deduped to zero.
       let unknownProject = false
       let unauthorizedProjectId: string | null = null
-      if (key !== UNTAGGED_KEY) {
+      let groupBasis: 'person-none' | 'dropped-by-gate' | 'accepted' | null = null
+      if (key === PERSON_NONE_KEY) {
+        groupBasis = 'person-none'
+      } else if (key !== UNTAGGED_KEY) {
         const [proj] = await db.execute<{
           id: string
           cost_owning_unit_id: string
           region_id: string
-          // end_date as epoch MILLISECONDS straight from Postgres — never parse
-          // a timestamptz::text in JS (the space-separated form isn't in the
-          // ECMAScript parse grammar; a NaN would fail-OPEN and mis-bill the
-          // dead project). NULL when the project has no end_date.
           end_ms: string | null
         }>(
           sql`SELECT id::text AS id, cost_owning_unit_id::text AS cost_owning_unit_id,
@@ -1775,15 +777,8 @@ export async function runReadJoiner(
               FROM project WHERE code_hash = ${key} LIMIT 1`,
         )
         if (!proj) {
-          // Hash matches no registered project → leave UNALLOCATED + audit (after
-          // the inserts, gated on new rows) so ops can spot an unregistered
-          // .tokenscope without the audit re-firing on every overlap re-read.
           unknownProject = true
         } else {
-          // ── Membership gate (spec §2) ── tag proposes, membership disposes.
-          // A non-member's claim is NOT billed to the project; it's itemised as
-          // unallocated (spill) and audited loudly. Don't silently bill an
-          // unauthorized tag.
           const member = await db.execute<{ ok: number }>(
             sql`
               SELECT 1 AS ok FROM project_assignment
@@ -1794,16 +789,12 @@ export async function runReadJoiner(
             `,
           )
           if (member.length === 0) {
-            // Counter + audit deferred until after the inserts (ING-8 gate).
             unauthorizedProjectId = proj.id
-            // projectId stays null → unallocated
+            groupBasis = 'dropped-by-gate'
           } else {
+            groupBasis = 'accepted'
             projectId = proj.id
             cou = proj.cost_owning_unit_id
-            // Project-lifecycle spill (D2). If the project has ended, events past
-            // end_date + grace spill to unallocated. Resolve grace by the
-            // PROJECT's region (region admins override their region). Decided
-            // per-event below so a boundary-spanning conversation splits cleanly.
             if (proj.end_ms !== null) {
               const grace = lifecyclePolicyFor(proj.region_id).graceHours
               spillAfterMs = Number(proj.end_ms) + grace * 3_600_000
@@ -1812,20 +803,6 @@ export async function runReadJoiner(
         }
       }
 
-      // ── Org lane (spec §2.1) ───────────────────────────────────────
-      // The Claude-stamped organization.id picks the reconciliation lane via the
-      // provider_org registry: reconciled → tier-1/estimated (API is the ceiling);
-      // indicative or unknown → tier-2/telemetry-only (excluded from reconciliation).
-      // Unknown orgs are attributed best-effort AND flagged for classification.
-      //
-      // Copilot-specific: Copilot v1 spend is ALWAYS tier-2/telemetry-only
-      // (no billing-API reconciliation in v1 — deferred to F2). The GitHub billing
-      // reconciliation worker (F2) will promote Copilot rows to tier-1 when it lands.
-      //
-      // The operand is `organizationId` — the RAW, unbounded value — never the
-      // bounded `emittingOrgId` that mig 0119 persists. The two were briefly one
-      // field, which made a storage bound able to move an existing record's
-      // lane (server/azure/reader.ts, the two-fields-from-one-value split).
       const isCopilot = session.tool === 'copilot-cli'
       const orgId = groupUsage.find((u) => u.organizationId)?.organizationId
       let fidelityTier = isCopilot ? 'tier-2' : 'tier-1'
@@ -1852,51 +829,12 @@ export async function runReadJoiner(
         }
       }
 
-      // Copilot cost path: use AI-credit constant (NOT token rate cards).
-      // Token rate cards (rate_line) are for Claude only. Copilot rows carry
-      // nano_aiu; cost = nano_aiu × 1e-11 (i.e. credits × $0.01).
-      // Copilot rows carry a null card (the INSERT uses rateCardId=null).
-      // Deliberately UNCHANGED by the provider-cost-precedence design: Copilot
-      // has no rate card to demote, and its credit figure IS the provider's.
-      //
-      // ── Claude cost path: the provider's number, sliced by the rate card ──
-      // docs/design/provider-cost-precedence.md. Costing is decided PER SPAN,
-      // ahead of the per-record write loop, because:
-      //
-      //   span total = MAX(law_cost_usd) per span — NEVER SUM.
-      //
-      // The KQL mv-expand (server/azure/reader.ts:399) copies Claude's own
-      // per-request cost_usd onto EVERY surviving token-type row and then prunes
-      // the zero-token ones (reader.ts:401). So the same figure appears 1-4
-      // times per span, and how many times depends on how many token types the
-      // request happened to use — summing multiplies the cost by 1-4x, worst for
-      // the heaviest, most cache-optimised users. v_cost_drift already uses MAX
-      // for exactly this reason (mig 0045:44).
       const claudeSpanPlans = new Map<
         string,
         {
           plan: SpanCostPlan
           card: RateCardWithLines | null
-          /*
-           * The PER-ROW rate-card estimate, keyed by claudeRowKey — i.e. exactly
-           * the number that would have gone into cost_usd before this design.
-           * It is persisted as metadata.rate_card_cost_usd on provider-priced
-           * rows because rate_card_id is NULL on those, so NOTHING can re-derive
-           * the estimate after the fact and the cost-drift diagnostic would
-           * otherwise compare the provider against itself and print a
-           * tautological ~0 forever (mig 0091 is the consuming view).
-           *
-           * MIND THE ASYMMETRY with metadata.law_cost_usd: the provider figure is
-           * span-duplicated by the mv-expand and is read back with MAX; this
-           * estimate is PER ROW and is read back with SUM. Writing a span total
-           * here would silently 4x the estimate and manufacture drift.
-           */
           estimates: Map<string, bigint>
-          /**
-           * The span's DEDUPED rows (one per distinct ledger row), kept so the
-           * write path can re-run the allocation against what the ledger already
-           * holds for this span — see replanAgainstBooked / readBookedSpan.
-           */
           rows: SpanRow[]
         }
       >()
@@ -1909,26 +847,12 @@ export async function runReadJoiner(
           spanRecords.set(k, list)
         }
         for (const [spanKey, recs] of spanRecords) {
-          // MAX, never SUM (see above). undefined lawCostUsd = legacy emission
-          // or a client version that stopped reporting cost → no provider figure
-          // → the ladder drops to the rate card and the counter alerts.
           let providerCostUsd: number | null = null
           for (const r of recs) {
             if (r.lawCostUsd === undefined || !Number.isFinite(r.lawCostUsd)) continue
             providerCostUsd = providerCostUsd === null ? r.lawCostUsd : Math.max(providerCostUsd, r.lawCostUsd)
           }
 
-          // The rate card, resolved once per span (COST-4/COST-6, mig 0050) —
-          // scope-aware (region tier > global) and temporal (only a card whose
-          // effective range contains ts_event prices it). Cached per
-          // (tool, region, UTC-day-of-event) for the run so per-event DB hits
-          // don't explode (see rateCardCache above). Every row of a span shares
-          // one ts_event, so one resolution covers the span.
-          //
-          // INVARIANT (regression-pinned in joiner-rate-card-scope.test.ts):
-          // with only the seeded card (mig 0004 — global, region_id NULL,
-          // effective [2026-01-01, 2099-01-01)) a span with NO provider cost
-          // resolves and prices exactly as it did before this design.
           const eventDay = new Date(recs[0]!.tsEvent).toISOString().slice(0, 10)
           const cardKey = `${session.tool}|${session.region_id ?? ''}|${eventDay}`
           let card = rateCardCache.get(cardKey)
@@ -1937,16 +861,6 @@ export async function runReadJoiner(
             rateCardCache.set(cardKey, card)
           }
 
-          // The card's estimate per row is the SLICE RATIO, not the amount. A
-          // null estimate is an UNKNOWN token type (no line for this unit/model
-          // — a future reasoning token, a new cache tier): planSpanCosting sends
-          // the whole span to the single-carrier pattern rather than mis-slotting
-          // it, and counts it loudly.
-          //
-          // DEDUPED to distinct ledger rows first: two records with the same
-          // (token_type, model) are one row on the way in (ON CONFLICT DO
-          // NOTHING), so allocating to both would leave the span short of the
-          // provider's figure by whatever the collapsed duplicate was given.
           const rows = dedupeSpanRows(
             recs.map((r) => ({
               key: claudeRowKey(r),
@@ -1966,21 +880,6 @@ export async function runReadJoiner(
         }
       }
 
-      // Per-group tally of ended-spill events, for one summary audit below.
-      // Count only NEWLY-WRITTEN spilled rows. The reader re-reads a 5-minute
-      // overlap each tick (WATERMARK_LOOKBACK_MS) so onConflictDoNothing can
-      // dedup the boundary — which means a boundary-spanning spill is re-seen
-      // every tick. Tallying ALL spilled events would re-inflate the counter
-      // and re-emit the append-only audit on every tick. Gate on `ins.length`.
-      // The unknown-project / unauthorized paths use the same gate (ING-8).
-      //
-      // ING-5: the Copilot cost carrier is DETERMINISTIC — for each span, the
-      // present token_type earliest in TOKEN_TYPE_PRIORITY carries the cost.
-      // "First surviving record" was arrival-order dependent (the KQL has no
-      // ORDER BY): a tick crashing mid-span, or a concurrent run, let the next
-      // pass pick a DIFFERENT carrier → a second full-cost row that conflicts
-      // with nothing. The carrier additionally checks the DB for an existing
-      // >0-cost row per span before carrying cost again.
       const copilotPricedSpans = new Set<string>()
       const spanCarrier = new Map<string, string>()
       if (isCopilot) {
@@ -1999,33 +898,6 @@ export async function runReadJoiner(
       let groupNewRows = 0
       let auditsFlushed = false
 
-      /*
-       * ── WRITE UNITS: a Claude span's rows are ALL-OR-NOTHING ──────────────
-       *
-       * Every row used to be its own independent INSERT, so a fault part-way
-       * through a span (an FK violation, a connection blip, the gateway ceiling)
-       * left the span HALF WRITTEN and committed. The per-session try/catch
-       * (ING-6) then retried that session on the next tick, where the joiner
-       * re-planned the SAME provider total against the LIVE rate card. Rows
-       * already on the ledger are frozen (COST-8) and re-inserted with ON
-       * CONFLICT DO NOTHING, so they keep their old amounts while the rest take
-       * the new weights — and if an admin edited a rate line in between (an
-       * ordinary action) the two halves are sliced differently and the span's
-       * booked total silently stops being the provider's figure. That total is
-       * the invariant every project, budget, rollup and chargeback number in the
-       * system inherits, so it must not depend on when a tick happened to die.
-       *
-       * A Claude span is 1-4 rows, so one transaction per span is a tiny lock
-       * held for a few statements — cheap enough to be the default. Rows are
-       * inserted in a DETERMINISTIC key order so two ticks racing on one span
-       * take the same row locks in the same sequence and cannot deadlock; the
-       * loser's inserts then all conflict and it writes nothing, which is what
-       * makes the outcome all-or-nothing under concurrency too.
-       *
-       * The COPILOT LANE IS UNCHANGED: each of its records stays its own
-       * independent insert (a single statement is already atomic), so the
-       * nano_aiu carrier logic and its DB probe behave exactly as before.
-       */
       const writeUnits: UsageRecord[][] = []
       if (isCopilot) {
         for (const rec of groupUsage) writeUnits.push([rec])
@@ -2039,29 +911,11 @@ export async function runReadJoiner(
         }
         for (const recs of bySpan.values()) {
           writeUnits.push(
-            /*
-             * A TOTAL order, not just row-key order. Sorting by key alone leaves
-             * genuine duplicates (same tokenType+model — see claudeRowKey's note
-             * on why those occur) in whatever order the KQL happened to return,
-             * and the KQL has no ORDER BY. The first insert wins the unique
-             * index, so WHICH duplicate's `tokens`/`metadata` gets persisted
-             * would vary between replays of the same span. The cost was already
-             * deterministic (dedupeSpanRows picks the larger estimate); this
-             * makes the persisted ROW deterministic too.
-             *
-             * Tie-break on tokens DESC because it is the SAME choice
-             * dedupeSpanRows makes: within one (tokenType, model) the rate is
-             * identical, so larger estimate and larger tokens are the same row.
-             * Picking differently here would persist one duplicate's tokens
-             * beside the other's cost.
-             */
             [...recs].sort((a, b) => {
               const ka = claudeRowKey(a)
               const kb = claudeRowKey(b)
               if (ka !== kb) return ka < kb ? -1 : 1
               if (a.tokens !== b.tokens) return a.tokens > b.tokens ? -1 : 1
-              // Fully-identical duplicates: order cannot matter, but pin it
-              // anyway so a replay is byte-identical.
               const ra = a.sourceRunId ?? ''
               const rb = b.sourceRunId ?? ''
               return ra < rb ? -1 : ra > rb ? 1 : 0
@@ -2071,60 +925,25 @@ export async function runReadJoiner(
       }
 
       for (const unit of writeUnits) {
-        // Resolved OUTSIDE the transaction below: none of it depends on what the
-        // ledger holds for this span. The manual activity is the exception: it is
-        // read inside, under the tag lock (applyManualActivity). The project
-        // fallback above is not (see convProjectHashCache). `pending` is what
-        // will actually be written, in row-key order.
         const pending: {
           rec: UsageRecord
           values: typeof schemaImport.attributionRecord.$inferInsert
           spilled: boolean
         }[] = []
         for (const rec of unit) {
-          // Copilot: cost from AI credits (nano_aiu), NOT token rate card.
-          // Claude: cost from token rate card (unchanged).
           let costUsd: string | null
-          // Copilot reconciliation operand (native AI credits). Persisted ONCE per
-          // span on the same surviving row as cost_usd; '0' on subsequent token_type
-          // rows; null for Claude (token lane). See computeCopilotCreditQty.
           let creditQty: string | null = null
-          // The rate card this row prices against, PINNED on the row (COST-7 /
-          // mig 0036 semantics). Null for Copilot (AI-credit constant, no card)
-          // AND null when the PROVIDER priced the row — see the Claude branch.
           let card: RateCardWithLines | null = null
-          // True when this row's cost came from the provider's own figure (rung 1)
-          // rather than our rate card. Drives cost_basis = 'provider-reported'.
           let providerPriced = false
-          // The rate card's estimate for THIS row, carried into
-          // metadata.rate_card_cost_usd on provider-priced rows so the cost-drift
-          // diagnostic still has something to compare the provider against once
-          // cost_usd holds the provider's own number (mig 0091). Null when the
-          // card priced the row (cost_usd IS the estimate) or produced none.
           let rateCardRowUsd: string | null = null
           if (isCopilot) {
-            // Cost = nano_aiu × 1e-11 (= credits × $0.01).
-            // nano_aiu is the same value on all token_type rows for a given span.
-            // To avoid 4× counting, price it once per span (keyed by tsEvent+sourceRunId)
-            // on the DETERMINISTIC carrier token_type (ING-5) — fixed priority with
-            // fallback, not specifically 'input', because if input_tokens==0 the
-            // reader drops the input row and the cost would be lost.
             const spanKey = `${rec.tsEvent}:${rec.sourceRunId ?? ''}`
             if (spanCarrier.get(spanKey) === rec.tokenType && !copilotPricedSpans.has(spanKey)) {
               costUsd = computeCopilotCost(rec.nanoAiu)
               if (costUsd === null) {
-                // nano_aiu absent, non-finite/non-positive, rounds to zero, OR
-                // out-of-range (B — computeCopilotCost's storability bound) —
-                // skip this record (under-report is safer than over). Reuses
-                // the existing skippedNoCard counter deliberately: it already
-                // means "could not price this record", which is exactly what
-                // an out-of-range nano_aiu is too.
                 attemptSkipped += 1
                 continue
               }
-              // ING-5: a prior partial tick (or the pre-deterministic code) may
-              // already hold this span's cost on a DIFFERENT token_type row —
-              // never write a second full-cost row for the same span.
               const [priced] = await db.execute<{ ok: number }>(sql`
                 SELECT 1 AS ok FROM attribution_record
                 WHERE instance_id = ${session.instance_id}::uuid
@@ -2137,57 +956,29 @@ export async function runReadJoiner(
                 costUsd = '0.000000'
                 creditQty = '0.000000'
               } else {
-                // credit_qty is the SAME nano_aiu, so it survives iff cost did.
                 creditQty = computeCopilotCreditQty(rec.nanoAiu)
               }
               copilotPricedSpans.add(spanKey)
             } else {
-              // Non-carrier token_type rows for the same span: tokens recorded for
-              // reporting only, cost (and credits) attributed on the carrier row.
               costUsd = '0.000000'
               creditQty = '0.000000'
             }
           } else {
-            // Claude: read this row's share out of the span plan computed above.
             const entry = claudeSpanPlans.get(claudeSpanKey(rec))!
             const micros = entry.plan.costs.get(claudeRowKey(rec))
             if (micros === undefined) {
-              // Absent from the plan = nothing could price this row: either the
-              // whole span skipped (rung 3 — no provider figure AND no card), or
-              // the card priced other rows of the span but has no line for this
-              // one. Both are the pre-existing per-record skip, unchanged:
-              // under-reporting beats a silently-zero row.
               attemptSkipped += 1
               continue
             }
             costUsd = microsToUsd(micros)
-            // Provenance (mig 0036 semantics, restated by the design): the card is
-            // pinned ONLY when the card decided the AMOUNT. On a provider-priced
-            // row the card decided only how the provider's total was SLICED, so
-            // pinning it would claim a costing provenance that is not true —
-            // rate_card_id / rate_card_version stay NULL, which is exactly what
-            // 0036 made them nullable for. Verified: no reader joins on the pin.
             providerPriced = entry.plan.rung === 'provider'
             card = providerPriced ? null : entry.card
             if (providerPriced) {
-              // Persist the estimate we are NO LONGER booking. Only meaningful on
-              // provider-priced rows: on a rate-card-priced row cost_usd already
-              // IS the estimate, so re-storing it would be dead weight on the
-              // hottest write path in the system. Absent when the card had no line
-              // for this row (an unknown token type) — mig 0091 then drops the
-              // whole span from the drift view rather than SUMming a partial
-              // estimate, which is the honest degradation.
               const est = entry.estimates.get(claudeRowKey(rec))
               if (est !== undefined) rateCardRowUsd = microsToUsd(est)
             }
           }
 
-          // Project-lifecycle spill (D2), PER EVENT. A post-end event is written
-          // UNALLOCATED — project_id/cou nulled — so it lands in the dev's
-          // needs-tagging / tagged-spill lane as the re-tag signal (D2a). Activity
-          // is PRESERVED (tagged spills stay categorised). Pre-end events in the
-          // SAME conversation keep their attribution → the conversation splits.
-          // Deterministic on the frozen ts_event, so active-session re-scans are stable.
           let recProjectId = projectId
           let recCou = cou
           const spilled = spillAfterMs !== null && new Date(rec.tsEvent).getTime() > spillAfterMs
@@ -2196,105 +987,47 @@ export async function runReadJoiner(
             recCou = null
           }
 
-          // Backfill provenance (ADR-0005 slice 3): a record re-emitted by
-          // /tokenscope:backfill carries the tokenscope.backfill=true resource
-          // attr. It is a CAPPED, NON-RECONCILED provenance class — dedup makes it
-          // idempotent but does NOT make it tier-1 truth. Mark it advisory so it's
-          // visibly distinguishable AND excluded from reconciliation (telemetry-only
-          // already drops out of the reconciliation CTE, which compares against the
-          // authoritative Anthropic actual). metadata.backfill is the explicit,
-          // queryable provenance flag on top of the tier/basis.
           const recFidelityTier = rec.backfill ? 'tier-2' : fidelityTier
-          /*
-           * cost_basis is OVERLOADED — it carries two different questions on one
-           * column — and the order below is load-bearing:
-           *
-           *   'telemetry-only' answers "is this row RECONCILABLE?" — no, because
-           *      the org is unknown/indicative, or the record was re-emitted by
-           *      /tokenscope:backfill. Every reconciliation query keys on it
-           *      (`cost_basis <> 'telemetry-only'`), so it MUST WIN: promoting such
-           *      a row just because the provider priced it would quietly walk
-           *      unreconcilable spend into the reconcilable lane, and would lose
-           *      the backfill provenance ADR-0005 slice 3 depends on.
-           *   'provider-reported' vs 'estimated' answers "WHICH RUNG priced it?" —
-           *      the provider's own figure, or our rate card. Both are reconcilable
-           *      (mig 0039 maps anything that is not 'telemetry-only' to
-           *      spend_class 'estimated'), so adding the literal changes no
-           *      existing reader; it only makes the rung visible per row.
-           *
-           * CONSEQUENCE, and mig 0091 depends on it: because 'telemetry-only' wins,
-           * cost_basis alone is NOT a reliable rung marker — a backfilled span the
-           * provider priced reads 'telemetry-only'. For tool='claude-code' the
-           * exact marker is `rate_card_id IS NULL`: a rate-card-priced row has
-           * ALWAYS pinned its card, so a NULL pin can only mean something other
-           * than the card priced it. Keep that invariant strict.
-           */
           const recCostBasis =
             rec.backfill || costBasis === 'telemetry-only'
               ? 'telemetry-only'
               : providerPriced
                 ? 'provider-reported'
                 : costBasis
-          // metadata keys MERGE (mig 0045): law_cost_usd (Claude's own per-event
-          // cost, duplicated per token-type row by the KQL mv-expand; v_cost_drift
-          // aggregates it MAX per span) coexists with the backfill flag.
           const metaObj: Record<string, unknown> = {}
           if (rec.backfill) metaObj.backfill = true
           if (rec.lawCostUsd !== undefined) metaObj.law_cost_usd = rec.lawCostUsd
-          // The displaced rate-card estimate (see rateCardRowUsd above). Stored as
-          // an exact 6-dp DECIMAL STRING, not a JSON number: mig 0091 reads it with
-          // ->>'…'::numeric, which accepts either, and a string cannot pick up the
-          // float re-rendering artefacts a JSON number round-trip can.
           if (rateCardRowUsd !== null) metaObj.rate_card_cost_usd = rateCardRowUsd
           const recMetadata = Object.keys(metaObj).length > 0 ? metaObj : null
 
-          // Activity (mig 0020, #475), independent of project. The folder default
-          // here, only in the vocabulary's spelling; a manual tag replaces it
-          // under the tag lock in the write transaction (applyManualActivity).
-          // NEW rows only (onConflictDoNothing); a tag's own UPDATE moves the rest.
           const activity = vocabulary ? matchActivityVocabulary(vocabulary, rec.activity) : null
 
-          // R1 #5: atomic idempotency. The old SELECT-then-INSERT was non-atomic —
-          // two concurrent joins (a scheduled tick + an inline assign-join, or a
-          // replayed trigger) on the same session both saw "not present" and both
-          // inserted, double-counting spend. ON CONFLICT DO NOTHING on the
-          // (COALESCE(emitted_instance_id, instance_id), COALESCE(claude_session_id,''),
-          // ts_event, token_type, model, COALESCE(source_run_id,'')) unique index
-          // (migrations 0011+0017+0035+0166)
-          // makes it race-safe. source_run_id (0035) prevents parallel-subagent
-          // same-ms collisions (Copilot fleet mode).
           pending.push({
             rec,
             spilled,
             values: {
               instanceId: session.instance_id,
-              // #494: the instance the record named, when booked to another.
               emittedInstanceId,
-              // Claude's per-conversation session.id (subagents share their parent's),
-              // so the session views can group spend per conversation rather than
-              // collapsing every conversation on a device into one instance row.
               claudeSessionId: rec.claudeSessionId ?? null,
               teammateId: session.teammate_id,
-              // NULL = unallocated (untagged / unknown-project / unauthorized
-              // spill / post-end lifecycle spill). Otherwise the membership-gated
-              // project. recProjectId/recCou are the PER-EVENT values (D2 spill).
               projectId: recProjectId,
+              projectBasis:
+                groupBasis === 'accepted'
+                  ? spilled
+                    ? null
+                    : rec.projectCodeHash
+                      ? 'repo-claim'
+                      : 'session-fallback'
+                  : groupBasis,
               regionId: session.region_id,
               orgUnitId: session.org_unit_id,
-              // Cost-owning unit follows the ATTRIBUTED project (B′): the project's
-              // COU, or NULL when unallocated / spilled. (region_id/org_unit_id
-              // remain the emitting teammate's — they describe who incurred it.)
               costOwningUnitId: recCou,
               tool: session.tool,
               model: rec.model,
               tokenType: rec.tokenType,
               tokens: BigInt(rec.tokens),
               costUsd,
-              // Copilot: native AI-credit operand (nano_aiu/1e9) for credit-lane
-              // reconciliation; null for Claude (token lane). Priced once per span.
               creditQty,
-              // Copilot: no rate_card row (priced by AI-credit constant, not token lines).
-              // Claude: the matched rate card row.
               rateCardId: card?.id ?? null,
               rateCardVersion: card?.version ?? null,
               fidelityTier: recFidelityTier,
@@ -2303,40 +1036,8 @@ export async function runReadJoiner(
               sourceRunId: rec.sourceRunId,
               isFrozen: true,
               activity,
-              // Per-event lane (mig 0045). NULL = unknown (legacy emission /
-              // attr absent) — never defaulted to 'main'.
               querySource: rec.querySource ?? null,
-              // Identity provenance (mig 0057): propagate the emitting instance's
-              // identity_state ('provisional' | 'confirmed') so downstream surfaces
-              // can exclude/label provisional usage. Money is gated by reconciled,
-              // not this — display + human-paging discipline only.
               identityState: session.identity_state,
-              /*
-               * ── Emitting identity + billing lane (mig 0119) ──────────────
-               * The lane is decided HERE, per RECORD, and never again. Per
-               * record and not per session on purpose: one claude_session_id
-               * can carry two addresses (a developer switching accounts
-               * mid-conversation), and collapsing that to a session-level
-               * verdict would misclassify one of the two halves.
-               *
-               * emitting_email arrives already canonicalised from the parser.
-               * emitting_org_id is the PER-RECORD organization.id — note it is
-               * deliberately NOT the value that picked the reconciliation lane
-               * above (that one is a single organization.id chosen for the
-               * whole grouped session). Storing the per-record value is what
-               * makes this column useful as the diagnostic §5 describes, and
-               * it never decides the lane.
-               *
-               * It reads `rec.emittingOrgId`, the BOUNDED field, not
-               * `rec.organizationId`, the raw lane operand (server/azure/
-               * reader.ts's two-fields-from-one-value split). This is the only
-               * write of the value, so the storage bound belongs here and
-               * nowhere upstream of the lane decision.
-               */
-              // canonicaliseEmail again, even though the Log Analytics parser
-              // already did: the column's contract is "canonicalised" and this
-              // is the write that has to honour it, whatever produced the
-              // record. Idempotent, so the double application costs nothing.
               emittingEmail: canonicaliseEmail(rec.emittingEmail) || null,
               emittingOrgId: rec.emittingOrgId ?? null,
               billingLane: classifyBillingLane(rec.emittingEmail, enterpriseAddresses),
@@ -2347,14 +1048,6 @@ export async function runReadJoiner(
 
         if (pending.length === 0) continue
 
-        /*
-         * Does this unit need the ledger reconciled before it is written?
-         *
-         * Only a PROVIDER-costed Claude span does: it is the one case with a
-         * span TOTAL to conserve. A rate-card span's rows each carry their own
-         * independent per-row estimate, and the Copilot lane has its own
-         * per-span carrier guard, so neither has anything to reconcile.
-         */
         const unitEntry = isCopilot ? undefined : claudeSpanPlans.get(claudeSpanKey(unit[0]!))
         const needsReconcile = unitEntry !== undefined && unitEntry.plan.rung === 'provider'
 
@@ -2364,21 +1057,11 @@ export async function runReadJoiner(
             const ins = await exec
               .insert(schemaImport.attributionRecord)
               .values(p.values)
-              // Dedup on the (named instance, COALESCE(claude_session_id,''), ts_event,
-              // token_type, model, source_run_id) unique index (migration 0166). No explicit target:
-              // it's an EXPRESSION index (the COALESCE), which a drizzle column-list
-              // target can't name; attribution_record has exactly one unique index, so
-              // a bare DO NOTHING dedups on it without risk of swallowing another.
               .onConflictDoNothing()
               .returning({ id: schemaImport.attributionRecord.id })
             if (ins.length > 0) {
               tally.rows += 1
               if (p.spilled) tally.spills += 1
-              // (C) — telemetry-only measurement, gated on NEWLY-WRITTEN rows
-              // exactly like the spill/unknown-project counters above: the
-              // watermark's 5-minute overlap re-reads the same rows every
-              // tick, and un-gated this would re-inflate the total on every
-              // pass instead of reporting what THIS tick actually wrote.
               if (p.values.costBasis === 'telemetry-only' && p.values.costUsd) {
                 const day = (p.values.tsEvent as Date).toISOString().slice(0, 10)
                 const key = `${p.values.regionId}\0${day}`
@@ -2392,23 +1075,16 @@ export async function runReadJoiner(
           return tally
         }
 
-        // A row with a conversation id needs the tag lock, so a transaction.
         const hasConversation = pending.some((p) => p.values.claudeSessionId)
         const writeUnit = (lockTags: boolean) =>
           db.transaction(async (tx) => {
             if (hasConversation) await applyManualActivity(tx, session.teammate_id, pending, lockTags)
-            // #497: only under the lock. Without it (the timeout path) a check
-            // proves nothing, and the unit writes as before #475.
             if (hasConversation && lockTags && checkProjectFallback) {
               await assertProjectFallbackCurrent(tx, session.teammate_id, pending, convProjectHashCache)
             }
             if (needsReconcile) {
               const booked = await readBookedSpan(tx, emittedInstanceId ?? session.instance_id, unit[0]!)
               const replanned = replanAgainstBooked(unitEntry!.plan, unitEntry!.rows, booked)
-              // Only the AMOUNT can change here. The rung (and therefore
-              // cost_basis, the card pin and metadata.rate_card_cost_usd) is
-              // decided by the provider figure alone, which reconciliation
-              // does not touch — so the rest of each row stands as resolved.
               for (const p of pending) {
                 const micros = replanned.costs.get(claudeRowKey(p.rec))
                 if (micros !== undefined) p.values.costUsd = microsToUsd(micros)
@@ -2417,35 +1093,11 @@ export async function runReadJoiner(
             return writePending(tx)
           })
 
-        // Counters are folded in only AFTER the write resolves. A transaction
-        // that throws rolls its rows back, so counting inside it would report
-        // spend that is not on the ledger — and `written` is what the run result
-        // and every recovery decision are read from.
         const tally =
           pending.length === 1 && !needsReconcile && !hasConversation
-            ? /*
-               * A single INSERT is already atomic. This fast path is reached by
-               * rows with no conversation id (nothing to tag-lock) — NOT by a
-               * one-row provider span, because needsReconcile is true for every
-               * provider-costed span regardless of how many rows this tick sees.
-               *
-               * DO NOT "optimise" that by skipping the transaction when a
-               * provider span has one pending row. It reads like free overhead
-               * and it is a double-count bug: the row count is what THIS TICK
-               * saw, not what the span has. If an earlier tick saw only {input}
-               * and booked the full span total on it, a later tick seeing only
-               * {output} would also have one pending row — and without the
-               * reconcile it would write the full total a SECOND time. The
-               * reconcile is what makes that later row allocate
-               * total - booked = 0.
-               */
+            ?
               await writePending(db)
             : await writeUnit(true).catch(async (err: unknown) => {
-                // 55P03 lock_not_available: TAG_LOCK_TIMEOUT expired on a tag lock.
-                // The transaction rolled back before writing anything.
-                // #497: this unit rolled back, but the units before it in this
-                // group committed. Report them now: the regroup that follows
-                // dedups them to zero new rows and would never report them.
                 if (err instanceof ProjectFallbackMoved) await flushGroupAudits()
                 if (pgErrorCode(err) !== '55P03') throw err
                 consola.warn('[read-joiner] session tag lock timed out; writing without it', {
@@ -2460,14 +1112,9 @@ export async function runReadJoiner(
 
       await flushGroupAudits()
 
-      // The group's audits and spill counters, gated on rows THIS share wrote.
-      // Once per group: called after its units, or when one rolls back (#497).
       async function flushGroupAudits(): Promise<void> {
         if (auditsFlushed) return
         auditsFlushed = true
-        // ING-8: unknown-project / unauthorized-spill counters + audits, gated on
-        // newly-written rows exactly like the ended-spill path below — overlap
-        // re-reads that dedup to zero must not re-fire the append-only audits.
         if (groupNewRows > 0 && unknownProject) {
           await auditFailSoft(db, {
             eventType: 'attribution-unknown-project',
@@ -2499,11 +1146,6 @@ export async function runReadJoiner(
           })
         }
 
-        // Project-lifecycle spill (D2/D2a) — one summary audit + the re-tag inbox
-        // signal (Step 8) per group that spilled NEW rows this tick. Gating on
-        // newly-written rows (not all spilled events re-read in the overlap window)
-        // keeps the counter honest and the append-only audit from re-emitting every
-        // tick. `projectId` is the (now-ended) project the spend used to bill to.
         if (groupEndedSpillNew > 0 && projectId) {
           spilledEnded += groupEndedSpillNew
           await auditFailSoft(db, {
@@ -2523,22 +1165,12 @@ export async function runReadJoiner(
         }
       }
     }
-    // Only an attempt that finished counts: lanes run concurrently, so a
-    // rolled-back attempt's tallies are dropped here rather than subtracted
-    // from the run's totals afterwards (#497).
     for (const k of Object.keys(attemptRungs) as (keyof CostingRungCounts)[]) costingRungs[k] += attemptRungs[k]
     skippedNoCard += attemptSkipped
   }
 
-  // Behavioural usage-signal landing (mig 0065). Teammate-grain: NO project
-  // gating, rate card, or lifecycle resolution — resolve instance→teammate (already
-  // on SessionRow) and dedup-insert one row per (span, signal). Dedup key
-  // (instance, COALESCE(source_run_id,''), signal_name) makes the watermark's
-  // overlapping re-reads idempotent via onConflictDoNothing.
   const landSignals = async (session: SessionRow): Promise<void> => {
     if (typeof reader.getSignalUsage !== 'function') return
-    // Third lane folding into the SAME `parseCounters` accumulator (the "three
-    // local counter objects merged into one" this story requires).
     const signals = await reader.getSignalUsage(
       session.instance_id,
       signalWatermarks.get(session.instance_id),
@@ -2554,7 +1186,7 @@ export async function runReadJoiner(
           teammateId: session.teammate_id,
           tool: session.tool,
           signalName: sig.signalName,
-          value: String(sig.value), // numeric column — pass as string
+          value: String(sig.value),
           tsEvent: new Date(sig.tsEvent),
           sourceRunId: sig.sourceRunId ?? null,
         })
@@ -2564,32 +1196,6 @@ export async function runReadJoiner(
     }
   }
 
-  /*
-   * ── Lanes (docs/design/scaling-to-1000-users.md, Phase 1 item 2) ──────────
-   * Devices are grouped by teammate, because span keys (claudeSpanKey) omit the
-   * device: two devices of one teammate must never be written concurrently.
-   * JOINER_CONCURRENCY lanes each take the next whole group from a shared queue
-   * and run its devices one after another, with the per-device body unchanged.
-   * A group's place in the queue is its first device's place in the selection,
-   * except that every JOINER_PROVISIONAL_EVERY-th group taken is the next
-   * provisional group while any remain (a group is provisional when its first
-   * device is: selection puts confirmed devices first, so its others are too).
-   * Without that, the deadline would stop every tick inside the confirmed
-   * devices once there are more than a tick can start, and provisional devices
-   * would never be attempted at all.
-   *
-   * Interleaving: JS runs one lane at a time between awaits, so shared state is
-   * safe only while no read-modify-write spans an await. Every counter
-   * (`x += n`), parseCounters (merged synchronously by the reader),
-   * costingRungs and skippedNoCard (tallied per attempt in attributeUsage and
-   * added once, synchronously, when the attempt finishes; an attempt that
-   * throws adds nothing) and telemetryOnlyMicros (get then set) is updated
-   * synchronously after its await has resolved. rateCardCache can be
-   * resolved twice for one key by two lanes; both store the same card.
-   * enterpriseAddressSets is keyed by teammate, which only one lane holds.
-   * The group queue, `attempted`, `deadlineHit` and `heapPeak` below are only
-   * touched synchronously.
-   */
   const teammateGroups = new Map<string, SessionRow[]>()
   for (const session of sessions) {
     const group = teammateGroups.get(session.teammate_id)
@@ -2603,9 +1209,6 @@ export async function runReadJoiner(
   const lane = async (): Promise<void> => {
     for (let group = takeGroup(); group !== undefined; group = takeGroup()) {
       for (const session of group) {
-        // Checked before EVERY device, not only each group: one teammate can
-        // own many devices. A device not started is read from its watermark on
-        // a later tick (see JoinResult.deadlineHit).
         if (clock() - startedAtMs >= JOINER_DEADLINE_MS) {
           deadlineHit = true
           return
@@ -2614,17 +1217,11 @@ export async function runReadJoiner(
         try {
           await processSession(session)
         } catch (err) {
-          // ING-6: isolate the bad session so it cannot starve the remaining
-          // instances this tick (the documented silent-attribution-stop class);
-          // it is retried on the next tick. Surfaced via JoinResult.errors. A
-          // query that hit its timeout or abort lands here like any other fault.
           errors += 1
           console.warn(
             `[azure-monitor-read] instance ${session.instance_id} failed; continuing with remaining sessions: ${describeError(err)}`,
           )
         }
-        // Signal lane in its OWN try/catch — a signal-path fault must never affect the
-        // token attribution above (billing-sacred) nor the JoinResult.errors count.
         try {
           await landSignals(session)
         } catch (err) {
@@ -2644,7 +1241,6 @@ export async function runReadJoiner(
     )
   }
 
-  // Read before the stamp below, so it describes the selection as this run found it.
   let oldestReadAgeS: number | null = null
   let devicesNeverRead = 0
   for (const session of sessions) {
@@ -2656,13 +1252,6 @@ export async function runReadJoiner(
     if (Number.isFinite(age)) oldestReadAgeS = oldestReadAgeS === null ? age : Math.max(oldestReadAgeS, age)
   }
 
-  // Rotation stamp: one statement over every device attempted (success or
-  // failure), including when the deadline stopped the run. Fenced: it only
-  // orders FUTURE selections and must never fail the attribution this run
-  // already wrote. Not free, though: a failed stamp leaves these devices at the
-  // front of the next selection, so the rotation does not advance, and while it
-  // keeps failing the devices behind them on a fleet larger than one tick's
-  // capacity are not read at all. Hence rotationStampFailed in the result.
   let rotationStampFailed = false
   if (opts.stampReadAt && attempted.length > 0) {
     try {
@@ -2680,15 +1269,6 @@ export async function runReadJoiner(
     }
   }
 
-  /*
-   * THE ALERT (docs/design/provider-cost-precedence.md §"When the provider gives
-   * us nothing"). Rung 2 firing is the unexpected case — the rate card is not a
-   * costing mechanism, so if it priced a real span something is wrong upstream
-   * (a client version that stopped reporting cost, a renamed attribute, an
-   * ingestion change) and the correct response is to tell somebody rather than
-   * compute a better guess quietly. The count also rides worker_run.result so it
-   * is queryable after the fact, not only a log line nobody reads.
-   */
   if (costingRungs.rateCard > 0) {
     consola.warn(
       `[azure-monitor-read] ${costingRungs.rateCard} span(s) had NO usable provider cost and fell back to the rate card ` +
@@ -2696,11 +1276,6 @@ export async function runReadJoiner(
         'The rate card is a fallback, not a costing mechanism — check that the client is still emitting cost_usd.',
     )
   }
-  // The single-carrier fallback keeps the span's TOTAL exact but collapses its
-  // per-token-type breakdown onto one row. Its most likely cause is a NEW
-  // billable token type the rate card has no line for (a reasoning token,
-  // another cache tier) — worth saying out loud so somebody adds the line,
-  // rather than leaving it to be noticed as a lopsided chart.
   if (costingRungs.carrier > 0) {
     consola.warn(
       `[azure-monitor-read] ${costingRungs.carrier} provider-costed span(s) could not be sliced by the rate card ` +
@@ -2708,10 +1283,6 @@ export async function runReadJoiner(
     )
   }
 
-  // The joiner is what MOVES a conversation's unallocated total, so it is where
-  // a dismissal can go stale: an item waved through at $0.01 that has since
-  // emitted real spend must come back for a fresh decision rather than stay
-  // silently dismissed. One bounded statement over the (few) dismissed rows.
   let staleDismissals = { sessions: 0, unaccounted: 0, missingSnapshots: 0 }
   try {
     staleDismissals = await sweepStaleDismissals(db)
@@ -2726,10 +1297,6 @@ export async function runReadJoiner(
       )
     }
   } catch (e) {
-    // Housekeeping, not the tick's job: the attribution rows above are already
-    // written and correct. A failed sweep retries next tick; failing the whole
-    // run here would be the "cron gives up on healthy work" pattern this repo
-    // has already been bitten by once (#199).
     consola.error('[azure-monitor-read] stale-dismissal sweep failed; attribution is unaffected', e)
   }
 
@@ -2738,8 +1305,6 @@ export async function runReadJoiner(
     attributionRowsWritten: written,
     usageRowsFetched,
     newEventsSeen,
-    // Echoed from the caller's ingest-side probe (JoinOptions.sourceCoverage);
-    // null when no probe ran (recovery / tests). runReadJoiner never probes.
     sourceCoverage: opts.sourceCoverage ?? null,
     staleDismissalsReturned: staleDismissals.sessions,
     spansSkippedNoRateCard: skippedNoCard,
@@ -2753,24 +1318,10 @@ export async function runReadJoiner(
     deepRescan: opts.deepRescan ?? false,
     signalRowsWritten,
     signalErrors,
-    // Echo the caller's selection cap hit into worker_run.result. Defaults to
-    // null: a caller that supplied its own sessionIds ran no selection and must
-    // never report someone else's cap hit.
     selectionCapHit: opts.selectionCapHit ?? null,
-    // Evidence of what ran (see JoinResult): a dropped signed body silently
-    // downgrades a recovery to a default tick, and only these fields tell them apart.
-    // Read back from the READER, not recomputed from the request: a reader that
-    // ignores the option (the local collector) reports undefined -> null rather
-    // than a window it never applied.
     lookbackDaysApplied: reader.appliedLookbackDays ?? null,
     scoped: opts.scoped ?? false,
-    // S10: the ingest-boundary reject counter (see JoinResult.parseCounters) —
-    // always present, even on a run that rejected nothing, matching this
-    // file's "never omit the object" convention for costingRungs above.
     parseCounters,
-    // S10 (C): telemetry-only spend written this tick, per (region, day).
-    // Deterministic order (region, then day) so a diff between two ticks is
-    // legible and tests can assert without a sort step of their own.
     telemetryOnlySpend: [...telemetryOnlyMicros.entries()]
       .map(([key, micros]) => {
         const [regionId, day] = key.split('\0') as [string, string]
@@ -2797,40 +1348,6 @@ export async function runReadJoiner(
   }
 }
 
-/*
- * Scope-aware + temporal rate-card selection (COST-4/COST-6, mig 0050).
- * Precedence ladder per the contract in 0050_rate_card_scope.sql:
- * (cou match) > (region match) > (global); within each tier only cards whose
- * `effective` range contains the EVENT timestamp and retired_at IS NULL,
- * tie-broken by highest version. Consistent with the estimates path
- * (server/usage/insights.ts fetchRateLines: `effective @> now()`), which this
- * previously diverged from — a card whose period had ENDED kept pricing new
- * events if it carried the highest version.
- *
- * regionId is the teammate's region from the attestation row. NULL (defensive
- * — the column is NOT NULL) degrades to global-tier cards only.
- *
- * CONTRACT (R1 F7, explicit): the pricing region is the ENROLMENT region —
- * the attestation row's region at provision time, not the teammate's current
- * row. A teammate who changes region keeps pricing against the old region's
- * cards until re-enrolment (instances carry a 90d TTL, so the staleness
- * window is bounded). Move-day repricing would make historic costing depend
- * on a MUTABLE column — the worse trade. Revisit with the recost design
- * (docs/design/recost-propagation.md).
- *
- * TODO(cou tier): cou_id selection is NOT implemented yet — `cou_id IS NULL`
- * below excludes CoU-scoped cards entirely, so a future cou-scoped card can
- * never leak into the wrong scope via version ordering. Landing the tier needs
- * (a) a write path that creates cou-scoped cards and (b) a decision on lineage
- * semantics (does a card scoped at an ancestor org_unit cover descendant
- * CoUs?) — which requires an ltree ancestor walk we must NOT bolt on per-event
- * here. When it lands, add the cou predicate + `(cou_id IS NOT NULL) DESC`
- * tier to the ORDER BY and key the joiner cache by cou as well.
- *
- * INVARIANT: with only the seeded card (mig 0004 — global, region_id NULL,
- * effective [2026-01-01, 2099-01-01)) every existing event resolves to it
- * exactly as before the 0050 change.
- */
 async function resolveRateCard(
   db: PostgresJsDatabase<typeof schema>,
   tool: string,

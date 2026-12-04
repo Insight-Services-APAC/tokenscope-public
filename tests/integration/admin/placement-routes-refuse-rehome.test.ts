@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * The two admin placement doors, after the history re-home left the product.
- *
- * Reports group usage by where people sit now (docs/design/current-org-lens/
- * 00-design.md), so rewriting a person's recorded placement corrects nothing.
- * The doors still place people. A request that still sends `rehome` is refused
- * with a 400 rather than silently ignored, so a stale client fails loudly; and
- * a placement never edits the recorded placement on usage rows.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { existsSync, readdirSync } from 'node:fs'
 import { REHOME_REMOVED_DETAIL } from '../../../server/db/place-teammate'
@@ -26,13 +17,6 @@ let buOtherRegion = ''
 let subjectId = ''
 let projectId = ''
 let instanceId = ''
-/*
- * REAL v4 UUIDs, version nibble and all. The routes validate the path id with
- * `z.string().uuid()`, and zod enforces the version and variant bits — a
- * convenient `00000000-…-0001` fixture id is refused as malformed, so every
- * test 400s on the id before reaching the behaviour it was written for. The two
- * that "passed" were the ones expecting a 400 anyway.
- */
 const ADMIN_ID = '9a1e0000-0000-4000-8000-0000000000a1'
 const SUBJECT_ID = '9a1e0000-0000-4000-8000-0000000000a2'
 
@@ -79,7 +63,6 @@ const RECENT = iso(new Date(Date.now() - 3 * 86_400_000))
 
 beforeAll(async () => {
   t = await startTestDb()
-  // The handlers open their own connection via withRequestRls.
   process.env.DATABASE_URL = t.url
   ;[{ id: regionA }] = await t.client<{ id: string }[]>`
     INSERT INTO region (code, display_name) VALUES ('pa', 'PA') RETURNING id::text AS id`
@@ -124,13 +107,9 @@ async function seed(unitId: string, ts: string, usd: string, session: string) {
 
 beforeEach(async () => {
   await t.client`DELETE FROM attribution_record`
-  // `audit_event` is append-only (a trigger denies UPDATE/DELETE), which is the
-  // point of it — so the assertion below reads the LATEST row rather than
-  // assuming an empty table.
   await t.client`UPDATE teammate SET org_unit_id = ${buFrom}::uuid WHERE id = ${SUBJECT_ID}::uuid`
 })
 
-/** The latest audit row for the subject — `audit_event` is append-only. */
 async function latestAudit() {
   const [row] = await t.client<{ payload: Record<string, unknown> }[]>`
     SELECT payload FROM audit_event WHERE subject_id = ${SUBJECT_ID}::uuid ORDER BY ts_recorded DESC LIMIT 1`
@@ -218,7 +197,6 @@ describe('bulk-place', () => {
   })
 
   it('a large batch is no longer capped below the placement maximum', async () => {
-    // 51 unknown ids: every one is refused per id, so the request was ACCEPTED.
     const ids = Array.from({ length: 51 }, (_, i) => `9a1e0000-0000-4000-8000-${String(i).padStart(12, '0')}`)
     const res = (await bulk({ teammate_ids: ids, org_unit_id: buTo })) as { failed: number }
     expect(res.failed).toBe(51)
@@ -228,7 +206,7 @@ describe('bulk-place', () => {
 describe('placement-span', () => {
   it('the route is gone', () => {
     const dir = 'server/api/v1/admin/users/[id]'
-    expect(existsSync(dir)).toBe(true) // the path below is not vacuously absent
+    expect(existsSync(dir)).toBe(true)
     expect(readdirSync(dir).filter((f) => f.startsWith('placement-span'))).toEqual([])
   })
 })

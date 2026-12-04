@@ -1,31 +1,4 @@
 // @vitest-environment node
-/*
- * #142 per-surface chargeback split — the Enterprise analytics poller writes ONE
- * actual_spend lane per `product` surface (mapProductToTool), converges stale
- * pre-split rows, guards against mass identity failure, audits consequential
- * adjustments, and threads the surface lane through the owed-bill (placement)
- * queue. Real Postgres (per-suite DB, full migrations incl. 0084); the
- * Enterprise client is stubbed per test in the poller.test.ts fixture style.
- *
- * Money invariants under test:
- *   - CONSERVATION: Σ split lane rows == Σ API fixture (nothing vanishes,
- *     nothing doubles);
- *   - unknown products land in the labelled claude-other lane and are REPORTED,
- *     never dropped;
- *   - the stale-row prune converges old collapsed rows but NEVER touches other
- *     sources, non-Claude tools, days outside the window — and is SKIPPED
- *     wholesale when identity resolution looks broken: the guard is a RATIO
- *     (prune only while skipped/total <= 0.5), so partial breakage skips the
- *     prune while a healthy few-skips run (and a genuinely quiet zero-row
- *     window) still converges;
- *   - runAnalyticsPollReconciledOrgs honours { onlyExternalOrgId } — one org
- *     polled, unknown id → clean no-op (#142 org scoping);
- *   - non-Code lanes never leak into the §A needs-tagging view — via mig 0084 at
- *     the time this file's fixtures were written, via mig 0101's
- *     INGEST_ONLY_USAGE_TOOLS today (v_teammate_usage_daily itself is restored
- *     to the complete usage truth; see the "migration 0101 (A1)" describe block
- *     below).
- */
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
@@ -43,8 +16,6 @@ const PRIYA = 'priya.split@example.com'
 const MEERA = 'meera.split@example.com'
 const ROHAN = 'rohan.split@example.com'
 
-/* ---------- Enterprise API fixture builders (poller.test.ts shapes) ---------- */
-
 const actor = (email: string) => ({ type: 'user_actor', email, deleted: false })
 
 const usageRow = (email: string, product: string | null, inTokens: number, outTokens: number) => ({
@@ -56,7 +27,6 @@ const usageRow = (email: string, product: string | null, inTokens: number, outTo
   total_tokens: inTokens + outTokens,
 })
 
-// `amount` is a fractional-CENTS decimal string ('25' -> $0.25).
 const costRow = (email: string, product: string | null, cents: string, costType = 'tokens') => ({
   actor: actor(email),
   currency: 'USD',
@@ -65,7 +35,6 @@ const costRow = (email: string, product: string | null, cents: string, costType 
   product,
 })
 
-/** A stubbed Enterprise client serving fixed per-day usage/cost fixtures. */
 function fakeEnterpriseClient(
   byDay: Record<string, { usage?: unknown[]; cost?: unknown[] }>,
 ): AnthropicEnterpriseClient {
@@ -80,13 +49,6 @@ function fakeEnterpriseClient(
       }
     },
     getUserCostReport: async ({ startingAt, groupBy }: { startingAt: string; groupBy?: string[] }) => {
-      /*
-       * Record what the PRODUCTION caller asked for. The client-level test that
-       * covers cost_type passes the arrays in by hand, so deleting cost_type
-       * from analytics-poller.ts would leave it green -- a test that cannot
-       * fail for the regression it is named after. This stub captures the real
-       * request so the assertion below is about the caller, not the fixture.
-       */
       costGroupBySeen.push(groupBy ?? [])
       return {
         has_more: false,
@@ -97,13 +59,9 @@ function fakeEnterpriseClient(
   } as unknown as AnthropicEnterpriseClient
 }
 
-/** group_by[] as the poller actually sent it, per call, per report. */
 const costGroupBySeen: string[][] = []
 const usageGroupBySeen: string[][] = []
 
-/* ------------------------------ DB helpers ------------------------------ */
-
-/** Seed a pre-existing actual_spend row with a pulled_at safely BEFORE any run. */
 async function seedSpend(
   teammateId: string,
   day: string,
@@ -175,9 +133,9 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
           usageRow(PRIYA, 'cowork', 10, 5),
         ],
         cost: [
-          costRow(PRIYA, 'claude_code', '25'), // $0.25
-          costRow(PRIYA, 'chat', '10'), // $0.10
-          costRow(PRIYA, 'cowork', '7.5'), // $0.075
+          costRow(PRIYA, 'claude_code', '25'),
+          costRow(PRIYA, 'chat', '10'),
+          costRow(PRIYA, 'cowork', '7.5'),
         ],
       },
     })
@@ -189,8 +147,8 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     })
 
     expect(result.daysPulled).toBe(1)
-    expect(result.recordsTotal).toBe(6) // 3 usage + 3 cost rows considered
-    expect(result.recordsUpserted).toBe(3) // one row per surface lane
+    expect(result.recordsTotal).toBe(6)
+    expect(result.recordsUpserted).toBe(3)
     expect(result.recordsSkippedUnknownUser).toBe(0)
     expect(result.rowsByTool).toEqual({ 'claude-code': 1, 'claude-ai': 1, 'claude-cowork': 1 })
     expect(result.unknownProducts).toEqual({})
@@ -206,7 +164,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     expect(byTool['claude-cowork']).toMatchObject({ input_tokens: 10, output_tokens: 5 })
     expect(byTool['claude-cowork']!.cost_usd).toBeCloseTo(0.075, 6)
 
-    // CONSERVATION: Σ split rows == Σ fixture — nothing vanished, nothing doubled.
     expect(rows.reduce((a, r) => a + r.cost_usd, 0)).toBeCloseTo(0.25 + 0.1 + 0.075, 6)
     expect(rows.reduce((a, r) => a + r.input_tokens, 0)).toBe(5110)
     expect(rows.reduce((a, r) => a + r.output_tokens, 0)).toBe(3055)
@@ -218,7 +175,7 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     const client = fakeEnterpriseClient({
       [DAY]: {
         usage: [usageRow(PRIYA, 'weird_new_surface', 70, 30)],
-        cost: [costRow(PRIYA, 'weird_new_surface', '5')], // $0.05
+        cost: [costRow(PRIYA, 'weird_new_surface', '5')],
       },
     })
 
@@ -230,13 +187,12 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
 
     expect(result.recordsUpserted).toBe(1)
     expect(result.rowsByTool).toEqual({ 'claude-other': 1 })
-    // Both the usage and the cost row carried the unmapped value.
     expect(result.unknownProducts).toEqual({ weird_new_surface: 2 })
 
     const rows = await spendRows(SOURCE)
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ tool: 'claude-other', input_tokens: 70, output_tokens: 30 })
-    expect(rows[0]!.cost_usd).toBeCloseTo(0.05, 6) // the money is IN the labelled lane, not dropped
+    expect(rows[0]!.cost_usd).toBeCloseTo(0.05, 6)
   })
 
   it('STALE-ROW CONVERGENCE: old collapsed rows converge to split lanes with NO double count; other sources/tools/days untouched', async () => {
@@ -244,21 +200,13 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     const SOURCE = 'anthropic-analytics-api:org-conv'
     const OTHER_SOURCE = 'anthropic-analytics-api:org-elsewhere'
 
-    // Pre-split state (all pulled an hour ago):
-    // - priya: collapsed claude-code row carrying code+chat combined ($0.35)
     await seedSpend(priyaId, DAY, 'claude-code', 0.35, SOURCE)
-    // - meera: collapsed claude-code row, but her spend was ALL chat ($0.10)
     await seedSpend(meeraId, DAY, 'claude-code', 0.1, SOURCE)
-    // - rohan: a row the API no longer returns at all (revised away)
     await seedSpend(rohanId, DAY, 'claude-code', 0.99, SOURCE)
-    // - NOT prunable: a copilot row in the same source+window (outside the Claude family)
     await seedSpend(priyaId, DAY, 'copilot-cli', 4.0, SOURCE)
-    // - NOT prunable: a claude-code row from a DIFFERENT source, same day
     await seedSpend(priyaId, DAY, 'claude-code', 1.11, OTHER_SOURCE)
-    // - NOT prunable: a claude-code row in the same source OUTSIDE the window
     await seedSpend(priyaId, '2026-07-02', 'claude-code', 2.22, SOURCE)
 
-    // The API truth is now SPLIT: priya = code $0.25 + chat $0.10; meera = chat only.
     const client = fakeEnterpriseClient({
       [DAY]: {
         usage: [
@@ -276,8 +224,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
       externalOrgId: 'org-conv',
     })
 
-    // Pruned: meera's collapsed claude-code row + rohan's revised-away row.
-    // (priya's collapsed row was REPLACED in place by the re-asserted claude-code lane.)
     expect(result.staleRowsDeleted).toBe(2)
 
     const rows = await spendRows(SOURCE)
@@ -286,24 +232,21 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
       ['meera:claude-ai', 'priya:claude-ai', 'priya:claude-code', 'priya:copilot-cli'],
     )
     const priyaCode = dayRows.find((r) => r.teammate_id === priyaId && r.tool === 'claude-code')!
-    expect(priyaCode.cost_usd).toBeCloseTo(0.25, 6) // code-only now — the collapsed $0.35 is GONE
+    expect(priyaCode.cost_usd).toBeCloseTo(0.25, 6)
     const priyaChat = dayRows.find((r) => r.teammate_id === priyaId && r.tool === 'claude-ai')!
     expect(priyaChat.cost_usd).toBeCloseTo(0.1, 6)
     const meeraChat = dayRows.find((r) => r.teammate_id === meeraId && r.tool === 'claude-ai')!
     expect(meeraChat.cost_usd).toBeCloseTo(0.1, 6)
 
-    // NO DOUBLE COUNT: Σ claude-family lanes for this source+day == API truth ($0.45).
     const claudeFamilyTotal = dayRows.filter((r) => r.tool !== 'copilot-cli').reduce((a, r) => a + r.cost_usd, 0)
     expect(claudeFamilyTotal).toBeCloseTo(0.45, 6)
 
-    // Untouched bystanders: the copilot row, the other source's row, the out-of-window row.
     expect(dayRows.find((r) => r.tool === 'copilot-cli')!.cost_usd).toBeCloseTo(4.0, 6)
     const otherSource = await spendRows(OTHER_SOURCE)
     expect(otherSource).toHaveLength(1)
     expect(otherSource[0]!.cost_usd).toBeCloseTo(1.11, 6)
     expect(rows.find((r) => r.date === '2026-07-02')!.cost_usd).toBeCloseTo(2.22, 6)
 
-    // The prune left an audit trail.
     const events = await surfaceAuditEvents(SOURCE)
     expect(events).toHaveLength(1)
     expect(events[0]!.actor_system).toBe('worker:analytics-poll')
@@ -313,7 +256,7 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
   it('MASS-IDENTITY-FAILURE guard: API rows but ZERO binds (ratio 1.0 > 0.5) → NO prune, pre-seeded rows survive', async () => {
     const DAY = '2026-07-04'
     const SOURCE = 'anthropic-analytics-api:org-massfail'
-    await seedSpend(priyaId, DAY, 'claude-code', 2.0, SOURCE) // would be pruned if the guard failed
+    await seedSpend(priyaId, DAY, 'claude-code', 2.0, SOURCE)
 
     const client = fakeEnterpriseClient({
       [DAY]: {
@@ -328,23 +271,20 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     })
 
     expect(result.recordsTotal).toBe(2)
-    expect(result.recordsUpserted).toBe(0) // identity resolution bound NOTHING
-    expect(result.recordsSkippedUnknownUser).toBe(2) // ratio 2/2 = 1.0 > PRUNE_MAX_SKIP_RATIO
-    expect(result.staleRowsDeleted).toBe(0) // the guard: our defect must not erase the window
+    expect(result.recordsUpserted).toBe(0)
+    expect(result.recordsSkippedUnknownUser).toBe(2)
+    expect(result.staleRowsDeleted).toBe(0)
 
     const rows = await spendRows(SOURCE)
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.cost_usd).toBeCloseTo(2.0, 6) // the pre-existing bill row SURVIVED
+    expect(rows[0]!.cost_usd).toBeCloseTo(2.0, 6)
   })
 
   it('RATIO guard, PARTIAL breakage: 2 of 3 rows fail to bind (0.67 > 0.5) → prune SKIPPED, stale row survives', async () => {
     const DAY = '2026-07-09'
     const SOURCE = 'anthropic-analytics-api:org-partialfail'
-    // A stale collapsed row the run does NOT re-assert — pruned iff the prune fires.
     await seedSpend(meeraId, DAY, 'claude-code', 1.5, SOURCE)
 
-    // 3 usage rows (no cost rows keeps the arithmetic legible): priya binds,
-    // two ghosts don't → skipped/total = 2/3 ≈ 0.67 > 0.5.
     const client = fakeEnterpriseClient({
       [DAY]: {
         usage: [
@@ -361,12 +301,12 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     })
 
     expect(result.recordsTotal).toBe(3)
-    expect(result.recordsUpserted).toBe(1) // priya's chat lane DID land
+    expect(result.recordsUpserted).toBe(1)
     expect(result.recordsSkippedUnknownUser).toBe(2)
-    expect(result.staleRowsDeleted).toBe(0) // ratio guard: majority-broken identity → no prune
+    expect(result.staleRowsDeleted).toBe(0)
 
     const rows = await spendRows(SOURCE)
-    expect(rows).toHaveLength(2) // priya's fresh lane + meera's SURVIVING stale row
+    expect(rows).toHaveLength(2)
     const meeraStale = rows.find((r) => r.teammate_id === meeraId)
     expect(meeraStale).toMatchObject({ tool: 'claude-code' })
     expect(meeraStale!.cost_usd).toBeCloseTo(1.5, 6)
@@ -375,11 +315,8 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
   it('RATIO guard, HEALTHY skips: 1 of 4 rows fails to bind (0.25 <= 0.5) → prune RUNS, stale row pruned', async () => {
     const DAY = '2026-07-10'
     const SOURCE = 'anthropic-analytics-api:org-healthyskip'
-    // A stale lane the pull no longer returns — the prune must converge it away.
     await seedSpend(priyaId, DAY, 'claude-cowork', 0.5, SOURCE)
 
-    // 4 usage rows: three bind, one ghost → skipped/total = 1/4 = 0.25 — the
-    // normal "api_actors / not-yet-provisioned users" background rate.
     const client = fakeEnterpriseClient({
       [DAY]: {
         usage: [
@@ -398,8 +335,8 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
 
     expect(result.recordsTotal).toBe(4)
     expect(result.recordsUpserted).toBe(3)
-    expect(result.recordsSkippedUnknownUser).toBe(1) // ratio 0.25 <= PRUNE_MAX_SKIP_RATIO
-    expect(result.staleRowsDeleted).toBe(1) // the un-re-asserted cowork lane is GONE
+    expect(result.recordsSkippedUnknownUser).toBe(1)
+    expect(result.staleRowsDeleted).toBe(1)
 
     const rows = await spendRows(SOURCE)
     expect(rows).toHaveLength(3)
@@ -425,7 +362,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     const DAY = '2026-07-06'
     const SOURCE = 'anthropic-analytics-api:org-audit'
 
-    // Run 1 — routine: known products only, nothing stale.
     await runEnterpriseAnalyticsPoll(
       t.db,
       fakeEnterpriseClient({ [DAY]: { usage: [usageRow(PRIYA, 'chat', 100, 50)], cost: [costRow(PRIYA, 'chat', '10')] } }),
@@ -433,8 +369,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     )
     expect(await surfaceAuditEvents(SOURCE)).toHaveLength(0)
 
-    // Run 2 — same window, now with an unmapped product (re-asserts chat so no prune;
-    // the audit event is purely unknown-product-triggered).
     const result = await runEnterpriseAnalyticsPoll(
       t.db,
       fakeEnterpriseClient({
@@ -466,7 +400,7 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     const client = fakeEnterpriseClient({
       [DAY]: {
         usage: [usageRow(NEWBIE, 'chat', 300, 150)],
-        cost: [costRow(NEWBIE, 'chat', '20')], // $0.20
+        cost: [costRow(NEWBIE, 'chat', '20')],
       },
     })
     const result = await runEnterpriseAnalyticsPoll(t.db, client, {
@@ -477,8 +411,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
     expect(result.recordsUpserted).toBe(0)
     expect(result.recordsSkippedUnknownUser).toBe(2)
 
-    // ONE aggregated owed row per (email, day, tool) — usage tokens + cost combined,
-    // with the SURFACE lane (not claude-code) so placement replay preserves it.
     const owed = await t.client<
       { provider: string; actual_source: string; tool: string; date: string; cost_usd: string; input_tokens: string; output_tokens: string }[]
     >`
@@ -498,13 +430,6 @@ describe('runEnterpriseAnalyticsPoll — per-surface split (#142)', () => {
   })
 })
 
-/*
- * { onlyExternalOrgId } scoping (#142): the operator companion to a window
- * override — a historical re-pull walks ONE org, not every reconciled org
- * against the shared 60-RPM cap. Uses a real HTTP stub (the poller.test.ts
- * pattern) because runAnalyticsPollReconciledOrgs constructs its own Enterprise
- * client from NUXT_ANTHROPIC_API_ENDPOINT + the per-org credential env var.
- */
 describe('runAnalyticsPollReconciledOrgs — { onlyExternalOrgId } scoping (#142)', () => {
   const DAY = '2026-07-11'
   const ORG1 = 'org-scope1'
@@ -514,8 +439,6 @@ describe('runAnalyticsPollReconciledOrgs — { onlyExternalOrgId } scoping (#142
   let stub: Server
 
   beforeAll(async () => {
-    // Enterprise Analytics stub: every org/day serves one resolvable priya
-    // usage row + one token-cost row (25 fractional cents = $0.25).
     stub = createServer((req, res) => {
       if (req.url?.startsWith('/v1/organizations/analytics/user_usage_report')) {
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -534,9 +457,6 @@ describe('runAnalyticsPollReconciledOrgs — { onlyExternalOrgId } scoping (#142
     process.env.NUXT_ANTHROPIC_API_ENDPOINT = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`
     process.env.NUXT_ANTHROPIC_KEY_ANTHROPIC_SCOPE1 = 'k-scope1'
     process.env.NUXT_ANTHROPIC_KEY_ANTHROPIC_SCOPE2 = 'k-scope2'
-    // TWO reconciled enterprise orgs, both fully pollable (key + endpoint) — so
-    // "only org1 was polled" is attributable to the SCOPE, not a missing key.
-    // (external_org_id is CHECK-constrained lowercase, mig 0064; api_kind mig 0063.)
     await t.client.unsafe(`
       INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, billing, api_kind, credential_secret_name) VALUES
         ('anthropic', '${ORG1}', 'Org Scope 1', 'reconciled', 'tracked', 'enterprise-analytics', 'anthropic-scope1'),
@@ -559,14 +479,13 @@ describe('runAnalyticsPollReconciledOrgs — { onlyExternalOrgId } scoping (#142
       { startingAt: DAY, endingAt: DAY },
       { onlyExternalOrgId: ORG1 },
     )
-    expect(res.orgsConsidered).toBe(1) // the SQL filter, not a post-hoc skip
+    expect(res.orgsConsidered).toBe(1)
     expect(res.orgsPolled).toBe(1)
     expect(res.orgsSkippedNoCredential).toBe(0)
     expect(res.perOrg).toHaveLength(1)
     expect(res.perOrg[0]).toMatchObject({ externalOrgId: ORG1, polled: true })
     expect(res.perOrg[0]!.result?.recordsUpserted).toBe(1)
 
-    // Only org1's source rows were written; org2 was never touched.
     const rows1 = await spendRows(SOURCE1)
     expect(rows1).toHaveLength(1)
     expect(rows1[0]).toMatchObject({ teammate_id: priyaId, date: DAY, tool: 'claude-code' })
@@ -582,29 +501,13 @@ describe('runAnalyticsPollReconciledOrgs — { onlyExternalOrgId } scoping (#142
       { onlyExternalOrgId: 'org-does-not-exist' },
     )
     expect(res).toEqual({ orgsConsidered: 0, orgsPolled: 0, orgsSkippedNoCredential: 0, perOrg: [] })
-    expect((await spendRows(SOURCE1)).length).toBe(before1) // no side effects
+    expect((await spendRows(SOURCE1)).length).toBe(before1)
     expect(await spendRows(SOURCE2)).toHaveLength(0)
   })
 })
 
 describe('migration 0101 (A1) — §A view is RESTORED to include non-Code surfaces', () => {
   it('v_teammate_usage_daily returns EVERY surface lane for a teammate-day with mixed surfaces (mig 0084 reverted)', async () => {
-    /*
-     * Migration 0084 excluded the non-Code Claude surfaces from this view so
-     * they could never become a taggable `unaccounted_usage` worklist item —
-     * but that exclusion ALSO removed them from `v_complete_usage`'s
-     * completeness rollups, since this view was the reconciliation worker's
-     * only source (docs/design/usage-completeness-and-provider-governance.md
-     * §1.1's arithmetic-impossibility finding). Migration 0101 (A1) reverts the
-     * exclusion here and moves worklist safety to A2
-     * (INGEST_ONLY_USAGE_TOOLS in server/usage/unaccounted-reconciliation.ts) —
-     * so this view is restored to being the complete per-(teammate, day, tool)
-     * USAGE truth its name and header claim, and the historical
-     * migration-0084 pin (tests/unit/usage/surface.test.ts, parsing 0084's own
-     * file text) is left untouched: 0084 genuinely excluded these tools WHEN IT
-     * SHIPPED, and that pin is a fact about that migration's file, not about
-     * today's live view.
-     */
     const DAY = '2026-07-05'
     await seedSpend(priyaId, DAY, 'claude-code', 5.0, 'seed-view-a')
     await seedSpend(priyaId, DAY, 'claude-ai', 7.0, 'seed-view-a')
@@ -624,8 +527,6 @@ describe('migration 0101 (A1) — §A view is RESTORED to include non-Code surfa
   it('copilot-cli / copilot-agent remain excluded from the actual_spend branch (unchanged reason: their usage truth is reconciliation_record)', async () => {
     const DAY = '2026-07-12'
     await seedSpend(priyaId, DAY, 'claude-code', 5.0, 'seed-view-b')
-    // Neither of these should ever reach v_teammate_usage_daily FROM actual_spend
-    // (a future §B bill writer might land one there; the exclusion firewalls it).
     await seedSpend(priyaId, DAY, 'copilot-cli', 99.0, 'seed-view-b')
     await seedSpend(priyaId, DAY, 'copilot-agent', 88.0, 'seed-view-b')
 
@@ -638,38 +539,13 @@ describe('migration 0101 (A1) — §A view is RESTORED to include non-Code surfa
 
 describe('the group_by the poller ACTUALLY sends', () => {
   it('asks the cost report for cost_type, and does not ask the usage report for it', () => {
-    /*
-     * This is what makes the cost_type fix regression-proof at the CALLER.
-     * enterprise-client.test.ts covers the wire shape but passes the arrays in
-     * by hand, so removing cost_type from analytics-poller.ts would leave it
-     * green -- a test that cannot fail for the thing it is named after.
-     *
-     * Two directions, both load-bearing:
-     *  - cost_type ON the cost report is what makes the web_search /
-     *    code_execution exclusion reachable at all (it is null until grouped,
-     *    so the filter reading it had never once fired).
-     *  - cost_type OFF the usage report matters because UsageRow has no such
-     *    field: sending it fragments those rows by a dimension we cannot read
-     *    back, multiplying them against the 100-page ceiling for nothing.
-     */
     expect(costGroupBySeen.length).toBeGreaterThan(0)
     expect(usageGroupBySeen.length).toBeGreaterThan(0)
     for (const g of costGroupBySeen) expect(g).toContain('cost_type')
     for (const g of usageGroupBySeen) expect(g).not.toContain('cost_type')
-    // Both still carry the dimensions the model work depends on.
     for (const g of [...costGroupBySeen, ...usageGroupBySeen]) {
       expect(g).toContain('product')
       expect(g).toContain('model')
-      /*
-       * W0a D3, and the canon clause it implements verbatim: "Add
-       * `context_window` and `speed` to BOTH reports or neither — the usage
-       * and cost reports are at different grains and a dimension on one side
-       * only makes the join harder" (target-state-data-architecture.md).
-       * Pinned at the CALLER for the same reason cost_type is above:
-       * enterprise-client.test.ts passes its arrays in by hand, so dropping
-       * the dimension from analytics-poller.ts would leave it green.
-       * `speed` is deliberately NOT requested (no card needs it).
-       */
       expect(g).toContain('context_window')
       expect(g).not.toContain('speed')
     }
@@ -678,31 +554,7 @@ describe('the group_by the poller ACTUALLY sends', () => {
 
 describe('org-grain tool rows and the stale-prune identity guard', () => {
   it('does not let web_search/code_execution rows dilute the skip ratio', async () => {
-    /*
-     * A regression introduced BY requesting cost_type, and the reason the
-     * filter now runs before `total` is incremented.
-     *
-     * `total` is the denominator of the prune's identity guard
-     * (skipped/total <= PRUNE_MAX_SKIP_RATIO = 0.5). The guard refuses a prune
-     * when an outsized share of rows failed to bind a teammate, because that is
-     * OUR failure and pruning then deletes rows the broken run merely failed to
-     * re-assert.
-     *
-     * Org-grain tool rows never attempt identity resolution. Counting them makes
-     * ONE unbindable token row beside TWO tool rows read as 1/3 = 0.33 -- under
-     * the threshold, so the prune fires -- when it is really 1/1 = 1.0 and must
-     * not. Before cost_type was requested these rows could not appear at all.
-     *
-     * THE FIXTURE MUST HAVE SOMETHING TO LOSE. An earlier version of this test
-     * asserted staleRowsDeleted === 0 with no pre-existing rows, so it passed
-     * whether the guard blocked the prune or the prune ran and found nothing --
-     * green under the mutation it was named after. So: run once with a
-     * RESOLVABLE actor to write real rows, then run again for the same day with
-     * only unresolvable + org-grain rows. The first run's rows are now stale by
-     * pulled_at. If the guard is diluted they are deleted; if it holds they
-     * survive.
-     */
-    const good = PRIYA // seeded in beforeAll, so the resolver binds it
+    const good = PRIYA
     const unknown = { type: 'user_actor', email: 'nobody-here@x.test' }
 
     const seedRun = fakeEnterpriseClient({
@@ -716,7 +568,6 @@ describe('org-grain tool rows and the stale-prune identity guard', () => {
     const before = await t.client`
       SELECT id FROM actual_spend WHERE date = '2026-07-09'::date AND tool = 'claude-code'
     `
-    // Guard the guard: if the seed wrote nothing, the assertion below is vacuous.
     expect(before.length).toBeGreaterThan(0)
 
     const brokenRun = fakeEnterpriseClient({
@@ -734,7 +585,6 @@ describe('org-grain tool rows and the stale-prune identity guard', () => {
       endingAt: '2026-07-09',
     })
 
-    // Every identity-eligible row failed to bind, so the prune must be refused.
     expect(res.staleRowsDeleted).toBe(0)
     const after = await t.client`
       SELECT id FROM actual_spend WHERE date = '2026-07-09'::date AND tool = 'claude-code'

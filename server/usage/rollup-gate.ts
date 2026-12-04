@@ -1,88 +1,33 @@
-/*
- * May a §A read on this window use `usage_rollup_daily` for its settled days?
- *
- * The rollup is derived from `v_complete_usage` by a worker (usage-rollup-lane.md
- * R3), so it is identical BY CONSTRUCTION to the lane it summarises — but only
- * for days the worker has actually materialised. A reader that assumes coverage
- * gets a number that is lower than the truth and looks entirely legitimate,
- * which is the worst failure mode a money figure has.
- *
- * So this gate answers two questions — does the rollup HAVE these days, and is
- * it UP TO DATE with them — and opens only on a yes to both. Each condition
- * closes a different way of being wrong:
- *
- *   1. `backfill-complete` — history was materialised at least once. Without it
- *      the table may simply not go back far enough.
- *   2. `wide-through` within the last day — the 40-day sweep has run recently, so
- *      every day in that horizon was regenerated rather than merely never
- *      contradicted. Not strictly today: the sweep runs at/after 03:00 UTC, so
- *      that would close the gate for three hours every day for no reason.
- *   3. A RECENT SUCCESSFUL RUN. The two markers above record what was true when
- *      the sweep FINISHED, so a worker that dies immediately after leaves them
- *      both healthy until the next UTC day. Liveness is what makes an outage
- *      degrade to the view instead of to quietly stale money.
- *   4. NO PENDING REFRESH REQUEST for this teammate, and NO STALE SETTLED DAY in
- *      the window. These are currency rather than coverage, and they are what
- *      let other §A reads stay on the view safely — see the block above the
- *      second query.
- *
- * Plus the window must sit inside the sweep's horizon: beyond REFRESH_DAYS the
- * rollup relies on the original backfill and mutation signals rather than a
- * periodic regeneration, which is a weaker guarantee than this gate can assert.
- *
- * Returns null when ANY condition fails, and null means "read the view for the
- * whole window" — never a partial or best-effort read. A page that mixes a
- * gated and an ungated figure can disagree with itself.
- */
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { REFRESH_DAYS, DEFAULT_RETAG_LOOKBACK_DAYS } from '../workers/usage-rollup'
+import { REFRESH_DAYS, LEGACY_WIDE_DAYS, WIDE_DAYS_KEY, rollupLookbackSinceSql } from '../workers/usage-rollup'
 import { sourceWritesSql } from './source-writes'
+import { noteTiming, timePhase } from '../observability/request-timing'
+
+const shiftDay = (day: string, by: number) =>
+  new Date(Date.parse(`${day}T00:00:00.000Z`) + by * 86_400_000).toISOString().slice(0, 10)
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-/**
- * How stale a successful run may be before the gate closes.
- *
- * The worker runs at 7,22,37,52 past the hour — every 15 minutes, so the
- * longest ordinary gap is 15 minutes. This allows two
- * missed ticks plus slack: short enough that an outage closes the gate quickly,
- * long enough that one slow run does not flap the whole page onto the view.
- */
 export const MAX_RUN_AGE_MINUTES = 45
 
 export interface RollupGate {
-  /**
-   * Inclusive last day servable from the rollup — always the day BEFORE the
-   * request's today. Today itself is never taken from the rollup: it is still
-   * filling, and the page's window end is clamped to `now`, which a whole-day
-   * grain cannot express.
-   */
   settledThrough: string
-  /** The request's UTC day. Rows on or after it come from the live view. */
   todayUtc: string
+  readonly live?: LiveCopy
 }
 
-/**
- * @param window the read's own bounds. BOTH ends matter: the start decides the
- *   horizon check, and the end bounds which days currency is asked about — a
- *   completed month must not be forced onto the view by a pending write to a
- *   day it does not contain.
- * @param nowIso the REQUEST's clock (never `new Date()` here) — the same instant
- *   the handler clamped its window with, so the boundary cannot disagree with
- *   the window it is splitting.
- */
-/**
- * Coverage: the half of the gate that does NOT depend on the window.
- *
- * Backfill, sweep recency, worker liveness and the pending-refresh queue are
- * facts about the ROLLUP, not about any particular read, so a request resolving
- * three gates was asking the same four questions three times. Opaque on purpose
- * — its only use is to be handed straight back to {@link resolveRollupGates},
- * so nothing downstream can start reasoning about a half-finished proof.
- */
+export interface LiveCopy {
+  readonly teammateId: string
+  readonly from: string
+  readonly to: string
+  readonly relation: string
+}
+
 export interface RollupCoverage {
   readonly todayUtc: string
+  readonly horizonDays: number
+  readonly pendingRebuilds: ReadonlyArray<{ readonly first: string; readonly last: string }>
 }
 
 export async function resolveRollupCoverage(
@@ -97,15 +42,13 @@ export async function resolveRollupCoverage(
       wide_today: boolean
       run_fresh: boolean
       refresh_pending: boolean
+      rebuild_spans: string[] | null
+      wide_days: string | null
     }>(sql`
       SELECT
+        (SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}) AS wide_days,
         EXISTS (SELECT 1 FROM kv_store
                  WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS backfilled,
-        -- A wide sweep within the last day, not strictly TODAY. The sweep runs
-        -- at/after 03:00 UTC (WIDE_HOUR_UTC), so demanding today's date would
-        -- close this gate for the first three hours of every UTC day for no
-        -- reason: a sweep 23 hours ago still proves the 40-day horizon was
-        -- regenerated, which is the property being asserted.
         EXISTS (SELECT 1 FROM kv_store
                  WHERE mount = 'usage-rollup' AND key = 'wide-through'
                    AND value >= (${todayUtc}::date - 1)::text) AS wide_today,
@@ -113,23 +56,32 @@ export async function resolveRollupCoverage(
                  WHERE worker_name = 'usage-rollup' AND status = 'success'
                    AND started_at > now() - (${String(MAX_RUN_AGE_MINUTES)} || ' minutes')::interval)
           AS run_fresh,
-        -- THE INVALIDATION CHANNEL NO TIMESTAMP CAN CARRY. The currency test
-        -- compares source WRITE instants against refresh_at, which sees an
-        -- insert or an update and cannot see a DELETE or a re-homing: a
-        -- quarantined session simply leaves v_complete_usage, and the rollup
-        -- keeps the row it built before. The worker learns about those through
-        -- this queue, drained MAX_REFRESH_PER_RUN teammates per run, so a
-        -- pending entry means "this teammate's rollup may be wrong for a reason
-        -- nothing else here can detect".
         EXISTS (SELECT 1 FROM usage_rollup_refresh
-                 WHERE teammate_id = ${teammateId}::uuid) AS refresh_pending
+                 WHERE teammate_id = ${teammateId}::uuid) AS refresh_pending,
+        (SELECT array_agg(first_day::text || '/' || last_day::text)
+           FROM usage_rollup_rebuild
+          WHERE people IS NULL OR ${teammateId}::uuid = ANY(people)) AS rebuild_spans
     `)),
   ]
-  if (!row?.backfilled || !row.wide_today || !row.run_fresh || row.refresh_pending) return null
-  return { todayUtc }
+  const closedBy = !row?.backfilled
+    ? 'no-backfill'
+    : !row.wide_today
+      ? 'no-sweep'
+      : !row.run_fresh
+        ? 'run-stale'
+        : row.refresh_pending
+          ? 'refresh-pending'
+          : null
+  noteTiming('gate-coverage', closedBy ?? 'open')
+  if (closedBy || !row) return null
+  const swept = row.wide_days != null && /^\d+$/.test(row.wide_days) ? Number(row.wide_days) : LEGACY_WIDE_DAYS
+  const pendingRebuilds = (row.rebuild_spans ?? []).map((span) => {
+    const [first, last] = span.split('/')
+    return { first: first!, last: last! }
+  })
+  return { todayUtc, horizonDays: Math.min(REFRESH_DAYS, swept), pendingRebuilds }
 }
 
-/** The day bounds one window contributes to the currency question. */
 function currencyDays(coverage: RollupCoverage, window: { startIso: string; endIso: string }) {
   const settledThroughDay = new Date(
     Date.parse(`${coverage.todayUtc}T00:00:00.000Z`) - 86_400_000,
@@ -144,59 +96,135 @@ function currencyDays(coverage: RollupCoverage, window: { startIso: string; endI
   return {
     settledThroughDay,
     startDay: new Date(window.startIso).toISOString().slice(0, 10),
-    /*
-     * The last day currency is asked about: the last SETTLED day this window
-     * can actually be served from the rollup. Beyond it the rollup arm reads
-     * nothing, so a lag there cannot reach this response.
-     */
     throughDay: lastWholeDay < settledThroughDay ? lastWholeDay : settledThroughDay,
   }
 }
 
-/**
- * Currency + horizon for SEVERAL windows in one round trip, given coverage.
- *
- * Returns one answer per input window, positionally. A null means "read the
- * view for the whole of that window" — never a partial or best-effort read,
- * because a page mixing a gated and an ungated figure can disagree with itself.
- *
- * Batched because the page resolves a gate per window and every one of them was
- * a separate round trip: on a request already issuing ~50 statements against a
- * credit-throttled server, six of them being this gate was a cost worth
- * removing. The windows a request knows at the same time are asked together;
- * the previous-period window is discovered later (it depends on the frontier
- * day the page read returns) and so asks separately.
- */
+const olderStaleSql = (teammateId: string, beforeDay: string) => sql`EXISTS (
+    SELECT 1
+      FROM (
+        SELECT day, tool, MAX(w) AS w FROM (
+          ${sourceWritesSql({
+            since: rollupLookbackSinceSql(),
+            teammateId,
+            days: { from: sql`'-infinity'::date`, toInclusive: sql`(${beforeDay}::date - 1)` },
+          })}
+        ) w GROUP BY day, tool
+      ) c
+     WHERE NOT EXISTS (
+             SELECT 1 FROM usage_rollup_slice s
+              WHERE s.day = c.day AND s.tool IN (c.tool, '')
+                AND s.sessions_at >= c.w + interval '1 minute'
+           )
+       AND NOT EXISTS (
+             SELECT 1 FROM usage_rollup_daily r
+              WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = ${teammateId}::uuid
+                AND r.sessions_at >= c.w + interval '1 minute'
+           )
+  )`
+
 export async function resolveRollupGates(
   tx: Tx,
   coverage: RollupCoverage | null,
   windows: ReadonlyArray<{ startIso: string; endIso: string }>,
   nowIso: string,
   teammateId: string,
+  names?: readonly string[],
 ): Promise<Array<RollupGate | null>> {
-  if (!coverage || windows.length === 0) return windows.map(() => null)
+  return (await resolveGates(tx, coverage, windows, nowIso, teammateId, names)).gates
+}
+
+export async function resolveRollupGatesAndOlder(
+  tx: Tx,
+  coverage: RollupCoverage | null,
+  windows: ReadonlyArray<{ startIso: string; endIso: string }>,
+  nowIso: string,
+  teammateId: string,
+  names: readonly string[] | undefined,
+  beforeDay: string,
+): Promise<{ gates: Array<RollupGate | null>; olderCurrent: boolean }> {
+  const r = await resolveGates(tx, coverage, windows, nowIso, teammateId, names, beforeDay)
+  return { gates: r.gates, olderCurrent: r.olderStale === false }
+}
+
+// why(perf): the days of a window older than the sweep horizon (the recap's month before, read on days 3 to 7 of a month) are served by the rollup on its write signals and rebuild requests, the guarantee the untagged list already relies on (docs/design/usage-rollup-lane.md, "Who reads it"); the days inside the horizon keep the plain gate.
+// A stale older day, or a rebuild pending on the window's older days, still sends the whole window raw.
+export async function resolveClosedWindowGates(
+  tx: Tx,
+  coverage: RollupCoverage | null,
+  windows: ReadonlyArray<{ startIso: string; endIso: string }>,
+  nowIso: string,
+  teammateId: string,
+  names?: readonly string[],
+): Promise<Array<RollupGate | null>> {
+  if (!coverage) return windows.map(() => null)
+  const horizonStart = Date.parse(`${coverage.todayUtc}T00:00:00.000Z`) - coverage.horizonDays * 86_400_000
+  const horizonIso = new Date(horizonStart).toISOString()
+  const reaches = windows.map(
+    (w) => Date.parse(w.startIso) < horizonStart && isUtcMidnight(w.startIso) && isUtcMidnight(w.endIso),
+  )
+  if (!reaches.some(Boolean)) return resolveRollupGates(tx, coverage, windows, nowIso, teammateId, names)
+  const wholly = windows.map((w, i) => reaches[i]! && Date.parse(w.endIso) <= horizonStart)
+  const asked = windows.map((w, i) => (reaches[i] && !wholly[i] ? { startIso: horizonIso, endIso: w.endIso } : w))
+  const horizonDay = horizonIso.slice(0, 10)
+  const { gates, olderCurrent } = await resolveRollupGatesAndOlder(tx, coverage, asked, nowIso, teammateId, names, horizonDay)
+  return gates.map((gate, i) => {
+    if (!reaches[i]) return gate
+    const label = `gate-${names?.[i] ?? i}`
+    if (!olderCurrent) {
+      noteTiming(label, 'older-stale')
+      return null
+    }
+    const w = windows[i]!
+    const firstDay = w.startIso.slice(0, 10)
+    const lastOlderDay = shiftDay(wholly[i] ? w.endIso.slice(0, 10) : horizonDay, -1)
+    if (coverage.pendingRebuilds.some((r) => r.last >= firstDay && r.first <= lastOlderDay)) {
+      noteTiming(label, 'older-rebuild')
+      return null
+    }
+    const served = wholly[i] ? { settledThrough: currencyDays(coverage, w).settledThroughDay, todayUtc: coverage.todayUtc } : gate
+    noteTiming(label, served ? 'older-trusted' : 'older-tail-shut')
+    return served
+  })
+}
+
+async function resolveGates(
+  tx: Tx,
+  coverage: RollupCoverage | null,
+  windows: ReadonlyArray<{ startIso: string; endIso: string }>,
+  nowIso: string,
+  teammateId: string,
+  names?: readonly string[],
+  olderBeforeDay?: string,
+): Promise<{ gates: Array<RollupGate | null>; olderStale: boolean | null }> {
+  if (!coverage || windows.length === 0) return { gates: windows.map(() => null), olderStale: null }
+  const note = (i: number, label: string) => noteTiming(`gate-${names?.[i] ?? i}`, label)
   const todayUtc = coverage.todayUtc
   const days = windows.map((w) => currencyDays(coverage, w))
 
-  /*
-   * The horizon check, per window, and BEFORE the query: beyond REFRESH_DAYS
-   * the rollup rests on the original backfill and mutation signals rather than
-   * a periodic regeneration, which is a weaker guarantee than this gate can
-   * assert. A window that fails it needs no currency answer, and dropping it
-   * here also narrows the day range the query below scans.
-   */
-  const horizonStart = new Date(Date.parse(`${todayUtc}T00:00:00.000Z`) - REFRESH_DAYS * 86_400_000)
+  const horizonStart = new Date(Date.parse(`${todayUtc}T00:00:00.000Z`) - coverage.horizonDays * 86_400_000)
   const asked = windows
     .map((w, i) => ({ i, d: days[i]! }))
     .filter(({ i }) => Date.parse(windows[i]!.startIso) >= horizonStart.getTime())
-    // A window whose settled range is empty has nothing to be stale ABOUT.
     .filter(({ d }) => d.throughDay >= d.startDay)
   if (asked.length === 0) {
-    return windows.map((_, i) =>
-      Date.parse(windows[i]!.startIso) >= horizonStart.getTime()
-        ? { settledThrough: days[i]!.settledThroughDay, todayUtc }
-        : null,
-    )
+    let olderStale: boolean | null = null
+    if (olderBeforeDay !== undefined) {
+      const [row] = [
+        ...(await timePhase('gate-read-older', () => tx.execute<{ stale: boolean }>(sql`
+          SELECT ${olderStaleSql(teammateId, olderBeforeDay)} AS stale`))),
+      ]
+      olderStale = row?.stale === true
+    }
+    const gates = windows.map((_, i) => {
+      if (Date.parse(windows[i]!.startIso) < horizonStart.getTime()) {
+        note(i, 'horizon')
+        return null
+      }
+      note(i, 'open')
+      return { settledThrough: days[i]!.settledThroughDay, todayUtc }
+    })
+    return { gates, olderStale }
   }
 
   const scanFrom = asked.reduce((a, x) => (x.d.startDay < a ? x.d.startDay : a), asked[0]!.d.startDay)
@@ -206,85 +234,64 @@ export async function resolveRollupGates(
     sql`, `,
   )
 
-  /*
-   * CURRENCY, not just coverage — the condition that makes mixed bases safe.
-   *
-   * Coverage proves the rollup HAS these days. It does not prove it is CURRENT:
-   * a row written after the last run sits in the view and not yet in the
-   * rollup, so a split figure reads lower than a view figure until the worker
-   * re-presents that day. Everywhere those two meet in one response — the
-   * untagged remainder against its no-project decomposition, the attributed
-   * headline against declared-personal — that lag is an asserted invariant
-   * breaking transiently.
-   *
-   * The test is the WORKER'S OWN (server/usage/source-writes.ts, shared with
-   * staleSignalDays so the two inventories cannot drift): a day whose §A source
-   * rows carry a write instant newer than that day's refresh_at. Any stale
-   * settled day closes that window's gate and it reads the view, where no lag
-   * can exist because there is only one source.
-   *
-   * Bounded by the WORKER'S write lookback rather than a bound of this module's
-   * choosing. A tighter one would be unsound in the case that matters: the
-   * worker's per-run chunk cap means a detected day can stay pending across
-   * several ticks, so a write it is still working through would fall outside a
-   * short window and the gate would open over the lag it exists to catch.
-   *
-   * WHAT THIS CANNOT SEE. These columns default to now(), which is TRANSACTION
-   * START, so a source transaction that opens before a recompute and commits
-   * after it carries an instant the recompute could not have seen. The bound is
-   * therefore "no lag a committed write instant can reveal", not "no lag" — do
-   * not restate it more strongly anywhere. The worker's signal shares the blind
-   * spot exactly, so such a day is one it also will not recompute before its
-   * next wide sweep; what would close it, and what each option costs, is in
-   * usage-rollup-lane.md.
-   */
   const rows = [
-    ...(await tx.execute<{ i: number; any_stale: boolean }>(sql`
+    ...(await timePhase(`gate-read-${names?.join('-') ?? 'all'}`, () => tx.execute<{ i: number; first_stale: string | null; older_stale: boolean | null }>(sql`
       WITH asked (i, start_day, through_day) AS (VALUES ${wanted}),
       writes AS (
         ${sourceWritesSql({
-          since: sql`now() - make_interval(days => ${DEFAULT_RETAG_LOOKBACK_DAYS})`,
+          since: rollupLookbackSinceSql(),
           teammateId,
           days: { from: sql`${scanFrom}::date`, toInclusive: sql`${scanTo}::date` },
         })}
-      ), cand AS (SELECT day, MAX(w) AS w FROM writes GROUP BY day)
-      SELECT a.i, EXISTS (
-        SELECT 1 FROM cand c
+      ), cand AS (SELECT day, tool, MAX(w) AS w FROM writes GROUP BY day, tool)
+      SELECT a.i, (
+        SELECT MIN(c.day)::text FROM cand c
          WHERE c.day >= a.start_day AND c.day <= a.through_day
            AND NOT EXISTS (
-             /*
-              * The witness must match the CANDIDATE on every identity dimension
-              * it certifies, teammate included. Without that, a colleague's cell
-              * refreshed on the same day satisfies this reader's proof: the
-              * queue drain recomputes ONE teammate at a time, so a same-day cell
-              * belonging to someone else is not evidence about this one. The
-              * worker's own signal is day-scoped and correct to be, because its
-              * unit of work IS the whole day.
-              */
-             SELECT 1 FROM usage_rollup_daily r
-              WHERE r.day = c.day AND r.teammate_id = ${teammateId}::uuid
-                AND r.refresh_at >= c.w + interval '1 minute'
+             SELECT 1 FROM usage_rollup_slice s
+              WHERE s.day = c.day AND s.tool IN (c.tool, '')
+                AND s.sessions_at >= c.w + interval '1 minute'
            )
-      ) AS any_stale
+           AND NOT EXISTS (
+             SELECT 1 FROM usage_rollup_daily r
+              WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = ${teammateId}::uuid
+                AND r.sessions_at >= c.w + interval '1 minute'
+           )
+      ) AS first_stale,
+      ${olderBeforeDay !== undefined ? olderStaleSql(teammateId, olderBeforeDay) : sql`NULL::boolean`} AS older_stale
       FROM asked a
-    `)),
+    `))),
   ]
-  const staleByIndex = new Map(rows.map((r) => [Number(r.i), r.any_stale]))
+  const firstStaleByIndex = new Map(rows.map((r) => [Number(r.i), r.first_stale]))
+  const olderStale = olderBeforeDay === undefined ? null : rows.some((r) => r.older_stale === true)
 
-  return windows.map((w, i) => {
-    if (Date.parse(w.startIso) < horizonStart.getTime()) return null
-    if (staleByIndex.get(i) === true) return null
-    return { settledThrough: days[i]!.settledThroughDay, todayUtc }
+  const gates = windows.map((w, i): RollupGate | null => {
+    if (Date.parse(w.startIso) < horizonStart.getTime()) {
+      note(i, 'horizon')
+      return null
+    }
+    const d = days[i]!
+    const firstPending = coverage.pendingRebuilds
+      .filter((r) => r.last >= d.startDay && r.first <= d.throughDay)
+      .reduce<string | null>((a, r) => (a === null || r.first < a ? r.first : a), null)
+    const stale = firstStaleByIndex.get(i) ?? null
+    const firstStale = stale !== null && (firstPending === null || stale <= firstPending) ? stale : firstPending
+    const cause = firstStale !== null && firstStale === stale ? 'stale' : 'rebuild'
+    if (!firstStale) {
+      note(i, 'open')
+      return { settledThrough: d.settledThroughDay, todayUtc }
+    }
+    const before = shiftDay(firstStale, -1)
+    if (before < d.startDay) {
+      note(i, `${cause}-all`)
+      return null
+    }
+    note(i, `${cause}-tail`)
+    return { settledThrough: before, todayUtc }
   })
+  return { gates, olderStale }
 }
 
-/**
- * One window, coverage included — the shape every caller outside the /me/usage
- * handler wants, and the one the gate's own tests drive.
- *
- * Two statements. A caller resolving SEVERAL gates should take coverage once
- * and batch the rest rather than calling this repeatedly.
- */
 export async function resolveRollupGate(
   tx: Tx,
   window: { startIso: string; endIso: string },
@@ -297,70 +304,203 @@ export async function resolveRollupGate(
   return gate ?? null
 }
 
-/**
- * The bounds a split read needs, derived ONCE.
- *
- * Every defect this split has produced was in this arithmetic: a rollup arm
- * without the window's upper bound reported a completed month's neighbours
- * inside it; a live arm without the window's lower bound would admit rows
- * before a future-starting window. Both were invisible until a test seeded
- * spend exactly on the boundary. Five call sites deriving it independently is
- * five chances to get it wrong again, so they derive it here.
- *
- * The contract, and it is exact:
- *   - the rollup arm covers WHOLE SETTLED DAYS inside the window: from the
- *     window's start day, through the earlier of settledThrough and the last
- *     day strictly before the window's exclusive end;
- *   - the live arm covers instants from the later of today and the window
- *     start, up to the window's exclusive end;
- *   - the two are disjoint, and their union is EXACTLY [startIso, endIso).
- *
- * WHICH IS WHY IT CAN REFUSE. A whole-day arm cannot express a partial day, so
- * two window shapes have no correct split and get null — meaning "read the view
- * for the whole window", the same answer a closed gate gives:
- *
- *   - a start that is not a UTC midnight, where a rollup arm exists: its start
- *     day would be admitted whole, counting spend from before the window;
- *   - an end that is not a UTC midnight on a day BEFORE today: the live arm
- *     begins at today and so is empty, and the window's final partial day
- *     would simply be dropped.
- *
- * Neither is reachable from the route today (its starts are UTC midnights and
- * its only mid-day end is today, which the live arm covers). They are refused
- * rather than documented because the alternative is a claim of exact coverage
- * that is true only for the callers that happen to exist.
- */
+export interface EveryoneGate {
+  readonly settledThrough: string
+  readonly apart: readonly string[]
+}
+
+// why(perf): one gate for the whole window and every person, for a reader that must not miss anyone (the base-allowance candidate pass); the rollup answers up to settledThrough for everyone but `apart`, who are read live. The per-person proofs only ever fall back to live, so this is the per-person gate made stricter: a day is settled only when no table anywhere wrote after its slice stamp, and a person with a queued refresh or a person-specific rebuild in the window is apart.
+export async function resolveEveryoneGate(
+  tx: Tx,
+  coverage: RollupCoverage | null,
+  window: { startIso: string; endIso: string },
+): Promise<EveryoneGate | null> {
+  if (!coverage) return null
+  const d = currencyDays(coverage, window)
+  const horizonStart = Date.parse(`${coverage.todayUtc}T00:00:00.000Z`) - coverage.horizonDays * 86_400_000
+  if (Date.parse(window.startIso) < horizonStart || d.throughDay < d.startDay) return null
+  const [row] = [
+    ...(await timePhase('gate-read-everyone', () => tx.execute<{ first_stale: string | null; apart: string[] | null }>(sql`
+      WITH writes AS (
+        ${sourceWritesSql({
+          since: rollupLookbackSinceSql(),
+          days: { from: sql`${d.startDay}::date`, toInclusive: sql`${d.throughDay}::date` },
+        })}
+      ), cand AS (SELECT day, tool, MAX(w) AS w FROM writes GROUP BY day, tool)
+      SELECT (
+        SELECT MIN(c.day)::text FROM cand c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM usage_rollup_slice s
+            WHERE s.day = c.day AND s.tool IN (c.tool, '')
+              AND s.sessions_at >= c.w + interval '1 minute')
+      ) AS first_stale,
+      ARRAY(
+        SELECT f.teammate_id::text FROM usage_rollup_refresh f
+        UNION
+        SELECT p::text FROM usage_rollup_rebuild b CROSS JOIN LATERAL unnest(b.people) AS p
+         WHERE b.people IS NOT NULL AND b.last_day >= ${d.startDay}::date
+      ) AS apart
+    `))),
+  ]
+  const firstPending = coverage.pendingRebuilds
+    .filter((r) => r.last >= d.startDay && r.first <= d.throughDay)
+    .reduce<string | null>((a, r) => (a === null || r.first < a ? r.first : a), null)
+  const stale = row?.first_stale ?? null
+  const firstStale = stale !== null && (firstPending === null || stale <= firstPending) ? stale : firstPending
+  const settledThrough = firstStale === null ? d.throughDay : shiftDay(firstStale, -1)
+  noteTiming('gate-everyone', firstStale === null ? 'open' : settledThrough < d.startDay ? 'all' : 'tail')
+  if (settledThrough < d.startDay) return null
+  return { settledThrough, apart: row?.apart ?? [] }
+}
+
 export interface SplitBounds {
-  /** Inclusive first day of the rollup arm. */
   rollupFrom: string
-  /** Inclusive last day of the rollup arm; null when it covers nothing. */
   rollupTo: string | null
-  /** Inclusive lower instant of the live arm. */
   liveFrom: string
 }
 
 const isUtcMidnight = (iso: string) => new Date(iso).toISOString().slice(10) === 'T00:00:00.000Z'
+
+// why(perf): with nothing in the window settled yet (the first UTC day of a month) the rollup arm is left out, not given a null last day: the null bound planned a sequential read of the whole rollup table in the volume gate.
+export const settledArm = (b: SplitBounds, arm: SQL): SQL => (b.rollupTo === null ? sql`` : sql`${arm}
+        UNION ALL`)
 
 export function splitBounds(
   gate: RollupGate,
   window: { startIso: string; endIso: string },
 ): SplitBounds | null {
   const startDay = new Date(window.startIso).toISOString().slice(0, 10)
-  // endIso is EXCLUSIVE, so the last whole day it can contain is the day before
-  // its own date — true for a midnight bound and for a mid-day clamp alike.
   const endDayExclusive = new Date(window.endIso).toISOString().slice(0, 10)
   const lastWholeDay = new Date(Date.parse(`${endDayExclusive}T00:00:00.000Z`) - 86_400_000)
     .toISOString()
     .slice(0, 10)
   const cappedTo = lastWholeDay < gate.settledThrough ? lastWholeDay : gate.settledThrough
   const rollupTo = cappedTo < startDay ? null : cappedTo
-  const liveFromDay = `${gate.todayUtc}T00:00:00.000Z`
+  const liveDay = shiftDay(gate.settledThrough, 1)
+  const liveFromDay = `${liveDay}T00:00:00.000Z`
   const liveFrom = liveFromDay > window.startIso ? liveFromDay : window.startIso
 
-  // A mid-day start is fine when nothing is served from whole days.
   if (rollupTo !== null && !isUtcMidnight(window.startIso)) return null
-  // A mid-day end is fine only while the live arm still reaches it.
-  if (!isUtcMidnight(window.endIso) && endDayExclusive < gate.todayUtc) return null
+  if (!isUtcMidnight(window.endIso) && endDayExclusive < liveDay) return null
 
   return { rollupFrom: startDay, rollupTo, liveFrom }
+}
+
+export interface ProjectOwnGate {
+  readonly settledThrough: string
+  readonly todayUtc: string
+  readonly spanStart: string
+  readonly members: readonly string[]
+  // why(perf): the archive floor (null: nothing archived) comes from the members statement, so the model readers take it as a plain date and add nothing to their SQL until a month is retired.
+  readonly archiveFloor: string | null
+}
+
+// why(invariant): a write recorded over a minute before its day's all-tools slice stamp can never be stale, so when every day has one the
+// scan starts at the oldest stamp; the newest write of any group that could be stale is still read. A day without one keeps the lookback.
+const coveredUntilSql = (fromDay: string, throughDay: string) => sql`COALESCE((
+    SELECT CASE WHEN COUNT(s.sessions_at) = COUNT(*) THEN MIN(s.sessions_at) END
+      FROM generate_series(${fromDay}::date, ${throughDay}::date, interval '1 day') AS g(d)
+      LEFT JOIN usage_rollup_slice s ON s.day = g.d::date AND s.tool = ''
+  ) - interval '1 minute', '-infinity'::timestamptz)`
+
+export async function resolveProjectOwnGate(
+  tx: Tx,
+  nowIso: string,
+  projectId: string,
+  starts: readonly string[],
+): Promise<ProjectOwnGate | null> {
+  const todayUtc = nowIso.slice(0, 10)
+  const settledThrough = shiftDay(todayUtc, -1)
+  const startDays = starts.map((s) => new Date(s).toISOString().slice(0, 10))
+  const earliestFrom = (floor: string) =>
+    startDays.filter((d) => d >= floor).reduce<string | null>((a, d) => (a === null || d < a ? d : a), null)
+  const askFrom = earliestFrom(shiftDay(todayUtc, -REFRESH_DAYS))
+  if (askFrom === null) {
+    noteTiming('gate-members', 'horizon')
+    return null
+  }
+  const proofTo = askFrom <= settledThrough ? settledThrough : null
+  const rows = [
+    ...(await timePhase('gate-read-members', () =>
+      tx.execute<{
+        backfilled: boolean
+        wide_today: boolean
+        run_fresh: boolean
+        wide_days: string | null
+        archive_floor: string | null
+        teammate_id: string | null
+        proven: boolean | null
+      }>(sql`
+      WITH coverage AS (
+        SELECT
+          (SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}) AS wide_days,
+          (SELECT archived_through::text FROM provider_usage_archive_state WHERE id = 'singleton') AS archive_floor,
+          EXISTS (SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS backfilled,
+          EXISTS (SELECT 1 FROM kv_store
+                   WHERE mount = 'usage-rollup' AND key = 'wide-through'
+                     AND value >= (${todayUtc}::date - 1)::text) AS wide_today,
+          EXISTS (SELECT 1 FROM worker_run
+                   WHERE worker_name = 'usage-rollup' AND status = 'success'
+                     AND started_at > now() - (${String(MAX_RUN_AGE_MINUTES)} || ' minutes')::interval) AS run_fresh
+      ), cand AS MATERIALIZED (
+        SELECT DISTINCT rd.teammate_id
+          FROM usage_rollup_daily rd
+         WHERE ${proofTo === null ? sql`FALSE` : sql`TRUE`}
+           AND rd.project_id = ${projectId}::uuid
+           AND rd.basis <> 'assigned'
+           AND rd.day >= ${askFrom}::date AND rd.day <= ${settledThrough}::date
+      ), writes AS (
+        SELECT teammate_id, day, tool, MAX(w) AS w FROM (
+          ${sourceWritesSql({
+            since: sql`GREATEST(${rollupLookbackSinceSql()}, ${coveredUntilSql(askFrom, settledThrough)})`,
+            people: sql`ARRAY(SELECT teammate_id FROM cand)`,
+            days: { from: sql`${askFrom}::date`, toInclusive: sql`${settledThrough}::date` },
+          })}
+        ) x GROUP BY teammate_id, day, tool
+      ), stale AS (
+        SELECT DISTINCT c.teammate_id
+          FROM writes c
+         WHERE NOT EXISTS (
+                 SELECT 1 FROM usage_rollup_slice s
+                  WHERE s.day = c.day AND s.tool IN (c.tool, '')
+                    AND s.sessions_at >= c.w + interval '1 minute')
+           AND NOT EXISTS (
+                 SELECT 1 FROM usage_rollup_daily r
+                  WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = c.teammate_id
+                    AND r.sessions_at >= c.w + interval '1 minute')
+      ), proof AS (
+        SELECT cand.teammate_id,
+               NOT (
+                 cand.teammate_id IN (SELECT teammate_id FROM stale)
+                 OR EXISTS (SELECT 1 FROM usage_rollup_refresh f WHERE f.teammate_id = cand.teammate_id)
+                 OR EXISTS (SELECT 1 FROM usage_rollup_rebuild b
+                             WHERE (b.people IS NULL OR cand.teammate_id = ANY(b.people))
+                               AND LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) <= ${settledThrough}::date
+                               AND b.last_day >= ${askFrom}::date)
+               ) AS proven
+          FROM cand
+      )
+      SELECT cv.backfilled, cv.wide_today, cv.run_fresh, cv.wide_days, cv.archive_floor,
+             p.teammate_id::text AS teammate_id, p.proven
+        FROM coverage cv
+        LEFT JOIN proof p ON TRUE
+    `),
+    )),
+  ]
+  const cov = rows[0]
+  const closedBy = !cov?.backfilled ? 'no-backfill' : !cov.wide_today ? 'no-sweep' : !cov.run_fresh ? 'run-stale' : null
+  if (closedBy || !cov) {
+    noteTiming('gate-members', closedBy ?? 'closed')
+    return null
+  }
+  const swept = cov.wide_days != null && /^\d+$/.test(cov.wide_days) ? Number(cov.wide_days) : LEGACY_WIDE_DAYS
+  const spanStart = earliestFrom(shiftDay(todayUtc, -Math.min(REFRESH_DAYS, swept)))
+  if (spanStart === null) {
+    noteTiming('gate-members', 'horizon')
+    return null
+  }
+  const candidates = rows.filter((r) => r.teammate_id !== null)
+  const members = candidates.filter((r) => r.proven === true).map((r) => r.teammate_id!)
+  noteTiming('gate-members', `${members.length}-of-${candidates.length}`)
+  return { settledThrough, todayUtc, spanStart, members, archiveFloor: cov.archive_floor }
 }

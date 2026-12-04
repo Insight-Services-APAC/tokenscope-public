@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * ADR-0005 — /bearer is OAuth-ONLY: a durable `tokenscope.emit` access token.
- * The legacy per-instance 12h session token has been removed entirely. Coverage:
- *   - OAuth token whose teammate OWNS the instance → mints.
- *   - OAuth token whose teammate does NOT own the instance → 403.
- *   - E2-revoked teammate's OAuth token → 401.
- *   - An owned instance that is ended → 401 (lifecycle gate).
- *   - A bogus/unknown bearer (incl. a would-be legacy session token) → 401.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -57,40 +48,19 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-/** Enrol an instance owned by `teammateId`. Returns its id. */
 async function enrolInstance(teammateId: string, email: string, tsStart = new Date()): Promise<{ instanceId: string }> {
   const instanceId = randomUUID()
-  // session_token_hash is vestigial (the legacy 12h token was removed) — omitted.
   await t.client.unsafe(`
     INSERT INTO instance_attestation (instance_id, principal_oid, principal_email, teammate_id, tool, ts_start, region_id, org_unit_id, attestation_state)
     VALUES ('${instanceId}','oid-bo','${email}','${teammateId}','claude-code','${tsStart.toISOString()}','${regionId}','${ouId}','unassigned')`)
   return { instanceId }
 }
 
-/**
- * Mint a fresh emit-scoped OAuth access token for a teammate — via
- * issueEmitCredential, the SAME bypass helper bearer-revocation /
- * route-auth-hardening / project-resolve / end / mcp-tools / oauth-flow all
- * use. It NEVER sets oauth_token.instance_id (the legacy-permissive/NULL
- * shape) — exactly what makes it right for the "legacy grant still passes"
- * coverage below, and exactly why it must NOT be used to test the NEW
- * cross-instance DENIAL (see boundEmitAccessTokenFor).
- */
 async function emitAccessTokenFor(teammateId: string): Promise<string> {
   const cred = await issueEmitCredential(t.db as never, teammateId)
   return cred.tokens.access_token
 }
 
-/**
- * Mint a fresh emit-scoped OAuth access token BOUND to a specific instance —
- * via issueInstanceEmitCredentialTx (the real bind path: redeem/enroll), NOT
- * issueEmitCredential. THE TEST-CORPUS TRAP (per the story): every other
- * helper in this repo's instance-route tests bypasses the binding, so a
- * denial case built on the wrong helper silently never fires. Asserts the
- * minted row's instance_id is genuinely set before returning, so a
- * regression in the mint path itself can't quietly turn this into another
- * unbound token.
- */
 async function boundEmitAccessTokenFor(teammateId: string, instanceId: string): Promise<string> {
   const emit = await t.db.transaction((tx) =>
     issueInstanceEmitCredentialTx(tx as never, teammateId, instanceId, issueEmitCredential),
@@ -106,7 +76,6 @@ async function boundEmitAccessTokenFor(teammateId: string, instanceId: string): 
   return refreshed.access_token
 }
 
-/** Minimal h3-event stub shared by all four /instances/{instanceId}/* routes. */
 function instanceEvent(
   instanceId: string,
   token: string,
@@ -114,12 +83,7 @@ function instanceEvent(
 ) {
   const qs = opts.query ? '?' + new URLSearchParams(opts.query).toString() : ''
   const url = '/x' + qs
-  // requireOAuthBearer sets a WWW-Authenticate header on the OAuth failure paths,
-  // so provide a minimal res stub.
   return {
-    // h3's getQuery(event) reads event.path (NOT node.req.url) — project-resolve's
-    // code_hash query param silently vanished without this, failing its OWN
-    // validation (400) before the auth/binding logic under test ever ran.
     path: url,
     context: { params: { instanceId } },
     node: {
@@ -154,10 +118,6 @@ describe('ADR-0005 — /bearer OAuth emit credential', () => {
   })
 
   it('404s for an OAuth token whose teammate does NOT own the instance (403→404 collapse, server-edge-auth:agentic:0008)', async () => {
-    // The 403/404 split is collapsed to a single 404 (mirrors
-    // me/instances/[instanceId]/revoke.post.ts) so a stranger can't tell
-    // "exists but isn't yours" from "doesn't exist" — see the identical-body
-    // assertion in the "no existence oracle" describe block below.
     const { instanceId } = await enrolInstance(ownerId, 'bo-owner@x.test')
     const strangerAccess = await emitAccessTokenFor(strangerId)
     await expect(bearerHandler(bearerEvent(instanceId, strangerAccess) as never)).rejects.toMatchObject({
@@ -168,12 +128,14 @@ describe('ADR-0005 — /bearer OAuth emit credential', () => {
   it('401s for an E2-revoked teammate OAuth token', async () => {
     const { instanceId } = await enrolInstance(ownerId, 'bo-owner@x.test')
     const access = await emitAccessTokenFor(ownerId)
-    // Revoke the teammate AFTER the token was issued → E2 cascade.
-    await t.client.unsafe(`UPDATE teammate SET revoked_at = NOW() WHERE id = '${ownerId}'`)
+    await t.client.unsafe(
+      `UPDATE teammate SET revoked_at = (
+         SELECT MAX(access_issued_at) FROM oauth_token WHERE teammate_id = '${ownerId}'
+       ) + interval '1 second' WHERE id = '${ownerId}'`,
+    )
     await expect(bearerHandler(bearerEvent(instanceId, access) as never)).rejects.toMatchObject({
       statusCode: 401,
     })
-    // Cleanup for later tests.
     await t.client.unsafe(`UPDATE teammate SET revoked_at = NULL WHERE id = '${ownerId}'`)
   })
 
@@ -204,8 +166,6 @@ describe('ADR-0005 — /bearer OAuth emit credential', () => {
   })
 })
 
-// Re-anchored went-silent: a rejected emit credential on a LIVE instance is the
-// disaster signal; the endpoint records it (and clears it on recovery).
 async function openBearerFailures(instanceId: string): Promise<number> {
   const rows = await t.client<{ c: string }[]>`
     SELECT COUNT(*)::text AS c FROM instance_attestation_health
@@ -217,11 +177,9 @@ describe('/bearer records the bearer-auth-failed health signal (owner-gated)', (
   it('records when the OWNER\'s real credential is rejected (revoked) on a live instance', async () => {
     const { instanceId } = await enrolInstance(ownerId, 'bo-owner@x.test')
     const access = await emitAccessTokenFor(ownerId)
-    // The owner's durable credential dies → the token it minted is now revoked.
     await t.client.unsafe(`UPDATE oauth_token SET revoked_at = NOW() WHERE teammate_id = '${ownerId}'`)
     await expect(bearerHandler(bearerEvent(instanceId, access) as never)).rejects.toMatchObject({ statusCode: 401 })
     expect(await openBearerFailures(instanceId)).toBe(1)
-    // Idempotent per episode: a second rejected hit does not open a second row.
     await expect(bearerHandler(bearerEvent(instanceId, access) as never)).rejects.toMatchObject({ statusCode: 401 })
     expect(await openBearerFailures(instanceId)).toBe(1)
   })
@@ -245,7 +203,7 @@ describe('/bearer records the bearer-auth-failed health signal (owner-gated)', (
     await t.db.insert(schema.instanceAttestationHealth).values({ instanceId, status: 'bearer-auth-failed', payload: {} })
     expect(await openBearerFailures(instanceId)).toBe(1)
     const access = await emitAccessTokenFor(ownerId)
-    await bearerHandler(bearerEvent(instanceId, access) as never) // valid owner token → resolves
+    await bearerHandler(bearerEvent(instanceId, access) as never)
     expect(await openBearerFailures(instanceId)).toBe(0)
   })
 
@@ -254,7 +212,7 @@ describe('/bearer records the bearer-auth-failed health signal (owner-gated)', (
     await t.db.insert(schema.instanceAttestationHealth).values({ instanceId, status: 'bearer-auth-failed', payload: {} })
     const strangerAccess = await emitAccessTokenFor(strangerId)
     await expect(bearerHandler(bearerEvent(instanceId, strangerAccess) as never)).rejects.toMatchObject({ statusCode: 404 })
-    expect(await openBearerFailures(instanceId)).toBe(1) // not resolved by a non-owner
+    expect(await openBearerFailures(instanceId)).toBe(1)
   })
 
   it('does NOT record for an ENDED instance even with the owner\'s rejected token (lifecycle-expected)', async () => {
@@ -267,16 +225,6 @@ describe('/bearer records the bearer-auth-failed health signal (owner-gated)', (
   })
 })
 
-// ── Per-DEVICE binding (server-edge-auth:token_scope:0004, agentic:0004/0005/0008) ──
-//
-// oauth_token.instance_id is written at mint (mig 0031) but was never selected
-// at USE — every instance-scoped consumer degraded a per-DEVICE binding to a
-// per-TEAMMATE check. These four routes are the whole surface: one bound
-// emit token must not drive ANY of the SAME teammate's OTHER devices.
-//
-// Well-formed but arbitrary — /project-resolve only needs a syntactically
-// valid code_hash to reach the auth/binding layer under test; it never needs
-// to resolve to a real project here.
 const VALID_CODE_HASH = '0'.repeat(64)
 
 const FOUR_INSTANCE_ROUTES: Array<{
@@ -311,9 +259,6 @@ describe('per-DEVICE binding — a device-bound emit token must not drive a DIFF
     const { instanceId: instanceA } = await enrolInstance(ownerId, 'bo-owner@x.test')
     const boundToA = await boundEmitAccessTokenFor(ownerId, instanceA)
 
-    // bearer + health + project-resolve first (non-terminal); end last (it
-    // closes the instance — project-resolve/health have no lifecycle gate so
-    // ordering only matters for /bearer, which does).
     await expect(bearerHandler(instanceEvent(instanceA, boundToA) as never)).resolves.toBeDefined()
     await expect(healthHandler(instanceEvent(instanceA, boundToA) as never)).resolves.toBeDefined()
     await expect(
@@ -326,13 +271,13 @@ describe('per-DEVICE binding — a device-bound emit token must not drive a DIFF
 describe('legacy NULL-bound emit grant stays permissive (pre-mig-0031 devices must not brick)', () => {
   it('a legacy (oauth_token.instance_id = NULL) emit token still passes bearer/health/end/project-resolve', async () => {
     const { instanceId } = await enrolInstance(ownerId, 'bo-owner@x.test')
-    const legacyAccess = await emitAccessTokenFor(ownerId) // NULL-bound by construction (never sets instance_id)
+    const legacyAccess = await emitAccessTokenFor(ownerId)
 
     const [row] = await t.client<{ instance_id: string | null }[]>`
       SELECT instance_id::text AS instance_id FROM oauth_token
        WHERE teammate_id = ${ownerId}::uuid AND scope = 'tokenscope.emit' AND revoked_at IS NULL
        ORDER BY access_issued_at DESC LIMIT 1`
-    expect(row?.instance_id).toBeNull() // sanity: genuinely testing the permissive branch
+    expect(row?.instance_id).toBeNull()
 
     await expect(bearerHandler(instanceEvent(instanceId, legacyAccess) as never)).resolves.toBeDefined()
     await expect(healthHandler(instanceEvent(instanceId, legacyAccess) as never)).resolves.toBeDefined()
@@ -347,7 +292,7 @@ describe('no existence oracle — an unknown id and a peer\'s real instance are 
   it('produce the IDENTICAL status + body on bearer/health/end/project-resolve (404 collapse)', async () => {
     const { instanceId: peerInstance } = await enrolInstance(strangerId, 'bo-stranger@x.test')
     const unknownId = randomUUID()
-    const access = await emitAccessTokenFor(ownerId) // legacy-shape (NULL-bound) token; owner ≠ stranger either way
+    const access = await emitAccessTokenFor(ownerId)
 
     for (const route of FOUR_INSTANCE_ROUTES) {
       const unknownErr = (await route.call(unknownId, access).catch((e) => e)) as {
@@ -370,20 +315,6 @@ describe('no existence oracle — an unknown id and a peer\'s real instance are 
   })
 })
 
-/**
- * /health PAYLOAD contract.
- *
- * Rule 10 ("a module test is not a route test"), in its other costume: this route
- * was already exercised above, but only ever as `resolves.toBeDefined()` — an AUTH
- * smoke check. Its actual product contract, `last_emission =
- * MAX(attribution_record.ts_event) for THIS instance`, had NO coverage anywhere:
- * every last_emission test in the repo (landed-check / statusline / copilot-status)
- * is a CLIENT unit test with a mocked `fetch`, i.e. the client is verified against a
- * mock of a server contract nothing verified. On 2026-09-01 a device read
- * permanently-silent while its records were landing, and no test could have caught it.
- *
- * These run through the real handler → withMachineRls → Postgres.
- */
 async function landRecord(instanceId: string, teammateId: string, tsEvent: Date): Promise<void> {
   await t.client.unsafe(`
     INSERT INTO attribution_record
@@ -426,10 +357,9 @@ describe('/health payload contract (the assertion whose absence hid a live incid
     await landRecord(instanceId, ownerId, newest)
 
     const body = await health(instanceId, tok)
-    // The regression that shipped: this came back null while rows existed.
     expect(body.last_emission).not.toBeNull()
     expect(Date.parse(body.last_emission!)).toBe(newest.getTime())
-    expect(body.silent).toBe(false) // a recent landing is not silent
+    expect(body.silent).toBe(false)
   })
 
   it("does NOT leak another instance's landings into this instance's watermark", async () => {
@@ -439,7 +369,6 @@ describe('/health payload contract (the assertion whose absence hid a live incid
     await landRecord(other, ownerId, new Date(Date.now() - 5 * 60_000))
 
     const body = await health(mine, tok)
-    // Instance-SCOPED: the sibling's row must not make this device look healthy.
     expect(body.last_emission).toBeNull()
     expect(body.silent).toBe(true)
   })
@@ -450,8 +379,6 @@ describe('/health payload contract (the assertion whose absence hid a live incid
     const tok = await boundEmitAccessTokenFor(ownerId, instanceId)
 
     const body = await health(instanceId, tok)
-    // Without this the statusline cannot tell a 90-second-old enrolment whose first
-    // record is in flight from one that has never landed in hours — both are null.
     expect(Date.parse(body.ts_start)).toBe(enrolledAt.getTime())
     expect(body.last_emission).toBeNull()
   })

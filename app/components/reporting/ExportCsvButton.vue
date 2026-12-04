@@ -1,22 +1,10 @@
 <script setup lang="ts">
-/*
- * ExportCsvButton — real, month-bounded CSV download (owner-decisions D-Q8).
- *
- * The label is "Export CSV" — NOT "Excel" (the Excel/scheduled pack is a
- * deferred fast-follow; mislabelling this as Excel was the exact confusion the
- * decision kills). The caller supplies a real month-bounded `filename`; the
- * download honours it via the anchor `download` attribute. Reuses UiButton for
- * styling.
- */
 import UiButton from '../ui/Button.vue'
 import { buildExportUrl, type ExportParams } from './export-url'
 
 const props = defineProps<{
-  /** The export API path, e.g. "/api/v1/reports/export". */
   endpoint: string
-  /** Query params (scope, report, month, scope filters). */
   params: ExportParams
-  /** Month-bounded download name, e.g. "tokenscope-finance-2026-05.csv". */
   filename: string
 }>()
 

@@ -1,18 +1,9 @@
-/*
- * HMAC hashing round-trip + key behaviour.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 4 EVS: "HMAC-SHA-256 round-trip verified".
- * mintSessionToken was removed in the OAuth/MCP cutover (the legacy 12h session
- * token is gone) — hashSessionToken is now the single HMAC primitive, so these
- * tests hash raw token strings directly.
- */
 import { describe, it, expect, beforeAll } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { hashSessionToken, resetHmacKeyForTests } from '../../../server/auth/hmac'
 
 const STRONG_KEY = 'test-hmac-key-padded-to-thirty-two-chars-or-more'
 
-/** A random base64url token string, mirroring the kind of secret we hash. */
 function token(): string {
   return randomBytes(32).toString('base64url')
 }
@@ -48,7 +39,6 @@ describe('hashSessionToken', () => {
     process.env.NUXT_HMAC_SESSION_KEY = 'rotated-key-padded-to-thirty-two-chars-or-more'
     resetHmacKeyForTests()
     expect(hashSessionToken(t)).not.toBe(hash)
-    // Restore for other tests in this file.
     process.env.NUXT_HMAC_SESSION_KEY = STRONG_KEY
     resetHmacKeyForTests()
   })

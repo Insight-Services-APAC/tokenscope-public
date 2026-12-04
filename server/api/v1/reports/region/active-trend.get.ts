@@ -1,14 +1,3 @@
-/*
- * GET /api/v1/reports/region/active-trend?month|from&to&region&ou? — distinct
- * active teammates per tool, per UTC day, for the Region scope at either width
- * (§6 merge; the retired `/reports/{across-regions,regional}/active-trend`).
- *
- * Same lane (`v_complete_usage`) at both widths: one point per day with any
- * in-scope usage over the active window — a calendar month by default (`?month`)
- * or a custom `[from, to]` range.
- *
- * Lane firewall (build-design §7(7)): no `attribution_record` / raw `actual_spend`.
- */
 import { defineEventHandler, getValidatedQuery } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../utils/auth'
@@ -38,7 +27,6 @@ export default defineEventHandler(async (event): Promise<ActiveTrend> => {
   const query = await getValidatedQuery(event, (d) => Query.parse(d))
   const win = resolveReportWindow(query)
 
-  // Authz tx first, compute tx only for a cache-miss leader (plan D5/r1-M2).
   const req = await withRequestRls(event, (tx) =>
     resolveRegionRequest(event, tx, { region: query.region, ou: query.ou }),
   )

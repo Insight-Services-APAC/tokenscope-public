@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * ReportEmpty — the reporting-area empty state. Thin wrapper over UiEmptyState
- * with report-appropriate defaults; every scope renders exactly one of
- * skeleton/error/empty/data (build-design §3).
- */
 import UiEmptyState from '../ui/EmptyState.vue'
 
 withDefaults(

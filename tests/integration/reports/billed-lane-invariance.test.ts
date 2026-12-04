@@ -1,36 +1,4 @@
 // @vitest-environment node
-/*
- * §B invariance golden (07-model-axis-subtraction-build.md r1-M3, test 11).
- *
- * The model-axis subtraction work (S1/S2) rebuilds the ATTRIBUTED lane's model
- * axis — new view arms, reason-typed remainder rows, fanned-out children. The
- * BILLED lane must not move by a cent through any of it: it reads
- * `provider_usage_fact` alone, and the acceptance is an ACTUAL RESPONSE
- * comparison, not a grep.
- *
- * One test run cannot compare two revisions of the code, so the comparison is
- * against a COMMITTED golden fixture: the billed-lane drivers response was
- * serialized on the seeded estate BEFORE the S2 changes
- * (`WRITE_GOLDEN=1 npx vitest run tests/integration/reports/billed-lane-invariance.test.ts`)
- * and checked in at tests/fixtures/billed-lane-drivers.golden.json. This test
- * asserts deep-equality of the live response against that file, so any change
- * that reaches a billed figure — through the view, the shared label helpers,
- * or the engine — fails here with the exact field that moved.
- *
- * The fixture is UUID-free by construction: only the model axis is captured
- * (model-string keys + the synthetic BILLED_NO_MODEL_KEY), in both widths
- * (whole-company and a region clamp) and in the month-aligned WITH_POOL shape
- * that exercises the chargebackCoverage sentences.
- *
- * Seeding mirrors tests/integration/reports/billed-drivers.test.ts — both
- * lanes deliberately hold different money, and the attributed lane (OTel rows,
- * unaccounted_usage fill days) is seeded precisely so the S2 fan-out has
- * something to change on the OTHER lane while this response stays identical.
- *
- * REGENERATING is a deliberate act, not a fix for a red run: only rerun with
- * WRITE_GOLDEN=1 when the billed lane's response is MEANT to change, and say
- * so in the same commit.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -62,13 +30,9 @@ let alice = ''
 let bob = ''
 let projAtlas = ''
 
-/** June 1-5 exclusive — the part-month window. */
 const WIN = { startIso: '2026-06-01T00:00:00.000Z', endIso: '2026-06-05T00:00:00.000Z' }
-/** Month-aligned — the only window the pooled Copilot invoice may fold over. */
 const MONTH_WIN = { startIso: '2026-06-01T00:00:00.000Z', endIso: '2026-07-01T00:00:00.000Z' }
 
-// Deliberately un-round, deliberately not equal (billed-drivers.test.ts's rule):
-// a fold that happens to be arithmetically plausible still fails.
 const OPUS_USD = 411.25
 const SONNET_USD = 88.5
 const NOMODEL_USD = 17.75
@@ -141,20 +105,14 @@ beforeAll(async () => {
     VALUES ('GI-ATLAS', 'h-gi-atlas', 'Atlas', 'billable', ${regionA}::uuid, ${unitA}::uuid)`
   ;[{ id: projAtlas }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM project WHERE code='GI-ATLAS'`
 
-  // ── The BILLED lane — the money this file pins ─────────────────────────────
   await fact({ model: 'claude-opus-5', costUsd: OPUS_USD })
   await fact({ model: 'claude-sonnet-5', costUsd: SONNET_USD })
   await fact({ model: null, costUsd: NOMODEL_USD })
   await fact({ model: 'claude-opus-5', costUsd: BOB_OPUS_USD, teammate: bob, region: regionB, unit: unitB })
-  // A token row: measure exclusivity — never a $0 driver row.
   await fact({ model: 'claude-opus-5', input: 5000 })
-  // GitHub consumption on the same key family: money on a model-NULL row, the
-  // model dimension on its own requests row (mig 0120's shape).
   await fact({ provider: 'github', model: null, tool: 'copilot-cli', costUsd: COPILOT_CREDITS_USD })
   await fact({ provider: 'github', model: 'gpt-5.6-sol', tool: 'copilot-cli', requests: 42 })
 
-  // ── The ATTRIBUTED lane — the lane S2 rebuilds. Seeded so this suite proves
-  // the billed response is invariant WHILE the other lane has material to move.
   const mkInstance = async (tm: string, region: string, unit: string) => {
     await t.client`INSERT INTO instance_attestation
         (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
@@ -170,7 +128,6 @@ beforeAll(async () => {
     VALUES (${instA}::uuid, ${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, ${projAtlas}::uuid, 'claude-code',
             'claude-sonnet-5', 'input', 1000, 40, 'tier-1', 'estimated',
             '2026-06-02T00:00:00Z'::timestamptz, 'sess-golden-alice')`
-  // Fill days — exactly the rows whose arm-2 rendering S2 changes.
   await t.client`INSERT INTO unaccounted_usage
       (teammate_id, region_id, org_unit_id, project_id, day, tool, cost_usd, tokens, source, tagged_at)
     VALUES (${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, ${projAtlas}::uuid,
@@ -180,7 +137,6 @@ beforeAll(async () => {
     VALUES (${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, NULL,
             '2026-06-04'::date, 'claude-code', 33, 0, 'api-reconciled')`
 
-  // ── The pooled Copilot chargeback (month grain, homed to unitA) ────────────
   await t.client`INSERT INTO provider_enterprise (provider, external_id, display_name)
     VALUES ('github', 'gi-ent', 'Golden Enterprise')`
   const [{ id: entId }] = await t.client<{ id: string }[]>`
@@ -196,12 +152,6 @@ afterAll(async () => {
   await stopTestDb(t)
 })
 
-/**
- * The captured surface: the billed-lane MODEL axis, both widths, plus the
- * month-aligned WITH_POOL shape. Model-axis keys are model strings and the
- * synthetic no-model key — no UUID reaches the serialization, which is what
- * makes a committed fixture byte-stable across fresh databases.
- */
 async function snapshot(): Promise<unknown> {
   const shapes = {
     'across:model:WIN': await fetchDrivers(t.db, wholeCompanyUsage, WIN, 'model', 'chargeback'),
@@ -229,25 +179,17 @@ async function snapshot(): Promise<unknown> {
       { financeScope: clampedFinance(sql`u.region_id = ${regionA}::uuid`), copilotChargeback: true },
     ),
   }
-  // Through JSON so `undefined` fields drop on BOTH sides of the comparison —
-  // the golden holds exactly what the wire would carry.
   return JSON.parse(JSON.stringify(shapes))
 }
 
 describe('the billed-lane drivers response is byte-identical to the committed golden', () => {
   it('matches tests/fixtures/billed-lane-drivers.golden.json in full', async () => {
     const live = await snapshot()
-    // ONE serialization on both sides: the golden was WRITTEN as
-    // `JSON.stringify(live, null, 2) + '\n'`, so the live response serialized
-    // the same way must equal the committed file's exact TEXT. A parsed
-    // toEqual alone proves structure, not bytes — key order and number
-    // formatting drift would slide through it.
     const liveText = JSON.stringify(live, null, 2) + '\n'
 
     if (process.env.WRITE_GOLDEN) {
       mkdirSync(dirname(GOLDEN_PATH), { recursive: true })
       writeFileSync(GOLDEN_PATH, liveText)
-      // A written golden is only evidence once a NON-writing run has passed.
       expect(existsSync(GOLDEN_PATH)).toBe(true)
       return
     }
@@ -257,8 +199,6 @@ describe('the billed-lane drivers response is byte-identical to the committed go
       'golden fixture missing — capture it on the PRE-CHANGE tree with WRITE_GOLDEN=1',
     ).toBe(true)
     const goldenText = readFileSync(GOLDEN_PATH, 'utf8')
-    // Readable-failure companion FIRST: when a figure moves, the structural
-    // diff names the exact field. The byte gate below is the acceptance.
     expect(live).toEqual(JSON.parse(goldenText))
     expect(liveText).toBe(goldenText)
   })

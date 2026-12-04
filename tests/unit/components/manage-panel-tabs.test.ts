@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * The Manage drawer's tabs (#477, docs/design/ideas/project-page-actions/SPEC.md
- * §4): Budget requests (N), Budget, End date, Members, in that order, each
- * holding today's section. Hidden sections stay mounted, so a half-filled form
- * survives a look at another tab.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ref } from 'vue'
 import { mount } from '@vue/test-utils'
@@ -42,6 +36,7 @@ function mountPanel(over: Record<string, unknown> = {}) {
   return mount(ManagePanel, {
     props: {
       projectId: PROJECT,
+      projectCode: 'ATLAS',
       endDate: null,
       ended: false,
       budgetAllocationId: null,
@@ -59,21 +54,38 @@ const SECTIONS = {
   budget: 'manage-budget',
   'end-date': 'manage-end-date',
   members: 'manage-members',
+  statement: 'manage-statement',
 } as const
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Manage drawer tabs', () => {
-  it('lists the four tabs in the agreed order, with the waiting count on Budget requests', () => {
+  it('lists the five tabs in the agreed order, with the waiting count on Budget requests', () => {
     const w = mountPanel()
     const labels = w.findComponent(UiTabs).findAll('button').map((b) => b.text().trim())
-    expect(labels).toEqual(['Budget requests (2)', 'Budget', 'End date', 'Members'])
+    expect(labels).toEqual(['Requests (2)', 'Budget', 'End date', 'Members', 'Statement'])
+  })
+
+  it('keeps the full accessible name on the shortened requests tab, and never scrolls sideways', () => {
+    const w = mountPanel()
+    expect(w.findComponent(UiTabs).findAll('button')[0]!.attributes('aria-label')).toBe('Budget requests (2)')
+    expect(w.find('[data-testid="project-manage"] .overflow-x-auto').exists()).toBe(false)
+  })
+
+  it('shows the budgets note only on the Budget and Budget requests tabs', async () => {
+    const w = mountPanel({ tab: 'budget' })
+    const note = () => w.find('[data-testid="manage-budgets-note"]').exists()
+    expect(note()).toBe(true)
+    for (const [t, shown] of [['requests', true], ['end-date', false], ['members', false], ['statement', false]] as const) {
+      await w.setProps({ tab: t })
+      expect(note(), t).toBe(shown)
+    }
   })
 
   it('no count on Budget requests while the list is loading or failed to load', () => {
     for (const requestsState of ['loading', 'error'] as const) {
       const labels = mountPanel({ requestsState, pendingRequests: [] }).findComponent(UiTabs).findAll('button').map((b) => b.text().trim())
-      expect(labels[0], requestsState).toBe('Budget requests')
+      expect(labels[0], requestsState).toBe('Requests')
     }
   })
 
@@ -109,7 +121,6 @@ describe('Manage drawer tabs', () => {
     const without = mountPanel({ ended: true, tab: 'budget', budgetAllocationId: null })
     expect(without.find('[data-testid="manage-set-budget"]').exists()).toBe(false)
     expect(without.find('[data-testid="manage-budget-ended"]').text()).toBe('It has no budget for the current period.')
-    // Not ended, no budget: the create form, as before.
     expect(mountPanel({ tab: 'budget', budgetAllocationId: null }).find('[data-testid="manage-set-budget"]').exists()).toBe(true)
   })
 
@@ -121,7 +132,6 @@ describe('Manage drawer tabs', () => {
     expect(w.find('[data-testid="manage-topup"]').text()).toBe('Add to the budget →')
     expect(w.text()).not.toContain('This project has no budget for the current period')
     expect(w.text()).toContain('It is added to the top-ups, it does not replace them')
-    // No change-or-split link: that editor changes a baseline, and there is none.
     expect(w.find('[data-testid="pm-manage-budget"]').exists()).toBe(false)
   })
 

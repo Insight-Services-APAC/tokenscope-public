@@ -1,35 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ModelSplitPanel — the Top-models body after the model-axis subtraction
- * (docs/design/reporting-consolidation/07-model-axis-subtraction-build.md D6).
- *
- * The card RANKS MODELS ONLY. A NULL-model row is a reason-typed REMAINDER and
- * renders as the one-line coverage footer — never as a category row, never as
- * a group band, never as a bar. This file pins:
- *
- *   - no remainder ever reaches the ranked chart (the pre-existing rule);
- *   - the group bands and their testids are GONE (design D6 "dead after
- *     this"), including on a remainder-heavy response;
- *   - the footer prices the named models against the panel's own denominator
- *     and segments the remainder by reason — Copilot day-grain wording,
- *     awaiting-detail (revision drift FOLDED in), generic for everything else
- *     including an UNKNOWN reason (default-safe, design test 20);
- *   - design test 21: a remainder-ONLY response renders ZERO category rows and
- *     a footer — on the across mount, the regional mount, and the billed lane;
- *   - design test 14 (unit half): a response CONTAINING remainder rows renders
- *     no category rows, footer present;
- *   - the billed lane note and the empty states survive unchanged.
- *
- * MUTATIONS — each assertion below was run with its fix reverted:
- *   - route remainders back into `knownBars`: the "never a bar" tests go red.
- *   - render the old group sections again: the zero-category tests go red.
- *   - treat an unknown reason as its own segment/category: the default-safe
- *     test goes red.
- *   - divide the footer share by Σ(known) instead of `denominatorUsd`: the
- *     own-denominator test goes red (it reads 100%, not 60%).
- *   - drop the `isBilled` branch from the lane note: the lane-note tests go
- *     red in one direction or the other.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { mergeByModelLabel } from '../../../app/composables/useModelDisplay'
@@ -46,11 +15,6 @@ import {
 } from '../../../shared/reports/model-attribution'
 import type { BilledLaneMeta, DriverRow } from '../../../shared/reports/types'
 
-/*
- * ChartRankedBar is stubbed, and the stub is what makes "is it a bar?" testable:
- * the rows it is HANDED are the ranking. A remainder that never reaches this
- * prop cannot appear in the chart however the chart is later restyled.
- */
 const RankedStub = {
   name: 'ChartRankedBar',
   props: ['rows', 'topN', 'valueFormat'],
@@ -61,7 +25,6 @@ function row(over: Partial<DriverRow> = {}): DriverRow {
   return { key: 'claude-opus-5', label: 'claude-opus-5', usd: 60, sharePct: 0.6, spendClass: 'billed', ...over }
 }
 
-/** A reason-typed remainder row, keyed/labelled the way the server does it. */
 function remainder(
   reason: string,
   usd: number,
@@ -88,13 +51,11 @@ const mountPanel = (props: Record<string, unknown> = {}) =>
 
 type AnyWrapper = ReturnType<typeof mountPanel>
 
-/** The labels handed to the ranked chart, in order. */
 const rankedLabels = (w: AnyWrapper): string[] => {
   const stub = w.findComponent(RankedStub)
   return stub.exists() ? (stub.props('rows') as { label: string }[]).map((r) => r.label) : []
 }
 
-/** No category row, group band or badge exists anywhere in the wrapper. */
 const expectZeroCategoryRows = (w: AnyWrapper) => {
   expect(w.find('[data-testid="model-split-structural"]').exists()).toBe(false)
   expect(w.find('[data-testid="model-split-not-carried"]').exists()).toBe(false)
@@ -104,7 +65,6 @@ const expectZeroCategoryRows = (w: AnyWrapper) => {
 
 describe('a remainder is never a bar in the ranking', () => {
   it('keeps the biggest remainder out of the chart entirely — and off the card as a row', () => {
-    // The exact Dev shape: the non-model money is the LARGEST amount.
     const w = mountPanel({
       rows: [
         row({ key: BILLED_NO_MODEL_KEY, label: BILLED_NO_MODEL_LABEL, usd: 900, sharePct: 0.9 }),
@@ -115,7 +75,6 @@ describe('a remainder is never a bar in the ranking', () => {
     })
     expect(rankedLabels(w)).toEqual(['Opus 5', 'Sonnet 5'])
     expect(rankedLabels(w)).not.toContain(BILLED_NO_MODEL_LABEL)
-    // Not dropped from the page: the money is priced in the FOOTER now.
     expect(w.find('[data-testid="model-split-footer"]').text()).toContain('900')
     expectZeroCategoryRows(w)
   })
@@ -144,7 +103,7 @@ describe('the coverage footer (D6) prices the named models and each remainder re
     })
     const named = w.find('[data-testid="model-split-footer-named"]').text().replace(/\s+/g, ' ')
     expect(named).toContain('Models named for $60.00')
-    expect(named).toContain('60%') // 60/100 — Σ(known) alone would read 100%
+    expect(named).toContain('60%')
     expect(named).toContain('of attributed spend')
   })
 
@@ -159,7 +118,6 @@ describe('the coverage footer (D6) prices the named models and each remainder re
     expect(seg.text().replace(/\s+/g, ' ')).toContain(
       '$30.00 Copilot money is day-grain (provider reports no per-model dollars)',
     )
-    // Tooltip carries the full sentence from modelBucketNote (D6).
     expect(seg.attributes('title')).toBe(
       modelBucketNote(modelDriverKey(null, 'api-reconciled', 'provider-day-grain')),
     )
@@ -177,7 +135,6 @@ describe('the coverage footer (D6) prices the named models and each remainder re
     })
     const seg = w.find('[data-testid="model-split-footer-awaiting"]')
     expect(seg.text().replace(/\s+/g, ' ')).toContain('$30.00 awaiting provider detail')
-    // ONE segment for both transient reasons — no drift segment of its own.
     expect(w.text()).not.toContain('revision')
   })
 
@@ -196,7 +153,6 @@ describe('the coverage footer (D6) prices the named models and each remainder re
       denominatorUsd: 100,
       lane: 'attributed',
     })
-    // 25 (unknown) + 15 (surface-remainder) fold into ONE generic segment.
     expect(w.find('[data-testid="model-split-footer-remainder"]').text().replace(/\s+/g, ' ')).toContain(
       '$40.00 not split by model',
     )
@@ -236,7 +192,6 @@ describe('a remainder-ONLY response: zero category rows + footer, both widths an
     expect(w.find('[data-testid="model-split-footer"]').exists()).toBe(true)
     expect(w.find('[data-testid="model-split-footer-day-grain"]').text()).toContain('$70.00')
     expect(w.find('[data-testid="model-split-footer-awaiting"]').text()).toContain('$30.00')
-    // The empty-ranking copy points at the coverage line rather than at groups.
     expect(w.find('[data-testid="model-split-empty"]').text()).toContain('coverage line')
   })
 
@@ -280,7 +235,6 @@ describe('a remainder-ONLY response: zero category rows + footer, both widths an
     expect(footer.exists()).toBe(true)
     expect(footer.text().replace(/\s+/g, ' ')).toContain('$100.00 not split by model')
     expect(footer.text()).toContain('of billed spend')
-    // Tooltip: the billed no-model sentence still fits through modelBucketNote.
     expect(w.find('[data-testid="model-split-footer-remainder"]').attributes('title')).toBe(
       modelBucketNote(BILLED_NO_MODEL_KEY)!,
     )
@@ -315,8 +269,6 @@ describe('an empty panel says WHY it is empty', () => {
     expect(w.find('[data-testid="model-split-empty"]').text()).toContain(
       'No billed model breakdown derived for this period yet',
     )
-    // No "Σ billed $0.00" and no "Models named for $0.00" under it — both would
-    // read as measured zeros, the exact reading the sentence above denies.
     expect(w.find('[data-testid="model-split-lane-note"]').exists()).toBe(false)
     expect(w.find('[data-testid="model-split-footer"]').exists()).toBe(false)
   })

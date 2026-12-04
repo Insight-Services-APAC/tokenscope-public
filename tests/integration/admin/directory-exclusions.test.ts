@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Admin directory-exclusion CRUD (mig 0083) + the search-filter it drives.
- * Org-wide config (platform-admin); a region admin cannot edit.
- * Covers the match-all footgun rejection, the matched_existing_count warning,
- * and that a configured pattern removes the account from the people-picker.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -38,7 +32,7 @@ const finops = (): Session => ({ teammateId: FINOPS_ID, email: 'fx@x.test', disp
 const regionAdmin = (): Session => ({ teammateId: FINOPS_ID, email: 'fx@x.test', displayName: 'Fx', role: 'admin', regionId, orgPath: 'de' } as Session)
 
 beforeAll(async () => {
-  delete process.env.NUXT_GRAPH_DIRECTORY_MODE // mock directory
+  delete process.env.NUXT_GRAPH_DIRECTORY_MODE
   t = await startTestDb(); process.env.DATABASE_URL = t.url
   const [r] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('de', 'DE') RETURNING id::text AS id`
   regionId = r!.id
@@ -92,10 +86,6 @@ describe('admin directory-exclusions CRUD', () => {
     expect(listed.patterns.map((p) => p.id)).toContain(added.id)
   })
 
-  // RLS binds only a non-owner, and the test user owns the table (and is a superuser), so each
-  // case creates a throwaway NOLOGIN role inside its own transaction; the transaction never
-  // commits, so the role and any row go with it. The Admin twin proves the harness enforces
-  // nothing extra: the same insert under the platform-admin scope value succeeds.
   async function insertAs(scope: string): Promise<'inserted'> {
     const ROLLBACK = new Error('rollback')
     try {
@@ -123,7 +113,6 @@ describe('admin directory-exclusions CRUD', () => {
   })
 
   it('returns matched_existing_count so the UI can warn before excluding real people', async () => {
-    // A teammate whose stored email is on the onmicrosoft domain.
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, source)
       VALUES ('cld-1', 'someone-cld@contoso.onmicrosoft.com', 'X', ${regionId}::uuid, ${unitId}::uuid, 'developer', 'directory')`
     const added = (await addHandler(ev({ session: finops(), body: { pattern: '*@contoso.onmicrosoft.com' } }))) as { matched_existing_count: number }
@@ -131,21 +120,6 @@ describe('admin directory-exclusions CRUD', () => {
   })
 
   it('the ESCAPE-as-template-literal bug: an underscore pattern still matches its literal target (matched_existing_count agrees with isExcludedUpn over the same roster)', async () => {
-    /*
-     * Regression pin for the `ESCAPE '\'`-as-a-template-literal collapse
-     * (server/utils/sql-like.ts): written as a literal inside the SQL template,
-     * `ESCAPE '\'` becomes `ESCAPE ''` before Postgres ever sees it, which
-     * DISABLES escape processing entirely — a backslash in the LIKE body then
-     * means a literal backslash character, not "the next character is
-     * literal". upnGlobToSqlLike('*_svc@example.com') produces the body
-     * `%\_svc@example.com`: with escaping enabled that reads "ends with a
-     * literal underscore, svc@example.com"; with it disabled it reads "ends
-     * with an actual backslash character, underscore, svc@example.com" — which
-     * NO real email contains, so the broken form silently reports 0 instead
-     * of 1. This is the SAME "preview reports 0, admin approves blind"
-     * failure the story's Must-not-break section warns about, reached via a
-     * different route (an inert escape instead of a double escape).
-     */
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, source)
       VALUES
         ('svc-underscore', 'build_svc@example.com', 'Build Svc', ${regionId}::uuid, ${unitId}::uuid, 'developer', 'directory'),
@@ -153,16 +127,8 @@ describe('admin directory-exclusions CRUD', () => {
     const pattern = '*_svc@example.com'
     const added = (await addHandler(ev({ session: finops(), body: { pattern } }))) as { matched_existing_count: number }
 
-    // The literal underscore must match ONLY build_svc@example.com. A broken
-    // ESCAPE clause reports 0 (see above) — buildXsvc@example.com never
-    // matches either way, so this assertion alone pins the regression.
     expect(added.matched_existing_count).toBe(1)
 
-    // Preview (DB-side LIKE) and enforcement (isExcludedUpn / upnGlobMatches,
-    // in-process) must AGREE over the identical roster — the "Must not break"
-    // invariant: the retro-cleanup worker consumes isExcludedUpn, not the LIKE
-    // path, so a desync here means the preview lied about what the worker will
-    // actually do.
     const roster = ['build_svc@example.com', 'buildXsvc@example.com']
     const enforcementCount = roster.filter((upn) => isExcludedUpn(upn, [pattern])).length
     expect(enforcementCount).toBe(1)
@@ -175,8 +141,8 @@ describe('search filter honours the exclusion policy', () => {
     await t.client`INSERT INTO directory_exclusion_pattern (pattern) VALUES ('*@contoso.onmicrosoft.com')`
     const res = (await searchHandler(ev({ session: finops(), method: 'GET', url: '/x?q=rio' }))) as { results: { oid: string }[] }
     const oids = res.results.map((r) => r.oid)
-    expect(oids).toContain('dir-oid-0007') // standard account still pickable
-    expect(oids).not.toContain('dir-oid-0007-cld') // privileged account hidden
+    expect(oids).toContain('dir-oid-0007')
+    expect(oids).not.toContain('dir-oid-0007-cld')
   })
 
   it('FAIL-OPEN: with no pattern, the onmicrosoft account is still listed', async () => {
@@ -187,9 +153,8 @@ describe('search filter honours the exclusion policy', () => {
 
 describe('defense-in-depth: read-time validation', () => {
   it('SKIPS a match-all pattern that reached the table by a non-API path', async () => {
-    // A direct insert bypassing the POST validator (bulk import / psql fix).
     await t.client`INSERT INTO directory_exclusion_pattern (pattern) VALUES ('*')`
     const patterns = await loadDirectoryExclusionPatterns(t.db as unknown as Parameters<typeof loadDirectoryExclusionPatterns>[0])
-    expect(patterns).not.toContain('*') // never applied → picker isn't emptied
+    expect(patterns).not.toContain('*')
   })
 })

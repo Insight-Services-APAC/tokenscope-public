@@ -1,6 +1,61 @@
 // https://nuxt.com/docs/api/configuration/nuxt-config
 import pkg from './package.json' with { type: 'json' }
 
+// Routes left out of the typed route table (see `nitro.hooks` below for why):
+// ones no page calls, and ones pages call only with an explicit answer type. `/api/v1/instances/:instanceId` itself and the two OAuth
+// routes the consent page uses stay in.
+const MACHINE_ONLY_ROUTES = [
+  /^\/api\/health$/,
+  /^\/\.well-known\//,
+  /^\/demo-signin$/,
+  /^\/api\/v1\/(mcp|plugin|internal|setup|governance)(\/|$)/,
+  /^\/api\/v1\/oauth\/(register|revoke|token)$/,
+  /^\/api\/v1\/instances\/:instanceId\//,
+  // Called by pages, but every caller names the answer it expects (`$fetch<T>`), so leaving the
+  // table costs no type. Added when #737's routes took the table past the limit again.
+  /^\/api\/v1\/admin\/(mail|secrets)(\/|$)/,
+  /^\/api\/v1\/admin\/diagnostics\/secret-writer$/,
+  // The AI budget routes (issue 683): every page caller names its answer type
+  // (`useLazyFetch<T>`, `$fetch<T>`) or sends a PUT whose answer is unused, so leaving the table costs no type.
+  /^\/api\/v1\/ai-budget\//,
+  /^\/api\/v1\/me\/ai-budget$/,
+  // The admin enhancement sprint's routes (PR 855): every page caller names its answer type
+  // (`useFetch<T>`, `$fetch<T>`) or ignores the answer, so leaving the table costs no type.
+  /^\/api\/v1\/admin\/(governance-settings|overview|placement-check\/freshness|regions\/by-code\/:code|users\/bulk-region)$/,
+  // why(invariant): the Thresholds page names its answer type for the base allowance save and reset (`$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/base-allowance$/,
+  /^\/api\/v1\/me\/sessions\/suggestions$/,
+  // The reporting-lines routes (issue 710): the one card that calls them takes its endpoint as a
+  // string prop, names its answer type (`useLazyFetch<T>`, `$fetch<T>`) and sends a PUT whose answer
+  // is unused, so leaving the table costs no type. Added when they took the table past the limit.
+  /^\/api\/v1\/admin\/reporting-lines\//,
+  /^\/api\/v1\/me\/reporting-lines$/,
+  /^\/api\/v1\/reports\/region\/reporting-lines$/,
+  /^\/api\/v1\/reports\/cost-centres\/:ccId\/reporting-lines$/,
+  // Project cost feed and system identities (issue 711): the feed is called with a bearer token by other systems; the admin pages name their answer type.
+  /^\/api\/v1\/feed\//,
+  /^\/api\/v1\/admin\/system-clients(\/|$)/,
+  // why(invariant): the Workers page names its answer type for both retention routes, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/provider-retention(\/check)?$/,
+  // why(invariant): the activity-tags page names its answer type for both guidance routes (`useLazyFetch<T>`, `$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/activity-types\/guidance$/,
+  // why(invariant): the Agent 365 views' Microsoft, outlook and trust callers name their answer type (`$fetch<T>`, `useFetch<T>`, `useM365<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/m365\/limits\/units\/:ccId\/people$/,
+  /^\/api\/v1\/m365\/microsoft(\/|$)/,
+  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/outlook$/,
+  /^\/api\/v1\/reports\/finance\/trust$/,
+  // why(invariant): the agent run cost callers (the Agents admin page and its dialogs, the project page's agent section) name their answer type or ignore it, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/agents(\/|$)/,
+  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/agents$/,
+  // why(invariant): the everyday-users routes are each called with a named answer type (`useFetch<T>`, `$fetch<T>`, `useMyAssignmentsRead<T>`) or an unused answer, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/me\/(recap(\/dismiss)?|assignments)$/,
+  /^\/api\/v1\/me\/projects\/:code\/(close-out(\/export)?|statement(\/export)?|team\/ask)$/,
+  // why(invariant): the project statement (useFetch<ProjectCloseOutResponse>, its export by URL) and the suggested budget ($fetch<T>) name their answer type, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/pickers\/suggested-budget$/,
+  // why(invariant): the region leader callers (the leaders dialog, the org setup draft) name their answer type or ignore it, so leaving the table costs no type.
+  /^\/api\/v1\/admin\/regions\/:id\/leaders(\/|$)/,
+]
+
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
 
@@ -9,6 +64,13 @@ export default defineNuxtConfig({
   // with the override in package.json enabling it breaks `nuxt prepare`.
   // Re-enable once a devtools release depends on simple-git 4.
   devtools: { enabled: false },
+
+  // Issue 746: a production build logs only "Hydration completed but contains
+  // mismatches.", which names no node, so a mismatch seen on a deployed page
+  // could not be traced. This turns on Vue's own mismatch details
+  // (__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ and nothing else): the console
+  // then names the element and both renderings. A few KB of client code.
+  debug: { hydration: true },
 
   modules: ['@nuxt/ui', '@nuxt/eslint', 'nuxt-oidc-auth', 'nuxt-security', 'nuxt-echarts'],
 
@@ -188,28 +250,11 @@ export default defineNuxtConfig({
   // design); 'unsafe-inline' on style-src remains a known Epic-3
   // baseline gap that @nuxt/ui v4 requires.
   //
-  // Rate limiter — default 150 req/5min/IP is too tight for the E2E
-  // suite (single localhost IP, many dev-login cycles + API hits per
-  // test). Disable in dev mode (`NUXT_OIDC_AUTH_DEV_MODE=true`); keep
-  // default in sandbox/prod.
-  //
-  // IP keying (CORE-4): nuxt-security's default keys the bucket on the FIRST
-  // X-Forwarded-For hop, which is CLIENT-controlled behind Azure Front Door
-  // (AFD *appends* its hop) — a caller rotating fake XFF values bypasses the
-  // limit, and pinning a victim's IP exhausts their bucket. `ipHeader` (v2.5+)
-  // names a single trustworthy header instead. The trust gate is the SAME as
-  // getPublicRequestURL / require-front-door: only when AZURE_FRONT_DOOR_ID is
-  // enforced do requests carry AFD's headers, and the one to key on is
-  // X-Azure-SocketIP (the TCP peer AFD saw). X-Azure-ClientIP is NOT
-  // authoritative: it follows a caller's X-Forwarded-For (see
-  // server/api/v1/oauth/register.post.ts). That is a RUNTIME condition and this file
-  // is evaluated at BUILD time (see the OIDC note above), so we declare the
-  // ipHeader slot as an empty placeholder ('' → falls back to the default
-  // resolution) and let the runtime-config overlay fill it: deployments that
-  // set AZURE_FRONT_DOOR_ID must also set
-  //   NUXT_SECURITY_RATE_LIMITER_IP_HEADER=x-azure-socketip
-  // (Bicep sets both together; without AFD the placeholder keeps local /
-  // phase-1 behaviour unchanged).
+  // Rate limiting is server/middleware/rate-limit.ts (nuxt-security's limiter is
+  // off): its one key is an address, so everyone behind an office NAT shared one
+  // bucket. Signed-in requests are keyed on their session, anonymous ones on
+  // clientAddress() (server/utils/client-address.ts). Limits: RATE_LIMIT_*
+  // (docs/CONFIGURATION.md).
   security: {
     headers: {
       contentSecurityPolicy: {
@@ -219,18 +264,9 @@ export default defineNuxtConfig({
         'frame-ancestors': ["'none'"],
       },
       crossOriginEmbedderPolicy: 'unsafe-none',
+      strictTransportSecurity: { maxAge: 31_536_000, includeSubdomains: true, preload: false },
     },
-    // Bounded high limit in dev mode rather than full disable so a stray
-    // test loop still trips an upper bound. Production keeps the
-    // nuxt-security defaults (150/5min). `ipHeader: ''` is a runtime-override
-    // SLOT, not a working value: empty is falsy so nuxt-security falls back to
-    // the spoofable first-XFF hop until the deployment sets
-    // NUXT_SECURITY_RATE_LIMITER_IP_HEADER=x-azure-socketip — wired in lockstep
-    // with AZURE_FRONT_DOOR_ID in infra/modules/container-app.bicep (CORE-4).
-    rateLimiter:
-      process.env.NUXT_OIDC_AUTH_DEV_MODE === 'true'
-        ? { tokensPerInterval: 5000, interval: 'second', ipHeader: '' }
-        : { tokensPerInterval: 150, interval: 300_000, ipHeader: '' },
+    rateLimiter: false,
   },
 
   routeRules: {
@@ -264,5 +300,22 @@ export default defineNuxtConfig({
     // (docs/design/performance-observability-baseline.md O6a, dr-H10; the
     // 2026-08-20 cold-load capture moved 2.2 MB for 2.5 MB of resources).
     compressPublicAssets: { gzip: true, brotli: true },
+    hooks: {
+      // Nitro types `$fetch` from a generated table of every route. Checking a
+      // call's `method` option matches every route against every other one, so
+      // the work grows with the square of the table, and TypeScript gives up
+      // (TS2589, at whichever call it reaches first) once it is too large.
+      // That happened at about 250 routes (issue 676). Most routes in
+      // MACHINE_ONLY_ROUTES are called by devices, MCP and OAuth clients and
+      // the worker jobs, never by a page; the rest are called only with an
+      // explicit answer type. So they leave the table and no page loses a type. A page
+      // that does call one no longer gets that route's own answer type and has
+      // to say what it expects.
+      'types:extend'(types) {
+        types.routes = Object.fromEntries(
+          Object.entries(types.routes).filter(([route]) => !MACHINE_ONLY_ROUTES.some((r) => r.test(route))),
+        )
+      },
+    },
   },
 })

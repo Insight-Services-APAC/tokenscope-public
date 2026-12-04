@@ -1,39 +1,40 @@
-/*
- * tagSessionTx — the shared "tag / re-tag a Claude conversation" primitive,
- * extracted from POST /api/v1/me/sessions/{sid}/assign so BOTH the web Re-tag
- * dialog and the agentic MCP `tag_session` tool drive the SAME logic:
- *
- *   - project_id: uuid  → assign / re-point to a BUDGET (a project of any type —
- *                         billable / pursuit / internal; membership-gated)
- *   - project_id: null  → move OFF budget (unallocated)
- *   - activity:   string→ tag an activity (the orthogonal categorisation axis)
- *   - activity:   null  → clear the activity
- *
- * This is TAGGING (categorising spend), never BUDGET ALLOCATION (admin-only).
- *
- * MUST run inside a transaction — the ownership read, the ended-target FOR UPDATE,
- * the boundary-preserving ledger UPDATE, the session_assignment write, and the
- * audit are one atomic unit. Ownership is AR-based (explicit teammate_id filters,
- * not RLS), so it is identical whether called from the cookie path or the bearer
- * path. Throws createError (403/404/409) on ownership / ended-target / membership.
- */
 import { createError } from 'h3'
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { recordAuditEvent } from '../db/audit'
 import { endedProjectExpr } from '../db/project-predicates'
 import { sessionTagXactLock } from '../db/advisory-lock'
+import { ladderEndedProjectSql, ladderSharesSql, onLadderSql, unplacedMoneyShareSql } from '../usage/ladder'
+import { M365_TOOL } from '../m365/people'
+import { m365SessionUsableSql } from '../m365/sessions'
+import { assertDaysNotArchived, lockArchiveFloor, sessionDays } from '../usage/archive-guard'
+import {
+  assertMayTagTo,
+  frozenOnEndedError,
+  rebuildSpanWhereAssigned,
+  releaseSessionsToLadder,
+  sessionTagCells,
+  type SessionCell,
+} from '../usage/own-choice'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
+const AR_ON_LADDER = onLadderSql(sql`ar.project_id`, sql`ar.project_basis`)
+
+// why(invariant): the write and the preview share this predicate so they cannot disagree on which rows move.
+function notFrozenCellsSql(frozenCells: readonly SessionCell[]) {
+  return frozenCells.length === 0
+    ? sql``
+    : sql`AND NOT (${AR_ON_LADDER} AND (ar.tool, (ar.ts_event AT TIME ZONE 'UTC')::date) IN (${sql.join(
+        frozenCells.map((c) => sql`(${c.tool}, ${c.day}::date)`),
+        sql`, `,
+      )}))`
+}
+
 export interface TagAxes {
-  /** Whether the project axis is being SET (true) or preserved (false). */
   setProject: boolean
-  /** The target project id when setProject (null = move off budget). */
   projectVal: string | null
-  /** Whether the activity axis is being SET (true) or preserved (false). */
   setActivity: boolean
-  /** The activity label when setActivity (null = clear). */
   activityVal: string | null
 }
 
@@ -44,6 +45,7 @@ export interface TagResult {
   project_code: string | null
   activity: string | null
   attribution: 'updated'
+  kept_on_ended: { project_code: string; days: number } | null
 }
 
 export async function tagSessionTx(
@@ -53,20 +55,15 @@ export async function tagSessionTx(
   axes: TagAxes,
   opts: {
     actorSystem: string
-    /** The driving OAuth client (BearerTeammate.clientId) — MCP callers only; the web Re-tag dialog has no OAuth client to name. */
     clientId?: string | null
   },
 ): Promise<TagResult> {
   const { setProject, projectVal, setActivity, activityVal } = axes
 
-  // Serialise against other tags of this session (or both capture the same stale
-  // snapshot below and the upsert reverts a PRESERVED axis) and against the read
-  // joiner, which takes the same lock to stamp activity on the rows it inserts.
+  await lockArchiveFloor(tx)
   await tx.execute(sessionTagXactLock(conversationId, teammateId))
 
-  // Ownership: the conversation must have attribution_record rows for ME (the
-  // joiner writes them from the unspoofable attestation, incl. itemised
-  // unallocated rows).
+  // why(security): ownership uses explicit teammate_id filters, not RLS.
   const [owned] = await tx.execute<{ n: string }>(sql`
     SELECT COUNT(*)::text AS n
     FROM attribution_record
@@ -76,15 +73,13 @@ export async function tagSessionTx(
     throw createError({ statusCode: 403, statusMessage: 'Session does not belong to you, or is not recorded yet' })
   }
 
-  // Current state for the PRESERVED axes (CORE-1). The session_assignment row is
-  // the DECISION RECORD — after a boundary-preserving re-tag (D2a) the ledger
-  // legitimately holds rows split between an ENDED project X and successor Y, so
-  // the old MAX(project_id::text) snapshot picked an arbitrary (textually
-  // largest) project and could silently revert the session to the ended one on
-  // an activity-only tag. No assignment row yet → fall back to the ledger, but
-  // only over rows NOT frozen to an ended project (the same rows a re-tag moves).
-  const [assignment] = await tx.execute<{ project_id: string | null; activity: string | null }>(sql`
-    SELECT project_id::text AS project_id, activity
+  const [assignment] = await tx.execute<{
+    project_id: string | null
+    activity: string | null
+    dismissed: boolean
+    no_project: boolean
+  }>(sql`
+    SELECT project_id::text AS project_id, activity, dismissed_at IS NOT NULL AS dismissed, no_project
     FROM session_assignment
     WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
     LIMIT 1
@@ -105,63 +100,44 @@ export async function tagSessionTx(
         )
     `)
     currentProject = ledger?.project_id ?? null
-    // NOT the ledger's activity (#475): with no assignment row nobody has tagged
-    // an activity, so whatever the rows carry is the joiner-stamped folder
-    // default. Carrying it here would record it as a MANUAL tag on a project-only
-    // re-tag, and the session would stop following the folder default. The rows
-    // keep showing it either way: only `setActivity` rewrites their activity.
     currentActivity = null
   }
 
-  // Budget gate + lookup — only when SETTING a non-null project.
+  await assertDaysNotArchived(tx, await sessionDays(tx, teammateId, [conversationId]))
+
+  let frozenCells: SessionCell[] = []
+  let keptOnEnded: TagResult['kept_on_ended'] = null
+  let movableCells: SessionCell[] = []
+  if (setProject) {
+    const cells = await sessionTagCells(tx, teammateId, conversationId)
+    frozenCells = cells.frozen
+    movableCells = cells.movable
+    if (frozenCells.length > 0) {
+      const code = frozenCells.map((c) => c.ended_code as string).sort()[0]!
+      if (movableCells.length === 0) throw frozenOnEndedError('session', code)
+      keptOnEnded = { project_code: code, days: new Set(frozenCells.map((c) => c.day)).size }
+    }
+  }
+
   let cou: string | null = null
   let projCode: string | null = null
   if (setProject && projectVal !== null) {
-    // MEMBERSHIP FIRST (server-api-app:idor:0005): checking project_assignment
-    // before ever reading the project row means an UNKNOWN project_id and a
-    // REAL project_id the caller isn't a member of hit the IDENTICAL 403 —
-    // neither the project's existence, its code, nor its ended-state is ever
-    // disclosed to a non-member. (project_assignment.project_id is a FK onto
-    // project, so "a live assignment exists" ⇒ "the project exists" — this one
-    // check also stands in for a not-found check; there is no separate
-    // "Budget not found" branch left to reach.)
-    const member = await tx.execute(sql`
-      SELECT 1 FROM project_assignment
-      WHERE project_id = ${projectVal}::uuid AND teammate_id = ${teammateId}::uuid AND effective @> now()
-      LIMIT 1
-    `)
-    if (member.length === 0) {
-      throw createError({
-        statusCode: 403,
-        statusMessage: 'Forbidden',
-        data: {
-          type: 'https://tokenscope.example.com/errors/not-a-member',
-          title: 'Not a member of this budget',
-          status: 403,
-          detail: 'You can only assign sessions to budgets you are a member of.',
-        },
-      })
-    }
+    // why(security): check the gate before reading the project row so an unknown and a real unrelated project id both return the identical 403.
+    await assertMayTagTo(
+      tx,
+      teammateId,
+      projectVal,
+      movableCells.map((c) => ({ tool: c.tool, day: c.day })),
+      'sessions',
+    )
 
-    // FOR UPDATE: lock the target so a concurrent end_date PATCH can't slip the
-    // project into "ended" between this check and the ledger UPDATE below —
-    // still reached (and the lock still taken) before that UPDATE, just after
-    // membership is confirmed rather than before. ended is computed via the
-    // SAME endedProjectExpr the rest of the codebase uses for "is this
-    // project ended", not a second JS-clock definition that could disagree
-    // with it inside one transaction.
     const [p] = await tx.execute<{ code: string; cost_owning_unit_id: string; ended: boolean }>(sql`
       SELECT code, cost_owning_unit_id::text AS cost_owning_unit_id, ${endedProjectExpr('project')} AS ended
       FROM project WHERE id = ${projectVal}::uuid LIMIT 1
       FOR UPDATE
     `)
-    // Membership implies existence (the FK above) — defensive, not a
-    // reachable path in practice.
     if (!p) throw createError({ statusCode: 404, statusMessage: 'Budget not found' })
     if (p.ended) {
-      // Only reached for a CONFIRMED member (the membership check above ran
-      // first), so naming the budget's code here is a real affordance, not a
-      // leak — a non-member never gets this far.
       throw createError({
         statusCode: 409,
         statusMessage: 'Budget has ended',
@@ -177,25 +153,23 @@ export async function tagSessionTx(
     cou = p.cost_owning_unit_id
   }
 
-  // Apply to the ledger. BOUNDARY PRESERVATION (D2a): do NOT move rows already
-  // frozen to an ENDED project — those are X's legitimate pre-end earnings; a
-  // re-tag to successor Y moves only the unallocated/active-project rows.
-  // ts_recorded = now() on every ledger mutation: "when this row was
-  // (re)written". The aggregate-rollup worker keys its recompute set on
-  // ts_recorded, so bumping it here is what re-keys a re-tagged
-  // conversation's days into attribution_aggregate — covering EVERY tag
-  // path (project move, activity-only, full clear) with one signal.
   if (setProject) {
+    const notFrozen = notFrozenCellsSql(frozenCells)
     await tx.execute(sql`
       UPDATE attribution_record ar
          SET project_id = ${projectVal}::uuid, cost_owning_unit_id = ${cou}::uuid,
+             project_basis = ${projectVal === null ? 'person-none' : 'person-tag'},
              ts_recorded = now()
        WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
          AND NOT EXISTS (
            SELECT 1 FROM project px
             WHERE px.id = ar.project_id AND ${endedProjectExpr('px')}
          )
+         ${notFrozen}
     `)
+    await rebuildSpanWhereAssigned(tx, teammateId, movableCells.map((c) => c.day))
+  } else if (assignment?.dismissed) {
+    await releaseSessionsToLadder(tx, teammateId, [conversationId])
   }
   if (setActivity) {
     await tx.execute(sql`
@@ -204,44 +178,24 @@ export async function tagSessionTx(
     `)
   }
 
-  // Record the decision in session_assignment, preserving the untouched axis from
-  // the LEDGER's current state. If BOTH axes end up null, delete the row rather
-  // than violate the project-or-activity-or-dismissed CHECK.
-  //
-  // DISMISSAL (mig 0094) interacts with both branches, deliberately:
-  //   - tagging supersedes a dismissal → the upsert clears dismissed_at, so a
-  //     tagged item is never also "dismissed";
-  //   - clearing BOTH axes deletes the row, which also lifts any dismissal —
-  //     "clear this session" means "put it back in the queue", not "leave it
-  //     dismissed with no tags".
   const finalProject = setProject ? projectVal : currentProject
-  // A project-only tag keeps the session's MANUAL activity (from its assignment
-  // row); a folder default stays a default (see currentActivity above).
+  const finalNoProject = setProject ? projectVal === null : (assignment?.no_project ?? false)
   const finalActivity = setActivity ? activityVal : currentActivity
-  if (finalProject === null && finalActivity === null) {
+  if (finalProject === null && finalActivity === null && !finalNoProject) {
     await tx.execute(sql`
       DELETE FROM session_assignment
       WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
     `)
   } else {
     await tx.execute(sql`
-      INSERT INTO session_assignment (claude_session_id, teammate_id, project_id, activity, source)
-      VALUES (${conversationId}, ${teammateId}::uuid, ${finalProject}::uuid, ${finalActivity}, 'manual')
+      INSERT INTO session_assignment (claude_session_id, teammate_id, project_id, activity, no_project, source)
+      VALUES (${conversationId}, ${teammateId}::uuid, ${finalProject}::uuid, ${finalActivity}, ${finalNoProject}, 'manual')
       ON CONFLICT (claude_session_id, teammate_id) DO UPDATE SET
-        project_id = ${finalProject}::uuid, activity = ${finalActivity}, source = 'manual',
-        created_at = now(), dismissed_at = NULL, dismissed_cost_usd = NULL
+        project_id = ${finalProject}::uuid, activity = ${finalActivity}, no_project = ${finalNoProject},
+        source = 'manual', created_at = now(), dismissed_at = NULL, dismissed_cost_usd = NULL
     `)
   }
 
-  // audit_event.subject_id is UUID, but a Claude session.id is TEXT (a UUID in
-  // practice, but not enforced anywhere in the ingest chain). Guard the cast so a
-  // non-UUID conversation id can NEVER abort the whole tag transaction with a
-  // 22P02 — the MCP tool lets an agent drive arbitrary session_id strings. The id
-  // is preserved in the payload regardless of shape.
-  //
-  // An activity-only tag keeps the session's project: name its code too, so the
-  // caller (/tokenscope:activity, the Copilot skill) does not report "no project"
-  // for a session that still has one. A project the caller cannot see stays null.
   if (projCode === null && finalProject !== null) {
     const [kept] = await tx.execute<{ code: string | null }>(sql`
       SELECT code FROM project WHERE id = ${finalProject}::uuid
@@ -260,6 +214,8 @@ export async function tagSessionTx(
       project_id: finalProject,
       project_code: projCode,
       activity: finalActivity,
+      ...(finalNoProject ? { not_on_a_project: true } : {}),
+      ...(keptOnEnded ? { kept_on_ended: keptOnEnded } : {}),
       ...(opts.clientId ? { client_id: opts.clientId } : {}),
     },
   })
@@ -271,5 +227,128 @@ export async function tagSessionTx(
     project_code: projCode,
     activity: finalActivity,
     attribution: 'updated',
+    kept_on_ended: keptOnEnded,
   }
+}
+
+// why(invariant): amounts are the stored decimal text, not floats, so a confirmation compares what the database holds.
+export type MoveSource = {
+  project_id: string | null
+  display_name: string | null
+  usd: string
+  credits: string
+}
+
+export interface SessionMovePreview {
+  to: { id: string; display_name: string } | null
+  sources: MoveSource[]
+  moves_off_budget: boolean
+}
+
+export async function previewSessionMove(
+  tx: Tx,
+  teammateId: string,
+  sessionId: string,
+  toProjectId: string | null,
+): Promise<SessionMovePreview> {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)
+  // why(invariant): a Microsoft 365 session is looked for first and locked FOR UPDATE, the order and the lock the real tag uses, so the preview and the write see one session and one amount.
+  const m365 = isUuid
+    ? [
+        ...(await tx.execute<{ day: string; credits: string; project_id: string | null; basis: string | null; display_name: string | null; own_ended: string | null; ladder_ended: string | null }>(sql`
+          SELECT s.day::text AS day, s.credits::text AS credits, s.project_id::text AS project_id, s.project_basis AS basis, fp.display_name,
+                 (SELECT px.code FROM project px WHERE px.id = s.project_id AND ${endedProjectExpr('px')}) AS own_ended,
+                 CASE WHEN ${onLadderSql(sql`s.project_id`, sql`s.project_basis`)}
+                      THEN ${ladderEndedProjectSql(sql`s.teammate_id`, sql`${M365_TOOL}::text`, sql`s.day`)} END AS ladder_ended
+            FROM m365_session s
+            LEFT JOIN project fp ON fp.id = s.project_id
+           WHERE s.id = ${sessionId}::uuid AND s.teammate_id = ${teammateId}::uuid
+             AND ${m365SessionUsableSql(sql`s`)}
+             FOR UPDATE OF s`)),
+      ][0]
+    : undefined
+  if (!m365) {
+    const [owned] = await tx.execute<{ n: string }>(sql`
+      SELECT COUNT(*)::text AS n
+      FROM attribution_record
+      WHERE claude_session_id = ${sessionId} AND teammate_id = ${teammateId}::uuid
+    `)
+    if (Number(owned?.n ?? 0) === 0) {
+      throw createError({ statusCode: 403, statusMessage: 'Session does not belong to you, or is not recorded yet' })
+    }
+  }
+
+  let frozenCells: SessionCell[] = []
+  let movableCells: SessionCell[]
+  if (m365) {
+    const endedCode = m365.own_ended ?? m365.ladder_ended
+    if (endedCode !== null) throw frozenOnEndedError('session', endedCode)
+    movableCells = [{ tool: M365_TOOL, day: m365.day, open_rows: 1, ladder_rows: 0, ended_code: null }]
+  } else {
+    const cells = await sessionTagCells(tx, teammateId, sessionId)
+    frozenCells = cells.frozen
+    movableCells = cells.movable
+    if (frozenCells.length > 0 && movableCells.length === 0) {
+      throw frozenOnEndedError('session', frozenCells.map((c) => c.ended_code as string).sort()[0]!)
+    }
+  }
+
+  // why(security): the membership gate runs first, as in the write, so an unknown and an unrelated project id read the same. "No project" has no gate, as in the write.
+  let to: SessionMovePreview['to'] = null
+  if (toProjectId !== null) {
+    await assertMayTagTo(tx, teammateId, toProjectId, movableCells.map((c) => ({ tool: c.tool, day: c.day })), m365 ? 'usage' : 'sessions')
+    const [target] = await tx.execute<{ id: string; display_name: string; ended: boolean }>(sql`
+      SELECT id::text AS id, display_name, ${endedProjectExpr('project')} AS ended FROM project WHERE id = ${toProjectId}::uuid LIMIT 1`)
+    if (!target) throw createError({ statusCode: 404, statusMessage: 'Budget not found' })
+    if (target.ended) throw createError({ statusCode: 409, statusMessage: 'Budget has ended' })
+    to = { id: target.id, display_name: target.display_name }
+  }
+
+  const cells = m365
+    ? sql`SELECT ${M365_TOOL}::text AS tool, ${m365.day}::date AS day, ${m365.project_id}::uuid AS project_id,
+                 ${m365.basis}::text AS basis, 0::numeric AS usd, ${m365.credits}::numeric AS credits`
+    : sql`SELECT ar.tool AS tool, (ar.ts_event AT TIME ZONE 'UTC')::date AS day, ar.project_id AS project_id,
+                 ar.project_basis AS basis, SUM(ar.cost_usd) AS usd, 0::numeric AS credits
+            FROM attribution_record ar
+           WHERE ar.claude_session_id = ${sessionId} AND ar.teammate_id = ${teammateId}::uuid
+             AND NOT EXISTS (
+               SELECT 1 FROM project px
+                WHERE px.id = ar.project_id AND ${endedProjectExpr('px')}
+             )
+             ${notFrozenCellsSql(frozenCells)}
+           GROUP BY 1, 2, 3, 4`
+  const sources = [...(await tx.execute<MoveSource>(moveSourcesSql(teammateId, cells, toProjectId)))]
+  return { to, sources, moves_off_budget: sources.some((s) => s.project_id !== null) }
+}
+
+// why(invariant): spend with no project of its own already counts towards the budgets its dated shares name (the resolution the reports use), so each share is its own source and only the unplaced remainder is unallocated; shares already on the target do not move. Amounts stay unrounded so the signed re-check is exact.
+function moveSourcesSql(teammateId: string, cells: SQL, toProjectId: string | null): SQL {
+  const teammate = sql`${teammateId}::uuid`
+  const onLadder = onLadderSql(sql`c.project_id`, sql`c.basis`)
+  const unplaced = unplacedMoneyShareSql(teammate, sql`c.tool`, sql`c.day`, sql`c.basis`)
+  return sql`
+    WITH cells AS (${cells}),
+    parts AS (
+      SELECT c.project_id, c.usd, c.credits FROM cells c WHERE c.project_id IS NOT NULL
+      UNION ALL
+      SELECT NULL::uuid, c.usd, c.credits FROM cells c
+       WHERE c.project_id IS NULL AND c.basis IS NOT DISTINCT FROM 'person-none'
+      UNION ALL
+      SELECT sh.project_id, c.usd * sh.pct / 100, c.credits * sh.pct / 100
+        FROM cells c
+       CROSS JOIN LATERAL ${ladderSharesSql(teammate, sql`c.tool`, sql`c.day`)} sh
+       WHERE ${onLadder} AND sh.live
+      UNION ALL
+      SELECT NULL::uuid, c.usd * ${unplaced}, c.credits * ${unplaced}
+        FROM cells c
+       WHERE ${onLadder}
+    )
+    SELECT pt.project_id::text AS project_id, fp.display_name,
+           SUM(pt.usd)::text AS usd, SUM(pt.credits)::text AS credits
+      FROM parts pt
+      LEFT JOIN project fp ON fp.id = pt.project_id
+     WHERE pt.project_id IS DISTINCT FROM ${toProjectId}::uuid
+     GROUP BY pt.project_id, fp.display_name
+    HAVING SUM(pt.usd) <> 0 OR SUM(pt.credits) <> 0
+     ORDER BY SUM(pt.usd) DESC, SUM(pt.credits) DESC, pt.project_id NULLS LAST`
 }

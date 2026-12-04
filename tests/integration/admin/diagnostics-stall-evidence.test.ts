@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/diagnostics — the workers[] STALL EVIDENCE fields (PR #319).
- * A module test is not a route test (CLAUDE.md rule 10): decideReadPathAlert /
- * streakSourceCoverage are proven elsewhere, but the SQL projection that turns
- * worker_run.result->'sourceCoverage' into the operator's page is only exercised
- * through the handler. Pins, against real Postgres:
- *   - a rows-arrived reader run surfaces sourceCoverage + rowsReceived +
- *     newEventsSeen on the azure-monitor-read row;
- *   - a run recorded BEFORE the probe shipped (no sourceCoverage key) surfaces
- *     null on all four, so the UI shows "?" (unknown), never a fabricated 0;
- *   - RBAC: a developer is refused.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'

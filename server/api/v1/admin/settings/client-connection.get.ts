@@ -1,10 +1,3 @@
-/*
- * GET /api/v1/admin/settings/client-connection — the "Client connection" policy
- * (mig 0151) for the admin card. Platform-admin only, like the PUT.
- *
- * `configured: false` means no row is stored and the values are the defaults the
- * dialog falls back to.
- */
 import { defineEventHandler } from 'h3'
 import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'

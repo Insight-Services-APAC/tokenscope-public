@@ -1,11 +1,3 @@
-/*
- * GET /api/v1/pickers/teammates?q= — existing, active, confirmed teammates by
- * name or email, for PM pickers and member adds (A13). Any signed-in teammate:
- * names and emails are already open through the directory
- * (docs/security-model.md). It never provisions from the directory (A2).
- *
- * Contract (shared with the PM-powers track): { teammates: [{ id, display_name, email }] }.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -28,6 +20,7 @@ export default defineEventHandler(async (event) => {
       SELECT id::text AS id, display_name, email
       FROM teammate
       WHERE is_active AND provisional IS NOT TRUE
+        AND signed_in_at IS NOT NULL
         AND (display_name ILIKE ${like} ESCAPE ${LIKE_ESCAPE} OR email ILIKE ${like} ESCAPE ${LIKE_ESCAPE})
       ORDER BY display_name NULLS LAST, email
       LIMIT ${query.limit}

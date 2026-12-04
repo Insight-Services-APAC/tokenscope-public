@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * #641: every short month in the product comes from ONE table, so September
- * reads "Sep" everywhere. Node's (and current browsers') en-GB data says "Sept",
- * so each case here goes red if its formatter falls back to Intl's own word.
- */
 import { describe, it, expect } from 'vitest'
 import { MONTH_SHORT, formatMonthWords, monthShort } from '../../../shared/format/month-words'
 import { fmtInstant, fmtSessionSpan, fmtUtcDay } from '../../../app/composables/useFormat'
@@ -27,7 +22,6 @@ describe('the month table (#641)', () => {
   })
 
   it('reads the month in the formatter zone, not the host zone', () => {
-    // 30 Sep 23:30 UTC is already 1 Oct in Sydney.
     const t = Date.UTC(2026, 8, 30, 23, 30)
     expect(formatMonthWords('en-GB', { day: 'numeric', month: 'short', timeZone: 'Australia/Sydney' }, t)).toBe('1 Oct')
     expect(formatMonthWords('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }, t)).toBe('30 Sep')

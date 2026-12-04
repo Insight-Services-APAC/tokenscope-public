@@ -1,13 +1,6 @@
 <script setup lang="ts">
-/*
- * AdminNavIcon — decorative inline glyphs for the admin sidebar. Purely
- * presentational (aria-hidden); the adjacent text label always carries the
- * meaning, so no icon-only affordance exists. 16px stroke icons.
- */
 defineProps<{ name: string }>()
 
-// Minimal stroke-path set keyed by AdminNavItem.icon. Unknown keys fall back
-// to a neutral dot so a new item never renders blank.
 const PATHS: Record<string, string> = {
   home: 'M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z',
   people: 'M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6M22 19v-1a4 4 0 0 0-3-3.9M16 4.1a4 4 0 0 1 0 7.8',

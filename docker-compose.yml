@@ -11,6 +11,15 @@
 #
 # Inside a cw container, scripts/dev-stack.sh layers docker-compose.cw.yml on
 # top: no published ports, services joined to the cw network by container name.
+#
+# Optional agent run cost (docs/RUN-LOCALLY.md): the app is not a service here. If you run the
+# app image as a service of your own, give it these (a service principal with Storage Blob Data
+# Reader on the export container, not the whole storage account); with the first one unset the feature is off.
+#     NUXT_AGENT_COST_EXPORT_CONTAINER_URL: https://<account>.blob.core.windows.net/<container>
+#     NUXT_AGENT_COST_EXPORT_PATH: <directory>   # holds one or more exports, each in its own <export name> folder
+#     AZURE_TENANT_ID: <tenant id>
+#     AZURE_CLIENT_ID: <service principal application id>
+#     AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET}   # from your shell or an env file, never written here
 
 name: tokenscope
 

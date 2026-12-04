@@ -1,10 +1,3 @@
-/*
- * drill-lanes — the pure dominant-lane pick behind FinanceDrill's per-teammate
- * badge (lane-visuals V3, r1-F7/r2-5). Pins the design semantics: largest lane
- * wins, ties resolve to canonical (input) order so the badge never flickers,
- * the share is a fraction of the ROW's charge, the others itemise largest-first,
- * and a $0/credit-only row gets NO badge (null, never NaN).
- */
 import { describe, it, expect } from 'vitest'
 import { dominantLaneOf } from '../../../app/components/reporting/finance/drill-lanes'
 
@@ -44,8 +37,6 @@ describe('dominantLaneOf', () => {
   })
 
   it('MIXED-sign lanes (a credit/adjustment) suppress the share — badge keeps lane + $, sharePct null (r3-5)', () => {
-    // top.usd (100) / chargeUsd (70) would read "143%" — not a share. The badge
-    // still names the dominant lane and carries its $; the tooltip still itemises.
     const b = dominantLaneOf([lane('claude', 100), lane('claude-ai', -30)], 70)!
     expect(b.lane).toBe('claude')
     expect(b.usd).toBe(100)

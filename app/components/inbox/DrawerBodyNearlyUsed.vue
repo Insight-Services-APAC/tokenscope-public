@@ -1,18 +1,8 @@
 <script setup lang="ts">
-/*
- * DrawerBodyNearlyUsed — "Budget nearly used" (#575), raised once per project
- * per month at 80% of the budget in force (server/workers/budget-alert.ts).
- *
- * The figures are the run that raised the alert, and so is the pace line: it
- * is drawn with the same `budgetPace` / `projectedMonthEnd` My projects uses,
- * from the UTC day of the month the server counted (`dayOfMonth`), never the
- * browser's clock. Before PACE_MIN_DAYS there is no pace line, as on My
- * projects. Body fields may be missing on an odd item: each renders "not
- * recorded on this alert" rather than a blank or $0.00.
- */
 import UiPbar from '../ui/Pbar.vue'
 import UiBadge from '../ui/Badge.vue'
-import { fmtUsd } from '../../composables/useFormat'
+import { computed } from 'vue'
+import { fmtInstant, fmtUsd } from '../../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
 import {
   PACE_MIN_DAYS,
@@ -21,16 +11,12 @@ import {
   budgetPaceLabel,
   projectedMonthEnd,
 } from '../../composables/useRagState'
-import { MISSING } from './drawer-copy'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { MISSING, NOT_JUDGED_LINE } from './drawer-copy'
 
 const props = defineProps<{
   body: Record<string, unknown>
-  /* Whether THIS reader can open the budget editor (the list route emits the
-   * allocation link only then). The alert also reaches contributors, who
-   * cannot add a top-up. */
   canTopUp?: boolean
-  /* #642: the item was closed by the period-end sweep or a raised budget, so
-   * advice about acting on it no longer applies and is not shown. */
   closed?: boolean
 }>()
 
@@ -43,6 +29,9 @@ const usedUsd = num('usedUsd')
 const capUsd = num('capUsd')
 const day = num('dayOfMonth')
 const daysInMonth = num('daysInMonth')
+const { timeZone: viewerZone } = useViewerZone()
+const notJudgedRaw = props.body.notJudgedSince
+const notJudgedSince = computed(() => (typeof notJudgedRaw === 'string' ? fmtInstant(notJudgedRaw, viewerZone.value) : null))
 const pct = usedUsd !== null && capUsd !== null && capUsd > 0 ? usedUsd / capUsd : null
 
 const pace =
@@ -85,6 +74,9 @@ const monthEnd = (() => {
         Too early in the month to project.
       </p>
       <p class="mt-2 text-[11px] text-carbon-3">These figures are from when the alert was sent. The project page shows today's.</p>
+      <p v-if="notJudgedSince" class="mt-2 text-xs text-carbon-2 leading-relaxed" data-testid="nearly-used-not-judged">
+        {{ NOT_JUDGED_LINE(notJudgedSince) }}
+      </p>
     </div>
     <div v-if="!closed">
       <h3 class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 mb-2">What you can do</h3>

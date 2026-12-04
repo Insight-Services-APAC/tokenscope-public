@@ -1,27 +1,12 @@
 <script setup lang="ts">
-/*
- * AdminWorkerRunsPanel — the recent runs of ONE worker, and the drill-down into
- * a single run.
- *
- * Why: docs/design/alert-diagnosability.md D5. An operator paged by ops-alert
- * opened Admin → Workers and could see only `95 runs · p50 1.7s`. The run that
- * raised the alert took 5 293 ms; a median cannot show a tail, and there was no
- * route from this page to the run itself. The data was already in the API.
- *
- * Both reads are ON DEMAND — a `$fetch` on mount (the panel only mounts after a
- * click) and a second on opening a run. Nothing here runs at page setup, which
- * is what keeps the workers page inside the navigation budget
- * (docs/design/admin-nav-responsiveness.md D1: setup awaits no network call).
- *
- * The list is the RAW ledger, newest first: no bucketing and no invented
- * "healthy/slow" verdict. The only computed emphasis is the slowest run in the
- * window — a fact about the rows on screen, not a threshold (D5).
- */
+import { blankIfEmpty } from '#shared/admin/names'
 import { computed, onMounted, ref } from 'vue'
 import { fmtDurationMs, fmtInstant } from '../../composables/useFormat'
 import type { WorkerRunDetailData } from './WorkerRunDetail.vue'
+import { useViewerZone } from '../../composables/useViewerZone'
 
-/** A row of GET /api/v1/admin/worker-runs?worker=<name>. */
+const { timeZone: viewerZone } = useViewerZone()
+
 interface WorkerRunRow {
   id: string
   worker: string
@@ -35,9 +20,7 @@ interface WorkerRunRow {
 
 const props = withDefaults(defineProps<{
   worker: string
-  /** How much history to pull. 30 runs is ~7 h of a 15-minute job. */
   limit?: number
-  /** Run detail is platform-admin only (GET worker-runs/[id]). */
   canOpenDetail?: boolean
 }>(), { limit: 30, canOpenDetail: true })
 
@@ -61,11 +44,6 @@ async function loadRuns() {
 }
 onMounted(loadRuns)
 
-/*
- * The slowest run AMONG THE ROWS SHOWN. Not a health verdict — the marker says
- * "this is the tail of what you are looking at", which is exactly the thing p50
- * hides. Runs with no recorded duration (reaped rows) cannot compete for it.
- */
 const slowestRunId = computed<string | null>(() => {
   let best: WorkerRunRow | null = null
   for (const r of runs.value ?? []) {
@@ -82,15 +60,13 @@ function statusKind(s: string): BadgeKind {
   if (s === 'running') return 'rag-amber'
   return 'neutral'
 }
-/** An instant, not a day bucket — viewer's zone (CLAUDE.md, the clock). */
 function fmtStamp(iso: string | null): string {
-  return fmtInstant(iso)
+  return blankIfEmpty(fmtInstant(iso, viewerZone.value))
 }
 function msTitle(ms: number | null): string {
-  return ms === null ? 'No duration recorded for this run' : `${ms.toLocaleString()} ms`
+  return ms === null ? 'No duration recorded for this run' : `${ms.toLocaleString('en-US')} ms`
 }
 
-// ── one run's detail ────────────────────────────────────────────────────────
 const openRunId = ref<string | null>(null)
 const detail = ref<WorkerRunDetailData | null>(null)
 const detailPending = ref(false)
@@ -109,10 +85,10 @@ async function openRun(id: string) {
   detailPending.value = true
   try {
     const d = await $fetch<WorkerRunDetailData>(`/api/v1/admin/worker-runs/${id}`)
-    if (openRunId.value !== reqId) return // a newer selection superseded this fetch
+    if (openRunId.value !== reqId) return
     detail.value = d
   } catch {
-    if (openRunId.value !== reqId) return // ignore a stale failure
+    if (openRunId.value !== reqId) return
     detailError.value = 'Failed to load run detail (it may have been cleaned up).'
   } finally {
     if (openRunId.value === reqId) detailPending.value = false
@@ -146,8 +122,6 @@ async function openRun(id: string) {
           <span class="flex items-center gap-2 min-w-0">
             <UiBadge :kind="statusKind(r.status)">{{ r.status }}</UiBadge>
             <span class="text-[11px] text-carbon-3 truncate">{{ fmtStamp(r.startedAt) }}</span>
-            <!-- An error recorded on a run the ledger did not mark 'failure' is
-                 still an error; the status badge alone would hide it. -->
             <UiBadge v-if="r.hasError && r.status !== 'failure'" kind="rag-red">error</UiBadge>
             <UiBadge v-if="r.warnings.length" kind="rag-amber">
               {{ r.warnings.length }} warning{{ r.warnings.length === 1 ? '' : 's' }}
@@ -163,7 +137,7 @@ async function openRun(id: string) {
               slowest
             </UiBadge>
             <span class="font-mono text-xs text-carbon-2" :title="msTitle(r.durationMs)">
-              {{ fmtDurationMs(r.durationMs) }}
+              {{ blankIfEmpty(fmtDurationMs(r.durationMs)) }}
             </span>
           </span>
         </button>

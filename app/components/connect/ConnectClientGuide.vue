@@ -1,20 +1,4 @@
 <script setup lang="ts">
-/*
- * ConnectClientGuide — the SINGLE source of truth for per-client "connect this
- * tool to TokenScope" instructions. Rendered in two surfaces:
- *   1. the account page (inline, one card per client), and
- *   2. the homepage connect dialog (ConnectClientDialog wraps this).
- * Both consume this one component so the instructions can never drift apart.
- *
- * The copy is built by connect-guides.ts from THIS deployment's connect config
- * (GET /api/v1/connect/config, #415): marketplace, plugin names and server URL
- * are the admin's "Client connection" policy, never baked here. The parent
- * fetches the config once (useConnectConfig) and passes it in.
- *
- * Steps show only what to do; each step's reasons sit in a collapsed "More
- * detail", and edge cases plus this deployment's server and marketplace sit in a
- * collapsed "Trouble connecting?" (#418).
- */
 import { computed } from 'vue'
 import { guideClient, type ConnectGuideKind, type ConnectConfig } from '#shared/connect'
 import UiCodeBlock from '../ui/CodeBlock.vue'
@@ -22,12 +6,9 @@ import ConnectSegments from './ConnectSegments.vue'
 import { buildGuide } from './connect-guides'
 
 const props = defineProps<{
-  /* Claude Desktop and the CLI share one policy client but install differently. */
   kind: ConnectGuideKind
-  /* null while loading or when the fetch failed (see `failed`). */
   config: ConnectConfig | null
   failed?: boolean
-  /* Optional heading id — lets a wrapping dialog point aria-labelledby at it. */
   titleId?: string
 }>()
 
@@ -45,7 +26,6 @@ const guide = computed(() => (props.config && enabled.value ? buildGuide(props.k
 
 <template>
   <div :data-testid="head.testid">
-    <!-- Prominent, brand-marked header — unmistakable which client this is for. -->
     <div
       class="flex items-center gap-3 pb-3 mb-4 border-b-2"
       :style="{ borderBottomColor: head.accent }"
@@ -87,7 +67,6 @@ const guide = computed(() => (props.config && enabled.value ? buildGuide(props.k
         <ConnectSegments :segs="guide.prerequisites" />
       </p>
 
-      <!-- list-none drops the list role in Safari/VoiceOver; role="list" restores it. -->
       <ol class="list-none p-0" role="list">
         <li v-for="(step, si) in guide.steps" :key="si" class="mt-4" data-testid="connect-step">
           <div class="flex items-center gap-2">

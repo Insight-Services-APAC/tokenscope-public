@@ -1,29 +1,16 @@
-/*
- * POST /api/v1/admin/reporting-snapshots/{month}/close — RECORD what this month
- * currently reads.
- *
- * It freezes nothing. Ingestion, provider re-polls and governance recompute all
- * continue on a recorded month exactly as before, and a month that subsequently
- * moves reports the difference against this record. The route it replaced
- * (`/admin/finance-periods/{month}/close`) froze every row's chargeback verdict
- * and needed reopen/restate siblings to get back out; those are deleted.
- *
- * Serialised via the reportingSnapshot advisory lock + SELECT FOR UPDATE, so a
- * snapshot can never record a half-recomputed month. RBAC: admin or
- * platform-admin; audited.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { requireRole } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { requireMonthParam } from '../../../../../utils/require-month-param'
 import { closeReportingSnapshot, ReportingSnapshotError } from '../../../../../governance/reporting-snapshot'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const month = requireMonthParam(event, 'month')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

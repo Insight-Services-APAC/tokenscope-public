@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * The current-org lens (docs/design/current-org-lens/00-design.md §3.1, §3.3, §7):
- * every report groups and scopes a person's usage by where they sit NOW.
- *
- * THE FIXTURE. `mover` spent July while placed in region A / unit X; every row
- * is STAMPED A / X. They now sit in region B / unit Y. Their July is
- *   $30 arm 1 tagged to project P (P's Business Unit is X)
- *   $20 arm 1 untagged
- *   $40 arm 2 (api-reconciled)
- *   $7  arm 3 (provider-usage, claude-ai), stamped Business Unit X
- *   = $97, plus an $11 Anthropic billed fact (stamped A / X / X).
- * `stayer` sits in A / X and spent $5 (arm 1 untagged).
- * `nohome` sits in B under a unit with NO cost-owning ancestor; their $3 arm-3
- * row and $2 billed fact are stamped Business Unit Y.
- * An unresolved $13 billed fact has no teammate and no homing.
- *
- * Stamped, region A read $102 and region B $3. Under the lens: A $5, B $100,
- * whole company $105 either way.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { buildUsageRollup } from '../helpers/usage-rollup'
@@ -104,7 +85,7 @@ beforeAll(async () => {
   const rootB = await mkUnit(regionB, 'rb', 'default', false, null)
   unitX = await mkUnit(regionA, 'ra.x', 'x', true, rootA)
   unitY = await mkUnit(regionB, 'rb.y', 'y', true, rootB)
-  unitN = await mkUnit(regionB, 'rb.n', 'n', false, rootB) // no cost-owning ancestor
+  unitN = await mkUnit(regionB, 'rb.n', 'n', false, rootB)
 
   const mkTeammate = async (email: string, region: string, unit: string, role = 'developer') => {
     const [r] = await t.client<{ id: string }[]>`
@@ -113,7 +94,6 @@ beforeAll(async () => {
       RETURNING id::text AS id`
     return r!.id
   }
-  // `mover` is created where their July happened; moved to B / Y after seeding.
   mover = await mkTeammate('mover@x.test', regionA, unitX)
   stayer = await mkTeammate('stayer@x.test', regionA, unitX)
   nohome = await mkTeammate('nohome@x.test', regionB, unitN)
@@ -141,14 +121,11 @@ beforeAll(async () => {
         (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
       VALUES (${i}::uuid, ${tm}::uuid, ${regionA}::uuid, ${unitX}::uuid, ${cou}::uuid, ${project}::uuid, 'claude-code', 'claude-sonnet-4-6', 'input', 1000, ${cost}, 'tier-1', 'estimated', ${ts}::timestamptz, ${'conv-' + tm + ts})`
   }
-  // Arm 1: the project-tagged row carries P's Business Unit (X); untagged carries none.
   await ar(moverInst, mover, unitX, projP, 30, '2026-07-02T10:00:00Z')
   await ar(moverInst, mover, null, null, 20, '2026-07-03T10:00:00Z')
   await ar(stayerInst, stayer, null, null, 5, '2026-07-03T11:00:00Z')
-  // Arm 2: the API−OTel gap, stamped A / X.
   await t.client`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source, model_gap_reason)
     VALUES (${mover}::uuid, ${regionA}::uuid, ${unitX}::uuid, '2026-07-10'::date, 'copilot-cli', 40, 0, 'api-reconciled', 'provider-day-grain')`
-  // Arm 3: provider-reported claude-ai, stamped with the PERSON's Business Unit then.
   const spend = async (tm: string, region: string, unit: string, cou: string | null, day: string, cost: number) => {
     await t.client`INSERT INTO actual_spend
         (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source, chargeback_exempt, region_id, org_unit_id, cost_owning_unit_id, dimension_source)
@@ -156,7 +133,6 @@ beforeAll(async () => {
   }
   await spend(mover, regionA, unitX, unitX, '2026-07-05', 7)
   await spend(nohome, regionB, unitN, unitY, '2026-07-06', 3)
-  // The billed lane: stamped at ingest like the rest.
   const fact = async (tm: string | null, actor: string, region: string | null, unit: string | null, cou: string | null, cost: number) => {
     await t.client`INSERT INTO provider_usage_fact
         (source, provider, teammate_id, actor_ref, date, tool, model, cost_type, cost_usd, currency, region_id, org_unit_id, cost_owning_unit_id)
@@ -166,16 +142,12 @@ beforeAll(async () => {
   await fact(mover, 'mover@x.test', regionA, unitX, unitX, 11)
   await fact(nohome, 'nohome@x.test', regionB, unitN, unitY, 2)
   await fact(null, 'ghost@elsewhere.test', null, null, null, 13)
-  // A current GitHub pull, so the teammate drill's freshness check (the mover
-  // has an arm-2 Copilot row) answers instead of refusing. Consumption, not a
-  // charge: no billed headline below includes it.
   await t.client`INSERT INTO provider_usage_fact
       (source, provider, teammate_id, date, tool, cost_type, cost_usd, pulled_at)
     VALUES ('github-api', 'github', ${mover}::uuid, '2026-07-10'::date, 'copilot-cli', 'ai-credit', 1, now())`
 
   await buildUsageRollup(t.db)
 
-  // The restructure: one UPDATE, the way Org setup places a person. No stamp moves.
   await t.client`UPDATE teammate SET region_id = ${regionB}::uuid, org_unit_id = ${unitY}::uuid WHERE id = ${mover}::uuid`
 }, 180_000)
 
@@ -196,7 +168,7 @@ describe('the stamps are untouched — the lens is a read', () => {
 describe('GET /reports/region — KPIs, practices and drivers follow the person', () => {
   it('region B carries the mover; region A keeps only the stayer', async () => {
     const b = (await regionHandler(ev(adminB(), MONTH))) as unknown as RegionResp
-    expect(b.kpis.genuineUsd).toBeCloseTo(100, 6) // mover 97 + nohome 3
+    expect(b.kpis.genuineUsd).toBeCloseTo(100, 6)
     expect(b.kpis.activeUsers).toBe(2)
     const a = (await regionHandler(ev(adminA(), MONTH))) as unknown as RegionResp
     expect(a.kpis.genuineUsd).toBeCloseTo(5, 6)
@@ -246,10 +218,6 @@ describe('GET /reports/region?region=all — cards and the region axis', () => {
     expect(r.kpis.genuineUsd).toBeCloseTo(105, 6)
   })
 
-  /*
-   * The drivers ROUTE offers no region axis (ACROSS_DRIVER_AXES — the cards
-   * answer "which region"), so the engine's region branch is exercised directly.
-   */
   it('the drivers engine region axis agrees with the cards', async () => {
     const d = await t.db.transaction((tx) =>
       fetchDrivers(tx as unknown as Parameters<typeof fetchDrivers>[0], wholeCompanyUsage, JULY, 'region'),
@@ -263,11 +231,10 @@ describe('GET /reports/region?region=all — cards and the region axis', () => {
 describe('Business Unit reports — the mixed column', () => {
   it("the mover's provider-reported usage moves to Y; the project-tagged row stays on P's unit X", async () => {
     const y = (await ccDrillHandler(ev(adminB(), MONTH, { ccId: unitY }))) as unknown as DrillResp
-    expect(y.burnUsd).toBeCloseTo(7, 6) // arm 3 only; the unhomed person's stamped Y is gone
-    // The hero reads the rollup lane: the same answer through the other view.
+    expect(y.burnUsd).toBeCloseTo(7, 6)
     expect(y.kpis.genuineUsd).toBeCloseTo(7, 6)
     const x = (await ccDrillHandler(ev(adminA(), MONTH, { ccId: unitX }))) as unknown as DrillResp
-    expect(x.burnUsd).toBeCloseTo(30, 6) // the tagged row, by project, after its author left
+    expect(x.burnUsd).toBeCloseTo(30, 6)
     expect(x.kpis.genuineUsd).toBeCloseTo(30, 6)
   })
 
@@ -300,7 +267,7 @@ describe('the billed lane follows the same person', () => {
   it('the chargeback practice axis homes the mover on Y in region B', async () => {
     const d = (await driversHandler(ev(adminB(), `${MONTH}&axis=practice&lane=chargeback`))) as unknown as DriversResp
     expect(usdOf(d.rows, unitY)).toBeCloseTo(11, 6)
-    expect(usdOf(d.rows, '__null_practice')).toBeCloseTo(2, 6) // nohome: no Business Unit now
+    expect(usdOf(d.rows, '__null_practice')).toBeCloseTo(2, 6)
     const a = (await driversHandler(ev(adminA(), `${MONTH}&axis=practice&lane=chargeback`))) as unknown as DriversResp
     expect(a.headlineUsd).toBeCloseTo(0, 6)
   })
@@ -311,7 +278,7 @@ describe('the billed lane follows the same person', () => {
     )) as unknown as DriversResp
     expect(usdOf(d.rows, unitY)).toBeCloseTo(11, 6)
     expect(usdOf(d.rows, unitX)).toBeUndefined()
-    expect(usdOf(d.rows, '__null_practice')).toBeCloseTo(15, 6) // nohome 2 + unresolved 13
+    expect(usdOf(d.rows, '__null_practice')).toBeCloseTo(15, 6)
     expect(d.headlineUsd).toBeCloseTo(26, 6)
   })
 
@@ -319,7 +286,7 @@ describe('the billed lane follows the same person', () => {
     const d = await t.db.transaction((tx) =>
       fetchDrivers(tx as unknown as Parameters<typeof fetchDrivers>[0], wholeCompanyUsage, JULY, 'region', 'chargeback'),
     )
-    expect(usdOf(d.rows, regionB)).toBeCloseTo(13, 6) // mover 11 + nohome 2
+    expect(usdOf(d.rows, regionB)).toBeCloseTo(13, 6)
     expect(usdOf(d.rows, regionA)).toBeUndefined()
     expect(usdOf(d.rows, '__null_region')).toBeCloseTo(13, 6)
     expect(d.headlineUsd).toBeCloseTo(26, 6)

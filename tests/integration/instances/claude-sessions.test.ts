@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/instances/{instanceId}/claude-sessions — the SessionStart hook's
- * "this session runs on this install" report (#494). Pinned here:
- *   - the owner's emit token records the report (204), idempotently;
- *   - the session id is normalised and held to Claude's UUID shape (400 else);
- *   - a non-owner's token 404s, byte-identical to an unknown instance;
- *   - an ended instance cannot report (the /bearer lifecycle gate);
- *   - a bogus bearer 401s before the body is read;
- *   - the per-instance hourly limit, after which new sessions 429 but a repeat
- *     of a recorded one is still a no-op 204.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'

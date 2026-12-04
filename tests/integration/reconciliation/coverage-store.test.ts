@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * server/reconciliation/coverage-store.ts — persistence + expiry semantics (requirement
- * 5: "render expired observations unknown, never complete"). Real testcontainers DB.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import {
@@ -67,17 +63,14 @@ describe('persistEnterpriseCoverage + loadPersistedEnterpriseCoverage', () => {
     const observedAt = new Date('2026-07-29T00:00:00.000Z')
     await persistEnterpriseCoverage(t.db, resultFor(entId, 'store-expired-ent'), { now: observedAt, ttlMs: 1000 })
 
-    // Read long after the 1s TTL elapsed.
     const readAt = new Date(observedAt.getTime() + 60_000)
     const loaded = await loadPersistedEnterpriseCoverage(t.db, entId, { now: readAt })
 
-    expect(loaded.census.available).toBe(false) // never "still available"
-    expect(loaded.census.orgCount).toBeNull() // never a stale denominator
+    expect(loaded.census.available).toBe(false)
+    expect(loaded.census.orgCount).toBeNull()
     const byOrg = Object.fromEntries(loaded.orgs.map((o) => [o.org, o]))
-    // The connected org must NOT still read as connected once stale.
     expect(byOrg['connected-org']!.state).toBe('coverage-unknown')
     expect(byOrg['connected-org']!.stale).toBe(true)
-    // But the RAW last-observed value is preserved for operator context.
     expect(byOrg['connected-org']!.lastObservedState).toBe('connected')
     expect(byOrg['suspended-org']!.state).toBe('coverage-unknown')
     expect(byOrg['suspended-org']!.lastObservedState).toBe('suspended')
@@ -95,8 +88,6 @@ describe('persistEnterpriseCoverage + loadPersistedEnterpriseCoverage', () => {
     const now = new Date('2026-07-29T00:00:00.000Z')
     await persistEnterpriseCoverage(t.db, resultFor(entId, 'store-replace-ent'), { now })
 
-    // Second pass only re-observes 'connected-org' (e.g. a probe-bounded tick) — its
-    // state changes; 'suspended-org' is untouched by this pass and must survive.
     const second: EnterpriseCoverageResult = {
       enterpriseId: entId,
       externalId: 'store-replace-ent',

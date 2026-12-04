@@ -1,12 +1,3 @@
-/*
- * Where a first sign-in is homed when no bill row was adopted (spec P9).
- *
- * The person is looked up by oid and their manager chain walked under one
- * end-to-end budget that also bounds the Graph token mint. When it expires every
- * outstanding call is aborted, and the person lands on the default region's
- * Unplaced node as before. Only directory failures fall back: the config loads and
- * the holding-node writes are database calls and throw.
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { consola } from 'consola'
 import { sql } from 'drizzle-orm'
@@ -29,7 +20,6 @@ import { derivePlacement, makeChainCaches, type ManagerEdge } from '../reconcili
 import { resolveDefaultRegionId, unplacedOrgUnitIdForRegion } from './placement-home'
 import { DeadlinePassedError } from '../utils/resilient-fetch'
 
-/** Covers the token mint, the user lookup and every manager hop. */
 export const JIT_DIRECTORY_BUDGET_MS = 3_000
 
 export interface JitDirectory {
@@ -52,9 +42,7 @@ export type JitDefaultReason = 'not-in-directory' | 'no-placement' | 'timeout' |
 export interface JitPlacement {
   regionId: string
   orgUnitId: string
-  /** The provenance keys to write (placedAt is stamped by the insert). */
   provenance: Record<string, string>
-  /** For the audit row. */
   outcome:
     | { placed: 'directory'; step: NonNullable<PlacementDerivation['via']> }
     | { placed: 'default'; reason: JitDefaultReason }
@@ -124,11 +112,6 @@ export async function resolveJitPlacement(db: Db, oid: string, opts: JitPlacemen
   }
 }
 
-/**
- * The derived unit can be retired or un-flagged during the directory lookup.
- * Call inside the insert's transaction: pins the unit FOR SHARE, or homes the
- * person on its region's Unplaced node when it is no longer a valid home.
- */
 export async function pinJitHome(tx: Db, p: JitPlacement): Promise<JitPlacement> {
   const via = p.provenance.placedVia
   if (via !== PLACED_VIA_MANAGER_CHAIN && via !== PLACED_VIA_ATTRIBUTE_RULE) return p
@@ -157,11 +140,6 @@ function isTimeoutError(err: unknown): boolean {
 
 type Budgeted<T> = { ok: true; value: T } | { ok: false; timedOut: boolean; error: unknown }
 
-/**
- * Run `work` with a signal and deadline that expire after `ms`. On expiry the
- * signal aborts (cancelling whatever is in flight) and this resolves at once,
- * whether or not `work` honours the signal.
- */
 async function withBudget<T>(ms: number, work: (call: GraphCallOptions) => Promise<T>): Promise<Budgeted<T>> {
   const controller = new AbortController()
   const deadline = Date.now() + ms
@@ -174,7 +152,6 @@ async function withBudget<T>(ms: number, work: (call: GraphCallOptions) => Promi
       resolve({ ok: false, timedOut: true, error: reason })
     }, ms)
   })
-  // A per-attempt timeout is cut to the budget, so it can fire just before the timer.
   const run = work(call).then(
     (value): Budgeted<T> => ({ ok: true, value }),
     (error: unknown): Budgeted<T> => ({

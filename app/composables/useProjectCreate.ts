@@ -1,10 +1,3 @@
-/*
- * useProjectCreate — create a project, its PM and its baseline budget in ONE
- * atomic call (projects/new.vue). Admins post to /admin/projects, PMO-list
- * holders to /projects; both take the same body. A refusal from the server
- * leaves nothing behind, so a retry simply resubmits. A failure with no answer
- * (network, 5xx) may have created the project: outcomeUnknown says so.
- */
 import { ref } from 'vue'
 import { apiErrorDetail, isConfirmedRejection } from './useApiError'
 
@@ -14,10 +7,8 @@ export interface ProjectCreateBody {
   type: string
   region_id: string
   cost_owning_unit_id: string
-  /** Optional finance-system WBS code (correlation only). */
   wbs_code?: string
   end_date?: string
-  /** Required by the PMO route; optional for admins. */
   pm_teammate_id?: string
   budget: { amount_usd: string; from: string; to: string }
 }
@@ -30,12 +21,6 @@ export interface ProjectCreated {
   allocation_id: string
 }
 
-/**
- * Where to go after a create. An admin route lands on the new baseline. On the
- * PMO route the project page opens only for members, and the creator is one
- * only when they named themselves PM: anyone else goes back to My projects,
- * which names the project it created.
- */
 export function afterCreatePath(
   route: ProjectCreateRoute,
   created: ProjectCreated,
@@ -54,7 +39,6 @@ export const PROJECT_CREATE_URL: Record<ProjectCreateRoute, string> = {
 }
 
 export function useProjectCreate(deps?: { post?: PostFn }) {
-  // Injectable for unit tests; defaults to $fetch in the app.
   const post: PostFn =
     deps?.post ??
     (<T,>(url: string, body: Record<string, unknown>) =>
@@ -62,10 +46,8 @@ export function useProjectCreate(deps?: { post?: PostFn }) {
 
   const submitting = ref(false)
   const error = ref<string | null>(null)
-  /** The last failure had no server refusal behind it, so the project may exist. */
   const outcomeUnknown = ref(false)
 
-  /** The created project on success, null on failure (inspect `error`). */
   async function submit(route: ProjectCreateRoute, body: ProjectCreateBody): Promise<ProjectCreated | null> {
     if (submitting.value) return null
     submitting.value = true

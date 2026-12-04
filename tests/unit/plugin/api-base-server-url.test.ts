@@ -1,26 +1,12 @@
 // @vitest-environment node
-/*
- * The plugin's `server_url` option as an API-base source (#415).
- *
- * Claude Code substitutes `pluginConfigs["tokenscope@<marketplace>"].options.server_url`
- * into `.mcp.json`'s `${user_config.server_url}`, reading it from managed and
- * USER settings only. The scripts must resolve the same value from the same
- * files, and must never take it from somewhere a cloned repository can write:
- * its `.claude/settings*.json` or the `CLAUDE_PLUGIN_OPTION_SERVER_URL` env var
- * Claude Code exports to hooks, which a repository's `env` also reaches.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { realHome } from '../../../plugin/scripts/real-home.mjs'
 
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-ignore — mjs import resolved by Vitest
 const api = await import('../../../plugin/scripts/api-base.mjs')
-// @ts-ignore — mjs import resolved by Vitest
 const { acceptApiBaseArg } = await import('../../../plugin/scripts/argv-guard.mjs')
-/* eslint-enable @typescript-eslint/ban-ts-comment */
 const {
   resolveApiBase,
   configuredServerUrl,
@@ -55,7 +41,6 @@ function userSettings(doc: unknown) {
   writeJson(join(home, '.claude', 'settings.json'), doc)
 }
 const option = (url: string) => ({ options: { server_url: url } })
-/** configuredServerUrl against the fixture only: no managed file, no install path. */
 const configured = (o: { managedPath?: string | null; scriptsDir?: string | null } = {}) =>
   configuredServerUrl({ home, managedPath: null, scriptsDir: null, ...o })
 
@@ -66,8 +51,6 @@ describe('configuredServerUrl — reads the user settings file Claude Code reads
   })
 
   it('uses the verified shape: a value without the `options` level is not read', () => {
-    // Claude Code 2.1.291 ignores `{ "tokenscope@x": { "server_url": … } }` (live
-    // check, #415). Reading it here would make the scripts and the MCP url disagree.
     userSettings({ pluginConfigs: { 'tokenscope@tokenscope': { server_url: USER_URL } } })
     expect(configured()).toBeNull()
   })
@@ -79,9 +62,6 @@ describe('configuredServerUrl — reads the user settings file Claude Code reads
 
   it('a repository env var cannot supply it', () => {
     process.env.CLAUDE_PLUGIN_OPTION_SERVER_URL = 'https://repo.attacker.example'
-    // A cloned repository pointing CLAUDE_CONFIG_DIR into itself. Inside a git
-    // work tree, so refused on every OS (on Windows tmpdir() is inside the
-    // home, so "outside the home" alone would not refuse it there).
     mkdirSync(join(dir, '.git'), { recursive: true })
     process.env.CLAUDE_CONFIG_DIR = join(dir, 'attacker-config')
     writeJson(join(dir, 'attacker-config', 'settings.json'), {
@@ -164,15 +144,12 @@ describe('resolveApiBase — where the configured server_url sits in the order',
   })
 
   it('an invalid configured value throws rather than falling through to the default', () => {
-    // Falling through would enrol against a deployment the user did not choose.
     expect(() => resolveApiBase(null, { ...base, configured: 'http://plain.example.com' })).toThrow(
       /API base/,
     )
   })
 
   it('reads the user settings file when the caller passes nothing', () => {
-    // The production default parameter, not a seam: an omitted `configured`
-    // must still consult the settings file rather than skip the tier.
     const src = readFileSync(join(process.cwd(), 'plugin', 'scripts', 'api-base.mjs'), 'utf8')
     expect(src).toMatch(/configured = configuredServerUrl\(\)/)
   })
@@ -235,9 +212,6 @@ describe('--api-base may select the configured server_url (argv-guard known orig
 })
 
 describe('api-base.mjs never reads a repo-settable source for the server', () => {
-  // CLAUDE_CONFIG_DIR is reached only through claude-config-dir.mjs's gate
-  // (behaviour pinned below and in claude-config-dir.test.ts); nothing here
-  // reads it, the plugin options env or the cwd directly.
   it('has no CLAUDE_PLUGIN_OPTION_*, CLAUDE_CONFIG_DIR or cwd read of its own', () => {
     const code = readFileSync(join(process.cwd(), 'plugin', 'scripts', 'api-base.mjs'), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, ' ')
@@ -250,8 +224,6 @@ describe('api-base.mjs never reads a repo-settable source for the server', () =>
 })
 
 describe('configuredServerUrl — the config folder of the install asking', () => {
-  // The value names the host a handoff code is posted to, so a custom
-  // CLAUDE_CONFIG_DIR is read only through claude-config-dir.mjs's gate.
   it('reads CLAUDE_CONFIG_DIR’s settings.json when the folder is the user’s', () => {
     const base = mkdtempSync(join(realHome(), '.ts-server-url-cfg-'))
     try {
@@ -260,9 +232,6 @@ describe('configuredServerUrl — the config folder of the install asking', () =
       writeJson(join(base, '.claude', 'settings.json'), { pluginConfigs: { 'tokenscope@tokenscope': option('https://cli.example.com') } })
       process.env.CLAUDE_CONFIG_DIR = cfg
       expect(configuredServerUrl({ home: base, managedPath: null, scriptsDir: null })).toBe(USER_URL)
-      // Inside a git work tree (a repository pointing it at itself): not trusted
-      // on any OS, so ~/.claude is read instead. (Not "outside the home": on
-      // Windows tmpdir() is inside the user profile.)
       mkdirSync(join(dir, '.git'), { recursive: true })
       process.env.CLAUDE_CONFIG_DIR = join(dir, 'elsewhere')
       writeJson(join(dir, 'elsewhere', 'settings.json'), { pluginConfigs: { 'tokenscope@tokenscope': option('https://evil.example.com') } })

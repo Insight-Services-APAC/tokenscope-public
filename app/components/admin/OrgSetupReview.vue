@@ -1,38 +1,28 @@
 <script setup lang="ts">
-/*
- * Org setup step 4: what the saved choices move, and moving them. "Save and move"
- * saves any unsaved draft first, reads the live placement check, keeps only the rows
- * the groups on this screen stand for (plus the hand-placed people ticked), asks once,
- * then applies those rows and no others (docs/design/org-setup/00-spec.md, Screens 4).
- */
 import { computed, ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import OrgSetupMoveConfirm from './OrgSetupMoveConfirm.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
 import type { OrgSetupDraft } from '../../composables/useOrgSetupDraft'
 import { PLACEMENT_VERDICT_TEXT } from '../../utils/placement-check-view'
-import { applyShownRows, readLiveCheck } from '../../utils/placement-apply'
+import { applyShownRows, readApplySet } from '../../utils/placement-apply'
 import {
   groupLink,
   groupMovesRegion,
   moveGroups,
   placementCheckLink,
   plural,
-  rowsToApply,
   sideText,
   withCreatedUnitIds,
 } from '../../utils/org-setup-view'
-import type { PlacementCheckRow, PlacementVerdict } from '#shared/placement/placement-check'
+import type { PlacementApplyRow, PlacementVerdict } from '#shared/placement/placement-check'
 
 const props = defineProps<{ draft: OrgSetupDraft }>()
 const emit = defineEmits<{ later: []; moved: [] }>()
 
 const preview = computed(() => props.draft.preview)
-/** A unit the preview names by its draft key is named by its id once this draft created it, for the links and the live check. */
 const groups = computed(() => withCreatedUnitIds(moveGroups(preview.value?.groups ?? []), props.draft.createdUnits))
-/** A group still aimed at an unsaved unit has no link: nobody is in that unit until it exists. */
 const groupRows = computed(() => groups.value.map((g) => ({ ...g, link: groupLink(g) })))
-/** A preview still loading or failed may not match the choices; nothing is applied from it. */
 const previewStale = computed(() => props.draft.previewing || props.draft.previewError !== null)
 const regionMoves = computed(() => groups.value.some(groupMovesRegion))
 const notMoved = computed(() =>
@@ -47,20 +37,16 @@ function toggleManual(id: string, on: boolean) {
   manualTicked.value = next
 }
 const moveTotal = computed(() => groups.value.reduce((s, g) => s + g.count, 0) + manualTicked.value.size)
-/** Nothing left to save or move: the only way on is back to the overview. */
 const nothingLeft = computed(
   () => !!preview.value && !previewStale.value && moveTotal.value === 0 && !props.draft.unsavedLeaders && !props.draft.unsavedUnits,
 )
 
 const busy = ref(false)
-/** "Move people later" is saving the unsaved choices before leaving. */
 const leaving = ref(false)
 const error = ref<string | null>(null)
 const result = ref<{ moved: number; refused: number } | null>(null)
-/** The rows read from the live check for the confirmation; applied as shown, or dropped on Cancel. */
-const toConfirm = ref<PlacementCheckRow[] | null>(null)
+const toConfirm = ref<PlacementApplyRow[] | null>(null)
 
-/** Saves the unsaved leader and unit choices. False, with the error shown, when any did not save. */
 async function saveChoices(consequence: string): Promise<boolean> {
   if (!(await props.draft.saveLeaders())) {
     error.value = `Some region leaders were not saved${consequence}. See the Regions step.`
@@ -82,7 +68,7 @@ async function saveAndRead() {
     if (!(await saveChoices(', so nobody was moved'))) return
     const shown = groups.value
     const ticked = manualTicked.value
-    const { rows, error: e } = await readLiveCheck((live) => rowsToApply(live, shown, ticked))
+    const { rows, error: e } = await readApplySet(shown, ticked)
     if (e) {
       error.value = apiErrorDetail(e, 'Could not read the placement check. Nobody was moved.')
       return
@@ -120,7 +106,6 @@ async function move() {
   }
 }
 
-/** Saves the unsaved choices without moving anyone, then leaves; stays here with the errors when a save fails. */
 async function later() {
   leaving.value = true
   error.value = null

@@ -1,36 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /admin/policies/provider-governance — the races the D1 lazy-read migration
- * made reachable, and the terminal-state affordance.
- *
- * WHY THIS FILE EXISTS. Before the migration every read was `await`ed at setup,
- * so a mutation's refresh could not observe a selection the operator changed
- * mid-flight — the blocking await closed the window. `useLazyFetch` /
- * `useLazyAsyncData` open it: the page keeps rendering, the operator keeps
- * clicking, and the refresh helpers re-read the CURRENT selection. The
- * `enterpriseId`-tagged rate-plan payload and the two disabled selectors are
- * what close it, and nothing pinned any of them.
- *
- * ── THE useLazyAsyncData FAKE (`fakeAsyncData` below) ────────────────────────
- * The guard under test is a claim about ONE Nuxt behaviour, so the fake models
- * that behaviour and nothing more. Read off nuxt 4.5.2,
- * `node_modules/nuxt/dist/app/composables/asyncData.js:305-390`:
- *
- *   - `execute()` does NOT clear `data`. The previous payload stays on screen
- *     for the whole of a watch-triggered refetch. THIS is the window: after
- *     switching to enterprise B, `ratePlansData` still holds A's payload.
- *   - a superseded response never lands (`if (nuxtApp._asyncDataPromises[key]
- *     !== promise) return`), so out-of-order resolution is NOT the hazard.
- *   - on failure `data` is reset to `default()` and `error` is set — `refresh()`
- *     itself RESOLVES. It does not reject.
- *
- * That last fact is why the "a failed reload is not a failed write" case below
- * drives the fake into a rejection Nuxt does not currently produce; the comment
- * on that test says so, and says what it is really pinning.
- *
- * The page's own handlers run for real — `$fetch` is the only thing stubbed —
- * so the `{ enterpriseId, plans }` tagging is exercised, not re-implemented.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { ref, watch, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
@@ -70,8 +38,6 @@ const PLAN_NEW = {
   status: 'in-effect' as const,
 }
 
-// ── the $fetch queue: every imperative call is deferred and resolved by hand ──
-
 interface PendingCall {
   url: string
   method: string
@@ -100,18 +66,12 @@ function has(urlFragment: string, method = 'GET'): boolean {
   return pending.some((c) => c.url.includes(urlFragment) && c.method === method)
 }
 
-// ── the Nuxt read fakes ──────────────────────────────────────────────────────
-
 interface AsyncOptions {
   default?: () => unknown
   immediate?: boolean
   watch?: Ref<unknown>[]
 }
 
-/**
- * Rejection is opt-in and NOT Nuxt's behaviour (see the header): only the
- * "failed reload is not a failed write" test turns it on.
- */
 let refreshRejectsWith: unknown = null
 
 function fakeAsyncData(_key: string, handler: () => Promise<unknown>, options: AsyncOptions = {}) {
@@ -123,21 +83,19 @@ function fakeAsyncData(_key: string, handler: () => Promise<unknown>, options: A
 
   const execute = (): Promise<void> => {
     pendingFlag.value = true
-    // `data` is deliberately NOT cleared — the previous payload stays on screen
-    // for the whole refetch, which is the race window this file exists for.
     const p: Promise<void> = Promise.resolve()
       .then(() => {
         if (refreshRejectsWith !== null && latest !== null) throw refreshRejectsWith
         return handler()
       })
       .then((result) => {
-        if (p !== latest) return // superseded — a stale response never lands
+        if (p !== latest) return
         data.value = result
         error.value = null
       })
       .catch((e) => {
         if (p !== latest) return
-        if (refreshRejectsWith !== null) throw e // opt-in: surface it to the caller
+        if (refreshRejectsWith !== null) throw e
         error.value = e
         data.value = initial()
       })
@@ -154,7 +112,6 @@ function fakeAsyncData(_key: string, handler: () => Promise<unknown>, options: A
   return { data, error, pending: pendingFlag, status: ref('idle'), refresh: execute, execute, clear: () => {} }
 }
 
-/** Reads whose payload the page only displays; fixtures keyed by URL fragment. */
 let lazyFetchFixtures: Record<string, unknown> = {}
 
 function fakeLazyFetch(url: string, options: { default?: () => unknown } = {}) {
@@ -171,8 +128,6 @@ function fakeLazyFetch(url: string, options: { default?: () => unknown } = {}) {
   }
 }
 
-// ── stubs ────────────────────────────────────────────────────────────────────
-
 const passThrough = (tag: string) => ({ template: `<div data-stub="${tag}"><slot /></div>` })
 
 const STUBS = {
@@ -180,8 +135,6 @@ const STUBS = {
   UiCard: passThrough('card'),
   UiEyebrow: passThrough('eyebrow'),
   UiBadge: passThrough('badge'),
-  // UiButton declares no `disabled` prop — it falls through to the native
-  // element, exactly as in the real component.
   UiButton: {
     inheritAttrs: true,
     template: '<button type="button"><slot /></button>',
@@ -209,11 +162,6 @@ function stubGlobals() {
   vi.stubGlobal('$fetch', fetchStub)
 }
 
-/**
- * Mount and settle the one read that fires unconditionally at setup (the
- * reporting snapshot). The rate-plan read resolves to `null` without a request
- * while no enterprise is selected, so nothing else is in flight.
- */
 async function mountPage(cutoverStatus = 'not_started'): Promise<VueWrapper> {
   lazyFetchFixtures = {
     '/admin/governance-cutover': {
@@ -250,7 +198,7 @@ async function mountPage(cutoverStatus = 'not_started'): Promise<VueWrapper> {
   stubGlobals()
   const w = mount(ProviderGovernancePage, { global: { stubs: STUBS } })
   await flushPromises()
-  take('/admin/reporting-snapshots/').settle(null) // never-recorded month
+  take('/admin/reporting-snapshots/').settle(null)
   await flushPromises()
   return w
 }
@@ -270,13 +218,6 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-// ── (a) the enterprise-tagged payload ────────────────────────────────────────
-/*
- * REVERT: change `ratePlans` back to `ratePlansData.value?.plans ?? null`
- * (drop the `enterpriseId === selectedEnterpriseId` comparison) and the
- * mid-flight assertion below goes red — Acme's 2024-01-01 row renders under
- * Globex while Globex's own history is still being fetched.
- */
 describe('rate-plan history is never shown under the wrong enterprise', () => {
   it('switching enterprise mid-request shows the skeleton, not the previous plans', async () => {
     const w = await mountPage()
@@ -286,8 +227,6 @@ describe('rate-plan history is never shown under the wrong enterprise', () => {
     await flushPromises()
     expect(w.find('[data-testid="rate-plan-history"]').text()).toContain(PLAN_A.validFrom)
 
-    // Globex selected while Acme's history is on screen; Globex's read is in
-    // flight, so Nuxt still holds Acme's payload.
     await selectEnterprise(w, ENT_B)
     expect(has(`/enterprises/${ENT_B}/copilot-rate-plans`)).toBe(true)
 
@@ -300,12 +239,6 @@ describe('rate-plan history is never shown under the wrong enterprise', () => {
     expect(w.text()).not.toContain(PLAN_A.validFrom)
   })
 
-  /*
-   * "In use" used to mean only "not retired", so a plan that had ended, or
-   * started later, read as the current rate. The status is the server's
-   * (judged for this UTC month by the test billing uses), labelled as is.
-   * REVERT: render `p.retiredAt ? 'Retired' : 'In use'` again.
-   */
   it('each plan says where it stands this month, as the server judged it', async () => {
     const w = await mountPage()
     await selectEnterprise(w, ENT_A)
@@ -337,20 +270,6 @@ describe('rate-plan history is never shown under the wrong enterprise', () => {
 
 })
 
-/*
- * NOT PINNED HERE, deliberately: a response arriving after the operator moved
- * on. Nuxt discards a superseded response itself, so a test for it would assert
- * the framework through our page and could not go red on any edit to this file.
- * The reachable hazard is the one above — data KEPT during the refetch.
- */
-
-// ── (b) resolved-empty vs not-loaded ─────────────────────────────────────────
-/*
- * REVERT: render the empty row on `!ratePlans?.length` instead of
- * `ratePlans?.length === 0` (or drop the `ratePlans == null` skeleton
- * predicate) and the two halves disagree — an unloaded list claims "no rate
- * plan recorded", which is the D2 failure this predicate exists to prevent.
- */
 describe('an unloaded history and an empty one are different answers (D2)', () => {
   it('null renders the skeleton and never the empty row', async () => {
     const w = await mountPage()
@@ -370,8 +289,6 @@ describe('an unloaded history and an empty one are different answers (D2)', () =
     expect(w.find('[data-testid="rate-plan-history"]').text()).toContain('No rate plan recorded yet')
   })
 })
-
-// ── (c) create refreshes the list ────────────────────────────────────────────
 
 describe('creating a rate plan', () => {
   async function createOn(w: VueWrapper, enterpriseId: string) {
@@ -401,14 +318,6 @@ describe('creating a rate plan', () => {
     expect(w.find('[data-testid="rate-plan-error"]').exists()).toBe(false)
   })
 
-  /*
-   * The enterprise select is LOCKED for the whole write, so the refresh cannot
-   * target an enterprise other than the one just written to.
-   *
-   * REVERT: drop `:disabled="ratePlansBusy || repullBusy"` from the select and
-   * this goes red — and with it the operator can switch to Globex mid-create
-   * and be shown Globex's history as confirmation of a write to Acme.
-   */
   it('locks the enterprise selector until the write and its reload are done', async () => {
     const w = await mountPage()
     await selectEnterprise(w, ENT_A)
@@ -423,7 +332,6 @@ describe('creating a rate plan', () => {
 
     post.settle({ id: PLAN_NEW.id })
     await flushPromises()
-    // still locked: the reload is in flight and it re-reads the selection
     expect(w.find('[data-testid="copilot-ent-select"]').attributes('disabled')).toBeDefined()
 
     take(`/enterprises/${ENT_A}/copilot-rate-plans`).settle({ plans: [PLAN_A, PLAN_NEW] })
@@ -442,24 +350,10 @@ describe('creating a rate plan', () => {
     await flushPromises()
 
     expect(w.find('[data-testid="rate-plan-error"]').text()).toContain('validFrom overlaps an existing plan')
-    // the form keeps what was typed — nothing was written
     expect((w.find('[data-testid="rp-valid-from"]').element as HTMLInputElement).value).toBe(PLAN_NEW.validFrom)
     expect(has(`/enterprises/${ENT_A}/copilot-rate-plans`)).toBe(false)
   })
 
-  /*
-   * A COMMITTED WRITE IS NEVER REPORTED AS A FAILED ONE.
-   *
-   * `refreshRejectsWith` makes the reload throw. Nuxt's own `refresh()` does
-   * not reject today (header), so what this pins is the TRY-BLOCK BOUNDARY: the
-   * reload sits outside the write's catch. That boundary is what a future edit
-   * would breach — swap `refreshRatePlans()` for a bare `$fetch`, which does
-   * reject, and the old shape would have told the operator their committed
-   * plan failed to save.
-   *
-   * REVERT: put `await refreshRatePlans()` back inside the create's `try` and
-   * this goes red with "Failed to create rate plan".
-   */
   it('a failed reload after a committed write is not reported as a failed write', async () => {
     const w = await mountPage()
     await selectEnterprise(w, ENT_A)
@@ -467,8 +361,6 @@ describe('creating a rate plan', () => {
     await flushPromises()
 
     const post = await createOn(w, ENT_A)
-    // A detail-less failure, so `apiErrorDetail` falls back to the message this
-    // call site chose — which is what the assertion is about.
     refreshRejectsWith = { data: {} }
     post.settle({ id: PLAN_NEW.id })
     await flushPromises()
@@ -479,11 +371,6 @@ describe('creating a rate plan', () => {
   })
 })
 
-// ── the same class, after the in-flight window closes ────────────────────────
-/*
- * REVERT: drop the `watch(selectedEnterpriseId, …)` reset and this goes red —
- * Acme's re-pull counts stay on screen under Globex, reading as Globex's.
- */
 describe('a mutation outcome does not survive the enterprise it belongs to', () => {
   it('clears the re-pull result when the selection moves', async () => {
     const w = await mountPage()
@@ -512,12 +399,6 @@ describe('a mutation outcome does not survive the enterprise it belongs to', () 
   })
 })
 
-// ── the reporting-snapshot month, same class ─────────────────────────────────
-/*
- * REVERT: drop `:disabled="periodBusy"` from the month input and the operator
- * can switch months between the POST and `loadPeriod()`, so the "recorded"
- * badge they are shown belongs to a month they did not just record.
- */
 describe('recording a month locks the month it is recording', () => {
   it('the month input is disabled for the whole write, and released after', async () => {
     const w = await mountPage()
@@ -531,7 +412,7 @@ describe('recording a month locks the month it is recording', () => {
 
     take('/admin/reporting-snapshots/', 'POST').settle({ ok: true })
     await flushPromises()
-    expect(month().attributes('disabled')).toBeDefined() // the reload re-reads it
+    expect(month().attributes('disabled')).toBeDefined()
 
     take('/admin/reporting-snapshots/').settle(null)
     await flushPromises()
@@ -539,16 +420,6 @@ describe('recording a month locks the month it is recording', () => {
   })
 })
 
-// ── preflight in a state the server refuses ──────────────────────────────────
-/*
- * server/governance/cutover.ts:244 is the only state guard on preflight:
- * `activated` → CutoverError('wrong-state') → 409. `rolled_back` is explicitly
- * a state preflight RE-RUNS from (the state-machine comment at the top of that
- * file), so it must stay enabled — disabling it there would break the recovery
- * path, not fix an affordance.
- *
- * REVERT: drop `|| cutover?.status === 'activated'` and the first case goes red.
- */
 describe('Run preflight is offered only where the server accepts it', () => {
   it.each([
     ['not_started', false],
@@ -563,15 +434,10 @@ describe('Run preflight is offered only where the server accepts it', () => {
 
   it('says why, when it is off', async () => {
     const w = await mountPage('activated')
-    expect(w.find('[data-testid="preflight-blocked-note"]').text()).toMatch(/roll back first/i)
+    expect(w.find('[data-testid="preflight-blocked-note"]').text()).toMatch(/go back first/i)
   })
 })
 
-// ── one-way actions ask first (#543) ─────────────────────────────────────────
-/*
- * REVERT: point either button's @click back at activate / closePeriod and the
- * "Cancel sends nothing" cases go red (the POST is already pending).
- */
 describe('Activate and Record this month ask first', () => {
   it('Activate opens a dialog; Cancel sends nothing', async () => {
     const w = await mountPage('preflight_verified')
@@ -597,7 +463,6 @@ describe('Activate and Record this month ask first', () => {
     const w = await mountPage()
     await w.find('[data-testid="close-period"]').trigger('click')
     await flushPromises()
-    // The month in words ("October 2026"), never the raw YYYY-MM.
     const title = w.find('[data-testid="period-record-dialog"] h2').text()
     expect(title).toMatch(/^Record [A-Z][a-z]+ \d{4}\?$/)
     await w.find('[data-testid="period-record-cancel"]').trigger('click')
@@ -606,7 +471,6 @@ describe('Activate and Record this month ask first', () => {
   })
 })
 
-// ── plain words (#545) ───────────────────────────────────────────────────────
 describe('Provider governance reads in plain words', () => {
   it.each([
     ['not_started', 'Not started'],
@@ -624,11 +488,9 @@ describe('Provider governance reads in plain words', () => {
     expect(text).not.toMatch(/\b[a-z]+_[a-z_]+\b/)
     expect(text).not.toMatch(/\b[a-z]+-[a-z]+-[a-z-]+\b/)
     expect(text).not.toMatch(/Governance-unresolved|GOVERNANCE-UNRESOLVED/i)
-    // The cutover copy used to print the column name as code.
     expect(w.find('[data-testid="governance-cutover-card"]').findAll('code')).toHaveLength(0)
     expect(text).not.toContain('\u2014')
     expect(text).toContain('Spend we could not match to a provider account')
-    // The source keys carry the account id: the words keep it, the key does not show.
     expect(text).toContain('Anthropic organisation org-7')
     expect(text).toContain('GitHub Copilot seats, organisation acme')
     expect(text).not.toMatch(/anthropic-analytics-api|copilot-seat/)

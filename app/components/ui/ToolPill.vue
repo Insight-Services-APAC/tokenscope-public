@@ -1,11 +1,4 @@
 <script setup lang="ts">
-/*
- * UiToolPill — labels the AI tool that produced a session.
- *
- * Harmony for Claude Code (primary tool in MVP-Lite), Vision for Copilot
- * CLI (deferred), Zeal for Mixed-tool sessions, neutral for Untagged.
- */
-
 import UiBadge from './Badge.vue'
 
 const props = defineProps<{

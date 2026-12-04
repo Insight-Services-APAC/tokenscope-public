@@ -1,13 +1,3 @@
-/*
- * GET /api/v1/admin/rate-cards — the rate-card registry for the admin
- * Rate-cards tab (PRD COST-5, safe half: CRUD only, NO recost).
- *
- * Scope mirrors the governance-settings list: a region admin sees the GLOBAL
- * cards (what their region inherits) plus their OWN region's cards;
- * platform-admin see every card. `in_use` is the COST-7
- * pin signal — EXISTS attribution_record referencing the card — surfaced so
- * the UI can explain why cards are retired, never deleted or edited.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
@@ -32,11 +22,10 @@ interface Row extends Record<string, unknown> {
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
+  // why(rls): RLS is inert on the owner connection; this region clamp is the live gate.
   const regionUnbounded = isPlatformAdmin(caller.role)
 
   const rows = await withRequestRls(event, async (tx) => {
-    // Region admins are clamped to global + own-region app-side (RLS is inert
-    // at runtime — owner connection), matching the governance-settings list.
     const data = await tx.execute<Row>(sql`
       SELECT rc.id::text AS id,
              rc.scope_key,
@@ -49,7 +38,6 @@ export default defineEventHandler(async (event) => {
              rc.version,
              rc.retired_at::text AS retired_at,
              (SELECT COUNT(*) FROM rate_line rl WHERE rl.rate_card_id = rc.id)::text AS line_count,
-             -- COST-7: costed records pin the card (attribution_record.rate_card_id).
              EXISTS (SELECT 1 FROM attribution_record ar WHERE ar.rate_card_id = rc.id) AS in_use
         FROM rate_card rc
         LEFT JOIN region r ON r.id = rc.region_id
@@ -61,8 +49,7 @@ export default defineEventHandler(async (event) => {
 
   return {
     rate_cards: rows.map((row) => {
-      // Server-parsed bounds (FE-1): clients must NOT regex-parse the raw
-      // tstzrange text — PG's quoted-bound format only parses under V8 leniency.
+      // why(provider): Postgres quotes tstzrange bounds in a form only lenient date parsers accept, so the server parses them
       const { from, to } = parseTstzrangeText(row.effective)
       return {
         id: row.id,

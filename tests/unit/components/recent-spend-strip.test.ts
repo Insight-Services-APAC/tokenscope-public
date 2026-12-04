@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * RecentSpendStrip — the My-usage rolling-window "recent spend" snapshot.
- *
- * Contract under test: renders the windowed totals + intensity from the
- * /me/home/recent payload, lists top models, and shows the empty-state line
- * when there is no spend. (The window→refetch wiring is useFetch's reactive
- * query — framework behaviour, exercised by the endpoint integration test.)
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ref, defineComponent } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -51,8 +43,6 @@ const STUBS = {
 }
 
 async function mountStrip(data: RecentUsage) {
-  // The chart's axis edge is the SERVER's settled day (F1/D3), so the clock is
-  // stubbed rather than read.
   stubServerClock('2026-08-15T12:00:00Z')
   vi.stubGlobal('useFetch', () => ({
     data: ref(data),
@@ -76,8 +66,8 @@ describe('RecentSpendStrip', () => {
     const w = await mountStrip(SPENT)
     const stats = w.find('[data-testid="recent-spend-stats"]')
     expect(stats.text()).toContain('$42.50')
-    expect(stats.text()).toContain('5') // active days
-    expect(stats.text()).toContain('$8.50') // per active day
+    expect(stats.text()).toContain('5')
+    expect(stats.text()).toContain('$8.50')
     const models = w.find('[data-testid="recent-spend-models"]')
     expect(models.exists()).toBe(true)
     expect(models.text()).toContain('$35.00')
@@ -98,7 +88,6 @@ describe('the trend axis edge is the SERVER\'s settled day (F1/D3)', () => {
     const chart = w.find('[data-testid="stub-trend"]')
     expect(chart.attributes('data-end-day')).toBe('2026-08-14')
     expect(chart.attributes('data-partial-day')).toBe('2026-08-15')
-    // The two are different quantities; collapsing them is the morning dip.
     expect(chart.attributes('data-end-day')).not.toBe(chart.attributes('data-partial-day'))
   })
 })

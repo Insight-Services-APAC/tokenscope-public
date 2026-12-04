@@ -1,9 +1,4 @@
-/*
- * POST /api/v1/me/project-requests/{id}/withdraw — the requester withdraws a
- * pending request. A conditional update on status = 'pending': losing a race
- * to an admin's decision is a 409. Someone else's request is a 404.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
@@ -11,12 +6,13 @@ import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
 import { closeRequestInboxItems } from '../../../../../projects/project-requests'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'request id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

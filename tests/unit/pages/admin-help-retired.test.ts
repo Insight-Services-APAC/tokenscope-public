@@ -1,7 +1,3 @@
-/*
- * Roles & terms (#636): three roles, the retired three folded, and a link to a
- * retired role's anchor opens the fold so the "?" links never land on nothing.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { reactive } from 'vue'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'

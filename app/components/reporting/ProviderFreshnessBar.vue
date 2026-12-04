@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * ProviderFreshnessBar — per-vendor provenance strip (AEUF meta-pattern).
- *
- * build-design §3: always renders on data — an attribution product must show
- * WHERE each number came from and how settled it is. One row per vendor:
- * settling chip (reused) + "as of" point-in-time + the invoice-reconciled
- * honesty flag (owner-decisions: the GitHub bill lane stays unreconciled until
- * a real invoice lands).
- */
 import SettlingStateChip from './SettlingStateChip.vue'
 import type { ProviderState } from '#shared/reports/types'
 

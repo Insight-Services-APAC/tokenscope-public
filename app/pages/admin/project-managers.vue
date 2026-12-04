@@ -1,15 +1,12 @@
 <script setup lang="ts">
-/*
- * Admin → Project managers: the PMO list (docs/design/project-requests/00-spec.md
- * §1). People on it create projects in any region without approval, unless the
- * own-region switch (Detection thresholds → governance dials) limits them to
- * their current region. Platform admin only (A3).
- */
 import { ref } from 'vue'
 import TeammatePicker, { type PickedTeammate } from '../../components/projects/TeammatePicker.vue'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -135,7 +132,7 @@ async function revoke(g: Grant) {
             </div>
             <div class="text-[11px] text-carbon-3">
               {{ g.email }}<template v-if="g.region_code"> · {{ g.region_code }}</template>
-              · added {{ fmtInstant(g.granted_at) }}<template v-if="g.granted_by_name"> by {{ g.granted_by_name }}</template>
+              · added {{ fmtInstant(g.granted_at, viewerZone) }}<template v-if="g.granted_by_name"> by {{ g.granted_by_name }}</template>
               <template v-if="g.note"> · {{ g.note }}</template>
             </div>
           </div>

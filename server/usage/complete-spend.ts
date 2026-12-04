@@ -21,11 +21,23 @@
  * under-reported cost. The gap widens as adoption grows.
  *
  * So: every project figure on every surface comes from this module, reading
- * `v_complete_usage` filtered on `project_id`. A second query that "agrees
+ * `v_resolved_usage` filtered on `project_id`. A second query that "agrees
  * today" is the defect, not the fix.
  *
- * ── THE LANE, AND WHAT IT CANNOT CARRY (mig 0101) ────────────────────────────
- * `v_complete_usage` is three UNION ALL arms and their coverage is NOT uniform:
+ * ── THE LANE (mig 0101, resolved by mig 0200) ────────────────────────────────
+ * `v_resolved_usage` is `v_complete_usage` with the Count everyone ladder
+ * applied once (issue 676): a row the person tagged keeps its project; any
+ * other row takes the project of the person's own default or of the assignment
+ * that covers them that day, possibly as a split of several shares; the rest
+ * stays on no project. `basis` says which (`own-tag`, `before-basis`,
+ * `own-default`, `assigned`, `none`). The usage rollup is built from the same
+ * view, so a figure is the same whether it is read live or from the rollup.
+ *
+ * WHAT A SPLIT MEANS FOR A QUERY: one source row can be several rows here, one
+ * per share. Their dollars and tokens add back to the source row exactly, so a
+ * SUM needs nothing. A COUNT of rows must count `share_rank = 1` only.
+ *
+ * The base view is three UNION ALL arms and their coverage is NOT uniform:
  *
  *   arm 1 `otel-emitted`   attribution_record. Carries project_id, activity,
  *                          model, token_type, identity_state.
@@ -37,16 +49,19 @@
  *                          NULL-model remainder (07-model-axis D3/D4);
  *                          `token_type` stays 'unknown' on every arm-2 row.
  *   arm 3 `provider-usage` the ingest-only surfaces (non-Code Claude, the
- *                          coding-agent lane). `project_id` is NULL BY
- *                          CONSTRUCTION: this money is untaggable, so it can
- *                          never be an operand of a project budget. `activity`
- *                          and `model` are NULL for the same structural reason.
+ *                          coding-agent lane), and every tool of a person who
+ *                          has never signed in (mig 0181). Nobody can tag it:
+ *                          in the base view its `project_id`, `activity` and
+ *                          `model` are NULL. It reaches a project ONLY through
+ *                          an assignment or the person's own default (`basis`
+ *                          `assigned` or `own-default`; an assignment may also
+ *                          give it a kind of work).
  *
  * Two rules follow, and both are enforced by the functions below rather than
  * left to each caller:
- *   1. A project total on this lane CANNOT include arm-3 spend. That money must
- *      never be silently dropped and must never render as a zero — it gets an
- *      EXPLICIT, separately labelled bucket
+ *   1. Arm-3 spend that nothing placed on a project is in no project total.
+ *      That money must never be silently dropped and must never render as a
+ *      zero — it gets an EXPLICIT, separately labelled bucket
  *      ({@link completeProjectMemberLaneExclusions}).
  *   2. The per-MODEL split of a project total covers arms 1+2: the reconciled
  *      arm's measured children fan out of the view (migs 0123/0124) and
@@ -65,24 +80,29 @@
  * cards), so `cost_usd` is uniform and readers must never re-implement per-tool
  * cost. There is no `tool` branching here or in any caller.
  *
- * ── THE PROVISIONAL OPTION ───────────────────────────────────────────────────
+ * ── PROVISIONAL SESSIONS ARE IN NO TOTAL ─────────────────────────────────────
  * `identity_state = 'provisional'` means the teammate/device binding is not yet
- * confirmed. Manager-facing figures drop it (an unconfirmed binding must never
- * page a PM or move a budget decision), and the five project sites all set
- * {@link ProjectSpendOptions.excludeProvisional} so the page, the budget editor
- * and the alert cannot disagree. It is a NAMED option on this function rather
- * than a second query, and every total reports `provisionalUsd` alongside so a
- * surface can say WHY its number differs from the raw lane instead of quietly
- * differing. This is deliberately NOT what `getMyUsage` does: a dev's own
- * homepage correctly shows their pre-confirmation spend. Different audience,
- * different rule — do not "fix" one to match the other.
+ * confirmed. Such usage adds to no total until it is confirmed (issue 676, spec
+ * section 3a rule 2): `v_resolved_usage` leaves it out once, for every reader,
+ * and so does the rollup. There is no option to include it and nothing to
+ * disclose beside a project figure: confirming the device moves the rows to the
+ * person and they count from then on. (This replaced a per-caller
+ * `excludeProvisional` option and a `provisionalUsd` disclosure.)
  */
 import { sql, type SQL } from 'drizzle-orm'
-import { splitBounds, type RollupGate } from './rollup-gate'
+import { laneOnAnyProjectSql, laneOnProjectsSql, laneOwnOnProjectSql } from './ladder'
+import { settledArm, splitBounds, type ProjectOwnGate, type RollupGate } from './rollup-gate'
+import { liveCopyRows, liveRows } from './me-live-copy'
+import { PROVIDER_ARCHIVE_FLOOR_SQL } from './provider-retention'
+import { LEGACY_WIDE_DAYS, REFRESH_DAYS, SLICES_DEFERRED_KEY, WIDE_DAYS_KEY } from '../workers/usage-rollup'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { modelDriverKey, modelDriverLabel } from '../../shared/reports/model-attribution'
 import type { ModelDaySpend, ProjectModelRow } from '../../shared/schemas/usage'
+import { INGEST_ONLY_USAGE_TOOLS } from '../../shared/usage/surface'
+import { laneListSql } from '../../shared/usage/vendor'
+import type { M365Disclosure } from '../../shared/usage/microsoft-surface'
+import { m365DisclosureOf, rollupLive, liveOf } from './m365-lane'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -110,11 +130,15 @@ export interface ProjectSpendOptions {
    */
   projectIds?: readonly string[] | null
   /**
-   * Drop `identity_state = 'provisional'` from the headline (see the module
-   * header). Manager-facing producers set this; it is reported back as
-   * `provisionalUsd` on every row so the omission can be disclosed.
+   * Read whole settled days from the daily rollup and today live (issue 751). For the
+   * /projects cards and My usage's project rows ONLY, which then show
+   * {@link projectTotalsFreshness}; get it from {@link projectTotalsBasis}. Absent or null:
+   * the live lane for the whole window, as every other caller reads.
    */
-  excludeProvisional?: boolean
+  rollup?: ProjectTotalsBasis | null
+  ownLive?: { teammateId: string; gate: RollupGate | null }
+  // why(invariant): the window bounds the read and a row counts when it falls in its own project's span, so one project's end never admits another's later days.
+  spans?: readonly { projectId: string; startIso: string; endIso: string }[]
 }
 
 export interface ProjectSpendTotals {
@@ -126,14 +150,32 @@ export interface ProjectSpendTotals {
   /** Arm 2 share — present on this lane, ABSENT from `attribution_aggregate`. */
   reconciledUsd: number
   /**
-   * Provisional-identity spend in the window. EXCLUDED from `costUsd` when
-   * `excludeProvisional` is set, included otherwise — either way it is the
-   * figure a surface quotes when explaining the headline.
+   * The part of `costUsd` an assignment placed here (`basis = 'assigned'`), from
+   * `assignedPeople` people. The rest is the people's own: a tag or their default.
    */
-  provisionalUsd: number
+  assignedUsd: number
+  assignedPeople: number
+  /**
+   * How many of those people are in another Business Unit than the one that
+   * leads the project, by their CURRENT placement ("includes N people from
+   * other units" on a unit's project list).
+   */
+  assignedOtherUnitPeople: number
+  /**
+   * Microsoft 365 Copilot credits inside `costUsd` and how many are in a month
+   * with no credit price (issue 709, spec D11). ABSENT when the figure holds no
+   * Microsoft credits, which is always the case while the switch is off.
+   * A budget read against a figure with `m365.unpricedMonths` is a lower bound:
+   * show it as incomplete (m365IncompleteNote), never as the smaller number.
+   */
+  m365?: M365Disclosure
 }
 
-/** One member's contribution to a project — same lane, same window, finer grain. */
+/**
+ * One person's own contribution to a project — same lane, same window, finer
+ * grain. Usage an assignment placed on the project is NOT here: it is never
+ * shown per person (see {@link ProjectAssignedSpend}).
+ */
 export interface ProjectMemberSpend {
   teammateId: string
   displayName: string | null
@@ -141,6 +183,22 @@ export interface ProjectMemberSpend {
   costUsd: number
   tokens: number
   activeDays: number
+  lastEvent: string | null
+}
+
+/**
+ * What ONE assignment placed on a project in the window: a line of the
+ * project's people table. Never broken down by person (spec section 4, "No new
+ * view of individuals"); whether the amount may be shown at all for a small
+ * group is the caller's rule to apply, on the server.
+ */
+export interface ProjectAssignedSpend {
+  assignmentId: string
+  /** People whose usage this assignment placed on the project in the window. */
+  people: number
+  costUsd: number
+  tokens: number
+  /** The latest instant of that usage (the page's data frontier counts it). */
   lastEvent: string | null
 }
 
@@ -153,14 +211,15 @@ export interface ProjectActivitySpend {
 }
 
 /**
- * The money a project total CANNOT carry, for the project's own members.
+ * The money of a project's own members that is on NO project: provider usage
+ * nobody could tag and nothing (an assignment, their own default) has placed.
  * Rendered as its own labelled bucket — never folded into a project figure,
  * never allowed to look like zero.
  *
  * ── NOT ADDITIVE ACROSS PROJECTS ─────────────────────────────────────────────
  * These figures are keyed on MEMBERSHIP, not on allocation. A teammate on three
- * projects contributes their WHOLE arm-3 spend to all three, because the money
- * carries no project axis at all (mig 0101) — there is nothing to divide it by.
+ * projects contributes their WHOLE unplaced arm-3 spend to all three, because
+ * that money carries no project at all — there is nothing to divide it by.
  * So this is "what this project's people also spent", never "this project's
  * share", and summing it across projects multiplies the same dollars.
  *
@@ -172,8 +231,8 @@ export interface ProjectActivitySpend {
 export interface ProjectLaneExclusions {
   /**
    * Arm 3 (`provider-usage`) spend by this project's members during their
-   * membership window. Untaggable BY CONSTRUCTION (mig 0101) — no project
-   * budget on any lane can ever include it. NON-ADDITIVE (see above).
+   * membership window that is on no project (`project_id IS NULL`): nobody can
+   * tag it, and no assignment or default has placed it. NON-ADDITIVE (see above).
    */
   memberIngestOnlyUsd: number
   /** The surfaces that money came from, so the label can name them. */
@@ -220,8 +279,22 @@ export interface CostCentreLaneResidual {
    * `cost_owning_unit_id` is this CC. The right-hand side of the identity.
    */
   burnUsd: number
-  /** Homed at this CC, arm 3 — untaggable, so no project row can claim it. */
+  /**
+   * Homed at this CC, arm 3 (provider usage) on no project: nobody can tag it
+   * and nothing has placed it. Includes {@link notBrokenDownUsd}. Provider
+   * usage an assignment or a default placed on a project is in that project's
+   * figure instead (and in {@link foreignProjectUsd} when another centre leads
+   * the project).
+   */
   ingestOnlyUsd: number
+  /**
+   * The part of {@link ingestOnlyUsd} that is a taggable tool: Claude Code and
+   * Copilot usage of people who have never signed in (mig 0181), from
+   * {@link notBrokenDownPeople} people. Not broken down YET: it becomes
+   * taggable when they sign in. The rest of `ingestOnlyUsd` never can be.
+   */
+  notBrokenDownUsd: number
+  notBrokenDownPeople: number
   /**
    * Homed at this CC, taggable (arms 1-2), but carrying no project claim.
    *
@@ -235,9 +308,16 @@ export interface CostCentreLaneResidual {
    * {@link memberUntaggedUsd}, not this.
    */
   untaggedUsd: number
-  /** Homed at this CC but tagged to a project led by a DIFFERENT cost centre. */
+  /**
+   * Homed at this CC but on a project led by a DIFFERENT cost centre: tagged
+   * there, or placed there by an assignment or the person's default.
+   */
   foreignProjectUsd: number
-  /** Tagged to one of THIS CC's projects but not homed here (arm 2's NULL CoU). */
+  /**
+   * On one of THIS CC's projects but not homed here: arm 2's NULL CoU, an
+   * untagged device row a default or an assignment placed (its CoU is NULL too),
+   * and other centres' people assigned to the project.
+   */
   offCentreUsd: number
   /**
    * Taggable §A spend (arms 1-2) carrying NEITHER a project claim NOR a burn
@@ -260,22 +340,26 @@ export interface CostCentreLaneResidual {
 
 // ── The one lane, the one window, the one option ─────────────────────────────
 
-/** The §A lane. Named once so a reader can grep every consumer of it. */
-const LANE = sql`v_complete_usage`
+/**
+ * The §A lane, resolved (mig 0200; see the module header). Named once so a
+ * reader can grep every consumer of it.
+ */
+const LANE = liveOf('v_resolved_usage')
 
 /**
  * The §A lane with each person's CURRENT placement (mig 0162,
  * docs/design/current-org-lens/00-design.md): for readers that clamp or group by
  * a Business Unit. Its cost_owning_unit_id is still the project's on tagged OTel
- * rows; only the person-placed rows move.
+ * rows; only the person-placed rows move. An assignment never changes it:
+ * assigned usage stays in the person's own Business Unit.
  */
-const LANE_CURRENT = sql`v_complete_usage_current`
+const LANE_CURRENT = liveOf('v_resolved_usage_current')
 
 /**
- * The day-grain rollup of the lane (migs 0136/0138) — the PROJECT AXIS's
+ * The day-grain rollup of the lane (migs 0136/0138/0200) — the PROJECT AXIS's
  * second source and nothing else's (usage-rollup-lane.md R5b.2). Content is
- * DEFINED as an aggregate of `v_complete_usage`, so the axis's grouping,
- * ranking, cap, tail-fold and provisional filter read identically off it;
+ * DEFINED as an aggregate of `v_resolved_usage`, so the axis's grouping,
+ * ranking, cap and tail-fold read identically off it;
  * what differs is freshness (≤ one worker cadence behind the live view).
  * Read through the current-lens view: both callers are report-scoped and clamp
  * by placement or Business Unit (docs/design/current-org-lens/00-design.md).
@@ -313,7 +397,7 @@ function windowPredicate(w: SpendWindow): SQL {
  * a non-midnight caller is a programmer error and must THROW, never undercount
  * (usage-rollup-lane.md R5b.2).
  */
-function assertUtcMidnight(iso: string, bound: 'startIso' | 'endIso'): void {
+function assertUtcMidnight(iso: string, bound: 'startIso' | 'endIso', reader = 'projectAxisRows'): void {
   const d = new Date(iso)
   const midnight =
     !Number.isNaN(d.getTime()) &&
@@ -323,7 +407,7 @@ function assertUtcMidnight(iso: string, bound: 'startIso' | 'endIso'): void {
     d.getUTCMilliseconds() === 0
   if (!midnight) {
     throw new Error(
-      `projectAxisRows: source 'rollup' requires exact UTC-midnight window bounds; ${bound} = ${iso}`,
+      `${reader}: source 'rollup' requires exact UTC-midnight window bounds; ${bound} = ${iso}`,
     )
   }
 }
@@ -349,23 +433,583 @@ function rollupWindowPredicate(w: SpendWindow): SQL {
 }
 
 /**
- * The rows that count toward a headline, given the named provisional option.
- * `TRUE` (not "no clause") so it composes inside a FILTER the same way.
+ * The Business Unit of the person behind an ASSIGNED row, by their CURRENT
+ * placement (the rule for every figure about a unit's people): one join after
+ * the lane `u`, to one row per person, so no row is added or lost. It shows the
+ * statement two columns only, both named for this, so a scope written with a
+ * bare column name (`org_unit_id`, `region_id`) still means the lane's.
+ *
+ * A JOIN, NOT A SUBQUERY PER ROW. As a correlated subquery inside the aggregate
+ * this read `v_org_unit_cost_owner` (every unit's nearest Business Unit, worked
+ * out from scratch) once for each usage row: 59,702 times, 25 seconds, on the
+ * project page of a project that an assignment over 1,988 people counts
+ * towards (the volume gate, 21 Nov 2026). A join lets the database work the
+ * view out once and hash it; nothing here forces that plan, so the gate's time
+ * ceiling on that page (tests/volume/routes.ts) is what holds it.
  */
-function includePredicate(excludeProvisional: boolean | undefined): SQL {
-  return excludeProvisional ? sql`u.identity_state IS DISTINCT FROM 'provisional'` : sql`TRUE`
+const ASSIGNED_HOME_JOIN = sql`
+      LEFT JOIN (
+        SELECT ht.id AS asg_person_id, hc.cost_owning_unit_id AS asg_home_unit_id
+          FROM teammate ht
+          JOIN v_org_unit_cost_owner hc ON hc.org_unit_id = ht.org_unit_id
+      ) asg_home ON u.basis = 'assigned' AND asg_home.asg_person_id = u.teammate_id`
+
+/**
+ * TRUE on a row an assignment placed on a project that another Business Unit
+ * leads than the person's own. `projectCou` is the leading unit of the row's
+ * project. The statement must carry {@link ASSIGNED_HOME_JOIN}.
+ */
+function assignedFromOtherUnit(projectCou: SQL): SQL {
+  // `<>`, not IS DISTINCT FROM: a person with no Business Unit, or a project with none, is
+  // not "from another unit" (the comparison is NULL, which FILTER and WHERE read as no).
+  return sql`(u.basis = 'assigned' AND asg_home.asg_home_unit_id <> ${projectCou})`
 }
 
-/** `project_id = ANY(...)`, or "any tagged project" when the caller passes none. */
+/**
+ * Provider usage of a tool that can never be tagged (the chat app, the coding
+ * agent). Used on the NO-PROJECT bucket only: there it is usage nobody can tag
+ * and nothing has placed.
+ */
+const NOT_TAGGABLE_USAGE = sql`u.usage_provenance = 'provider-usage' AND u.tool IN (${laneListSql(INGEST_ONLY_USAGE_TOOLS)})`
+/**
+ * Provider usage of a tool that CAN be tagged. The usage view carries a taggable
+ * tool as provider usage only for a person who has never signed in and has no
+ * confirmed device (mig 0181): usage that is not broken down yet.
+ */
+const NOT_BROKEN_DOWN_USAGE = sql`u.usage_provenance = 'provider-usage' AND u.tool NOT IN (${laneListSql(INGEST_ONLY_USAGE_TOOLS)})`
+
+
+/**
+ * The lane's rows on these projects, or on any project when the caller passes
+ * none. For reads of {@link LANE} and {@link LANE_CURRENT} under the alias `u`
+ * only: it carries the index pre-filter those views need (server/usage/ladder.ts),
+ * which the rollup has no column for and no need of.
+ */
 function projectPredicate(ids: readonly string[] | null | undefined): SQL {
-  if (!ids) return sql`u.project_id IS NOT NULL`
-  return sql`u.project_id = ANY(ARRAY[${sql.join(
-    ids.map((id) => sql`${id}::uuid`),
-    sql`, `,
-  )}])`
+  return ids ? laneOnProjectsSql(ids) : laneOnAnyProjectSql()
 }
 
 const num = (v: unknown): number => Number(v ?? 0)
+
+// ── One project's rows, for a page (issue 676) ───────────────────────────────
+
+/**
+ * Where a read of ONE project takes what ASSIGNMENTS placed on it.
+ *
+ * `'live'` (the default): the resolved lane, all of it. The budget alert, the
+ * project cards and every caller that does not say otherwise.
+ *
+ * `'rollup'`: what the people put there themselves (a tag, their own default)
+ * is still read live; what assignments placed is read from the daily rollup
+ * (`usage_rollup_daily`, built from the same view, so the same money once the
+ * rollup has caught up). For the two project pages and the team export ONLY.
+ * Why: an assignment can cover a whole Business Unit, and the live lane works
+ * out each of those people's rows one by one (2.6 s a read for 1,988 people in
+ * CI's volume gate, three reads a page). The price is freshness: the assigned
+ * part is as of the rollup's last run, and a change still being worked in is
+ * not in it. A caller that opts in MUST show what
+ * {@link projectAssignedFreshness} says next to the assigned figures and the
+ * total (product owner, 21 Nov 2026). A reader that pages a human (the budget
+ * alert) must not opt in.
+ *
+ * Every figure of one page takes the same source, or the page disagrees with
+ * itself.
+ */
+export type ProjectAssignedSource = 'live' | 'rollup'
+
+export interface OneProjectReadOptions {
+  assigned?: ProjectAssignedSource
+  /**
+   * The project's member gate (issue 768; rollup-gate.ts, resolveProjectOwnGate): the
+   * settled days of the OWN part of the members it proves current come from the rollup,
+   * everything else live. Only with `assigned: 'rollup'`. Every reader of one page takes
+   * the same gate, or the page disagrees with itself.
+   */
+  own?: ProjectOwnGate | null
+  // why(invariant): the provider-lane proof asks for each day's money before the page's two-decimal rounding, so a difference smaller than a cent is not lost in the rounding.
+  exact?: boolean
+}
+
+/** The option of the two project pages and the team export: see {@link ProjectAssignedSource}. */
+export const ONE_PROJECT_PAGE: OneProjectReadOptions = { assigned: 'rollup' }
+
+/**
+ * One project's rows in a window as `{ rows, where, exact }`, for
+ * `FROM ${rows} u .. WHERE ${where}`: the columns the one-project readers use
+ * (`teammate_id`, `project_id`, `tool`, `ts_event`, `cost_usd`, `tokens`,
+ * `model`, `usage_provenance`, `model_gap_reason`, `activity`, `basis`,
+ * `assignment_id`), under either source.
+ *
+ * On `'rollup'` an assigned row is a DAY's cell: its `ts_event` is that UTC
+ * day's first instant, so a count of days and a per-day series are exact and a
+ * "latest instant" over assigned rows is a day, not a moment. The window must
+ * be whole UTC days (the readers' windows are; a caller that is not is a
+ * programmer error and throws, as on the project axis).
+ *
+ * With a member gate (`own`), a proven member's own rows on settled days are day cells
+ * too. `exact` is the predicate that is TRUE on a row whose `ts_event` is a real instant:
+ * a reader of a member's latest instant takes it from those rows, and for a member whose
+ * latest day is a day cell looks that one day up live ({@link memberLastEventSql}).
+ */
+export function oneProjectRowsSql(
+  projectId: string,
+  window: SpendWindow,
+  assigned: ProjectAssignedSource = 'live',
+  own: ProjectOwnGate | null = null,
+  fromFloorUp = false,
+): { rows: SQL; where: SQL; exact: SQL } {
+  if (assigned === 'live') {
+    return { rows: LANE, where: sql`${projectPredicate([projectId])} AND ${windowPredicate(window)}`, exact: sql`TRUE` }
+  }
+  assertUtcMidnight(window.startIso, 'startIso', 'oneProjectRowsSql')
+  assertUtcMidnight(window.endIso, 'endIso', 'oneProjectRowsSql')
+  const startDay = utcDayOf(window.startIso)
+  const lastWholeDay = utcDayOf(new Date(Date.parse(window.endIso) - 86_400_000).toISOString())
+  /*
+   * The member split (issue 768). The rollup arm serves whole settled days from the
+   * window's start through the earlier of the gate's settled day and the window's last
+   * day; the live arm leaves out exactly those rows of exactly those people. A window
+   * starting before the span the gate proved reads live.
+   */
+  const ownTo = own && own.members.length > 0 && startDay >= own.spanStart
+    ? (lastWholeDay < own.settledThrough ? lastWholeDay : own.settledThrough)
+    : null
+  const split = ownTo !== null && ownTo >= startDay ? { to: ownTo, members: own!.members } : null
+  // One array parameter, not one per member: six readers share a batched statement, and a
+  // placeholder per proven member would pass PostgreSQL's 65,535-parameter limit at a few
+  // thousand contributors (as server/usage/rollup-rebuild.ts binds its people).
+  const members = split ? sql`${sql.param([...split.members])}::uuid[]` : null
+  // why(invariant): a model-grain read asks for the lane only from the archive floor up; the days below it come from the rollup, which keeps the model rows.
+  // why(perf): with the gate's own read of the floor in hand, nothing archived means the floor clamps and the rollup arm below are left out, so the statement is the one it was before retirement existed; an archived floor goes in as a plain date, not a subselect the planner cannot see through.
+  const floorExpr = own ? (own.archiveFloor === null ? null : sql`${own.archiveFloor}::date`) : PROVIDER_ARCHIVE_FLOOR_SQL
+  const floorClamp = fromFloorUp && floorExpr !== null
+  const floorTs = sql`((${floorExpr ?? sql`NULL`})::timestamp AT TIME ZONE 'UTC')`
+  const liveFrom = split ? `${new Date(Date.parse(`${split.to}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z` : null
+  return {
+    rows: sql`(
+      SELECT own.teammate_id, own.project_id, own.tool, own.ts_event, own.cost_usd, own.tokens,
+             own.model, own.usage_provenance, own.model_gap_reason, own.activity,
+             own.basis, own.assignment_id, own.credits, FALSE AS day_grain
+        FROM ${LANE} own
+       WHERE ${laneOwnOnProjectSql(projectId, sql`own`)}
+         AND own.ts_event >= ${window.startIso}::timestamptz AND own.ts_event < ${window.endIso}::timestamptz${
+           floorClamp ? sql` AND own.ts_event >= ${floorTs}` : sql``
+         }${
+           split
+             ? sql`
+         AND NOT (own.teammate_id = ANY(${members}) AND own.ts_event < ${liveFrom}::timestamptz)`
+             : sql``
+         }${
+           split
+             ? sql`
+      UNION ALL
+      SELECT ro.teammate_id, ro.project_id, ro.tool, (ro.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
+             ro.cost_usd, ro.tokens,
+             ro.model, ro.usage_provenance, ro.model_gap_reason, ro.activity,
+             ro.basis, ro.assignment_id, ro.credits, TRUE AS day_grain
+        FROM ${rollupLive} ro
+       WHERE ro.project_id = ${projectId}::uuid
+         AND ro.basis <> 'assigned'
+         AND ro.teammate_id = ANY(${members})
+         AND ro.day >= ${startDay}::date AND ro.day <= ${split.to}::date`
+             : sql``
+         }${
+           floorClamp
+             ? sql`
+      UNION ALL
+      SELECT rf.teammate_id, rf.project_id, rf.tool, (rf.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
+             rf.cost_usd, rf.tokens,
+             rf.model, rf.usage_provenance, rf.model_gap_reason, rf.activity,
+             rf.basis, rf.assignment_id, rf.credits, TRUE AS day_grain
+        FROM ${rollupLive} rf
+       WHERE rf.project_id = ${projectId}::uuid
+         AND rf.basis <> 'assigned'
+         AND rf.day >= ${startDay}::date AND rf.day < ${utcDayOf(window.endIso)}::date
+         AND rf.day < ${floorExpr}${
+           split ? sql` AND NOT (rf.teammate_id = ANY(${members}) AND rf.day <= ${split.to}::date)` : sql``
+         }`
+             : sql``
+         }
+      UNION ALL
+      SELECT rd.teammate_id, rd.project_id, rd.tool, (rd.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
+             rd.cost_usd, rd.tokens,
+             rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
+             rd.basis, rd.assignment_id, rd.credits, TRUE AS day_grain
+        FROM ${rollupLive} rd
+       WHERE rd.project_id = ${projectId}::uuid
+         AND rd.basis = 'assigned'
+         AND rd.day >= ${startDay}::date AND rd.day < ${utcDayOf(window.endIso)}::date
+    )`,
+    where: sql`TRUE`,
+    exact: sql`NOT u.day_grain`,
+  }
+}
+
+/**
+ * A member's latest instant on the project, as SQL over a group of their own rows from
+ * {@link oneProjectRowsSql} (`exactMax` is MAX(ts_event) over the rows `exact` marks,
+ * `lastCellDay` MAX of the UTC day over the others, both of the group). A member's live
+ * rows are always later than their day cells (the cells are settled days, the live rows
+ * today), so the first wins when there is one. Otherwise the one day of the latest cell
+ * is looked up in the lane for that person: the same instant the all-live read gives.
+ */
+function memberLastEventSql(projectId: string, teammate: SQL, exactMax: SQL, lastCellDay: SQL): SQL {
+  return sql`COALESCE(${exactMax}, (
+    SELECT MAX(l.ts_event) FROM ${LANE} l
+     WHERE ${laneOwnOnProjectSql(projectId, sql`l`)}
+       AND l.teammate_id = ${teammate}
+       AND l.ts_event >= (${lastCellDay})::timestamp AT TIME ZONE 'UTC'
+       AND l.ts_event < ((${lastCellDay}) + 1)::timestamp AT TIME ZONE 'UTC'))`
+}
+
+/** A run of the rollup older than this is no longer its routine lag (it runs every 15 minutes). */
+export const ASSIGNED_BEHIND_AFTER_MINUTES = 35
+
+/**
+ * How current the ASSIGNED part of a project read on `'rollup'` is.
+ *
+ *  - `current`: the rollup ran lately and nothing is waiting for these people.
+ *    The assigned figures are as of `asOf`.
+ *  - `updating`: a change is not in the figures yet. A rebuild or refresh of the
+ *    rollup is waiting for people an assignment places here (an assignment or a
+ *    default made, changed or ended; the first build after an upgrade), or the
+ *    rollup has never been built.
+ *  - `behind`: the rollup's worker has not finished a run for
+ *    {@link ASSIGNED_BEHIND_AFTER_MINUTES} minutes. Nothing says a change is
+ *    coming; the figures are simply old.
+ */
+export interface ProjectAssignedFreshness {
+  state: 'current' | 'updating' | 'behind'
+  /** When the rollup's last successful run started; NULL when it has never run. */
+  asOf: string | null
+}
+
+/**
+ * The freshness of what assignments place on ONE project, for a page that
+ * reads it on `'rollup'`. NULL when no assignment places anybody's usage there
+ * IN THE WINDOW (by the effective rows whose days overlap it, or by what the
+ * rollup holds for it): the page has no assigned figure to qualify. A waiting
+ * rebuild counts only when its days overlap the window too; a waiting refresh
+ * is a person's whole history, so it always does.
+ *
+ * A COVERED PERSON'S OWN TAG (PO, 21 Nov 2026) shows in their own line at once
+ * and leaves the assigned line when the rollup rebuilds those days; until then
+ * the two lines hold the same usage. Every write of a person's own answer on
+ * days an assignment covers them therefore leaves a rebuild request for that
+ * person and those days (own-choice.ts, rebuildSpanWhereAssigned), which is
+ * read here as waiting work: the page says "updating" until the worker has
+ * rebuilt them, so a total that is high by that usage is never shown as
+ * settled.
+ *
+ * WHAT IT DOES NOT SEE:
+ *  - New usage of a covered person since `asOf`: it is in no line until the
+ *    next run. `asOf` is the disclosure, and it is the time of the last run,
+ *    not a promise that every day was rebuilt in it.
+ *  - The project REPORT's response is cached for a minute like every figure on
+ *    it (server/reporting/report-cache.ts), figure and note together: a change
+ *    shows there as "updating" within the minute. The personal project page
+ *    and the export are not cached and say it at once.
+ */
+export async function projectAssignedFreshness(
+  db: AnyDb,
+  projectId: string,
+  window: SpendWindow,
+): Promise<ProjectAssignedFreshness | null> {
+  const rows = await db.execute<{
+    placed: boolean
+    built: boolean
+    pending: boolean
+    as_of: string | null
+    run_recent: boolean
+  }>(sql`
+    WITH placed AS MATERIALIZED (
+      -- The people an assignment places here now, and those the rollup still
+      -- holds here for the window (an assignment that has since ended).
+      SELECT ef.teammate_id
+        FROM usage_effective ef
+       WHERE ef.shares @> jsonb_build_array(jsonb_build_object('p', ${projectId}::uuid, 'b', 'assigned'))
+         AND ef.period && daterange(${utcDayOf(window.startIso)}::date, ${utcDayOf(window.endIso)}::date)
+      UNION
+      SELECT rd.teammate_id
+        FROM ${rollupLive} rd
+       WHERE rd.project_id = ${projectId}::uuid AND rd.basis = 'assigned'
+         AND rd.day >= ${utcDayOf(window.startIso)}::date AND rd.day < ${utcDayOf(window.endIso)}::date
+    ), run AS (
+      SELECT MAX(started_at) AS as_of
+        FROM worker_run
+       WHERE worker_name = 'usage-rollup' AND status = 'success'
+    )
+    SELECT EXISTS (SELECT 1 FROM placed) AS placed,
+           EXISTS (SELECT 1 FROM kv_store
+                    WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS built,
+           (EXISTS (SELECT 1 FROM usage_rollup_rebuild b
+                     -- Its days still to do: from first_day (which moves forward as a
+                     -- request for everyone is served), or from the day it was asked
+                     -- to go back to.
+                     WHERE LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) < ${utcDayOf(window.endIso)}::date
+                       AND b.last_day >= ${utcDayOf(window.startIso)}::date
+                       AND (b.people IS NULL
+                            OR b.people && ARRAY(SELECT p.teammate_id FROM placed p)))
+            OR EXISTS (SELECT 1 FROM usage_rollup_refresh f
+                        WHERE f.teammate_id IN (SELECT p.teammate_id FROM placed p))) AS pending,
+           to_char(run.as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS as_of,
+           COALESCE(run.as_of > now() - make_interval(mins => ${ASSIGNED_BEHIND_AFTER_MINUTES}), FALSE) AS run_recent
+      FROM run
+  `)
+  const r = [...rows][0]
+  if (!r?.placed) return null
+  // A worker that has stopped comes first: a waiting change will not be worked
+  // in by a worker that is not running, so "updating" would promise too much.
+  if (r.as_of !== null && !r.run_recent) return { state: 'behind', asOf: r.as_of }
+  if (!r.built || r.pending || r.as_of === null) return { state: 'updating', asOf: r.as_of }
+  return { state: 'current', asOf: r.as_of }
+}
+
+// ── Project totals for a list, from the rollup (issue 751) ───────────────────
+
+/**
+ * Whole project totals on the /projects cards (and their sparklines) and on My usage's
+ * project rows read their SETTLED days from the daily rollup and today live, with a note
+ * saying how current they are (the product owner's ruling on issue 751, 22 Nov 2026).
+ *
+ * Why: a project total spans everyone whose usage lands on the project, and the live lane
+ * works out each of their rows one by one. In the volume gate that was 1.7 s for the totals
+ * and 1.2 s more for the sparklines, with one person's default on one project; 12.5 s on
+ * dev.
+ *
+ * The SAME money: the rollup's cells are sums of the lane's own rows at a grain that keeps
+ * project, basis and day (server/workers/usage-rollup.ts, cellsSelect), so once it has
+ * caught up the totals are the lane's to the cent, and the project page (which reads its
+ * assigned part from the same rollup) agrees with the card.
+ *
+ * NOT A PROOF. No gate covers every contributor's rows (see {@link completeProjectSpend}),
+ * so the figure is as of the rollup's last run, and a caller that opts in MUST show
+ * {@link projectTotalsFreshness} beside it. A reader that pages a person (the budget alert)
+ * or edits a budget must not opt in.
+ *
+ * `settledThrough` is always the day before the request's UTC day: today is still filling,
+ * and is read live.
+ */
+export interface ProjectTotalsBasis {
+  readonly settledThrough: string
+  readonly todayUtc: string
+}
+
+/**
+ * The basis for these windows, or null to read them live: the rollup has never been built,
+ * or holds none of the window's settled days (a restored or truncated table keeps its marker until the worker sees
+ * the wipe; it would simply be short), or a rebuild for EVERYONE is waiting on the
+ * window's days (a Microsoft price set or changed: the live lane prices at read, the rollup
+ * only once rebuilt, so a card would mix the two), or a window starts before the rollup's
+ * refresh horizon (REFRESH_DAYS), beyond which nothing regenerates its days, or the window
+ * has no whole settled day to take from it. One statement, asked once per request.
+ */
+export async function projectTotalsBasis(
+  db: AnyDb,
+  nowIso: string,
+  window: SpendWindow,
+): Promise<ProjectTotalsBasis | null> {
+  const todayUtc = utcDayOf(nowIso)
+  const todayStart = Date.parse(`${todayUtc}T00:00:00.000Z`)
+  const basis = { settledThrough: utcDayOf(new Date(todayStart - 86_400_000).toISOString()), todayUtc }
+  const horizon = todayStart - REFRESH_DAYS * 86_400_000
+  if (Date.parse(window.startIso) < horizon) return null
+  const bounds = splitBounds(basis, window)
+  if (!bounds || bounds.rollupTo === null) return null
+  const [r] = [
+    ...(await db.execute<{ usable: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete')
+         -- Inside the width the last sweep regenerated (WIDE_DAYS_KEY; absent = a sweep from
+         -- before the width moved to REFRESH_DAYS), not only inside REFRESH_DAYS above.
+         AND ${window.startIso}::timestamptz >= (${todayUtc}::date - LEAST(${REFRESH_DAYS}::int, COALESCE(
+               (SELECT CASE WHEN value ~ '^[0-9]+$' THEN value::int END FROM kv_store
+                 WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}), ${LEGACY_WIDE_DAYS}::int)))::timestamp AT TIME ZONE 'UTC'
+         -- Holds any of the window's settled days. MIN from the window's start is answered
+         -- from an index on day; an EXISTS over the range was
+         -- planned as a sequential scan of the per-person table (volume gate, issue 751).
+         AND (SELECT MIN(rd.day) FROM usage_rollup_daily rd WHERE rd.day >= ${bounds.rollupFrom}::date)
+               <= ${bounds.rollupTo}::date
+         AND NOT EXISTS (SELECT 1 FROM usage_rollup_rebuild b
+                          WHERE b.people IS NULL
+                            AND LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) <= ${bounds.rollupTo}::date
+                            AND b.last_day >= ${bounds.rollupFrom}::date) AS usable`)),
+  ]
+  return r?.usable ? basis : null
+}
+
+/**
+ * The rows of these projects in a window as `{ rows, where }` for `FROM ${rows} u ..
+ * WHERE ${where}`: the lane, or on a basis the rollup's settled cells plus today's live
+ * rows. The columns are the ones the project readers use, as in {@link oneProjectRowsSql}.
+ */
+function projectsRowsSql(
+  ids: readonly string[] | null | undefined,
+  window: SpendWindow,
+  basis: ProjectTotalsBasis | null | undefined,
+  ownLive?: ProjectSpendOptions['ownLive'],
+): { rows: SQL; where: SQL } {
+  const live = { rows: LANE, where: sql`${windowPredicate(window)} AND ${projectPredicate(ids)}` }
+  // Every project (the budget alert's scan) never opts in; it is here for the type only.
+  if (!ids) return live
+  if (!basis) {
+    // why(perf): with nothing settled yet (the first UTC day of a month) there is no rollup basis, but the window is all live, so the live arm still reads the caller's own rows from their resolved copy; the plain lane resolved a busy person's whole day row by row.
+    const own = ownLive?.gate ? splitBounds(ownLive.gate, window) : null
+    return own && own.rollupTo === null && own.liveFrom === window.startIso
+      ? { rows: sql`(${liveProjectArm(ids, own.liveFrom, window.endIso, ownLive)})`, where: sql`TRUE` }
+      : live
+  }
+  const bounds = splitBounds(basis, window)
+  if (!bounds || bounds.rollupTo === null) return live
+  return {
+    rows: sql`(
+      SELECT rd.teammate_id, rd.project_id, rd.tool, (rd.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
+             rd.cost_usd, rd.tokens, rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
+             rd.basis, rd.assignment_id, rd.credits
+        FROM ${rollupLive} rd
+       WHERE rd.project_id = ANY(${uuidList(ids)})
+         AND rd.day >= ${bounds.rollupFrom}::date AND rd.day <= ${bounds.rollupTo}::date
+      UNION ALL
+      ${liveProjectArm(ids, bounds.liveFrom, window.endIso, ownLive)}
+    )`,
+    where: sql`TRUE`,
+  }
+}
+
+function liveProjectArm(
+  ids: readonly string[],
+  liveFrom: string,
+  endIso: string,
+  ownLive: ProjectSpendOptions['ownLive'],
+): SQL {
+  const arm = (from: SQL, who: SQL) => sql`
+      SELECT lv.teammate_id, lv.project_id, lv.tool, lv.ts_event,
+             lv.cost_usd, lv.tokens, lv.model, lv.usage_provenance, lv.model_gap_reason, lv.activity,
+             lv.basis, lv.assignment_id, lv.credits
+        FROM ${from} lv
+       WHERE ${laneOnProjectsSql(ids, sql`lv`)}${who}
+         AND lv.ts_event >= ${liveFrom}::timestamptz AND lv.ts_event < ${endIso}::timestamptz`
+  const copy = ownLive ? liveCopyRows(ownLive.gate, ownLive.teammateId, liveFrom, endIso) : null
+  if (!copy || !ownLive) return arm(LANE, sql``)
+  // why(perf): a busy person is most of their projects' live rows; the copy already holds them resolved, so only the other members' rows go through the lane
+  return sql`${arm(copy, sql``)}
+      UNION ALL
+      ${arm(LANE, sql` AND lv.teammate_id IS DISTINCT FROM ${ownLive.teammateId}::uuid`)}`
+}
+
+const uuidList = (ids: readonly string[]): SQL =>
+  sql`ARRAY[${sql.join(
+    ids.map((id) => sql`${id}::uuid`),
+    sql`, `,
+  )}]::uuid[]`
+
+/**
+ * How current each project's total read on a {@link ProjectTotalsBasis} is, by the rules of
+ * {@link projectAssignedFreshness} applied to everybody whose usage is on the project, not
+ * only assigned usage: `behind` when the rollup's worker has not finished a run for
+ * ASSIGNED_BEHIND_AFTER_MINUTES, `updating` when the rollup was never built or a rebuild or
+ * refresh is waiting for someone whose usage is on the project in the window (or for
+ * everyone), else `current`. `asOf` is the start of the last successful run.
+ *
+ * Who counts: people the rollup holds on the project in the window, and people whose
+ * default or assignment places usage there on those days. Somebody whose first usage on
+ * the project came after the last run is in no line yet: that is the routine lag `asOf`
+ * discloses, as on the project page.
+ *
+ * Also `updating`, for every project of the page, while the worker's last run left
+ * signalled slices for the next (its SLICES_DEFERRED_KEY marker). The worker caps how many
+ * slices a run rebuilds, so after a large re-pull of history a day can stay stale for
+ * several runs while `asOf` moves on; without this the note would claim those days are as
+ * of the later run. The marker is estate-wide: it cannot say which project the days touch.
+ *
+ * One statement for every project of the page. A project id absent from the map has no
+ * note (none is asked for an empty list).
+ */
+export async function projectTotalsFreshness(
+  db: AnyDb,
+  projectIds: readonly string[],
+  window: SpendWindow,
+): Promise<Map<string, ProjectAssignedFreshness>> {
+  if (projectIds.length === 0) return new Map()
+  const from = utcDayOf(window.startIso)
+  // The window's exclusive end as a day: a mid-day end (month to date) includes its own day.
+  const end = new Date(window.endIso)
+  const midnight = end.toISOString().slice(10) === 'T00:00:00.000Z'
+  const toExclusive = utcDayOf(midnight ? window.endIso : new Date(end.getTime() + 86_400_000).toISOString())
+  const rows = await db.execute<{
+    project_id: string
+    built: boolean
+    pending: boolean
+    as_of: string | null
+    run_recent: boolean
+  }>(sql`
+    WITH ids AS (SELECT unnest(${uuidList(projectIds)}) AS pid),
+    people AS MATERIALIZED (
+      SELECT i.pid, ef.teammate_id
+        FROM ids i
+        JOIN usage_effective ef ON ef.shares @> jsonb_build_array(jsonb_build_object('p', i.pid))
+       WHERE ef.period && daterange(${from}::date, ${toExclusive}::date)
+      UNION
+      SELECT rd.project_id, rd.teammate_id
+        FROM ${rollupLive} rd
+       WHERE rd.project_id = ANY(${uuidList(projectIds)})
+         AND rd.day >= ${from}::date AND rd.day < ${toExclusive}::date
+    ), run AS (
+      SELECT MAX(started_at) AS as_of
+        FROM worker_run
+       WHERE worker_name = 'usage-rollup' AND status = 'success'
+    ), state AS (
+      SELECT EXISTS (SELECT 1 FROM kv_store
+                      WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS built,
+             -- A request for everyone that still has days in the window.
+             (EXISTS (SELECT 1 FROM usage_rollup_rebuild b
+                       WHERE b.people IS NULL
+                         AND LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) < ${toExclusive}::date
+                         AND b.last_day >= ${from}::date)
+              OR EXISTS (SELECT 1 FROM kv_store
+                          WHERE mount = 'usage-rollup' AND key = ${SLICES_DEFERRED_KEY})) AS everyone_pending
+    )
+    SELECT i.pid::text AS project_id,
+           st.built,
+           (st.everyone_pending
+            OR EXISTS (SELECT 1 FROM usage_rollup_rebuild b
+                        WHERE b.people IS NOT NULL
+                          AND LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) < ${toExclusive}::date
+                          AND b.last_day >= ${from}::date
+                          AND b.people && ARRAY(SELECT p.teammate_id FROM people p WHERE p.pid = i.pid))
+            OR EXISTS (SELECT 1 FROM usage_rollup_refresh f
+                        WHERE f.teammate_id IN (SELECT p.teammate_id FROM people p WHERE p.pid = i.pid))) AS pending,
+           to_char(run.as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS as_of,
+           COALESCE(run.as_of > now() - make_interval(mins => ${ASSIGNED_BEHIND_AFTER_MINUTES}), FALSE) AS run_recent
+      FROM ids i CROSS JOIN run CROSS JOIN state st
+  `)
+  const out = new Map<string, ProjectAssignedFreshness>()
+  for (const r of [...rows]) {
+    // The order of projectAssignedFreshness: a stopped worker will not work a waiting change in.
+    const f: ProjectAssignedFreshness =
+      r.as_of !== null && !r.run_recent
+        ? { state: 'behind', asOf: r.as_of }
+        : !r.built || r.pending || r.as_of === null
+          ? { state: 'updating', asOf: r.as_of }
+          : { state: 'current', asOf: r.as_of }
+    out.set(r.project_id, f)
+  }
+  return out
+}
+
+/**
+ * The page's one line (product owner, 22 Nov 2026): the least current of the projects
+ * shown, so one current card cannot speak for a page with a card behind. `behind` before
+ * `updating` before `current`; the instant is the rollup's last run, the same for all.
+ * Null when there is nothing to qualify.
+ */
+export function pageTotalsFreshness(
+  states: Iterable<ProjectAssignedFreshness>,
+): ProjectAssignedFreshness | null {
+  const rank = { behind: 2, updating: 1, current: 0 } as const
+  let worst: ProjectAssignedFreshness | null = null
+  for (const f of states) if (!worst || rank[f.state] > rank[worst.state]) worst = f
+  return worst
+}
 
 // ── Grain 1: the project total (THE function) ────────────────────────────────
 
@@ -374,10 +1018,12 @@ const num = (v: unknown): number => Number(v ?? 0)
  *
  * THE definition of "project spend" — the project header, the /projects cards,
  * the cost-centre owner's project list, the budget editor and the budget alert
- * all read this and nothing else. Rows with a NULL
- * `project_id` are excluded: untagged, pooled and arm-3 spend belong to no
- * project budget (see {@link completeProjectMemberLaneExclusions} for how the
- * last of those is surfaced instead of dropped).
+ * all read this and nothing else. It includes what the people tagged, what
+ * their own defaults place and what assignments place (`assignedUsd` says how
+ * much of it is the last). Rows with a NULL `project_id` are excluded:
+ * untagged, pooled and unplaced arm-3 spend belong to no project budget (see
+ * {@link completeProjectMemberLaneExclusions} for how the last of those is
+ * surfaced instead of dropped).
  *
  * Returns a Map keyed by project id. A project with no spend in the window is
  * ABSENT from the map — callers default to 0.
@@ -402,25 +1048,92 @@ export async function completeProjectSpend(
   opts: ProjectSpendOptions = {},
 ): Promise<Map<string, ProjectSpendTotals>> {
   if (opts.projectIds && opts.projectIds.length === 0) return new Map()
-  const keep = includePredicate(opts.excludeProvisional)
+  const src = projectsRowsSql(opts.projectIds, window, opts.rollup, opts.ownLive)
+  return projectSpendTotals(db, opts.spans ? { rows: src.rows, where: sql`${src.where} AND ${ownSpanPredicate(opts.spans)}` } : src, window)
+}
+
+// why(invariant): the three arrays travel as text parameters and are cast in SQL, so a list of any length is one statement with three parameters.
+function ownSpanPredicate(spans: NonNullable<ProjectSpendOptions['spans']>): SQL {
+  const ids = sql.param(spans.map((x) => x.projectId))
+  const from = sql.param(spans.map((x) => x.startIso))
+  const to = sql.param(spans.map((x) => x.endIso))
+  return sql`EXISTS (
+    SELECT 1 FROM unnest(${ids}::text[]::uuid[], ${from}::text[]::timestamptz[], ${to}::text[]::timestamptz[]) AS own_span(project_id, span_from, span_to)
+     WHERE own_span.project_id = u.project_id AND u.ts_event >= own_span.span_from AND u.ts_event < own_span.span_to
+  )`
+}
+
+/** {@link completeProjectSpend}'s one statement, over the rows it is given under the alias `u`. */
+async function projectSpendTotals(
+  db: AnyDb,
+  src: { rows: SQL; where: SQL },
+  window: SpendWindow,
+): Promise<Map<string, ProjectSpendTotals>> {
   const rows = await db.execute<{
     project_id: string
     cost_usd: string
     tokens: string
     otel_usd: string
     reconciled_usd: string
-    provisional_usd: string
+    assigned_usd: string
+    assigned_people: number
+    assigned_other_people: number
+    m365_credits: string | null
+    m365_unpriced_credits: string | null
+    m365_unpriced_months: string[] | null
   }>(sql`
-    SELECT u.project_id::text AS project_id,
-           COALESCE(SUM(u.cost_usd) FILTER (WHERE ${keep}), 0)::text AS cost_usd,
-           COALESCE(SUM(u.tokens)   FILTER (WHERE ${keep}), 0)::text AS tokens,
-           COALESCE(SUM(u.cost_usd) FILTER (WHERE ${keep} AND u.usage_provenance = 'otel-emitted'), 0)::text AS otel_usd,
-           COALESCE(SUM(u.cost_usd) FILTER (WHERE ${keep} AND u.usage_provenance = 'api-reconciled'), 0)::text AS reconciled_usd,
-           COALESCE(SUM(u.cost_usd) FILTER (WHERE u.identity_state = 'provisional'), 0)::text AS provisional_usd
-      FROM ${LANE} u
-     WHERE ${windowPredicate(window)}
-       AND ${projectPredicate(opts.projectIds)}
-     GROUP BY u.project_id
+    -- The Microsoft credit price once per month of the window, not once per row
+    -- (issue 741): public.m365_credit_usd depends on the day's month only, and per row
+    -- it ran up to three times on each of 66,000 rollup rows of one project. Every row
+    -- this statement reads is inside the window, so every row's month is here.
+    WITH spend_project AS MATERIALIZED (
+      -- The projects' leading units once, hashed, not looked up per row.
+      SELECT p.id, p.cost_owning_unit_id FROM project p
+    ),
+    m365_month AS MATERIALIZED (
+      SELECT m::date AS month, public.m365_credit_usd(m::date) IS NULL AS unpriced
+        FROM generate_series(date_trunc('month', ${window.startIso}::timestamptz AT TIME ZONE 'UTC'),
+                             date_trunc('month', ${window.endIso}::timestamptz AT TIME ZONE 'UTC'),
+                             interval '1 month') m
+    )
+    -- Summed per (project, month, person, basis, provenance) first, by hashing (issue
+    -- 741): the people counts below need no finer grain and the price test depends on
+    -- the month only, so every figure is the same as over the rows, money to the cent.
+    -- Counting distinct people over the 67,000 raw rows sorted them all.
+    , g AS (
+      -- why(perf): byte order skips locale comparisons; under a deterministic database collation it forms the same groups
+      SELECT u.project_id, mm.month, mm.unpriced, u.teammate_id,
+             u.basis COLLATE "C" AS basis, u.usage_provenance COLLATE "C" AS usage_provenance,
+             -- IS TRUE: a NULL comparison is "not from another unit", as FILTER reads it.
+             (${assignedFromOtherUnit(sql`spend_p.cost_owning_unit_id`)}) IS TRUE AS other_unit,
+             SUM(u.credits) AS credits,
+             -- Only credits above zero can be unpriced (m365UnpricedCreditsSql).
+             SUM(u.credits) FILTER (WHERE u.credits > 0) AS pos_credits,
+             SUM(u.cost_usd) AS cost_usd,
+             SUM(u.tokens) AS tokens
+        FROM ${src.rows} u
+        ${ASSIGNED_HOME_JOIN}
+        -- The project's leading unit from one join, not a lookup per row.
+        LEFT JOIN spend_project spend_p ON spend_p.id = u.project_id
+        LEFT JOIN m365_month mm ON mm.month = date_trunc('month', (u.ts_event AT TIME ZONE 'UTC'))::date
+       WHERE ${src.where}
+       GROUP BY 1, 2, 3, 4, 5, 6, 7
+    )
+    SELECT g.project_id::text AS project_id,
+           COALESCE(SUM(g.credits), 0)::text AS m365_credits,
+           -- As m365UnpricedCreditsSql and m365UnpricedMonthSql, with the month's price looked up above.
+           COALESCE(SUM(CASE WHEN g.pos_credits > 0 AND g.unpriced THEN g.pos_credits END), 0)::text AS m365_unpriced_credits,
+           array_agg(DISTINCT to_char(g.month, 'YYYY-MM'))
+             FILTER (WHERE g.pos_credits > 0 AND g.unpriced) AS m365_unpriced_months,
+           COALESCE(SUM(g.cost_usd), 0)::text AS cost_usd,
+           COALESCE(SUM(g.tokens), 0)::text AS tokens,
+           COALESCE(SUM(g.cost_usd) FILTER (WHERE g.usage_provenance = 'otel-emitted'), 0)::text AS otel_usd,
+           COALESCE(SUM(g.cost_usd) FILTER (WHERE g.usage_provenance = 'api-reconciled'), 0)::text AS reconciled_usd,
+           COALESCE(SUM(g.cost_usd) FILTER (WHERE g.basis = 'assigned'), 0)::text AS assigned_usd,
+           (COUNT(DISTINCT g.teammate_id) FILTER (WHERE g.basis = 'assigned'))::int AS assigned_people,
+           (COUNT(DISTINCT g.teammate_id) FILTER (WHERE g.other_unit))::int AS assigned_other_people
+      FROM g
+     GROUP BY g.project_id
   `)
   return new Map(
     [...rows].map((r) => [
@@ -430,10 +1143,18 @@ export async function completeProjectSpend(
         tokens: num(r.tokens),
         otelUsd: num(r.otel_usd),
         reconciledUsd: num(r.reconciled_usd),
-        provisionalUsd: num(r.provisional_usd),
+        assignedUsd: num(r.assigned_usd),
+        assignedPeople: Number(r.assigned_people ?? 0),
+        assignedOtherUnitPeople: Number(r.assigned_other_people ?? 0),
+        ...optM365(m365DisclosureOf(r)),
       },
     ]),
   )
+}
+
+/** `{ m365 }` when there is a disclosure, else nothing: no key in a body without Microsoft. */
+function optM365(d: M365Disclosure | undefined): { m365?: M365Disclosure } {
+  return d ? { m365: d } : {}
 }
 
 /** One row of the PROJECT AXIS — a project, the untagged bucket, or the remainder. */
@@ -468,6 +1189,31 @@ export interface ProjectAxisSpend {
    * {@link projectAxisRemainderLabel}.
    */
   remainderProjects: number
+  /**
+   * What the no-project bucket is made of (zero on every other row). The bucket
+   * holds up to three different things and a reader can act on each differently:
+   *
+   *   {@link notTaggableUsd}    usage that can never be put on a project (the
+   *                              chat app, the coding agent): nothing to do;
+   *   {@link notBrokenDownUsd}  Claude Code and Copilot usage of people who have
+   *                              never signed in (mig 0181), from
+   *                              {@link notBrokenDownPeople} people: nobody can
+   *                              tag it until they sign in or are assigned;
+   *   the rest of `costUsd`      usage a signed-in person could tag and has not:
+   *                              "untagged", the only part that word is for.
+   */
+  notTaggableUsd: number
+  notBrokenDownUsd: number
+  notBrokenDownPeople: number
+  /**
+   * On a project row: the part of `costUsd` assignments placed on it, from how
+   * many people, and how many of those are in another Business Unit than the
+   * one leading the project (see {@link ProjectSpendTotals}). Zero on the
+   * no-project bucket and on the folded remainder.
+   */
+  assignedUsd: number
+  assignedPeople: number
+  assignedOtherUnitPeople: number
 }
 
 /**
@@ -542,11 +1288,10 @@ export function projectAxisRemainderLabel(projects: number): string {
 export async function completeProjectAxisSpend(
   db: AnyDb,
   window: SpendWindow,
-  opts: { scope: SQL; excludeProvisional?: boolean; limit?: number; source?: ProjectAxisSource },
+  opts: { scope: SQL; limit?: number; source?: ProjectAxisSource },
 ): Promise<ProjectAxisSpend[]> {
   return projectAxisRows(db, window, {
     scope: opts.scope,
-    excludeProvisional: opts.excludeProvisional,
     limit: opts.limit ?? PROJECT_AXIS_ROW_CAP,
     source: opts.source,
   })
@@ -585,7 +1330,7 @@ export async function completeProjectAxisSpend(
 export async function completeProjectAxisPopulation(
   db: AnyDb,
   window: SpendWindow,
-  opts: { scope: SQL; excludeProvisional?: boolean; source?: ProjectAxisSource },
+  opts: { scope: SQL; source?: ProjectAxisSource },
 ): Promise<ProjectAxisSpend[]> {
   return projectAxisRows(db, window, { ...opts, limit: null })
 }
@@ -607,17 +1352,15 @@ export async function completeProjectAxisPopulation(
  * projects, and `remainderProjects` is 0 everywhere.
  *
  * `source: 'rollup'` swaps only the FROM and the window translation
- * (usage-rollup-lane.md R5b.2). CONSTRAINT: the provisional filter is
- * equivalent on pre-aggregated cells only because `identity_state` is IN the
- * rollup grain (mig 0138) — removing it from the grain silently breaks
- * `excludeProvisional` here. {@link ProjectAxisSource} says who may opt in.
+ * (usage-rollup-lane.md R5b.2). Both sources leave provisional sessions out
+ * (the rollup is built from the resolved view), so there is no filter here to
+ * keep equivalent. {@link ProjectAxisSource} says who may opt in.
  */
 async function projectAxisRows(
   db: AnyDb,
   window: SpendWindow,
   opts: {
     scope: SQL
-    excludeProvisional?: boolean
     limit: number | null
     source?: ProjectAxisSource
   },
@@ -640,7 +1383,7 @@ async function projectAxisRows(
     -- The folded tail: one row, always last, carrying its own count so the
     -- label can name what it hides instead of a silent shortfall.
     SELECT NULL, NULL, NULL, COALESCE(SUM(cost_usd), 0)::text, COUNT(*)::int, 1,
-           COALESCE(SUM(cost_usd), 0)
+           COALESCE(SUM(cost_usd), 0), '0', '0', 0, '0', 0, 0
       FROM ranked WHERE rn > ${limit}
      HAVING COUNT(*) > 0`
       : sql``
@@ -650,18 +1393,36 @@ async function projectAxisRows(
     code: string | null
     cost_usd: string
     remainder_projects: number
+    not_taggable_usd: string
+    not_broken_down_usd: string
+    not_broken_down_people: number
+    assigned_usd: string
+    assigned_people: number
+    assigned_other_people: number
   }>(sql`
     WITH grouped AS (
       SELECT p.id AS project_id,
              COALESCE(p.display_name, p.code) AS label,
              p.code AS code,
-             COALESCE(SUM(u.cost_usd), 0) AS cost_usd
+             COALESCE(SUM(u.cost_usd), 0) AS cost_usd,
+             -- What the no-project bucket is made of (mig 0181). Read on that
+             -- bucket only: a project row reports zero below, whatever provider
+             -- usage an assignment or a default placed on it.
+             COALESCE(SUM(u.cost_usd) FILTER (WHERE ${NOT_TAGGABLE_USAGE}), 0) AS not_taggable_usd,
+             COALESCE(SUM(u.cost_usd) FILTER (WHERE ${NOT_BROKEN_DOWN_USAGE}), 0) AS not_broken_down_usd,
+             COUNT(DISTINCT u.teammate_id) FILTER (WHERE ${NOT_BROKEN_DOWN_USAGE}) AS not_broken_down_people,
+             -- What assignments placed on the project (issue 676): shown as its
+             -- own part of a project row, with the people from other units.
+             COALESCE(SUM(u.cost_usd) FILTER (WHERE u.basis = 'assigned'), 0) AS assigned_usd,
+             COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.basis = 'assigned') AS assigned_people,
+             COUNT(DISTINCT u.teammate_id) FILTER (
+               WHERE ${assignedFromOtherUnit(sql`p.cost_owning_unit_id`)}) AS assigned_other_people
         FROM ${axisLane} u
         LEFT JOIN project p ON p.id = u.project_id
+        ${ASSIGNED_HOME_JOIN}
        WHERE ${axisWindow}
-         AND ${includePredicate(opts.excludeProvisional)}
          AND ${opts.scope}
-       GROUP BY p.id, p.display_name, p.code
+       GROUP BY p.id, p.display_name, p.code, p.cost_owning_unit_id
     ),
     ranked AS (
       -- Ranked over PROJECTS only; the untagged bucket is excluded here and
@@ -672,10 +1433,15 @@ async function projectAxisRows(
        WHERE g.project_id IS NOT NULL
     )
     SELECT project_id::text AS project_id, label, code, cost_usd::text AS cost_usd,
-           0 AS remainder_projects, 0 AS tail, cost_usd AS sort_usd
+           0 AS remainder_projects, 0 AS tail, cost_usd AS sort_usd,
+           '0' AS not_taggable_usd, '0' AS not_broken_down_usd, 0 AS not_broken_down_people,
+           assigned_usd::text AS assigned_usd, assigned_people::int AS assigned_people,
+           assigned_other_people::int AS assigned_other_people
       FROM ranked ${capFilter}
     UNION ALL
-    SELECT NULL, NULL, NULL, cost_usd::text, 0, 0, cost_usd
+    SELECT NULL, NULL, NULL, cost_usd::text, 0, 0, cost_usd,
+           not_taggable_usd::text, not_broken_down_usd::text, not_broken_down_people::int,
+           '0', 0, 0
       FROM grouped WHERE project_id IS NULL${tailRow}
      -- sort_usd is the NUMERIC amount: ordering on the ::text cost_usd would rank
      -- "9.00" above "100.00" (lexicographic) and quietly mis-rank the whole axis.
@@ -687,6 +1453,12 @@ async function projectAxisRows(
     code: r.code,
     costUsd: num(r.cost_usd),
     remainderProjects: Number(r.remainder_projects ?? 0),
+    notTaggableUsd: num(r.not_taggable_usd),
+    notBrokenDownUsd: num(r.not_broken_down_usd),
+    notBrokenDownPeople: Number(r.not_broken_down_people ?? 0),
+    assignedUsd: num(r.assigned_usd),
+    assignedPeople: Number(r.assigned_people ?? 0),
+    assignedOtherUnitPeople: Number(r.assigned_other_people ?? 0),
   }))
 }
 
@@ -695,16 +1467,21 @@ export async function completeOneProjectSpend(
   db: AnyDb,
   projectId: string,
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
+  opts: OneProjectReadOptions = {},
 ): Promise<ProjectSpendTotals> {
-  const byProject = await completeProjectSpend(db, window, { ...opts, projectIds: [projectId] })
+  const byProject =
+    opts.assigned === 'rollup'
+      ? await projectSpendTotals(db, oneProjectRowsSql(projectId, window, 'rollup', opts.own), window)
+      : await completeProjectSpend(db, window, { projectIds: [projectId] })
   return (
     byProject.get(projectId) ?? {
       costUsd: 0,
       tokens: 0,
       otelUsd: 0,
       reconciledUsd: 0,
-      provisionalUsd: 0,
+      assignedUsd: 0,
+      assignedPeople: 0,
+      assignedOtherUnitPeople: 0,
     }
   )
 }
@@ -712,17 +1489,22 @@ export async function completeOneProjectSpend(
 // ── Grain 2: per member ──────────────────────────────────────────────────────
 
 /**
- * Per-member contribution to ONE project — the SAME lane, window and
- * provisional option as {@link completeProjectSpend}, so the team table always
- * foots to the headline above it. Cost-per-active-day is derived by the caller
- * from `activeDays` (AEUF's intensity metric) rather than duplicated in SQL.
+ * Per-person contribution to ONE project — the SAME lane and window as
+ * {@link completeProjectSpend}. It covers what each person put there themselves
+ * (a tag, their own default); what assignments placed is the other half of
+ * {@link completeProjectPeople}, one line per assignment and never per
+ * person. The two together foot to the headline above them:
+ *   Σ members + Σ assigned lines = completeProjectSpend().costUsd.
+ * Cost-per-active-day is derived by the caller from `activeDays` (AEUF's
+ * intensity metric) rather than duplicated in SQL.
  */
 export async function completeProjectSpendByMember(
   db: AnyDb,
   projectId: string,
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
+  opts: OneProjectReadOptions = {},
 ): Promise<ProjectMemberSpend[]> {
+  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
   const rows = await db.execute<{
     teammate_id: string
     display_name: string | null
@@ -738,12 +1520,16 @@ export async function completeProjectSpendByMember(
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            COALESCE(SUM(u.tokens), 0)::text AS tokens,
            COUNT(DISTINCT (u.ts_event AT TIME ZONE 'UTC')::date)::text AS active_days,
-           MAX(u.ts_event)::text AS last_event
-      FROM ${LANE} u
+           ${memberLastEventSql(
+             projectId,
+             sql`u.teammate_id`,
+             sql`MAX(u.ts_event) FILTER (WHERE ${src.exact})`,
+             sql`MAX((u.ts_event AT TIME ZONE 'UTC')::date) FILTER (WHERE NOT (${src.exact}))`,
+           )}::text AS last_event
+      FROM ${src.rows} u
       JOIN teammate t ON t.id = u.teammate_id
-     WHERE ${projectPredicate([projectId])}
-       AND ${windowPredicate(window)}
-       AND ${includePredicate(opts.excludeProvisional)}
+     WHERE ${src.where}
+       AND u.basis <> 'assigned'
      GROUP BY u.teammate_id
      ORDER BY SUM(u.cost_usd) DESC
   `)
@@ -758,28 +1544,151 @@ export async function completeProjectSpendByMember(
   }))
 }
 
+/**
+ * A project's people table in ONE read: each person's own contribution (as
+ * {@link completeProjectSpendByMember}) and what each assignment placed, one
+ * line per assignment, largest first, no person in it. One read because the two
+ * are one question about the same rows (who put this here, and how), and a
+ * page's statements are a recorded budget (tests/volume/routes.ts).
+ */
+export async function completeProjectPeople(
+  db: AnyDb,
+  projectId: string,
+  window: SpendWindow,
+  opts: OneProjectReadOptions = {},
+): Promise<{ members: ProjectMemberSpend[]; assigned: ProjectAssignedSpend[] }> {
+  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
+  const rows = await db.execute<{
+    kind: 'member' | 'assigned'
+    id: string
+    display_name: string | null
+    email: string | null
+    cost_usd: string
+    tokens: string
+    active_days: string | null
+    last_event: string | null
+    people: number | null
+  }>(sql`
+    WITH person_day AS (
+      -- Per person and UTC day first, by hashing (issue 741): the active days are then a
+      -- count of these groups, not a distinct count that sorted every raw row. The sums
+      -- and the last event are the same over the groups as over the rows.
+      SELECT u.teammate_id,
+             (u.basis = 'assigned') AS assigned,
+             CASE WHEN u.basis = 'assigned' THEN u.assignment_id END AS assignment_id,
+             (u.ts_event AT TIME ZONE 'UTC')::date AS day,
+             SUM(u.cost_usd) AS cost_usd,
+             SUM(u.tokens) AS tokens,
+             MAX(u.ts_event) AS last_event,
+             -- A member's day cells from the member gate (issue 768) carry the day, not an
+             -- instant: kept apart so the member line can look its instant up.
+             MAX(u.ts_event) FILTER (WHERE ${src.exact}) AS last_exact,
+             bool_or(NOT (${src.exact})) AS cell_day
+        FROM ${src.rows} u
+       WHERE ${src.where}
+       GROUP BY u.teammate_id, 2, 3, 4
+    ),
+    cell AS MATERIALIZED (
+      -- Per person, their own usage and each assignment's apart.
+      SELECT teammate_id, assigned, assignment_id,
+             COALESCE(SUM(cost_usd), 0) AS cost_usd,
+             COALESCE(SUM(tokens), 0) AS tokens,
+             COUNT(*) AS active_days,
+             MAX(last_event) AS last_event,
+             MAX(last_exact) AS last_exact,
+             MAX(day) FILTER (WHERE cell_day) AS last_cell_day
+        FROM person_day
+       GROUP BY teammate_id, assigned, assignment_id
+    )
+    SELECT 'member' AS kind, c.teammate_id::text AS id, t.display_name, t.email,
+           c.cost_usd::text AS cost_usd, c.tokens::text AS tokens,
+           c.active_days::text AS active_days,
+           ${memberLastEventSql(projectId, sql`c.teammate_id`, sql`c.last_exact`, sql`c.last_cell_day`)}::text AS last_event,
+           NULL::int AS people, c.cost_usd AS sort_usd
+      FROM cell c
+      JOIN teammate t ON t.id = c.teammate_id
+     WHERE NOT c.assigned
+    UNION ALL
+    SELECT 'assigned', c.assignment_id::text, NULL, NULL,
+           SUM(c.cost_usd)::text, SUM(c.tokens)::text,
+           NULL, MAX(c.last_event)::text,
+           COUNT(DISTINCT c.teammate_id)::int, SUM(c.cost_usd)
+      FROM cell c
+     WHERE c.assigned
+     GROUP BY c.assignment_id
+     ORDER BY kind DESC, sort_usd DESC, id
+  `)
+  const members: ProjectMemberSpend[] = []
+  const assigned: ProjectAssignedSpend[] = []
+  for (const r of [...rows]) {
+    if (r.kind === 'member')
+      members.push({
+        teammateId: r.id,
+        displayName: r.display_name,
+        email: r.email ?? '',
+        costUsd: num(r.cost_usd),
+        tokens: num(r.tokens),
+        activeDays: num(r.active_days),
+        lastEvent: r.last_event,
+      })
+    else
+      assigned.push({
+        assignmentId: r.id,
+        people: Number(r.people ?? 0),
+        costUsd: num(r.cost_usd),
+        tokens: num(r.tokens),
+        lastEvent: r.last_event,
+      })
+  }
+  return { members, assigned }
+}
+
+/**
+ * The UTC days in the window on which ONE project carries usage somebody TAGGED
+ * to it (`basis` own-tag, or before-basis: tagged before bases were recorded).
+ * For a reader that compares the lane with a source holding tagged usage only
+ * (the OTel aggregate behind the burn card's advisory figure): a day that has
+ * only usage an assignment or a default placed is not a day that source could
+ * hold, so it must not count as one it is missing.
+ */
+export async function completeProjectTaggedDays(
+  db: AnyDb,
+  projectId: string,
+  window: SpendWindow,
+  opts: OneProjectReadOptions = {},
+): Promise<Set<string>> {
+  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
+  const rows = await db.execute<{ day: string }>(sql`
+    SELECT DISTINCT (u.ts_event AT TIME ZONE 'UTC')::date::text AS day
+      FROM ${src.rows} u
+     WHERE ${src.where}
+       AND u.basis IN ('own-tag', 'before-basis')
+  `)
+  return new Set([...rows].map((r) => r.day))
+}
+
 // ── Grain 3: per activity ────────────────────────────────────────────────────
 
 /**
- * Per-activity mix for ONE project — same lane, window and option, so the donut
- * foots to the headline. `activity` reaches this lane on BOTH taggable arms
- * (mig 0113); arm 3 never appears here because it carries no project_id.
+ * Per-activity mix for ONE project — same lane and window, so the donut foots
+ * to the headline. `activity` reaches this lane on BOTH taggable arms (mig
+ * 0113); a row that carries none (arm 3 always) takes the kind of work of the
+ * assignment that placed it, when that assignment names one.
  */
 export async function completeProjectSpendByActivity(
   db: AnyDb,
   projectId: string,
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
+  opts: OneProjectReadOptions = {},
 ): Promise<ProjectActivitySpend[]> {
+  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
   const rows = await db.execute<{ activity: string | null; cost_usd: string; tokens: string }>(sql`
-    SELECT u.activity,
+    SELECT NULLIF(u.activity, '') AS activity,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            COALESCE(SUM(u.tokens), 0)::text AS tokens
-      FROM ${LANE} u
-     WHERE ${projectPredicate([projectId])}
-       AND ${windowPredicate(window)}
-       AND ${includePredicate(opts.excludeProvisional)}
-     GROUP BY u.activity
+      FROM ${src.rows} u
+     WHERE ${src.where}
+     GROUP BY NULLIF(u.activity, '')
      ORDER BY SUM(u.cost_usd) DESC
   `)
   return [...rows].map((r) => ({
@@ -787,6 +1696,37 @@ export async function completeProjectSpendByActivity(
     costUsd: num(r.cost_usd),
     tokens: num(r.tokens),
   }))
+}
+
+// why(invariant): the project model readers read the lane from the archive floor up and the rollup, by the same project_id, below it.
+function projectModelRowsSql(
+  projectId: string,
+  window: SpendWindow,
+  assigned: ProjectAssignedSource | undefined,
+  own: ProjectOwnGate | null | undefined,
+): { rows: SQL; where: SQL } {
+  if (assigned === 'rollup') {
+    const src = oneProjectRowsSql(projectId, window, 'rollup', own ?? null, true)
+    return { rows: src.rows, where: src.where }
+  }
+  const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
+  return {
+    rows: sql`(
+      SELECT l.ts_event, l.cost_usd, l.tokens, l.model, l.usage_provenance, l.model_gap_reason
+        FROM ${LANE} l
+       WHERE ${laneOnProjectsSql([projectId], sql`l`)}
+         AND l.ts_event >= ${window.startIso}::timestamptz AND l.ts_event < ${window.endIso}::timestamptz
+         AND l.ts_event >= ${floorTs}
+      UNION ALL
+      SELECT (r.day::timestamp AT TIME ZONE 'UTC'), r.cost_usd, r.tokens, r.model, r.usage_provenance, r.model_gap_reason
+        FROM ${rollupLive} r
+       WHERE r.project_id = ${projectId}::uuid
+         AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
+         AND (r.day::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
+         AND (r.day::timestamp AT TIME ZONE 'UTC') < ${window.endIso}::timestamptz
+    )`,
+    where: sql`TRUE`,
+  }
 }
 
 // ── Grain 4: the model axis (the project page's mix + stacked series) ────────
@@ -815,19 +1755,17 @@ export async function completeProjectSpendByActivity(
  *     `ModelSplitPanel`'s classifier sends every `__`-sentinel key to the
  *     footer, so a remainder can never become a category row.
  *
- * The provisional option is OPT-IN and defaults OFF, preserving every existing
- * caller: the aggregate read this replaced had no identity_state axis, so
- * omitting it was a data-source switch rather than a semantics change. A
- * MANAGER-FACING caller whose headline drops provisional spend must pass the
- * SAME option here (r3-H2) — the panel divides by the mix's own Σ, and a Σ that
- * counts money the headline above it does not is two totals on one card.
+ * Its Σ is the headline's: the same lane, so the same rows (r3-H2) — the panel
+ * divides by the mix's own Σ, and a Σ that counted money the headline above it
+ * does not would be two totals on one card.
  */
 export async function completeProjectModelMix(
   db: AnyDb,
   projectId: string,
   window: SpendWindow,
-  opts: { excludeProvisional?: boolean } = {},
+  opts: OneProjectReadOptions = {},
 ): Promise<ProjectModelRow[]> {
+  const src = projectModelRowsSql(projectId, window, opts.assigned, opts.own)
   const rows = await db.execute<{
     model: string | null
     usage_provenance: string | null
@@ -838,10 +1776,8 @@ export async function completeProjectModelMix(
     SELECT u.model, u.usage_provenance, u.model_gap_reason AS gap_reason,
            COALESCE(SUM(u.tokens), 0)::text AS tokens,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${LANE} u
-     WHERE u.project_id = ${projectId}::uuid
-       AND ${includePredicate(opts.excludeProvisional)}
-       AND ${windowPredicate(window)}
+      FROM ${src.rows} u
+     WHERE ${src.where}
      GROUP BY u.model, u.usage_provenance, u.model_gap_reason
   `)
   // FOLD BY DRIVER KEY (the engine/drivers.ts model-axis idiom): a named model
@@ -886,17 +1822,16 @@ export async function completeProjectModelMix(
  * `keyOrder`; a key the mix does not name would be silently dropped from the
  * stack). Day-ordered like the aggregate read it replaced; gap days absent.
  *
- * Takes the SAME opt-in `excludeProvisional` as the mix, and for the same reason
- * (r3-H2/r4-H2): this stack is a per-day DECOMPOSITION of the headline above it,
- * so a day whose bar counts money the headline drops is a second total on one
- * card. Off by default, preserving every existing caller.
+ * The same rows as the mix and the headline (r3-H2/r4-H2): this stack is a
+ * per-day DECOMPOSITION of the headline above it.
  */
 export async function completeProjectModelSeries(
   db: AnyDb,
   projectId: string,
   window: SpendWindow,
-  opts: { excludeProvisional?: boolean } = {},
+  opts: OneProjectReadOptions = {},
 ): Promise<ModelDaySpend[]> {
+  const src = projectModelRowsSql(projectId, window, opts.assigned, opts.own)
   const rows = await db.execute<{
     day: string
     model: string | null
@@ -907,10 +1842,8 @@ export async function completeProjectModelSeries(
     SELECT (u.ts_event AT TIME ZONE 'UTC')::date::text AS day,
            u.model, u.usage_provenance, u.model_gap_reason AS gap_reason,
            SUM(u.cost_usd)::text AS cost_usd
-      FROM ${LANE} u
-     WHERE u.project_id = ${projectId}::uuid
-       AND ${includePredicate(opts.excludeProvisional)}
-       AND ${windowPredicate(window)}
+      FROM ${src.rows} u
+     WHERE ${src.where}
      GROUP BY 1, u.model, u.usage_provenance, u.model_gap_reason
      ORDER BY 1
   `)
@@ -927,8 +1860,39 @@ export async function completeProjectModelSeries(
   return [...byKey.values()].map((r) => ({
     day: r.day,
     model: r.model,
-    cost_usd: r.cost.toFixed(2),
+    cost_usd: opts.exact ? String(r.cost) : r.cost.toFixed(2),
   }))
+}
+
+/**
+ * {@link completeProjectModelSeries} over two windows in ONE read (issue 741): My project's
+ * page window and its burn card's trailing window overlap almost entirely. The series is
+ * per UTC day, so when both windows start and end on a UTC midnight, the series over
+ * their span, cut by day, is row for row what each read alone returns. Any other window
+ * (a custom range cut inside a day) reads twice, as before.
+ */
+export async function completeProjectModelSeriesPair(
+  db: AnyDb,
+  projectId: string,
+  a: SpendWindow,
+  b: SpendWindow,
+  opts: OneProjectReadOptions = {},
+): Promise<[ModelDaySpend[], ModelDaySpend[]]> {
+  const midnight = (iso: string) => /T00:00:00(\.0+)?Z$/.test(iso)
+  if (![a.startIso, a.endIso, b.startIso, b.endIso].every(midnight)) {
+    return Promise.all([
+      completeProjectModelSeries(db, projectId, a, opts),
+      completeProjectModelSeries(db, projectId, b, opts),
+    ])
+  }
+  const day = (iso: string) => iso.slice(0, 10)
+  const span: SpendWindow = {
+    startIso: day(a.startIso) <= day(b.startIso) ? a.startIso : b.startIso,
+    endIso: day(a.endIso) >= day(b.endIso) ? a.endIso : b.endIso,
+  }
+  const all = await completeProjectModelSeries(db, projectId, span, opts)
+  const cut = (w: SpendWindow) => all.filter((r) => r.day >= day(w.startIso) && r.day < day(w.endIso))
+  return [cut(a), cut(b)]
 }
 
 /**
@@ -953,19 +1917,38 @@ export async function completeTeammateModelMix(
   // and model_gap_reason are all in the rollup grain, so the GROUP BY is
   // answerable on both arms and the query's meaning is untouched.
   const mb = gate ? splitBounds(gate, window) : null
+  // why(invariant): below the provider archive floor the lane holds no model detail, so those days are read from the rollup, which keeps its model rows; the lane and the live view are read only from the floor up.
+  const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
+  const archivedArm = sql`
+        SELECT r.teammate_id, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
+          FROM ${rollupLive} r
+         WHERE r.teammate_id = ${teammateId}::uuid
+           AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
+           AND (r.day::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
+           AND (r.day::timestamp AT TIME ZONE 'UTC') <  ${window.endIso}::timestamptz`
   const mixSource = gate && mb
     ? sql`(
-        SELECT r.teammate_id, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd
-          FROM usage_rollup_daily r
+        ${settledArm(mb, sql`SELECT r.teammate_id, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
+          FROM ${rollupLive} r
          WHERE r.day >= ${mb.rollupFrom}::date
            AND r.day <= ${mb.rollupTo}::date
-        UNION ALL
-        SELECT v.teammate_id, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd
-          FROM ${LANE} v
+           AND r.day >= ${PROVIDER_ARCHIVE_FLOOR_SQL}`)}
+        SELECT v.teammate_id, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.ts_event
+          FROM ${liveRows(gate, teammateId, mb.liveFrom, window.endIso)} v
          WHERE v.ts_event >= ${mb.liveFrom}::timestamptz
            AND v.ts_event <  ${window.endIso}::timestamptz
+           AND v.ts_event >= ${floorTs}
+        UNION ALL${archivedArm}
       )`
-    : sql`${LANE}`
+    : sql`(
+        SELECT v.teammate_id, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.ts_event
+          FROM ${LANE} v
+         WHERE v.teammate_id = ${teammateId}::uuid
+           AND v.ts_event >= ${floorTs}
+        UNION ALL${archivedArm}
+      )`
   const rows = await db.execute<{
     model: string | null
     usage_provenance: string | null
@@ -1030,8 +2013,8 @@ export interface ProjectDaySpend {
 
 /**
  * Per-day §A spend for MANY projects in ONE round trip — the /projects card
- * sparklines (developer-pages W3 D26): the same lane, window and provisional
- * option as the card's MTD figure ({@link completeProjectSpend}), so the shape
+ * sparklines (developer-pages W3 D26): the same lane and window
+ * as the card's MTD figure ({@link completeProjectSpend}), so the shape
  * drawn under the number is the number's own shape, not the OTel-only
  * rollup's. A project with no spend in the window is absent from the map.
  */
@@ -1041,14 +2024,13 @@ export async function completeProjectDailySpend(
   opts: ProjectSpendOptions = {},
 ): Promise<Map<string, ProjectDaySpend[]>> {
   if (opts.projectIds && opts.projectIds.length === 0) return new Map()
+  const src = projectsRowsSql(opts.projectIds, window, opts.rollup, opts.ownLive)
   const rows = await db.execute<{ project_id: string; day: string; cost_usd: string }>(sql`
     SELECT u.project_id::text AS project_id,
            (u.ts_event AT TIME ZONE 'UTC')::date::text AS day,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${LANE} u
-     WHERE ${windowPredicate(window)}
-       AND ${projectPredicate(opts.projectIds)}
-       AND ${includePredicate(opts.excludeProvisional)}
+      FROM ${src.rows} u
+     WHERE ${src.where}
      GROUP BY u.project_id, 2
      ORDER BY 2
   `)
@@ -1061,64 +2043,120 @@ export async function completeProjectDailySpend(
   return out
 }
 
+export interface ProjectCostCell {
+  projectId: string
+  day: string
+  tool: string
+  kindOfWork: string | null
+  costUsd: number
+}
+
+// why(invariant): same lane, window and rows as completeProjectSpend, so a project's cells sum to its costUsd; live lane, never the rollup.
+export async function completeProjectCostCells(
+  db: AnyDb,
+  projectIds: readonly string[],
+  window: SpendWindow,
+): Promise<ProjectCostCell[]> {
+  if (projectIds.length === 0) return []
+  const src = projectsRowsSql(projectIds, window, null)
+  const rows = await db.execute<{
+    project_id: string
+    day: string
+    tool: string
+    kind: string | null
+    cost_usd: string
+  }>(sql`
+    SELECT u.project_id::text AS project_id,
+           (u.ts_event AT TIME ZONE 'UTC')::date::text AS day,
+           u.tool,
+           -- why(security): only a label from the activity_type list leaves the building; free text a person typed could carry anything, so it goes out as 'other'.
+           CASE
+             WHEN NULLIF(btrim(u.activity), '') IS NULL THEN NULL
+             WHEN EXISTS (
+               SELECT 1 FROM activity_type at_k
+                 JOIN project pk ON pk.id = u.project_id
+                WHERE at_k.is_active
+                  AND lower(btrim(at_k.label)) = lower(btrim(u.activity))
+                  AND (at_k.region_id IS NULL OR at_k.region_id = pk.region_id)
+             ) THEN lower(btrim(u.activity))
+             ELSE 'other'
+           END AS kind,
+           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
+      FROM ${src.rows} u
+     WHERE ${src.where}
+     GROUP BY 1, 2, 3, 4
+     ORDER BY 1, 2, 3, 4
+  `)
+  return [...rows].map((r) => ({
+    projectId: r.project_id,
+    day: r.day,
+    tool: r.tool,
+    kindOfWork: r.kind,
+    costUsd: num(r.cost_usd),
+  }))
+}
+
 // ── Grain 6: the caller's own contribution (the /projects list band) ─────────
 
 /**
  * ONE teammate's per-project §A spend over a window (developer-pages W3 D25:
  * the "yours $X · N%" line and the list band's Σ). Same lane and window as the
- * project totals; pass the SAME `excludeProvisional` the card totals use, or a
- * caller's share can exceed 100% of the figure printed beside it.
- * Projects the teammate did not touch in the window are absent from the map.
+ * project totals, so a caller's share cannot exceed the figure printed beside
+ * it. It is the caller's OWN figure, so it includes what an assignment or their
+ * default placed for them.
+ * Projects none of the teammate's usage is on in the window are absent from the map.
+ *
+ * On a {@link ProjectTotalsBasis} (issue 751) it reads as the totals beside it do: settled
+ * days from the rollup, today live. The share is then a slice of the very rows its total
+ * sums, so it still cannot exceed it, and the page's "as of" covers both.
  */
 export async function completeTeammateProjectSpend(
   db: AnyDb,
   teammateId: string,
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
+  basis?: ProjectTotalsBasis | null,
 ): Promise<Map<string, number>> {
-  const rows = await db.execute<{ project_id: string; cost_usd: string }>(sql`
+  const bounds = basis ? splitBounds(basis, window) : null
+  const rows = await db.execute<{ project_id: string; cost_usd: string }>(
+    bounds && bounds.rollupTo !== null
+      ? sql`
+    SELECT x.project_id::text AS project_id, COALESCE(SUM(x.cost_usd), 0)::text AS cost_usd
+      FROM (
+        SELECT rd.project_id, rd.cost_usd
+          FROM ${rollupLive} rd
+         WHERE rd.teammate_id = ${teammateId}::uuid
+           AND rd.project_id IS NOT NULL
+           AND rd.day >= ${bounds.rollupFrom}::date AND rd.day <= ${bounds.rollupTo}::date
+        UNION ALL
+        SELECT u.project_id, u.cost_usd
+          FROM ${LANE} u
+         WHERE u.teammate_id = ${teammateId}::uuid
+           -- lane-project-ok: one person's rows, which the person filter already bounds
+           AND u.project_id IS NOT NULL
+           AND u.ts_event >= ${bounds.liveFrom}::timestamptz AND u.ts_event < ${window.endIso}::timestamptz
+      ) x
+     GROUP BY x.project_id`
+      : sql`
     SELECT u.project_id::text AS project_id,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
       FROM ${LANE} u
      WHERE u.teammate_id = ${teammateId}::uuid
+       -- lane-project-ok: one person's rows, which the person filter already bounds
        AND u.project_id IS NOT NULL
        AND ${windowPredicate(window)}
-       AND ${includePredicate(opts.excludeProvisional)}
      GROUP BY u.project_id
-  `)
+  `,
+  )
   return new Map([...rows].map((r) => [r.project_id, num(r.cost_usd)]))
-}
-
-/**
- * The caller's own TAGGABLE-but-untagged §A spend over a window — the list
- * band's "$X untagged → worklist" pull-through (W3 D25). Arms 1-2 only
- * (`usage_provenance <> 'provider-usage'`): arm 3 is untaggable by
- * construction (mig 0101), so it is not worklist pressure. Provisional rows
- * are INCLUDED — this is a self figure about the caller's own work-to-tag
- * (the getMyUsage audience rule), not a manager-facing budget operand.
- */
-export async function completeTeammateUntaggedSpend(
-  db: AnyDb,
-  teammateId: string,
-  window: SpendWindow,
-): Promise<number> {
-  const rows = await db.execute<{ cost_usd: string }>(sql`
-    SELECT COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${LANE} u
-     WHERE u.teammate_id = ${teammateId}::uuid
-       AND u.project_id IS NULL
-       AND u.usage_provenance <> 'provider-usage'
-       AND ${windowPredicate(window)}
-  `)
-  return num([...rows][0]?.cost_usd)
 }
 
 // ── The excluded bucket: what a project total cannot carry ───────────────────
 
 /**
- * Arm-3 spend by ONE project's members, during their membership window — the
- * money that is genuinely theirs and that NO project figure on any lane can
- * ever include (mig 0101: `project_id` is NULL by construction on that arm).
+ * Arm-3 spend by ONE project's members, during their membership window, that is
+ * on no project — the money that is genuinely theirs, that nobody can tag and
+ * that no assignment or default has placed. (Placed arm-3 spend is in the
+ * figure of the project it was placed on.)
  *
  * NOT ADDITIVE across projects — see {@link ProjectLaneExclusions}.
  *
@@ -1142,7 +2180,16 @@ export async function completeProjectMemberLaneExclusions(
            array_agg(DISTINCT u.tool ORDER BY u.tool) AS tools
       FROM ${LANE} u
      WHERE u.usage_provenance = 'provider-usage'
+       AND u.project_id IS NULL
        AND ${windowPredicate(window)}
+       -- The project's people as a list: the EXISTS below admits no one else, and a
+       -- list reaches every arm of the lane as an index condition on the person,
+       -- where the correlated EXISTS reached none, and each arm's whole window was
+       -- read to keep a few people's rows (Microsoft's person-days and the
+       -- unaccounted lane, volume gate, issue 709).
+       AND u.teammate_id = ANY (ARRAY(
+             SELECT DISTINCT pa.teammate_id FROM project_assignment pa
+              WHERE pa.project_id = ${projectId}::uuid))
        AND EXISTS (
              SELECT 1 FROM project_assignment pa
               WHERE pa.teammate_id = u.teammate_id
@@ -1157,6 +2204,8 @@ export async function completeProjectMemberLaneExclusions(
 const ZERO_RESIDUAL: CostCentreLaneResidual = {
   burnUsd: 0,
   ingestOnlyUsd: 0,
+  notBrokenDownUsd: 0,
+  notBrokenDownPeople: 0,
   untaggedUsd: 0,
   foreignProjectUsd: 0,
   offCentreUsd: 0,
@@ -1166,8 +2215,8 @@ const ZERO_RESIDUAL: CostCentreLaneResidual = {
 /**
  * The cost-centre→project sum-back (consistency contract §6.3) for MANY cost
  * centres in ONE round trip. See {@link CostCentreLaneResidual} for the identity
- * it closes; pass the SAME window and provisional option the project figures
- * used, or the identity is being asserted across two different questions.
+ * it closes; pass the SAME window the project figures used, or the identity is
+ * being asserted across two different questions.
  *
  * Batched because the P&L card renders every cost centre a person owns, and a
  * per-centre call made the response N× a lane scan for no reason: the terms are
@@ -1180,14 +2229,12 @@ export async function completeCostCentreProjectResiduals(
   db: AnyDb,
   costOwningUnitIds: readonly string[],
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
 ): Promise<Map<string, CostCentreLaneResidual>> {
   if (costOwningUnitIds.length === 0) return new Map()
   const ccs = sql`ARRAY[${sql.join(
     costOwningUnitIds.map((id) => sql`${id}::uuid`),
     sql`, `,
   )}]`
-  const keep = includePredicate(opts.excludeProvisional)
 
   /*
    * ONE row can belong to TWO of these cost centres at once — homed at A while
@@ -1201,6 +2248,8 @@ export async function completeCostCentreProjectResiduals(
     cou_id: string
     burn: string
     ingest_only: string
+    not_broken_down: string
+    not_broken_down_people: number
     untagged: string
     foreign_project: string
     off_centre: string
@@ -1208,19 +2257,34 @@ export async function completeCostCentreProjectResiduals(
     WITH scoped AS (
       SELECT u.cost_usd,
              u.usage_provenance,
+             u.tool,
+             u.teammate_id,
              u.project_id,
              u.cost_owning_unit_id AS home_cou,
              p.cost_owning_unit_id AS proj_cou
         FROM ${LANE_CURRENT} u
         LEFT JOIN project p ON p.id = u.project_id
        WHERE ${windowPredicate(window)}
-         AND ${keep}
          AND (u.cost_owning_unit_id = ANY(${ccs}) OR p.cost_owning_unit_id = ANY(${ccs}))
     )
     SELECT c.cc::text AS cou_id,
       COALESCE(SUM(s.cost_usd) FILTER (WHERE s.home_cou = c.cc), 0)::text AS burn,
+      -- Provider usage ON NO PROJECT. What an assignment or a default placed is
+      -- a project figure: it falls under the project terms below, which is what
+      -- keeps the identity closed when people are assigned.
       COALESCE(SUM(s.cost_usd) FILTER (
-        WHERE s.home_cou = c.cc AND s.usage_provenance = 'provider-usage'), 0)::text AS ingest_only,
+        WHERE s.home_cou = c.cc AND s.project_id IS NULL
+          AND s.usage_provenance = 'provider-usage'), 0)::text AS ingest_only,
+      -- The part of that which is a taggable tool: usage of people who have
+      -- never signed in (mig 0181). Not broken down yet, rather than untaggable.
+      COALESCE(SUM(s.cost_usd) FILTER (
+        WHERE s.home_cou = c.cc AND s.project_id IS NULL
+          AND s.usage_provenance = 'provider-usage'
+          AND s.tool NOT IN (${laneListSql(INGEST_ONLY_USAGE_TOOLS)})), 0)::text AS not_broken_down,
+      (COUNT(DISTINCT s.teammate_id) FILTER (
+        WHERE s.home_cou = c.cc AND s.project_id IS NULL
+          AND s.usage_provenance = 'provider-usage'
+          AND s.tool NOT IN (${laneListSql(INGEST_ONLY_USAGE_TOOLS)})))::int AS not_broken_down_people,
       COALESCE(SUM(s.cost_usd) FILTER (
         WHERE s.home_cou = c.cc AND s.project_id IS NULL
           AND s.usage_provenance <> 'provider-usage'), 0)::text AS untagged,
@@ -1259,7 +2323,6 @@ export async function completeCostCentreProjectResiduals(
          LIMIT 1
       ) home ON TRUE
      WHERE ${windowPredicate(window)}
-       AND ${keep}
        AND u.project_id IS NULL
        AND u.cost_owning_unit_id IS NULL
        AND u.usage_provenance <> 'provider-usage'
@@ -1273,6 +2336,8 @@ export async function completeCostCentreProjectResiduals(
     out.set(r.cou_id, {
       burnUsd: num(r.burn),
       ingestOnlyUsd: num(r.ingest_only),
+      notBrokenDownUsd: num(r.not_broken_down),
+      notBrokenDownPeople: Number(r.not_broken_down_people ?? 0),
       untaggedUsd: num(r.untagged),
       foreignProjectUsd: num(r.foreign_project),
       offCentreUsd: num(r.off_centre),
@@ -1298,8 +2363,8 @@ export async function completeCostCentreProjectResidual(
   db: AnyDb,
   costOwningUnitId: string,
   window: SpendWindow,
-  opts: Omit<ProjectSpendOptions, 'projectIds'> = {},
 ): Promise<CostCentreLaneResidual> {
-  const byCc = await completeCostCentreProjectResiduals(db, [costOwningUnitId], window, opts)
+  const byCc = await completeCostCentreProjectResiduals(db, [costOwningUnitId], window)
+
   return byCc.get(costOwningUnitId) ?? zeroCostCentreResidual()
 }

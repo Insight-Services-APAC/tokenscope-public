@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * S3 part (b) — the prospective placement fix. Before this, first-SSO JIT,
- * directory-pick, and emit-on-install enroll each minted their OWN "first
- * org_unit ORDER BY path" / "code='default'" query — which (ltree sorts a
- * region's root before its children) landed every one of them on the region
- * ROOT, a bare ltree label whose subtree IS THE WHOLE REGION. That degenerated
- * org-subtree scoping (server/auth/org-subtree-scope.ts) to "everyone in the
- * region" for every teammate who hadn't yet been explicitly placed.
- *
- * This asserts all three no-signal placement writers now land on the SAME
- * thing: the region's `__UNPLACED__` holding node (server/auth/placement-home.ts)
- * — a real, least-privilege RLS scope with no children, never a unit any other
- * teammate's subtree could accidentally widen into.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { resolveOrCreateTeammate } from '../../../server/auth/jit-teammate'
@@ -22,9 +8,9 @@ import { resolveDefaultRegionId } from '../../../server/auth/placement-home'
 import type { DirectoryUser } from '../../../server/azure/directory'
 
 let t: TestDb
-let regionZId: string // code 'z-region' — inserted FIRST but must NOT be picked (not first alphabetically)
-let regionAId: string // code 'a-region' — the lexicographically-first region
-let actorTeammateId: string // a REAL teammate row — recordAuditEvent's actor_teammate_id FKs onto teammate.id
+let regionZId: string
+let regionAId: string
+let actorTeammateId: string
 
 const dir = (oid: string, email: string): DirectoryUser => ({
   oid,
@@ -42,7 +28,6 @@ const dir = (oid: string, email: string): DirectoryUser => ({
   division: null,
 })
 
-/** The org_unit a teammate is actually homed on, by teammate id. */
 async function homeOf(teammateId: string): Promise<{ code: string; unitType: string; regionCode: string }> {
   const [row] = await t.client<{ code: string; unit_type: string; region_code: string }[]>`
     SELECT ou.code, ou.unit_type, r.code AS region_code
@@ -51,7 +36,6 @@ async function homeOf(teammateId: string): Promise<{ code: string; unitType: str
   return { code: row!.code, unitType: row!.unit_type, regionCode: row!.region_code }
 }
 
-/** True iff `orgUnitId` has no children (no other org_unit's parent_id points at it). */
 async function hasNoChildren(orgUnitId: string): Promise<boolean> {
   const [{ n }] = await t.client<{ n: string }[]>`
     SELECT COUNT(*)::text AS n FROM org_unit WHERE parent_id = ${orgUnitId}::uuid`
@@ -62,22 +46,15 @@ beforeAll(async () => {
   t = await startTestDb()
   process.env.NUXT_SESSION_SECRET = 'placement-test-padded-to-thirty-two-chars'
   process.env.NUXT_HMAC_SESSION_KEY = 'placement-test-hmac-key-padded-well-beyond-32'
-  // Insertion order is deliberately REVERSE of code order — proves
-  // resolveDefaultRegionId sorts by `code`, not insertion/creation order.
   await t.client`INSERT INTO region (id, code, display_name) VALUES (gen_random_uuid(), 'z-region', 'Z Region')`
   await t.client`INSERT INTO region (id, code, display_name) VALUES (gen_random_uuid(), 'a-region', 'A Region')`
   const [z] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM region WHERE code = 'z-region'`
   const [a] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM region WHERE code = 'a-region'`
   regionZId = z!.id
   regionAId = a!.id
-  // A REAL non-root, non-holding, non-default unit in a-region — if any placement
-  // writer regresses to "first org_unit ORDER BY path", this is the trap it would
-  // land a teammate on (proving the fix, not just the absence of a bug).
   await t.client`INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
     VALUES (${regionAId}::uuid, NULL, 'aaa_first_by_path'::ltree, 'aaa-trap', 'Trap BU', 'bu', true)`
   const [trapUnit] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM org_unit WHERE code = 'aaa-trap'`
-  // A real teammate row for the directory-pick actor (recordAuditEvent's
-  // actor_teammate_id FKs onto teammate.id).
   await t.client`INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
     VALUES ('placement-actor-oid', 'actor@example.com', 'Actor', 'admin', ${regionAId}::uuid, ${trapUnit!.id}::uuid)`
   const [actor] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE entra_oid = 'placement-actor-oid'`
@@ -105,7 +82,7 @@ describe('resolveOrCreateTeammate (first-SSO JIT) — homes on the holding node'
     expect(home.code).toBe('__UNPLACED__')
     expect(home.unitType).toBe('holding')
     expect(home.code).not.toBe('aaa-trap')
-    expect(await hasNoChildren(r.teammateId /* placeholder, replaced below */)).toBeDefined()
+    expect(await hasNoChildren(r.teammateId)).toBeDefined()
   })
 
   it('the holding node has NO children (a leaf, not a fan-out node someone else could subtree into)', async () => {
@@ -148,7 +125,7 @@ describe('provisionDirectoryTeammate (directory pick) — homes on the holding n
     )
     const [row1] = await t.client<{ org_unit_id: string }[]>`SELECT org_unit_id::text AS org_unit_id FROM teammate WHERE id = ${r1.teammateId}::uuid`
     const [row2] = await t.client<{ org_unit_id: string }[]>`SELECT org_unit_id::text AS org_unit_id FROM teammate WHERE id = ${r2.teammateId}::uuid`
-    expect(row1!.org_unit_id).toBe(row2!.org_unit_id) // ON CONFLICT DO NOTHING — one node per region
+    expect(row1!.org_unit_id).toBe(row2!.org_unit_id)
   })
 })
 
@@ -157,10 +134,10 @@ describe('enroll-provision defaultPlacement (emit-on-install, no authenticated i
     const outcome = await locateOrCreateProvisionalInstance(t.db as never, 'enroll1@example.com', 'device-hint-1')
     if ('capExceeded' in outcome) throw new Error('unexpected cap')
     const home = await homeOf(outcome.teammateId)
-    expect(home.regionCode).toBe('a-region') // the SAME default resolveDefaultRegionId returns
+    expect(home.regionCode).toBe('a-region')
     expect(home.code).toBe('__UNPLACED__')
     expect(home.unitType).toBe('holding')
-    expect(home.code).not.toBe('aaa-trap') // never "first org_unit ORDER BY path"
+    expect(home.code).not.toBe('aaa-trap')
   })
 
   it('a re-enroll from the SAME (email, device) mints a fresh instance/teammate on the same holding node', async () => {

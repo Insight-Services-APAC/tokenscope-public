@@ -1,19 +1,4 @@
-/*
- * resolveMyEmails — the caller's Claude/client email identities, lowercased +
- * de-duped: the primary teammate.email plus teammate_identity_map email rows.
- *
- * Lowercasing is load-bearing (adversarial-review R1 #9): identities are stored
- * lowercased, but teammate.email and the Claude-stamped per-event user.email may
- * be mixed-case. The reader pairs this with KQL `in~` (case-insensitive) so a
- * session can't silently fail to match and drop the user's spend.
- *
- * R1 #1 (noted, by design): map rows are included regardless of verified_at.
- * Unverified self-links are trusted for attribution per the trust-the-developer
- * posture (uniqueness on (system,identifier) blocks claiming an already-linked
- * identity; every link is audited; the poller / over-attribution flag is the
- * reconciliation backstop). Hard-gating ownership on verified_at awaits a
- * verification flow and is tracked as a Phase-4 follow-up.
- */
+// why(security): identity-map rows count regardless of verified_at; unverified self-links are trusted, with uniqueness and audit as backstop.
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'

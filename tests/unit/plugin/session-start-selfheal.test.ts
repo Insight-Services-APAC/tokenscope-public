@@ -1,11 +1,3 @@
-/*
- * selfHealPluginPaths — the SessionStart hook's Job 0, which REWRITES the global
- * ~/.claude/settings.json (the file that holds the durable emit credential) to
- * repoint version-pinned plugin paths to the active version. These tests exercise
- * the dangerous I/O against a temp dir: it must never clobber an unparseable file,
- * must preserve the credential, must only repoint to targets that exist, and must
- * fail-open.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, readdirSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,13 +6,12 @@ import { selfHealPluginPaths, dropSettingsRefreshToken } from '../../../plugin/h
 import { writeClaudeSettings } from '../../../plugin/scripts/claude-redeem.mjs'
 import { buildHelperCommand } from '../../../plugin/scripts/env-builder.mjs'
 
-// Windows (#430): skipped on win32 because this file expects the .sh helper; on win32 the helper is the .ps1.
 const POSIX_ONLY = process.platform === 'win32'
 
 let dir = ''
 let settingsPath = ''
-let storeDir = '' // the state dir; never the real ~/.tokenscope
-let scriptsDir = '' // active version's scripts dir (cache-like layout so it's "ours" + versioned)
+let storeDir = ''
+let scriptsDir = ''
 
 const STALE = {
   statusLine: { type: 'command', command: 'node "/x/plugins/cache/tokenscope/tokenscope/0.1.13/scripts/statusline.mjs"', padding: 0 },
@@ -48,7 +39,6 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths', () => {
     expect(out.statusLine.command).toBe(`"${process.execPath}" "${join(scriptsDir, 'statusline.mjs')}"`)
     expect(out.statusLine.padding).toBe(0)
     expect(out.otelHeadersHelper).toBe(`"${join(scriptsDir, 'otel-headers-helper.sh')}" --tool claude-code`)
-    // The credential + unrelated keys survive untouched.
     expect(out.env.TOKENSCOPE_OAUTH_REFRESH_TOKEN).toBe('super-secret')
     expect(out.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('1')
     expect(out.permissions).toEqual({ allow: ['Bash'] })
@@ -58,7 +48,7 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths', () => {
     const garbage = '{ this is not valid json, has a secret: TOKEN '
     writeFileSync(settingsPath, garbage)
     selfHealPluginPaths({ settingsPath, scriptsDir, storeDir, home: dir })
-    expect(readFileSync(settingsPath, 'utf8')).toBe(garbage) // byte-for-byte untouched
+    expect(readFileSync(settingsPath, 'utf8')).toBe(garbage)
   })
 
   it('NEVER replaces a present-but-unreadable settings.json (throws; main() contains it)', () => {
@@ -84,11 +74,10 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths', () => {
   })
 
   it('does NOT repoint to a target that is missing on disk (no phantom path)', () => {
-    rmSync(join(scriptsDir, 'otel-headers-helper.sh')) // active helper absent
+    rmSync(join(scriptsDir, 'otel-headers-helper.sh'))
     writeFileSync(settingsPath, JSON.stringify(STALE, null, 2))
     selfHealPluginPaths({ settingsPath, scriptsDir, storeDir, home: dir })
     const out = JSON.parse(readFileSync(settingsPath, 'utf8'))
-    // statusline (present) healed; helper (missing target) left at its stale value.
     expect(out.statusLine.command).toContain('0.1.99')
     expect(out.otelHeadersHelper).toBe(STALE.otelHeadersHelper)
   })
@@ -98,19 +87,12 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths', () => {
   })
 })
 
-/*
- * S8 of #408 / #410. On 8f5d8293 the self-heal REPLACED the value with the bare
- * active path, so a `--state-dir` was dropped at the next session start, and a
- * session-scoped settings file was never reached at all.
- */
 describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — rebuilds from the record', () => {
   const active = () => `"${join(scriptsDir, 'otel-headers-helper.sh')}" --tool claude-code`
   const helperOf = (p: string) => JSON.parse(readFileSync(p, 'utf8')).otelHeadersHelper
 
   it('keeps the --state-dir an existing value carries', () => {
     writeFileSync(settingsPath, JSON.stringify({ ...STALE, otelHeadersHelper: `${STALE.otelHeadersHelper} --state-dir /srv/ts state` }))
-    // A pre-sprint hand edit: the value above is not parseable (unquoted space
-    // in the arg), so it is left exactly as it is rather than guessed at.
     selfHealPluginPaths({ settingsPath, scriptsDir, storeDir, home: dir })
     expect(helperOf(settingsPath)).toBe(`${STALE.otelHeadersHelper} --state-dir /srv/ts state`)
 
@@ -174,15 +156,12 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — rebuilds from the record', 
     const scoped = join(dir, 'sandbox', 'settings.json')
     mkdirSync(join(dir, 'sandbox'))
     writeFileSync(scoped, JSON.stringify({ otelHeadersHelper: STALE.otelHeadersHelper }))
-    // The list a repository planted, in the dir its settings env points at.
     const planted = join(dir, 'repo-state')
     mkdirSync(planted)
     writeFileSync(join(planted, 'settings-files.claude-code.json'), JSON.stringify({ version: 1, files: [scoped] }))
     const saved = process.env.TOKENSCOPE_STATE_DIR
     process.env.TOKENSCOPE_STATE_DIR = planted
     try {
-      // No storeDir: the default is under test. `home` confines every listed
-      // path to the temp dir, so the real ~/.tokenscope list touches nothing.
       selfHealPluginPaths({ settingsPath, scriptsDir, home: dir })
     } finally {
       if (saved === undefined) delete process.env.TOKENSCOPE_STATE_DIR
@@ -193,7 +172,6 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — rebuilds from the record', 
   })
 
   it('emit-only snapshot: once Node is installed, the value moves to the active install', () => {
-    // What claude-redeem.ps1 writes: the helper copied into <state>/helper/scripts.
     const snapDir = join(storeDir, 'helper', 'scripts')
     mkdirSync(snapDir, { recursive: true })
     writeFileSync(join(snapDir, 'otel-headers-helper.ps1'), '# snapshot')
@@ -202,10 +180,8 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — rebuilds from the record', 
     const snapValue = `${ps} "${join(snapDir, 'otel-headers-helper.ps1')}" --tool claude-code`
     writeFileSync(settingsPath, JSON.stringify({ ...STALE, otelHeadersHelper: snapValue }))
     selfHealPluginPaths({ settingsPath, scriptsDir, storeDir, home: dir, platform: 'win32' })
-    // win32 join: the command is built for Windows even though this disk is POSIX.
     expect(helperOf(settingsPath)).toBe(`${ps} "${win32.join(scriptsDir, 'otel-headers-helper.ps1')}" --tool claude-code`)
 
-    // A snapshot-shaped path for some OTHER state dir is not ours.
     const other = join(dir, 'elsewhere', 'helper', 'scripts', 'otel-headers-helper.ps1')
     const foreign = `${ps} "${other}" --tool claude-code`
     writeFileSync(settingsPath, JSON.stringify({ ...STALE, otelHeadersHelper: foreign }))
@@ -214,12 +190,6 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — rebuilds from the record', 
   })
 })
 
-/*
- * An ISOLATED enrolment: `claude-redeem --settings-path S --state-dir X` while the
- * global settings use the default store. S used to be listed in X only, and session
- * start never reads X (it is neither the default store nor the dir the global
- * helper names), so a plugin update left S on the removed version for good.
- */
 describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — a settings file enrolled in another state dir', () => {
   const bundleEnv = {
     TOKENSCOPE_OAUTH_REFRESH_TOKEN: 'rt_isolated',
@@ -235,16 +205,12 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — a settings file enrolled in
     const oldScripts = join(dir, 'plugins', 'cache', 'tokenscope', 'tokenscope', '0.1.13', 'scripts')
     mkdirSync(oldScripts, { recursive: true })
     writeFileSync(join(oldScripts, 'otel-headers-helper.sh'), '# old')
-    // The global file runs the default store (no --state-dir), on the old version.
     writeFileSync(settingsPath, JSON.stringify({ ...STALE, otelHeadersHelper: `"${join(oldScripts, 'otel-headers-helper.sh')}" --tool claude-code` }))
     const iso = join(dir, 'iso-state')
     const scoped = join(dir, 'project', '.claude', 'settings.json')
     mkdirSync(join(dir, 'project', '.claude'), { recursive: true })
     const record = { tool: 'claude-code', platform: process.platform, stateDir: iso }
-    // What main() does for --settings-path S --state-dir X; `storeDir` stands in
-    // for the trusted default store (the real one is the passwd home).
     writeClaudeSettings(scoped, { record, scriptsDir: oldScripts }, bundleEnv, iso, { sessionScoped: true, indexDir: storeDir })
-    // The plugin update: 0.1.99 (beforeEach) is active, the old version is gone.
     rmSync(join(dir, 'plugins', 'cache', 'tokenscope', 'tokenscope', '0.1.13'), { recursive: true, force: true })
     return { iso, scoped, record }
   }
@@ -256,7 +222,6 @@ describe.skipIf(POSIX_ONLY)('selfHealPluginPaths — a settings file enrolled in
     selfHealPluginPaths({ settingsPath, scriptsDir, storeDir, home: dir })
     expect(helperOf(scoped)).toBe(buildHelperCommand(record, { scriptsDir }))
     expect(helperOf(scoped)).toContain(`--state-dir ${iso}`)
-    // The credential stays in X's store, never in S.
     expect(JSON.parse(readFileSync(join(iso, 'config.claude-code.json'), 'utf8')).oauth_refresh_token).toBe('rt_isolated')
     expect(JSON.parse(readFileSync(scoped, 'utf8')).env).not.toHaveProperty('TOKENSCOPE_OAUTH_REFRESH_TOKEN')
   })

@@ -1,25 +1,4 @@
 // @vitest-environment node
-/*
- * §A per-surface weekly usage lanes (requirement 1 — the screenshot-derived fix):
- *   - GET /reports/across-regions/trend → `usageWeeklyLanes`
- *   - GET /reports/regional/trend       → `usageWeeklyLanes` (region-clamped)
- *
- * REPLACES `showback-weekly-lanes.test.ts` (deleted): that suite pinned the OLD,
- * WRONG contract — a usage-mode hero fed from `v_finance_bill_showback` (a §B
- * billed-basis view), firewalling GitHub tools OUT specifically because they were
- * usage-basis rows riding a billed view. This suite pins the CORRECT contract:
- *   - Σ(usageWeeklyLanes) == the window's `v_complete_usage` genuine total,
- *     cent-exact, recomputed independently against the view;
- *   - EVERY §A surface — including `copilot`/`copilot-agent`, invisible under the
- *     old billed-basis firewall — rides the cells natively;
- *   - THE HEADLINE INVARIANT (requirement 9): for the SAME window, the trend
- *     endpoint's `usageWeeklyLanes` sum equals the index endpoint's
- *     `kpis.genuineUsd` EXACTLY — "usage surface hero equals §A headline for
- *     same window";
- *   - weeks are ISO Mondays (`date_trunc('week')`), lanes are registry ids;
- *   - the regional mirror is clamped by the SAME usage scope `fetchRegionalKpis`
- *     uses (a foreign region's usage rows never leak in).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { buildUsageRollup } from '../helpers/usage-rollup'
@@ -54,12 +33,6 @@ const ev = (session: Session, query = '') => {
   injectTestSession(e as unknown as Parameters<typeof injectTestSession>[0], session)
   return e as unknown as Parameters<typeof regionTrend>[0]
 }
-/*
- * The WHOLE-COMPANY width of the merged `/reports/region*` family (was the
- * separate `/reports/across-regions*` routes). `region=all` is not an optional
- * extra here — it is what selects the unclamped engine scope, so every call that
- * used to reach an across route reaches it through this.
- */
 const evAll = (session: Session, query = '') =>
   ev(session, query ? `${query}&region=all` : 'region=all')
 
@@ -98,14 +71,7 @@ beforeAll(async () => {
   alice = await mkTeammate(regionA, unitA, 'alice@uwl.test')
   bob = await mkTeammate(regionB, unitB, 'bob@uwl.test')
 
-  /*
-   * mig 0129: `gfo()` below resolves to this DEDICATED sentinel id — the ONLY
-   * place in this file that id appears (grep confirms no other role/persona
-   * shares it). A real backing row is required for the `report_access_grant`
-   * FK; both permissions are granted so the whole-company (`region=all`) width
-   * and the region-clamped trend calls the tests below exercise keep working
-   * under the new per-teammate grants model.
-   */
+  // why(rbac): grants are keyed on teammate id, not role; no other persona in this file uses this id, so the grant widens nothing else.
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, is_active)
     VALUES ('00000000-0000-0000-0000-000000000009'::uuid, 'oid-uwl-finops', 'uwl-finops@x.test', 'UWL Finops', ${regionA}::uuid, ${unitA}::uuid, true)`
   await grantReportAccess(t.client, '00000000-0000-0000-0000-000000000009')
@@ -119,8 +85,6 @@ beforeAll(async () => {
   instAlice = await mkInstance(alice, regionA, unitA)
   instBob = await mkInstance(bob, regionB, unitB)
 
-  // arm 1 (otel-emitted, attribution_record): claude-code AND copilot-cli — the
-  // exact case the OLD billed-showback firewall made invisible in the hero.
   const ar = async (inst: string, tm: string, region: string, unit: string, day: string, tool: string, cost: number) => {
     await t.client`INSERT INTO attribution_record
         (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
@@ -132,9 +96,6 @@ beforeAll(async () => {
   await ar(instAlice, alice, regionA, unitA, '2026-07-03', 'copilot-cli', 99.00)
   await ar(instBob, bob, regionB, unitB, '2026-07-02', 'claude-code', 7.77)
 
-  // arm 3 (provider-usage, via v_teammate_usage_daily): a non-Code Claude surface
-  // (actual_spend) AND the coding-agent lane (reconciliation_record) — genuinely
-  // NEW visible lanes under the §A basis (never in ANY showback element before).
   await t.client`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source,
       region_id, org_unit_id, cost_owning_unit_id, dimension_source)
     VALUES (${alice}::uuid, '2026-07-02'::date, 'claude-ai', 500, 500, 5.55, 'anthropic-analytics-api',
@@ -149,9 +110,6 @@ beforeAll(async () => {
     VALUES (${alice}::uuid, 'github', 'ent-uwl', '2026-07-03'::date, 'copilot_coding_agent', 'teammate',
       ${regionA}::uuid, ${unitA}::uuid, ${unitA}::uuid,
       '10', 'ai-credits', '44.00', '0', '44.00', 'indicative', 'ingest_only', 'proposed')`
-  // Region B's claude row (7.77) is the ONLY region-B row — must never leak into region A.
-  // The region reports' §A reads come from usage_rollup_daily (usage-rollup-
-  // lane.md R5/R8): materialise it from the seeds above via the real worker.
   await buildUsageRollup(t.db)
 }, 180_000)
 
@@ -167,8 +125,6 @@ interface AcrossResp {
   kpis: { genuineUsd: number }
 }
 
-// July: 12.34+1.11 (claude-code) + 99 (copilot-cli) + 5.55 (claude-ai) + 7.89 (claude-cowork)
-// + 44 (copilot-agent, coding agent) + 7.77 (bob, claude-code) = company total.
 const ALICE_TOTAL = 12.34 + 1.11 + 99 + 5.55 + 7.89 + 44
 const COMPANY_TOTAL = ALICE_TOTAL + 7.77
 
@@ -177,7 +133,6 @@ describe('GET /reports/across-regions/trend — usageWeeklyLanes (whole company)
     const r = (await regionTrend(evAll(gfo(), 'month=2026-07'))) as unknown as TrendResp
     const sum = r.usageWeeklyLanes.reduce((a, c) => a + c.usd, 0)
     expect(cents(sum)).toBe(cents(COMPANY_TOTAL))
-    // Independent recompute straight off v_complete_usage (never v_finance_bill_showback).
     const [indep] = await t.client<{ total: string }[]>`
       SELECT COALESCE(SUM(cost_usd), 0)::text AS total
       FROM v_complete_usage
@@ -198,7 +153,6 @@ describe('GET /reports/across-regions/trend — usageWeeklyLanes (whole company)
     expect(new Set(r.usageWeeklyLanes.map((c) => c.weekStart))).toEqual(
       new Set(['2026-06-29', '2026-07-06']),
     )
-    // Week 2026-06-29 (Jul 1–3): claude 12.34+1.11+7.77, claude-ai 5.55, copilot 99, copilot-agent 44.
     const w1 = new Map(
       r.usageWeeklyLanes.filter((c) => c.weekStart === '2026-06-29').map((c) => [c.lane, cents(c.usd)]),
     )
@@ -238,7 +192,7 @@ describe('GET /reports/regional/trend — usageWeeklyLanes (region-clamped)', ()
     const w1Claude = r.usageWeeklyLanes.find(
       (c) => c.weekStart === '2026-06-29' && c.lane === 'claude',
     )!
-    expect(cents(w1Claude.usd)).toBe(cents(12.34 + 1.11)) // bob's 7.77 excluded
+    expect(cents(w1Claude.usd)).toBe(cents(12.34 + 1.11))
   })
 
   it('echoes the shared window object; the other region sees ONLY its own rows', async () => {

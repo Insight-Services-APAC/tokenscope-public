@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * Across-Regions §B chargeback LANE widening (lane-visuals V2, Across scope) —
- * the two widened endpoints exercised against a real Postgres:
- *   - GET /reports/region/trend (region=all) → `chargeLanes` (per-(day, lane) bill
- *     series, `v_finance_bill_chargeback` GROUP BY tool → registry lanes);
- *   - GET /reports/region (region=all) → `chargebackLanes` (per-lane window totals:
- *     Anthropic day-grained + the pooled Copilot §B lanes on the KPI's gate).
- *
- * The BLANKET CONSERVATION RULE (r1-F6) is the point of this file: for every
- * widened endpoint, cent-exact Σ(lane series) == the existing total series —
- * per day for the trend, and against kpis.anthropicChargeableUsd /
- * kpis.chargeableUsd for the totals. Plus the two firewalls:
- *   - §A copilot tools in actual_spend NEVER surface as a chargeback lane
- *     (mig-0085 GITHUB_FIREWALL_EXCLUSIONS on the root view);
- *   - copilot-unclassified is VISIBLE as a lane but NEVER in a chargeable sum.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -43,12 +27,6 @@ const ev = (session: Session, query = '') => {
   injectTestSession(e as unknown as Parameters<typeof injectTestSession>[0], session)
   return e as unknown as Parameters<typeof acrossHandler>[0]
 }
-/*
- * The WHOLE-COMPANY width of the merged `/reports/region*` family (was the
- * separate `/reports/across-regions*` routes). `region=all` is not an optional
- * extra here — it is what selects the unclamped engine scope, so every call that
- * used to reach an across route reaches it through this.
- */
 const evAll = (session: Session, query = '') =>
   ev(session, query ? `${query}&region=all` : 'region=all')
 
@@ -73,18 +51,10 @@ beforeAll(async () => {
   const [al] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email='alice@a.test'`
   alice = al!.id
 
-  // `gfo()`'s teammateId (mig 0129) — hardcoded inline and used by NO other
-  // persona in this file (grepped: only `gfo()` builds a session here), so a
-  // real backing row + a direct grant is safe. Needed for `evAll(gfo(), …)` —
-  // the whole-company region=all width — to keep passing (an ungranted
-  // platform-admin is now clamped to its own region, not the unclamped scope).
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role, is_active)
     VALUES ('00000000-0000-0000-0000-000000000009'::uuid, 'oid-gfo', 'x@x.test', 'X', ${regionA}::uuid, ${unitA}::uuid, 'platform-admin', true)`
   await grantReportAccess(t.client, '00000000-0000-0000-0000-000000000009')
 
-  // Anthropic bill lane (actual_spend → v_finance_bill_chargeback): cent-odd
-  // figures so the conservation checks are genuinely CENT-exact, split across
-  // two tools (→ two lanes: claude + claude-ai) and two days.
   const spend = async (day: string, tool: string, cost: number) => {
     await t.client`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source, chargeback_exempt)
       VALUES (${alice}::uuid, ${day}::date, ${tool}, 100, 100, ${cost}, 'anthropic-analytics-api', false)`
@@ -92,12 +62,8 @@ beforeAll(async () => {
   await spend('2026-07-01', 'claude-code', 12.34)
   await spend('2026-07-02', 'claude-code', 1.11)
   await spend('2026-07-02', 'claude-ai', 5.55)
-  // §A copilot tool in actual_spend — the mig-0085 firewall must keep it OUT of
-  // every chargeback lane (it is §A usage vocabulary, never a §B charge).
   await spend('2026-07-03', 'copilot-cli', 99)
 
-  // Copilot pooled §B lanes (copilot_pool_bill → v_finance_copilot_pool_chargeback):
-  // license 100 / usage 20 / UNCLASSIFIED 7 (visible, never chargeable).
   await t.client`INSERT INTO provider_enterprise (provider, external_id, display_name)
     VALUES ('github', 'ent-x', 'Enterprise X')`
   const [{ id: entId }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM provider_enterprise WHERE external_id='ent-x'`
@@ -130,7 +96,6 @@ describe('GET /reports/region/trend (region=all) — chargeLanes (per-lane §B d
     for (const d of r.chargeSeries) {
       expect(cents(laneSumByDay.get(d.day) ?? 0)).toBe(cents(d.chargeUsd))
     }
-    // And the whole-window Σ agrees both ways.
     const laneTotal = r.chargeLanes.reduce((a, p) => a + p.chargeUsd, 0)
     const seriesTotal = r.chargeSeries.reduce((a, p) => a + p.chargeUsd, 0)
     expect(cents(laneTotal)).toBe(cents(seriesTotal))
@@ -141,8 +106,6 @@ describe('GET /reports/region/trend (region=all) — chargeLanes (per-lane §B d
     const r = (await trendHandler(evAll(gfo(), 'month=2026-07'))) as unknown as TrendResp
     const lanes = new Set(r.chargeLanes.map((p) => p.lane))
     expect(lanes).toEqual(new Set(['claude', 'claude-ai']))
-    // The $99 copilot-cli actual_spend row is §A vocabulary — firewalled out of
-    // the bill lane entirely (not a lane, not in the totals).
     expect([...lanes].some((l) => l.includes('copilot'))).toBe(false)
     const july2 = r.chargeLanes.filter((p) => p.day === '2026-07-02')
     expect(new Map(july2.map((p) => [p.lane, cents(p.chargeUsd)]))).toEqual(
@@ -180,16 +143,12 @@ describe('GET /reports/region (region=all) — chargebackLanes (per-lane §B win
       const byLane = new Map(r.chargebackLanes.map((l) => [l.lane, l.chargeUsd]))
       expect(byLane.get('copilot-license')).toBe(100)
       expect(byLane.get('copilot-usage')).toBe(20)
-      // Visible as a lane (badged in the UI) …
       expect(byLane.get('copilot-unclassified')).toBe(7)
-      // … but the CHARGEABLE conservation excludes it: Σ(lanes − unclassified)
-      // == kpis.chargeableUsd (19 Anthropic + 120 pooled net), cent-exact.
       const chargeable = r.chargebackLanes
         .filter((l) => l.lane !== 'copilot-unclassified')
         .reduce((a, l) => a + l.chargeUsd, 0)
       expect(cents(chargeable)).toBe(cents(r.kpis.chargeableUsd))
       expect(cents(chargeable)).toBe(cents(139.0))
-      // The §A copilot tools never appear as lanes (firewall), in ANY mode.
       expect(byLane.has('copilot')).toBe(false)
       expect(byLane.has('copilot-agent')).toBe(false)
     } finally {
@@ -202,7 +161,6 @@ describe('GET /reports/region (region=all) — chargebackLanes (per-lane §B win
     try {
       const r = (await acrossHandler(evAll(gfo(), 'from=2026-07-01&to=2026-07-15'))) as unknown as AcrossResp
       expect(r.copilot.partialMonthUnavailable).toBe(true)
-      // No pooled lane may be sliced into a partial month — Anthropic lanes only.
       expect(r.chargebackLanes.map((l) => l.lane)).toEqual(['claude', 'claude-ai'])
       const sum = r.chargebackLanes.reduce((a, l) => a + l.chargeUsd, 0)
       expect(cents(sum)).toBe(cents(r.kpis.chargeableUsd))

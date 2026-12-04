@@ -1,24 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /projects (app/pages/projects/index.vue) — T20 (developer-pages W3 D25/D26),
- * the client half:
- *
- *   - the headline band's Σ IS the sum of the cards' `mine` values (the
- *     identity holds by construction — revert the band to any other operand
- *     and this goes red);
- *   - the "$X untagged → worklist" pull-through navigates to /usage;
- *   - the only window control is This month / Last month (#595, B12 decided);
- *   - ONE pace vocabulary (fix 4): the card pill is budgetPace's word and the
- *     money line carries "on pace for ~$X by {monthEnd}";
- *   - cards order by PACE SEVERITY (the over-budget fact first);
- *   - velocity keeps its real 4-week note, with day-1 honesty when no
- *     baseline exists ("unknown, not quiet").
- *
- * Same mounting idiom as consumption-one-scalar.test.ts: stub the Nuxt
- * auto-import globals + UI kit, wrap in <Suspense>. The clock is pinned
- * (Date only — real timers stay, so flushPromises cannot hang) because the
- * pace vocabulary derives from day-of-month.
- */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -36,6 +16,8 @@ const card = (over: Partial<ProjectCard> = {}): ProjectCard => ({
   ended: false,
   member_count: 3,
   mtd_cost_usd: '60.00',
+  assigned_usd: '0.00',
+  assigned_people: 0,
   allocation_usd: '200.00',
   utilisation: 0.3,
   projected_exhaustion_date: null,
@@ -67,8 +49,6 @@ async function mountPage(
   query: Record<string, string> = {},
   period?: typeof LAST_OCT,
 ) {
-  // Script-scope refs resolve via globalThis; template refs via the instance
-  // proxy (mocks). Provide both (the consumption-one-scalar idiom).
   vi.stubGlobal('fmtUsd', fmtUsd)
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: 't1' }), ensure: async () => {} }))
   vi.stubGlobal('useRoute', () => ({ query }))
@@ -87,21 +67,6 @@ async function mountPage(
 }
 
 beforeEach(() => {
-  /*
-   * MIGRATED BY F1 (clock-rot-audit.md §F-a, the most instructive landmine).
-   *
-   * This used to be `vi.useFakeTimers({ toFake: ['Date'] })`, and it was the one
-   * clock-pinning test in the suite — which made it look like the good example.
-   * It was not: A FAKE CLOCK DOES NOT MAKE A BROWSER-OWNED CLOCK CORRECT, IT
-   * LEGITIMISES IT. `dayOfMonth` is `paceOf`'s DIVISOR, so "on pace for ~$124"
-   * was money computed against whichever month the viewer's browser was in; on
-   * 1 September at 09:00 Sydney the browser says day 1 while the server's UTC
-   * month still has ten hours to run.
-   *
-   * Now the page reads the SERVER's day and `vi.setSystemTime` controls nothing,
-   * so the clock is stubbed where it actually lives. Same fixture: day 15 of 31,
-   * past the PACE_MIN_DAYS floor and the 7-day sparkline floor.
-   */
   stubServerClock('2026-08-15T12:00:00Z')
 })
 afterEach(() => {
@@ -157,7 +122,6 @@ describe('/projects — after creating a project for someone else', () => {
 
 describe('/projects — ONE pace vocabulary on the cards (fix 4, D15/D26)', () => {
   it('the pill is budgetPace’s word and the money line carries the on-pace figure', async () => {
-    // 60 of 200 on day 15/31 → projected 124 → healthy, "on pace for ~$124".
     const w = await mountPage([card()])
     expect(w.find('[data-testid="pace-ACME-1"]').text()).toBe('Healthy')
     const line = w.find('[data-testid="spend-line-ACME-1"]').text()
@@ -178,8 +142,8 @@ describe('/projects — ONE pace vocabulary on the cards (fix 4, D15/D26)', () =
 
   it('cards order by PACE SEVERITY — the over-budget fact first, not code order', async () => {
     const w = await mountPage([
-      card({ id: 'p1', code: 'AAA-1', mtd_cost_usd: '60.00' }), // healthy
-      card({ id: 'p2', code: 'ZZZ-9', mtd_cost_usd: '300.00' }), // over
+      card({ id: 'p1', code: 'AAA-1', mtd_cost_usd: '60.00' }),
+      card({ id: 'p2', code: 'ZZZ-9', mtd_cost_usd: '300.00' }),
     ])
     const codes = w
       .findAll('[data-testid^="project-card-"]')

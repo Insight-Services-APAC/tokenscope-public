@@ -1,11 +1,3 @@
-/*
- * client_connection_setting (mig 0151) — the admin "Client connection" policy
- * read by the connect dialog (#415).
- *
- * CONTRACT: an ABSENT row means DEFAULT_CLIENT_CONNECTION, which is what the
- * dialog showed before the table existed. So an un-configured deployment is
- * unchanged, and a dropped table degrades to the defaults rather than an error.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -49,7 +41,6 @@ function fromRaw(r: Raw): ClientConnectionRow {
   }
 }
 
-/** The stored row, or null when none has been saved. */
 export async function getClientConnectionRow(db: AnyDb): Promise<ClientConnectionRow | null> {
   const rows = await db.execute<Raw>(sql`
     SELECT marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin,
@@ -61,7 +52,6 @@ export async function getClientConnectionRow(db: AnyDb): Promise<ClientConnectio
   return row ? fromRaw(row) : null
 }
 
-/** The effective policy: the stored row, else the defaults. */
 export async function getClientConnectionPolicy(db: AnyDb): Promise<ClientConnectionPolicy> {
   const row = await getClientConnectionRow(db)
   if (!row) return { ...DEFAULT_CLIENT_CONNECTION, enabledClients: [...DEFAULT_CLIENT_CONNECTION.enabledClients] }
@@ -76,12 +66,6 @@ export async function getClientConnectionPolicy(db: AnyDb): Promise<ClientConnec
   }
 }
 
-/**
- * Serialise policy writers for the rest of the transaction. SHARE ROW EXCLUSIVE
- * conflicts with itself and with every writer's ROW EXCLUSIVE, and not with
- * plain reads, so the connect dialog keeps reading while a second save waits.
- * A TABLE lock, not a row lock: the first save has no row to lock.
- */
 export async function lockClientConnectionPolicy(db: AnyDb): Promise<void> {
   await db.execute(sql`LOCK TABLE client_connection_setting IN SHARE ROW EXCLUSIVE MODE`)
 }
@@ -115,7 +99,6 @@ export async function upsertClientConnectionPolicy(
   return fromRaw([...rows][0]!)
 }
 
-/** The policy in the admin routes' snake_case wire shape. */
 export function toWire(p: ClientConnectionPolicy) {
   return {
     marketplace_source: p.marketplaceSource,

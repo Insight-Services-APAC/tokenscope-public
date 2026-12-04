@@ -1,11 +1,4 @@
 <script setup lang="ts">
-/*
- * UiCodeBlock — a selectable, one-click-copy command block.
- *
- * For shell / CLI commands so dogfooders copy the exact text in one click
- * instead of hand-selecting wrapped inline <code> (where line ends are
- * unclear). Multi-line commands are preserved verbatim on copy.
- */
 import { ref } from 'vue'
 
 const props = defineProps<{ code: string }>()
@@ -15,7 +8,6 @@ async function copy() {
   try {
     await navigator.clipboard.writeText(props.code)
   } catch {
-    // Fallback for non-secure contexts / older browsers.
     const ta = document.createElement('textarea')
     ta.value = props.code
     ta.style.position = 'fixed'

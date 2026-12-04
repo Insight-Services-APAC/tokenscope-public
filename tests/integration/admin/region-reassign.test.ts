@@ -1,10 +1,3 @@
-/*
- * PATCH /api/v1/admin/users/:id/region — move a teammate to another region.
- * Direct handler invocation against a mocked h3 event, real DB via testcontainers.
- * Verifies: org-wide gate (platform-admin only; region 'admin'
- * is 403), the move (region_id + home org_unit updated, sessions revoked,
- * audited), and the validation paths (unknown region, org_unit-not-in-region).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -23,8 +16,6 @@ let adminAId: string
 
 beforeAll(async () => {
   t = await startTestDb()
-  // The handler resolves its DB via the getDb() singleton (DATABASE_URL), not
-  // the injected t.db — point it at the test container (same as users-roles).
   process.env.DATABASE_URL = t.url
   process.env.NUXT_SESSION_SECRET = 'region-reassign-test-padded-to-thirty-two-chars'
   const [rA] = await t.db.insert(schema.region).values({ code: 'rr-a', displayName: 'RR A' }).returning()
@@ -90,8 +81,6 @@ async function unplacedIdFor(rid: string): Promise<string> {
 
 describe('PATCH users/:id/region', () => {
   it('platform-admin moves a teammate to another region (re-homes org_unit, revokes, audits, clears chain provenance)', async () => {
-    // Pre-stamp manager-chain provenance so we can assert the admin move clears it (so
-    // region-reenrichment treats the admin placement as authoritative, not re-derivable).
     await t.client`UPDATE teammate SET metadata = jsonb_build_object('placedVia','manager-chain','placedOwnerOid','o','keep','x') WHERE id = ${devAId}::uuid`
     await regionHandler(makeEvent({ body: { region_id: regionBId }, routerParams: { id: devAId }, initialSession: orgWideSession() }))
     const rows = await t.client<{ region_id: string; org_unit_id: string; revoked: boolean; via: string | null; keep: string | null }[]>`
@@ -99,15 +88,11 @@ describe('PATCH users/:id/region', () => {
              metadata->>'placedVia' AS via, metadata->>'keep' AS keep
       FROM teammate WHERE id = ${devAId}::uuid`
     expect(rows[0]!.region_id).toBe(regionBId)
-    // S3: an implicit (no explicit org_unit_id) move lands on region B's
-    // __UNPLACED__ holding node, not "the lexicographically-first org_unit in
-    // B" — that was the region ROOT (ouBId), whose subtree is the whole
-    // region (server/auth/placement-home.ts).
     expect(rows[0]!.org_unit_id).toBe(await unplacedIdFor(regionBId))
     expect(rows[0]!.org_unit_id).not.toBe(ouBId)
     expect(rows[0]!.revoked).toBe(true)
-    expect(rows[0]!.via).toBeNull() // provenance stripped by the admin move
-    expect(rows[0]!.keep).toBe('x') // ... but other metadata keys preserved
+    expect(rows[0]!.via).toBeNull()
+    expect(rows[0]!.keep).toBe('x')
     const audit = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count FROM audit_event
       WHERE event_type = 'teammate-region-reassigned' AND subject_id = ${devAId}::uuid`

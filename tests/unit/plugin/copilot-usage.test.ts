@@ -22,12 +22,10 @@ import { compare, jsonl } from '../../../scripts/copilot-usage-parity.mjs'
 import { extensionsEnabled } from '../../../plugin/scripts/copilot-emit.mjs'
 import { SIGNAL_WIRE_COLUMNS } from '../../../server/azure/reader'
 
-// Windows (#430): skipped on win32 because this file asserts POSIX file mode 0600; Windows reports 0666.
 const POSIX_ONLY = process.platform === 'win32'
 
 const SID = '81bf258d-aca2-45b1-b317-c964b6c98390'
 const INSTANCE = '9a1e0000-0000-4000-8000-000000000001'
-// Reader bound for request_id / session.id (server/azure/reader.ts).
 const READER_SAFE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 
 type Attr = { key: string; value: Record<string, string> }
@@ -37,7 +35,6 @@ const attr = (r: Rec, k: string) => {
   return v ? Object.values(v)[0] : undefined
 }
 
-// Shapes captured from a live CLI 1.0.88 run (docs/design/copilot-usage-extension.md §Parity).
 function usage(over: Record<string, unknown> = {}, env: Record<string, unknown> = {}) {
   return {
     type: 'assistant.usage',
@@ -102,7 +99,7 @@ describe.skipIf(POSIX_ONLY)('mapUsageEvent', () => {
     expect(attr(r, 'input_tokens')).toBe('0')
     expect(encodable({ r, h: null, o: null })).toBe(true)
     expect(invalidUsageCounts({ inputTokens: 1e30, outputTokens: -5, cacheReadTokens: 3 })).toEqual(['inputTokens', 'outputTokens'])
-    expect(invalidUsageCounts({ inputTokens: 5 })).toEqual([]) // absent fields are 0, not invalid
+    expect(invalidUsageCounts({ inputTokens: 5 })).toEqual([])
   })
 
   it('refuses an event with no token counts at all (contract drift, not zero usage)', () => {
@@ -127,22 +124,17 @@ describe.skipIf(POSIX_ONLY)('lanes, context, mode', () => {
   it('shadows while the span exporter (the forwarder lane) is live', () => {
     expect(emitMode({ COPILOT_OTEL_FILE_EXPORTER_PATH: '.tokenscope.local/copilot-otel.jsonl', COPILOT_HOME: '/nonexistent/ts-copilot-home' })).toBe('shadow')
     expect(emitMode({ COPILOT_OTEL_FILE_EXPORTER_PATH: '/home/u/proj/.tokenscope.local/copilot-otel.jsonl', COPILOT_HOME: '/nonexistent/ts-copilot-home' })).toBe('shadow')
-    // Any other file is one the forwarder never reads: the extension must send.
     expect(emitMode({ COPILOT_OTEL_FILE_EXPORTER_PATH: '/x/spans.jsonl' })).toBe('send')
-    // A migrated device (extensions on): the forwarder idles, so an old terminal is sent.
     const ch = fs.mkdtempSync(join(os.tmpdir(), 'ts-ch-'))
     try {
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
       expect(emitMode({ COPILOT_OTEL_FILE_EXPORTER_PATH: '.tokenscope.local/copilot-otel.jsonl', COPILOT_HOME: ch })).toBe('send')
-      // JSONC written by hand counts; extension mode 'disabled' means NOT migrated.
       fs.writeFileSync(join(ch, 'settings.json'), '// mine\n{ "enabledFeatureFlags": { "EXTENSIONS": true, }, }\n')
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(true)
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'disabled' } }))
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(false)
-      // TokenScope's own extension switched off in /extensions: not migrated either.
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { disabledExtensions: ['plugin:tokenscope:tokenscope-usage'] } }))
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(false)
-      // Copilot's legacy config.json wins over settings.json.
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
       fs.writeFileSync(join(ch, 'config.json'), JSON.stringify({ extensions: { mode: 'disabled' } }))
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(false)
@@ -396,8 +388,6 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     expect(createSpool({ stateDir: dir, sessionId: 'other', writerId: 'wb0001' }).claim()).toHaveLength(1)
   })
 
-  // Copilot review on PR 496: a new session that only flushed another session's
-  // leftovers must not be noted as the folder's last session (#475).
   it("notes this session only when a sent batch carried its own records", async () => {
     const dead = make({ post: async () => ({ status: 503 }) })
     dead.onEvent(usage())
@@ -423,9 +413,9 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
 
   it('flags a shortfall between two checkpoints (calls missed), and a healthy checkpoint clears it', () => {
     const e = make()
-    e.onEvent(checkpoint(1_000_000_000)) // baseline
+    e.onEvent(checkpoint(1_000_000_000))
     e.onEvent(usage({ copilotUsage: { totalNanoAiu: 400_000_000 } }))
-    e.onEvent(checkpoint(2_000_000_000)) // Copilot says 1e9 was spent; we recorded 0.4e9
+    e.onEvent(checkpoint(2_000_000_000))
     expect(drift()).toMatchObject({ kind: 'shortfall', expected_nano_aiu: 1_000_000_000, recorded_nano_aiu: 400_000_000 })
 
     e.onEvent(usage({ apiCallId: 'second-call', copilotUsage: { totalNanoAiu: 500_000_000 } }))
@@ -470,9 +460,9 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     const e = make()
     e.onEvent(checkpoint(1_000))
     e.onEvent(usage({ copilotUsage: { totalNanoAiu: 400 } }))
-    e.onEvent(checkpoint(1_500)) // this session's own shortfall
+    e.onEvent(checkpoint(1_500))
     e.onEvent(usage({ apiCallId: 'c2', copilotUsage: { totalNanoAiu: 500 } }))
-    e.onEvent(checkpoint(2_000)) // ...cleared by its own healthy checkpoint
+    e.onEvent(checkpoint(2_000))
     expect(drift()).toBeNull()
     expect(readUsageDrift(dir)).toMatchObject({ session: 'other-session', sessions: 1 })
   })
@@ -485,7 +475,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     const ancient = new Date(Date.now() - 8 * 24 * 3600 * 1000)
     fs.utimesSync(old, ancient, ancient)
     const e = make()
-    e.onEvent(usage({ outputTokens: 1e30 })) // writes this session's verdict
+    e.onEvent(usage({ outputTokens: 1e30 }))
     expect(fs.existsSync(old)).toBe(false)
     expect(drift()).toMatchObject({ kind: 'contract' })
   })
@@ -495,11 +485,11 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     const b = make({ sessionId: 'sess-b' })
     a.onEvent(checkpoint(1_000))
     b.onEvent(checkpoint(1_000))
-    a.onEvent(checkpoint(2_000)) // a: shortfall
+    a.onEvent(checkpoint(2_000))
     b.onEvent(usage({ copilotUsage: { totalNanoAiu: 5_000 } }))
-    b.onEvent(checkpoint(1_500)) // b: excess
+    b.onEvent(checkpoint(1_500))
     expect(readUsageDrift(dir)).toMatchObject({ sessions: 2 })
-    b.onEvent(checkpoint(1_500)) // b clears its own
+    b.onEvent(checkpoint(1_500))
     expect(readUsageDrift(dir)).toMatchObject({ session: 'sess-a', kind: 'shortfall', sessions: 1 })
   })
 
@@ -515,7 +505,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
       spy.mockRestore()
     }
     expect(drift()).toMatchObject({ kind: 'persist', error: 'ENOSPC' })
-    e.onEvent(checkpoint(1_500)) // a shortfall now, but it never replaces the known loss
+    e.onEvent(checkpoint(1_500))
     expect(drift()).toMatchObject({ kind: 'persist', error: 'ENOSPC' })
   })
 
@@ -531,7 +521,6 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
       spy.mockRestore()
     }
     expect(drift()).toMatchObject({ kind: 'persist', error: 'ENOSPC' })
-    // A write that landed but reported failure must not be counted again: no turns since.
     e.onEvent({ type: 'session.idle', id: 'idle-2', timestamp: '2026-09-25T00:00:01Z', data: {} })
     const sd = join(dir, 'copilot-usage-spool')
     const lines = fs.existsSync(sd)
@@ -544,7 +533,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     const first = make()
     first.onEvent(usage({ outputTokens: 1e30 }))
     expect(drift()).toMatchObject({ kind: 'contract' })
-    const resumed = make() // same session id, new process: nothing in memory
+    const resumed = make()
     resumed.onEvent(checkpoint(1_000))
     resumed.onEvent(usage({ apiCallId: 'r1', copilotUsage: { totalNanoAiu: 500 } }))
     resumed.onEvent(checkpoint(1_500))
@@ -554,7 +543,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
   it('a cost-only verdict is cleared by a later healthy checkpoint, in a resumed process too', () => {
     const first = make()
     first.onEvent(checkpoint(1_000))
-    first.onEvent(checkpoint(2_000)) // shortfall
+    first.onEvent(checkpoint(2_000))
     expect(drift()).toMatchObject({ kind: 'shortfall' })
     const resumed = make()
     resumed.onEvent(checkpoint(2_000))
@@ -580,7 +569,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     const f = join(sd, fs.readdirSync(sd).find((n) => n.endsWith('.jsonl'))!)
     const good = fs.readFileSync(f, 'utf8').trim().split('\n')[0]
     const bad = JSON.parse(good)
-    bad.r.timeUnixNano = '99999999999999999999999' // past uint64: writeBigUInt64LE throws
+    bad.r.timeUnixNano = '99999999999999999999999'
     fs.appendFileSync(f, JSON.stringify(bad) + '\n' + JSON.stringify({ r: 42 }) + '\n')
     expect(await e.flush()).toEqual({ sent: 1, kept: 0 })
     expect(sent).toHaveLength(1)
@@ -588,7 +577,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
     expect(drift()).toMatchObject({ kind: 'poison', dropped: 2 })
     e.onEvent(checkpoint(1))
     e.onEvent(checkpoint(1))
-    expect(drift()).toMatchObject({ kind: 'poison' }) // lost records: sticky
+    expect(drift()).toMatchObject({ kind: 'poison' })
   })
 
   it('a contract drift is not cleared by a checkpoint whose cost adds up', () => {
@@ -607,16 +596,16 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
       const posts: number[] = []
       const e = make({ debounceMs: 1_000, post: async () => (posts.push(status), { status }) })
       e.onEvent(usage())
-      await vi.advanceTimersByTimeAsync(1_000) // debounce send: 503
+      await vi.advanceTimersByTimeAsync(1_000)
       expect(posts).toHaveLength(1)
-      await vi.advanceTimersByTimeAsync(2_000) // first retry
+      await vi.advanceTimersByTimeAsync(2_000)
       expect(posts).toHaveLength(2)
       status = 204
-      await vi.advanceTimersByTimeAsync(4_000) // second retry delivers
+      await vi.advanceTimersByTimeAsync(4_000)
       expect(posts).toHaveLength(3)
       expect(fs.readdirSync(join(dir, 'copilot-usage-spool')).filter((n) => n.endsWith('.jsonl'))).toHaveLength(0)
       await vi.advanceTimersByTimeAsync(600_000)
-      expect(posts).toHaveLength(3) // delivered: no more retries
+      expect(posts).toHaveLength(3)
 
       status = 503
       e.onEvent(usage({ apiCallId: 'late' }))
@@ -659,9 +648,9 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
       },
     })
     e.onEvent(usage())
-    const sending = e.flush() // claims the first record, then waits on the gate
+    const sending = e.flush()
     await new Promise((r) => setImmediate(r))
-    e.onEvent(usage({ apiCallId: 'late-call' })) // lands in a fresh spool file
+    e.onEvent(usage({ apiCallId: 'late-call' }))
     const closing = e.close()
     release()
     await sending
@@ -682,11 +671,11 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
         },
       })
       e.onEvent(usage())
-      await vi.advanceTimersByTimeAsync(1_000) // the debounced send is now in flight
+      await vi.advanceTimersByTimeAsync(1_000)
       const closing = e.close()
       release({ status: 503 })
       await closing
-      const atClose = calls // close's own final flush may retry once
+      const atClose = calls
       await vi.advanceTimersByTimeAsync(600_000)
       expect(calls).toBe(atClose)
     } finally {
@@ -749,7 +738,7 @@ describe.skipIf(POSIX_ONLY)('usage extension: liveness, drift and the shared lan
       },
     })
     e.onEvent(usage())
-    const closing = e.close() // close's OWN first flush claims, then waits on the gate
+    const closing = e.close()
     await new Promise((r) => setImmediate(r))
     e.onEvent(usage({ apiCallId: 'during-close' }))
     release()
@@ -802,17 +791,14 @@ describe.skipIf(POSIX_ONLY)('createSpool', () => {
     const stale = past(WRITER_STALE_MS + 1000)
     const ancient = past(8 * 24 * 3600 * 1000)
 
-    // Writer ids: live = fresh heartbeat; dead = stale or missing heartbeat.
     fs.writeFileSync(join(sd, 'dead.wd0001.jsonl'), '{"r":1}\n')
     fs.writeFileSync(join(sd, '.hb-wd0001'), '')
     fs.utimesSync(join(sd, '.hb-wd0001'), stale, stale)
     fs.writeFileSync(join(sd, 'live.wc0001.jsonl'), '{"r":2}\n')
     fs.writeFileSync(join(sd, '.hb-wc0001'), '')
-    // A live writer's OLD file (it has not appended for days) is still left alone.
     const liveOld = join(sd, 'liveold.wc0001.jsonl')
     fs.writeFileSync(liveOld, '{"r":4}\n')
     fs.utimesSync(liveOld, ancient, ancient)
-    // A dead writer's file past the spool age is pruned, not sent.
     const old = join(sd, 'old.we0001.jsonl')
     fs.writeFileSync(old, '{"r":3}\n')
     fs.utimesSync(old, ancient, ancient)
@@ -829,8 +815,6 @@ describe.skipIf(POSIX_ONLY)('createSpool', () => {
   it("a pid-shaped name never proves liveness or ownership across namespaces (legacy files: by their own age)", () => {
     const sd = join(dir, 'copilot-usage-spool')
     fs.mkdirSync(sd)
-    // Named with THIS process's pid, as a host process in another pid namespace could
-    // be: under pid ownership it would be claimed as "mine" while its writer appends.
     const recent = join(sd, `hostlive.${process.pid}.jsonl`)
     fs.writeFileSync(recent, '{"r":5}\n')
     const stale = new Date(Date.now() - WRITER_STALE_MS - 1000)
@@ -848,7 +832,7 @@ describe.skipIf(POSIX_ONLY)('createSpool', () => {
     expect(createSpool({ stateDir: join(dir, 'absent'), sessionId: 'me' }).claim()).toEqual([])
     const blocker = join(dir, 'file-not-dir')
     fs.mkdirSync(blocker)
-    fs.writeFileSync(join(blocker, 'copilot-usage-spool'), 'x') // ENOTDIR
+    fs.writeFileSync(join(blocker, 'copilot-usage-spool'), 'x')
     expect(() => createSpool({ stateDir: blocker, sessionId: 'me' }).claim()).toThrow()
   })
 
@@ -860,8 +844,6 @@ describe.skipIf(POSIX_ONLY)('createSpool', () => {
 })
 
 describe.skipIf(POSIX_ONLY)('parity checker', () => {
-  // Main calls map 1:1; the CLI folds a subagent's calls into ONE chat span, so parity
-  // is on per-session totals. The forwarder reads no cache-write key the CLI emits.
   const spans = [
     {
       type: 'span',

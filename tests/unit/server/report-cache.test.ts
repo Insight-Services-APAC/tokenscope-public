@@ -1,12 +1,4 @@
-/*
- * reporting/report-cache — the store's semantics, unit-proven (plan
- * 09-reports-performance-plan.md D5-D7, tests T4/T5/T8 at store level):
- * VITEST default OFF; env override wins; single-flight shares ONE computation
- * and rejections are never cached; TTL expiry recomputes; values are
- * mutation-isolated (JSON round-trip); headers ride exactly the enabled state;
- * identity/normalization helpers behave as the cache key requires.
- */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   withReportCache,
   memoizedScan,
@@ -18,9 +10,12 @@ import {
 } from '../../../server/reporting/report-cache'
 import type { Session } from '../../../server/utils/auth'
 
+vi.mock('../../../server/db', () => ({
+  getDb: () => ({ execute: async () => [{ v: true }] }),
+}))
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** A recording fake event — enough of H3Event for setHeader. */
 function fakeEvent() {
   const headers: Record<string, unknown> = {}
   return {
@@ -61,8 +56,6 @@ afterEach(() => {
 
 describe('TTL resolution', () => {
   it('defaults OFF under VITEST so every existing test sees uncached behaviour', () => {
-    // The exact contract the TTL guard compares against — 'true', not mere
-    // presence, so VITEST=0/false can never disable the cache in prod.
     expect(process.env.VITEST).toBe('true')
     expect(reportCacheTtlMs()).toBe(0)
   })
@@ -242,21 +235,12 @@ describe('key material helpers', () => {
     expect(normalizedQuery({ b: '2', a: '1', c: undefined })).toBe(
       normalizedQuery({ a: '1', b: '2' }),
     )
-    // month= and from/to= of the same span stay DIFFERENT keys by construction.
     expect(normalizedQuery({ month: '2026-07' })).not.toBe(
       normalizedQuery({ from: '2026-07-01', to: '2026-07-31' }),
     )
   })
 
   it('a computation that STARTED before a reset does not write after it', async () => {
-    /*
-     * Invalidation is only half-effective without this, and in the worst case
-     * useless. A Migrate commits and clears the cache; a report that began
-     * computing BEFORE the clear then stores its pre-migrate answer for the
-     * full TTL — so the admin's correction lands and the very next reader sees
-     * the old figure anyway. The reset's own timing reintroduces the bug it was
-     * added to prevent.
-     */
     process.env.TOKENSCOPE_REPORT_CACHE_TTL_MS = '60000'
     resetReportCache()
 
@@ -270,12 +254,10 @@ describe('key material helpers', () => {
       return { v: 'stale' }
     })
 
-    // The migrate commits and invalidates while that read is in flight.
     resetReportCache()
     release()
-    await expect(slow).resolves.toEqual({ v: 'stale' }) // the caller still gets its data…
+    await expect(slow).resolves.toEqual({ v: 'stale' })
 
-    // …but nothing was pinned, so the next reader recomputes.
     let recomputed = false
     const { event: e2 } = fakeEvent()
     const fresh = await withReportCache(e2, ['k-race'], async () => {

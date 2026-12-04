@@ -1,16 +1,12 @@
 <script setup lang="ts">
-/*
- * Org setup overview (every visit after setup): the top person, the last directory
- * read and its cadence, one card per region, then the decisions the server lists
- * for an Admin (docs/design/org-setup/00-spec.md, Screens 5).
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import DirectoryPeoplePicker, { type DirectoryHit } from './DirectoryPeoplePicker.vue'
 import OrgSetupMoveConfirm from './OrgSetupMoveConfirm.vue'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { fmtTimeAgo } from '../../composables/useFormat'
-import { applyShownRows, readLiveCheck } from '../../utils/placement-apply'
+import { applyShownRows, readApplySet } from '../../utils/placement-apply'
+import { looseFetch } from '../../utils/loose-fetch'
 import {
   decisionData,
   groupLink,
@@ -28,7 +24,7 @@ import type {
   OrgTreeResponse,
   ReadCadence,
 } from '#shared/org-setup/contract'
-import type { PlacementCheckRow } from '#shared/placement/placement-check'
+import type { PlacementApplyRow } from '#shared/placement/placement-check'
 import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 
 const props = defineProps<{
@@ -48,7 +44,6 @@ const emit = defineEmits<{
 
 const top = computed(() => props.tree.settings.top)
 const topName = computed(() => top.value?.name ?? top.value?.email ?? top.value?.oid ?? '')
-/** The Users page opened on the top person, where their home is changed. */
 const topHomeLink = computed(() => {
   const h = props.tree.topHome
   if (!h || h.kind === 'not-a-user') return null
@@ -63,7 +58,7 @@ async function setCadence(c: ReadCadence) {
   cadenceBusy.value = true
   cadenceError.value = null
   try {
-    await $fetch('/api/v1/admin/org-setup/settings', { method: 'PUT', body: { readCadence: c } })
+    await looseFetch('/api/v1/admin/org-setup/settings', { method: 'PUT', body: { readCadence: c } })
     await props.refreshAll()
   } catch (e: unknown) {
     cadenceError.value = apiErrorDetail(e, 'Could not change how often the directory is read.')
@@ -72,8 +67,6 @@ async function setCadence(c: ReadCadence) {
   }
 }
 
-// Coverage and leaders are the server's (current homes, the leader table): a leader
-// outside the tree still counts, and a branch still on Unplaced never reads as placed.
 const regionCards = computed(() =>
   props.tree.regions.map((r) => ({
     ...r,
@@ -81,7 +74,6 @@ const regionCards = computed(() =>
     pct: r.users ? Math.round((r.inUnit / r.users) * 100) : null,
   })),
 )
-/** Beyond this many leaders a card names the first two and folds the rest. */
 const LEADERS_SHOWN = 3
 const leadersOpen = ref<Set<string>>(new Set())
 function toggleLeaders(id: string) {
@@ -94,12 +86,10 @@ function toggleLeaders(id: string) {
 const list = computed(() => props.decisions?.decisions ?? [])
 const busyKey = ref<string | null>(null)
 const cardError = ref<Record<string, string>>({})
-/** The last action's outcome; its card may be gone after the refetch. */
 const notice = ref<string | null>(null)
 const pickerFor = ref<string | null>(null)
 const keyOf = (d: OrgSetupDecision) => `${d.kind}:${d.subjectKey}`
 
-/** The server answered and refused this item (a per-item refusal in a 200), so nothing changed. */
 class Refused extends Error {}
 
 async function act(d: OrgSetupDecision, run: () => Promise<string | null>) {
@@ -115,7 +105,6 @@ async function act(d: OrgSetupDecision, run: () => Promise<string | null>) {
     if (e instanceof Refused || isConfirmedRejection(e)) {
       cardError.value = { ...cardError.value, [key]: apiErrorDetail(e, 'That did not work. Nothing was changed.') }
     } else {
-      // It may have landed, and then this card is gone after the reload: say so where it stays visible.
       notice.value = 'We could not tell whether that went through. The decisions below have been reloaded: check them before trying again.'
       await props.refreshAll().catch(() => {})
     }
@@ -124,13 +113,14 @@ async function act(d: OrgSetupDecision, run: () => Promise<string | null>) {
   }
 }
 
-// ── Moves waiting: the button counts the live rows its groups stand for ───────
-const liveRows = ref<PlacementCheckRow[] | null>(null)
+const cardGroups = (d: OrgSetupDecision) => moveGroups(decisionData(d).groups)
+const liveRows = ref<PlacementApplyRow[] | null>(null)
 const liveError = ref<string | null>(null)
 async function readLive() {
   liveRows.value = null
   liveError.value = null
-  const { rows, error } = await readLiveCheck((rows) => rows)
+  const groups = list.value.filter((d) => d.kind === 'moves-waiting').flatMap(cardGroups)
+  const { rows, error } = await readApplySet(groups)
   if (error) liveError.value = apiErrorDetail(error, 'Could not read the placement check.')
   else liveRows.value = rows
 }
@@ -142,10 +132,7 @@ watch(
   { immediate: true },
 )
 
-const cardGroups = (d: OrgSetupDecision) => moveGroups(decisionData(d).groups)
 const liveFor = (d: OrgSetupDecision) => rowsInGroups(liveRows.value ?? [], cardGroups(d))
-// A decision's groups come from the saved state, so every unit has an id and
-// groupLink() is never null here; the fallback is the unfiltered page, as for several groups.
 const reviewLink = (d: OrgSetupDecision) => {
   const g = cardGroups(d)
   return (g.length === 1 ? groupLink(g[0]!) : null) ?? placementCheckLink({})
@@ -176,14 +163,12 @@ function teamName(d: OrgSetupDecision) {
   return data.department ?? `${data.name ?? 'Their'}'s team`
 }
 
-/** The unit the new one would sit inside, as the server named it. */
 function parentText(d: OrgSetupDecision) {
   const data = decisionData(d)
   if (data.parentUnitName) return data.parentUnitName
   return props.tree.regions.find((r) => r.id === data.regionId)?.name ?? 'its region'
 }
 
-// "Create a Business Unit" opens a form with the name first; only Create posts.
 const createFor = ref<string | null>(null)
 const createName = ref('')
 function openCreate(d: OrgSetupDecision) {
@@ -197,7 +182,7 @@ function createTeam(d: OrgSetupDecision) {
   if (!name) return
   return act(d, async () => {
     const data = decisionData(d)
-    const res = await $fetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', {
+    const res = await looseFetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', {
       method: 'POST',
       body: { items: [{ ownerOid: data.oid, name, regionId: data.regionId, parentUnitId: data.parentUnitId }] },
     })
@@ -210,14 +195,13 @@ function createTeam(d: OrgSetupDecision) {
 
 function dismiss(d: OrgSetupDecision) {
   return act(d, async () => {
-    await $fetch('/api/v1/admin/org-setup/dismissals', { method: 'POST', body: { kind: d.kind, subjectKey: d.subjectKey } })
+    await looseFetch('/api/v1/admin/org-setup/dismissals', { method: 'POST', body: { kind: d.kind, subjectKey: d.subjectKey } })
     return null
   })
 }
 
 const reason = (e: unknown) => apiErrorDetail(e, 'the request failed').replace(/\.$/, '')
 
-/** Assigns the replacement, then removes the person who left; a failed removal is said, not hidden. */
 function pickReplacement(d: OrgSetupDecision, hit: DirectoryHit) {
   return act(d, async () => {
     const data = decisionData(d)
@@ -275,17 +259,13 @@ function pickReplacement(d: OrgSetupDecision, hit: DirectoryHit) {
               class="ml-1 min-h-[44px] inline-flex items-center font-semibold text-brand-harmony hover:underline"
               data-testid="org-setup-overview-top-home-link"
             >
-              Change it on the Users page
+              Change it on the Teammates page
             </NuxtLink>
           </template>
         </p>
-        <p data-testid="org-setup-overview-read">
-          <template v-if="!read.startedAt">The directory has not been read yet.</template>
-          <template v-else-if="read.complete">Directory read {{ fmtTimeAgo(read.startedAt) }}.</template>
-          <template v-else>Directory read started {{ fmtTimeAgo(read.startedAt) }}, {{ plural(read.remaining, 'person', 'people') }} left to read.</template>
-          <template v-if="read.failed > 0">
-            {{ ' ' }}<span data-testid="org-setup-overview-not-read">{{ plural(read.failed, 'person', 'people') }} not read.</span>
-          </template>
+        <p v-if="!read.startedAt || !read.complete" data-testid="org-setup-overview-read">
+          <template v-if="!read.startedAt">No placement check has run yet.</template>
+          <template v-else>Placement check started {{ fmtTimeAgo(read.startedAt, read.now) }}, {{ plural(read.remaining, 'person', 'people') }} left to check.</template>
           <UiButton
             v-if="read.remaining > 0"
             size="sm"

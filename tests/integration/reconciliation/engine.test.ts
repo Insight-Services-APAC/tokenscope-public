@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * Reconciliation engine — DB path against testcontainers Postgres.
- *
- * Exercises what the pure classifyDelta unit tests can't: that PG actually
- * INFERS the partial unique index from the ON CONFLICT arbiter (idempotent
- * re-pull), the NaN guard, and that v_effective_spend / v_finance_reportable_spend
- * count only applied rows and gate indicative spend.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -39,8 +31,6 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await t.client`DELETE FROM reconciliation_record`
-  // Clear OTel operand rows so a prior test's credit_qty/cost can't leak into the
-  // next test's delta (the credit-lane test seeds its own rows inside its body).
   await t.client`DELETE FROM attribution_record`
 })
 
@@ -67,6 +57,26 @@ async function count(): Promise<number> {
 }
 
 describe('runReconcileEngine (DB path)', () => {
+  it('an unchanged line is not rewritten; a changed payload or amount is', async () => {
+    const version = async () => {
+      const [r] = await t.client<{ v: string }[]>`
+        SELECT ctid::text || ':' || xmin::text || ':' || computed_at::text AS v FROM reconciliation_record`
+      return r!.v
+    }
+    await runReconcileEngine(t.db, [line()], { now: NOW })
+    const first = await version()
+    await runReconcileEngine(t.db, [line()], { now: NOW })
+    expect(await version()).toBe(first)
+
+    await runReconcileEngine(t.db, [line({ raw: { test: true, models: ['a'] } })], { now: NOW })
+    const second = await version()
+    expect(second).not.toBe(first)
+
+    await runReconcileEngine(t.db, [line({ raw: { test: true, models: ['a'] }, amountUsd: '6.00' })], { now: NOW })
+    expect(await version()).not.toBe(second)
+    expect(await count()).toBe(1)
+  })
+
   it('writes one proposed row and re-pull is idempotent (ON CONFLICT infers the partial index)', async () => {
     const r1 = await runReconcileEngine(t.db, [line()], { now: NOW })
     expect(r1.recordsWritten).toBe(1)
@@ -76,10 +86,9 @@ describe('runReconcileEngine (DB path)', () => {
     const [row] = await t.client<{ status: string; disposition: string; delta_usd: string }[]>`
       SELECT status, disposition, delta_usd::text AS delta_usd FROM reconciliation_record`
     expect(row!.status).toBe('proposed')
-    expect(row!.disposition).toBe('no_install') // teammate has no OTel history
+    expect(row!.disposition).toBe('no_install')
     expect(Number(row!.delta_usd)).toBeCloseTo(5, 6)
 
-    // Re-pull the same window: refreshes the open row, does NOT duplicate.
     const r2 = await runReconcileEngine(t.db, [line({ amountUsd: '7.50' })], { now: NOW })
     expect(r2.recordsWritten).toBe(1)
     expect(await count()).toBe(1)
@@ -96,10 +105,10 @@ describe('runReconcileEngine (DB path)', () => {
   })
 
   it('v_effective_spend counts only applied rows; v_finance_reportable_spend gates indicative', async () => {
-    await runReconcileEngine(t.db, [line()], { now: NOW }) // estimated, proposed
+    await runReconcileEngine(t.db, [line()], { now: NOW })
     const proposedInView = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM v_effective_spend WHERE source = 'reconciliation'`
-    expect(Number(proposedInView[0]!.c)).toBe(0) // proposed is excluded
+    expect(Number(proposedInView[0]!.c)).toBe(0)
 
     await t.client`UPDATE reconciliation_record SET status = 'applied', applied_at = now()`
     const appliedInEffective = await t.client<{ c: string; sc: string }[]>`
@@ -108,7 +117,7 @@ describe('runReconcileEngine (DB path)', () => {
     expect(appliedInEffective[0]!.sc).toBe('estimated')
     const inFinance = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM v_finance_reportable_spend WHERE source = 'reconciliation'`
-    expect(Number(inFinance[0]!.c)).toBe(1) // estimated is finance-reportable
+    expect(Number(inFinance[0]!.c)).toBe(1)
   })
 
   it('holds indicative spend OUT of v_finance_reportable_spend', async () => {
@@ -120,8 +129,8 @@ describe('runReconcileEngine (DB path)', () => {
       SELECT COUNT(*)::text AS c FROM v_effective_spend WHERE source = 'reconciliation'`
     const finance = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM v_finance_reportable_spend WHERE source = 'reconciliation'`
-    expect(Number(effective[0]!.c)).toBe(1) // visible in effective spend
-    expect(Number(finance[0]!.c)).toBe(0) // but NOT in the cross-charge gate
+    expect(Number(effective[0]!.c)).toBe(1)
+    expect(Number(finance[0]!.c)).toBe(0)
   })
 
   it('reconciles the ai-credits branch and stores the native unit', async () => {
@@ -162,12 +171,7 @@ describe('runReconcileEngine (DB path)', () => {
   })
 
   it('credit lane reconciles against telemetry-only OTel rows (engine credit operand)', async () => {
-    // Copilot rows are telemetry-only by design in v1, and credit_qty lives ONLY on
-    // them. Seed one (9 credits); bill 12. The engine MUST subtract the 9 OTel
-    // credits (delta = 3 * rate = 0.03), not treat the OTel operand as 0 (which the
-    // cost_basis<>'telemetry-only' filter did before — making the lane inert/untagged
-    // at the full 0.12). Found by Stream B.
-    const ts = '2026-06-08T12:00:00.000Z' // matches the line() default periodDate
+    const ts = '2026-06-08T12:00:00.000Z'
     const [d] = await t.client<{ rid: string; oid: string }[]>`
       SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
     await t.client`
@@ -204,19 +208,60 @@ describe('runReconcileEngine (DB path)', () => {
       SELECT disposition, delta_usd::text AS delta FROM reconciliation_record
       WHERE scope = 'teammate' AND category = 'copilot_interactive'`
     expect(row!.disposition).toBe('untagged')
-    expect(Number(row!.delta)).toBeCloseTo(0.03, 6) // 12 billed - 9 OTel credits = 3 * 0.01
+    expect(Number(row!.delta)).toBeCloseTo(0.03, 6)
   })
 
-  // ── within-epsilon match: counted, writes NO reconciliation_record ───────────
-  // BILL-ANCHORED (mig 0059): a rounding-noise match is just a no-op for the
-  // ledger — there is no coverage table any more (finance = the bill directly).
+  it('the credit operand counts exactly the UTC day: its first and last instant in, one instant either side out', async () => {
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO project (id, code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+      VALUES (gen_random_uuid(), 'CP-2', 'h-cp-2', 'CP2', 'billable', ${d!.rid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code,
+         tool, session_token_hash, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-4222-8222-222222222222', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-2', 'CP-2',
+              'copilot-cli', 'h-cp2', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    const rows: Array<[string, number]> = [
+      ['2026-06-07T23:59:59.999999Z', 16],
+      ['2026-06-08T00:00:00.000Z', 1],
+      ['2026-06-08T23:59:59.999999Z', 2],
+      ['2026-06-09T00:00:00.000Z', 32],
+    ]
+    for (const [ts, credits] of rows) {
+      await t.client`
+        INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+           credit_qty, fidelity_tier, cost_basis, ts_event)
+        VALUES ('c0902222-2222-4222-8222-222222222222', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+                ${credits}, 'tier-3', 'telemetry-only', ${ts})`
+    }
+
+    await runReconcileEngine(
+      t.db,
+      [
+        line({
+          provider: 'github',
+          category: 'copilot_interactive',
+          unit: { quantity: 12, unitType: 'ai-credits' },
+          rateUsdPerUnit: '0.01',
+          amountUsd: '0.12',
+        }),
+      ],
+      { now: NOW },
+    )
+    const [row] = await t.client<{ delta: string }[]>`
+      SELECT delta_usd::text AS delta FROM reconciliation_record
+      WHERE scope = 'teammate' AND category = 'copilot_interactive'`
+    expect(Number(row!.delta)).toBeCloseTo((12 - (1 + 2)) * 0.01, 6)
+  })
+
   it('a within-epsilon match is counted and writes no reconciliation_record', async () => {
-    // Teammate has no OTel history -> otelUsd = 0; bill 0.005 <= epsilon (0.01) ->
-    // 'matched'. matched writes NO reconciliation_record.
     const r = await runReconcileEngine(t.db, [line({ amountUsd: '0.005' })], { now: NOW })
     expect(r.matched).toBe(1)
     expect(r.recordsWritten).toBe(0)
-    expect(await count()).toBe(0) // no reconciliation_record for a rounding-noise match
+    expect(await count()).toBe(0)
   })
 })
 
@@ -238,14 +283,14 @@ describe('runReconcileEngine: the stamped cost-owning unit is the Business Unit 
 
     await runReconcileEngine(t.db, [
       line({ subject: { kind: 'teammate', teammateId: inTeam!.id } }),
-      line({ subject: { kind: 'teammate', teammateId } }), // 're-bu' is not cost-owning
+      line({ subject: { kind: 'teammate', teammateId } }),
     ], { now: NOW })
 
     const rows = await t.client<{ teammate_id: string; org_unit_id: string; cou: string | null }[]>`
       SELECT teammate_id::text AS teammate_id, org_unit_id::text AS org_unit_id, cost_owning_unit_id::text AS cou
       FROM reconciliation_record`
     const team450 = rows.find((r) => r.teammate_id === inTeam!.id)!
-    expect(team450.org_unit_id).toBe(team!.id) // the recorded placement stays the team node
+    expect(team450.org_unit_id).toBe(team!.id)
     expect(team450.cou).toBe(bu!.id)
     expect(rows.find((r) => r.teammate_id === teammateId)!.cou).toBeNull()
   })
@@ -269,7 +314,6 @@ describe('migration 0169: existing rows gain their Business Unit (#450)', () => 
     const [noBu] = await t.client<{ id: string }[]>`SELECT org_unit_id::text AS id FROM teammate WHERE id = ${teammateId}::uuid`
     await t.client`DELETE FROM usage_rollup_refresh`
 
-    // The pre-fix shape: a teammate row stamped with its raw org unit.
     const seed = (provider: string, tm: string | null, ou: string | null, cou: string | null, scope: string) => t.client`
       INSERT INTO reconciliation_record (provider, enterprise_ref, period_date, category, scope, teammate_id, region_id,
         org_unit_id, cost_owning_unit_id, actual_usd, otel_attributed_usd, delta_usd, spend_class, disposition, status)
@@ -277,7 +321,7 @@ describe('migration 0169: existing rows gain their Business Unit (#450)', () => 
         ${ou}::uuid, ${cou}::uuid, 1, 0, 1, 'billed', 'no_install', 'applied')`
     await seed('github', inTeam!.id, team!.id, team!.id, 'teammate')
     await seed('anthropic', teammateId, noBu!.id, noBu!.id, 'teammate')
-    await seed('github', null, null, team!.id, 'org') // the provider_org's own unit: must not move
+    await seed('github', null, null, team!.id, 'org')
 
     await t.client.unsafe(readFileSync(
       join(process.cwd(), 'drizzle', 'migrations', '0169_reconciliation_record_business_unit.sql'), 'utf8'))
@@ -285,9 +329,9 @@ describe('migration 0169: existing rows gain their Business Unit (#450)', () => 
     const rows = await t.client<{ scope: string; teammate_id: string | null; cou: string | null }[]>`
       SELECT scope, teammate_id::text AS teammate_id, cost_owning_unit_id::text AS cou FROM reconciliation_record`
     expect(rows.find((r) => r.teammate_id === inTeam!.id)!.cou).toBe(bu!.id)
-    expect(rows.find((r) => r.teammate_id === teammateId)!.cou).toBeNull() // 're-bu' has no Business Unit
+    expect(rows.find((r) => r.teammate_id === teammateId)!.cou).toBeNull()
     expect(rows.find((r) => r.scope === 'org')!.cou).toBe(team!.id)
     const queued = await t.client<{ teammate_id: string }[]>`SELECT teammate_id::text AS teammate_id FROM usage_rollup_refresh`
-    expect(queued.map((q) => q.teammate_id)).toEqual([inTeam!.id]) // the Anthropic-only teammate is not queued
+    expect(queued.map((q) => q.teammate_id)).toEqual([inTeam!.id])
   })
 })

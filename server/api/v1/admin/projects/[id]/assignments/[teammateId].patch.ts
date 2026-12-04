@@ -1,13 +1,4 @@
-/*
- * PATCH /api/v1/admin/projects/{id}/assignments/{teammateId} — change a
- * member's assignment role (member ↔ manager) on their OPEN assignment.
- *
- * Gate (spec A1): today's gate — manager / admin / platform-admin bound to the
- * project — OR a current PM of this project, who may make another member PM
- * (spec §4). Last-PM rule (A5): a caller who is not an admin of the project's
- * region cannot demote the last open-ended PM.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -27,6 +18,7 @@ import {
   lastManagerConflict,
   lockProjectRowAt,
 } from '../../../../../../projects/last-manager'
+import { clientAddress } from '../../../../../../utils/client-address'
 
 const Body = z.object({
   role: z.enum(['manager', 'member']),
@@ -39,7 +31,7 @@ export default defineEventHandler(async (event) => {
   const id = requireUuidParam(event, 'id', 'project id')
   const teammateId = requireUuidParam(event, 'teammateId', 'teammate id')
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -47,10 +39,6 @@ export default defineEventHandler(async (event) => {
     if (!proj) {
       throw createError({ statusCode: 404, statusMessage: 'Project not found' })
     }
-    // Lock before the gate. Everything after it, the caller's own PM standing,
-    // the target's assignment and the manager count, is judged at the post-lock
-    // instant, so a removal through the remove route that this request waited on
-    // is seen (a just-removed member is not re-roled on their closed range).
     const lockedAt = await lockProjectRowAt(tx, id, at)
     const via = await assertProjectScopeOrManager(event, tx, proj, lockedAt)
 
@@ -71,10 +59,6 @@ export default defineEventHandler(async (event) => {
     if (!row) {
       throw createError({ statusCode: 404, statusMessage: 'No open assignment for this teammate' })
     }
-    // Judged on the state AFTER the write, whatever it was before: demoting a
-    // manager must leave a current, open-ended one. A last PM whose own
-    // assignment is finite (so the project had no open-ended PM to begin with)
-    // is held to the same rule.
     if (
       row.prior_role === 'manager' &&
       body.role !== 'manager' &&

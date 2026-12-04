@@ -1,20 +1,8 @@
 // @vitest-environment node
-/*
- * check-copilot-plugin-sync's host-consistency rules after #415.
- *
- * The Claude plugin's .mcp.json no longer carries a host: it is the
- * `${user_config.server_url}` template, and the host is the option's `default`
- * (plugin.json) mirrored by api-base.mjs's DEFAULT_API_BASE. The public build
- * empties both defaults. The check must still catch a partial host update in
- * either build.
- */
 import { describe, it, expect } from 'vitest'
 
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-// @ts-ignore — mjs import resolved by Vitest
 const { checkApiHosts, readHostSources, CLAUDE_MCP_URL_TEMPLATE } =
   await import('../../../scripts/check-copilot-plugin-sync.mjs')
-/* eslint-enable @typescript-eslint/ban-ts-comment */
 
 const DEV = 'https://ts-internal.example.org'
 const internal = {
@@ -68,8 +56,6 @@ describe('checkApiHosts', () => {
   })
 
   it('fails when the connect dialog names a Claude default the plugin does not ship', () => {
-    // The public build empties the plugin's default; a dialog still naming the
-    // Copilot placeholder would tell users the plugin has a server it lacks.
     const r = checkApiHosts({ ...publicBuild, serverClaudeDefault: PUB })
     expect(r.ok).toBe(false)
     expect(r.errors.join('\n')).toMatch(/CLAUDE_PLUGIN_DEFAULT_ORIGIN/)

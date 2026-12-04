@@ -1,30 +1,11 @@
 <script setup lang="ts">
-/*
- * Admin → Activity tags. Manage the region-scoped activity-tag vocabulary
- * (the activity_type table). Lists the GLOBAL standard set (read-only for a
- * region admin) plus this region's own additions — add, rename, reorder
- * (sort_order) and deactivate/reactivate (soft delete).
- *
- * Deactivation is the removal primitive: getActivityTypes filters
- * is_active = TRUE, so deactivating hides a tag from the developer's picker.
- * There is intentionally no hard delete (a free-form historical label has no
- * FK and could still be aggregating past tagged spend — soft-delete is safe).
- *
- * Region scope mirrors Admin → Instances / Projects: org-wide roles
- * (platform-admin) gets a region-view picker (defaults to their
- * own region) and may edit the global set; region admins are pinned to their
- * region and see the global rows read-only. The server re-checks scope on every
- * write (requireRole + requireActivityScope), so the UI guards are convenience.
- *
- * RBAC: client-side guard via useSession() — server still 401/403s a non-admin's
- * API calls; the page just hides itself.
- */
 
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch } from 'vue'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
+import { activityTagLabel, regionName } from '#shared/admin/names'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface TagRow extends Record<string, unknown> {
@@ -34,6 +15,7 @@ interface TagRow extends Record<string, unknown> {
   is_standard: boolean
   sort_order: number
   is_active: boolean
+  part: 'build' | 'support' | null
   scope: 'global' | 'region'
 }
 
@@ -48,11 +30,18 @@ const isOrgWide = computed(() => {
   return r === 'platform-admin'
 })
 const regionId = computed(() => session.value?.regionId ?? '')
+const { data: capabilities } = useLazyFetch<{ features?: string[] } | null>('/api/v1/me/capabilities', {
+  key: 'me-capabilities',
+  server: false,
+  default: () => null,
+})
+const showPart = computed(() => capabilities.value?.features?.includes('agent-cost') === true)
+const PART_OPTIONS = [
+  { value: '', label: 'Not given' },
+  { value: 'build', label: 'Building and changing' },
+  { value: 'support', label: 'Supporting and running' },
+] as const
 
-// Both reads are declared lazily and never awaited: navigation is never gated
-// on data (docs/design/admin-nav-responsiveness.md D1/D2). The auxiliary read
-// keeps its `error`: a region picker that collapses failure into `[]` is the
-// false empty D2 forbids.
 const {
   data: regionsData,
   error: regionsError,
@@ -71,7 +60,6 @@ const listUrl = computed(() =>
   scopeRegion.value ? `/api/v1/admin/activity-types?region_id=${scopeRegion.value}` : '',
 )
 
-// Explicit key because the getter can be '' (D1); the watch carries the refetch.
 const { data, error, refresh } = useLazyFetch<{ region_id: string; activity_types: TagRow[] } | null>(
   () => listUrl.value,
   {
@@ -84,15 +72,17 @@ const { data, error, refresh } = useLazyFetch<{ region_id: string; activity_type
 )
 const skeleton = computed(() => !error.value && data.value == null)
 
-// A region admin may only edit region-scoped rows; org-wide roles may edit any
-// row (including the global set). Mirrors the server's requireActivityScope.
 function canEdit(row: TagRow): boolean {
   return isOrgWide.value || row.scope === 'region'
 }
 
 const { toast, flashToast, dismissToast } = useResultToast()
 
-// ── add a region tag ────────────────────────────────────────────────────────
+const scopeRegionName = computed(() => {
+  const r = regionsData.value?.regions.find((x) => x.id === scopeRegion.value)
+  return r ? regionName(r) : 'this region'
+})
+
 const newLabel = ref('')
 const newSort = ref<number | null>(null)
 const adding = ref(false)
@@ -111,7 +101,7 @@ async function addTag() {
     })
     newLabel.value = ''
     newSort.value = null
-    flashToast('ok', `Added activity tag '${label}'.`)
+    flashToast('ok', `Added activity tag '${activityTagLabel(label)}' to ${scopeRegionName.value} as a non-standard tag.`)
     await refresh()
   } catch (err) {
     flashToast('err', apiErrorDetail(err, 'Add refused.'))
@@ -121,7 +111,6 @@ async function addTag() {
   }
 }
 
-// ── inline rename ───────────────────────────────────────────────────────────
 const editingId = ref<string | null>(null)
 const editLabel = ref('')
 function startEdit(row: TagRow) {
@@ -159,7 +148,6 @@ async function saveEdit(row: TagRow) {
   }
 }
 
-// ── toggle active (soft delete / restore) ───────────────────────────────────
 async function toggleActive(row: TagRow) {
   const next = !row.is_active
   markBusy(row.id, true)
@@ -175,7 +163,23 @@ async function toggleActive(row: TagRow) {
   }
 }
 
-// ── reorder via sort_order ──────────────────────────────────────────────────
+async function setPart(row: TagRow, value: string) {
+  const part = value === '' ? null : value
+  if (part === row.part) return
+  markBusy(row.id, true)
+  try {
+    await $fetch(`/api/v1/admin/activity-types/${row.id}`, { method: 'PATCH', body: { part } })
+    flashToast('ok', `Saved the part of an agent's life for '${row.label}'.`)
+    await refresh()
+  } catch (err) {
+    flashToast('err', apiErrorDetail(err, 'Save refused.'))
+    consola.warn('activity-tag part failed', err)
+    await refresh()
+  } finally {
+    markBusy(row.id, false)
+  }
+}
+
 async function setSort(row: TagRow, value: string) {
   const sort = Number(value)
   if (!Number.isInteger(sort) || sort < 0 || sort === row.sort_order) return
@@ -192,14 +196,78 @@ async function setSort(row: TagRow, value: string) {
   }
 }
 
-const columns = [
+const GUIDANCE_MAX = 4000
+const guidanceUrl = computed(() =>
+  scopeRegion.value ? `/api/v1/admin/activity-types/guidance?region_id=${scopeRegion.value}` : '',
+)
+const { data: guidanceData, error: guidanceError, refresh: refreshGuidance } = useLazyFetch<{ region_id: string; body: string } | null>(
+  () => guidanceUrl.value,
+  {
+    key: 'admin-tagging-guidance',
+    server: false,
+    default: () => null,
+    immediate: !!regionId.value,
+    watch: [guidanceUrl],
+  },
+)
+const guidanceText = ref('')
+const guidanceSaved = ref('')
+const guidanceStatus = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
+const guidanceMessage = ref('')
+// why(invariant): the text on screen belongs to one region, the one the server returned it for; a save is bound to that region, and switching region discards the text and any save still in flight.
+const guidanceRegion = ref('')
+watch(scopeRegion, () => {
+  guidanceRegion.value = ''
+  guidanceText.value = ''
+  guidanceSaved.value = ''
+  guidanceStatus.value = 'idle'
+  guidanceMessage.value = ''
+})
+watch(guidanceData, (d) => {
+  if (!d || d.region_id !== scopeRegion.value) return
+  guidanceRegion.value = d.region_id
+  guidanceText.value = d.body ?? ''
+  guidanceSaved.value = d.body ?? ''
+  guidanceStatus.value = 'idle'
+  guidanceMessage.value = ''
+}, { immediate: true })
+const guidanceReady = computed(() => guidanceRegion.value !== '' && guidanceRegion.value === scopeRegion.value)
+const guidanceDirty = computed(() => guidanceText.value !== guidanceSaved.value)
+const guidanceOver = computed(() => guidanceText.value.length > GUIDANCE_MAX)
+async function saveGuidance() {
+  const target = guidanceRegion.value
+  if (!guidanceReady.value || guidanceOver.value || guidanceStatus.value === 'saving') return
+  guidanceStatus.value = 'saving'
+  guidanceMessage.value = ''
+  try {
+    const out = await $fetch<{ body: string }>('/api/v1/admin/activity-types/guidance', {
+      method: 'PUT',
+      body: { region_id: target, body: guidanceText.value },
+    })
+    if (guidanceRegion.value !== target) return
+    guidanceText.value = out.body
+    guidanceSaved.value = out.body
+    guidanceStatus.value = 'saved'
+    guidanceMessage.value = out.body === '' ? 'Tagging guidance cleared.' : 'Tagging guidance saved.'
+  } catch (err) {
+    if (guidanceRegion.value !== target) return
+    guidanceStatus.value = 'error'
+    guidanceMessage.value = apiErrorDetail(err, 'Save refused.')
+    consola.warn('tagging guidance save failed', err)
+  }
+}
+
+const showSort = computed(() => (data.value?.activity_types ?? []).some((t) => Number(t.sort_order) > 0))
+const showStandard = computed(() => (data.value?.activity_types ?? []).some((t) => t.is_standard))
+const columns = computed(() => [
   { key: 'label', label: 'Label' },
   { key: 'scope', label: 'Scope' },
-  { key: 'is_standard', label: 'Standard' },
+  ...(showStandard.value ? [{ key: 'is_standard', label: 'Standard' }] : []),
   { key: 'is_active', label: 'Active' },
-  { key: 'sort_order', label: 'Sort' },
+  ...(showSort.value ? [{ key: 'sort_order', label: 'Sort' }] : []),
+  ...(showPart.value ? [{ key: 'part', label: "Part of an agent's life" }] : []),
   { key: 'actions', label: 'Actions' },
-]
+])
 
 function asRow(row: Record<string, unknown>): TagRow {
   return row as unknown as TagRow
@@ -209,7 +277,7 @@ function asRow(row: Record<string, unknown>): TagRow {
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-activity-tags" data-admin-page="/admin/activity-tags">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="Organisation"
       title="Activity tags"
       sub="The activity vocabulary the picker suggests. Add your region's own tags, rename, reorder, or deactivate to hide one."
     >
@@ -222,7 +290,7 @@ function asRow(row: Record<string, unknown>): TagRow {
             data-testid="admin-activity-tags-region-view"
             :title="regionsError ? 'The region list could not be loaded.' : 'Browse activity tags in another region'"
           >
-            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ r.display_name }}</option>
+            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ regionName(r) }}</option>
           </select>
           <UiAuxFetchError
             :error="regionsError"
@@ -236,7 +304,10 @@ function asRow(row: Record<string, unknown>): TagRow {
 
     <AdminResultToast :toast="toast" testid="admin-activity-tags-toast" @dismiss="dismissToast" />
 
-    <!-- Add a region tag -->
+    <p v-if="showPart" class="text-sm text-carbon-2 mb-4" data-testid="activity-tag-part-hint">
+      An agent's project shows its cost in parts. Say which part each kind of work belongs to; a kind with no part shows as "kind of work not given".
+    </p>
+
     <UiCard class="mb-5">
       <form class="flex flex-wrap items-end gap-3" data-testid="activity-tag-add-form" @submit.prevent="addTag">
         <div>
@@ -270,9 +341,52 @@ function asRow(row: Record<string, unknown>): TagRow {
         >
           {{ adding ? 'Adding…' : '+ Add region tag' }}
         </UiButton>
-        <span class="text-[11px] text-carbon-3">
-          Added to {{ regionsData?.regions.find((r) => r.id === scopeRegion)?.display_name ?? 'this region' }} as a non-standard tag.
-        </span>
+      </form>
+    </UiCard>
+
+    <UiCard class="mb-5" data-testid="tagging-guidance">
+      <form @submit.prevent="saveGuidance">
+        <label for="tagging-guidance-text" class="block text-sm font-bold text-carbon mb-1">Tagging guidance</label>
+        <p id="tagging-guidance-hint" class="text-sm text-carbon-2 mb-2">
+          Shown to people in their AI tool next to the activity types of {{ scopeRegionName }}. Plain text, no formatting.
+        </p>
+        <UiFetchErrorBanner v-if="guidanceError" :error="guidanceError" label="tagging guidance" @retry="refreshGuidance" />
+        <textarea
+          id="tagging-guidance-text"
+          v-model="guidanceText"
+          rows="6"
+          aria-describedby="tagging-guidance-hint tagging-guidance-count"
+          :aria-invalid="guidanceOver ? 'true' : 'false'"
+          :disabled="guidanceStatus === 'saving' || !guidanceReady"
+          class="w-full px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
+          data-testid="tagging-guidance-text"
+          @input="guidanceStatus = 'idle'"
+        />
+        <div class="flex flex-wrap items-center gap-3 mt-2">
+          <UiButton
+            kind="primary"
+            size="sm"
+            type="submit"
+            :disabled="guidanceStatus === 'saving' || !guidanceReady || !guidanceDirty || guidanceOver"
+            data-testid="tagging-guidance-save"
+          >
+            {{ guidanceStatus === 'saving' ? 'Saving…' : 'Save guidance' }}
+          </UiButton>
+          <span
+            id="tagging-guidance-count"
+            class="text-xs"
+            :class="guidanceOver ? 'text-red-700 font-bold' : 'text-carbon-3'"
+            data-testid="tagging-guidance-count"
+          >
+            {{ guidanceText.length }} / {{ GUIDANCE_MAX }} characters
+          </span>
+          <span
+            role="status"
+            class="text-sm"
+            :class="guidanceStatus === 'error' ? 'text-red-700' : 'text-carbon-2'"
+            data-testid="tagging-guidance-status"
+          >{{ guidanceMessage }}</span>
+        </div>
       </form>
     </UiCard>
 
@@ -315,19 +429,19 @@ function asRow(row: Record<string, unknown>): TagRow {
                 Cancel
               </UiButton>
             </div>
-            <span v-else class="text-carbon font-medium">{{ asRow(row).label }}</span>
+            <span v-else class="text-carbon font-medium">{{ activityTagLabel(asRow(row).label) }}</span>
           </td>
           <td class="px-5 py-3 text-sm">
             <UiBadge :kind="asRow(row).scope === 'global' ? 'vision' : 'harmony'">
               {{ asRow(row).scope === 'global' ? 'Global' : 'Region' }}
             </UiBadge>
           </td>
-          <td class="px-5 py-3 text-sm text-carbon-2">{{ asRow(row).is_standard ? 'Yes' : '—' }}</td>
+          <td v-if="showStandard" class="px-5 py-3 text-sm text-carbon-2">{{ asRow(row).is_standard ? 'Yes' : 'No' }}</td>
           <td class="px-5 py-3 text-sm">
             <UiBadge v-if="asRow(row).is_active" kind="rag-green">Active</UiBadge>
             <UiBadge v-else kind="neutral">Inactive</UiBadge>
           </td>
-          <td class="px-5 py-3 text-sm">
+          <td v-if="showSort" class="px-5 py-3 text-sm">
             <input
               v-if="canEdit(asRow(row))"
               type="number"
@@ -339,6 +453,22 @@ function asRow(row: Record<string, unknown>): TagRow {
               @change="setSort(asRow(row), ($event.target as HTMLInputElement).value)"
             >
             <span v-else class="text-carbon-3 font-mono">{{ asRow(row).sort_order }}</span>
+          </td>
+          <td v-if="showPart" class="px-5 py-3 text-sm">
+            <select
+              v-if="canEdit(asRow(row))"
+              :value="asRow(row).part ?? ''"
+              :disabled="mutating.has(asRow(row).id)"
+              :aria-label="`Part of an agent's life for ${asRow(row).label}`"
+              class="px-2 py-1 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
+              :data-testid="`activity-tag-part-${asRow(row).id}`"
+              @change="setPart(asRow(row), ($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="o in PART_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <span v-else class="text-carbon-2">
+              {{ PART_OPTIONS.find((o) => o.value === (asRow(row).part ?? ''))?.label }}
+            </span>
           </td>
           <td class="px-5 py-3 text-sm whitespace-nowrap">
             <div v-if="canEdit(asRow(row))" class="flex items-center justify-end gap-2">

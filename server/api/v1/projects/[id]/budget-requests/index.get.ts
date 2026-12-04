@@ -1,11 +1,3 @@
-/*
- * GET /api/v1/projects/{id}/budget-requests — budget requests on a project
- * (spec §5, A10).
- *
- * Any signed-in teammate gets their OWN requests on the project. The project's
- * current PMs and admins in scope (platform-admin, the project region's admin)
- * also get every pending request: this list, not the inbox, is the work queue.
- */
 import { defineEventHandler, createError } from 'h3'
 import { requireAuth } from '../../../../../auth/rbac'
 import { isProjectAdmin, loadProjectTarget } from '../../../../../auth/project-authority'

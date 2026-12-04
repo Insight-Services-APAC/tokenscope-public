@@ -1,52 +1,14 @@
-/*
- * Governance-settings resolver — the configurable thresholds ("dials") for
- * the live detection mechanisms, held in `governance_setting` (mig 0049):
- * the velocity spike flag and the reconciliation gap/epsilon/lag dials.
- *
- * Precedence: a region row overrides the platform row (most-specific-wins),
- * mirroring project_lifecycle_policy (server/db/project-lifecycle-policy.ts).
- * UNLIKE that resolver there is NO hard-coded fallback: the migration seeds
- * one platform row per key, so an absent key means a broken deploy — fail
- * loud rather than silently invent a threshold.
- *
- * Three entry points:
- *  - resolveGovernanceSetting(db, key, regionId?)   — one dial, one query.
- *  - resolveGovernanceSettings(db, keys, regionId?) — batched, one query.
- *  - loadGovernanceSettingResolver(db, key)         — snapshot platform + ALL
- *    region overrides for one key, return a pure (regionId) => number fn, for
- *    region-spanning workers (velocity-watch resolves per teammate's region)
- *    — zero per-row queries, like loadLifecyclePolicyResolver.
- *
- * Workers run outside request scope — these accept a plain db handle
- * (PostgresJsDatabase), like server/auth/org-roles.ts.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import { GOVERNANCE_SETTING_META } from '../../shared/governance/settings-meta'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
-// Canonical key names — the allowlist the admin PUT validates against.
 export const GOV_VELOCITY_SPIKE_THRESHOLD = 'velocity.spike_threshold'
 export const GOV_RECONCILIATION_GAP_THRESHOLD = 'reconciliation.gap_threshold'
 export const GOV_RECONCILIATION_EPSILON_USD = 'reconciliation.epsilon_usd'
 export const GOV_RECONCILIATION_LAG_BUFFER_HOURS = 'reconciliation.lag_buffer_hours'
-/**
- * C9 — how many occupants of a region's `default` unit may NOT be direct reports
- * of its owner before the region page warns.
- *
- * A count, not a ratio, and deliberately a DIAL: the default unit's expected
- * population is "the owner's own direct reports", so the tolerance is a span of
- * control, and span of control differs by organisation. Anything hard-coded here
- * would be one tenant's shape shipped as a product constant. mig 0112 seeds the
- * platform baseline; a region admin overrides it for their own region through the
- * same PUT as every other dial.
- */
 export const GOV_DEFAULT_UNIT_WARN_THRESHOLD = 'placement.default_unit_warn_threshold'
-/**
- * A4 (docs/design/project-requests/00-spec.md): 1 = a PMO-list holder may create
- * projects only in the region they are currently placed in; 0 = any region.
- * A switch, and platform-scoped only (the two sets below).
- */
 export const GOV_PROJECTS_PM_OWN_REGION_ONLY = 'projects.pm_own_region_only'
 
 export type GovernanceSettingKey =
@@ -57,31 +19,19 @@ export type GovernanceSettingKey =
   | typeof GOV_DEFAULT_UNIT_WARN_THRESHOLD
   | typeof GOV_PROJECTS_PM_OWN_REGION_ONLY
 
-/*
- * Per-key value bounds, enforced by the admin PUT (the DB stores any
- * NUMERIC — sanity lives app-side, like the lifecycle Body schema's
- * min/max). `minExclusive` marks (min, max] vs [min, max].
- */
 export const GOVERNANCE_SETTING_BOUNDS: Record<
   GovernanceSettingKey,
-  { min: number; max: number; minExclusive: boolean }
-> = {
-  [GOV_VELOCITY_SPIKE_THRESHOLD]: { min: 0, max: 10, minExclusive: true },
-  [GOV_RECONCILIATION_GAP_THRESHOLD]: { min: 0, max: 1, minExclusive: true },
-  [GOV_RECONCILIATION_EPSILON_USD]: { min: 0, max: 100, minExclusive: true },
-  [GOV_RECONCILIATION_LAG_BUFFER_HOURS]: { min: 0, max: 720, minExclusive: false },
-  // A whole-person count. 0 is admissible and means "warn as soon as anyone in
-  // the default unit does not report to its owner" — a legitimate posture for a
-  // small region, not a misconfiguration, so the bound is inclusive.
-  [GOV_DEFAULT_UNIT_WARN_THRESHOLD]: { min: 0, max: 10_000, minExclusive: false },
-  [GOV_PROJECTS_PM_OWN_REGION_ONLY]: { min: 0, max: 1, minExclusive: false },
-}
+  { min: number; max: number; minExclusive: boolean; integer: boolean }
+> = GOVERNANCE_SETTING_META
 
-/** Keys that hold exactly 0 or 1, edited as a yes/no switch. */
 export const GOVERNANCE_SWITCH_KEYS: readonly GovernanceSettingKey[] = [GOV_PROJECTS_PM_OWN_REGION_ONLY]
 
-/** Keys with a platform row only: the PUT refuses a region override. */
-export const GOVERNANCE_PLATFORM_ONLY_KEYS: readonly GovernanceSettingKey[] = [GOV_PROJECTS_PM_OWN_REGION_ONLY]
+export const GOVERNANCE_PLATFORM_ONLY_KEYS: readonly GovernanceSettingKey[] = [
+  GOV_RECONCILIATION_GAP_THRESHOLD,
+  GOV_RECONCILIATION_EPSILON_USD,
+  GOV_RECONCILIATION_LAG_BUFFER_HOURS,
+  GOV_PROJECTS_PM_OWN_REGION_ONLY,
+]
 
 export const GOVERNANCE_SETTING_KEYS = Object.keys(
   GOVERNANCE_SETTING_BOUNDS,
@@ -98,11 +48,6 @@ interface SettingRow extends Record<string, unknown> {
   value_numeric: string
 }
 
-/**
- * Resolve one dial for a region (region override wins over platform).
- * Throws when no row exists — the migration seeds platform rows, so absence
- * means a broken deploy, not a default to silently invent.
- */
 export async function resolveGovernanceSetting(
   db: Db,
   key: string,
@@ -112,16 +57,11 @@ export async function resolveGovernanceSetting(
   return resolved[key]!
 }
 
-/**
- * Batched variant: resolve several dials in ONE query. Same precedence and
- * fail-loud contract per key.
- */
 export async function resolveGovernanceSettings(
   db: Db,
   keys: string[],
   regionId?: string | null,
 ): Promise<Record<string, number>> {
-  // NB: drizzle renders an array param as a parenthesised list — IN, not ANY.
   const rows = await db.execute<SettingRow>(sql`
     SELECT key, scope_type, scope_id::text AS scope_id, value_numeric::text AS value_numeric
       FROM governance_setting
@@ -131,7 +71,6 @@ export async function resolveGovernanceSettings(
   `)
   const resolved: Record<string, number> = {}
   for (const r of rows) {
-    // Region rows win: never let a later platform row clobber an override.
     if (r.scope_type === 'region' || !(r.key in resolved)) {
       resolved[r.key] = Number(r.value_numeric)
     }
@@ -146,11 +85,6 @@ export async function resolveGovernanceSettings(
   return resolved
 }
 
-/**
- * Snapshot platform + every region override for ONE key and return a pure
- * resolver. Use in region-spanning batch passes (velocity-watch resolves per
- * teammate's region) to avoid a query per row.
- */
 export async function loadGovernanceSettingResolver(
   db: Db,
   key: string,

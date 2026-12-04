@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * The chargeback export GRAIN, as pure functions.
- *
- * `tests/integration/reports/billed-drivers.test.ts` proves the coverage
- * property end to end against a real database. The assertion here does not need
- * one and cannot cheaply have one: an arm with NO rows still gets a line, and
- * reaching that state through the endpoint means a window the transform has not
- * covered for exactly one provider — arrangeable, but the property is about the
- * serialiser.
- */
 import { describe, it, expect } from 'vitest'
 import { driverArmCsvLines } from '../../../server/reporting/params'
 import type { BilledAxisArm, BilledLaneMeta, DriverRow } from '../../../shared/reports/types'
@@ -70,7 +60,6 @@ describe('the arm block names every arm, including the empty one', () => {
   })
 
   it('adds nothing at all when the answer is not a billed one', () => {
-    // The attributed export stays byte-for-byte what it was.
     expect(driverArmCsvLines(undefined)).toEqual([])
   })
 
@@ -84,8 +73,6 @@ describe('the arm block names every arm, including the empty one', () => {
   })
 
   it('says `none` rather than nothing when no provider answers the axis', () => {
-    // The budget axis. An empty field would read as "not computed"; `none` is the
-    // measured answer.
     const lines = driverArmCsvLines(undefined, {
       providers: [],
       gaps: [{ provider: null, reason: 'No provider bills at project grain.' }],

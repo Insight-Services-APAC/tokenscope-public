@@ -1,20 +1,11 @@
 // @vitest-environment node
-/*
- * runBudgetAlert — over-budget producer integration test.
- *
- * Why this exists: see server/workers/budget-alert.ts header comment.
- * Validates the producer's contract end-to-end against a real testcontainers
- * Postgres so we exercise the same SQL shape the homepage uses.
- *
- * Pattern matches tests/integration/inbox/endpoints.test.ts: one
- * `startTestDb` shared across tests in the file, each case using a fresh
- * project code to isolate state.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runBudgetAlert } from '../../../server/workers/budget-alert'
 import { fetchProjectAllocations } from '../../../server/usage/consumption'
+import { countsForViewer } from '../../../server/alerts'
+import { withRlsContext, type RlsContext } from '../../../server/db/rls'
 import * as schema from '../../../drizzle/schema'
 
 let t: TestDb
@@ -25,10 +16,46 @@ let lenaId: string
 let rateCardId: string
 let rateCardVersion: number
 
-// Fixed "now" so every test runs against a known month-start window. May
-// 2026 is consistent with the rest of the test corpus.
 const NOW = new Date('2026-05-15T12:00:00Z')
-const MONTH_START_ISO = '2026-05-01T00:00:00.000Z'
+const MONTH = '2026-05'
+
+type Kind = 'over-budget' | 'budget-nearly-used'
+
+interface ConditionRow {
+  id: string
+  subject_key: string
+  project_id: string | null
+  region_id: string | null
+  open: boolean
+  facts: Record<string, unknown> & {
+    line: string
+    project: string
+    usedUsd: number
+    capUsd: number
+    overBy: number
+    otelPct: number
+    anthroPct: number
+    month: string
+  }
+}
+
+async function episodes(kind: Kind, projectId: string): Promise<ConditionRow[]> {
+  return t.client<ConditionRow[]>`
+    SELECT id::text AS id, subject_key, project_id::text AS project_id, region_id::text AS region_id,
+           (cleared_at IS NULL) AS open, facts::jsonb AS facts
+      FROM alert_condition
+     WHERE kind = ${kind} AND project_id = ${projectId}::uuid
+     ORDER BY opened_at, id`
+}
+
+async function openCondition(kind: Kind, projectId: string): Promise<ConditionRow | undefined> {
+  return (await episodes(kind, projectId)).find((r) => r.open)
+}
+
+const counts = (teammateId: string) => {
+  const ctx: RlsContext = { userTeammateId: teammateId, userRole: 'developer', userRegionId: regionId, userOrgPath: 'apac' }
+  return withRlsContext(t.db, ctx, (tx) => countsForViewer(tx))
+}
 
 async function newAuditId(): Promise<string> {
   const [e] = await t.db
@@ -43,7 +70,7 @@ async function newAuditId(): Promise<string> {
   return e!.id
 }
 
-async function createProject(code: string): Promise<string> {
+async function createProject(code: string, at: { regionId?: string; unitId?: string } = {}): Promise<string> {
   const [p] = await t.db
     .insert(schema.project)
     .values({
@@ -51,20 +78,35 @@ async function createProject(code: string): Promise<string> {
       codeHash: `h-${code.toLowerCase()}`,
       displayName: `Project ${code}`,
       type: 'billable',
-      regionId,
-      costOwningUnitId: buId,
+      regionId: at.regionId ?? regionId,
+      costOwningUnitId: at.unitId ?? buId,
     })
     .returning({ id: schema.project.id })
   return p!.id
 }
 
-async function createBaselineAllocation(projectId: string, budgetUsd: string): Promise<void> {
+async function createBaselineAllocation(
+  projectId: string,
+  budgetUsd: string,
+  effective = '[2026-05-01T00:00:00+00,2026-06-01T00:00:00+00)',
+): Promise<void> {
   await t.db.insert(schema.allocation).values({
     scopeType: 'project',
     scopeId: projectId,
     budgetUsd,
-    effective: '[2026-05-01T00:00:00+00,2026-06-01T00:00:00+00)',
+    effective,
     allocationKind: 'baseline',
+    auditEventId: await newAuditId(),
+  })
+}
+
+async function addTopUp(projectId: string, budgetUsd: string, effective: string): Promise<void> {
+  await t.db.insert(schema.allocation).values({
+    scopeType: 'project',
+    scopeId: projectId,
+    budgetUsd,
+    effective,
+    allocationKind: 'top-up',
     auditEventId: await newAuditId(),
   })
 }
@@ -111,11 +153,6 @@ async function recordSpend(
   })
 }
 
-/**
- * Copilot §A usage: lands in unaccounted_usage (the API-OTel gap), NOT in
- * attribution_record — native Copilot OTLP is default-off. This is the lane the
- * worker was blind to before it read v_complete_usage.
- */
 async function recordCopilotUsage(
   projectId: string,
   costUsd: string,
@@ -162,17 +199,11 @@ beforeAll(async () => {
       email: 'priya.ba@example.com',
       regionId,
       orgUnitId: buId,
+      signedInAt: new Date(),
     })
     .returning()
   priyaId = priya!.id
 
-  // Second teammate in the same org_unit. Under the post-convergence
-  // routing rule (resolveOverBudgetRecipients), over-budget items go
-  // to ACTUAL contributors first — teammates with at least one
-  // attribution_record on the project this month. So lena receives an
-  // alert ONLY when the test inserts a spend row attributed to her.
-  // The "happy path" test below does exactly that (priya + lena both
-  // record spend → both receive the alert).
   const [lena] = await t.db
     .insert(schema.teammate)
     .values({
@@ -180,6 +211,7 @@ beforeAll(async () => {
       email: 'lena.ba@example.com',
       regionId,
       orgUnitId: buId,
+      signedInAt: new Date(),
     })
     .returning()
   lenaId = lena!.id
@@ -196,326 +228,137 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-describe('runBudgetAlert', () => {
-  it('dispatches an over-budget item with the drawer body shape when spend > cap', async () => {
+describe('runBudgetAlert: which projects are over, and the facts the condition carries', () => {
+  it('opens one over-budget condition with the facts the lists and the email read when spend > cap', async () => {
     const projectId = await createProject('BA-OVER')
     await createBaselineAllocation(projectId, '100.00')
-    // Two records summing to $150 (over $100 cap by $50). One from
-    // priya, one from lena — both are contributors, so the dispatcher
-    // emits the alert to both (the same fan-out shape as the seed:
-    // multiple devs on the same overage).
     await recordSpend(projectId, '60.00', new Date('2026-05-10T10:00:00Z'), priyaId)
     await recordSpend(projectId, '90.00', new Date('2026-05-12T10:00:00Z'), lenaId)
 
     const result = await runBudgetAlert(t.db, { now: NOW })
     expect(result.alertsDispatched).toBeGreaterThanOrEqual(1)
 
-    const rows = await t.client<
-      {
-        recipient_teammate_id: string
-        category: string
-        subject: string
-        body: {
-          project: string
-          usedUsd: number
-          capUsd: number
-          overBy: number
-          otelPct: number
-          anthroPct: number
-        }
-      }[]
-    >`
-      SELECT recipient_teammate_id::text AS recipient_teammate_id,
-             category, subject, body::jsonb AS body
-        FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid
-         AND category = 'over-budget'
-         AND created_at >= ${MONTH_START_ISO}::timestamptz
-    `
-    // Dispatcher routes to ACTUAL contributors — both priya and lena
-    // emitted attribution_record above, so both receive the alert.
-    expect(rows.length).toBe(2)
-    const sample = rows[0]!
-    expect(sample.category).toBe('over-budget')
-    expect(sample.subject).toContain('BA-OVER')
-    expect(sample.subject).toContain('$50')
-    // #630: the subject names its month, and the body carries it.
-    expect(sample.subject).toBe('Project BA-OVER is $50 over its May budget')
-    expect((sample.body as unknown as { month: string }).month).toBe('2026-05')
-    expect(sample.body.project).toBe('BA-OVER')
-    expect(sample.body.usedUsd).toBe(150)
-    expect(sample.body.capUsd).toBe(100)
-    expect(sample.body.overBy).toBe(50)
-    // Provenance: this project's $150 is ALL arm 1 (attribution_record), so the
-    // split really is 1/0 — but that is a property of THIS fixture, not a
-    // constant. The two cases below move it.
-    expect(sample.body.otelPct).toBe(1)
-    expect(sample.body.anthroPct).toBe(0)
+    const rows = await episodes('over-budget', projectId)
+    expect(rows).toHaveLength(1)
+    const row = rows[0]!
+    expect(row.open).toBe(true)
+    expect(row.subject_key).toBe(`project:${projectId}:${MONTH}`)
+    expect(row.project_id).toBe(projectId)
+    expect(row.region_id).toBe(regionId)
+    expect(row.facts.line).toBe('Project BA-OVER was $50.00 over its May budget at an hourly check')
+    expect(row.facts.month).toBe(MONTH)
+    expect(row.facts.project).toBe('BA-OVER')
+    expect(row.facts.href).toBe('/projects/BA-OVER')
+    expect(row.facts.usedUsd).toBe(150)
+    expect(row.facts.capUsd).toBe(100)
+    expect(row.facts.overBy).toBe(50)
+    expect(row.facts.otelPct).toBe(1)
+    expect(row.facts.anthroPct).toBe(0)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
   })
 
-  /*
-   * ── THE "HOW WE KNOW" SPLIT ───────────────────────────────────────────────
-   * `otelPct`/`anthroPct` are rendered to a PM in DrawerBodyOverBudget as the
-   * provenance of the figure that paged them. They used to be hard-coded 1.0/0.0
-   * and the suite pinned exactly those constants — so every assertion on them
-   * passed no matter what the worker computed, including the hard-coded version.
-   * The two cases below are the ones that can tell the difference: an alert whose
-   * spend is entirely reconciled, and one that is genuinely mixed.
-   */
   it('PROVENANCE: an arm-2-only overage reports anthroPct = 1, otelPct = 0', async () => {
     const projectId = await createProject('BA-PROV-RECON')
     await createBaselineAllocation(projectId, '40.00')
-    // No attribution_record at all: every dollar arrives through reconciliation.
-    // The day is unique per (teammate, tool) across this file — unaccounted_usage
-    // is one row per person-day-tool.
     await recordCopilotUsage(projectId, '90.00', '2026-05-06')
 
     await runBudgetAlert(t.db, { now: NOW })
-    const [row] = await t.client<{ body: { usedUsd: number; otelPct: number; anthroPct: number } }[]>`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid LIMIT 1`
-    expect(row!.body.usedUsd).toBeCloseTo(90, 6)
-    expect(row!.body.otelPct).toBeCloseTo(0, 6)
-    expect(row!.body.anthroPct).toBeCloseTo(1, 6)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.usedUsd).toBeCloseTo(90, 6)
+    expect(row!.facts.otelPct).toBeCloseTo(0, 6)
+    expect(row!.facts.anthroPct).toBeCloseTo(1, 6)
   })
 
   it('PROVENANCE: a MIXED overage reports the real ratio, and both legs sum to 1', async () => {
     const projectId = await createProject('BA-PROV-MIXED')
     await createBaselineAllocation(projectId, '50.00')
-    // $30 emitted + $70 reconciled = $100 against a $50 cap. Deliberately not a
-    // half-and-half split: 0.5/0.5 is the one ratio a swapped pair would survive.
     await recordSpend(projectId, '30.00', new Date('2026-05-09T10:00:00Z'))
     await recordCopilotUsage(projectId, '70.00', '2026-05-07')
 
     await runBudgetAlert(t.db, { now: NOW })
-    const [row] = await t.client<{ body: { usedUsd: number; overBy: number; otelPct: number; anthroPct: number } }[]>`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid LIMIT 1`
-    expect(row!.body.usedUsd).toBeCloseTo(100, 6)
-    expect(row!.body.overBy).toBeCloseTo(50, 6)
-    expect(row!.body.otelPct).toBeCloseTo(0.3, 6)
-    expect(row!.body.anthroPct).toBeCloseTo(0.7, 6)
-    // The two legs are the WHOLE of the figure — arm 3 can never be in a project
-    // total, so a third share would mean the headline had grown a lane.
-    expect(row!.body.otelPct + row!.body.anthroPct).toBeCloseTo(1, 6)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.usedUsd).toBeCloseTo(100, 6)
+    expect(row!.facts.overBy).toBeCloseTo(50, 6)
+    expect(row!.facts.otelPct).toBeCloseTo(0.3, 6)
+    expect(row!.facts.anthroPct).toBeCloseTo(0.7, 6)
+    expect(row!.facts.otelPct + row!.facts.anthroPct).toBeCloseTo(1, 6)
   })
 
   it('PROVENANCE: provisional spend is excluded from the total AND from both shares', async () => {
-    /*
-     * The named `excludeProvisional` option and the provenance split are two
-     * features of one figure, and they have to agree: if provisional spend were
-     * dropped from `usedUsd` but left in `otelUsd`, the shares would exceed 1 and
-     * the drawer would tell a PM that 133% of their overage was telemetry.
-     */
     const projectId = await createProject('BA-PROV-EXCLUDED')
     await createBaselineAllocation(projectId, '40.00')
     await recordSpend(projectId, '60.00', new Date('2026-05-09T10:00:00Z'), priyaId)
     await recordSpend(projectId, '25.00', new Date('2026-05-10T10:00:00Z'), lenaId, 'provisional')
 
     await runBudgetAlert(t.db, { now: NOW })
-    const [row] = await t.client<{ body: { usedUsd: number; otelPct: number; anthroPct: number } }[]>`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid LIMIT 1`
-    // $60 confirmed only — the $25 provisional is NOT in the figure that paged.
-    expect(row!.body.usedUsd).toBeCloseTo(60, 6)
-    expect(row!.body.otelPct).toBeCloseTo(1, 6)
-    expect(row!.body.anthroPct).toBeCloseTo(0, 6)
-    expect(row!.body.otelPct + row!.body.anthroPct).toBeCloseTo(1, 6)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.usedUsd).toBeCloseTo(60, 6)
+    expect(row!.facts.otelPct).toBeCloseTo(1, 6)
+    expect(row!.facts.anthroPct).toBeCloseTo(0, 6)
+    expect(row!.facts.otelPct + row!.facts.anthroPct).toBeCloseTo(1, 6)
   })
 
-  it('MONTH TO DATE: spend dated LATER THIS MONTH does not page a PM today', async () => {
-    /*
-     * The alert's window ends at NOW, not at the month end. It used to be the
-     * whole calendar month, so a row dated 2026-05-20 counted towards an alert
-     * computed on 2026-05-15 — paging a PM for an overage that has not happened,
-     * against a figure the project page (same window, same bug) agreed with.
-     */
+  it('MONTH TO DATE: spend dated LATER THIS MONTH does not count today', async () => {
     const projectId = await createProject('BA-FUTURE')
     await createBaselineAllocation(projectId, '50.00')
     await recordSpend(projectId, '30.00', new Date('2026-05-10T10:00:00Z'))
-    // Five days after `NOW`, still inside May.
     await recordSpend(projectId, '80.00', new Date('2026-05-20T10:00:00Z'))
 
     await runBudgetAlert(t.db, { now: NOW })
-    const [row] = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(row!.c)).toBe(0)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
 
-    // Run the same worker with a clock PAST that row and it fires — proving the
-    // row is real and the silence above was the window, not a missing fixture.
     await runBudgetAlert(t.db, { now: new Date('2026-05-25T12:00:00Z') })
-    const [after] = await t.client<{ body: { usedUsd: number } }[]>`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid LIMIT 1`
-    expect(after!.body.usedUsd).toBeCloseTo(110, 6)
+    const after = await openCondition('over-budget', projectId)
+    expect(after!.facts.usedUsd).toBeCloseTo(110, 6)
   })
 
-  it('routes to budget-RESPONSIBLE parties (PM + CC owner) even with $0 contribution', async () => {
-    // Honourable-links routing (mig 0048): the project's currently-
-    // effective PM and the lead CC's active owner can ACT on the alert,
-    // so they receive it regardless of their own spend.
-    const projectId = await createProject('BA-RESP')
-    await createBaselineAllocation(projectId, '100.00')
-    const [pm] = await t.db
-      .insert(schema.teammate)
-      .values({ entraOid: 'oid-pm-ba', email: 'pm.ba@example.com', regionId, orgUnitId: buId })
-      .returning()
-    const [owner] = await t.db
-      .insert(schema.teammate)
-      .values({ entraOid: 'oid-owner-ba', email: 'owner.ba@example.com', regionId, orgUnitId: buId })
-      .returning()
-    await t.db.insert(schema.projectAssignment).values({
-      projectId,
-      teammateId: pm!.id,
-      effective: '[2026-04-01T00:00:00+00,)',
-      role: 'manager',
-    })
-    await t.db.insert(schema.couOwner).values({ orgUnitId: buId, teammateId: owner!.id })
-    // Only priya spends; the PM and owner contribute $0.
-    await recordSpend(projectId, '150.00', new Date('2026-05-10T10:00:00Z'), priyaId)
-
-    await runBudgetAlert(t.db, { now: NOW })
-
-    const rows = await t.client<{ recipient_teammate_id: string }[]>`
-      SELECT recipient_teammate_id::text AS recipient_teammate_id
-        FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid AND category = 'over-budget'
-    `
-    const recipients = rows.map((r) => r.recipient_teammate_id)
-    expect(recipients).toContain(pm!.id) // $0-spend PM: budget is their job
-    expect(recipients).toContain(owner!.id) // $0-spend CC owner: their P&L
-    expect(recipients).toContain(priyaId) // contributor, for awareness
-    // Revoke the ownership so later fixtures stay clean.
-    await t.client`
-      UPDATE cou_owner SET revoked_at = now(), revoked_by = ${owner!.id}::uuid
-      WHERE teammate_id = ${owner!.id}::uuid AND revoked_at IS NULL
-    `
-  })
-
-  it('skips projects whose spend is under cap', async () => {
+  it('skips projects whose spend is under cap (and under 80%)', async () => {
     const projectId = await createProject('BA-UNDER')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '50.00', new Date('2026-05-10T10:00:00Z'))
 
-    const before = Number(
-      (
-        await t.client<{ c: string }[]>`
-          SELECT COUNT(*)::text AS c FROM inbox_item
-           WHERE related_entity_id = ${projectId}::uuid
-        `
-      )[0]!.c,
-    )
-
-    const result = await runBudgetAlert(t.db, { now: NOW })
-
-    const after = Number(
-      (
-        await t.client<{ c: string }[]>`
-          SELECT COUNT(*)::text AS c FROM inbox_item
-           WHERE related_entity_id = ${projectId}::uuid
-        `
-      )[0]!.c,
-    )
-    expect(after).toBe(before)
-    // result.alertsDispatched might be >0 for OTHER over-budget projects
-    // in this DB; assert only that THIS project produced nothing.
-    expect(result).toBeDefined()
-  })
-
-  it('is idempotent: a second run does not duplicate the alert', async () => {
-    const projectId = await createProject('BA-IDEM')
-    await createBaselineAllocation(projectId, '50.00')
-    await recordSpend(projectId, '80.00', new Date('2026-05-10T10:00:00Z'))
-
-    const first = await runBudgetAlert(t.db, { now: NOW })
-    const firstRows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid AND category = 'over-budget'
-    `
-    const firstCount = Number(firstRows[0]!.c)
-    expect(firstCount).toBeGreaterThanOrEqual(1)
-
-    const second = await runBudgetAlert(t.db, { now: NOW })
-    const secondRows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid AND category = 'over-budget'
-    `
-    const secondCount = Number(secondRows[0]!.c)
-    expect(secondCount).toBe(firstCount)
-    // skippedExisting on the second run must include this project.
-    expect(second.skippedExisting).toBeGreaterThanOrEqual(1)
-    // Silence unused-warning on `first` while still asserting it ran.
-    expect(first.projectsScanned).toBeGreaterThanOrEqual(1)
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
   })
 
   it('skips projects with no allocation (cap = 0 means no over-budget concept)', async () => {
     const projectId = await createProject('BA-NOALLOC')
-    // NO allocation row — just spend.
     await recordSpend(projectId, '500.00', new Date('2026-05-10T10:00:00Z'))
 
     await runBudgetAlert(t.db, { now: NOW })
-
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid
-         AND category = 'over-budget'
-    `
-    expect(Number(rows[0]!.c)).toBe(0)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
   })
 
-  it('excludes PROVISIONAL spend from the cap (provisional-only over cap -> no page)', async () => {
-    // Emit-on-install provisional usage must never drive a budget page. The
-    // project is $150 of provisional spend over a $100 cap, but provisional is
-    // excluded from used_usd -> used=$0 -> no over-budget item.
+  it('excludes PROVISIONAL spend from the cap (provisional-only over cap -> nothing)', async () => {
     const projectId = await createProject('BA-PROV')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '150.00', new Date('2026-05-10T10:00:00Z'), priyaId, 'provisional')
 
     await runBudgetAlert(t.db, { now: NOW })
-
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid AND category = 'over-budget'
-    `
-    expect(Number(rows[0]!.c)).toBe(0)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
   })
 
-  it('counts CONFIRMED spend toward the cap (alert fires)', async () => {
-    // The same overage but confirmed identity counts -> the page fires. (NULL
-    // legacy spend is already covered by the happy-path test above.)
+  it('counts CONFIRMED spend toward the cap (condition opens)', async () => {
     const projectId = await createProject('BA-CONF')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '150.00', new Date('2026-05-10T10:00:00Z'), priyaId, 'confirmed')
 
     await runBudgetAlert(t.db, { now: NOW })
-
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid AND category = 'over-budget'
-    `
-    expect(Number(rows[0]!.c)).toBeGreaterThanOrEqual(1)
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
   })
 
-  it('COPILOT: a project over cap purely on unaccounted (Copilot) usage FIRES', async () => {
-    // The headline bug this fix closes. Copilot per-user spend never reaches
-    // attribution_record, so the old worker read $0 for a Copilot-only project
-    // and stayed silent while the dev's own usage page showed it over budget.
+  it('COPILOT: a project over cap purely on unaccounted (Copilot) usage opens', async () => {
     const projectId = await createProject('BA-COPILOT')
     await createBaselineAllocation(projectId, '50.00')
     await recordCopilotUsage(projectId, '80.00', '2026-05-10')
 
     const res = await runBudgetAlert(t.db, { now: NOW })
     expect(res.alertsDispatched).toBeGreaterThanOrEqual(1)
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(rows[0]!.c)).toBeGreaterThanOrEqual(1)
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
   })
 
   it('COPILOT: claude + copilot spend SUM against one cap (neither lane alone trips it)', async () => {
-    // Tool-completeness, not just "copilot works": $30 claude + $30 copilot vs a
-    // $50 cap must fire, though each lane alone is under.
     const projectId = await createProject('BA-MIXED')
     await createBaselineAllocation(projectId, '50.00')
     await recordSpend(projectId, '30.00', new Date('2026-05-09T10:00:00Z'))
@@ -523,152 +366,50 @@ describe('runBudgetAlert', () => {
 
     const res = await runBudgetAlert(t.db, { now: NOW })
     expect(res.alertsDispatched).toBeGreaterThanOrEqual(1)
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(rows[0]!.c)).toBeGreaterThanOrEqual(1)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.usedUsd).toBeCloseTo(60, 6)
   })
 
   it('MID-MONTH TOP-UP in force counts toward the cap (not month-start containment)', async () => {
-    // A top-up effective from mid-month does not CONTAIN month-start, so a
-    // month-start cap missed it and the worker paged "over budget" against a cap
-    // the PM had already raised. The cap is the budget in force at the run's now.
     const projectId = await createProject('BA-TOPUP')
     await createBaselineAllocation(projectId, '50.00')
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '100.00',
-      effective: '[2026-05-14T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'top-up',
-      auditEventId: await newAuditId(),
-    })
+    await addTopUp(projectId, '100.00', '[2026-05-14T00:00:00+00,2026-06-01T00:00:00+00)')
     await recordSpend(projectId, '90.00', new Date('2026-05-10T10:00:00Z'))
 
-    // 90 used vs 50 baseline + 100 top-up = 150 cap -> NOT over budget.
-    const res = await runBudgetAlert(t.db, { now: NOW })
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(rows[0]!.c)).toBe(0)
-    expect(res).toBeDefined()
-  })
-
-  it('DISMISS STICKS: a dismissed alert is not re-paged on the next tick', async () => {
-    // The guard used to count only OPEN ack_states, so dismissing an item stopped
-    // it suppressing the next run — a still-over project re-paged its PM, CoU
-    // owner and every contributor on EVERY tick for the rest of the month.
-    const projectId = await createProject('BA-DISMISS')
-    await createBaselineAllocation(projectId, '50.00')
-    await recordSpend(projectId, '80.00', new Date('2026-05-10T10:00:00Z'))
-
     await runBudgetAlert(t.db, { now: NOW })
-    const after1 = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    const initial = Number(after1[0]!.c)
-    expect(initial).toBeGreaterThanOrEqual(1)
-
-    // The recipient dismisses it; the project is still over budget.
-    await t.client.unsafe(`
-      UPDATE inbox_item SET ack_state = 'dismissed'
-       WHERE category = 'over-budget' AND related_entity_id = '${projectId}'`)
-
-    await runBudgetAlert(t.db, { now: NOW })
-    const after2 = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(after2[0]!.c)).toBe(initial) // no new items
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
   })
 
   it('SUCCESSIVE BASELINES do not double the cap (only the one in force now counts)', async () => {
-    // Baselines are non-overlapping but successive ones are allowed (change the
-    // budget mid-month). Summing every baseline that merely OVERLAPS the month
-    // would read a $50 budget as $100 and silently suppress a real page.
     const projectId = await createProject('BA-SUCCESSIVE')
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '50.00',
-      effective: '[2026-05-01T00:00:00+00,2026-05-15T00:00:00+00)',
-      allocationKind: 'baseline',
-      auditEventId: await newAuditId(),
-    })
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '50.00',
-      effective: '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'baseline',
-      auditEventId: await newAuditId(),
-    })
+    await createBaselineAllocation(projectId, '50.00', '[2026-05-01T00:00:00+00,2026-05-15T00:00:00+00)')
+    await createBaselineAllocation(projectId, '50.00', '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)')
     await recordSpend(projectId, '80.00', new Date('2026-05-10T10:00:00Z'))
 
-    // Cap is the baseline in force now ($50), not $50+$50 — so $80 IS over.
     await runBudgetAlert(t.db, { now: NOW })
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(rows[0]!.c)).toBeGreaterThanOrEqual(1)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.capUsd).toBe(50)
   })
 
   it('MID-MONTH BASELINE: the cap is the budget the project page shows, baseline and top-up together', async () => {
-    // A $1,000 baseline starting mid-month with a $25 top-up over the same
-    // period. The project page reads $1,025 (fetchProjectAllocations at now);
-    // a month-start cap dropped the baseline and kept the top-up, paging $30 of
-    // spend against $25.
     const projectId = await createProject('BA-MIDBASE')
-    for (const [kind, usd] of [['baseline', '1000.00'], ['top-up', '25.00']] as const) {
-      await t.db.insert(schema.allocation).values({
-        scopeType: 'project',
-        scopeId: projectId,
-        budgetUsd: usd,
-        effective: '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)',
-        allocationKind: kind,
-        auditEventId: await newAuditId(),
-      })
-    }
+    await createBaselineAllocation(projectId, '1000.00', '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)')
+    await addTopUp(projectId, '25.00', '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)')
     await recordSpend(projectId, '30.00', new Date('2026-05-12T10:00:00Z'))
     const page = await fetchProjectAllocations(t.db, [projectId], NOW.toISOString())
     expect(page.get(projectId)).toBe(1025)
 
     await runBudgetAlert(t.db, { now: NOW })
-    const quiet = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(quiet[0]!.c)).toBe(0)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
 
-    // Over the page's figure, it pages — against that figure.
     await recordSpend(projectId, '1000.00', new Date('2026-05-13T10:00:00Z'))
     await runBudgetAlert(t.db, { now: NOW })
-    const [item] = await t.client<{ body: { capUsd: number } }[]>`
-      SELECT body::jsonb AS body FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid LIMIT 1`
-    expect(item!.body.capUsd).toBe(1025)
-  })
-
-  it('AUDIENCE: the Copilot contributor who blew the budget is notified', async () => {
-    // Slice 2 made the TRIGGER Copilot-complete; if the recipient lane still read
-    // raw attribution_record, the one person who caused the overage would be the
-    // only one not told. Trigger and audience must use the same lane.
-    const projectId = await createProject('BA-AUDIENCE')
-    await createBaselineAllocation(projectId, '50.00')
-    await recordCopilotUsage(projectId, '90.00', '2026-05-12', priyaId)
-
-    await runBudgetAlert(t.db, { now: NOW })
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget'
-         AND related_entity_id = ${projectId}::uuid
-         AND recipient_teammate_id = ${priyaId}::uuid`
-    expect(Number(rows[0]!.c)).toBeGreaterThanOrEqual(1)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.capUsd).toBe(1025)
   })
 
   it('excludes burst-kind allocations from the cap', async () => {
-    // Setup: baseline = $100, burst = $500 in same month. usedUsd = $150.
-    // Burst-included cap would be $600 → no alert. Correct (burst-excluded)
-    // cap is $100 → alert fires for $50 over. This is the same rule the
-    // homepage uses (home.get.ts), so this test guards the parity contract.
     const projectId = await createProject('BA-BURST')
     await createBaselineAllocation(projectId, '100.00')
     await t.db.insert(schema.allocation).values({
@@ -682,30 +423,13 @@ describe('runBudgetAlert', () => {
     await recordSpend(projectId, '150.00', new Date('2026-05-12T10:00:00Z'))
 
     await runBudgetAlert(t.db, { now: NOW })
-
-    const rows = await t.client<{ subject: string; body: { capUsd: number } }[]>`
-      SELECT subject, body::jsonb AS body FROM inbox_item
-       WHERE related_entity_id = ${projectId}::uuid
-         AND category = 'over-budget'
-    `
-    expect(rows.length).toBeGreaterThanOrEqual(1)
-    expect(rows[0]!.body.capUsd).toBe(100)
+    const row = await openCondition('over-budget', projectId)
+    expect(row!.facts.capUsd).toBe(100)
   })
 
   it('EXCLUDES ingest-only spend (non-Code Claude surfaces / copilot-agent) from every project budget — it can never carry a project_id (mig 0101, A3 design decision, §3.1 R1-M2)', async () => {
-    /*
-     * v_complete_usage's third (ingest-only) union arm hardcodes
-     * `project_id = NULL` unconditionally — there is no code path by which
-     * this money can ever be tagged to a project, however large. This mirrors
-     * the velocity-watch test proving the OPPOSITE decision for the SAME arm
-     * (untaggable provider-only spend is velocity-eligible but never
-     * budget-eligible): both are independent tests of one owner decision.
-     */
     const projectId = await createProject('BA-INGESTONLY')
     await createBaselineAllocation(projectId, '50.00')
-    // A huge non-Code Claude spend for the same teammate/month — reaches §A via
-    // arm 3 (v_complete_usage), but completeProjectSpend filters
-    // `project_id IS NOT NULL`, so this can never attribute to ANY project.
     await t.db.insert(schema.actualSpend).values({
       teammateId: priyaId,
       date: '2026-05-12',
@@ -717,341 +441,447 @@ describe('runBudgetAlert', () => {
     })
 
     await runBudgetAlert(t.db, { now: NOW })
-    const rows = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(rows[0]!.c)).toBe(0)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
+  })
+})
+
+describe('runBudgetAlert: one episode while it stays true', () => {
+  it('a second run in the month refreshes the one open episode (skippedExisting), and opens no second', async () => {
+    const projectId = await createProject('BA-IDEM')
+    await createBaselineAllocation(projectId, '50.00')
+    await recordSpend(projectId, '80.00', new Date('2026-05-10T10:00:00Z'))
+
+    const first = await runBudgetAlert(t.db, { now: NOW })
+    expect(first.projectsScanned).toBeGreaterThanOrEqual(1)
+    const [opened] = await episodes('over-budget', projectId)
+    expect(opened!.open).toBe(true)
+
+    await recordSpend(projectId, '10.00', new Date('2026-05-16T10:00:00Z'))
+    const second = await runBudgetAlert(t.db, { now: new Date('2026-05-17T12:00:00Z') })
+    expect(second.skippedExisting).toBeGreaterThanOrEqual(1)
+    const rows = await episodes('over-budget', projectId)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.id).toBe(opened!.id)
+    expect(rows[0]!.open).toBe(true)
+    expect(rows[0]!.facts.usedUsd).toBe(90)
+    expect(rows[0]!.facts.line).toBe('Project BA-IDEM was $40.00 over its May budget at an hourly check')
+  })
+})
+
+describe('runBudgetAlert: who sees it (counts, never an inbox item)', () => {
+  const who = {} as Record<'region' | 'unitOwned' | 'unitNobody' | 'mgr' | 'owner' | 'admin' | 'platform' | 'member', string>
+
+  beforeAll(async () => {
+    const [r] = await t.db.insert(schema.region).values({ code: 'apac-bb', displayName: 'APAC B' }).returning()
+    who.region = r!.id
+    const unit = async (code: string) =>
+      (
+        await t.db
+          .insert(schema.orgUnit)
+          .values({ regionId: who.region, path: `apacb.${code}`, code, displayName: code, unitType: 'bu', isCostOwningUnit: true })
+          .returning()
+      )[0]!.id
+    who.unitOwned = await unit('baowned')
+    who.unitNobody = await unit('banobody')
+    const person = async (oid: string, role: string, orgUnitId: string) =>
+      (
+        await t.db
+          .insert(schema.teammate)
+          .values({ entraOid: oid, email: `${oid}@budget-alert.test`, role, regionId: who.region, orgUnitId, signedInAt: new Date() })
+          .returning()
+      )[0]!.id
+    who.mgr = await person('ba-aud-mgr', 'manager', who.unitOwned)
+    who.owner = await person('ba-aud-owner', 'developer', who.unitOwned)
+    who.admin = await person('ba-aud-admin', 'admin', who.unitOwned)
+    who.platform = await person('ba-aud-platform', 'platform-admin', who.unitOwned)
+    who.member = await person('ba-aud-member', 'developer', who.unitOwned)
+    await t.db.insert(schema.couOwner).values({ orgUnitId: who.unitOwned, teammateId: who.owner })
   })
 
-  /*
-   * ── "Budget nearly used" (#575) ────────────────────────────────────────────
-   * One item per project per month at 80% of the budget in force, to the same
-   * recipients as over-budget, and never after over-budget.
-   */
-  const nearlyRows = (projectId: string) => t.client<{
-    recipient_teammate_id: string
-    subject: string
-    severity: string
-    body: { project: string; usedUsd: number; capUsd: number; usedPct: number; dayOfMonth: number; daysInMonth: number; month: string }
-  }[]>`
-    SELECT recipient_teammate_id::text AS recipient_teammate_id, subject, severity, body::jsonb AS body
-      FROM inbox_item
-     WHERE category = 'budget-nearly-used' AND related_entity_id = ${projectId}::uuid`
+  it('the manager on My projects, the unit owner on Business Units, a project with nobody on Admin for its region; contributors and members see nothing', async () => {
+    const managed = await createProject('BA-AUD-MANAGED', { regionId: who.region, unitId: who.unitOwned })
+    await createBaselineAllocation(managed, '100.00')
+    await t.db.insert(schema.projectAssignment).values([
+      { projectId: managed, teammateId: who.mgr, effective: '[2026-04-01T00:00:00+00,)', role: 'manager' },
+      { projectId: managed, teammateId: who.member, effective: '[2026-04-01T00:00:00+00,)', role: 'member' },
+    ])
+    await recordSpend(managed, '150.00', new Date('2026-05-10T10:00:00Z'), who.member)
+    const orphanOver = await createProject('BA-AUD-ORPHAN', { regionId: who.region, unitId: who.unitNobody })
+    await createBaselineAllocation(orphanOver, '100.00')
+    await recordSpend(orphanOver, '120.00', new Date('2026-05-10T10:00:00Z'))
+    const orphanNearly = await createProject('BA-AUD-ORPHAN-NEAR', { regionId: who.region, unitId: who.unitNobody })
+    await createBaselineAllocation(orphanNearly, '100.00')
+    await recordSpend(orphanNearly, '85.00', new Date('2026-05-10T10:00:00Z'))
 
-  it('NEARLY USED: a project at 82% gets exactly one item, and a second run adds none', async () => {
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await openCondition('over-budget', managed)).toBeDefined()
+    expect(await openCondition('over-budget', orphanOver)).toBeDefined()
+    expect(await openCondition('budget-nearly-used', orphanNearly)).toBeDefined()
+
+    expect(await counts(who.mgr)).toEqual({ 'my-projects': 1 })
+    expect(await counts(who.owner)).toEqual({ 'business-units': 1 })
+    expect(await counts(who.admin)).toEqual({ 'admin-projects': 2 })
+    expect((await counts(who.platform))['admin-projects']).toBeGreaterThanOrEqual(2)
+    expect(await counts(who.member)).toEqual({})
+    expect(await counts(priyaId)).toEqual({})
+    expect(await counts(lenaId)).toEqual({})
+
+    await addTopUp(orphanOver, '100.00', '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)')
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await counts(who.admin)).toEqual({ 'admin-projects': 1 })
+  })
+
+  it('AUDIENCE: a Copilot-only overage opens (the trigger reads the Copilot lane), and its contributor is not told', async () => {
+    const projectId = await createProject('BA-AUDIENCE')
+    await createBaselineAllocation(projectId, '50.00')
+    await recordCopilotUsage(projectId, '90.00', '2026-05-12', priyaId)
+
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
+    expect(await counts(priyaId)).toEqual({})
+  })
+
+  it('nobody gets an inbox item of either category, after every run in this file so far', async () => {
+    const [row] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM inbox_item WHERE category IN ('over-budget', 'budget-nearly-used')`
+    expect(row!.n).toBe(0)
+  })
+})
+
+describe('runBudgetAlert: budget nearly used (#575)', () => {
+  it('NEARLY USED: a project at 82% opens one condition, and a later run in the month refreshes it', async () => {
     const projectId = await createProject('BA-NEAR')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '82.00', new Date('2026-05-10T10:00:00Z'))
 
     const first = await runBudgetAlert(t.db, { now: NOW })
     expect(first.nearlyUsedDispatched).toBeGreaterThanOrEqual(1)
-    const rows = await nearlyRows(projectId)
+    const rows = await episodes('budget-nearly-used', projectId)
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.recipient_teammate_id).toBe(priyaId)
-    expect(rows[0]!.severity).toBe('info')
-    expect(rows[0]!.subject).toBe('Project BA-NEAR has used 82% of its May budget')
-    expect(rows[0]!.body).toMatchObject({
+    expect(rows[0]!.open).toBe(true)
+    expect(rows[0]!.subject_key).toBe(`project:${projectId}:${MONTH}`)
+    expect(rows[0]!.region_id).toBe(regionId)
+    expect(rows[0]!.facts.line).toBe('Project BA-NEAR has used 82% of its May budget')
+    expect(rows[0]!.facts).toMatchObject({
       project: 'BA-NEAR',
+      projectName: 'Project BA-NEAR',
       usedUsd: 82,
       capUsd: 100,
+      thresholdPct: 0.8,
       dayOfMonth: 15,
       daysInMonth: 31,
-      month: '2026-05',
+      month: MONTH,
+      href: '/projects/BA-NEAR',
     })
-    expect(rows[0]!.body.usedPct).toBeCloseTo(0.82, 6)
-    // No over-budget item: it is not over.
-    const [over] = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(over!.c)).toBe(0)
+    expect(rows[0]!.facts.usedPct as number).toBeCloseTo(0.82, 6)
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
 
-    const second = await runBudgetAlert(t.db, { now: NOW })
-    expect(await nearlyRows(projectId)).toHaveLength(1)
+    const second = await runBudgetAlert(t.db, { now: new Date('2026-05-20T12:00:00Z') })
     expect(second.nearlyUsedSkippedExisting).toBeGreaterThanOrEqual(1)
+    const again = await episodes('budget-nearly-used', projectId)
+    expect(again).toHaveLength(1)
+    expect(again[0]!.id).toBe(rows[0]!.id)
+    expect(again[0]!.open).toBe(true)
+    expect(again[0]!.facts.dayOfMonth).toBe(20)
   })
 
-  it('NEARLY USED: a dismissed item still suppresses the rest of the month', async () => {
-    const projectId = await createProject('BA-NEAR-DISMISSED')
-    await createBaselineAllocation(projectId, '100.00')
-    await recordSpend(projectId, '85.00', new Date('2026-05-10T10:00:00Z'))
+  it('NEARLY USED: under 80% gets nothing; exactly 80% and exactly the cap are nearly used, not over', async () => {
+    const under = await createProject('BA-NEAR-UNDER')
+    await createBaselineAllocation(under, '100.00')
+    await recordSpend(under, '79.00', new Date('2026-05-10T10:00:00Z'))
+    const at80 = await createProject('BA-NEAR-AT80')
+    await createBaselineAllocation(at80, '100.00')
+    await recordSpend(at80, '80.00', new Date('2026-05-10T10:00:00Z'))
+    const atCap = await createProject('BA-NEAR-ATCAP')
+    await createBaselineAllocation(atCap, '100.00')
+    await recordSpend(atCap, '100.00', new Date('2026-05-10T10:00:00Z'))
+
     await runBudgetAlert(t.db, { now: NOW })
-    await t.client`UPDATE inbox_item SET ack_state = 'dismissed'
-      WHERE category = 'budget-nearly-used' AND related_entity_id = ${projectId}::uuid`
-    await runBudgetAlert(t.db, { now: new Date('2026-05-20T12:00:00Z') })
-    expect(await nearlyRows(projectId)).toHaveLength(1)
+    expect(await episodes('budget-nearly-used', under)).toHaveLength(0)
+    expect((await openCondition('budget-nearly-used', at80))!.facts.line).toBe('Project BA-NEAR-AT80 has used 80% of its May budget')
+    expect((await openCondition('budget-nearly-used', atCap))!.facts.line).toBe('Project BA-NEAR-ATCAP has used 100% of its May budget')
+    expect(await episodes('over-budget', atCap)).toHaveLength(0)
   })
 
-  it('NEARLY USED: under 80% gets nothing', async () => {
-    const projectId = await createProject('BA-NEAR-UNDER')
+  it('NEARLY USED: the percentage is floored, so 99.7% never reads "100%"', async () => {
+    const projectId = await createProject('BA-NEAR-FLOOR')
     await createBaselineAllocation(projectId, '100.00')
-    await recordSpend(projectId, '79.00', new Date('2026-05-10T10:00:00Z'))
+    await recordSpend(projectId, '99.70', new Date('2026-05-10T10:00:00Z'))
+
     await runBudgetAlert(t.db, { now: NOW })
-    expect(await nearlyRows(projectId)).toHaveLength(0)
+    const row = await openCondition('budget-nearly-used', projectId)
+    expect(row!.facts.line).toBe('Project BA-NEAR-FLOOR has used 99% of its May budget')
   })
 
-  it('NEARLY USED: a project that jumps from 70% to 105% between runs gets the over-budget alert only', async () => {
+  it('NEARLY USED: a project that jumps from 70% to 105% between runs is over budget only', async () => {
     const projectId = await createProject('BA-NEAR-JUMP')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '70.00', new Date('2026-05-10T10:00:00Z'))
     await runBudgetAlert(t.db, { now: NOW })
-    expect(await nearlyRows(projectId)).toHaveLength(0)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
 
     await recordSpend(projectId, '35.00', new Date('2026-05-16T10:00:00Z'))
     await runBudgetAlert(t.db, { now: new Date('2026-05-17T12:00:00Z') })
-    expect(await nearlyRows(projectId)).toHaveLength(0)
-    const [over] = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(Number(over!.c)).toBeGreaterThanOrEqual(1)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
   })
 
-  it('NEARLY USED: never after the over-budget alert while the budget is the same, even when spend falls back under the cap', async () => {
+  it('NEARLY USED: going over clears "nearly" and opens "over"', async () => {
+    const projectId = await createProject('BA-NEAR-OVER')
+    await createBaselineAllocation(projectId, '100.00')
+    await recordSpend(projectId, '85.00', new Date('2026-05-10T10:00:00Z'))
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await openCondition('budget-nearly-used', projectId)).toBeDefined()
+
+    await recordSpend(projectId, '20.00', new Date('2026-05-16T10:00:00Z'))
+    const res = await runBudgetAlert(t.db, { now: new Date('2026-05-17T12:00:00Z') })
+    expect(res.cleared).toBeGreaterThanOrEqual(1)
+    const nearly = await episodes('budget-nearly-used', projectId)
+    expect(nearly).toHaveLength(1)
+    expect(nearly[0]!.open).toBe(false)
+    const over = await openCondition('over-budget', projectId)
+    expect(over!.facts.line).toBe('Project BA-NEAR-OVER was $5.00 over its May budget at an hourly check')
+  })
+
+  it('NEARLY USED: a budget raised so spend is under 80% again clears it', async () => {
+    const projectId = await createProject('BA-NEAR-RAISED-UNDER')
+    await createBaselineAllocation(projectId, '100.00')
+    await recordSpend(projectId, '82.00', new Date('2026-05-10T10:00:00Z'))
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await openCondition('budget-nearly-used', projectId)).toBeDefined()
+
+    await addTopUp(projectId, '100.00', '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)')
+    await runBudgetAlert(t.db, { now: new Date('2026-05-16T12:00:00Z') })
+    const rows = await episodes('budget-nearly-used', projectId)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.open).toBe(false)
+  })
+
+  it('NEARLY USED: spend corrected back under an unchanged cap clears "over" and opens "nearly" on the corrected figure', async () => {
     const projectId = await createProject('BA-NEAR-AFTER')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '120.00', new Date('2026-05-10T10:00:00Z'))
     await runBudgetAlert(t.db, { now: NOW })
-    // A spend correction (a provisional row) leaves the confirmed figure at 85%
-    // of an UNCHANGED $100 budget: the over-budget item still suppresses.
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
+
     await t.client`UPDATE attribution_record SET identity_state = 'provisional'
       WHERE project_id = ${projectId}::uuid`
     await recordSpend(projectId, '85.00', new Date('2026-05-11T10:00:00Z'))
     await runBudgetAlert(t.db, { now: new Date('2026-05-16T12:00:00Z') })
-    expect(await nearlyRows(projectId)).toHaveLength(0)
-    // Nor does a correction close the over-budget item: the budget did not move.
-    const [open] = await t.client<{ c: string }[]>`
-      SELECT COUNT(*)::text AS c FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid
-         AND ack_state IN ('unread', 'read', 'acknowledged')`
-    expect(Number(open!.c)).toBeGreaterThanOrEqual(1)
+    expect(await openCondition('over-budget', projectId)).toBeUndefined()
+    const nearly = await openCondition('budget-nearly-used', projectId)
+    expect(nearly!.facts.usedUsd).toBe(85)
+    expect(nearly!.facts.capUsd).toBe(100)
   })
 
-  /*
-   * #631 changes the rule this used to pin ("never after the over-budget alert,
-   * even after a top-up"): a raised budget is a new question, so its 80% is told
-   * once. A $40 top-up takes the budget in force to $140 with $120 spent (86%).
-   */
-  it('NEARLY USED: a top-up past the overrun closes the over-budget item and raises one 80% item for the new budget', async () => {
+  it('NEARLY USED: a top-up past the overrun clears "over" and opens one "nearly" for the new budget', async () => {
     const projectId = await createProject('BA-NEAR-RAISED')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '120.00', new Date('2026-05-10T10:00:00Z'))
     await runBudgetAlert(t.db, { now: NOW })
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '40.00',
-      effective: '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'top-up',
-      auditEventId: await newAuditId(),
-    })
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
+
+    await addTopUp(projectId, '40.00', '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)')
     await runBudgetAlert(t.db, { now: new Date('2026-05-16T12:00:00Z') })
-    const near = await nearlyRows(projectId)
+    expect(await openCondition('over-budget', projectId)).toBeUndefined()
+    const near = await episodes('budget-nearly-used', projectId)
     expect(near).toHaveLength(1)
-    expect(near[0]!.body.capUsd).toBe(140)
+    expect(near[0]!.open).toBe(true)
+    expect(near[0]!.facts.capUsd).toBe(140)
+
     await runBudgetAlert(t.db, { now: new Date('2026-05-16T13:00:00Z') })
-    expect(await nearlyRows(projectId)).toHaveLength(1)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(1)
   })
 
   it('NEARLY USED: a project with no budget gets nothing', async () => {
     const projectId = await createProject('BA-NEAR-NOBUDGET')
     await recordSpend(projectId, '82.00', new Date('2026-05-10T10:00:00Z'))
     await runBudgetAlert(t.db, { now: NOW })
-    expect(await nearlyRows(projectId)).toHaveLength(0)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
   })
 })
 
-/*
- * #631: alerts follow the budget. The issue's acceptance, on an injected clock:
- * over at $1,000, top up to $1,500, the next run closes the item; spend passes
- * $1,500, the next run raises one new item naming $1,500; a further run none.
- */
-describe('runBudgetAlert: alerts follow the budget (#631)', () => {
-  const overRows = (projectId: string) => t.client<
-    { ack_state: string; subject: string; body: Record<string, unknown> }[]
-  >`
-    SELECT DISTINCT ON (created_at, subject) ack_state, subject, body::jsonb AS body
-      FROM inbox_item
-     WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid
-     ORDER BY created_at, subject`
-
-  it('a top-up closes the item; a new overrun of the raised budget is told once', async () => {
+describe('runBudgetAlert: cleared when dealt with', () => {
+  it('a top-up above spend clears it on the next run; a new overrun of the raised budget is a new episode, opened once', async () => {
     const projectId = await createProject('BA-RAISE')
     await createBaselineAllocation(projectId, '1000.00')
     await recordSpend(projectId, '1013.00', new Date('2026-05-05T10:00:00Z'))
     await runBudgetAlert(t.db, { now: new Date('2026-05-06T12:00:00Z') })
-    let rows = await overRows(projectId)
+    let rows = await episodes('over-budget', projectId)
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.subject).toBe('Project BA-RAISE is $13 over its May budget')
+    expect(rows[0]!.facts.line).toBe('Project BA-RAISE was $13.00 over its May budget at an hourly check')
 
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '500.00',
-      effective: '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'top-up',
-      auditEventId: await newAuditId(),
-    })
-    // A reader acknowledged it before the top-up: the system close has no actor.
-    await t.client`UPDATE inbox_item SET ack_state = 'acknowledged', ack_by = ${priyaId}::uuid
-      WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    const closing = await runBudgetAlert(t.db, { now: new Date('2026-05-10T12:00:00Z') })
-    expect(closing.budgetRaisedClosed).toBeGreaterThanOrEqual(1)
-    const [actor] = await t.client<{ ack_by: string | null }[]>`
-      SELECT ack_by::text AS ack_by FROM inbox_item
-       WHERE category = 'over-budget' AND related_entity_id = ${projectId}::uuid`
-    expect(actor!.ack_by).toBeNull()
-    rows = await overRows(projectId)
+    await addTopUp(projectId, '500.00', '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)')
+    const clearing = await runBudgetAlert(t.db, { now: new Date('2026-05-10T12:00:00Z') })
+    expect(clearing.cleared).toBeGreaterThanOrEqual(1)
+    rows = await episodes('over-budget', projectId)
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.ack_state).toBe('resolved')
-    expect(rows[0]!.body).toMatchObject({ closed_reason: 'budget-raised', closed_cap_usd: 1500 })
+    expect(rows[0]!.open).toBe(false)
+    expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
 
     await recordSpend(projectId, '500.00', new Date('2026-05-11T10:00:00Z'))
-    await runBudgetAlert(t.db, { now: new Date('2026-05-12T12:00:00Z') })
-    rows = await overRows(projectId)
+    const reopening = await runBudgetAlert(t.db, { now: new Date('2026-05-12T12:00:00Z') })
+    expect(reopening.alertsDispatched).toBeGreaterThanOrEqual(1)
+    rows = await episodes('over-budget', projectId)
     expect(rows).toHaveLength(2)
-    expect(rows[1]!.ack_state).toBe('unread')
-    expect(rows[1]!.body.capUsd).toBe(1500)
-    expect(rows[1]!.subject).toBe('Project BA-RAISE is $13 over its May budget')
+    expect(rows[0]!.open).toBe(false)
+    expect(rows[1]!.open).toBe(true)
+    expect(rows[1]!.subject_key).toBe(rows[0]!.subject_key)
+    expect(rows[1]!.facts.capUsd).toBe(1500)
+    expect(rows[1]!.facts.line).toBe('Project BA-RAISE was $13.00 over its May budget at an hourly check')
 
     await runBudgetAlert(t.db, { now: new Date('2026-05-12T13:00:00Z') })
-    expect(await overRows(projectId)).toHaveLength(2)
+    expect(await episodes('over-budget', projectId)).toHaveLength(2)
   })
 
-  it('a top-up still closes the alert when the project\'s spend has since fallen to nothing', async () => {
+  it('it clears when the project\'s spend has since fallen to nothing (a correction, then a top-up)', async () => {
     const projectId = await createProject('BA-RAISE-ZERO')
     await createBaselineAllocation(projectId, '100.00')
     await recordSpend(projectId, '150.00', new Date('2026-05-05T10:00:00Z'))
     await runBudgetAlert(t.db, { now: new Date('2026-05-06T12:00:00Z') })
-    expect((await overRows(projectId))[0]!.ack_state).toBe('unread')
-    // A correction takes every confirmed row out of the figure, then a top-up lands.
+    expect(await openCondition('over-budget', projectId)).toBeDefined()
     await t.client`UPDATE attribution_record SET identity_state = 'provisional' WHERE project_id = ${projectId}::uuid`
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '100.00',
-      effective: '[2026-05-07T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'top-up',
-      auditEventId: await newAuditId(),
-    })
+    await addTopUp(projectId, '100.00', '[2026-05-07T00:00:00+00,2026-06-01T00:00:00+00)')
     await runBudgetAlert(t.db, { now: new Date('2026-05-08T12:00:00Z') })
-    const rows = await overRows(projectId)
+    const rows = await episodes('over-budget', projectId)
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.ack_state).toBe('resolved')
-    expect(rows[0]!.body).toMatchObject({ closed_reason: 'budget-raised', closed_cap_usd: 200 })
+    expect(rows[0]!.open).toBe(false)
   })
 
-  it('an item with no capUsd counts as the same budget: never closed by a top-up, still suppresses', async () => {
-    const projectId = await createProject('BA-LEGACY')
-    await createBaselineAllocation(projectId, '100.00')
-    await t.db.insert(schema.allocation).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      budgetUsd: '50.00',
-      effective: '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)',
-      allocationKind: 'top-up',
-      auditEventId: await newAuditId(),
-    })
-    await recordSpend(projectId, '160.00', new Date('2026-05-05T10:00:00Z'))
-    await t.client`
-      INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body,
-                              related_entity_kind, related_entity_id, created_at)
-      VALUES (${priyaId}::uuid, 'over-budget', 'attention', 'Project BA-LEGACY is $10 over budget',
-              '{"project":"BA-LEGACY"}'::jsonb, 'project', ${projectId}::uuid, '2026-05-06T12:00:00Z')`
+  it('a project whose end date passes is cleared; one already ended is never reported', async () => {
+    const ending = await createProject('BA-ENDING')
+    await createBaselineAllocation(ending, '100.00')
+    await recordSpend(ending, '150.00', new Date('2026-05-10T10:00:00Z'))
+    const nearlyEnding = await createProject('BA-ENDING-NEAR')
+    await createBaselineAllocation(nearlyEnding, '100.00')
+    await recordSpend(nearlyEnding, '90.00', new Date('2026-05-10T10:00:00Z'))
+    const ended = await createProject('BA-ENDED')
+    await createBaselineAllocation(ended, '100.00')
+    await recordSpend(ended, '150.00', new Date('2026-05-10T10:00:00Z'))
+    await t.client`UPDATE project SET end_date = '2026-05-16T00:00:00Z' WHERE id IN (${ending}::uuid, ${nearlyEnding}::uuid)`
+    await t.client`UPDATE project SET end_date = '2026-05-12T00:00:00Z' WHERE id = ${ended}::uuid`
+
     await runBudgetAlert(t.db, { now: NOW })
-    const rows = await overRows(projectId)
-    expect(rows).toHaveLength(1)
-    expect(rows[0]!.ack_state).toBe('unread')
+    expect(await openCondition('over-budget', ending)).toBeDefined()
+    expect(await openCondition('budget-nearly-used', nearlyEnding)).toBeDefined()
+    expect(await episodes('over-budget', ended)).toHaveLength(0)
+
+    const res = await runBudgetAlert(t.db, { now: new Date('2026-05-17T12:00:00Z') })
+    expect(res.cleared).toBeGreaterThanOrEqual(2)
+    const over = await episodes('over-budget', ending)
+    expect(over).toHaveLength(1)
+    expect(over[0]!.open).toBe(false)
+    const nearly = await episodes('budget-nearly-used', nearlyEnding)
+    expect(nearly).toHaveLength(1)
+    expect(nearly[0]!.open).toBe(false)
+    expect(await episodes('over-budget', ended)).toHaveLength(0)
+  })
+
+  it('a new month is a new key: the May episode is cleared and June\'s opens with June\'s words', async () => {
+    const projectId = await createProject('BA-MONTH')
+    await createBaselineAllocation(projectId, '100.00')
+    await createBaselineAllocation(projectId, '100.00', '[2026-06-01T00:00:00+00,2026-07-01T00:00:00+00)')
+    await recordSpend(projectId, '150.00', new Date('2026-05-10T10:00:00Z'))
+    await runBudgetAlert(t.db, { now: NOW })
+    expect((await openCondition('over-budget', projectId))!.subject_key).toBe(`project:${projectId}:2026-05`)
+
+    const quiet = await runBudgetAlert(t.db, { now: new Date('2026-06-02T12:00:00Z') })
+    expect(quiet.cleared).toBeGreaterThanOrEqual(1)
+    expect(await openCondition('over-budget', projectId)).toBeUndefined()
+
+    await recordSpend(projectId, '130.00', new Date('2026-06-03T10:00:00Z'))
+    const june = await runBudgetAlert(t.db, { now: new Date('2026-06-04T12:00:00Z') })
+    expect(june.alertsDispatched).toBeGreaterThanOrEqual(1)
+    const rows = await episodes('over-budget', projectId)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.subject_key).toBe(`project:${projectId}:2026-05`)
+    expect(rows[0]!.open).toBe(false)
+    expect(rows[1]!.subject_key).toBe(`project:${projectId}:2026-06`)
+    expect(rows[1]!.open).toBe(true)
+    expect(rows[1]!.facts.month).toBe('2026-06')
+    expect(rows[1]!.facts.line).toBe('Project BA-MONTH was $30.00 over its June budget at an hourly check')
   })
 })
 
-/*
- * #630: alerts about a period close when the period is over, after 7 days'
- * grace. Items are planted with their real created_at; the sweep runs inside
- * runBudgetAlert, on the run's injected clock.
- */
-describe('runBudgetAlert: alerts close when their period is over (#630)', () => {
-  async function plant(
-    category: string,
-    createdAt: string,
-    opts: { body?: Record<string, unknown>; ackState?: string } = {},
-  ): Promise<string> {
-    const [row] = await t.client<{ id: string }[]>`
-      INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body, ack_state, created_at)
-      VALUES (${priyaId}::uuid, ${category}, 'attention', ${`planted ${category}`},
-              ${JSON.stringify(opts.body ?? {})}::jsonb, ${opts.ackState ?? 'unread'}, ${createdAt}::timestamptz)
-      RETURNING id::text AS id`
-    return row!.id
-  }
-  const stateOf = async (id: string) => {
-    const [row] = await t.client<{ ack_state: string; ack_at: string | null; ack_by: string | null; body: Record<string, unknown> }[]>`
-      SELECT ack_state, ack_at::text AS ack_at, ack_by::text AS ack_by, body::jsonb AS body FROM inbox_item WHERE id = ${id}::uuid`
-    return row!
-  }
+describe('runBudgetAlert: agent run cost (C5)', () => {
+  const ON = 'https://acct.blob.core.windows.net/exports'
+  const FOUNDRY_AGENT = '9a1e0000-0000-4000-8000-0000000000b1'
+  const MANUAL_AGENT = '9a1e0000-0000-4000-8000-0000000000b2'
 
-  it('an item raised 3 days before month end is open on the 2nd and closed on the 5th', async () => {
-    const id = await plant('over-budget', '2026-07-28T12:00:00Z', { body: { month: '2026-07' } })
-    await runBudgetAlert(t.db, { now: new Date('2026-08-02T12:00:00Z') })
-    expect((await stateOf(id)).ack_state).toBe('unread')
-
-    const res = await runBudgetAlert(t.db, { now: new Date('2026-08-05T12:00:00Z') })
-    expect(res.periodEndedClosed).toBeGreaterThanOrEqual(1)
-    const closed = await stateOf(id)
-    expect(closed.ack_state).toBe('resolved')
-    expect(closed.ack_at).not.toBeNull()
-    expect(closed.ack_by).toBeNull()
-    expect(closed.body).toMatchObject({ month: '2026-07', closed_reason: 'period-ended', closed_month: '2026-07' })
-  })
-
-  it('closes each monthly category, taking the month from created_at when the body has none', async () => {
-    const ids = await Promise.all(
-      ['budget-nearly-used', 'untagged-backlog', 'over-attribution', 'reconciliation-gap'].map((c) =>
-        plant(c, '2026-09-10T08:00:00Z', { ackState: c === 'over-attribution' ? 'acknowledged' : 'read' }),
-      ),
-    )
-    // A reader acknowledged one before the sweep: the system close has no actor.
-    await t.client`UPDATE inbox_item SET ack_by = ${priyaId}::uuid WHERE id = ANY(${ids}::uuid[])`
-    await runBudgetAlert(t.db, { now: new Date('2026-10-20T12:00:00Z') })
-    for (const id of ids) {
-      const row = await stateOf(id)
-      expect(row.ack_state).toBe('resolved')
-      expect(row.ack_by).toBeNull()
-      expect(row.body).toMatchObject({ closed_reason: 'period-ended', closed_month: '2026-09' })
+  async function withSource<T>(fn: () => Promise<T>): Promise<T> {
+    const before = process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL
+    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
+    try {
+      return await fn()
+    } finally {
+      if (before === undefined) delete process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL
+      else process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = before
     }
+  }
+
+  async function clean() {
+    await t.client`DELETE FROM agent_project_link`
+    await t.client`DELETE FROM agent_cost_day`
+    await t.client`DELETE FROM agent`
+    await t.client`DELETE FROM agent_cost_read_status`
+  }
+
+  it('counts a delivered Foundry agent day toward the cap, so a project over only with agent cost opens', async () => {
+    await clean()
+    const projectId = await createProject('BA-AGENT-OVER')
+    await createBaselineAllocation(projectId, '100.00')
+    await t.client`INSERT INTO agent (id, kind, foundry_resource, name) VALUES (${FOUNDRY_AGENT}::uuid, 'foundry', 'acct-one', 'triage')`
+    await t.client`INSERT INTO agent_cost_day (agent_id, day, cost_usd, billing_currency, cost_billing, run_id) VALUES (${FOUNDRY_AGENT}::uuid, '2026-05-10', 150, 'USD', 150, 'r')`
+    await t.client`INSERT INTO agent_project_link (agent_id, project_id, from_day) VALUES (${FOUNDRY_AGENT}::uuid, ${projectId}::uuid, '2026-05-01')`
+    await t.client`INSERT INTO agent_cost_read_status (id, delivered_through, first_tagged_day) VALUES (1, '2026-05-14', '2026-05-01')`
+    await withSource(() => runBudgetAlert(t.db, { now: NOW }))
+    const open = await openCondition('over-budget', projectId)
+    expect(open?.facts.usedUsd).toBe(150)
+    await clean()
   })
 
-  it('leaves this month alone, and never touches categories with their own ending', async () => {
-    const current = await plant('over-budget', '2026-10-02T08:00:00Z')
-    const others = await Promise.all(
-      [
-        'project-request',
-        'quota-request',
-        'went-silent',
-        'sync-conflict',
-        'copilot-bill-unclassified',
-        'copilot-bill-unsettled',
-        'project-ending-soon',
-      ].map((c) => plant(c, '2026-06-01T08:00:00Z')),
-    )
-    await runBudgetAlert(t.db, { now: new Date('2026-10-20T12:00:00Z') })
-    expect((await stateOf(current)).ack_state).toBe('unread')
-    for (const id of others) expect((await stateOf(id)).ack_state).toBe('unread')
+  it('off: agent cost is ignored and no agent table is read', async () => {
+    await clean()
+    const projectId = await createProject('BA-AGENT-OFF')
+    await createBaselineAllocation(projectId, '100.00')
+    await recordSpend(projectId, '20.00', new Date('2026-05-10T10:00:00Z'))
+    await t.client`INSERT INTO agent (id, kind, foundry_resource, name) VALUES (${FOUNDRY_AGENT}::uuid, 'foundry', 'acct-one', 'triage')`
+    await t.client`INSERT INTO agent_cost_day (agent_id, day, cost_usd, billing_currency, cost_billing, run_id) VALUES (${FOUNDRY_AGENT}::uuid, '2026-05-10', 150, 'USD', 150, 'r')`
+    await t.client`INSERT INTO agent_project_link (agent_id, project_id, from_day) VALUES (${FOUNDRY_AGENT}::uuid, ${projectId}::uuid, '2026-05-01')`
+    await runBudgetAlert(t.db, { now: NOW })
+    expect(await episodes('over-budget', projectId)).toHaveLength(0)
+    await clean()
   })
 
-  it('does not reopen or rewrite a dismissed item', async () => {
-    const id = await plant('over-budget', '2026-06-03T08:00:00Z', { ackState: 'dismissed' })
-    await runBudgetAlert(t.db, { now: new Date('2026-10-20T12:00:00Z') })
-    const row = await stateOf(id)
-    expect(row.ack_state).toBe('dismissed')
-    expect(row.body.closed_reason).toBeUndefined()
-  })
+  it('a linked manual agent keeps an open condition open and raises no second one', async () => {
+    await clean()
+    const over = await createProject('BA-AGENT-KEEP')
+    await createBaselineAllocation(over, '100.00')
+    await recordSpend(over, '150.00', new Date('2026-05-10T10:00:00Z'))
+    await runBudgetAlert(t.db, { now: NOW })
+    expect((await openCondition('over-budget', over))?.open).toBe(true)
 
-  it('a spending-fast item closes once its ISO week is over and 7 days have passed', async () => {
-    // Wednesday 7 Oct 2026; its week starts Monday 5 Oct.
-    const id = await plant('velocity-warning', '2026-10-07T09:00:00Z')
-    // Monday 12 Oct: a new week, but only 5 days old.
-    await runBudgetAlert(t.db, { now: new Date('2026-10-12T09:00:00Z') })
-    expect((await stateOf(id)).ack_state).toBe('unread')
-    // Thursday 15 Oct: past the week and the grace.
-    await runBudgetAlert(t.db, { now: new Date('2026-10-15T09:00:00Z') })
-    const row = await stateOf(id)
-    expect(row.ack_state).toBe('resolved')
-    expect(row.body).toMatchObject({ closed_reason: 'period-ended', closed_week_start: '2026-10-05' })
+    await t.client`INSERT INTO agent (id, kind, name, region_id) VALUES (${MANUAL_AGENT}::uuid, 'copilot-studio', 'Onboarding helper', ${regionId}::uuid)`
+    await t.client`INSERT INTO agent_project_link (agent_id, project_id, from_day) VALUES (${MANUAL_AGENT}::uuid, ${over}::uuid, '2026-05-01')`
+    const result = await withSource(() => runBudgetAlert(t.db, { now: NOW }))
+    expect(result.incompleteSkipped).toBeGreaterThanOrEqual(1)
+    const kept = await openCondition('over-budget', over)
+    expect(kept?.open).toBe(true)
+    expect(await episodes('over-budget', over)).toHaveLength(1)
+    expect(kept?.facts.line).not.toContain('last hourly check')
+    expect(kept?.facts.notJudgedSince).toBe(NOW.toISOString())
+    expect(kept?.facts.line).toBe('Project BA-AGENT-KEEP was $50.00 over its May budget at an hourly check; later checks could not judge it, because its month total is incomplete')
+    expect(kept?.facts.usedUsd).toBe(150)
+    const later = new Date(NOW.getTime() + 3_600_000)
+    await withSource(() => runBudgetAlert(t.db, { now: later }))
+    const still = await openCondition('over-budget', over)
+    expect(still?.facts.notJudgedSince).toBe(NOW.toISOString())
+    expect(still?.facts.line).toBe(kept?.facts.line)
+    await t.client`DELETE FROM agent_project_link`
+    await runBudgetAlert(t.db, { now: later })
+    const judged = await openCondition('over-budget', over)
+    expect(judged?.facts.notJudgedSince).toBeUndefined()
+    expect(judged?.facts.line).toBe('Project BA-AGENT-KEEP was $50.00 over its May budget at an hourly check')
+    await clean()
   })
 })

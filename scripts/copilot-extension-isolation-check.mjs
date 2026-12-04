@@ -1,31 +1,4 @@
 #!/usr/bin/env node
-/*
- * Copilot extension isolation check: run by hand on every Copilot CLI upgrade, beside
- * scripts/copilot-usage-e2e.mjs (docs/design/copilot-usage-extension.md §Risk).
- *
- * Setup turns on Copilot's EXTENSIONS feature so the CLI loads the TokenScope usage
- * extension. That also lets a repository's own `.github/extensions` run as code where
- * Copilot loads project extensions: interactive sessions, and prompt mode with
- * GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS=true. That is ACCEPTED (design §Risk: a trusted
- * repository can already run code through `.github/hooks/`, and the Copilot App loads
- * extensions by default). This check pins what the posture relies on, with a probe
- * plugin that records which extensions each session reports loaded, from a throwaway
- * repo carrying its own extension, in a throwaway COPILOT_HOME:
- *   - the feature still loads plugin extensions (else capture silently stops);
- *   - in default prompt mode, the repo's extension does not run, whether or not the
- *     repo is in Copilot's trustedFolders (a CLI change here widens exposure);
- * and it REPORTS, without failing, whether the repo's extension runs once project
- * extensions are enabled, so a change in the accepted behaviour is visible (or
- * INCONCLUSIVE, failing, when even the probe did not load). Settings are written by
- * setup's own enableExtensionsFeature, so the runs also prove extension mode
- * load_only still loads plugin extensions.
- *
- * Needs an authenticated Copilot CLI; it copies the account's Copilot config into the
- * throwaway home without printing it. Extensions load at session start, so it needs no
- * successful model call. Three short sessions.
- *
- *   node scripts/copilot-extension-isolation-check.mjs [--copilot <bin>]
- */
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
@@ -43,10 +16,7 @@ function runCase({ trusted, projectMode = false }) {
     const realConfig = join(process.env.COPILOT_HOME || join(homedir(), '.copilot'), 'config.json')
     if (!existsSync(realConfig)) throw new Error(`no Copilot config at ${realConfig}: sign in to Copilot first`)
     mkdirSync(join(root, 'repo'))
-    const repo = realpathSync(join(root, 'repo')) // Copilot matches trusted folders by real path
-    // A parsed copy, never printed: this host's installed plugins must not load; keys
-    // that would override settings.json are dropped; in the trusted case the throwaway
-    // repo is added to trustedFolders, the risky case (a repository the developer trusts).
+    const repo = realpathSync(join(root, 'repo'))
     const raw = readFileSync(realConfig, 'utf8')
     let cfg
     try {
@@ -56,14 +26,13 @@ function runCase({ trusted, projectMode = false }) {
         cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''))
       }
     } catch {
-      throw new Error(`cannot parse ${realConfig}`) // never the parser's message: it quotes the file
+      throw new Error(`cannot parse ${realConfig}`)
     }
     cfg.installedPlugins = []
     delete cfg.enabledFeatureFlags
     delete cfg.extensions
     cfg.trustedFolders = trusted ? [...(Array.isArray(cfg.trustedFolders) ? cfg.trustedFolders : []), repo] : []
     writeFileSync(join(home, 'config.json'), JSON.stringify(cfg), { mode: 0o600 })
-    // The settings setup writes (extensions on, load_only), by the real setup function.
     if (enableExtensionsFeature(join(home, 'settings.json')) !== 'enabled') throw new Error('setup could not enable extensions')
 
     const loadedLog = join(root, 'extensions-loaded.json')
@@ -99,8 +68,6 @@ session.on((e) => {
       encoding: 'utf8',
       timeout: 240_000,
     })
-    // Extensions load at session start, before any model call, so the verdict stands on
-    // the extensions_loaded record even if the model call itself was refused.
     const loaded = existsSync(loadedLog) ? JSON.parse(readFileSync(loadedLog, 'utf8')) : null
     if (r.status !== 0 && !loaded) throw new Error(`copilot exited ${r.status}: ${(r.stderr || r.stdout || '').slice(-400)}`)
     const failures = []

@@ -1,25 +1,6 @@
 <script setup lang="ts">
-/*
- * OAuth consent page. GET /api/v1/oauth/authorize validates the session + client
- * and 302s here; Approve/Deny POSTs back with Accept: application/json and gets
- * the callback URL as DATA. An approved LOOPBACK callback (RFC 8252 native app)
- * is delivered in a small popup opened on the Approve click (a navigation, so
- * Local Network Access does not block it), and this page stays in view behind
- * it. It polls /api/v1/oauth/code-status: redeemed → close the popup, Connected;
- * not redeemed within UNDELIVERED_AFTER_MS → the loopback is unreachable (a
- * client in a container or over SSH), so it closes the popup, whose browser
- * error page would otherwise sit in front, and leads with the paste-back steps
- * (#478). The words follow Claude Code's own prompt for an MCP sign-in, which
- * asks for "the URL from your browser's address bar" at `URL >`.
- *
- * Closing the popup after it has navigated needs the window handle to survive
- * the cross-origin navigation, so this page is served with COOP
- * `same-origin-allow-popups` (nuxt.config.ts routeRules); the site default
- * `same-origin` severs it.
- */
 import { isAllowedCallbackScheme, isLoopbackCallback } from '#shared/oauth-callback'
 import type { AuthorizeResult } from '#shared/schemas/oauth'
-// Shared with the server grant-review UIs so consent + review read the same words.
 import { oauthScopeLabel as scopeLabel } from '#shared/oauth-scopes'
 
 definePageMeta({ layout: false })
@@ -43,18 +24,7 @@ const paramError = computed(() => {
   return null
 })
 
-/*
- * Client identity + the effective granted scope set (S6) — fetched from the
- * SAME GET /api/v1/oauth/authorize handler that already validated client_id +
- * redirect_uri against the DB (server/api/v1/oauth/authorize.get.ts), never
- * read from route.query. This page is a directly-navigable Nuxt route, so an
- * attacker can link straight to it with any query params they like — a
- * client_name (or scope list) sourced from route.query would be exactly as
- * trustworthy as whatever the attacker put in the link. Sourcing it from this
- * fetch's response instead means the rendered name/host/scopes are always the
- * server's own validated row for the given client_id, and an unknown scope
- * can never reach scopeLabel() from this page.
- */
+// why(security): client name and scopes come from the validated authorize fetch, never from route.query
 interface ClientInfo {
   client_name: string
   redirect_host: string
@@ -71,8 +41,6 @@ const scopes = computed(() => clientInfo.value?.granted_scopes ?? [])
 
 async function loadClientInfo() {
   if (paramError.value) return
-  // useRequestFetch forwards the SSR cookie (mirrors useSession.ts) — without
-  // it this call would look unauthenticated during server rendering.
   const fetcher: ClientInfoFetcher = import.meta.server
     ? (useRequestFetch() as ClientInfoFetcher)
     : ($fetch as ClientInfoFetcher)
@@ -104,39 +72,23 @@ const submitError = ref<string | null>(null)
 const copied = ref(false)
 const submitAction = ref<'approve' | 'deny' | null>(null)
 
-// Fast while the client should be answering, then slow for a manual paste: ~35
-// requests per consent, inside the per-IP 150/5 min limiter the rest of the app
-// shares. A failed poll (429, 5xx, timeout) waits the slow interval.
+// why(perf): about 35 polls per consent stay inside the per-IP 150 per 5 minutes limiter
 const FAST_POLL_MS = 1000
 const SLOW_POLL_MS = 5000
 const UNDELIVERED_AFTER_MS = 8000
 const POLL_UNTIL_MS = 2 * 60 * 1000
-// A stalled request must not freeze polling, the deadline, or the consent itself.
 const STATUS_TIMEOUT_MS = 4000
 const AUTHORIZE_TIMEOUT_MS = 15_000
 const delivery = ref<'none' | 'delivering' | 'delivered' | 'undelivered'>('none')
-// A popup, not a tab, so this page stays visible behind it. Opened as
-// about:blank in the click (popup blockers allow it) and navigated once the
-// callback URL passes the scheme guard.
 const DELIVERY_POPUP = 'popup,width=480,height=360'
 let blankTab: Window | null = null
-// The popup the code was delivered in, kept to close it once the outcome is
-// known: on redeemed (the client's own page has done its job) and on undelivered
-// (it shows a browser error that would hide the paste-back steps).
 let deliveryPopup: Window | null = null
-// The popup never opened (blocked) or was closed before it could deliver: the
-// cause is the browser, not a container, and the copy says so.
 const popupMissing = ref(false)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let undeliveredTimer: ReturnType<typeof setTimeout> | null = null
 let statusAbort: AbortController | null = null
 let authorizeAbort: AbortController | null = null
 let unmounted = false
-// A deny/error callback for the waiting client, for every scheme the guard
-// allows. Nothing can confirm a client received it (there is no code to poll),
-// so Copy URL stays even after it was sent: an unreachable (e.g. containerized)
-// client can only get it by paste. Open is a click, a user gesture that popup
-// blockers allow.
 const handoffUrl = ref<string | null>(null)
 const handoffSent = ref(false)
 
@@ -157,14 +109,12 @@ onBeforeUnmount(() => {
   authorizeAbort?.abort()
 })
 
-/** The pre-opened tab, if the user has not closed it; navigating a closed one is silently ignored. */
 function takeBlankTab(): Window | null {
   const tab = blankTab && !blankTab.closed ? blankTab : null
   blankTab = null
   return tab
 }
 
-/** Navigate `tab` to `url`; false if it could not be done. */
 function navigate(tab: Window | null, url: string): boolean {
   if (!tab) return false
   try {
@@ -197,7 +147,7 @@ function pollRedeemed(code: string, startedAt: number, lastFailed = false) {
         return
       }
     } catch {
-      failed = true // rate-limited, errored or timed out: unknown, not "not redeemed"
+      failed = true
     } finally {
       clearTimeout(timeout)
       statusAbort = null
@@ -207,7 +157,6 @@ function pollRedeemed(code: string, startedAt: number, lastFailed = false) {
   }, wait)
 }
 
-/** Loopback only. `code` is null for a deny / error callback: hand it over so the client stops waiting, nothing to watch. */
 function startDelivery(url: string, code: string | null) {
   if (unmounted) return
   const popup = takeBlankTab()
@@ -240,8 +189,6 @@ async function handleSubmit(action: 'approve' | 'deny') {
   handoffSent.value = false
   popupMissing.value = false
   submitAction.value = action
-  // Opened synchronously inside the click so popup blockers allow it; it is
-  // navigated only once the callback URL passes the scheme guard.
   if (isLoopbackCallback(redirectUri.value)) {
     blankTab = window.open('', '_blank', DELIVERY_POPUP)
     if (blankTab) blankTab.opener = null
@@ -294,8 +241,7 @@ async function handleSubmit(action: 'approve' | 'deny') {
 function handOffToClient() {
   const url = handoffUrl.value
   if (!url || !isAllowedCallbackScheme(url, window.location.origin)) return
-  // No 'noopener' feature: with it window.open always returns null, so a block
-  // could not be told apart. The opener is severed before the tab runs script.
+  // why(security): window.open is called without 'noopener' (it would return null), so the opener is severed right after; that does not precede the destination's own script.
   const tab = window.open(url, '_blank')
   if (!tab) return
   tab.opener = null
@@ -343,10 +289,6 @@ async function copyCallbackUrl() {
         <p class="mt-1 text-sm text-carbon-2">An MCP client wants to connect to your TokenScope account.</p>
       </div>
 
-      <!-- Server-verified client identity — NEVER sourced from route.query
-           (see loadClientInfo). "Self-registered, unverified" is honest: RFC
-           7591 registration is open, so this is what the registrant CALLED
-           itself, not a vetted identity. -->
       <div
         v-if="clientInfo"
         class="mb-4 rounded-lg border border-rag-amber/40 bg-rag-amber/10 px-3 py-2.5"
@@ -380,13 +322,11 @@ async function copyCallbackUrl() {
         {{ submitError }}
       </div>
 
-      <!-- Approved + redeemed: the client has its token -->
       <div v-else-if="callbackUrl && submitAction === 'approve' && delivery === 'delivered'" class="rounded-lg border border-rag-green/30 bg-rag-green/5 p-3" data-testid="authorize-delivered">
         <p class="text-sm font-semibold text-rag-green">Connected</p>
         <p class="mt-1 text-xs text-carbon-2">Your MCP client is signed in. You can close this window.</p>
       </div>
 
-      <!-- Approved, not picked up: the paste-back steps lead (#478), in Claude Code's words -->
       <div v-else-if="callbackUrl && submitAction === 'approve' && delivery === 'undelivered'" class="space-y-3" data-testid="authorize-approved">
         <div class="rounded-lg border border-rag-amber/40 bg-rag-amber/10 p-3" data-testid="authorize-undelivered">
           <p class="text-sm font-semibold text-carbon">Finish signing in from your terminal</p>
@@ -417,7 +357,6 @@ async function copyCallbackUrl() {
         </button>
       </div>
 
-      <!-- Approved → callback URL; Copy URL is the paste-back path while delivering, or when delivery is not attempted -->
       <div v-else-if="callbackUrl && submitAction === 'approve'" class="space-y-3" data-testid="authorize-approved">
         <div class="rounded-lg border border-rag-green/30 bg-rag-green/5 p-3">
           <p class="text-sm font-semibold text-rag-green">Authorization approved</p>
@@ -440,13 +379,11 @@ async function copyCallbackUrl() {
         </button>
       </div>
 
-      <!-- Denied -->
       <div v-else-if="callbackUrl && submitAction === 'deny'" class="rounded-lg border border-rag-red/30 bg-rag-red/5 p-3" data-testid="authorize-denied">
         <p class="text-sm font-semibold text-rag-red">Authorization denied.</p>
         <p class="mt-1 text-xs text-carbon-2">You may close this window.</p>
       </div>
 
-      <!-- Deny / error callback: kept, since nothing can confirm the client received it -->
       <div v-if="handoffUrl" class="mt-3 space-y-2" data-testid="authorize-handoff">
         <p v-if="handoffSent" class="text-xs text-carbon-2" data-testid="authorize-handoff-sent">
           Sent to your MCP client. If it didn't get it (for example, it runs in a container), copy the URL and paste it into the client.
@@ -463,7 +400,6 @@ async function copyCallbackUrl() {
         <p class="break-all rounded border border-calm-2 bg-calm p-2 text-xs font-mono text-carbon-2" data-testid="authorize-handoff-url">{{ handoffUrl }}</p>
       </div>
 
-      <!-- Consent buttons: also after a failed request, so the user can retry -->
       <div v-if="!paramError && !clientInfoError && !callbackUrl && !handoffUrl" class="flex gap-3">
         <UiButton kind="ghost" class="flex-1" :disabled="submitting" data-testid="authorize-deny" @click="handleSubmit('deny')">Deny</UiButton>
         <UiButton kind="primary" class="flex-1" :disabled="submitting" data-testid="authorize-approve" @click="handleSubmit('approve')">

@@ -1,7 +1,3 @@
-/*
- * Placement-check verdicts (spec P5) and the rule preview diff (P8), over real
- * decidePlacement decisions.
- */
 import { describe, it, expect } from 'vitest'
 import {
   decidePlacement,
@@ -23,10 +19,10 @@ import type { WalkEnd } from '../../../shared/placement/placement-check'
 
 const R1 = 'region-1'
 const R2 = 'region-2'
-const U1 = 'unit-1' // cost-owning, R1
-const U1B = 'unit-1b' // cost-owning, R1
-const U2 = 'unit-2' // cost-owning, R2
-const HOLD1 = 'hold-1' // R1 holding node
+const U1 = 'unit-1'
+const U1B = 'unit-1b'
+const U2 = 'unit-2'
+const HOLD1 = 'hold-1'
 const HOLD_GLOBAL = 'hold-global'
 
 const emptyRules = (): RegionRuleSet => ({ exact: new Map(), prefix: [] })
@@ -100,11 +96,9 @@ describe('classifyPlacement', () => {
     })
     expect(verdict(evidence(['me', 'multi', 'svp']), before, onHolding())).toBe('ambiguous-owner')
     expect(verdict(evidence(['me', 'multi']), before, onHolding())).toBe('ambiguous-owner')
-    // A usable owner further up decides: the move is classified, the ambiguous owner stays in `why`.
     expect(verdict(evidence(['me', 'multi', 'boss']), before, onHolding())).toBe('move-region')
     expect(verdict(evidence(['me', 'multi', 'boss']), before, inUnit(U2, R2))).toBe('ok')
     expect(decidePlacement(evidence(['me', 'multi', 'boss']), before).ambiguousOwners.map((a) => a.oid)).toEqual(['multi'])
-    // Met only above the usable owner: the walk stopped there, so it is not ambiguity.
     expect(verdict(evidence(['me', 'boss', 'multi']), before, inUnit(U2, R2))).toBe('ok')
   })
 

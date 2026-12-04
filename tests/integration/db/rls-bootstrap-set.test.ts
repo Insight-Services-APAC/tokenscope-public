@@ -1,44 +1,3 @@
-/*
- * The RLS BOOTSTRAP SET is load-bearing and was got wrong twice — so it is
- * tested, not listed.
- *
- * A non-owner is bound by `ENABLE ROW LEVEL SECURITY` alone; `FORCE` only adds
- * the owner. So on the day DATABASE_URL points at the app role, every RLS-enabled
- * table starts filtering — including the ones a request must read BEFORE it can
- * know whose identity to set. Those reads return zero rows, every device fails to
- * authenticate, and emission stops fleet-wide with nothing forced.
- *
- * `server/db/rls-bootstrap.ts` names the tables that must be DISABLED first. The
- * first version of that list named `oauth_token`; the second added `teammate`;
- * an external review found `org_unit` and `instance_attestation` still missing.
- * Each time the list was written by reading one query and reasoning about the
- * rest — which is why this file EXERCISES the bootstrap paths against a real
- * non-owner instead of reasoning about them. (Exercises, not "runs the real
- * queries": see the HONEST LIMIT below, which this sentence used to
- * contradict — the correction was added without deleting the claim it
- * corrected, so both shipped.)
- *
- * WHY THIS IS NOT COVERED BY rls-force-lanes.test.ts: that harness DISABLES every
- * RLS table outside its phase-1 FORCE set, so the bootstrap paths there run with
- * org_unit and instance_attestation already open. It is more permissive than the
- * runbook, and therefore structurally unable to catch a runbook that under-lists.
- *
- * This file does the opposite: it disables EXACTLY the documented set and leaves
- * every other RLS table enabled, then proves (a) the bootstrap paths work, and
- * (b) every entry is load-bearing, by re-enabling one at a time and watching a
- * path fail.
- *
- * HONEST LIMIT — the runtime cases below execute query SHAPES COPIED from the
- * production files, not the production code itself. An earlier version of this
- * comment claimed they were "the REAL bootstrap queries" and that adding a join
- * upstream would turn this red; a review pointed out that a copy cannot notice
- * an upstream edit, which made the claim exactly the sort of confident-and-false
- * prose this sprint exists to remove. The `drift` suite at the bottom is what
- * actually makes that promise good: it reads the production sources and fails if
- * any RLS-enabled table appears in a pre-identity file's SQL without being in the
- * constant. The runtime cases prove the SET WORKS; the drift guard proves the SET
- * IS COMPLETE.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import postgres from 'postgres'
@@ -52,7 +11,6 @@ let teammateId = ''
 let instanceId = ''
 let accessHash = ''
 
-/** The bearer bootstrap read, verbatim in shape from server/auth/oauth-bearer.ts. */
 const bearerLookup = (client: postgres.Sql, hash: string) => client`
   SELECT t.teammate_id::text AS teammate_id, ou.path::text AS org_path
     FROM oauth_token t
@@ -62,18 +20,11 @@ const bearerLookup = (client: postgres.Sql, hash: string) => client`
    LIMIT 1
 `
 
-/*
- * The /setup/enroll audit WRITE. That handler never adopts an identity at all
- * (it is provisioning one), and audits itself at enroll.post.ts:144. This is a
- * write, not a read, so it fails LOUDLY under RLS rather than returning nothing —
- * and it rolls the whole enrolment back with it.
- */
 const enrollAuditWrite = (client: postgres.Sql) => client`
   INSERT INTO audit_event (event_type, payload)
   VALUES ('bootstrap-probe', '{}'::jsonb)
 `
 
-/** The /setup/redeem pre-adoption read, verbatim in shape from redeem.post.ts. */
 const redeemLookup = (client: postgres.Sql, inst: string, tm: string) => client`
   SELECT ia.tool, tmm.region_id::text AS region_id, ou.path::text AS org_path
     FROM instance_attestation ia
@@ -128,8 +79,6 @@ beforeAll(async () => {
     GRANT bs_app TO bs_login;
   `)
 
-  // EXACTLY the documented set, and nothing else. Every other RLS-enabled table
-  // stays ENABLED — this is the production posture the runbook describes.
   for (const table of RLS_BOOTSTRAP_TABLE_NAMES) {
     await t.client.unsafe(`ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY`)
   }
@@ -163,7 +112,6 @@ describe('the RLS bootstrap set is sufficient', () => {
   })
 
   it('the /setup/enroll audit write succeeds with NO RLS context set', async () => {
-    // A device enrolling has no identity yet — that is what it is asking for.
     await expect(enrollAuditWrite(appClient)).resolves.toBeDefined()
   })
 
@@ -175,10 +123,6 @@ describe('the RLS bootstrap set is sufficient', () => {
 })
 
 describe('every entry in the bootstrap set is load-bearing', () => {
-  // Re-enable ONE table at a time and watch the bootstrap paths fail. This is
-  // what makes the constant honest: an entry that is not needed would leave both
-  // paths working and fail this test, and a table MISSING from the constant
-  // leaves the suite above red instead.
   it.each(RLS_BOOTSTRAP_TABLE_NAMES)('re-enabling %s breaks at least one bootstrap path', async (table) => {
     await t.client.unsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
     try {
@@ -213,23 +157,7 @@ describe('every entry in the bootstrap set is load-bearing', () => {
   })
 })
 
-/*
- * DRIFT GUARD — the half that makes "add a join and this goes red" true.
- *
- * The runtime cases above run copies of the production queries, so they cannot
- * notice an upstream edit. This suite reads the pre-identity source files, pulls
- * every table name out of their SQL, and fails if any RLS-enabled one is missing
- * from RLS_BOOTSTRAP_TABLES.
- *
- * Its reach is the named files' OWN SQL, not their transitive callees — stated so
- * nobody mistakes it for a proof of completeness. That is the honest bound, and
- * it is what caught nothing and what a human still has to think about; what it
- * DOES catch is the common case that has already bitten three times: somebody
- * adds a JOIN or a write to one of these handlers and does not think about RLS.
- */
 describe('drift: pre-identity SQL only names tables in the bootstrap set', () => {
-  // Files whose SQL runs BEFORE any RLS identity can be set. Adding a new
-  // bootstrap surface means adding it here.
   const PRE_IDENTITY_SOURCES = [
     'server/auth/oauth-bearer.ts',
     'server/api/v1/setup/redeem.post.ts',
@@ -262,8 +190,6 @@ describe('drift: pre-identity SQL only names tables in the bootstrap set', () =>
         named.add(m[1]!.toLowerCase())
       }
       for (const table of named) {
-        // `audit_event` is reached through recordAuditEvent rather than inline SQL
-        // in some of these files; both forms land in the same place.
         if (rlsEnabled.has(table) && !allowed.has(table)) offenders.push(`${rel} → ${table}`)
       }
       if (/recordAuditEvent\s*\(/.test(src) && !allowed.has('audit_event')) {
@@ -285,7 +211,6 @@ describe('drift: pre-identity SQL only names tables in the bootstrap set', () =>
     const { resolve } = await import('node:path')
     const src = readFileSync(resolve(__dirname, '../../..', 'server/auth/oauth-bearer.ts'), 'utf8')
     const named = [...src.matchAll(/\b(?:FROM|JOIN)\s+([a-z_][a-z0-9_]*)/gi)].map((m) => m[1]!.toLowerCase())
-    // If the extractor stops matching, the suite above passes vacuously.
     expect(named).toContain('oauth_token')
     expect(named).toContain('teammate')
     expect(named).toContain('org_unit')

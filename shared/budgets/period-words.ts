@@ -1,19 +1,7 @@
-/*
- * A budget period in words (#632): `[1 Aug, 1 Sep)` reads "1 to 31 Aug 2026".
- *
- * A budget period is a pair of UTC instants with an EXCLUSIVE end. People read
- * days, inclusive. The last day is the exclusive end minus one UTC day when the
- * end falls on midnight (every bound the product writes), else the end's own
- * day. All on the date string and UTC fields, never a local `Date`, so a viewer
- * west of UTC still reads "to 31 Aug" (CLAUDE.md "The clock": a day never
- * converts).
- */
-
 import { monthShort } from '../format/month-words'
 
 const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})/
 
-/** The first UTC day of a period's start instant, `YYYY-MM-DD`, or null. */
 export function firstDayOf(fromIso: string | null | undefined): string | null {
   if (!fromIso) return null
   const ms = Date.parse(fromIso)
@@ -21,7 +9,6 @@ export function firstDayOf(fromIso: string | null | undefined): string | null {
   return new Date(ms).toISOString().slice(0, 10)
 }
 
-/** The last day INCLUDED by an exclusive end instant, `YYYY-MM-DD`, or null when open-ended. */
 export function lastDayOf(toIso: string | null | undefined): string | null {
   if (!toIso) return null
   const ms = Date.parse(toIso)
@@ -42,10 +29,6 @@ function parts(day: string): { y: string; m: string; d: number } | null {
   return { y: m[1]!, m: month, d: Number(m[3]) }
 }
 
-/**
- * "1 to 31 Aug 2026", "15 Aug to 14 Sep 2026", "15 Dec 2026 to 14 Jan 2027",
- * "1 Aug 2026" (one day), "From 1 Aug 2026, no end date", "Until 31 Aug 2026".
- */
 export function budgetPeriodWords(fromIso: string | null | undefined, toIso: string | null | undefined): string {
   const first = firstDayOf(fromIso)
   const last = lastDayOf(toIso)

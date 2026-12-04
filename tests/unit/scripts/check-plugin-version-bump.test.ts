@@ -1,15 +1,6 @@
 // @vitest-environment node
-/*
- * scripts/check-plugin-version-bump.mjs — the comparator that stops a
- * same-version (or lower-version) plugin-code edit from shipping silently.
- * tests/unit/plugin/version-sync.test.ts only asserts plugin.json and the
- * marketplace entry AGREE with each other; it never asserts either one goes
- * UP. This test drives `evaluateBump` — the pure decision function, no git
- * shelling out — over the five scenarios the story names: same version,
- * lower version, higher version, no plugin files touched, docs-only touched.
- */
 import { describe, it, expect } from 'vitest'
-import { evaluateBump, touchesSurface, compareSemver, SURFACES } from '../../../scripts/check-plugin-version-bump.mjs'
+import { evaluateBump, unreleasedEntryAdded, touchesSurface, compareSemver, SURFACES } from '../../../scripts/check-plugin-version-bump.mjs'
 
 const claudeSurface = SURFACES.find((s) => s.marketplaceEntryName === 'tokenscope')!
 const copilotSurface = SURFACES.find((s) => s.marketplaceEntryName === 'tokenscope-copilot')!
@@ -125,5 +116,41 @@ describe('evaluateBump', () => {
     })
     expect(result.required).toBe(true)
     expect(result.ok).toBe(false)
+  })
+})
+
+describe('unreleasedEntryAdded', () => {
+  const head = ['# Changelog', '', '## Unreleased', '', '- new entry', '- older entry', '', '## 1.0.3 (dated)', '', '- shipped', ''].join('\n')
+
+  it('an added line inside Unreleased passes', () => {
+    expect(unreleasedEntryAdded('@@ -4,0 +5 @@\n+- new entry\n', head)).toEqual({ ok: true })
+    expect(unreleasedEntryAdded('@@ -4,0 +4,2 @@\n+a\n+b\n', head)).toEqual({ ok: true })
+  })
+
+  it('a line added only in an older section fails', () => {
+    const r = unreleasedEntryAdded('@@ -8,0 +9 @@\n+- typo\n', head)
+    expect(r.ok).toBe(false)
+    expect(r.reason).toContain('Unreleased')
+  })
+
+  it('a blank or whitespace-only line under Unreleased does not count', () => {
+    expect(unreleasedEntryAdded('@@ -4,0 +5 @@\n+\n', head).ok).toBe(false)
+    expect(unreleasedEntryAdded('@@ -4,0 +5,2 @@\n+   \n+- real\n', head)).toEqual({ ok: true })
+    expect(unreleasedEntryAdded('@@ -6,0 +7,3 @@\n+\n+\n+- after the section\n', head).ok).toBe(false)
+  })
+
+  it('a pure deletion, or no diff at all, fails', () => {
+    expect(unreleasedEntryAdded('@@ -5,1 +4,0 @@\n-- gone\n', head).ok).toBe(false)
+    expect(unreleasedEntryAdded('', head).ok).toBe(false)
+  })
+
+  it('a changelog without an Unreleased heading fails with a clear reason', () => {
+    const r = unreleasedEntryAdded('@@ -1,0 +2 @@\n+x\n', '# Changelog\n\n## 1.0.0\n')
+    expect(r).toEqual({ ok: false, reason: 'the changelog has no "## Unreleased" heading' })
+  })
+
+  it('the plugin surfaces name the changelog file', () => {
+    expect(claudeSurface.changelogPath).toBe('CHANGELOG.md')
+    expect(copilotSurface.changelogPath).toBe('CHANGELOG.md')
   })
 })

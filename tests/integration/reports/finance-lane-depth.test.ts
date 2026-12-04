@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * Finance §B lane DEPTH (lane-visuals V3) — the two widened finance reads
- * exercised against a real Postgres via the REAL handlers:
- *   - GET /reports/finance → `billCheck.anthropicLanes` (the Anthropic
- *     chargeback split by surface lane — the bill-compare card's per-lane
- *     structure within the Anthropic provider group);
- *   - GET /reports/finance/[couId] → `anthropicCharges[].lanes` (the drill
- *     query grouped teammate × tool — the dominant-lane badge source).
- *
- * The BLANKET CONSERVATION RULE (r1-F6): cent-exact —
- *   Σ anthropicLanes == billCheck.chargebackUsd − billCheck.copilotChargebackUsd;
- *   Σ each teammate row's lanes == that row's chargeUsd;
- *   Σ rows == anthropicChargeableUsd (the pre-widening totals byte-identical).
- * Plus the firewall: a §A copilot tool in actual_spend NEVER surfaces as an
- * Anthropic lane, in either read.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -70,18 +54,11 @@ beforeAll(async () => {
   alice = await mkTeammate('alice@a.test')
   bob = await mkTeammate('bob@a.test')
 
-  /*
-   * gfo()'s teammateId (mig 0129) — hardcoded inline in this file, and used by
-   * NO other persona (this file exercises only the platform-admin session), so a
-   * real backing row + a direct grant is safe: there is no admin/manager/
-   * developer/403 case sharing this id to silently elevate.
-   */
+  // why(rbac): grants are keyed on teammate id, not role; no other persona in this file uses this id, so the grant widens nothing else.
   await t.client`INSERT INTO teammate (id, entra_oid, email, display_name, region_id, org_unit_id, role, is_active)
     VALUES ('00000000-0000-0000-0000-000000000009'::uuid, 'oid-gfo', 'gfo@a.test', 'GFO', ${regionA}::uuid, ${ccA}::uuid, 'platform-admin', true)`
   await grantReportAccess(t.client, '00000000-0000-0000-0000-000000000009')
 
-  // Anthropic bill (actual_spend): cent-odd figures so conservation is genuinely
-  // CENT-exact. alice spans TWO surfaces (claude + claude-ai); bob one.
   const spend = async (tm: string, day: string, tool: string, cost: number) => {
     await t.client`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source, chargeback_exempt)
       VALUES (${tm}::uuid, ${day}::date, ${tool}, 100, 100, ${cost}, 'anthropic-analytics-api', false)`
@@ -89,11 +66,8 @@ beforeAll(async () => {
   await spend(alice, '2026-05-05', 'claude-code', 12.34)
   await spend(alice, '2026-05-06', 'claude-ai', 5.55)
   await spend(bob, '2026-05-05', 'claude-code', 1.11)
-  // §A copilot tool in actual_spend — must NEVER surface as an Anthropic lane.
   await spend(alice, '2026-05-07', 'copilot-cli', 99)
 
-  // Copilot pooled §B lanes: license 100 / usage 20 / unclassified 7 → the
-  // whole-truth copilot chargeback term (127) the anthropic complement excludes.
   await t.client`INSERT INTO provider_enterprise (provider, external_id, display_name)
     VALUES ('github', 'ent-x', 'Enterprise X')`
   const [{ id: entId }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM provider_enterprise WHERE external_id='ent-x'`
@@ -128,8 +102,6 @@ describe('GET /reports/finance — billCheck.anthropicLanes (V3 per-lane provide
     const byLane = new Map(r.billCheck.anthropicLanes.map((l) => [l.lane, cents(l.usd)]))
     expect(byLane.get('claude')).toBe(cents(12.34 + 1.11))
     expect(byLane.get('claude-ai')).toBe(cents(5.55))
-    // The $99 copilot-cli row is §A vocabulary — not an Anthropic lane, not a
-    // copilot §B lane, not in any footing (the mig-0085 firewall).
     expect(r.billCheck.anthropicLanes.some((l) => l.lane.includes('copilot'))).toBe(false)
     expect(cents(r.billCheck.copilotChargebackUsd)).toBe(cents(127))
   })
@@ -151,7 +123,6 @@ describe('GET /reports/finance/[couId] — anthropicCharges[].lanes (V3 dominant
   it('rows sort by charge DESC and carry per-lane splits in canonical order (firewalled)', async () => {
     const d = (await drillHandler(ev(gfo(), 'month=2026-05', { couId: ccA }))) as unknown as DrillResp
     const [first, second] = d.anthropicCharges
-    // alice (17.89) over bob (1.11) — the pre-widening ORDER BY preserved.
     expect(first!.label).toBe('alice@a.test')
     expect(cents(first!.chargeUsd)).toBe(cents(17.89))
     expect(first!.lanes.map((l) => l.lane)).toEqual(['claude', 'claude-ai'])
@@ -159,31 +130,13 @@ describe('GET /reports/finance/[couId] — anthropicCharges[].lanes (V3 dominant
     expect(cents(first!.lanes.find((l) => l.lane === 'claude-ai')!.usd)).toBe(cents(5.55))
     expect(second!.label).toBe('bob@a.test')
     expect(second!.lanes).toEqual([{ lane: 'claude', label: 'Claude Code', usd: 1.11 }])
-    // alice's $99 copilot-cli actual_spend row never appears in any lane.
     expect(first!.lanes.some((l) => l.lane.includes('copilot'))).toBe(false)
   })
 })
 
-/*
- * NULL-tool chargeback row (r3-1). A NULL `tool` is structurally impossible
- * TODAY (actual_spend.tool is NOT NULL), but both reads guard for it because
- * SQL NOT IN is NULL-unsafe — an unguarded predicate silently DROPS the row
- * instead of letting chargeToVendor(null) land it in the 'other' catch-all.
- * Make the hypothetical REAL: recreate BOTH chargeback views as
- * <original> UNION ALL <one NULL-tool $3.21 row> (same column signature, so
- * every consumer sees the row exactly as if a future source produced it), then
- * assert the index read (billCheck.anthropicLanes) and the drill read
- * (anthropicCharges) AGREE and both surface it in the catch-all lane.
- *
- * MUTATES the suite's views — restored in afterAll (belt) AND kept as the
- * last describe (braces): test order or a future append must not observe the
- * injected row.
- */
 describe('NULL-tool chargeback row (r3-1) — never vanishes; both reads agree on the catch-all lane', () => {
   const originalDefs = new Map<string, string>()
   afterAll(async () => {
-    // Restore the untouched view definitions so nothing after this describe
-    // (or a shuffled sequence) runs against the mutated views.
     for (const [view, def] of originalDefs) {
       await t.client.unsafe(
         `CREATE OR REPLACE VIEW ${view} WITH (security_invoker = true) AS ${def.replace(/;\s*$/, '')}`,
@@ -201,16 +154,11 @@ describe('NULL-tool chargeback row (r3-1) — never vanishes; both reads agree o
          UNION ALL ${unionRow}`,
       )
     }
-    // Day grain (the drill's view): alice, 2026-05-08, tool NULL, $3.21.
     await inject(
       'v_finance_bill_chargeback',
       `SELECT '${alice}'::uuid, DATE '2026-05-08', NULL::text,
               '${ccA}'::uuid, '${regionA}'::uuid, 3.21::numeric, 0::numeric`,
     )
-    // Month grain (billCheck's view). The bill view's NULL row does NOT flow
-    // through here by itself (the month view's own NOT IN drops NULLs), so the
-    // month grain carries its own injected twin — one row per grain, no double
-    // count within either read.
     await inject(
       'v_finance_chargeback_month',
       `SELECT '${ccA}'::uuid, '${regionA}'::uuid, NULL::text,
@@ -223,7 +171,6 @@ describe('NULL-tool chargeback row (r3-1) — never vanishes; both reads agree o
     const other = r.billCheck.anthropicLanes.find((l) => l.lane === 'other')
     expect(other).toBeDefined()
     expect(cents(other!.usd)).toBe(cents(3.21))
-    // Conservation still holds WITH the NULL row inside both operands.
     const sum = r.billCheck.anthropicLanes.reduce((a, l) => a + l.usd, 0)
     expect(cents(sum)).toBe(cents(r.billCheck.chargebackUsd - r.billCheck.copilotChargebackUsd))
     expect(cents(sum)).toBe(cents(12.34 + 5.55 + 1.11 + 3.21))
@@ -235,7 +182,6 @@ describe('NULL-tool chargeback row (r3-1) — never vanishes; both reads agree o
     const other = alice_.lanes.find((l) => l.lane === 'other')
     expect(other).toBeDefined()
     expect(cents(other!.usd)).toBe(cents(3.21))
-    // Per-row and whole-drill conservation include the NULL row.
     expect(cents(alice_.chargeUsd)).toBe(cents(17.89 + 3.21))
     const total = d.anthropicCharges.reduce((a, c) => a + c.chargeUsd, 0)
     expect(cents(total)).toBe(cents(d.anthropicChargeableUsd))

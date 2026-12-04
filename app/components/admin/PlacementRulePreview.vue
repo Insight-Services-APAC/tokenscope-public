@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * PlacementRulePreview: who a draft directory rule would move, before it is
- * saved (docs/design/placement-check/00-spec.md P8).
- * POST /api/v1/admin/placement-check/preview.
- *
- * Exact only against the stored placement-check evidence, so it states that
- * evidence's age and how many people have none. A result for an older draft is
- * dropped as soon as the draft changes.
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { apiErrorDetail } from '../../composables/useApiError'

@@ -1,12 +1,3 @@
-/*
- * GET /api/v1/admin/regions/{id}/leaders — list a region's ACTIVE leaders
- * (region derivation, mig 0068). admin (region-scoped) / platform-admin.
- *
- * A region leader is the manager-walk fallback target: an unplaced user's
- * manager chain is walked up to the nearest ancestor that is a leader, and
- * that leader's region homes the user. Soft-revoke mirrors cou_owner —
- * "active" is revoked_at IS NULL.
- */
 import { defineEventHandler, createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'

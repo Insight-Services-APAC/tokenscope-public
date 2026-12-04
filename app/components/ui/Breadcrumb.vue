@@ -1,15 +1,4 @@
 <script setup lang="ts">
-/*
- * UiBreadcrumb — LTREE-path-shaped breadcrumb.
- *
- * Each crumb is `{ label, to? }`. Crumbs with a `to` route are
- * clickable; the last crumb (or any without `to`) renders as plain
- * text. `›` separators per design-notes §Cross-screen patterns.
- *
- * Manager rollup, allocation editor, admin region all consume this
- * (Epics 11–13) — single LTREE path renderer across the app.
- */
-
 export interface Crumb {
   label: string
   to?: string
@@ -32,7 +21,9 @@ defineProps<{
         <NuxtLink
           v-if="c.to"
           :to="c.to"
+          :aria-current="i === crumbs.length - 1 ? 'page' : undefined"
           class="hover:text-brand-harmony hover:underline transition-colors"
+          :class="i === crumbs.length - 1 && 'text-carbon-2 font-semibold'"
         >
           {{ c.label }}
         </NuxtLink>

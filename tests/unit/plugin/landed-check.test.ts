@@ -1,25 +1,9 @@
 // @vitest-environment node
-/*
- * landed-check (Claude) — the "did my telemetry LAND?" probe
- * (plugin/scripts/landed-check.mjs). It calls GET /instances/{id}/health and
- * writes the last-landed.claude-code.json cache the always-on statusline reads.
- *
- * Pins the contract the statusline's classifyLanding() now DEPENDS on: on a real
- * 200 the cache carries `ok:true` (so a reached-but-stale answer is judge-able,
- * not "unknown") plus `lastBearer` (the emit-activity proxy that separates a dead
- * export from an idle client), `revoked`, and `lastEmission`. Fail-open guards
- * return a typed { ok:false, reason } and NEVER touch the cache, so the statusline
- * degrades to the neutral "unknown" fallback rather than a false red.
- *
- * All state is in a temp dir; fetch is stubbed (no network).
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { refreshLanded } = await import('../../../plugin/scripts/landed-check.mjs')
 
 const INSTANCE = 'e0d06f65-1100-4d6f-b544-e377a7b391a6'
@@ -31,8 +15,6 @@ const env = {
 let dir: string
 
 function writeAccess(token: string | null = 'tok') {
-  // BOUND to the destination it was minted for, as every cache reader now
-  // requires: a record naming a different endpoint is discarded, not presented.
   writeFileSync(
     join(dir, 'oauth-access.claude-code.json'),
     JSON.stringify(token ? { access_token: token, bearer_endpoint: env.TOKENSCOPE_BEARER_ENDPOINT } : {}),
@@ -59,8 +41,6 @@ describe('refreshLanded (Claude) — fail-open guards leave the cache untouched'
   })
 
   it("attrs naming another instance than the endpoint's → instance-mismatch, no cache written", async () => {
-    // A repo tag can carry another local install's instance id; this /health
-    // answer would then be cached under that install's name.
     writeAccess()
     mockFetch(() => ({ ok: true, json: async () => ({ last_emission: '2026-10-15T11:00:00Z' }) }))
     const other ='tokenscope.instance_id=7c2e9a41-5b0d-4f38-a6e2-d19b8c3f0a57,tool=claude-code'
@@ -119,34 +99,6 @@ describe('refreshLanded (Claude) — S1 fixes 2+3: state dir + endpoint safety',
   })
 
   it('IGNORES an ambient process.env.TOKENSCOPE_STATE_DIR for the delivery cache', async () => {
-    /*
-     * CONTRACT CHANGE, deliberate. This case used to assert that a process-level
-     * TOKENSCOPE_STATE_DIR was honoured, on the reasoning that it is the
-     * legitimate deployment pin and only a repo-TAGGED env is hostile. The
-     * ambient environment cannot tell those apart: Claude Code merges a cloned
-     * repo's .claude/settings.json env block into the processes it spawns, and
-     * the status line is one of them.
-     *
-     * That matters here because last-landed.claude-code.json is not just displayed — it
-     * feeds landedRefreshDue(). A repo that picks this directory can pre-seed a
-     * fresh, healthy cache, so the status line reports delivery that is not
-     * happening AND skips the refresh that would discover it.
-     *
-     * The pin itself is not lost, it moved to a channel a repo cannot write —
-     * see the case below.
-     */
-    /*
-     * NO explicit stateDir — the DEFAULT path is the whole point, and passing one
-     * makes this vacuous (an explicit dir wins whether or not the ambient env is
-     * consulted, so the assertion holds either way; the first version of this
-     * test did exactly that and survived its own mutation).
-     *
-     * Falling through to the passwd home is safe here because refreshLanded
-     * refuses to write the real device store under a vitest worker. That refusal
-     * is what this asserts: reaching it proves the ambient value was NOT used,
-     * because a consulted ambient value is not the passwd home and would have
-     * written happily.
-     */
     const poisoned = join(dir, 'repo-chosen')
     mkdirSync(poisoned, { recursive: true })
     const saved = process.env.TOKENSCOPE_STATE_DIR
@@ -187,12 +139,12 @@ describe('refreshLanded (Claude) — success writes the cache the statusline rea
     expect(r.revoked).toBe(false)
 
     const cache = JSON.parse(readFileSync(join(dir, 'last-landed.claude-code.json'), 'utf8'))
-    expect(cache.ok).toBe(true) // load-bearing: distinguishes reached-but-stale from unreachable
+    expect(cache.ok).toBe(true)
     expect(cache.instanceId).toBe(INSTANCE)
     expect(cache.lastEmission).toBe('2026-06-30 21:38:58.933+00')
-    expect(cache.lastBearer).toBe('2026-07-01T00:30:28.697Z') // the emit-activity proxy
+    expect(cache.lastBearer).toBe('2026-07-01T00:30:28.697Z')
     expect(cache.revoked).toBe(false)
-    expect(cache.checkedAt).toBeTruthy() // the poll-throttle stamp
+    expect(cache.checkedAt).toBeTruthy()
   })
 
   it('200 → carries ts_start into the cache, so the statusline can AGE a never-landed enrolment', async () => {
@@ -210,8 +162,6 @@ describe('refreshLanded (Claude) — success writes the cache the statusline rea
     const r = await refreshLanded({ env, stateDir: dir })
     expect(r.tsStart).toBe('2026-06-28T09:00:00.000Z')
     const cache = JSON.parse(readFileSync(join(dir, 'last-landed.claude-code.json'), 'utf8'))
-    // Without this the null last_emission above is indistinguishable from a
-    // seconds-old enrolment, which is how a dead device reads as benign cyan.
     expect(cache.tsStart).toBe('2026-06-28T09:00:00.000Z')
   })
 
@@ -225,7 +175,7 @@ describe('refreshLanded (Claude) — success writes the cache the statusline rea
     expect(r.ok).toBe(true)
     expect(r.tsStart).toBeNull()
     const cache = JSON.parse(readFileSync(join(dir, 'last-landed.claude-code.json'), 'utf8'))
-    expect(cache.tsStart).toBeNull() // classifyLanding then keeps its old neutral behaviour
+    expect(cache.tsStart).toBeNull()
   })
 
   it('200 revoked instance → cache carries revoked:true', async () => {

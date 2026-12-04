@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * dcr-metrics — the ingest-side coverage probe (PR #319). The metrics HTTP is
- * mocked at the CLIENT BOUNDARY (the injected MetricsQueryFn seam); this never
- * hits Azure. Pins: the request shape, the verdict mapping (value → rows-arrived,
- * empty → no-rows, absent metric / 403 / throw / no-config → unknown), and the
- * pure parsers.
- */
 import { describe, it, expect, vi } from 'vitest'
 import {
   readSourceCoverage,
@@ -50,9 +43,6 @@ describe('sumMetricTotal / verdictFromMetrics — pure parsers', () => {
   })
 
   it('RowsReceived PRESENT but with a per-metric errorCode fault → unknown, NOT a fabricated no-rows (external review #1)', () => {
-    // Azure can return the metric object with a non-Success errorCode and an
-    // empty timeseries while the overall call succeeds. Summing that to 0 would
-    // silence a real outage — it must read unknown, so the alert pages.
     const faulted: RawMetricsResult = { metrics: [{ name: ROWS_RECEIVED_METRIC, errorCode: 'InternalError', timeseries: [] }] }
     expect(sumMetricTotal(faulted, ROWS_RECEIVED_METRIC)).toBeNull()
     expect(verdictFromMetrics(faulted, 15)).toMatchObject({ status: 'unknown', reason: 'no-metric' })

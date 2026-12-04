@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/worker-runs?summary=24h — the O4 duty-cycle aggregate
- * (docs/design/performance-observability-baseline.md, dr-M8 population
- * semantics). Pins, against real Postgres:
- *   - RBAC: a developer is rejected 403 (same gate as the list — unchanged);
- *   - the response-shape decision: summary mode returns { summary } ONLY,
- *     and the default mode still returns the paginated list with NO summary;
- *   - population: 'success' + 'failure' count; 'skipped', still-running
- *     (finished_at NULL) and stale (>24 h old) rows are excluded; a worker
- *     with ONLY excluded rows has no entry at all (the UI's em-dash case);
- *   - the math: p50 exact on an odd set, INTERPOLATED on an even set
- *     (percentile_cont, not _disc), max/busy summed over counted rows;
- *   - a reaped run ('failure', finished, NULL duration_ms — run-health.ts):
- *     its finished_at - started_at span IS its p50/max/busy contribution
- *     (r3-M3 — a worker wedged for hours must show hours, never 0)
- *     counts toward `runs` but contributes nothing to p50/max/busy.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -29,13 +12,10 @@ let ouId: string
 let adminId: string
 let devId: string
 
-/** Minimal h3-shaped event with a query string + injected session. */
 function ev(opts: { session: Session; query?: Record<string, string> }) {
   const qs = opts.query ? `?${new URLSearchParams(opts.query).toString()}` : ''
   const headers: Record<string, string> = {}
   const e = {
-    // h3's getQuery reads event.path, NOT node.req.url — a mock without it
-    // silently yields an empty query, so every param test would pass vacuously.
     path: `/api/v1/admin/worker-runs${qs}`,
     node: {
       req: {
@@ -94,28 +74,16 @@ beforeAll(async () => {
     .returning()
   devId = d!.id
 
-  // One fixed dataset; every test reads it. Times are relative to NOW because
-  // the endpoint's window is NOW() - 24 h (the endpoint owns the clock; there
-  // is no injectable "today" here).
   await t.db.insert(schema.workerRun).values([
-    // alpha — three counted successes (odd set: p50 exact = 200)...
     { workerName: 'alpha', status: 'success', startedAt: hoursAgo(1), finishedAt: hoursAgo(1), durationMs: 100 },
     { workerName: 'alpha', status: 'success', startedAt: hoursAgo(2), finishedAt: hoursAgo(2), durationMs: 200 },
     { workerName: 'alpha', status: 'success', startedAt: hoursAgo(3), finishedAt: hoursAgo(3), durationMs: 300 },
-    // ...plus one of each EXCLUDED shape (dr-M8): skipped bookkeeping row,
-    // still-running row, and a success started outside the 24 h window.
     { workerName: 'alpha', status: 'skipped', startedAt: hoursAgo(1), finishedAt: hoursAgo(1), durationMs: 0 },
     { workerName: 'alpha', status: 'running', startedAt: hoursAgo(0.5), finishedAt: null, durationMs: null },
     { workerName: 'alpha', status: 'success', startedAt: hoursAgo(25), finishedAt: hoursAgo(25), durationMs: 9_999 },
-    // beta — a failure COUNTS (design: success + error runs), and the even set
-    // {100, 400} distinguishes percentile_cont (250) from percentile_disc (100).
     { workerName: 'beta', status: 'success', startedAt: hoursAgo(4), finishedAt: hoursAgo(4), durationMs: 100 },
     { workerName: 'beta', status: 'failure', startedAt: hoursAgo(5), finishedAt: hoursAgo(5), durationMs: 400 },
-    // gamma — a reaped run: terminal 'failure', finished 3 h after start, but
-    // NO duration (run-health.ts reapStaleWorkerRuns sets none) — the wedge
-    // span itself is the busy signal (r3-M3).
     { workerName: 'gamma', status: 'failure', startedAt: hoursAgo(6), finishedAt: hoursAgo(3), durationMs: null },
-    // delta — ONLY excluded rows → must have no summary entry at all.
     { workerName: 'delta', status: 'skipped', startedAt: hoursAgo(1), finishedAt: hoursAgo(1), durationMs: 0 },
   ])
 }, 180_000)
@@ -139,8 +107,6 @@ describe('GET /admin/worker-runs?summary=24h', () => {
 
   it('excludes skipped, running and stale rows; aggregates the counted set right', async () => {
     const alpha = (await getSummary()).find((s) => s.workerName === 'alpha')
-    // runs=3 proves all three exclusions at once: any of the skipped / running /
-    // 25 h-old rows leaking in would make it 4+.
     expect(alpha).toEqual({ workerName: 'alpha', runs: 3, p50Ms: 200, maxMs: 300, busyMs: 600 })
   })
 
@@ -154,7 +120,6 @@ describe('GET /admin/worker-runs?summary=24h', () => {
     const threeHoursMs = 3 * 60 * 60 * 1000
     expect(gamma).toBeDefined()
     expect(gamma!.runs).toBe(1)
-    // The reap stamps finished_at at reap time; the span IS the wedge.
     expect(gamma!.busyMs).toBeGreaterThanOrEqual(threeHoursMs - 5_000)
     expect(gamma!.busyMs).toBeLessThanOrEqual(threeHoursMs + 5_000)
     expect(gamma!.p50Ms).toBe(gamma!.busyMs)

@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /projects/[code] — the chargeback lens (docs/design/project-chargeback-lens.md),
- * at member depth and reports depth. The payloads are stubs of the
- * `shared/reports/project-chargeback.ts` contract; the page must render the
- * lane the SERVER echoed, not the one the URL asked for.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref, type Ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -103,11 +97,12 @@ const memberUsage = (over: Payload = {}): Payload => ({
   lane_coverage: {
     otel_usd: '400.00',
     reconciled_usd: '0.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], member_count: 2, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2, concentration_top2_share: null },
   untagged_pressure: { conversations: 2, cost_usd: '20.00', tokens: 0 },
   page_freshness: { aggregate_minutes_ago: 5 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
@@ -150,6 +145,7 @@ const reportsChargeback = (canDrill = false): ReportsProjectChargebackResponse =
 })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -213,7 +209,7 @@ async function mountPage(opts: MountOpts) {
         return { data: ref({ drill: { teammate: opts.teammateGrant ?? 'none', project: 'region-wide' } }) }
       }
       const isReports = u.startsWith('/api/v1/reports/project/')
-      if (o?.query) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
+      if (o?.query && !u.endsWith('/outlook')) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
       if (isReports) {
         return { data: ref(opts.reports ?? null), pending: ref(false), error: ref(null), refresh: vi.fn() }
       }
@@ -235,7 +231,6 @@ async function mountPage(opts: MountOpts) {
   return { w, laneRef, queryOf }
 }
 
-/** Every §A-only card and tile the chargeback lens hides, at member depth. */
 const MEMBER_USAGE_ONLY = [
   'project-hero-band',
   'velocity-flag',
@@ -302,7 +297,6 @@ describe('/projects/[code] member depth — chargeback lane', () => {
 
     const bars = w.find('[data-testid="cb-bars"]')
     expect(bars.attributes('data-rows')).toBe('2')
-    // Day 10 of the month is still filling: the settled edge is the 9th.
     expect(bars.attributes('data-end')).toBe('2026-08-09')
     expect(bars.attributes('data-days')).toBe('9')
     expect(bars.attributes('data-partial')).toBe('2026-08-10')
@@ -388,6 +382,30 @@ describe('/projects/[code] reports depth', () => {
     expect(w.find('[data-testid="proj-reports-lane-pill"]').text()).toBe('Attributed usage')
     expect(w.text()).not.toContain('Finance tab')
     expect(w.find('[data-testid="proj-chargeback"]').exists()).toBe(false)
+  })
+
+  it('usage lane, unpriced Microsoft month: the note beside the total and in place of the burn rate', async () => {
+    const note = 'dollars incomplete: no credit price for 2026-03'
+    const base = reportsUsage() as ReturnType<typeof reportsUsage> & { budget: Record<string, unknown> }
+    const reports = {
+      ...base,
+      budget: { ...base.budget, allocation_usd: '1000.00', burn_per_day_usd: null, dollars_incomplete: note },
+    } as unknown as Payload
+    const { w } = await mountPage({ member: null, reports })
+    expect(w.find('[data-testid="project-reports-pace"]').exists()).toBe(false)
+    expect(w.find('[data-testid="project-reports-incomplete"]').text()).toBe(note)
+    const burn = w.find('[data-testid="project-reports-burn"]')
+    expect(burn.find('[data-testid="project-reports-burn-incomplete"]').text()).toBe(note)
+    expect(burn.text()).not.toContain('$')
+  })
+
+  it('usage lane, priced: a burn rate, a pace and no incomplete note', async () => {
+    const base = reportsUsage() as ReturnType<typeof reportsUsage> & { budget: Record<string, unknown> }
+    const reports = { ...base, budget: { ...base.budget, allocation_usd: '1000.00' } } as unknown as Payload
+    const { w } = await mountPage({ member: null, reports })
+    expect(w.find('[data-testid="project-reports-pace"]').exists()).toBe(true)
+    expect(w.find('[data-testid="project-reports-incomplete"]').exists()).toBe(false)
+    expect(w.find('[data-testid="project-reports-burn"]').text()).toContain('$40.00')
   })
 
   it('chargeback lane: total, notes and the server-labelled remainder; §A cards hidden', async () => {

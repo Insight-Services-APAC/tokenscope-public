@@ -1,12 +1,3 @@
-/*
- * claude-config-dir.mjs: which Claude Code config folder the scripts act on.
- * CLAUDE_CONFIG_DIR is honoured only when the user's own environment set it to
- * a folder of theirs; a repository must not be able to choose it, because the
- * folder decides where a durable credential is written.
- *
- * Fixtures live under the passwd home (realHome), because the gate confines the
- * folder there; each test gets its own directory and removes it.
- */
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -20,7 +11,6 @@ import {
 } from '../../../plugin/scripts/claude-config-dir.mjs'
 import { realHome } from '../../../plugin/scripts/real-home.mjs'
 
-// Windows (#430): skipped on win32 because this file assumes tmpdir() is outside the home and HOME steers homedir(); on Windows tmpdir() is inside the profile and homedir() follows USERPROFILE.
 const POSIX_ONLY = process.platform === 'win32'
 
 const made: string[] = []
@@ -33,7 +23,6 @@ afterEach(() => {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
-/** cwd with no project settings anywhere above it that names the variable. */
 function quietCwd(base: string) {
   const cwd = join(base, 'work')
   mkdirSync(cwd, { recursive: true })
@@ -143,7 +132,6 @@ describe.skipIf(POSIX_ONLY)('resolveClaudeConfigDir', () => {
     expect(resolveClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: cfg }, home: base, cwd: project }).refused?.reason).toBe(
       'set-by-project',
     )
-    // A readable project file that does not name it is fine.
     writeFileSync(file, JSON.stringify({ env: { OTHER: '1' } }))
     expect(resolveClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: cfg }, home: base, cwd: project }).source).toBe('env')
   })
@@ -165,8 +153,6 @@ describe.skipIf(POSIX_ONLY)('resolveClaudeConfigDir', () => {
     symlinkSync(real, link)
     made.push(link)
     const cfg = join(real, '.claude-desktop')
-    // The user's own file is unreadable to the gate (not JSON), which would
-    // refuse if it were mistaken for a project file.
     mkdirSync(join(real, '.claude'), { recursive: true })
     writeFileSync(join(real, '.claude', 'settings.json'), '{ not json')
     const r = resolveClaudeConfigDir({ env: { CLAUDE_CONFIG_DIR: cfg }, cwd: real, trustedHome: link, home: link })

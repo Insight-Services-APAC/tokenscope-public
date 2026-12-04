@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * The CLIENT half of the reporting-nav relocation.
- *
- * The verdict moved to the server, and an external review pointed out that the
- * server tests stay green if the header inverts it, drops the owner deep-link,
- * renders the entry unconditionally, or mangles the query string — none of that
- * is reachable from a route test. This covers that half.
- *
- * The e2e suite that would otherwise catch it is skipped
- * (tests/e2e/journey-1.spec.ts), so this is the only guard on the link target.
- */
 import { describe, it, expect } from 'vitest'
 import {
   reportingNavEntry,
@@ -30,8 +19,6 @@ describe('reportingNavEntry', () => {
   })
 
   it('FAILS CLOSED on an absent verdict — loading, unauthenticated, or degraded', () => {
-    // The degraded case is real: /auth/me catches a DB failure and returns
-    // {visible:false}. Undefined covers "probe has not answered yet".
     expect(reportingNavEntry(undefined)).toBeNull()
     expect(reportingNavEntry(null)).toBeNull()
   })
@@ -51,9 +38,6 @@ describe('reportingNavEntry', () => {
   })
 
   it('never invents a scope — a visible verdict with none stays bare', () => {
-    // Guards the "the shell self-lands on its own defaultScope, so this must
-    // never hardcode one" rule: a hardcoded default here would send every
-    // non-owner to the wrong tab.
     const link = reportingNavEntry({ visible: true, scope: null })
     expect(link?.to).not.toContain('scope=')
   })

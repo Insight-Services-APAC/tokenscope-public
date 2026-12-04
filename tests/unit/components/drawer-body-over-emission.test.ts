@@ -1,7 +1,3 @@
-/*
- * The drawer reuses DrawerBodyOverEmission when another escalated item is
- * selected, so what it shows must follow its `body` prop, not the first one.
- */
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DrawerBodyOverEmission from '../../../app/components/inbox/DrawerBodyOverEmission.vue'
@@ -33,9 +29,6 @@ describe('DrawerBodyOverEmission', () => {
 })
 
 describe('InboxDrawer', () => {
-  // Every drawer body reads its item at setup; selecting another item of the
-  // same kind must remount it, or the drawer shows the new subject over the
-  // old item's figures.
   const item = (id: string, name: string) => ({
     id,
     category: 'over-emission-escalated',

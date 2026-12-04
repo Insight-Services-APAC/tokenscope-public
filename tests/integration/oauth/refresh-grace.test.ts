@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * AUTH-3 (robustness-review-2026-06-09) — one-deep access-token grace window on
- * the NON-ROTATING refresh.
- *
- * All CWs sharing a host's ~/.claude share ONE instance and therefore ONE emit
- * refresh token (2026-06-05 dogfood incident). Before the fix, refresh
- * overwrote access_token_hash in place, so two helpers refreshing concurrently
- * invalidated each other's access tokens and ping-ponged. Now the refresh
- * UPDATE parks the outgoing hash in prev_access_token_hash with a ~60 s
- * prev_valid_until horizon (mig 0044) and requireOAuthBearer accepts either.
- *
- * Coverage:
- *   - two concurrent refreshes → BOTH returned access tokens validate (≥60 s
- *     window, asserted via prev_valid_until in the DB);
- *   - the grace is one-deep + bounded: an expired prev_valid_until rejects the
- *     superseded token while the current one still validates;
- *   - revocation still kills BOTH instantly (the grace never outlives revoke).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -82,11 +64,9 @@ describe('AUTH-3 — refresh grace window', () => {
       refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId),
     ])
 
-    // Both helpers keep working — no invalidation ping-pong.
     expect(await validate(a.access_token)).toBe(teammateId)
     expect(await validate(b.access_token)).toBe(teammateId)
 
-    // The superseded one rides the parked prev hash, valid ≥ ~60 s from now.
     const rows = await t.db.execute<{ prev_ms: string | null }>(sql`
       SELECT (EXTRACT(EPOCH FROM (prev_valid_until - now())) * 1000)::text AS prev_ms
         FROM oauth_token
@@ -102,10 +82,8 @@ describe('AUTH-3 — refresh grace window', () => {
     const first = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
     const second = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
 
-    // Within the window the superseded (first) token still validates.
     expect(await validate(first.access_token)).toBe(teammateId)
 
-    // Force the window shut.
     await t.db.execute(sql`
       UPDATE oauth_token SET prev_valid_until = now() - interval '1 second'
        WHERE refresh_token_hash = ${hashSessionToken(cred.tokens.refresh_token)}
@@ -121,8 +99,8 @@ describe('AUTH-3 — refresh grace window', () => {
     const r3 = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
 
     await expect(validate(r1.access_token)).rejects.toMatchObject({ statusCode: 401 })
-    expect(await validate(r2.access_token)).toBe(teammateId) // parked
-    expect(await validate(r3.access_token)).toBe(teammateId) // current
+    expect(await validate(r2.access_token)).toBe(teammateId)
+    expect(await validate(r3.access_token)).toBe(teammateId)
   })
 
   it('revocation kills the parked token too — the grace never outlives revoke', async () => {

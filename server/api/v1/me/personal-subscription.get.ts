@@ -1,7 +1,3 @@
-/*
- * GET /api/v1/me/personal-subscription — my own active personal-subscription
- * declarations (ADR-0011 D3/D4, design §4.3). Self-service, teammate-scoped.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'

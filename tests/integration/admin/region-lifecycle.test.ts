@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * Admin region/org-unit/project/teammate lifecycle endpoints (admin-region-
- * lifecycle). Real DB via testcontainers + the actual handlers, called
- * directly (the sessions-assign.test.ts pattern: ev() builds an h3-shaped
- * event with injected session + same-origin headers so assertSameOrigin
- * passes, then handler(ev(...)) runs against withRequestRls).
- *
- * Coverage (per brief):
- *   1. Region create — platform-admin 200; region admin/platform-admin 403;
- *      duplicate code 409.
- *   2. Region delete — 409 when non-empty; 200 when empty; platform-admin only.
- *   3. Org-unit create — root path = label; child path = parent.label;
- *      duplicate code 409; cross-region admin 403.
- *   4. Org-unit retire — 409 with active child / project / active teammate;
- *      200 (retired_at set) when empty.
- *   5. Project edit — display_name 200; COU in other region / retired → 422;
- *      cross-region admin 403.
- *   6. Provision teammate — admin provisions mock oid 200; region admin
- *      granting platform-admin 403; re-provision 409; unknown oid 404;
- *      cross-region admin 403.
- *   7. User org-unit placement — active in-region 200; retired/other-region 422.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -37,12 +15,11 @@ import teammatesCreate from '../../../server/api/v1/admin/teammates.post'
 import userOrgUnitPatch from '../../../server/api/v1/admin/users/[id]/org-unit.patch'
 
 let t: TestDb
-// Region A (the admin's home region) and region B (cross-region foil).
 let regionAId: string
 let regionACode: string
-let ouAId: string // root cost-owning unit in A
+let ouAId: string
 let regionBId: string
-let ouBId: string // a unit in B
+let ouBId: string
 let projAId: string
 
 beforeAll(async () => {
@@ -74,10 +51,6 @@ beforeAll(async () => {
     .returning()
   projAId = pa!.id
 
-  // The handlers now stamp recordAuditEvent.actorTeammateId = caller.teammateId,
-  // and audit_event.actor_teammate_id FKs onto teammate.id. The synthetic caller
-  // sessions below carry fixed teammate ids — insert matching teammate rows so the
-  // FK is satisfied (in production the caller is always a real teammate).
   await t.db.insert(schema.teammate).values([
     { id: '00000000-0000-4000-8000-000000000001', entraOid: 'rlc-oid-pa', email: 'pa@example.com', displayName: 'PA', role: 'platform-admin', regionId: regionAId, orgUnitId: ouAId },
     { id: '00000000-0000-4000-8000-000000000002', entraOid: 'rlc-oid-admin-a', email: 'admin-a@example.com', displayName: 'Admin A', role: 'admin', regionId: regionAId, orgUnitId: ouAId },
@@ -103,7 +76,6 @@ function ev(opts: { params?: Record<string, string>; body?: unknown; session: Se
         method: 'POST',
         url: '/x',
         body: opts.body,
-        // getRequestIP(event, { xForwardedFor: true }) reads req.socket.
         socket: { remoteAddress: '127.0.0.1' },
         get headers() {
           return { ...headers, 'content-type': 'application/json' }
@@ -124,9 +96,6 @@ function ev(opts: { params?: Record<string, string>; body?: unknown; session: Se
   return e as unknown
 }
 
-// Session builders. issuedAt is required by the Session type but the handlers
-// under test never read it (matching sessions-assign.test.ts, which omits it
-// and casts at the call site).
 const platformAdmin = (): Session =>
   ({ teammateId: '00000000-0000-4000-8000-000000000001', email: 'pa@example.com', displayName: 'PA', role: 'platform-admin', regionId: regionAId, orgPath: 'a.svc' }) as Session
 const adminA = (): Session =>
@@ -179,7 +148,6 @@ describe('1. region create', () => {
 
 describe('2. region delete', () => {
   it('refuses a non-empty region (409)', async () => {
-    // regionAId has an org_unit + project.
     await expect(
       call(regionDelete, ev({ params: { id: regionAId }, session: platformAdmin() })),
     ).rejects.toMatchObject({ statusCode: 409 })
@@ -243,7 +211,7 @@ describe('2. region delete', () => {
     await t.db.execute(sql`
       WITH a AS (INSERT INTO audit_event (event_type, actor_system, payload) VALUES ('seed', 'test', '{}'::jsonb) RETURNING id)
       INSERT INTO allocation (scope_type, scope_id, budget_usd, effective, audit_event_id)
-      SELECT 'cou', ${root!.id}::uuid, 100, tstzrange(now(), NULL), a.id FROM a`)
+      SELECT 'cou', ${root!.id}::uuid, 100, tstzrange('2031-01-01Z', '2031-02-01Z'), a.id FROM a`)
     const err = await call(regionDelete, ev({ params: { id: made.id }, session: platformAdmin() })).catch((e: unknown) => e)
     expect(err).toMatchObject({ statusCode: 409, data: { detail: expect.stringContaining('1 budgets') } })
     const kept = await t.db.execute(sql`SELECT 1 FROM region WHERE id = ${made.id}::uuid`)
@@ -260,7 +228,6 @@ describe('2. region delete', () => {
 
 describe('3. org-unit create', () => {
   it("no parent means the region's default unit; a region without one refuses (422)", async () => {
-    // Region A was inserted bare, with no default unit. A unit is never created beside it.
     await expect(
       call(orgUnitsCreate, ev({ body: { region_id: regionAId, code: 'CSL-DRP', display_name: 'AFL Delivery', unit_type: 'bu', is_cost_owning_unit: true }, session: adminA() })),
     ).rejects.toMatchObject({ statusCode: 422 })
@@ -271,7 +238,6 @@ describe('3. org-unit create', () => {
       orgUnitsCreate,
       ev({ body: { region_id: regionAId, parent_id: ouAId, code: 'A-TEAM', display_name: 'A Team', unit_type: 'team' }, session: adminA() }),
     )
-    // parent ouAId path = 'a.svc'; label 'a_team' → 'a.svc.a_team'.
     expect(out.path).toBe('a.svc.a_team')
   })
 
@@ -290,7 +256,6 @@ describe('3. org-unit create', () => {
 
 describe('4. org-unit retire (DELETE)', () => {
   it('409 when the unit has a referencing project', async () => {
-    // ouAId is the COU of projAId.
     await expect(
       call(orgUnitDelete, ev({ params: { id: ouAId }, session: adminA() })),
     ).rejects.toMatchObject({ statusCode: 409 })
@@ -365,7 +330,6 @@ describe('5. project edit (PATCH)', () => {
   })
 
   it('non-member region admin (different region) → 403', async () => {
-    // projAId is in region A; an admin whose home is region B is out of scope.
     const adminB = (): Session =>
       ({ teammateId: '00000000-0000-4000-8000-000000000009', email: 'admin-b@example.com', displayName: 'Admin B', role: 'admin', regionId: regionBId, orgPath: 'b.svc' }) as Session
     await expect(
@@ -397,7 +361,6 @@ describe('6. provision teammate (POST /admin/teammates)', () => {
   })
 
   it('re-provisioning the same oid → 409', async () => {
-    // dir-oid-0001 was provisioned in the first case.
     await expect(
       call(teammatesCreate, ev({ body: { oid: 'dir-oid-0001', region_id: regionAId, org_unit_id: ouAId, role: 'developer' }, session: adminA() })),
     ).rejects.toMatchObject({ statusCode: 409 })
@@ -456,7 +419,6 @@ describe('7. user org-unit placement (PATCH)', () => {
   })
 
   it('moving to a unit in ANOTHER region → 422', async () => {
-    // ouBId is active but in region B; the teammate is in region A.
     await expect(
       call(userOrgUnitPatch, ev({ params: { id: movableId }, body: { org_unit_id: ouBId }, session: adminA() })),
     ).rejects.toMatchObject({ statusCode: 422 })

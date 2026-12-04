@@ -1,20 +1,3 @@
-/*
- * GET /api/v1/me/over-emission — the caller's OPEN over-emission flags: days where their
- * OTel-reported usage materially EXCEEDS the provider API truth (uncorroborated; possibly a
- * forged/mis-tagged emission). docs/design/provider-billing-attribution-model.md §A.
- *
- * For each flagged (day, tool) it returns the day's conversations (cost desc) so the
- * developer can identify the suspect session and either quarantine it or escalate, via
- * /me/over-emission/{id}/resolve. The API has no session ids, so the system never
- * auto-picks the forgery — the developer makes the call.
- *
- * HIGH-CONFIDENCE LANE ONLY. Since mig 0132 `over_emission` also carries
- * `reason = 'no-bill-to-corroborate'` rows: cells with no provider bill to compare
- * against at all (an unreconciled org looks exactly like genuinely-zero spend from
- * here). Those are a lower-confidence signal, not an accusation, and they are NOT a
- * review item — asking a developer to quarantine a session because their org has no
- * billing feed would be asking them to answer for our configuration.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'
@@ -52,10 +35,33 @@ export default defineEventHandler(async (event) => {
       ORDER BY day DESC
     `)
     const flagList = [...flags]
-    if (flagList.length === 0) return { flags: [] }
+    const handedOn = [
+      ...(await tx.execute<{ id: string; day: string; tool: string; over_usd: string; state: string; escalated_at: string | null; decided_at: string | null; decided_by: string | null }>(sql`
+        SELECT oe.id::text AS id, oe.day::text AS day, oe.tool, oe.over_usd::text AS over_usd, oe.state,
+               oe.resolved_at::text AS escalated_at, oe.admin_decided_at::text AS decided_at,
+               COALESCE(NULLIF(a.display_name, ''), a.email) AS decided_by
+          FROM over_emission oe
+          LEFT JOIN teammate a ON a.id = oe.admin_decided_by
+         WHERE oe.teammate_id = ${session.teammateId}::uuid
+           AND oe.reason = ${OVER_EMISSION_REASON_API_UNCORROBORATED}
+           AND (oe.state = 'escalated'
+                OR (oe.admin_decided_at IS NOT NULL AND oe.admin_decided_at > now() - interval '30 days'
+                    AND oe.state IN ('accepted', 'quarantined')))
+         ORDER BY COALESCE(oe.admin_decided_at, oe.resolved_at) DESC
+         LIMIT 20
+      `)),
+    ].map((h) => ({
+      id: h.id,
+      day: h.day,
+      tool: h.tool,
+      over_usd: Number(h.over_usd).toFixed(2),
+      status: h.state === 'escalated' ? ('waiting' as const) : h.state === 'accepted' ? ('accepted' as const) : ('flagged-wrong' as const),
+      escalated_at: h.escalated_at,
+      decided_at: h.decided_at,
+      decided_by: h.state === 'escalated' ? null : (h.decided_by ?? 'An admin'),
+    }))
+    if (flagList.length === 0) return { flags: [], handed_on: handedOn }
 
-    // The conversations on each flagged day (so the dev can spot the outlier). Excludes
-    // already-confirmed forgeries (they no longer count toward the over).
     const days = flagList.map((f) => f.day)
     const sessions = await tx.execute<SessRow>(sql`
       SELECT (ar.ts_event AT TIME ZONE 'UTC')::date::text AS day,
@@ -84,6 +90,7 @@ export default defineEventHandler(async (event) => {
     }
 
     return {
+      handed_on: handedOn,
       flags: flagList.map((f) => ({
         id: f.id,
         day: f.day,

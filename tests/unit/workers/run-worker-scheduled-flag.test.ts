@@ -1,8 +1,3 @@
-/*
- * The run-worker endpoint (the scheduler's entrypoint) marks every dispatch
- * `scheduled: true`, and a signed body cannot unset it: placement-check runs its
- * scheduled read only from here (docs/design/org-setup/00-spec.md).
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createEvent } from 'h3'
 import { IncomingMessage, ServerResponse } from 'node:http'

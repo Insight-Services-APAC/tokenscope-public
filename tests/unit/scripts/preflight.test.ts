@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Boot pre-flight probe logic (scripts/preflight.ts). The TCP probe is
- * exercised against a real local listener; the env-resolution + formatting is
- * pure. No Azure / no network beyond loopback.
- */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import net from 'node:net'
 import { consola } from 'consola'
@@ -47,14 +42,13 @@ describe('probeTcp', () => {
   it('a closed port → unreachable, classed refused', async () => {
     const srv = await listenEphemeral()
     const port = srv.port
-    await srv.close() // free the port so the connect is refused
+    await srv.close()
     const r = await probeTcp('127.0.0.1', port, 2000)
     expect(r.ok).toBe(false)
     expect(r.errorClass).toBe('refused')
   })
 
   it('an unroutable address → unreachable (timeout or network error), bounded by the timeout', async () => {
-    // 192.0.2.0/24 is RFC-5737 TEST-NET-1 (non-routable). Short timeout keeps it fast.
     const r = await probeTcp('192.0.2.1', 9, 300)
     expect(r.ok).toBe(false)
     expect(['timeout', 'other', 'dns']).toContain(r.errorClass)
@@ -117,13 +111,12 @@ describe('probeServices', () => {
     try {
       const results = await probeServices(
         { DATABASE_URL: `postgres://u:supersecret@127.0.0.1:${srv.port}/db` } as NodeJS.ProcessEnv,
-        2000, // non-critical timeout
-        2000, // critical (postgres) timeout — keep the test bounded
+        2000,
+        2000,
       )
       const byName = Object.fromEntries(results.map((s) => [s.name, s]))
       expect(byName.postgres.status).toBe('ok')
       expect(byName.postgres.target).toBe(`127.0.0.1:${srv.port}`)
-      // The credential must never appear in the surfaced target.
       expect(JSON.stringify(results)).not.toContain('supersecret')
       expect(byName.redis.status).toBe('skipped')
       expect(byName.keyVault.status).toBe('skipped')
@@ -133,8 +126,6 @@ describe('probeServices', () => {
   })
 
   it('applies the CRITICAL timeout to postgres and the non-critical timeout to the rest', async () => {
-    // Inject a fake probe that records the timeout it was handed per host — no
-    // network, so the per-criticality split is asserted deterministically.
     const seen: Record<string, number> = {}
     const fakeProbe: typeof probeTcp = async (host, _port, timeoutMs) => {
       seen[host] = timeoutMs
@@ -146,11 +137,11 @@ describe('probeServices', () => {
         REDIS_URL: 'rediss://:p@redis:6380',
         AZURE_KEYVAULT_URL: 'https://kv.vault.azure.net/',
       } as NodeJS.ProcessEnv,
-      5000, // non-critical
-      30000, // critical
+      5000,
+      30000,
       fakeProbe,
     )
-    expect(seen.pg).toBe(30000) // postgres is boot-critical → the long timeout
+    expect(seen.pg).toBe(30000)
     expect(seen.redis).toBe(5000)
     expect(seen['kv.vault.azure.net']).toBe(5000)
   })
@@ -200,11 +191,6 @@ describe('runPreflight — the DATABASE_URL TLS warning is wired into the boot s
 
   it('warns before probing when DATABASE_URL is non-loopback without verify-full', async () => {
     const spy = vi.spyOn(consola, 'warn').mockImplementation(() => undefined as never)
-    // 127.0.0.2 is within 127.0.0.0/8 (routes to `lo` — an instant, real-network-free
-    // ECONNREFUSED, unlike a routable-but-dark address) but is NOT one of the literal
-    // loopback forms checkDatabaseUrlTls special-cases (localhost/127.0.0.1/::1), so
-    // it deterministically exercises the "non-loopback" warn path without flakiness
-    // from DNS or an unbounded probe timeout.
     process.env.DATABASE_URL = 'postgres://u:p@127.0.0.2:1/db'
     await runPreflight()
     expect(spy).toHaveBeenCalledTimes(1)

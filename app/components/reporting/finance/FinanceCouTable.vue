@@ -1,31 +1,4 @@
 <script setup lang="ts">
-/*
- * FinanceCouTable — "Chargeback by cost-owning unit": a ranked bar (magnitude) over
- * the precise per-CoU table (Anthropic / Copilot / Chargeable).
- *
- * The bar is a RANKING, so it wears a single magnitude hue (ChartRankedBar) with the
- * $ at the tip — never a categorical cycle, never a black/solid bar. It ranks the
- * Chargeable total (what we actually charge back). The table underneath carries the
- * exact per-provider split; a row drills into that CoU. The explicit "Unallocated"
- * bucket (no CoU mapped) is retained for sum-back honesty and carries no drill.
- *
- * SURFACE MIX (#142): each row also renders a per-CoU stacked lane bar — the
- * chargeable split by vendor lane (Claude Code, each non-Code Claude surface,
- * Copilot). Colours are FIXED per lane id (vendorLaneColor — a CoU missing a
- * lane never repaints the others); ONE legend for the page sits above the
- * table; identity is never colour-alone (legend + tooltips + the exact-figures
- * table are the relief channel). Segment Σ == the row's Chargeable column: in
- * pool-utilisation mode the copilot lane is held OUT of the bar, exactly like
- * the total.
- *
- * When Copilot chargeback is held back (pool-utilisation mode) the Copilot column
- * reads "(pending)" and never leaks into the Chargeable total — the header chip says
- * so. A month with no per-CoU chargeback shows a graceful empty state.
- *
- * REMEDIATION (requirement 6): the Unallocated row carries a quiet link to the
- * reconciliation admin surface, where an admin homes the org to a cost-owning
- * unit — the row's money stays in every total (estate + CSV) until then.
- */
 import { computed } from 'vue'
 import ChartRankedBar, { type RankedRow } from '../charts/ChartRankedBar.client.vue'
 import UiCard from '../../ui/Card.vue'
@@ -38,15 +11,12 @@ import { VENDOR_LANES, type Vendor } from '#shared/usage/vendor'
 import { GITHUB_ALL_CHARGEBACK_LANES, COPILOT_UNCLASSIFIED_LANE } from '#shared/usage/github-surface'
 import type { FinanceCouRow, FinanceCouLane } from '../finance-report-types'
 
-// The §B Copilot chargeback lanes (registry-driven — never hand literals).
 const COPILOT_CHARGEBACK_LANE_SET = new Set<string>(GITHUB_ALL_CHARGEBACK_LANES)
 
 const props = withDefaults(
   defineProps<{
     cous: FinanceCouRow[]
-    /** Copilot pooled chargeback not yet validated (pool-utilisation mode). */
     copilotPending: boolean
-    /** Admin-only "Fix org homing →" (the container decides; fail-closed). */
     canFixHoming?: boolean
   }>(),
   { canFixHoming: false },
@@ -56,8 +26,6 @@ const emit = defineEmits<{ drill: [couId: string] }>()
 
 const hasRows = computed(() => props.cous.length > 0)
 
-// Ranked bar: magnitude over the Chargeable total, biggest first. The unallocated
-// bucket keeps its label but carries a null meta so a click is a no-op.
 const barRows = computed<RankedRow[]>(() =>
   [...props.cous]
     .sort((a, b) => b.chargeableUsd - a.chargeableUsd)
@@ -68,20 +36,11 @@ function onBarSelect(row: RankedRow) {
   if (typeof row.meta === 'string') emit('drill', row.meta)
 }
 
-// ── Surface mix (#142) ────────────────────────────────────────────────────────
 interface LaneSeg extends FinanceCouLane {
   color: string
-  /** Share of the row's own chargeable total (the bar's denominator). */
   share: number
 }
 
-/** The row's bar segments: its lanes minus the Copilot chargeback lanes while
- * pending, and minus copilot-unclassified ALWAYS (unclassified is never
- * chargeable — it is badged instead), mirroring the Chargeable column. Each
- * segment carries its FIXED lane colour + share of the row.
- * Displayed $ are largest-remainder cent-allocated over the segment total so
- * the tooltips/labels always sum to the row figure exactly (independent
- * per-lane rounding drifts by a cent — #142 review finding 3). */
 function laneSegments(c: FinanceCouRow): LaneSeg[] {
   const lanes = (c.lanes ?? []).filter((l) => {
     if (l.lane === COPILOT_UNCLASSIFIED_LANE) return false
@@ -97,21 +56,15 @@ function laneSegments(c: FinanceCouRow): LaneSeg[] {
   }))
 }
 
-// Memoised per-row segments (laneSegments is pure but was recomputed 3× per
-// row per render — v-if, v-for, and the legend all consult it).
 const segmentsByRow = computed<Map<string, LaneSeg[]>>(
   () => new Map(props.cous.map((c) => [c.couId ?? 'unallocated', laneSegments(c)])),
 )
 const rowSegments = (c: FinanceCouRow): LaneSeg[] => segmentsByRow.value.get(c.couId ?? 'unallocated') ?? []
 
-/** The row's copilot-unclassified $, if any — badged "needs mapping" on the
- * Copilot column (visible everywhere, chargeable nowhere). */
 function unclassifiedUsd(c: FinanceCouRow): number {
   return (c.lanes ?? []).find((l) => l.lane === COPILOT_UNCLASSIFIED_LANE)?.usd ?? 0
 }
 
-// ONE legend for the whole table: every lane present in any row, in canonical
-// VENDOR_LANES order (colour follows the lane id, never its position).
 const legendLanes = computed<LaneSeg[]>(() => {
   const seen = new Map<string, FinanceCouLane>()
   for (const segs of segmentsByRow.value.values()) {
@@ -140,16 +93,15 @@ const legendLanes = computed<LaneSeg[]>(() => {
     <div class="text-[11px] text-carbon-3 mb-4">Ranked by chargeable · select a unit to drill into its charges.</div>
 
     <template v-if="hasRows">
-      <ChartRankedBar
-        :rows="barRows"
-        :value-format="(v) => fmtUsd(v)"
-        clickable
-        @select="onBarSelect"
-      />
+      <ClientOnly>
+        <ChartRankedBar
+          :rows="barRows"
+          :value-format="(v) => fmtUsd(v)"
+          clickable
+          @select="onBarSelect"
+        />
+      </ClientOnly>
 
-      <!-- ONE legend for the page's lane colours (#142) — identity is never
-           colour-alone: each segment also carries a tooltip and the table the
-           exact figures. -->
       <div
         v-if="legendLanes.length"
         class="mt-5 flex flex-wrap gap-x-4 gap-y-1.5"
@@ -199,10 +151,6 @@ const legendLanes = computed<LaneSeg[]>(() => {
                 <UnallocatedRemediationLink v-if="!c.couId" class="ml-2 align-middle" :can-fix="props.canFixHoming" />
                 <span v-if="c.regionCode" class="text-carbon-3 text-[11px]"> · {{ c.regionCode.toUpperCase() }}</span>
               </td>
-              <!-- Per-CoU surface-mix bar (#142): stacked lanes, 2px gaps, rounded
-                   data-ends, FIXED per-lane colours, tooltip per segment (label +
-                   $ + % of the CoU), direct $ labels only where a segment is wide
-                   enough. Σ segments == the Chargeable column. -->
               <td class="py-2.5 pl-4">
                 <div
                   v-if="rowSegments(c).length"
@@ -250,7 +198,6 @@ const legendLanes = computed<LaneSeg[]>(() => {
       </div>
     </template>
 
-    <!-- Graceful empty: a month with a bill/gap but no per-CoU chargeback rows -->
     <div
       v-else
       class="py-10 text-center"

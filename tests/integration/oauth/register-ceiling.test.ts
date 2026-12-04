@@ -1,17 +1,3 @@
-/*
- * POST /api/v1/oauth/register — registration ceilings and source keying.
- *
- *   - With AZURE_FRONT_DOOR_ID set, the per-source count keys on
- *     X-Azure-SocketIP, so rotating X-Forwarded-For (and the X-Azure-ClientIP
- *     Front Door derives from it) does not evade it.
- *   - Without it, X-Azure-SocketIP is client-supplied and ignored.
- *   - At HARD_MAX_OAUTH_CLIENTS every registration is refused, fresh source
- *     or not, unless abandoned registrations (past the grace, never
- *     transacted) can be reaped first.
- *
- * Own database: the hard-cap case fills oauth_client past every ceiling.
- * The per-source window is module state, so each case uses its own addresses.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -42,7 +28,7 @@ afterEach(() => {
   delete process.env.AZURE_FRONT_DOOR_ID
 })
 
-function ev(headers: Record<string, string>, clientName: string) {
+function ev(headers: Record<string, string>, clientName: string, peer = '10.0.0.4') {
   const all: Record<string, string> = { host: 'localhost:3450', 'content-type': 'application/json', ...headers }
   const res = {
     _headers: {} as Record<string, string | string[]>,
@@ -65,7 +51,7 @@ function ev(headers: Record<string, string>, clientName: string) {
         method: 'POST',
         url: '/api/v1/oauth/register',
         body: { client_name: clientName, redirect_uris: [REDIRECT_URI] },
-        socket: { remoteAddress: '10.0.0.4' },
+        socket: { remoteAddress: peer },
         headers: all,
       },
       res,
@@ -73,8 +59,8 @@ function ev(headers: Record<string, string>, clientName: string) {
   }
 }
 
-async function register(headers: Record<string, string>, clientName = 'Ceiling Test') {
-  const e = ev(headers, clientName)
+async function register(headers: Record<string, string>, clientName = 'Ceiling Test', peer?: string) {
+  const e = ev(headers, clientName, peer)
   const body = await (registerHandler as unknown as (e: unknown) => Promise<{ client_id?: string; error?: string }>)(e)
   return { status: e.node.res.statusCode, body }
 }
@@ -113,22 +99,37 @@ describe('DCR per-source keying', () => {
     expect(denied.status).toBe(429)
     expect(denied.body.error).toBe('temporarily_unavailable')
 
-    // Reserved headroom: another client address still registers.
     const fresh = await register({ 'x-azure-socketip': '203.0.113.11', 'x-forwarded-for': '198.18.1.2' })
     expect(fresh.status).toBe(201)
     expect(fresh.body.client_id).toBeTruthy()
   })
 
-  it('no Front Door: X-Azure-SocketIP is client-supplied and ignored; today\'s key applies', async () => {
-    await fillTo(MAX_OAUTH_CLIENTS)
-
-    const xff = '203.0.113.20'
+  it('no Front Door: X-Azure-SocketIP and X-Azure-SocketIP and left-hand X-Forwarded-For entries are caller-supplied and ignored; the last forwarded-for entry is the key', async () => {
+    const peer = '203.0.113.20'
     for (let i = 0; i < SOURCE_REGISTRATION_LIMIT; i++) {
-      const r = await register({ 'x-forwarded-for': xff, 'x-azure-socketip': `198.18.2.${i + 1}` }, `Dev ${i}`)
+      const r = await register({ 'x-forwarded-for': `198.18.2.${i + 1}, ${peer}`, 'x-azure-socketip': `198.18.4.${i + 1}` }, `Dev ${i}`, peer)
       expect(r.status).toBe(201)
     }
-    const denied = await register({ 'x-forwarded-for': xff, 'x-azure-socketip': '198.18.3.1' })
+    const denied = await register({ 'x-forwarded-for': `198.18.3.1, ${peer}`, 'x-azure-socketip': '198.18.3.2' }, 'Over', peer)
     expect(denied.status).toBe(429)
+  })
+
+  it('the per-source throttle applies well below the global ceiling', async () => {
+    await t.db.execute(sql`DELETE FROM oauth_client`)
+    expect(await clientCount()).toBe(0)
+    const peer = '203.0.113.21'
+    for (let i = 0; i < SOURCE_REGISTRATION_LIMIT; i++) {
+      expect((await register({}, `Low ${i}`, peer)).status).toBe(201)
+    }
+    expect((await register({}, 'Low over', peer)).status).toBe(429)
+    expect((await register({}, 'Low other', '203.0.113.22')).status).toBe(201)
+  })
+
+  it('writes no audit row for an anonymous registration', async () => {
+    const before = [...(await t.db.execute<{ count: string }>(sql`SELECT COUNT(*)::text AS count FROM audit_event WHERE event_type = 'oauth_client_register'`))][0]!.count
+    expect((await register({}, 'No Audit', '203.0.113.23')).status).toBe(201)
+    const after = [...(await t.db.execute<{ count: string }>(sql`SELECT COUNT(*)::text AS count FROM audit_event WHERE event_type = 'oauth_client_register'`))][0]!.count
+    expect(after).toBe(before)
   })
 })
 
@@ -137,7 +138,7 @@ describe('DCR per-source ceiling under concurrency', () => {
     await fillTo(MAX_OAUTH_CLIENTS)
     const results = await Promise.all(
       Array.from({ length: SOURCE_REGISTRATION_LIMIT + 5 }, (_, i) =>
-        register({ 'x-forwarded-for': '203.0.113.40' }, `Same Source ${i}`),
+        register({}, `Same Source ${i}`, '203.0.113.40'),
       ),
     )
     expect(results.filter((r) => r.status === 201)).toHaveLength(SOURCE_REGISTRATION_LIMIT)
@@ -153,7 +154,7 @@ describe('DCR hard cap', () => {
   it('concurrent registrations one below the cap admit exactly one', async () => {
     await fillTo(HARD_MAX_OAUTH_CLIENTS - 1)
     const results = await Promise.all(
-      Array.from({ length: 8 }, (_, i) => register({ 'x-forwarded-for': `203.0.113.${150 + i}` }, `Race ${i}`)),
+      Array.from({ length: 8 }, (_, i) => register({}, `Race ${i}`, `203.0.113.${150 + i}`)),
     )
     expect(results.filter((r) => r.status === 201)).toHaveLength(1)
     expect(results.filter((r) => r.status === 429)).toHaveLength(7)
@@ -163,7 +164,7 @@ describe('DCR hard cap', () => {
   it('at HARD_MAX_OAUTH_CLIENTS a fresh, never-seen source is refused and no row is written', async () => {
     await fillTo(HARD_MAX_OAUTH_CLIENTS)
     const before = await clientCount()
-    const r = await register({ 'x-forwarded-for': '203.0.113.99' }, 'Fresh After Hard Cap')
+    const r = await register({}, 'Fresh After Hard Cap', '203.0.113.99')
     expect(r.status).toBe(429)
     expect(r.body.error).toBe('temporarily_unavailable')
     expect(await clientCount()).toBe(before)
@@ -189,7 +190,7 @@ describe('DCR reap at the ceiling', () => {
       INSERT INTO oauth_auth_code (code_hash, client_id, teammate_id, redirect_uri, code_challenge, code_challenge_method, scope, expires_at)
       VALUES ('reap-ceiling-code', ${kept!.client_id}::uuid, ${tm!.id}::uuid, ${REDIRECT_URI}, 'x', 'S256', 'tokenscope.read', now() + INTERVAL '5 minutes')`)
 
-    const r = await register({ 'x-forwarded-for': '203.0.113.200' }, 'After Reap')
+    const r = await register({}, 'After Reap', '203.0.113.200')
     expect(r.status).toBe(201)
     expect(await clientCount()).toBe(2)
     const survivors = [...(await t.db.execute<{ client_id: string }>(sql`

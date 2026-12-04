@@ -1,18 +1,3 @@
-/*
- * POST /api/v1/auth/stop-impersonating — clear the persona-override
- * sidecar cookie so the next request returns to the real OIDC
- * identity.
- *
- * Wave-V counterpart to dev-login.post.ts's override path. Conditions:
- *   - tryAuth must return a session
- *   - session.impersonatorOid must be set (the override stamp; without
- *     it there's no override to clear)
- *
- * Behaviour change vs the legacy ts_session model: we no longer mint a
- * "real admin" session here — we just clear the override sidecar, and
- * tryAuth on the next request falls back to the OIDC identity (which
- * IS the real admin). Single source of truth, one cookie to drop.
- */
 import { createError, defineEventHandler } from 'h3'
 import { assertSameOrigin } from '../../../auth/csrf'
 import { tryAuth } from '../../../utils/auth'
@@ -49,10 +34,6 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  // Audit BEFORE clearing — fail-closed on audit-insert failure, the
-  // override stays intact for retry. The session here is the IMPERSONATED
-  // persona (the override is still live), which is exactly the identity the
-  // audit row names as actor, so withRequestRls's context matches the row.
   await withRequestRls(event, (tx) =>
     recordAuditEvent(tx, {
       eventType: 'persona-impersonation-end',

@@ -1,9 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ProjectRequestsPanel (My projects) — the requester's own project requests.
- * An admin may change any proposed field on approval, so the proposal is
- * labelled as what was REQUESTED and the created project is named as it is.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ref } from 'vue'
 import { mount } from '@vue/test-utils'

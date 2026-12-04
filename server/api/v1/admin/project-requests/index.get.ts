@@ -1,9 +1,3 @@
-/*
- * GET /api/v1/admin/project-requests?status=&limit=&offset= — the
- * project-request work queue (A10), one page at a time. A region admin sees
- * their own region's requests; platform-admin all. Pending requests come oldest
- * first; `total` counts every match and `has_more` says another page follows.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'

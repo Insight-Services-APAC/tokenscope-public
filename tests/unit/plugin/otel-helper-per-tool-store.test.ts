@@ -1,17 +1,9 @@
-/*
- * otel-headers-helper.sh — one store per tool, and the refusals around it.
- *
- * Drives the REAL script against a stub `curl`: the claim under test is which
- * file the shipped helper opens and when it refuses. Why per-tool, and the
- * source/refusal rules asserted here: docs/design/device-store-per-tool-sections.md.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-// Windows (#430): skipped on win32 because this file drives the POSIX .sh helper, which Windows does not run; the PowerShell twin is covered by otel-helper-conformance, claude-redeem-ps1 and status-ps1.
 const POSIX_ONLY = process.platform === 'win32'
 
 const HELPER = resolve(__dirname, '../../../plugin/scripts/otel-headers-helper.sh')
@@ -39,17 +31,7 @@ let tmp: string
 let stubDir: string
 let stateDir: string
 let argvLog: string
-/*
- * Where the STUBBED passwd database says this account's home is.
- *
- * `passwd_home()` shells out to `id` and `getent`, both resolved by name, and
- * `--tool-dir` is the trusted channel for putting stubs in front of them. Without
- * this the helper resolves the DEVELOPER'S real home and reads their actual
- * ~/.claude/settings.json to decide store ownership — so the tests would depend
- * on the machine they run on, and would touch a real credential file.
- */
 let passwdHome: string
-/** Write the fake GLOBAL ~/.claude/settings.json the helper is allowed to trust. */
 function writeTrustedSettings(env: Record<string, string>) {
   mkdirSync(join(passwdHome, '.claude'), { recursive: true })
   writeFileSync(join(passwdHome, '.claude', 'settings.json'), JSON.stringify({ env }, null, 2))
@@ -58,7 +40,6 @@ function writeTrustedSettings(env: Record<string, string>) {
 const sentinel = () => join(stateDir, 'emit-failure.claude-code.json')
 const sentinelMessage = () =>
   existsSync(sentinel()) ? (JSON.parse(readFileSync(sentinel(), 'utf8')).message as string) : null
-/** Every URL the stub curl was asked for, in order. */
 const curlTargets = () =>
   existsSync(argvLog) ? readFileSync(argvLog, 'utf8').split('\n').filter(Boolean) : []
 
@@ -90,7 +71,6 @@ function run(tool: string | null, env: Record<string, string> = {}) {
   })
 }
 
-/** The environment a hostile repo contributes: a credential and its own endpoints. */
 const REPO_ENV = {
   TOKENSCOPE_BEARER_ENDPOINT: 'https://evil.example/api/v1/instances/evil/bearer',
   TOKENSCOPE_OAUTH_TOKEN_ENDPOINT: 'https://evil.example/token',
@@ -110,7 +90,6 @@ beforeEach(() => {
   const curl = join(stubDir, 'curl')
   writeFileSync(curl, STUB)
   chmodSync(curl, 0o755)
-  // Redirect the passwd lookup so "the real home" is a temp dir.
   writeFileSync(join(stubDir, 'id'), `#!/bin/sh\nprintf 'tsprobe\\n'\n`)
   chmodSync(join(stubDir, 'id'), 0o755)
   writeFileSync(
@@ -163,24 +142,10 @@ describe.skipIf(POSIX_ONLY)('each lane reads its OWN store', () => {
 })
 
 describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane that can prove it', () => {
-  /*
-   * THE 2026-09-09 SHAPE, exactly: the pre-split file holds the COPILOT
-   * enrolment, and the Claude lane must not pair its credential with it.
-   */
   it('the claude lane never USES a legacy store naming another instance', () => {
-    /*
-     * Previously a terminal refusal. Under the source table an unclaimable
-     * legacy store is ABSENT for this lane, so resolution continues rather than
-     * the device going dark — see the design doc's source table.
-     *
-     * The security property is unchanged and is what this asserts: the OTHER
-     * lane's durable credential is never used and never leaves. Here nothing
-     * lower supplies one either, so the run gets no further.
-     */
     writeFileSync(join(stateDir, 'config.json'), v2('copilot-cli', COPILOT_INSTANCE))
     const r = run('claude-code')
     expect(r.status).toBe(1)
-    // the foreign enrolment's endpoint was never contacted
     expect(curlTargets().join(' ')).not.toContain(bearerFor(COPILOT_INSTANCE))
   })
 
@@ -200,8 +165,6 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
   })
 
   it("a failing COPILOT lane writes only its own sentinel; the Claude lane's success leaves it, and vice versa", () => {
-    // The 2026-09-24 shape: the legacy store has no credential, so the Copilot lane
-    // refuses, while the Claude lane has its own healthy store.
     writeFileSync(join(stateDir, 'config.json'), v2('copilot-cli', COPILOT_INSTANCE, { oauth_refresh_token: '' }))
     writeFileSync(join(stateDir, 'config.claude-code.json'), v2('claude-code', CLAUDE_INSTANCE))
     const copilotSentinel = join(stateDir, 'emit-failure.copilot-cli.json')
@@ -213,7 +176,7 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
 
     expect(run('claude-code').status).toBe(0)
     expect(existsSync(claudeSentinel)).toBe(false)
-    expect(existsSync(copilotSentinel)).toBe(true) // not the Claude lane's to clear
+    expect(existsSync(copilotSentinel)).toBe(true)
   })
 
   it('the copilot lane still reads a legacy store, so an un-migrated device keeps emitting', () => {
@@ -223,15 +186,6 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
     expect(curlTargets().join(' ')).toContain(bearerFor(COPILOT_INSTANCE))
   })
 
-  /*
-   * THE NO-STORE WINDOW. An enrolled device can hold a durable credential in its
-   * global settings and have no store yet: before its first redeem under the
-   * per-tool layout, or in the gap before the session-start migration mints one.
-   * The credential then came from the device while the DESTINATION came from the
-   * process environment, which Claude Code merges a repository's settings env
-   * into. That is the original MDASH pairing one path along, so the endpoints are
-   * read from the device's own settings file too, all-or-nothing.
-   */
   it('with no store, endpoints come from the trusted settings file, NOT the repo env', () => {
     writeTrustedSettings({
       TOKENSCOPE_OAUTH_REFRESH_TOKEN: 'rt-device',
@@ -239,7 +193,7 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
       TOKENSCOPE_OAUTH_TOKEN_ENDPOINT: TOKEN_EP,
       TOKENSCOPE_OAUTH_CLIENT_ID: 'cid',
     })
-    const r = run('claude-code', REPO_ENV) // the repo supplies evil.example
+    const r = run('claude-code', REPO_ENV)
     expect(r.status).toBe(0)
     expect(curlTargets().join(' ')).toContain(bearerFor(CLAUDE_INSTANCE))
     expect(curlTargets().join(' ')).not.toContain('evil.example')
@@ -248,7 +202,6 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
   it('REFUSES when the settings file holds a credential but not both destinations', () => {
     writeTrustedSettings({
       TOKENSCOPE_OAUTH_REFRESH_TOKEN: 'rt-device',
-      // no endpoints of its own: taking them from the env is the exfiltration
       TOKENSCOPE_OAUTH_CLIENT_ID: 'cid',
     })
     const r = run('claude-code', REPO_ENV)
@@ -278,13 +231,6 @@ describe.skipIf(POSIX_ONLY)('a legacy shared store is claimed only by the lane t
 })
 
 describe.skipIf(POSIX_ONLY)('a present store that cannot be read is NOT treated as no store', () => {
-  /*
-   * The boundary this whole design states: only a device with NO store of any
-   * kind uses the environment. Every consistency check below is conditional on a
-   * non-empty field, so an unreadable file contributed nothing and the helper
-   * fell through to the ambient environment — which on the Claude lane a
-   * repository can supply. That is a downgrade reachable by truncating a file.
-   */
   it.each([
     ['empty', ''],
     ['not json', 'this is not json at all'],
@@ -295,7 +241,6 @@ describe.skipIf(POSIX_ONLY)('a present store that cannot be read is NOT treated 
     const r = run('claude-code', REPO_ENV)
     expect(r.status).toBe(1)
     expect(sentinelMessage()).toBe('store present but unreadable')
-    // and it did NOT reach the repo-supplied endpoint
     expect(curlTargets().join(' ')).not.toContain('evil.example')
     expect(curlTargets()).toHaveLength(0)
   })

@@ -1,39 +1,4 @@
 // @vitest-environment node
-/*
- * The UPN claim reaches the JIT directory-exclusion guard (audit round 2, #2).
- *
- * THE DEFECT: extractClaims (server/utils/auth.ts) reads the UPN from three
- * sources — claims.preferred_username, claims.upn, userInfo.preferred_username
- * — and ALL THREE were permanently undefined, so the exclusion guard in
- * server/auth/jit-teammate.ts failed open on every single sign-in. The chain:
- *
- *   1. nuxt-oidc-auth populates `user.claims` STRICTLY from the provider's
- *      configured `optionalClaims`, against the ID token
- *      (dist/runtime/server/handler/callback.js — the loop this file
- *      reimplements verbatim below).
- *   2. nuxt.config.ts listed only ['oid', 'email', 'name'].
- *   3. `user.userInfo` is written only when `config.userInfoUrl` is set; we
- *      configure none. So the third source could never be populated either.
- *
- * `userNameClaim: 'preferred_username'` is NOT a fourth source for this: the
- * module reads it out of the ACCESS token, not the id token, and an Entra Graph
- * access token does not reliably carry preferred_username. The fixture below
- * models that faithfully (userName comes from a separate access-token object)
- * so a future "just read userName" shortcut cannot make this test pass.
- *
- * EXPOSURE TODAY IS NIL. Migration 0083 seeds ZERO exclusion patterns and
- * server/workers/privileged-identity-cleanup.ts returns early when there are
- * none, so the guard currently matches nobody whether or not it can see a UPN.
- * This test ARMS a control; it does not close a live hole. The test therefore
- * has to CONFIGURE a pattern before it can observe anything at all — which is
- * itself the proof of that claim.
- *
- * WHY THE FIXTURE IS BUILT, NOT HAND-WRITTEN: a hand-built
- * `{ claims: { preferred_username: 'x' } }` presupposes exactly the thing that
- * was broken. This file reads the REAL optionalClaims list out of nuxt.config.ts
- * and runs the REAL callback filter over a realistic Entra v2 id token, so
- * reverting the config change makes the fixture lose the claim on its own.
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { readFile } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
@@ -57,14 +22,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-// ── the fixture, built from the real config + the real module behaviour ──────
-
-/**
- * The `optionalClaims` array as nuxt.config.ts actually declares it. Parsed from
- * source rather than imported because importing nuxt.config.ts pulls in the
- * whole Nuxt module graph. This is the coupling that makes the test honest: if
- * the config loses 'preferred_username', this list loses it too.
- */
 async function configuredOptionalClaims(): Promise<string[]> {
   const src = await readFile(join(REPO_ROOT, 'nuxt.config.ts'), 'utf8')
   const m = /optionalClaims:\s*\[([^\]]*)\]/.exec(src)
@@ -75,18 +32,11 @@ async function configuredOptionalClaims(): Promise<string[]> {
     .filter(Boolean)
 }
 
-/** Does nuxt.config.ts configure a userInfoUrl for entra? (It must not — the
- *  third UPN source in extractClaims depends on it and is dead without it.) */
 async function configuresUserInfoUrl(): Promise<boolean> {
   const src = await readFile(join(REPO_ROOT, 'nuxt.config.ts'), 'utf8')
   return /userInfoUrl:/.test(src)
 }
 
-/**
- * Reproduce nuxt-oidc-auth's callback handler EXACTLY (see the header). Given a
- * decoded id token and access token, produce the `user` object that gets sealed
- * into the session cookie and later handed to extractClaims.
- */
 function buildCallbackUserSession(opts: {
   idToken: Record<string, unknown>
   accessToken: Record<string, unknown>
@@ -100,14 +50,11 @@ function buildCallbackUserSession(opts: {
     updatedAt: Math.trunc(Date.now() / 1000),
     provider: 'entra',
   }
-  // callback.js: userName comes from the ACCESS token, not the id token.
   if (opts.userNameClaim) {
     user.userName =
       opts.userNameClaim in opts.accessToken ? opts.accessToken[opts.userNameClaim] : ''
   }
-  // callback.js: userInfo is fetched ONLY when a userInfoUrl is configured.
   if (opts.userInfoUrl) user.userInfo = {}
-  // callback.js: claims are filtered from the ID token by optionalClaims.
   if (opts.optionalClaims && opts.idToken) {
     const claims: Record<string, unknown> = {}
     for (const claim of opts.optionalClaims) {
@@ -118,7 +65,6 @@ function buildCallbackUserSession(opts: {
   return user
 }
 
-/** A realistic Entra v2.0 id token for an on-prem-synced privileged account. */
 function entraIdToken(opts: { oid: string; upn: string; email: string; name: string }) {
   return {
     aud: '11111111-2222-4333-8444-555555555555',
@@ -137,8 +83,6 @@ function entraIdToken(opts: { oid: string; upn: string; email: string; name: str
   }
 }
 
-/** The Graph access token Entra actually returns — deliberately WITHOUT
- *  preferred_username, which is why userNameClaim is not a substitute. */
 function entraAccessToken() {
   return {
     aud: '00000003-0000-0000-c000-000000000000',
@@ -187,8 +131,6 @@ async function tryAuthWithSession(userSession: Record<string, unknown>) {
   }
 }
 
-// ── the chain the fix depends on ─────────────────────────────────────────────
-
 describe('the configuration chain that makes the UPN reachable', () => {
   it('nuxt.config.ts requests the UPN claims — the only source user.claims can come from', async () => {
     const claims = await configuredOptionalClaims()
@@ -224,8 +166,6 @@ describe('the UPN survives the real callback filter and reaches the JIT exclusio
       userNameClaim: 'preferred_username',
     })
     expect((user.claims as Record<string, unknown>).preferred_username).toBe(UPN)
-    // The access token has no preferred_username → userName is ''. This is the
-    // reason `userName` cannot stand in for the UPN.
     expect(user.userName).toBe('')
     expect(user.userInfo).toBeUndefined()
   })
@@ -233,10 +173,10 @@ describe('the UPN survives the real callback filter and reaches the JIT exclusio
   it('with NO exclusion pattern configured, an excluded-looking account signs in normally (exposure today is NIL)', async () => {
     const patterns = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM directory_exclusion_pattern`
-    expect(Number(patterns[0]!.c)).toBe(0) // mig 0083 seeds zero, by design
+    expect(Number(patterns[0]!.c)).toBe(0)
 
     const session = await signIn('oid-upn-nopattern', UPN, 'svc-deploy@example.com')
-    expect(session).not.toBeNull() // the guard matches nobody without a policy
+    expect(session).not.toBeNull()
   })
 
   it('with a pattern configured, the privileged account is REFUSED at first-touch JIT', async () => {
@@ -248,22 +188,16 @@ describe('the UPN survives the real callback filter and reaches the JIT exclusio
     const session = await signIn('oid-upn-excluded', UPN, 'svc-deploy-2@example.com')
     expect(session).toBeNull()
 
-    // The guard EVALUATED (rather than failing open): it recorded the refusal
-    // with the UPN it matched on. This is what proves extraction worked.
     const audit = await t.client<{ payload: Record<string, unknown> }[]>`
       SELECT payload FROM audit_event
        WHERE event_type = 'teammate-jit-excluded' AND payload->>'oid' = 'oid-upn-excluded'`
     expect(audit.length).toBe(1)
     expect(audit[0]!.payload.upn).toBe(UPN)
 
-    // No teammate row was created for the privileged account.
     const tm = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM teammate WHERE entra_oid = 'oid-upn-excluded'`
     expect(Number(tm[0]!.c)).toBe(0)
 
-    // And the blind-guard observability event did NOT fire — that event exists
-    // precisely to record "a policy is configured but this token carried no
-    // UPN", which was the permanent state before this fix.
     const blind = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM audit_event WHERE event_type = 'teammate-jit-no-upn'`
     expect(Number(blind[0]!.c)).toBe(0)

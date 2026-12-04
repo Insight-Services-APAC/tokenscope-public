@@ -1,15 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ScopeCostCentreView — the rebuilt Cost-Centre BUDGET TRACKER (reporting-redesign
- * wave B). Verifies build-design §3's "exactly one of skeleton / error / empty /
- * data" contract (for BOTH the grid and the drill), the RAG budget-state
- * distinction (over / near / on-track / no-budget-set), the two visually distinct
- * on-track mechanics (exhaustion DATE vs run-rate DOLLAR), and the §A BURN drill
- * (burn headline + vendor donut + drivers, incl. a placement-moved top spender).
- *
- * The View renders the real (auto-import-backed) DateRangeControl and the ECharts
- * client kit; both are stubbed here so the pure View mounts without a Nuxt runtime.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ScopeCostCentreView from '../../../app/components/reporting/ScopeCostCentreView.vue'
@@ -18,27 +7,21 @@ import type {
   CostCentreDrill,
 } from '../../../app/components/reporting/cost-centre/cost-centre-view-types'
 import type { OverSoftCap } from '#shared/reports/types'
-// Asserted through the CONSTANT, not the words: this pair of assertions is
-// about WHICH CLAMP each hero states, and hard-coding the noun made a
-// vocabulary change look like a behaviour regression.
+import type { UnitPeopleUsage } from '#shared/reports/unit-people'
+import { withServerFigures, type OverSoftCapFixture } from '../helpers/over-soft-cap-fixture'
 import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
 
-// DateRangeControl self-wires to the auto-imported useReportState (undefined outside
-// Nuxt); ClientOnly/VChart are Nuxt/nuxt-echarts globals. Stub all so the View mounts.
 const global = {
   stubs: {
     DateRangeControl: true,
     LaneToggle: true,
     ClientOnly: { template: '<div><slot /></div>' },
     VChart: true,
-    // BAND 2's cards. Stubbed so a test can hand this view a `trend` purely to
-    // exercise Band 1's empty-state guard (which must know whether the band
-    // below carries money) without mounting four charting components that pull
-    // in `useReportState`.
     ActiveUsersTrendCard: true,
     SpendTrendCard: true,
     SpendPerDeveloperCard: true,
     SurfaceHeroCard: true,
+    ReportingLineCard: true,
   },
 }
 
@@ -66,7 +49,6 @@ function forecast(projectedUsd: number) {
   }
 }
 
-// Four cards spanning every RAG state: over / near / on-track / no-budget-set.
 function makeReport(over: Partial<CostCentreReport> = {}): CostCentreReport {
   return {
     meta,
@@ -91,14 +73,8 @@ function makeReport(over: Partial<CostCentreReport> = {}): CostCentreReport {
   }
 }
 
-/*
- * The over-the-soft-cap card's payload. Roster-anchored, so `rosterUsd` is
- * deliberately UNEQUAL to the drill's burn: they are different denominators over
- * different populations, and a fixture where they matched could not catch a view
- * that rendered one under the other's label.
- */
-function makeOverSoftCap(over: Partial<OverSoftCap> = {}): OverSoftCap {
-  return {
+function makeOverSoftCap(over: Partial<OverSoftCapFixture> = {}): OverSoftCap {
+  return withServerFigures({
     softCapUsd: 100,
     rosterCount: 4,
     rosterUsd: 1210,
@@ -116,11 +92,10 @@ function makeOverSoftCap(over: Partial<OverSoftCap> = {}): OverSoftCap {
     ],
     withinAllowance: { teammates: 2, unallocatedUsd: 10, fullyAllocated: 1 },
     ...over,
-  }
+  })
 }
 
-/** Nobody over the cap AND nothing consumed — the genuinely empty roster. */
-const emptyOverSoftCap: OverSoftCap = {
+const emptyOverSoftCap: OverSoftCap = withServerFigures({
   softCapUsd: 100,
   rosterCount: 3,
   rosterUsd: 0,
@@ -128,13 +103,8 @@ const emptyOverSoftCap: OverSoftCap = {
   unallocatedUsd: 0,
   over: [],
   withinAllowance: { teammates: 3, unallocatedUsd: 0, fullyAllocated: 0 },
-}
+})
 
-/**
- * The PEOPLE hero's rows — the §A burn axis, footing to the CC burn.
- * Phil H is the largest spender whose CURRENT placement moved; §A homes by
- * emit-time cost_owning_unit_id, so he STAYS in the burn (the bug this fixes).
- */
 function peopleRows(): CostCentreDrill['people']['rows'] {
   return [
     { key: 'ph', label: 'Phil H', usd: 90, sharePct: 0.6257, spendClass: 'indicative' },
@@ -143,11 +113,6 @@ function peopleRows(): CostCentreDrill['people']['rows'] {
   ]
 }
 
-/**
- * The BUDGETS hero's rows — the project axis, footing to Σ of the cost centre's
- * own projects, which is DELIBERATELY not the burn. Each carries its allocation:
- * a number, or an explicit `null` for a budget nobody has set.
- */
 function budgetRows(): CostCentreDrill['budgets']['rows'] {
   return [
     { key: 'p1', label: 'Apollo', usd: 150, sharePct: 0.7895, spendClass: 'indicative', budgetUsd: 200 },
@@ -157,13 +122,6 @@ function budgetRows(): CostCentreDrill['budgets']['rows'] {
 
 function makeDrill(over: Partial<CostCentreDrill> = {}): CostCentreDrill {
   return {
-    /*
-     * THE HERO PAYLOAD. Required by `CostCentreDrill` since the cost-centre scope
-     * reached prototype parity: the month band and its four tiles are drawn by the
-     * SAME `ScopeHero` both Region widths use, so a drill without these fields is
-     * not a valid response — the component reads `kpis.genuineUsd` directly rather
-     * than defending against a shape the type forbids.
-     */
     kpis: {
       genuineUsd: 1050,
       chargeableUsd: 820,
@@ -184,15 +142,11 @@ function makeDrill(over: Partial<CostCentreDrill> = {}): CostCentreDrill {
     meta,
     cc: { id: 'a', code: 'a', displayName: 'Practice A', regionCode: 'ra' },
     overSoftCap: makeOverSoftCap(),
-    // §A usage BURN — the SAME lane as the tracker card burn.
     burnUsd: 143.83,
-    // §B — what the centre is CHARGED. Never summed with the burn above.
     chargeUsd: 96.4,
     copilotChargebackPartialMonth: false,
     vendor: { claudeUsd: 143.83, copilotUsd: 0, otherUsd: 0 },
     allocationUsd: 500,
-    // The `?axis=` single-axis answer the endpoint still serves for a script, a
-    // saved link and the CSV export. The SCREEN reads the two heroes below.
     axis: 'project',
     headlineUsd: 190,
     denominatorLabel: "this cost centre's projects",
@@ -205,11 +159,11 @@ function makeDrill(over: Partial<CostCentreDrill> = {}): CostCentreDrill {
 
 const baseProps = {
   exportParams: { scope: 'cost-centre', report: 'cards', month: '2026-07' },
-  exportFilename: 'tokenscope-cost-centres-2026-07.csv',
+  exportFilename: 'tokenscope-business-units-2026-07.csv',
   budgetsExportParams: { scope: 'cost-centre', report: 'drivers', cc: 'a', axis: 'project', month: '2026-07' },
-  budgetsExportFilename: 'tokenscope-cost-centre-drivers-project-2026-07.csv',
+  budgetsExportFilename: 'tokenscope-business-unit-drivers-project-2026-07.csv',
   peopleExportParams: { scope: 'cost-centre', report: 'drivers', cc: 'a', axis: 'teammate', month: '2026-07' },
-  peopleExportFilename: 'tokenscope-cost-centre-drivers-teammate-2026-07.csv',
+  peopleExportFilename: 'tokenscope-business-unit-drivers-teammate-2026-07.csv',
   drillPending: false,
 }
 
@@ -248,23 +202,12 @@ describe('ScopeCostCentreView — the grid four exclusive states', () => {
   })
 
   it('requirement 5, one popover deeper: every provider clock + the coverage marker survive the collapse (D8b)', () => {
-    /*
-     * The chips MOVED, they were not deleted. The header used to stack a
-     * chip+text pair PER provider plus the coverage sentence; D8b collapses
-     * that to ONE least-settled settlement chip whose popover carries each
-     * provider's own clock, and a compact coverage chip whose sentence rides
-     * its tooltip. The deep assertions on the aggregate rule + removed prose
-     * live in cc-header-notes.test.ts (design test 24).
-     */
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false } })
     expect(w.find('[data-testid="cc-settling"]').exists()).toBe(true)
-    // Both fixture clocks are 'settling' → the ONE chip carries that word.
     expect(w.find('[data-testid="cc-header-notes-trigger"]').text()).toBe('Settling')
-    // Each provider's own clock renders INSIDE the popover, same component, same fields.
     const panel = w.find('[data-testid="cc-header-notes-panel"]')
     expect(panel.find('[data-testid="cc-notes-settling-anthropic"]').exists()).toBe(true)
     expect(panel.find('[data-testid="cc-notes-settling-usage"]').exists()).toBe(true)
-    // Coverage keeps a chip of its OWN; the fixture's claimed 3-of-3 rides the tooltip.
     const coverage = w.find('[data-testid="coverage-marker"]')
     expect(coverage.exists()).toBe(true)
     expect(coverage.text()).toContain('Coverage known')
@@ -278,7 +221,6 @@ describe('ScopeCostCentreView — the RAG budget states are visually distinct', 
     expect(w.find('[data-testid="cc-row-a"]').text()).toContain('Over budget')
     expect(w.find('[data-testid="cc-row-b"]').text()).toContain('Near budget')
     expect(w.find('[data-testid="cc-row-c"]').text()).toContain('On track')
-    // No-allocation row: the CLEAN "No budget set" state + hint, never a fake on-track claim.
     const noBudget = w.find('[data-testid="cc-row-d"]')
     expect(noBudget.text()).toContain('No budget set')
     expect(noBudget.text()).toContain('Set an allocation to track burn against budget')
@@ -289,11 +231,10 @@ describe('ScopeCostCentreView — the RAG budget states are visually distinct', 
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false } })
     const exhaustion = w.find('[data-testid="cc-row-exhaustion-a"]')
     expect(exhaustion.exists()).toBe(true)
-    expect(exhaustion.text()).toContain('2026-07-13') // Mechanic 1 — a DATE
+    expect(exhaustion.text()).toContain('2026-07-13')
     expect(exhaustion.text().toLowerCase()).toContain('budget')
     const rowA = w.find('[data-testid="cc-row-a"]')
-    expect(rowA.text()).toContain('$775') // Mechanic 2 — the run-rate DOLLAR
-    // The no-exhaustion on-track row 'c' has no exhaustion element but still a run-rate.
+    expect(rowA.text()).toContain('$775')
     expect(w.find('[data-testid="cc-row-exhaustion-c"]').exists()).toBe(false)
     expect(w.find('[data-testid="cc-row-c"]').text()).toContain('$300')
   })
@@ -318,7 +259,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('EMPTY when the cost centre has no burn, NO CHARGE, no budget rows and its roster consumed nothing', () => {
-    // EVERY conjunct is needed to reach empty — see the cases below for why.
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
@@ -333,15 +273,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('STILL empty when the month is $0 — but it ACKNOWLEDGES the rolling band', () => {
-    /*
-     * Dev, 2026-08-10. The page announced "No usage recorded for CTO in this
-     * period" with sixty days of spend charts drawn directly underneath it.
-     * Both halves were individually correct — the month really was $0 and the
-     * rolling window really had money — and Band 2 renders independently on
-     * purpose, so that a quiet month cannot hide a healthy trend. What nobody
-     * wrote was the other direction: an empty state is a claim about the
-     * SCREEN, so it has to know what is about to render below it.
-     */
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
@@ -363,13 +294,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
       global,
       props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false, trend },
     })
-    /*
-     * The first fix SUPPRESSED the state. An external review pointed out that
-     * trades one lie for another — a genuinely empty July viewed while the
-     * rolling window holds June and August would render a zero-valued drill
-     * instead of saying the month was empty. The state is TRUE, so it stays and
-     * reconciles itself with what is drawn below it.
-     */
     expect(drillSeen(w).empty).toBe(true)
     expect(w.find('[data-testid="report-empty"]').text()).toMatch(
       /rolling window below covers a different range and does carry spend/i,
@@ -377,9 +301,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('says nothing about the band when the band is flat — no caveat for a non-event', () => {
-    // The guard tests MONEY, not the payload's existence: keying it on `trend`
-    // being non-null would suppress the empty state for a genuinely dead BU and
-    // leave the reader with nothing at all.
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
@@ -406,15 +327,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('the empty state never asserts WHY the BU is empty', () => {
-    /*
-     * It used to say "No active teammates are placed in this cost centre, SO
-     * there is no usage to report." The BU's own owner read that while holding
-     * $4,666.97 of that month's spend: they were homed on the region DEFAULT BU
-     * (the dumping ground admin flags as "N of M do not belong here"), so the
-     * roster was empty and the sentence was a true fact about placement dressed
-     * as a cause. It is false as a cause either way — burn is project-homed, so
-     * roster size does not determine the total in either direction.
-     */
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
@@ -427,19 +339,11 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
     const txt = w.find('[data-testid="report-empty"]').text()
     expect(txt).not.toMatch(/so there is no usage to report/i)
-    // It still reports the observation, and names the other route to the money.
     expect(txt).toMatch(/no-one is currently homed/i)
     expect(txt).toMatch(/follows the project it is tagged to/i)
   })
 
   it('NOT empty when the burn is $0 but the centre is CHARGED — §B money is not "no usage"', () => {
-    /*
-     * The shape §A and §B exist to keep apart: Copilot's pooled bill homes to a
-     * cost centre with nothing attributed behind it, so the §A burn is $0 while
-     * real money is charged. Gating "empty" on the §A lane alone would print
-     * "No usage recorded for Practice A" to an owner being billed $96.40 — and
-     * the chargeback lane renders exactly that figure one element down.
-     */
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 96.4,
@@ -454,14 +358,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('NOT empty when the burn is $0 but the roster is over the cap — the case the card exists for', () => {
-    /*
-     * The regression this pins. `cost_owning_unit_id` is the TAGGED PROJECT's cost
-     * centre, so a cost centre whose people tag nothing has $0 burn and no drivers
-     * while its roster is over the soft cap. Gating "empty" on the burn alone
-     * replaced the over-the-soft-cap card with "No burn for this cost centre and
-     * month yet" — hiding the unallocated money BECAUSE it was unallocated, which
-     * is the one failure this card cannot have.
-     */
     const drill = makeDrill({ burnUsd: 0, vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 }, rows: [] })
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
     expect(drillSeen(w)).toEqual({ skeleton: false, error: false, empty: false, data: true })
@@ -470,12 +366,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('is NOT empty when the BUDGET axis carries money the burn axis structurally cannot', () => {
-    /*
-     * Arm 2 (`api-reconciled`) carries a real project with a NULL
-     * `cost_owning_unit_id`, so a cost centre can genuinely have $0 burn and a
-     * populated Budgets hero. Gating emptiness on the burn alone would tell such
-     * an owner there is nothing here while holding the rows that prove otherwise.
-     */
     const drill = makeDrill({
       burnUsd: 0,
       vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
@@ -490,32 +380,20 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     expect(drillSeen(w)).toEqual({ skeleton: false, error: false, empty: false, data: true })
     const headline = w.find('[data-testid="cc-burn-headline"]')
-    // The burn headline is the §A usage burn — the SAME figure as the tracker row.
     expect(headline.text()).toContain('$143.83')
-    // Framed against the CC's current allocation when set.
     expect(headline.text()).toContain('$500.00')
     expect(w.find('[data-testid="cc-drill-vendor-split"]').exists()).toBe(true)
     expect(w.find('[data-testid="cc-hero-budgets"]').exists()).toBe(true)
     expect(w.find('[data-testid="cc-hero-people"]').exists()).toBe(true)
-    // TWO tables, not one pivoted table.
     expect(w.findAll('[data-testid="drivers-table"]')).toHaveLength(2)
-    // The §A drill states the one fact a reader is misled without — the burn is
-    // what homed HERE, not a person's total — and no §B showback columns.
     expect(w.find('[data-testid="cc-drill-lane-note"]').text().toLowerCase()).toContain(
       "not a person's total usage",
     )
     expect(w.find('[data-testid="cc-showback-vs-chargeable"]').exists()).toBe(false)
-    // One export per hero — each list is its own answer with its own denominator.
     expect(w.findAll('[data-testid="export-csv-button"]')).toHaveLength(2)
   })
 
   it('BUDGETS leads and PEOPLE follows — the unit of account is the budget (D1)', () => {
-    /*
-     * With no axis selector there is no default to carry "budgets first"; ORDER
-     * is what carries it. A person view arriving first is the exact regression
-     * the old `axis = ref('project')` guard existed to prevent, so it is pinned
-     * on the rendered DOM rather than on a ref that no longer exists.
-     */
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const heroes = w
       .find('[data-testid="cc-drill-heroes"]')
@@ -533,23 +411,13 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const people = w.find('[data-testid="cc-hero-people"]')
     expect(people.exists()).toBe(true)
-    // Phil H is the CC's largest spender; his current placement moved, but §A homes by
-    // emit-time cost_owning_unit_id, so he is NOT dropped from the burn drill.
     expect(people.text()).toContain('Phil H')
-    // BOTH heroes reconcile to their OWN headline (no DriversTable sum-back is RED).
     const sumbacks = w.findAll('[data-testid="drivers-sumback"]')
     expect(sumbacks).toHaveLength(2)
     expect(sumbacks.map((s) => s.attributes('data-mismatch'))).toEqual(['false', 'false'])
   })
 
   it('neither hero truncates — every row it is handed is rendered', () => {
-    /*
-     * At one cost centre the list IS the population: a top-N hides the budget or
-     * the person the owner opened the page to find. The uncapped population
-     * variant is proven server-side (tests/integration/reports/cost-centre-
-     * heroes.test.ts); this pins the RENDERER, which is the other half — a table
-     * that silently sliced its rows would defeat an uncapped query.
-     */
     const many = Array.from({ length: 63 }, (_, i) => ({
       key: `p${i}`,
       label: `Budget ${i}`,
@@ -570,21 +438,16 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   it('the BUDGETS hero carries consumption against each budget, not a share of the scope', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const budgets = w.find('[data-testid="cc-hero-budgets"]')
-    // Apollo: $150 of a $200 budget → 75%, stated with the budget it is against.
     const apollo = budgets.find('[data-testid="drivers-budget-p1"]').text().replace(/\s+/g, ' ')
     expect(apollo).toContain('75%')
     expect(apollo).toContain('$200.00')
-    // Borealis has NO allocation — that is a missing decision, never 0% of $0.
     const borealis = budgets.find('[data-testid="drivers-budget-p2"]').text()
     expect(borealis).toContain('no budget set')
     expect(borealis).not.toContain('0%')
-    // The PEOPLE hero has no budget concept, so it keeps the share column.
     expect(w.find('[data-testid="cc-hero-people"] [data-testid="drivers-budget-ph"]').exists()).toBe(false)
   })
 
   it('names the cost-centre allocation as DERIVED from its budgets', () => {
-    // The budgeted unit of account is the project; a cost-centre figure is the
-    // roll-up of its projects' allocations, never a budget set on the centre.
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const headline = w.find('[data-testid="cc-burn-headline"]').text().replace(/\s+/g, ' ')
     expect(headline).toContain('derived')
@@ -592,37 +455,18 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it("the BUDGETS hero names its DIFFERENT denominator on its face", () => {
-    // The project axis is clamped on the project's own cost-owning unit, not on
-    // the usage row's — arm 2 of the §A lane carries a real project with a NULL
-    // cost-owning unit. So its rows foot to Σ projects, NOT to the burn. Showing
-    // that without saying so would look like a table that does not add up.
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false } })
     const note = w.find('[data-testid="cc-drill-project-axis-note"]')
     expect(note.exists()).toBe(true)
-    expect(note.text()).toContain('$190.00') // the budget denominator
-    expect(note.text()).toContain('$143.83') // the burn it deliberately differs from
+    expect(note.text()).toContain('$190.00')
+    expect(note.text()).toContain('$143.83')
   })
 
   it('states the HOMING rule the way the lane actually works', () => {
-    /*
-     * `cost_owning_unit_id` on the §A lane is the TAGGED PROJECT's cost centre on
-     * the emitted arm (tag-session.ts sets `cou = p.cost_owning_unit_id`, and NULL
-     * when there is no project), and the SPENDER's own centre — a placement
-     * snapshot taken at ingest — on the untaggable provider arm. It is NOT "where
-     * usage was emitted", and that sentence is the single fact the whole clamp
-     * argument rests on: stated backwards, an operator reading the drill concludes
-     * the burn follows the emitter and that a cross-centre tag cannot land here.
-     */
     const w = mount(ScopeCostCentreView, {
       global,
       props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false },
     })
-    /*
-     * The MECHANISM moved to the code comments — it explained how the two
-     * denominators are built, which is engine/budget-axis.ts's business. What the
-     * screen keeps is the consequence: the two figures are not meant to match, and
-     * the burn is not a person's total. Both name their own numbers.
-     */
     const note = w.find('[data-testid="cc-drill-project-axis-note"]').text().replace(/\s+/g, ' ')
     expect(note).not.toContain('homed by where usage was emitted')
     expect(note).toContain('not meant to match it')
@@ -635,13 +479,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('each hero states ITS OWN clamp — neither borrows the other’s sentence', () => {
-    /*
-     * Arm 3 carries a real cost-owning unit and NO project by construction, so
-     * the PEOPLE hero contains money that belongs to no budget — "each person's
-     * spend on this cost centre's budgets" would deny the existence of money its
-     * own rows are made of. And the BUDGETS hero is clamped on the project's
-     * cost centre, so "homed to this cost centre" is equally false there.
-     */
     const w = mount(ScopeCostCentreView, {
       global,
       props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false },
@@ -650,8 +487,6 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     expect(peopleNote).toContain(`homed to this ${BU_LABEL_LOWER}`)
     expect(peopleNote).toContain('not their total usage')
     expect(peopleNote).not.toContain(`spend on this ${BU_LABEL_LOWER}'s budgets`)
-    // The arm-3 mechanism ("including provider usage with no session to tag…")
-    // explained WHY the clamp is what it is; the clamp itself is the claim.
     expect(peopleNote).not.toContain('no session to tag')
 
     const budgetsNote = w.find('[data-testid="cc-hero-budgets-note"]').text().replace(/\s+/g, ' ')
@@ -665,8 +500,7 @@ describe('ScopeCostCentreView — the §A/§B lane re-lens (grid)', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false } })
     const primary = w.find('[data-testid="cc-summary-primary"]')
     expect(primary.text()).toContain('Total burn')
-    expect(primary.text()).toContain('$255') // Σ burn (120+85+40+10)
-    // The budget row shows the §A burn figure as the primary.
+    expect(primary.text()).toContain('$255')
     expect(w.find('[data-testid="cc-row-a"]').text()).toContain('$120')
   })
 
@@ -674,39 +508,20 @@ describe('ScopeCostCentreView — the §A/§B lane re-lens (grid)', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false, lane: 'chargeback' } })
     const primary = w.find('[data-testid="cc-summary-primary"]')
     expect(primary.text()).toContain('Total chargeback')
-    expect(primary.text()).toContain('$175') // Σ chargeUsd (90+60+25+0)
-    // The budget row re-lenses to the §B chargeback figure ($90 for Practice A, not $120 burn).
+    expect(primary.text()).toContain('$175')
     const rowA = w.find('[data-testid="cc-row-a"]')
     expect(rowA.text()).toContain('$90')
     expect(rowA.text().toLowerCase()).toContain('chargeback')
-    // Allocation context stays framed, but the §A burn-derived RAG chip / run-rate / exhaustion
-    // are SUPPRESSED — they describe the burn, not the §B figure (no §B number over §A projections).
     expect(rowA.text()).toContain('allocated')
     expect(rowA.text()).not.toContain('Over budget')
     expect(rowA.text().toLowerCase()).not.toContain('on track for')
     expect(w.find('[data-testid="cc-row-exhaustion-a"]').exists()).toBe(false)
-    // The whole-scope RAG rollup is burn-based → hidden behind a scope note (both the summary
-    // strip and the budget table carry the "switch to Usage" note).
     expect(w.find('[data-testid="cc-summary-scope-note"]').exists()).toBe(true)
     expect(w.find('[data-testid="cc-budget-scope-note"]').exists()).toBe(true)
-    // The burn-based RAG count tiles are not shown in chargeback mode.
     expect(w.text()).not.toContain('Over budget')
   })
 })
 
-/*
- * ── THE BLANK COST-CENTRE PAGE ────────────────────────────────────────────────
- *
- * Same defect class as Finance, same cause. The four states were asserted mutually
- * exclusive but never EXHAUSTIVE: `report === null` with `pending === false` and no
- * error matched none of them, so the body rendered nothing. That is the state Nuxt
- * reports on the SERVER pass for `useFetch(..., { lazy: true, server: false })` —
- * the fetch is deliberately skipped during SSR, so nothing is in flight and no data
- * has arrived. The header lives in this view, so the page painted its title, lane
- * toggle and date control over an empty page, then mismatched on hydration.
- *
- * "Exactly one of four" is only a guarantee if the four cover every input.
- */
 describe('ScopeCostCentreView — the four states are EXHAUSTIVE (never a blank body)', () => {
   it('GRID: renders the skeleton when there is no report, nothing in flight and no error', () => {
     const w = mount(ScopeCostCentreView, {
@@ -755,11 +570,6 @@ describe('ScopeCostCentreView — the four states are EXHAUSTIVE (never a blank 
   })
 })
 
-/*
- * The prototype's `who` note: spend with no teammate reaches no cost centre, so the
- * cost-centre totals CANNOT sum to the whole-company total. The note is explicit
- * that this gap "needs saying here rather than being discovered on the Finance tab".
- */
 describe('ScopeCostCentreView — the unattributed gap is stated, not hidden', () => {
   it('says the totals do not sum to the whole-company figure, and why', () => {
     const w = mount(ScopeCostCentreView, {
@@ -779,5 +589,110 @@ describe('ScopeCostCentreView — the unattributed gap is stated, not hidden', (
       props: { ...baseProps, report: makeReport(), drill: null, isDrill: false, pending: false, lane: 'chargeback' },
     })
     expect(w.find('[data-testid="cc-unattributed-gap-note"]').exists()).toBe(true)
+  })
+})
+
+describe('ScopeCostCentreView: the people breakdown (Count everyone)', () => {
+  const peopleUsage = (over: Partial<UnitPeopleUsage> = {}): UnitPeopleUsage => ({
+    totalUsd: 200,
+    ownTagUsd: 20,
+    ownDefaultUsd: 10,
+    assignedUsd: 100,
+    notBrokenDownUsd: 70,
+    peopleWithUsage: 40,
+    peopleSignedIn: 6,
+    peopleNoAmount: 0,
+    canAssign: true,
+    ...over,
+  })
+  const reportWithPeople = () => {
+    const report = makeReport()
+    return { ...report, cards: report.cards.map((c) => ({ ...c, peopleUsage: peopleUsage() })) }
+  }
+  const stubs = { ...global.stubs, NuxtLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } }
+  const list = (props: Record<string, unknown> = {}) =>
+    mount(ScopeCostCentreView, {
+      global: { stubs },
+      props: { ...baseProps, report: reportWithPeople(), drill: null, isDrill: false, pending: false, ...props },
+    })
+  const emptyDrill = (over: Partial<CostCentreDrill> = {}) =>
+    makeDrill({
+      burnUsd: 0,
+      chargeUsd: 0,
+      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      rows: [],
+      overSoftCap: emptyOverSoftCap,
+      budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
+      people: { rows: [], headlineUsd: 0, denominatorLabel: 'cost-centre burn' },
+      ...over,
+    })
+  const drillView = (drill: CostCentreDrill, props: Record<string, unknown> = {}) =>
+    mount(ScopeCostCentreView, {
+      global: { stubs },
+      props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false, ...props },
+    })
+
+  it('the list shows one row per Business Unit above the budget tracker, headed by the report\'s period', () => {
+    const w = list()
+    const table = w.find('[data-testid="cc-people-breakdown"]')
+    expect(table.exists()).toBe(true)
+    expect(table.findAll('[data-testid^="cc-people-row-"]')).toHaveLength(4)
+    expect(table.findAll('thead th').map((h) => h.text())).toContain('2026-07')
+    const html = w.html()
+    expect(html.indexOf('data-testid="cc-people-breakdown"')).toBeLessThan(html.indexOf('data-testid="cc-budget-table"'))
+    expect(w.find('[data-testid="cc-budget-table"]').exists()).toBe(true)
+  })
+
+  it('without the figure (the preview is off) the list draws nothing for it', () => {
+    const w = list({ report: makeReport() })
+    expect(w.find('[data-testid="cc-people-breakdown"]').exists()).toBe(false)
+    expect(w.find('[data-testid="cc-budget-table"]').exists()).toBe(true)
+  })
+
+  it('it is a usage figure: not drawn in the chargeback lens', () => {
+    expect(list({ lane: 'chargeback' }).find('[data-testid="cc-people-breakdown"]').exists()).toBe(false)
+  })
+
+  it('opening a unit from the people table drills like the tracker does', async () => {
+    const w = list()
+    await w.find('[data-testid="cc-people-open-b"]').trigger('click')
+    expect(w.emitted('drill')).toEqual([['b']])
+  })
+
+  it('the unit\'s own page carries the same breakdown, with its legend and amounts', () => {
+    const w = drillView(makeDrill({ peopleUsage: peopleUsage() }))
+    const card = w.find('[data-testid="cc-people-breakdown-card"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Practice A people')
+    expect(card.find('[data-testid="cc-people-card-tagged"]').text()).toBe('15%')
+    expect(card.find('[data-legend="assigned"]').text().replace(/\s+/g, ' ')).toBe('Assigned by a manager $100.00')
+    expect(card.find('[data-testid="cc-people-card-assign"]').attributes('href')).toBe(
+      '/assignments?assign=1&unit=a',
+    )
+  })
+
+  it('the unit\'s own page draws nothing for it without the figure, or in the chargeback lens', () => {
+    expect(drillView(makeDrill()).find('[data-testid="cc-people-breakdown-card"]').exists()).toBe(false)
+    expect(
+      drillView(makeDrill({ peopleUsage: peopleUsage() }), { lane: 'chargeback' })
+        .find('[data-testid="cc-people-breakdown-card"]')
+        .exists(),
+    ).toBe(false)
+  })
+
+  it('a unit whose people have usage is not "empty", even with no burn, charge, rows or roster money', () => {
+    const w = drillView(emptyDrill({ peopleUsage: peopleUsage({ totalUsd: 70, ownTagUsd: 0, ownDefaultUsd: 0, assignedUsd: 0 }) }))
+    expect(w.find('[data-testid="report-empty"]').exists()).toBe(false)
+    expect(w.find('[data-testid="cc-people-card-unclaimed"]').text().replace(/\s+/g, ' ')).toContain(
+      'Practice A: $70.00 nobody has claimed.',
+    )
+  })
+
+  it('a unit whose people have no usage either is still the empty state', () => {
+    const none = peopleUsage({
+      totalUsd: 0, ownTagUsd: 0, ownDefaultUsd: 0, assignedUsd: 0, notBrokenDownUsd: 0, peopleWithUsage: 0, peopleSignedIn: 0,
+    })
+    expect(drillView(emptyDrill({ peopleUsage: none })).find('[data-testid="report-empty"]').exists()).toBe(true)
+    expect(drillView(emptyDrill()).find('[data-testid="report-empty"]').exists()).toBe(true)
   })
 })

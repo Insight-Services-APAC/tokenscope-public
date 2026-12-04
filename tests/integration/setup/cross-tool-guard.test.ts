@@ -1,24 +1,4 @@
 // @vitest-environment node
-/*
- * Cross-TOOL device-reuse guard — instance_attestation.tool.
- * server/auth/emit-provision.ts §locateOrCreateInstance.
- *
- * BACKGROUND (reproduced live 2026-07-28). An instance is per-HOST but bound to
- * ONE emit tool. The reuse branch checked deployment_env but NOT tool, so
- * provisioning an existing `claude-code` instance as `copilot-cli` returned
- * `reused: true`. The caller then rotated the durable credential and built a
- * bundle for the WRONG tool; the redeem helper rejected that bundle CLIENT-side,
- * AFTER the rotation had already committed. Net effect: the old secret was dead
- * on disk, the new one was never written, and attempting to set up ONE CLI
- * SILENTLY BROKE THE OTHER CLI's working emitting on the same host — the
- * affected CLI kept running while emitting nothing.
- *
- * The guard must reject BEFORE any rotation, so the failure is safe (nothing
- * changes) rather than destructive (credential destroyed, nothing written).
- *
- * Real DB via testcontainers (AGENTS.md: never mock Drizzle). Harness mirrors
- * setup/cross-env-guard.test.ts.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -132,8 +112,6 @@ describe('cross-tool device-reuse guard', () => {
       statusMessage: expect.stringContaining('already provisioned for'),
     })
 
-    // Nothing minted, and — critically — the instance still belongs to claude-code,
-    // so no rotation of the Claude credential can have been triggered downstream.
     const after = await t.client<
       { n: string }[]
     >`SELECT COUNT(*)::text AS n FROM instance_attestation`
@@ -156,17 +134,7 @@ describe('cross-tool device-reuse guard', () => {
   })
 
   it('a degenerate BLANK tool fails CLOSED — refused, never adopted', async () => {
-    // Fails closed, not open. A blank tool means we cannot prove which CLI owns
-    // this instance, and the caller rotates the durable emit credential on a
-    // successful reuse. Adopting the caller's tool here (the earlier behaviour)
-    // would hand a copilot-cli provision an instance that might belong to
-    // claude-code and revoke its credential, which is exactly the destruction
-    // this guard exists to prevent. Refusing costs only a re-run with no
-    // instance_id, which always works.
     //
-    // Written via raw SQL because migration 0099's CHECK now forbids this state
-    // through every normal path; the guard remains as defence for rows written
-    // before it, or by a future raw backfill.
     const { instanceId } = await locateOrCreateInstance(
       t.db as never,
       tm,
@@ -182,14 +150,8 @@ describe('cross-tool device-reuse guard', () => {
         locateOrCreateInstance(t.db as never, tm, instanceId, 'copilot-cli', DEV),
       ).rejects.toMatchObject({ statusCode: 409 })
 
-      // And it did NOT quietly adopt the requested tool on its way out.
       expect((await storedTool(instanceId))?.trim()).toBe('')
     } finally {
-      // finally, NOT tail code. If an assertion above throws, tail restoration
-      // is skipped and every LATER test in this file runs without the
-      // constraint, turning one real failure into a set of misleading ones.
-      // Restore the row before re-adding: the ADD would otherwise be validating
-      // against a row it forbids.
       await t.client`UPDATE instance_attestation SET tool = 'claude-code' WHERE instance_id = ${instanceId}::uuid`
       await t.client`
         CREATE TRIGGER instance_attestation_tool_nonblank
@@ -199,8 +161,6 @@ describe('cross-tool device-reuse guard', () => {
   })
 
   it('migration 0099 forbids a blank tool at the database level', async () => {
-    // The guard above is defence in depth; this is the primary control. Without
-    // it the degenerate state stays reachable by any raw writer.
     const { instanceId } = await locateOrCreateInstance(
       t.db as never,
       tm,
@@ -214,15 +174,6 @@ describe('cross-tool device-reuse guard', () => {
   })
 
   it('a legacy blank row can still be ENDED and maintained (why a trigger, not a CHECK)', async () => {
-    // The control has to shut the door on NEW blanks without bricking a row
-    // that predates it. A CHECK constraint cannot do that: valid or NOT VALID,
-    // PostgreSQL re-evaluates it against the whole new row version on EVERY
-    // update, so a legacy blank row could never be revoked, region-reassigned,
-    // PII-purged, or have its bearer refreshed. That turns "one refused setup"
-    // into "one row no operator can remediate and no worker can maintain",
-    // which is strictly worse than the state being closed. A
-    // `BEFORE INSERT OR UPDATE OF tool` trigger fires only for writes that
-    // actually touch the column.
     const { instanceId } = await locateOrCreateInstance(
       t.db as never,
       tm,
@@ -230,8 +181,6 @@ describe('cross-tool device-reuse guard', () => {
       'claude-code',
       DEV,
     )
-    // Manufacture the legacy row exactly as a pre-migration deployment would
-    // hold it: drop the trigger, blank the tool, put the trigger back.
     await t.client`DROP TRIGGER instance_attestation_tool_nonblank ON instance_attestation`
     try {
       await t.client`UPDATE instance_attestation SET tool = '' WHERE instance_id = ${instanceId}::uuid`
@@ -242,33 +191,23 @@ describe('cross-tool device-reuse guard', () => {
           FOR EACH ROW EXECUTE FUNCTION instance_attestation_tool_nonblank()`
     }
 
-    // The remediation path: end it. This MUST succeed.
     await t.client`UPDATE instance_attestation SET ts_actual_end = NOW() WHERE instance_id = ${instanceId}::uuid`
     const [ended] = await t.client<{ ts_actual_end: Date | null }[]>`
       SELECT ts_actual_end FROM instance_attestation WHERE instance_id = ${instanceId}::uuid`
     expect(ended?.ts_actual_end).not.toBeNull()
 
-    // Routine maintenance that does not touch `tool` must also still work.
     await t.client`UPDATE instance_attestation SET raw_project_code = 'maintained' WHERE instance_id = ${instanceId}::uuid`
 
-    // Vacuity guard: the row really is blank, so the assertions above were not
-    // exercising an ordinary row that the trigger would never have objected to.
     const [row] = await t.client<{ tool: string }[]>`
       SELECT tool FROM instance_attestation WHERE instance_id = ${instanceId}::uuid`
     expect(row?.tool).toBe('')
 
-    // And the door is still shut: writing a blank tool remains refused.
     await expect(
       t.client`UPDATE instance_attestation SET tool = '' WHERE instance_id = ${instanceId}::uuid`,
     ).rejects.toThrow(/tool must be non-blank/)
   })
 
   it('the claude-code emit credential survives a REJECTED copilot-cli provision', async () => {
-    // R2 finding: the 409 assertions above prove the guard refuses, not that
-    // refusing PROTECTS anything. The liveness proof was added on the enrol path
-    // only, which is a different door. This is the authenticated one, where the
-    // caller (provision_emit / redeem) calls issueInstanceEmitCredentialTx and
-    // rotates. What matters is that the refusal lands BEFORE that rotation.
     const { instanceId } = await locateOrCreateInstance(
       t.db as never,
       tm,
@@ -301,7 +240,7 @@ describe('cross-tool device-reuse guard', () => {
       const rows = await t.client<{ revoked_at: Date | null }[]>`
         SELECT revoked_at FROM oauth_token WHERE refresh_token_hash = ${hashSessionToken(refreshToken)}
       `
-      expect(rows.length).toBe(1) // vacuity guard: a typo'd hash must fail, not read as "live"
+      expect(rows.length).toBe(1)
       return rows[0]!.revoked_at === null
     }
     expect(await live()).toBe(true)
@@ -310,20 +249,10 @@ describe('cross-tool device-reuse guard', () => {
       locateOrCreateInstance(t.db as never, tm, instanceId, 'copilot-cli', DEV),
     ).rejects.toMatchObject({ statusCode: 409 })
 
-    // The whole point of refusing BEFORE the rotation.
     expect(await live()).toBe(true)
   })
 })
 
-/*
- * The closed tool set — migration 0100 + requireEmitTool().
- *
- * The two halves are deliberately separate and neither is redundant. The
- * trigger cannot help a row written before it existed; the narrowing cannot
- * help a reader that is not the redeem handler. So both are tested, and the
- * narrowing is tested against a value the trigger would have refused, which is
- * exactly the pre-existing-row case it exists for.
- */
 describe('closed tool set', () => {
   it('the trigger refuses an unknown tool on INSERT', async () => {
     const id = randomUUID()
@@ -351,13 +280,10 @@ describe('closed tool set', () => {
     await expect(
       t.client`UPDATE instance_attestation SET tool = 'emacs' WHERE instance_id = ${instanceId}::uuid`,
     ).rejects.toThrow(/must be one of claude-code, copilot-cli/)
-    // The refusal must not have half-applied.
     expect(await storedTool(instanceId)).toBe('claude-code')
   })
 
   it('the trigger still permits both known tools (anti-vacuity control)', async () => {
-    // Without this, the two tests above would also pass if the trigger refused
-    // EVERY value, which would be a far worse bug than the one being fixed.
     const a = await locateOrCreateInstance(t.db as never, tm, undefined, 'claude-code', DEV)
     const b = await locateOrCreateInstance(t.db as never, tm, undefined, 'copilot-cli', DEV)
     expect(await storedTool(a.instanceId)).toBe('claude-code')
@@ -365,10 +291,7 @@ describe('closed tool set', () => {
   })
 
   it('requireEmitTool refuses an unknown stored tool rather than serving a Claude bundle', () => {
-    // The value a row written before 0100 could still be holding.
     expect(() => requireEmitTool('vim')).toThrowError(expect.objectContaining({ statusCode: 409 }))
-    // Silence is the failure mode being prevented: it must NOT quietly answer
-    // 'claude-code' the way the old cast did.
     const served = ((): string | null => {
       try {
         return requireEmitTool('vim')
@@ -380,10 +303,6 @@ describe('closed tool set', () => {
   })
 
   it('the DB trigger accepts exactly EMIT_TOOLS, no more and no less', () => {
-    // The trigger's list is a hand-written copy of EMIT_TOOLS in SQL, which is
-    // the drift the consolidation could not remove (the database cannot import
-    // TypeScript). Pin the two together so adding a tool to EMIT_TOOLS without
-    // a follow-up migration fails here rather than at a device's redeem.
     const migration = readFileSync(
       join(process.cwd(), 'drizzle', 'migrations', '0100_instance_tool_known.sql'),
       'utf8',
@@ -391,7 +310,7 @@ describe('closed tool set', () => {
     const inClause = /NEW\.tool NOT IN \(([^)]*)\)/.exec(migration)
     expect(inClause, 'the closed-set check is gone from the migration').not.toBeNull()
     const sqlTools = [...inClause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1])
-    expect(sqlTools.length).toBeGreaterThan(0) // vacuity guard
+    expect(sqlTools.length).toBeGreaterThan(0)
     expect([...sqlTools].sort()).toEqual([...EMIT_TOOLS].sort())
   })
 

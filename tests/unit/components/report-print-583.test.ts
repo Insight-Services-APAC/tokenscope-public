@@ -1,20 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #583: reports print cleanly.
- *
- * What can be proven without a browser's print preview (the chart sizing and
- * page breaks are checked by eye on dev, per the issue):
- *   - the printed header states scope, period as UTC dates, lens, settling
- *     state and the server clock's time, and is hidden on screen;
- *   - the period comes from the payload's own window (a month is its whole UTC
- *     month, leap years included; a custom range is printed as sent);
- *   - a view publishes its facts to the page, and publishing without a page is
- *     a no-op (views mount in tests without one);
- *   - the region view's lens follows the selected lane, so a chargeback print
- *     never carries a Usage label;
- *   - Print calls the browser's print, and every control the print must drop
- *     is marked print:hidden.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { defineComponent, h, nextTick, type Ref } from 'vue'
 import { mount } from '@vue/test-utils'
@@ -208,8 +192,6 @@ describe('Print', () => {
       'app/components/reporting/ExportCsvButton.vue',
       'app/components/reporting/PrintButton.vue',
       'app/components/charts/ViewSwitch.vue',
-      // PR 590 review: the report cards' own toggles, and Finance's period picker
-      // (the printed header already states the period).
       'app/components/reporting/DriversTable.vue',
       'app/components/reporting/regional/RegionalSpendTrend.vue',
       'app/components/reporting/across/SpendTrendCard.vue',
@@ -217,8 +199,6 @@ describe('Print', () => {
       'app/components/reporting/FinancePeriodControl.vue',
     ]
     for (const f of files) expect(readFileSync(resolve(root, f), 'utf8'), f).toContain('print:hidden')
-    // A hidden toggle leaves its choice on the page as print-only text, so the
-    // figures can still be read: which breakdown, lines or stacked, $ or share.
     for (const [f, id] of [
       ['app/components/reporting/DriversTable.vue', 'drivers-axis-print'],
       ['app/components/reporting/regional/RegionalSpendTrend.vue', 'regional-trend-mode-print'],

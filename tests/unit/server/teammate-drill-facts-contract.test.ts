@@ -1,68 +1,4 @@
 // @vitest-environment node
-/*
- * TEAMMATE-DRILL-FACTS CONTRACT — a STATIC test, in the spirit of
- * `tests/unit/server/reports-lane-firewall.test.ts` (which greps the same
- * `server/reporting/**` roots for banned tables).
- *
- * ── WHAT DEFECT THIS EXISTS TO STOP ─────────────────────────────────────────
- * `teammateDrillAdmission` (shared/auth/report-visibility.ts) needs two facts
- * about the TEAMMATE ROW that no client can infer from a figure: `is_active` and
- * `provisional`. Every server producer of a teammate-named row must carry them,
- * and every client renderer of a teammate name must pass them.
- *
- * Three review rounds each found ANOTHER producer that did not:
- *
- *   r3-H2  the drivers axes            (engine/drivers.ts, cost-centres.ts)
- *   r4-H2  the project reports depth   (project-depth.ts)
- *   r5-H1  the regional signals strip  (regional.ts fetchRegionalExceptions)
- *          + the cost-centre soft-cap card (engine/over-soft-cap.ts)
- *          + the finance overage drivers (finance.ts fetchOverageDrivers)
- *
- * The omission is SILENT and it fails OPEN. A missing fact reaches the client as
- * `undefined`; `undefined === 'true'` is `false`; `isProvisional: false` ADMITS
- * the drill. So an unauthenticated SHADOW identity (mig 0057 — an email claim
- * nobody has verified) rendered as a live link on an audited governance surface,
- * onto a page that 403s.
- *
- * Fixing the instances did not stop the class, because "did this producer
- * remember?" was a per-query judgement nothing could check. This test makes it
- * checkable.
- *
- * ── HOW IT IS CHECKED, AND WHY IT IS AN ENUMERATION ─────────────────────────
- * A fully general grep is NOT reliable here — a producer is a SQL template
- * literal inside a function, and "does this SELECT name a person" is not
- * decidable by regex. So the known-good sites are ENUMERATED with a declared
- * disposition and a PINNED COUNT of the two markers each file carries. That
- * buys the property that matters:
- *
- *   - a NEW FILE that names a teammate fails (it is not in the map);
- *   - a NEW QUERY in an enumerated file fails (the name count moves while the
- *     facts count does not);
- *   - a HAND-ROLLED fact column fails anywhere (rule 2 below).
- *
- * The cost is that reformatting an existing query also fails. That is
- * deliberate: the failure message below tells you which case you are in and
- * exactly what to do, and these queries change rarely.
- *
- * ── WHAT A FAILURE MEANS AND HOW TO FIX IT ──────────────────────────────────
- *   "unenumerated producer"  → you added a file that names a teammate in SQL.
- *       Carry the facts with `TEAMMATE_DRILL_FACTS` / `TEAMMATE_DRILL_FACTS_AGG`
- *       from `server/reporting/teammate-drill-facts.ts`, read them back with
- *       `teammateDrillFacts` / `foldTeammateDrillFacts`, put them on the wire
- *       (`teammateDrillDims` for a `DriverRow`, explicit fields otherwise), and
- *       add the file here with `disposition: 'shared-facts'`.
- *   "marker count moved"     → if you only reformatted, update the count. If you
- *       ADDED a teammate-naming query, do the above FIRST, then update both.
- *   "hand-rolled fact"       → replace `bool_or(COALESCE(t.is_active, ...))` and
- *       friends with the shared fragment. That per-query column list is the exact
- *       mechanism by which three rounds of this defect shipped.
- *   "client call site"       → every `teammateDrillTarget(...)` must pass BOTH
- *       `isActive` and `isProvisional`, and (unless the SERVER already made the
- *       whole admission decision) neither may be a hard-coded literal.
- *
- * Comments are stripped before scanning, so a doc-comment MENTIONING a marker
- * (like this file's own, or a query module's header) is never a false positive.
- */
 import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname, relative, sep } from 'node:path'
@@ -70,12 +6,8 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
-/* ── scanning primitives ───────────────────────────────────────────────────── */
-
 interface ScannedFile {
-  /** Repo-relative, POSIX-separated — the key the maps below are written in. */
   path: string
-  /** Source with comments stripped. */
   code: string
 }
 
@@ -89,16 +21,10 @@ function walk(dir: string, exts: readonly string[]): string[] {
   return out
 }
 
-/** Strip block + line comments (line-comment strip skips `https://` URLs). */
 function stripComments(src: string): string {
   return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
 }
 
-/**
- * `--` SQL comments too: the fact fragments are referenced from inside `sql`
- * template literals whose comments are SQL-style, and a `-- see t.provisional`
- * note must not read as a hand-rolled column.
- */
 function stripSqlComments(src: string): string {
   return src.replace(/^\s*--.*$/gm, '')
 }
@@ -115,17 +41,11 @@ function scan(roots: readonly string[], exts: readonly string[]): ScannedFile[] 
 
 const countOf = (code: string, re: RegExp): number => (code.match(re) ?? []).length
 
-/* ── SERVER: the producers ─────────────────────────────────────────────────── */
-
-/** A SQL SELECT naming a person off the `teammate` relation (aliased `t`, always). */
 const TEAMMATE_NAME_RE = /\bt\.display_name\b/g
-/** An interpolation of one of the two shared fact fragments. */
 const SHARED_FACTS_RE = /\$\{TEAMMATE_DRILL_FACTS(?:_AGG)?\}/g
-/** A HAND-ROLLED fact column — the thing this contract exists to abolish. */
 const HAND_ROLLED_FACT_RE = /\bt\.(?:is_active|provisional)\b/g
 
 type Disposition =
-  /** Produces teammate-named rows that a drill renderer consumes; carries the shared facts. */
   | 'shared-facts'
   /** Not a row producer — this IS the drill destination's own identity header. */
   | 'drill-target'
@@ -134,35 +54,28 @@ type Disposition =
 
 interface ProducerSpec {
   disposition: Disposition
-  /** Occurrences of `t.display_name` (SELECT list + GROUP BY + ORDER BY alike). */
   names: number
-  /** Interpolations of a shared fact fragment. */
   facts: number
-  /** Direct `t.is_active` / `t.provisional` references that are NOT drill facts. */
   handRolled?: number
   why: string
 }
 
-/**
- * EVERY file under `server/reporting/**` + `server/api/v1/reports/**` that names
- * a teammate in SQL. A file absent from this map fails the first test.
- */
 const SERVER_PRODUCERS: Record<string, ProducerSpec> = {
   'server/reporting/engine/drivers.ts': {
     disposition: 'shared-facts',
-    names: 2,
-    facts: 1,
-    why: 'The §A teammate driver axis. Rows STAY (the axis foots to the scope KPI) and the DOOR closes via dims.',
+    names: 5,
+    facts: 2,
+    why: 'The §A teammate driver axis. Rows STAY (the axis foots to the scope KPI) and the DOOR closes via dims (from the page-row breakdown or the export read).',
   },
   'server/reporting/cost-centres.ts': {
     disposition: 'shared-facts',
-    names: 2,
-    facts: 1,
-    why: "The cost-centre teammate axis. Same decomposition argument: foots to burnUsd, so the row stays and the name stops being a door.",
+    names: 5,
+    facts: 2,
+    why: "The cost-centre teammate axis. Same decomposition argument: the list foots to the unit's whole usage (loaded rows plus the more-people row), so the row stays and the name stops being a door.",
   },
   'server/reporting/project-depth.ts': {
     disposition: 'shared-facts',
-    names: 3,
+    names: 1,
     facts: 1,
     why: 'The project reports depth. It goes further than the others — an unconfirmed identity is never NAMED here, it folds into the remainder, so the rows still foot.',
   },
@@ -180,14 +93,14 @@ const SERVER_PRODUCERS: Record<string, ProducerSpec> = {
   },
   'server/reporting/engine/over-soft-cap.ts': {
     disposition: 'shared-facts',
-    names: 1,
+    names: 2,
     facts: 1,
     handRolled: 1,
     why: "The cost-centre soft-cap card (r5-H1). The one permitted direct `t.is_active` is the roster POPULATION filter (WHERE t.is_active = TRUE), which is not a drill fact — the drill facts still come from the shared fragment beside it.",
   },
   'server/reporting/finance.ts': {
     disposition: 'shared-facts',
-    names: 4,
+    names: 6,
     facts: 1,
     why: 'fetchOverageDrivers carries the shared facts (r5-H1). fetchAnthropicCharges names people too but FinanceDrill.vue renders that table as plain text — it has no DrillName and no target; if that ever becomes a link it must carry facts, and this count is what forces the conversation.',
   },
@@ -200,33 +113,22 @@ const SERVER_PRODUCERS: Record<string, ProducerSpec> = {
   },
   'server/reporting/engine/billed-axis.ts': {
     disposition: 'plain-text-only',
-    names: 2,
+    names: 5,
     facts: 0,
     why: 'The §B billed teammate axis emits NO dims at all, so every consumer reads teammate_active as undefined and renders plain text. Fail-CLOSED, and pinned here so a future dims addition cannot quietly open the door without carrying the facts.',
   },
 }
 
-/* ── CLIENT: the renderers ─────────────────────────────────────────────────── */
-
 const DRILL_CALL_RE = /teammateDrillTarget\s*\(/g
-/** The ONE module allowed to build the drill URL — everything else routes through it. */
 const DRILL_CONTRACT_MODULE = 'app/components/reporting/drill-contract.ts'
 const TEAMMATE_URL_RE = /\/reporting\/teammate\//g
 
 interface CallSiteSpec {
-  /**
-   * `'row'`          — both facts are read off the server-carried row; a literal
-   *                    is a bug, so literals are rejected.
-   * `'server-ruled'` — the SERVER already ran the whole admission rule for this
-   *                    frame and shipped the verdict, so a literal is a restated
-   *                    fact. Must also carry `hasInScopeWindowRow`.
-   */
   factsFrom: 'row' | 'server-ruled'
   calls: number
   why: string
 }
 
-/** EVERY call site of `teammateDrillTarget`, outside its own module. */
 const CLIENT_CALL_SITES: Record<string, CallSiteSpec> = {
   'app/components/reporting/ScopeRegionalView.vue': {
     factsFrom: 'row',
@@ -265,12 +167,6 @@ const CLIENT_CALL_SITES: Record<string, CallSiteSpec> = {
   },
 }
 
-/**
- * Extract the SUBJECT argument text of each `teammateDrillTarget(` call — the
- * `{ ... }` literal between the grants argument and the frame argument. Brace
- * matching, not a regex, because the object spans lines and contains nested
- * expressions.
- */
 export function drillSubjectArgs(code: string): string[] {
   const out: string[] = []
   const re = /teammateDrillTarget\s*\(/g
@@ -295,20 +191,13 @@ export function drillSubjectArgs(code: string): string[] {
   return out
 }
 
-/* ── the checkers, as PURE functions over {path, code} ─────────────────────── */
-
-/**
- * Pure so the synthetic-new-producer test below can feed it a file that does not
- * exist on disk. That is the whole point of the last test in this suite: proving
- * the gate FIRES, not merely that it passes today.
- */
 export function serverViolations(
   files: readonly ScannedFile[],
   map: Record<string, ProducerSpec>,
 ): string[] {
   const bad: string[] = []
   for (const f of files) {
-    if (f.path.endsWith('teammate-drill-facts.ts')) continue // the fragments' own home
+    if (f.path.endsWith('teammate-drill-facts.ts')) continue
     const names = countOf(f.code, TEAMMATE_NAME_RE)
     const facts = countOf(f.code, SHARED_FACTS_RE)
     const handRolled = countOf(f.code, HAND_ROLLED_FACT_RE)
@@ -352,7 +241,7 @@ export function clientViolations(
 ): string[] {
   const bad: string[] = []
   for (const f of files) {
-    if (f.path === DRILL_CONTRACT_MODULE) continue // the renderer's own definition
+    if (f.path === DRILL_CONTRACT_MODULE) continue
     const calls = countOf(f.code, DRILL_CALL_RE)
     const urls = countOf(f.code, TEAMMATE_URL_RE)
     if (urls > 0) {
@@ -389,12 +278,6 @@ export function clientViolations(
                 'predicate nothing rechecks is exactly how CcOverSoftCap shipped a dead link.',
             )
           }
-          /*
-           * r8-H1 — and it must be read UNKNOWN-PRESERVINGLY. `dims?.x === 'true'`
-           * turns an absent or null dim into `false`, which for `teammate_provisional`
-           * asserts "confirmed" about a row that said nothing. Only `dimFact` keeps
-           * the unknown, so only `dimFact` may source a fact read off `dims`.
-           */
           const collapses = new RegExp(`\\b${fact}\\s*:\\s*[^,}]*dims\\??\\.[^,}]*===`).test(arg)
           if (collapses) {
             bad.push(
@@ -418,8 +301,6 @@ export function clientViolations(
   }
   return bad
 }
-
-/* ── the tests ─────────────────────────────────────────────────────────────── */
 
 const SERVER_FILES = scan(['server/reporting', 'server/api/v1/reports'], ['.ts'])
 const CLIENT_FILES = scan(
@@ -459,20 +340,7 @@ describe('teammate drill facts — the renderers (client)', () => {
   })
 })
 
-/* ── the gate must FIRE, not merely pass ───────────────────────────────────── */
-
 describe('the gate fires on a NEW unguarded producer', () => {
-  /*
-   * A green static test proves nothing on its own — the lane firewall makes the
-   * same point with its "the two patterns are independent" case. These feed the
-   * SAME pure checkers a file that does not exist on disk and assert the
-   * violation, so the enumeration cannot rot into a rubber stamp.
-   *
-   * Asserted as a DELTA against the real tree, not as an absolute count: when a
-   * genuine violation is also present (which is exactly when this suite matters
-   * most) an absolute count would fail for the wrong reason and hide which of
-   * the two fired.
-   */
   const serverBaseline = serverViolations(SERVER_FILES, SERVER_PRODUCERS).length
   const clientBaseline = clientViolations(CLIENT_FILES, CLIENT_CALL_SITES).length
 
@@ -529,8 +397,6 @@ describe('the gate fires on a NEW unguarded producer', () => {
   })
 
   it('an ENUMERATED client site that reverts to a hard-coded fact is rejected', () => {
-    // The literal CcOverSoftCap.vue actually shipped (`isActive: true`, no
-    // `isProvisional`) — the r5-H1 defect, replayed against the gate.
     const reverted = CLIENT_FILES.map((f) =>
       f.path === 'app/components/reporting/cost-centre/CcOverSoftCap.vue'
         ? {

@@ -1,24 +1,9 @@
 // @vitest-environment node
-/*
- * Route matrix for the owner ruling of 2026-10-08: provider configuration is estate
- * config, so every route that reads, probes or recomputes REGIONLESS provider-enterprise
- * data is platform-admin only (docs/security-sprint/owner-decisions.md §1 / §11).
- *
- * For each route: a REGION admin gets 403 BEFORE anything happens — no provider client
- * is built, no Anthropic probe runs, no row is written, no audit row is recorded — and a
- * platform-admin is not 403 (the route's own behaviour is pinned in its own test file).
- *
- * enterprises.get is deliberately NOT in the 403 matrix: the org dialog's GitHub enterprise
- * picker reads it, and a region admin may onboard a GitHub org into their own region
- * (orgs.post). Ruled 2026-10-08: region admins get a names-only read (last block).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import * as schema from '../../../drizzle/schema'
-// vitest hoists the vi.mock calls below above ALL imports, so these handler imports bind
-// to the stubbed provider modules (the github-coverage-routes.test.ts convention).
 import enterprisesGet from '../../../server/api/v1/admin/reconciliation/enterprises.get'
 import ratePlansGet from '../../../server/api/v1/admin/reconciliation/enterprises/[id]/copilot-rate-plans.get'
 import githubHealthGet from '../../../server/api/v1/admin/reconciliation/github/health.get'
@@ -28,7 +13,6 @@ import unresolvedGet from '../../../server/api/v1/admin/reconciliation/github/un
 import backfillGet from '../../../server/api/v1/admin/reconciliation/backfill.get'
 import anthropicDiscoverPost from '../../../server/api/v1/admin/reconciliation/anthropic/discover.post'
 
-// Every provider seam these routes can reach counts here; a region-admin call must leave it at 0.
 const calls = vi.hoisted(() => ({ githubClient: 0, githubAppAuth: 0, anthropicDiscover: 0 }))
 
 vi.mock('../../../server/reconciliation/adapters/github-client', () => {
@@ -154,7 +138,6 @@ const ROUTES: RouteCase[] = [
   },
 ]
 
-/** Every table one of these routes can write, plus the audit trail. */
 async function writeCounts(): Promise<Record<string, number>> {
   const [r] = await t.client<Record<string, string>[]>`
     SELECT (SELECT COUNT(*) FROM audit_event)::text                         AS audit_event,

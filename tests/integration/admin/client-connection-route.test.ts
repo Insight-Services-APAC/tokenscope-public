@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * Client connection policy (#415, mig 0151) — the admin GET/PUT and the
- * GET /api/v1/connect/config the connect dialog reads.
- *
- *   - no row ⇒ defaults (today's dialog, byte for byte)
- *   - PUT: platform-admin only, format-validated, audited with before/after,
- *     persisted and served by connect/config
- *   - connect/config: origin is the pinned APP_PUBLIC_ORIGIN, else null with a
- *     reason (an untrusted Host is never echoed back)
- *   - the DB refuses shell metacharacters even if the app layer were bypassed
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -230,7 +219,6 @@ describe('PUT /admin/settings/client-connection', () => {
 
   it('concurrent saves serialise: the second audit records the first save as its before', async () => {
     await adminPut(ev({ method: 'PUT', body: { ...body, marketplace_ref: 'v-a' }, session: platform() }))
-    // Backends of this database waiting on a lock (the blocker below is idle, not waiting).
     const blocked = async () => {
       const r = await t.client<{ n: string }[]>`
         SELECT COUNT(*)::text AS n FROM pg_stat_activity
@@ -244,10 +232,6 @@ describe('PUT /admin/settings/client-connection', () => {
       }
       throw new Error(`timed out waiting for ${n} blocked backend(s)`)
     }
-    // A transaction holding the policy ROW makes the ordering deterministic: each
-    // save stops at a known point behind it. Without the table lock both saves
-    // read `before` first and then queue at the upsert; with it, the second
-    // queues at the lock and reads only after the first commits.
     let release!: () => void
     const released = new Promise<void>((r) => (release = r))
     let locked!: () => void
@@ -283,7 +267,6 @@ describe('mig 0151 constraints', () => {
                VALUES ('other', 'a/b', 'x', 'x', 'x', ARRAY['claude-code'])`,
     ).rejects.toThrow()
     await expect(t.client`UPDATE client_connection_setting SET marketplace_source = 'a/b;id'`).rejects.toThrow()
-    // mig 0153: `%` too (cmd.exe expands %NAME% inside quotes).
     await expect(t.client`UPDATE client_connection_setting SET marketplace_source = 'https://h.example/a/%PATH%'`).rejects.toThrow()
     await expect(t.client`UPDATE client_connection_setting SET enabled_clients = ARRAY['cursor']`).rejects.toThrow()
     await expect(t.client`UPDATE client_connection_setting SET claude_plugin = 'Bad Name'`).rejects.toThrow()

@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * scripts/classify-release.mjs — the validation tier follows the files a
- * release changes, and breaking deploy changes refuse a non-major bump.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -1,28 +1,4 @@
 // @vitest-environment node
-/*
- * mig 0129 backfill — report_access_grant preserves today's access EXACTLY.
- *
- * `startTestDb()` (tests/integration/helpers/db.ts) runs ALL migrations, so it
- * cannot prove a BACKFILL: by the time it hands back a connection,
- * `report_visibility_setting` never existed. This suite builds the PRE-0129
- * state by hand — replaying every migration up to (but excluding) 0129 against
- * a throwaway database, seeding the pre-state the backfill's CTE reads, then
- * applying 0129 and asserting the `report_access_grant` rows it wrote.
- *
- * Works under BOTH database providers: `startTestDb()` provisions the server
- * (a testcontainer in CI, the TEST_PG_URL server locally), and this suite
- * connects through the per-suite database it hands back to CREATE its own
- * throwaway pre-0129 databases beside it. One throwaway database per `it()`
- * so cases cannot see each other's pre-state; DROP DATABASE in teardown.
- *
- * Cases (migration 0129's own comment, verbatim):
- *   - mode row absent (standard): only org-wide-role teammates get rows.
- *   - mode 'region-admins-see-all': admins also get both.
- *   - mode 'all-admins-see-all': admins + active cou_owner holders get both.
- *   - after 0129, report_visibility_setting is gone.
- *   - no duplicate (teammate, permission) rows even when a teammate matches
- *     multiple eligibility arms (org-wide role + owner).
- */
 import { randomUUID } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
@@ -45,19 +21,6 @@ interface PreMigrationDb {
   dbName: string
 }
 
-/*
- * The server-admin connection rides the anchor TestDb's OWN url — CREATE/DROP
- * DATABASE only needs a connection to *some* database on the server with
- * sufficient privileges, and the anchor's per-suite database is exactly that,
- * with proven credentials in BOTH provider modes (testcontainer superuser in
- * CI, the TEST_PG_URL superuser locally). No assumption that a `postgres`
- * maintenance database exists or is connectable.
- *
- * Teardown MUST go through stopTestDb: only the TEST_PG_URL branch returns a
- * `teardown` callback — in container mode that property is absent and calling
- * it is a TypeError; stopTestDb handles both. Sibling databases are dropped
- * inside each it() before this afterAll runs.
- */
 let anchor: TestDb
 let serverAdminUrl = ''
 
@@ -70,7 +33,6 @@ afterAll(async () => {
   if (anchor) await stopTestDb(anchor)
 })
 
-/** CREATE a throwaway database and replay every migration BEFORE 0129. */
 async function createPreMigrationDb(): Promise<PreMigrationDb> {
   const dbName = `tokenscope_test_${randomUUID().replace(/-/g, '').slice(0, 12)}`
   if (!/^tokenscope_test_[0-9a-f]{12}$/.test(dbName)) {
@@ -111,7 +73,6 @@ async function dropDb(state: PreMigrationDb): Promise<void> {
   }
 }
 
-/** Run `run` against a fresh pre-0129 database, guaranteeing teardown. */
 async function withPreMigrationDb(run: (db: Sql) => Promise<void>): Promise<void> {
   const state = await createPreMigrationDb()
   try {
@@ -193,8 +154,6 @@ describe('mig 0129 backfill', () => {
           provisional: true,
         })
 
-        // NO report_visibility_setting row — absent ⇒ 'standard', per the
-        // migration's own `COALESCE(..., 'standard')`.
         await apply0129(db)
 
         const byTeammate = await grantsByTeammate(db)
@@ -228,8 +187,6 @@ describe('mig 0129 backfill', () => {
         const byTeammate = await grantsByTeammate(db)
         expect(new Set(byTeammate.get(adminId))).toEqual(BOTH)
         expect(new Set(byTeammate.get(finopsId))).toEqual(BOTH)
-        // Ownership alone does NOT elevate under this mode — only
-        // 'all-admins-see-all' adds the cou_owner arm.
         expect(new Set(byTeammate.get(ownerId) ?? [])).toEqual(new Set())
         expect(new Set(byTeammate.get(managerId) ?? [])).toEqual(new Set())
       })
@@ -273,7 +230,7 @@ describe('mig 0129 backfill', () => {
       await withPreMigrationDb(async (db) => {
         const [present] = await db<{ present: boolean }[]>`
           SELECT to_regclass('report_visibility_setting') IS NOT NULL AS present`
-        expect(present!.present).toBe(true) // sanity: it existed pre-migration
+        expect(present!.present).toBe(true)
 
         await apply0129(db)
 
@@ -291,11 +248,6 @@ describe('mig 0129 backfill', () => {
       await withPreMigrationDb(async (db) => {
         const region = await mkRegion(db, 'bf-dup')
         const unit = await mkUnit(db, region, 'bfdup', 'bf-dup-unit')
-        // platform-admin AND an active cou_owner row: eligible via the
-        // unconditional org-wide-role arm AND (under 'all-admins-see-all') the
-        // ownership arm. The backfill's `eligible` CTE is `SELECT DISTINCT`
-        // before the permission cross-join, so this must still land exactly two
-        // rows — never four.
         const bothArmsId = await mkTeammate(db, region, unit, 'both-arms@bf-dup.test', 'platform-admin')
         await mkCouOwner(db, unit, bothArmsId)
 

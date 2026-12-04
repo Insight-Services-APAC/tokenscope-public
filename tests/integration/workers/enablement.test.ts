@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * worker_enablement — the admin kill-switch (mig 0090).
- *
- * Activation used to be an infra-only lever (edit bicep, redeploy). These pin the
- * contract that makes it a runtime, audited, product decision:
- *   - ABSENT ROW = ENABLED, so upgrading changes nothing and a dropped table
- *     degrades to "everything runs" rather than a silent fleet-wide stop;
- *   - a disabled worker does NOT run but DOES leave a 'skipped' worker_run, so the
- *     ledger shows why — a silent gap is indistinguishable from the
- *     never-scheduled trap this whole epic closed;
- *   - 'skipped' is not 'success' (read-path-health treats a recent success as
- *     evidence the read path is alive);
- *   - the check FAILS OPEN.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -49,12 +35,6 @@ beforeEach(async () => {
   await t.client.unsafe(`DELETE FROM worker_enablement WHERE worker_name LIKE 'test-%'`)
 })
 
-/**
- * A trivial worker entry that records whether it actually ran. Satisfies WorkerEntry
- * STRUCTURALLY (no cast): an `as unknown as` here would hide real interface drift —
- * the registry could grow a required field and this would still compile while the
- * thing under test no longer resembles a real worker.
- */
 function probeEntry(name: string, ran: { value: boolean }): WorkerEntry {
   return {
     name,
@@ -73,8 +53,6 @@ describe('worker enablement contract', () => {
   })
 
   it('the seeded heartbeat-coverage row ships DISABLED', async () => {
-    // Shipped off on purpose: its false-positive rate has never been measured and
-    // backfilled spend reads as uncovered. An admin turns it on after looking.
     expect(await isWorkerEnabled(t.db, 'heartbeat-coverage')).toBe(false)
   })
 
@@ -87,7 +65,6 @@ describe('worker enablement contract', () => {
     expect(off?.updatedBy).toBe(adminId)
     expect(off?.updatedAt).toBeTruthy()
 
-    // Re-enabling clears the reason — it described why it was OFF.
     await setWorkerEnabled(t.db, { workerName: name, enabled: true, updatedBy: adminId })
     expect(await isWorkerEnabled(t.db, name)).toBe(true)
     expect((await listWorkerEnablement(t.db)).find((r) => r.workerName === name)?.reason).toBeNull()
@@ -96,9 +73,6 @@ describe('worker enablement contract', () => {
 
 describe('the check FAILS OPEN', () => {
   it('a broken enablement lookup lets the worker RUN', async () => {
-    // A check whose failure silently stops the fleet is a worse outage than the one
-    // it guards against — and "worker quietly stopped running" is exactly the class
-    // this codebase keeps getting burned by. Simulate an unreadable table.
     const broken = {
       execute: async () => {
         throw new Error('relation "worker_enablement" does not exist')
@@ -123,13 +97,11 @@ describe('dispatchWorker honours the kill-switch', () => {
     await setWorkerEnabled(t.db, { workerName: name, enabled: false, reason: 'under review', updatedBy: adminId })
 
     const res = await dispatchWorker(t.db, probeEntry(name, ran))
-    expect(ran.value).toBe(false) // the worker body never executed
+    expect(ran.value).toBe(false)
     expect(res.skipped).toBe(true)
 
     const rows = await t.client<{ status: string }[]>`
       SELECT status FROM worker_run WHERE worker_name = ${name} ORDER BY started_at DESC LIMIT 1`
-    // 'skipped', deliberately NOT 'success': read-path-health reads a recent
-    // success as "the path is alive", so a disabled worker must not mask an outage.
     expect(rows[0]!.status).toBe('skipped')
   })
 

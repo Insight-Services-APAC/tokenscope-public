@@ -1,29 +1,11 @@
 <script setup lang="ts">
-/*
- * ChartsDayTable — a day-grain chart's numbers as a table (#584, WCAG 1.1.1).
- *
- * The personal charts are SVGs whose values lived only in hover titles, which a
- * keyboard cannot reach. The chart primitives (StackedBars, TrendArea) render
- * this from THEIR OWN axis and values, so the table can never list a day or a
- * total the chart did not draw.
- *
- * Days are UTC provider days, read as "29 Oct" like the chart's axis (#610),
- * with the year when the table spans more than one year. A day bucket never
- * converts to the viewer's zone (CLAUDE.md, the clock). The CSV export keeps
- * `YYYY-MM-DD`. The still-filling day is labelled in words, not only by the
- * chart's faded bar.
- */
 import { computed } from 'vue'
 import { fmtUtcDay } from '../../composables/useFormat'
 
 const props = defineProps<{
-  /** The chart's axis, in order. */
   days: string[]
-  /** One column per series, in the chart's order. Omit for a single-value chart. */
   columns: { key: string; label: string }[]
-  /** value(day, key) for a series column; for a single-value chart, key is ''. */
   value: (day: string, key: string) => number
-  /** The admitted still-filling day, if the chart drew one. */
   partialDay: string | null
   format: (v: number) => string
   caption: string

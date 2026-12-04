@@ -1,20 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * DriversTable in the BILLED lane.
- *
- * The one thing this file exists to stop shipping: real invoiced money rendered
- * MUTED under the title "informational — not a charge". Every pre-existing
- * SpendClass is informational, so repointing the drivers at
- * `provider_usage_fact` without a new class would have labelled the provider's
- * own bill not-a-charge — the worst direction for that error to run, and the
- * reason `'billed'` was added rather than the rows being reused under
- * `'indicative'`.
- *
- * It also pins the two statements the table must make ABOUT the lane rather than
- * leaving a reader to infer them: an empty billed lane is "not derived yet", not
- * "$0 spent"; and Copilot's credits sit in their own block, below the billed
- * total and never inside it.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DriversTable from '../../../app/components/reporting/DriversTable.vue'
@@ -53,17 +37,11 @@ describe('a billed row is a hard dollar', () => {
     expect(cell.attributes('title')).toBeUndefined()
     expect(cell.classes()).not.toContain('italic')
     expect(cell.classes()).toContain('text-carbon-1')
-    // A badge is this table's marker for "read this with a caveat". Billed money
-    // has none.
     expect(w.text()).not.toContain('indicative')
     expect(w.text()).not.toContain('pooled')
   })
 
   it('still mutes every per-row informational class beside it', () => {
-    // The mutation guard for the assertion above: if `isInformational` were
-    // widened to include 'billed' (or narrowed to include nothing), one of these
-    // two tests goes red. `pooled-usage` is the class used here rather than
-    // `indicative`, which is now a CARD-level statement — see the describe below.
     const w = mountTable({
       rows: [row({ key: 'x', label: 'Pooled row', usd: 12.5, spendClass: 'pooled-usage' })],
       headlineUsd: 12.5,
@@ -74,16 +52,6 @@ describe('a billed row is a hard dollar', () => {
   })
 })
 
-/*
- * prototype.html `note('fix 4', …)`: "The *indicative* pill on every row is also
- * unexplained — if a figure needs a caveat on every row, the caveat belongs in
- * the card, once."
- *
- * `indicative` is on EVERY row of every attributed table, so per-row marking told
- * a reader nothing one sentence does not. What must NOT be lost is the caveat
- * itself, which is why both halves are asserted here: no per-row marking, AND the
- * card-level statement present.
- */
 describe('the `indicative` caveat is the CARD’s, once — never a pill per row', () => {
   const indicative = (over: Partial<DriverRow> = {}) =>
     row({ key: 'i', label: 'Atlas', usd: 12.5, spendClass: 'indicative', ...over })
@@ -93,7 +61,6 @@ describe('the `indicative` caveat is the CARD’s, once — never a pill per row
     const cell = w.findAll('td').find((td) => td.text().includes('12.50'))!
     expect(cell.attributes('title')).toBeUndefined()
     expect(cell.classes()).not.toContain('italic')
-    // The word appears ONCE, in the card statement — never beside the figure.
     expect(w.findAll('[data-testid="drivers-indicative-note"]')).toHaveLength(1)
     expect(w.find('td').text()).not.toContain('indicative')
   })
@@ -109,8 +76,6 @@ describe('the `indicative` caveat is the CARD’s, once — never a pill per row
   })
 
   it('a MIXED table qualifies only the unbadged rows', () => {
-    // The claim has to narrow when the table is not uniform: the pooled row beside
-    // it is a different kind of dollar and wears its own badge.
     const w = mountTable({
       rows: [indicative(), row({ key: 'p', label: 'Copilot', usd: 7.5, spendClass: 'pooled-usage' })],
       headlineUsd: 20,
@@ -191,15 +156,12 @@ describe('consumption is rendered BESIDE the billed total, never inside it', () 
     expect(block.exists()).toBe(true)
     expect(block.text()).toContain('913.40')
     expect(block.text()).toContain('not part of the billed total above')
-    // The sentence names OUR grain mismatch, not a provider failing.
     expect(block.text()).toContain('before the included allowance')
     expect(block.text()).toContain('pooled per Business Unit')
   })
 
   it('leaves the sum-back row footing to the BILLED total alone', () => {
     const foot = withCopilot().find('[data-testid="drivers-sumback"]')
-    // Σ drivers === headline. If the consumption arm had been folded into
-    // `rows`, this row would read $1,324.65 and flag a mismatch.
     expect(foot.attributes('data-mismatch')).toBe('false')
     expect(foot.text()).toContain('411.25')
     expect(foot.text()).not.toContain('1,324.65')
@@ -224,13 +186,6 @@ describe('consumption is rendered BESIDE the billed total, never inside it', () 
 })
 
 describe('the Top models caption states the lane it MEASURED', () => {
-  /*
-   * The caption used to read "usage lane" unconditionally. Once the page's
-   * toggle reached the drivers endpoint that became a false claim in chargeback
-   * mode — `provider_usage_fact` bars under a caption naming the attributed
-   * lane. It now comes from the response's own `measureLanes.rows`, so a caption
-   * cannot outlive the figures it describes.
-   */
   it('says billed when the rows are billed, and attributed otherwise', async () => {
     const RegionalTopModels = (
       await import('../../../app/components/reporting/regional/RegionalTopModels.vue')
@@ -254,13 +209,6 @@ describe('the Top models caption states the lane it MEASURED', () => {
 })
 
 describe('the whole-company cards state the lane they measured', () => {
-  /*
-   * The same class of defect as the Region caption, at the other width: both
-   * cards hardcoded "company usage" / "By attributed usage", and the drivers
-   * endpoint is ONE handler serving both widths. A toggle that reached the rows
-   * on one screen and not the other would leave the two widths disagreeing about
-   * what the same lane means.
-   */
   const respond = (lane: 'attributed' | 'billed') => ({
     axis: 'model',
     headlineUsd: 411.25,
@@ -311,18 +259,6 @@ describe('the whole-company cards state the lane they measured', () => {
   })
 })
 
-// ── WHOSE charge a chargeback figure is ─────────────────────────────────────
-/*
- * "company billed spend" was still a false claim on the teammate / model /
- * surface axes. `provider_usage_fact` holds no Copilot CHARGE at all — after mig
- * 0120 its `github` rows are gross consumption — and Copilot raises ONE pooled
- * invoice per cost centre, so those axes carry Anthropic's charge alone. The
- * figure was defensible; the label was not.
- *
- * Two things are asserted for every surface: the label NAMES its scope, and the
- * reason is on screen in words. A qualifier without the reason is a footnote
- * nobody can act on; a reason without the qualifier leaves the headline lying.
- */
 const ANTHROPIC_ONLY = {
   providers: ['anthropic'],
   gaps: [
@@ -352,15 +288,23 @@ describe('a partial chargeback figure names its own scope', () => {
     expect(note.exists()).toBe(true)
     expect(note.text()).toContain('pooled per Business Unit')
     expect(note.text()).toContain('Break down by Practice')
-    // It precedes the table: a caveat under a ranking is read after the number
-    // has already been taken as the answer.
     expect(w.html().indexOf('drivers-chargeback-gaps')).toBeLessThan(
       w.html().indexOf('drivers-sumback'),
     )
   })
 
+  it('DriversTable says which period the figures cover when the window was clipped at the floor', () => {
+    const w = mountTable({ billedLane: billedLane({ detailFrom: '2026-02-01', detailNote: 'kept' }) })
+    expect(w.find('[data-testid="drivers-detail-from"]').text()).toBe('Showing 2026-02-01 onward.')
+  })
+
+  it('DriversTable says the detail is retired, not "not derived", when the window is wholly below the floor', () => {
+    const w = mountTable({ billedLane: billedLane({ detailFrom: '2026-02-01', detailNote: 'kept', detailRetired: true }) })
+    expect(w.find('[data-testid="drivers-detail-from"]').text()).toContain('older than the detail kept')
+    expect(w.find('[data-testid="drivers-detail-from"]').text()).not.toContain('onward')
+  })
+
   it('DriversTable renders NO such note when the figure is complete', () => {
-    // The discriminating half — a note that always renders says nothing.
     expect(
       mountTable({ chargebackCoverage: BOTH_PROVIDERS })
         .find('[data-testid="drivers-chargeback-gaps"]')
@@ -415,12 +359,35 @@ describe('a partial chargeback figure names its own scope', () => {
       'pooled per Business Unit',
     )
 
-    // Complete → no qualifier, no note.
     const complete = mount(RegionalTopModels, {
       props: { rows: [row()], lane: 'billed', chargebackCoverage: BOTH_PROVIDERS },
       global: { stubs },
     })
     expect(complete.find('[data-testid="regional-top-models-lane"]').text()).not.toContain('only')
     expect(complete.find('[data-testid="regional-top-models-gaps"]').exists()).toBe(false)
+  })
+})
+
+describe('the 13-month detail note (issue 699)', () => {
+  const NOTE = 'Model and person detail is kept for 13 months. Totals by Business Unit go further back.'
+
+  it('shows the note when the window reached below the archive floor', () => {
+    const w = mountTable({ billedLane: billedLane({ detailFrom: '2025-07-01', detailNote: NOTE }) })
+    expect(w.find('[data-testid="drivers-detail-note"]').text()).toBe(NOTE)
+  })
+
+  it('shows the note, not "not derived yet", when nothing is left to show', () => {
+    const w = mountTable({
+      rows: [],
+      headlineUsd: 0,
+      billedLane: billedLane({ availability: 'no-data-yet', billedUsd: 0, detailFrom: '2025-07-01', detailNote: NOTE }),
+    })
+    expect(w.text()).not.toContain('have not been derived')
+    expect(w.text()).toContain(NOTE)
+  })
+
+  it('shows no note for a window above the floor', () => {
+    const w = mountTable({ billedLane: billedLane() })
+    expect(w.find('[data-testid="drivers-detail-note"]').exists()).toBe(false)
   })
 })

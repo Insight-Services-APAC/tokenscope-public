@@ -1,8 +1,3 @@
-/*
- * useReportState — the `from`/`to` date-range URL keys (added alongside `month`).
- * The DateRangeControl binds `rs.from`/`rs.to`; these pin the pure parse/serialise
- * behaviour (the reactive computeds are covered in report-state-sync.test.ts).
- */
 import { describe, it, expect } from 'vitest'
 import {
   parseReportQuery,

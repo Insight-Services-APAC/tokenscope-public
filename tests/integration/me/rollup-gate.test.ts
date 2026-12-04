@@ -1,22 +1,13 @@
 // @vitest-environment node
-/*
- * The rollup coverage gate.
- *
- * This is the only thing standing between a stalled rollup worker and a money
- * figure that is quietly too low, so every way of being unsafe gets its own
- * case. A gate that is merely usually right is worse than no gate: it moves the
- * failure from "obviously broken" to "plausible and wrong".
- *
- * Each condition is tested by REMOVING it from an otherwise-open state, so a
- * red here names the exact condition that stopped mattering.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import {
   resolveRollupGate,
   resolveRollupCoverage,
   resolveRollupGates,
+  resolveClosedWindowGates,
   MAX_RUN_AGE_MINUTES,
+  type RollupGate,
 } from '../../../server/usage/rollup-gate'
 import { REFRESH_DAYS } from '../../../server/workers/usage-rollup'
 import { SOURCE_WRITE_TABLES } from '../../../server/usage/source-writes'
@@ -24,7 +15,6 @@ import { SOURCE_WRITE_TABLES } from '../../../server/usage/source-writes'
 let t: TestDb
 
 const TEAMMATE = '9a1e0000-0000-4000-8000-0000000000f1'
-/** A colleague, to prove the currency check is scoped to the reader. */
 const OTHER = '9a1e0000-0000-4000-8000-0000000000f2'
 const REGION = '9a1e0000-0000-4000-8000-00000000000a'
 const UNIT = '9a1e0000-0000-4000-8000-00000000000b'
@@ -32,13 +22,15 @@ const INSTANCE = '9a1e0000-0000-4000-8000-00000000000c'
 const PROJECT = '9a1e0000-0000-4000-8000-00000000000d'
 const NOW_ISO = '2026-05-15T12:00:00.000Z'
 const TODAY = '2026-05-15'
-/** Well inside the sweep horizon. */
 const WINDOW_START = '2026-05-01T00:00:00.000Z'
+
+const servesFromRollup = (gate: RollupGate | null, day: string) => gate !== null && gate.settledThrough >= day
 
 async function setMarkers(opts: {
   backfill?: boolean
   wideThrough?: string | null
   runMinutesAgo?: number | null
+  wideDays?: number | null
 }) {
   await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup'`
   await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
@@ -48,6 +40,10 @@ async function setMarkers(opts: {
   if (opts.wideThrough !== null) {
     await t.client`INSERT INTO kv_store (mount, key, value)
       VALUES ('usage-rollup','wide-through', ${opts.wideThrough ?? TODAY})`
+    if (opts.wideDays !== null) {
+      await t.client`INSERT INTO kv_store (mount, key, value)
+        VALUES ('usage-rollup','wide-days', ${String(opts.wideDays ?? REFRESH_DAYS)})`
+    }
   }
   if (opts.runMinutesAgo !== null) {
     await t.client`INSERT INTO worker_run (worker_name, status, started_at)
@@ -58,8 +54,6 @@ async function setMarkers(opts: {
 beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
-  // The currency check reads §A source tables, which are teammate-scoped, so
-  // the two readers need a home. Nothing here depends on the org shape.
   await t.client`INSERT INTO region (id, code, display_name)
     VALUES (${REGION}::uuid, 'gate-test', 'Gate Test') ON CONFLICT (id) DO NOTHING`
   await t.client`INSERT INTO org_unit
@@ -72,8 +66,6 @@ beforeAll(async () => {
               ${'Gate ' + tag}, ${REGION}::uuid, ${UNIT}::uuid)
       ON CONFLICT (id) DO NOTHING`
   }
-  // The attribution arm's FKs. Nothing here is under test; it exists so a row
-  // can legally land in the primary lane.
   await t.client`INSERT INTO instance_attestation
       (instance_id, principal_oid, teammate_id, project_code_hash, tool,
        session_token_hash, region_id, org_unit_id, cost_owning_unit_id)
@@ -93,29 +85,26 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await setMarkers({})
-  /*
-   * EVERY source table, not just the two the first cases used. A write left
-   * behind by one case keeps the gate shut for the next, which its own "must be
-   * OPEN" precondition then reports — that is how this list came to be complete.
-   */
   const mine = [TEAMMATE, OTHER]
   await t.client`DELETE FROM usage_rollup_refresh WHERE teammate_id = ANY(${mine}::uuid[])`
+  await t.client`DELETE FROM usage_rollup_slice`
+  await t.client`DELETE FROM usage_rollup_rebuild`
   await t.client`DELETE FROM usage_rollup_daily WHERE teammate_id = ANY(${mine}::uuid[])`
   await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ANY(${mine}::uuid[])`
   await t.client`DELETE FROM attribution_record WHERE teammate_id = ANY(${mine}::uuid[])`
   await t.client`DELETE FROM actual_spend WHERE teammate_id = ANY(${mine}::uuid[])`
   await t.client`DELETE FROM provider_usage_fact WHERE teammate_id = ANY(${mine}::uuid[])`
   await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ANY(${mine}::uuid[])`
+  await t.client`DELETE FROM m365_session WHERE teammate_id = ANY(${mine}::uuid[])`
+  await t.client`DELETE FROM m365_person_day WHERE teammate_id = ANY(${mine}::uuid[])`
+  await t.client`DELETE FROM m365_detail_fetch WHERE teammate_id = ANY(${mine}::uuid[])`
 })
 
 describe('resolveRollupGate', () => {
   it('OPENS when coverage is provable — otherwise the split is dead code', async () => {
-    // Asserted first and deliberately: a gate that never opens would make every
-    // other case below pass while the optimisation did nothing.
     const gate = await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)
     expect(gate).not.toBeNull()
     expect(gate!.todayUtc).toBe(TODAY)
-    // The rollup owns up to YESTERDAY; today is always live.
     expect(gate!.settledThrough).toBe('2026-05-14')
   })
 
@@ -135,20 +124,11 @@ describe('resolveRollupGate', () => {
   })
 
   it('stays OPEN when the sweep ran yesterday — the pre-03:00-UTC window', async () => {
-    // The sweep runs at/after 03:00 UTC. Demanding today's date would close the
-    // gate for the first three hours of every day for no reason.
     await setMarkers({ wideThrough: '2026-05-14' })
     expect(await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).not.toBeNull()
   })
 
   it('CLOSES when the worker has not succeeded recently — the stalled-worker case', async () => {
-    /*
-     * THE CONDITION A FIRST DRAFT OMITTED. Both markers above can read healthy
-     * while the worker is dead: they record what was true when the sweep
-     * finished, so a worker that dies immediately afterwards leaves them intact
-     * until the next UTC day. Without this the page would serve confidently
-     * stale money for hours.
-     */
     await setMarkers({ runMinutesAgo: MAX_RUN_AGE_MINUTES + 5 })
     expect(await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).toBeNull()
   })
@@ -159,36 +139,29 @@ describe('resolveRollupGate', () => {
   })
 
   it('CLOSES when the window reaches past the sweep horizon', async () => {
-    // Beyond REFRESH_DAYS the rollup rests on the original backfill and mutation
-    // signals rather than a periodic regeneration — a weaker guarantee than this
-    // gate asserts, so it declines rather than assuming.
     const beyond = new Date(Date.parse(`${TODAY}T00:00:00.000Z`) - (REFRESH_DAYS + 1) * 86_400_000)
     expect(await resolveRollupGate(t.db, { startIso: beyond.toISOString(), endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).toBeNull()
+    await setMarkers({ wideDays: REFRESH_DAYS + 30 })
+    expect(await resolveRollupGate(t.db, { startIso: beyond.toISOString(), endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).toBeNull()
+    await setMarkers({})
+  })
+
+  it('trusts the width the last sweep certified, not REFRESH_DAYS alone (issue 751)', async () => {
+    const start = new Date(Date.parse(`${TODAY}T00:00:00.000Z`) - 50 * 86_400_000).toISOString()
+    const w = { startIso: start, endIso: NOW_ISO }
+    await setMarkers({ wideDays: null })
+    expect(await resolveRollupGate(t.db, w, NOW_ISO, TEAMMATE)).toBeNull()
+    await setMarkers({})
+    expect(await resolveRollupGate(t.db, w, NOW_ISO, TEAMMATE)).not.toBeNull()
   })
 
   it('uses the REQUEST clock, not the wall clock, for the boundary', async () => {
-    // The handler clamps its window with the same instant; a gate that read its
-    // own clock could classify a day as settled that the window still treats as
-    // today.
     const gate = await resolveRollupGate(t.db, { startIso: '2026-05-10T00:00:00.000Z', endIso: '2026-05-12T08:00:00.000Z' }, '2026-05-12T08:00:00.000Z', TEAMMATE)
     expect(gate?.todayUtc).toBe('2026-05-12')
     expect(gate?.settledThrough).toBe('2026-05-11')
   })
 
-  it('CLOSES when a settled day is STALE — the lag that makes mixed bases unsafe', async () => {
-    /*
-     * THE CONDITION THAT MAKES THE REST OF THE PAGE SAFE.
-     *
-     * The three checks above prove the rollup HAS these days. This proves it is
-     * up to DATE with them. Without it a row written after the last run sits in
-     * the view and not in the rollup, so any figure pair split across the two
-     * bases — untagged_usd against its no-project decomposition, the attributed
-     * headline against declared-personal — disagrees transiently, and both pairs
-     * carry an asserted invariant.
-     *
-     * Uses the worker's own definition of stale: a day whose §A source rows
-     * carry a write instant newer than that day's rollup refresh_at.
-     */
+  it('a STALE settled day is read live: the boundary moves to the day before it (issue 751)', async () => {
     const day = '2026-05-10'
     await t.client`INSERT INTO usage_rollup_daily
         (day, teammate_id, tool, usage_provenance, cost_usd, tokens, record_count, refresh_at)
@@ -196,45 +169,62 @@ describe('resolveRollupGate', () => {
               now() - interval '1 hour')`
     expect(
       await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
-      'a materialised, current day must not close the gate',
-    ).not.toBeNull()
+      'a materialised, current day must leave the boundary at yesterday',
+    ).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
 
-    // ...and a source row for that day written SINCE. The rollup now lags.
     await t.client`INSERT INTO unaccounted_usage
         (teammate_id, day, tool, cost_usd, tokens, computed_at)
       VALUES (${TEAMMATE}::uuid, ${day}::date, 'copilot', 1, 1, now())`
+    expect(
+      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+    ).toEqual({ settledThrough: '2026-05-09', todayUtc: TODAY })
+  })
+
+  it('a STALE FIRST DAY of the window closes the gate: nothing before it is left for the rollup', async () => {
+    await t.client`INSERT INTO unaccounted_usage
+        (teammate_id, day, tool, cost_usd, tokens, computed_at)
+      VALUES (${TEAMMATE}::uuid, '2026-05-01'::date, 'copilot', 1, 1, now())`
     expect(await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).toBeNull()
   })
 
+  it('a stale SECOND day leaves a one-day rollup arm: the cut-off is strict', async () => {
+    await t.client`INSERT INTO unaccounted_usage
+        (teammate_id, day, tool, cost_usd, tokens, computed_at)
+      VALUES (${TEAMMATE}::uuid, '2026-05-02'::date, 'copilot', 1, 1, now())`
+    expect(
+      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+    ).toEqual({ settledThrough: '2026-05-01', todayUtc: TODAY })
+  })
+
+  it('TWO stale days: the boundary moves before the EARLIER one', async () => {
+    await t.client`INSERT INTO unaccounted_usage
+        (teammate_id, day, tool, cost_usd, tokens, computed_at)
+      VALUES (${TEAMMATE}::uuid, '2026-05-12'::date, 'copilot', 1, 1, now()),
+             (${TEAMMATE}::uuid, '2026-05-06'::date, 'copilot', 1, 1, now())`
+    expect(
+      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+    ).toEqual({ settledThrough: '2026-05-05', todayUtc: TODAY })
+  })
+
   it('a stale TODAY does not close the gate — today never comes from the rollup', async () => {
-    // Only SETTLED days matter: today is always read live, so a write landing
-    // today cannot make the two bases disagree.
     await t.client`INSERT INTO unaccounted_usage
         (teammate_id, day, tool, cost_usd, tokens, computed_at)
       VALUES (${TEAMMATE}::uuid, ${TODAY}::date, 'copilot', 1, 1, now())`
-    expect(await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).not.toBeNull()
+    expect(
+      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+    ).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
   })
 
   it("another teammate's lag does not close MY gate", async () => {
-    // The check is teammate-scoped: this read serves one person, and a colleague
-    // whose day has not been re-presented says nothing about mine. A global
-    // check would leave the gate shut most of the time on a busy estate.
     await t.client`INSERT INTO unaccounted_usage
         (teammate_id, day, tool, cost_usd, tokens, computed_at)
       VALUES (${OTHER}::uuid, '2026-05-10'::date, 'copilot', 1, 1, now())`
-    expect(await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)).not.toBeNull()
+    expect(
+      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+    ).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
   })
 
   it('CLOSES on a PENDING REFRESH REQUEST — the invalidation no timestamp carries', async () => {
-    /*
-     * The currency test below compares source write instants against
-     * refresh_at, which sees an insert and cannot see a DELETE. Quarantining a
-     * session removes it from v_complete_usage without writing anything, and a
-     * re-home changes the dimensions a row rolls up under; both reach the
-     * worker through this queue, drained a bounded number of teammates per run.
-     * While an entry is pending, nothing else in this gate can tell that the
-     * rollup is wrong.
-     */
     await t.client`INSERT INTO usage_rollup_refresh (teammate_id) VALUES (${TEAMMATE}::uuid)`
     expect(
       await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
@@ -248,13 +238,159 @@ describe('resolveRollupGate', () => {
     ).not.toBeNull()
   })
 
+  describe('a pending REBUILD REQUEST', () => {
+    const open = async () =>
+      resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)
+    const request = async (people: string[] | null, first = '2026-05-10', last = '2026-05-10', key = 'gate-test') => {
+      await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+        VALUES (${key}, ${people}::uuid[], ${first}::date, ${last}::date, 'test')`
+    }
+
+    it('moves MY boundary to before its first day when it names me', async () => {
+      await request([OTHER, TEAMMATE])
+      expect(await open()).toEqual({ settledThrough: '2026-05-09', todayUtc: TODAY })
+    })
+
+    it('moves my boundary when it is for everyone', async () => {
+      await request(null)
+      expect(await open()).toEqual({ settledThrough: '2026-05-09', todayUtc: TODAY })
+    })
+
+    it('does not move my boundary when it names only someone else', async () => {
+      await request([OTHER])
+      expect(await open()).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
+    })
+
+    it('CLOSES the gate when its first day is the window\'s first day, or earlier', async () => {
+      await request([TEAMMATE], '2026-04-20', '2026-05-03')
+      expect(await open()).toBeNull()
+    })
+
+    it('a request whose days all lie before the window changes nothing', async () => {
+      await request([TEAMMATE], '2026-04-01', '2026-04-30')
+      expect(await open()).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
+    })
+
+    it('a request for today only changes nothing: today is never from the rollup', async () => {
+      await request([TEAMMATE], TODAY, TODAY)
+      expect(await open()).toEqual({ settledThrough: '2026-05-14', todayUtc: TODAY })
+    })
+
+    it('the EARLIEST of several requests, and of a stale day, decides', async () => {
+      await request([TEAMMATE], '2026-05-12', '2026-05-12', 'a')
+      await request(null, '2026-05-07', '2026-05-08', 'b')
+      await t.client`INSERT INTO unaccounted_usage
+          (teammate_id, day, tool, cost_usd, tokens, computed_at)
+        VALUES (${TEAMMATE}::uuid, '2026-05-09'::date, 'copilot', 1, 1, now())`
+      expect(await open()).toEqual({ settledThrough: '2026-05-06', todayUtc: TODAY })
+      await t.client`INSERT INTO unaccounted_usage
+          (teammate_id, day, tool, cost_usd, tokens, computed_at)
+        VALUES (${TEAMMATE}::uuid, '2026-05-04'::date, 'copilot', 1, 1, now())`
+      expect(await open()).toEqual({ settledThrough: '2026-05-03', todayUtc: TODAY })
+    })
+
+    it('a PENDING REFRESH still closes the gate: that queue names no day', async () => {
+      await request([TEAMMATE])
+      await t.client`INSERT INTO usage_rollup_refresh (teammate_id) VALUES (${TEAMMATE}::uuid)`
+      expect(await open()).toBeNull()
+    })
+  })
+
+  describe('what proves a write was taken', () => {
+    const day = '2026-05-10'
+    const open = async () =>
+      resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE)
+    const write = async () => {
+      await t.client`INSERT INTO unaccounted_usage
+          (teammate_id, day, tool, cost_usd, tokens, computed_at)
+        VALUES (${TEAMMATE}::uuid, ${day}::date, 'copilot', 1, 1, now() - interval '5 minutes')`
+      expect(servesFromRollup(await open(), day), 'the write must be stale before any proof exists').toBe(false)
+    }
+    const slice = async (tool: string, at: string) => {
+      await t.client.unsafe(
+        `INSERT INTO usage_rollup_slice (day, tool, rebuilt_at, sessions_at) VALUES ('${day}'::date, '${tool}', ${at}, ${at})`,
+      )
+    }
+    const cell = async (teammate: string, tool: string, at: string) => {
+      await t.client.unsafe(
+        `INSERT INTO usage_rollup_daily
+           (day, teammate_id, tool, usage_provenance, cost_usd, tokens, record_count, refresh_at, sessions_at)
+         VALUES ('${day}'::date, '${teammate}'::uuid, '${tool}', 'api-reconciled', 1, 1, 1, ${at}, ${at})`,
+      )
+    }
+
+    it('the slice (day, tool) rebuilt for everyone AFTER the write opens the gate, with no cell of mine rewritten', async () => {
+      await write()
+      await cell(TEAMMATE, 'copilot', `now() - interval '1 hour'`)
+      expect(servesFromRollup(await open(), day)).toBe(false)
+      await slice('copilot', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(true)
+    })
+
+    it('a slice rebuilt to EMPTY is proof too: no cell of mine exists at all', async () => {
+      await write()
+      await slice('copilot', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(true)
+    })
+
+    it('a whole-day rebuild (tool \'\') certifies every tool of the day', async () => {
+      await write()
+      await slice('', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(true)
+    })
+
+    it('a slice rebuilt BEFORE the write, or inside the one-minute margin, proves nothing', async () => {
+      await write()
+      await slice('copilot', `now() - interval '10 minutes'`)
+      expect(servesFromRollup(await open(), day)).toBe(false)
+      await t.client`UPDATE usage_rollup_slice SET rebuilt_at = now() - interval '4 minutes 30 seconds',
+                                                    sessions_at = now() - interval '4 minutes 30 seconds'`
+      expect(servesFromRollup(await open(), day)).toBe(false)
+    })
+
+    it('a stamp from a previous-release worker (no sessions_at) proves nothing (mig 0205)', async () => {
+      await write()
+      await t.client.unsafe(
+        `INSERT INTO usage_rollup_slice (day, tool, rebuilt_at) VALUES ('${day}'::date, 'copilot', now())`,
+      )
+      await t.client.unsafe(
+        `INSERT INTO usage_rollup_daily
+           (day, teammate_id, tool, usage_provenance, cost_usd, tokens, record_count, refresh_at)
+         VALUES ('${day}'::date, '${TEAMMATE}'::uuid, 'copilot', 'api-reconciled', 1, 1, 1, now())`,
+      )
+      expect(servesFromRollup(await open(), day)).toBe(false)
+      await t.client`UPDATE usage_rollup_slice SET sessions_at = now() - interval '10 minutes'`
+      expect(servesFromRollup(await open(), day)).toBe(false)
+      await t.client`UPDATE usage_rollup_slice SET sessions_at = now()`
+      expect(servesFromRollup(await open(), day)).toBe(true)
+    })
+
+    it('the slice of ANOTHER TOOL on the same day proves nothing about this one', async () => {
+      await write()
+      await slice('claude-code', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(false)
+    })
+
+    it('my own cell of that tool rewritten after the write opens the gate (a rebuild of me alone)', async () => {
+      await write()
+      await cell(TEAMMATE, 'copilot', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(true)
+    })
+
+    it('my own FRESH cell of ANOTHER tool proves nothing about this one', async () => {
+      await write()
+      await cell(TEAMMATE, 'claude-code', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(false)
+    })
+
+    it("a colleague's fresh cell of the same tool proves nothing about mine", async () => {
+      await write()
+      await cell(OTHER, 'copilot', 'now()')
+      expect(servesFromRollup(await open(), day)).toBe(false)
+    })
+  })
+
   it("another teammate's FRESH cell cannot certify my stale day", async () => {
-    /*
-     * The witness has to match the candidate on every identity dimension it
-     * certifies. The queue recomputes ONE teammate at a time, so a cell on the
-     * same day belonging to a colleague is not evidence about mine — and a
-     * day-only witness would let their refresh open my gate over my own lag.
-     */
     const day = '2026-05-10'
     await t.client`INSERT INTO usage_rollup_daily
         (day, teammate_id, tool, usage_provenance, cost_usd, tokens, record_count, refresh_at)
@@ -263,43 +399,25 @@ describe('resolveRollupGate', () => {
         (teammate_id, day, tool, cost_usd, tokens, computed_at)
       VALUES (${TEAMMATE}::uuid, ${day}::date, 'copilot', 1, 1, now() - interval '5 minutes')`
     expect(
-      await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
-    ).toBeNull()
+      servesFromRollup(
+        await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+        day,
+      ),
+    ).toBe(false)
   })
 
   it('a lag OUTSIDE the requested window does not close the gate', async () => {
-    /*
-     * Currency is asked only about days this window can actually be served
-     * from. A pending write to 05-10 must not push a request for the window
-     * ENDING 05-01 onto the expensive path — that is the whole benefit of the
-     * lane, given away for a day the response does not contain.
-     *
-     * (The earlier window still starts inside the 40-day horizon; a window that
-     * reaches past it is closed by the horizon check for its own reasons, and
-     * would prove nothing here.)
-     */
     await t.client`INSERT INTO unaccounted_usage
         (teammate_id, day, tool, cost_usd, tokens, computed_at)
       VALUES (${TEAMMATE}::uuid, '2026-05-10'::date, 'copilot', 1, 1, now())`
     const earlier = { startIso: '2026-04-20T00:00:00.000Z', endIso: '2026-05-01T00:00:00.000Z' }
     expect(await resolveRollupGate(t.db, earlier, NOW_ISO, TEAMMATE)).not.toBeNull()
-    // ...and the same lag DOES close a window that contains the day.
     expect(
       await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
-    ).toBeNull()
+    ).toEqual({ settledThrough: '2026-05-09', todayUtc: TODAY })
   })
 
-  describe('EVERY source arm closes the gate', () => {
-    /*
-     * The gate is only as good as its inventory. One malformed or missing arm
-     * leaves this suite green while the gate opens over stale money in that
-     * source — and an earlier version of this file tested `unaccounted_usage`
-     * alone, so four of the five arms were entirely uncovered.
-     *
-     * Each case materialises a settled day, proves the gate OPENS, then writes
-     * to exactly one source for that day and proves it CLOSES. The open
-     * assertion is what stops a case passing because the gate was already shut.
-     */
+  describe('EVERY source arm makes its day read live', () => {
     const DAY = '2026-05-10'
 
     async function materialise() {
@@ -308,15 +426,21 @@ describe('resolveRollupGate', () => {
         VALUES (${DAY}::date, ${TEAMMATE}::uuid, 'claude-code', 'otel-emitted', 1, 1, 1,
                 now() - interval '1 hour')`
       expect(
-        await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
-        'the gate must be OPEN before the write, or the case proves nothing',
-      ).not.toBeNull()
+        servesFromRollup(
+          await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+          DAY,
+        ),
+        'the day must come from the rollup before the write, or the case proves nothing',
+      ).toBe(true)
     }
 
     const shut = async () =>
       expect(
-        await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
-      ).toBeNull()
+        servesFromRollup(
+          await resolveRollupGate(t.db, { startIso: WINDOW_START, endIso: NOW_ISO }, NOW_ISO, TEAMMATE),
+          DAY,
+        ),
+      ).toBe(false)
 
     it('attribution_record — the primary OTel lane', async () => {
       await materialise()
@@ -341,7 +465,6 @@ describe('resolveRollupGate', () => {
 
     it('provider_usage_fact — the API lane', async () => {
       await materialise()
-      // cost_type non-NULL = a cost row (the check constraint pairs them).
       await t.client`INSERT INTO provider_usage_fact
           (teammate_id, date, tool, source, provider, cost_type, cost_usd, pulled_at)
         VALUES (${TEAMMATE}::uuid, ${DAY}::date, 'copilot', 'api', 'github',
@@ -367,16 +490,37 @@ describe('resolveRollupGate', () => {
       await shut()
     })
 
-    it('the inventory the gate uses names exactly these five tables', () => {
-      // The arms above are the behavioural half. This is the structural half:
-      // a source added to the lane and to the worker but not to the shared
-      // inventory would leave both readers blind, and no type can catch it.
+    it('m365_person_day — Microsoft credits per person (#709)', async () => {
+      await materialise()
+      await t.client`INSERT INTO m365_person_day (teammate_id, day, credits, pulled_at)
+        VALUES (${TEAMMATE}::uuid, ${DAY}::date, 10, now())`
+      await shut()
+    })
+
+    it('m365_session — a Microsoft session read or tagged (#709)', async () => {
+      await materialise()
+      await t.client`INSERT INTO m365_session (teammate_id, day, ms_row_id, credits, updated_at)
+        VALUES (${TEAMMATE}::uuid, ${DAY}::date, 'r1', 5, now())`
+      await shut()
+    })
+
+    it('m365_detail_fetch — a Microsoft session read that overran (#709)', async () => {
+      await materialise()
+      await t.client`INSERT INTO m365_detail_fetch (teammate_id, day, state, day_credits, ms_user_ids, overrun, fetched_at)
+        VALUES (${TEAMMATE}::uuid, ${DAY}::date, 'done', 10, ARRAY['ms-gate'], true, now())`
+      await shut()
+    })
+
+    it('the inventory the gate uses names exactly these eight tables', () => {
       expect([...SOURCE_WRITE_TABLES].sort()).toEqual(
         [
           'actual_spend',
           'attribution_record',
           'provider_usage_fact',
           'reconciliation_record',
+          'm365_person_day',
+          'm365_session',
+          'm365_detail_fetch',
           'unaccounted_usage',
         ].sort(),
       )
@@ -384,21 +528,10 @@ describe('resolveRollupGate', () => {
   })
 
   describe('batched resolution', () => {
-    /*
-     * The gate is resolved once per WINDOW and the page has three, so it was
-     * six round trips on a request already issuing ~50 against a
-     * credit-throttled server. Coverage does not depend on the window, so it is
-     * resolved once and the per-window questions are asked together.
-     *
-     * Two properties have to hold, and the second is the one that could
-     * silently go wrong: the batch must be CHEAPER, and it must give the SAME
-     * answers as asking one at a time.
-     */
     const WINDOWS = [
       { startIso: WINDOW_START, endIso: NOW_ISO },
       { startIso: '2026-05-05T00:00:00.000Z', endIso: '2026-05-12T00:00:00.000Z' },
       { startIso: '2026-04-20T00:00:00.000Z', endIso: '2026-05-01T00:00:00.000Z' },
-      // Past the 40-day horizon: must come back null without being asked about.
       { startIso: '2026-01-01T00:00:00.000Z', endIso: '2026-02-01T00:00:00.000Z' },
     ]
 
@@ -408,15 +541,11 @@ describe('resolveRollupGate', () => {
       const coverage = await resolveRollupCoverage(t.db, NOW_ISO, TEAMMATE)
       const many = await resolveRollupGates(t.db, coverage, WINDOWS, NOW_ISO, TEAMMATE)
       expect(many).toEqual(one)
-      // ...and the fixture must contain BOTH verdicts, or this compares two
-      // uniform lists and proves nothing about the per-window mapping.
       expect(many.some((g) => g !== null), 'no window opened').toBe(true)
       expect(many.some((g) => g === null), 'no window closed').toBe(true)
     })
 
     it('keeps a per-window STALE verdict attached to its own window', async () => {
-      // The batch answers several windows from one scan, so a mix-up would map
-      // one window's staleness onto another and be invisible above.
       const day = '2026-05-10'
       await t.client`INSERT INTO usage_rollup_daily
           (day, teammate_id, tool, usage_provenance, cost_usd, tokens, record_count, refresh_at)
@@ -437,17 +566,92 @@ describe('resolveRollupGate', () => {
         NOW_ISO,
         TEAMMATE,
       )
-      expect(containsIt, 'the window containing the stale day must close').toBeNull()
-      expect(endsBeforeIt, 'a window ending before it must stay open').not.toBeNull()
+      expect(containsIt, 'the window containing the stale day reads it live').toEqual({
+        settledThrough: '2026-05-09',
+        todayUtc: TODAY,
+      })
+      expect(endsBeforeIt, 'a window ending before it is untouched').toEqual({
+        settledThrough: '2026-05-14',
+        todayUtc: TODAY,
+      })
     })
 
     it('asks NOTHING when coverage fails', async () => {
-      // A closed gate is now cheaper than it was: no currency query at all.
       await setMarkers({ backfill: false })
       expect(await resolveRollupCoverage(t.db, NOW_ISO, TEAMMATE)).toBeNull()
       expect(await resolveRollupGates(t.db, null, WINDOWS, NOW_ISO, TEAMMATE)).toEqual(
         WINDOWS.map(() => null),
       )
     })
+  })
+})
+
+describe('resolveClosedWindowGates: a whole window older than the 62-day sweep horizon (February, read on 15 May)', () => {
+  const FEB = { startIso: '2026-02-01T00:00:00.000Z', endIso: '2026-03-01T00:00:00.000Z' }
+  const gates = async (w: { startIso: string; endIso: string }) =>
+    resolveClosedWindowGates(t.db, await resolveRollupCoverage(t.db, NOW_ISO, TEAMMATE), [w], NOW_ISO, TEAMMATE, ['older'])
+
+  it('is served by the rollup when no older day has a write the rollup has not taken', async () => {
+    expect(await resolveRollupGate(t.db, FEB, NOW_ISO, TEAMMATE), 'the plain gate shuts at the horizon, or the case proves nothing').toBeNull()
+    expect(await gates(FEB)).toEqual([{ settledThrough: '2026-05-14', todayUtc: TODAY }])
+  })
+
+  it('is read raw when an older day has a write the rollup has not taken', async () => {
+    await t.client`INSERT INTO unaccounted_usage
+        (teammate_id, day, tool, cost_usd, tokens, computed_at)
+      VALUES (${TEAMMATE}::uuid, '2026-02-10'::date, 'copilot', 1, 1, now())`
+    expect(await gates(FEB)).toEqual([null])
+  })
+
+  it('is read raw when a rebuild for me is pending inside it, and not for one outside it', async () => {
+    await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+      VALUES ('older-out', ${[TEAMMATE]}::uuid[], '2026-01-05'::date, '2026-01-06'::date, 'test')`
+    expect(await gates(FEB)).toEqual([{ settledThrough: '2026-05-14', todayUtc: TODAY }])
+    await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+      VALUES ('older-in', ${[TEAMMATE]}::uuid[], '2026-02-20'::date, '2026-02-20'::date, 'test')`
+    expect(await gates(FEB)).toEqual([null])
+  })
+
+  it('is read raw when the coverage itself is shut', async () => {
+    await setMarkers({ runMinutesAgo: null })
+    expect(await gates(FEB)).toEqual([null])
+  })
+
+  describe('a window reaching across the horizon (1 March to 1 April)', () => {
+    const MAR = { startIso: '2026-03-01T00:00:00.000Z', endIso: '2026-04-01T00:00:00.000Z' }
+    const stale = async (day: string) => t.client`INSERT INTO unaccounted_usage
+        (teammate_id, day, tool, cost_usd, tokens, computed_at)
+      VALUES (${TEAMMATE}::uuid, ${day}::date, 'copilot', 1, 1, now())`
+
+    it('is served by the rollup, its days inside the horizon on the plain gate', async () => {
+      expect(await resolveRollupGate(t.db, MAR, NOW_ISO, TEAMMATE), 'the plain gate shuts at the horizon').toBeNull()
+      expect(await gates(MAR)).toEqual([{ settledThrough: '2026-05-14', todayUtc: TODAY }])
+    })
+
+    it('a stale day inside the horizon moves the boundary to the day before it', async () => {
+      await stale('2026-03-20')
+      expect(await gates(MAR)).toEqual([{ settledThrough: '2026-03-19', todayUtc: TODAY }])
+    })
+
+    it('a stale first day of the horizon shuts it: the days after the older ones are not proven', async () => {
+      await stale('2026-03-14')
+      expect(await gates(MAR)).toEqual([null])
+    })
+
+    it('a stale older day sends the whole window raw', async () => {
+      await stale('2026-03-05')
+      expect(await gates(MAR)).toEqual([null])
+    })
+
+    it('a rebuild pending on an older day of the window sends it raw', async () => {
+      await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+        VALUES ('older-mar', ${[TEAMMATE]}::uuid[], '2026-03-05'::date, '2026-03-05'::date, 'test')`
+      expect(await gates(MAR)).toEqual([null])
+    })
+  })
+
+  it('a window inside the horizon is the plain gate', async () => {
+    const inside = { startIso: '2026-04-01T00:00:00.000Z', endIso: '2026-05-01T00:00:00.000Z' }
+    expect(await gates(inside)).toEqual([await resolveRollupGate(t.db, inside, NOW_ISO, TEAMMATE)])
   })
 })

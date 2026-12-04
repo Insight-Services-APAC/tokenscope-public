@@ -1,15 +1,3 @@
-/*
- * Mitigation-query worker — detect OTel-vs-attestation gaps.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 6: "Mitigation-query worker —
- * detects OTel-vs-attestation gaps; writes instance_attestation_health
- * rows".
- *
- * Rule (pilot-shaped): for any ENDED session (ts_actual_end IS NOT NULL),
- * if no attribution_record exists for it, write a instance_attestation_health
- * row with status='no-spans-received'. Idempotent — skip if a row for
- * that (session_id, status) already exists and isn't resolved.
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'

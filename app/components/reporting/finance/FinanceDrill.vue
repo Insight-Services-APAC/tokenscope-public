@@ -1,25 +1,10 @@
 <script setup lang="ts">
-/*
- * FinanceDrill — the per-CoU (`?cc=`) drill data view.
- *
- * Renders ONLY the data state (the skeleton / error / empty gating stays in
- * ScopeFinanceView). Restyled to the locked design language — hairline tiles for the
- * chargeable headline, UiCard section cards — while keeping the §B semantics intact:
- *   - Anthropic per-teammate charges (the bill names the person).
- *   - Copilot per-org pooled lines (chargeback mode) OR a pool-utilisation card
- *     (pool-utilisation mode; chargeback held back, "pending correct writer").
- *   - project overlay (chargeable split, Anthropic) via the shared DriversTable.
- *   - Overage Drivers — INFORMATIONAL proportional shares, NEVER a charge (D-Q6).
- *
- * An UNSETTLED CoU-month (a pooled line with usage but no read license SKU) drops the
- * unread license from Chargeable — the headline caveats it and shows amber, never a
- * silent green pass (M2).
- */
-import { computed } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import UiCard from '../../ui/Card.vue'
 import UiBadge from '../../ui/Badge.vue'
 import type { DriverRow } from '#shared/reports/types'
 import DriversTable, { type AxisOption } from '../DriversTable.vue'
+import PagedPeopleControls from '../PagedPeopleControls.vue'
 import {
   projectDrillTarget,
   dimFact, teammateDrillTarget,
@@ -34,32 +19,20 @@ import { vendorLaneColor, VENDOR_LANE_COLORS } from '../../../composables/useCha
 import { dominantLaneOf, type DominantLane } from './drill-lanes'
 import { BUDGET_LABEL } from '#shared/reports/vocabulary'
 import type { Vendor } from '#shared/usage/vendor'
-import type { FinanceDrill } from '../finance-report-types'
+import type { FinanceDrill, FinancePagedPeople } from '../finance-report-types'
 
 const props = withDefaults(
   defineProps<{
     drill: FinanceDrill
-    /** THE DRILL CONTRACT (D29/D30) — from the container; fail-closed defaults. */
     drillGrants?: DrillGrants
     drillWindow?: Omit<DrillFrame, 'src'>
+    pagedPeople?: FinancePagedPeople
   }>(),
-  { drillGrants: () => NO_DRILL_GRANTS, drillWindow: () => ({}) },
+  { drillGrants: () => NO_DRILL_GRANTS, drillWindow: () => ({}), pagedPeople: undefined },
 )
 
 const emit = defineEmits<{ clearDrill: [] }>()
 
-/*
- * THE DRILL CONTRACT (D29, fix 7). The finance pack is whole-company and
- * region-unbounded by design, so its frame token is `finance` — the grant that
- * admits this pack IS the frame a drill from it is computed under. The window
- * carried is the BILLING month the pack is on (useReportState owns it), so the
- * §A view a reader lands on covers the same period as the invoice they came
- * from.
- *
- * The overage rows are INFORMATIONAL shares of a pooled invoice, never a charge
- * — drilling one asks "who is this person, in §A terms", which is a different
- * question and lands on a page that says so.
- */
 const drillGrants = computed(() => props.drillGrants)
 const drillFrame = computed<DrillFrame>(() => ({ ...props.drillWindow, src: 'finance' }))
 function projectDrillable(row: DriverRow): DrillTarget | null {
@@ -72,28 +45,47 @@ function teammateDrillable(row: DriverRow): DrillTarget | null {
     {
       id: row.key,
       isActive: dimFact(row.dims, 'teammate_active'),
-      // Server-carried (r4-H2): an unconfirmed shadow identity 403s at the
-      // destination, so its row is a NAME, never a door.
+      // why(rbac): an unconfirmed shadow identity 403s at the destination, so its row is a name, not a link
       isProvisional: dimFact(row.dims, 'teammate_provisional'),
     },
     drillFrame.value,
   )
 }
 
-// The KEY stays `'project'` (the wire, the export column and every saved
-// `?axis=` URL); only the WORD is the product's own — shared/reports/vocabulary.ts.
 const PROJECT_AXIS: AxisOption[] = [{ value: 'project', label: BUDGET_LABEL }]
 const OVERAGE_AXIS: AxisOption[] = [{ value: 'teammate', label: 'Teammate' }]
 
-// ── Dominant-lane badge per teammate row (lane-visuals V3, r1-F7/r2-5) ────────
-// Row resolution, NOT a mini-stack: badge = the largest lane + its share of the
-// row's charge; the rest itemise in the "+N surfaces" tooltip. ONE memoised
-// map (r3-7): the template binds the badge several times per row, so the
-// pick/sort runs once per teammate per data change, never once per binding.
+const charges = computed(() => props.pagedPeople?.anthropic.rows.value ?? props.drill.anthropicCharges)
+const chargesMeta = computed(() => props.pagedPeople?.anthropic.meta.value ?? props.drill.anthropicPeople ?? null)
+const chargesSearched = computed(() => !!chargesMeta.value && chargesMeta.value.restUsd === null)
+const chargesTotal = computed(() => chargesMeta.value?.totalUsd ?? props.drill.anthropicChargeableUsd)
+const chargesMore = computed(() => {
+  const m = chargesMeta.value
+  if (!m || chargesSearched.value) return null
+  const count = m.total - charges.value.length
+  return count > 0 && m.restUsd != null ? { count, usd: m.restUsd } : null
+})
+const chargesBody = ref<HTMLElement | null>(null)
+async function moreCharges(): Promise<void> {
+  const list = props.pagedPeople?.anthropic
+  if (!list) return
+  const before = charges.value.length
+  await list.loadMore()
+  await nextTick()
+  if (charges.value.length > before) {
+    chargesBody.value?.querySelector<HTMLElement>(`[data-row-index="${before}"]`)?.focus()
+  }
+}
+const overageRows = computed(() => props.pagedPeople?.overage.rows.value ?? props.drill.overageDrivers?.rows ?? [])
+const overageMeta = computed(() => {
+  const m = props.pagedPeople?.overage.meta.value ?? props.drill.overageDrivers?.people ?? null
+  return m && (m.total > 0 || m.restUsd === null) ? m : null
+})
+
 const laneBadges = computed<ReadonlyMap<string, DominantLane | null>>(
   () =>
     new Map(
-      props.drill.anthropicCharges.map((c) => [c.teammateId, dominantLaneOf(c.lanes ?? [], c.chargeUsd)]),
+      charges.value.map((c) => [c.teammateId, dominantLaneOf(c.lanes ?? [], c.chargeUsd)]),
     ),
 )
 
@@ -101,7 +93,6 @@ function laneSwatch(lane: string): string {
   return lane in VENDOR_LANE_COLORS ? vendorLaneColor(lane as Vendor) : 'var(--carbon-3)'
 }
 
-/** "+N surfaces" tooltip — the other lanes itemised largest-first. */
 function othersTitle(b: DominantLane): string {
   return b.others.map((l) => `${l.label} ${fmtUsd(l.usd)}`).join(' · ')
 }
@@ -109,7 +100,6 @@ function othersTitle(b: DominantLane): string {
 
 <template>
   <div data-testid="finance-drill-data" class="space-y-6">
-    <!-- Breadcrumb + back -->
     <nav class="text-[12px] text-carbon-3" aria-label="Breadcrumb" data-testid="finance-drill-crumb">
       <button
         type="button"
@@ -125,7 +115,6 @@ function othersTitle(b: DominantLane): string {
       {{ drill.homingNote }}
     </span>
 
-    <!-- Chargeable headline — hairline tiles -->
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <div
         class="bg-white rounded-xl border border-calm-2/80 shadow-[0_1px_2px_rgba(62,51,45,0.03)] px-5 py-4 flex flex-col gap-1.5 min-w-0"
@@ -153,7 +142,6 @@ function othersTitle(b: DominantLane): string {
           {{ fmtUsd(drill.chargeableUsd) }}
         </div>
         <div class="text-[12px] text-carbon-2">Anthropic per-teammate + Copilot pooled net</div>
-        <!-- M2: unsettled CoU-month drops the unread license — caveat, never a silent pass -->
         <div
           v-if="drill.copilot.unsettled"
           class="mt-0.5 text-[11px] text-rag-amber font-semibold leading-snug"
@@ -177,10 +165,23 @@ function othersTitle(b: DominantLane): string {
       />
     </div>
 
-    <!-- Anthropic per-teammate charges -->
     <UiCard data-testid="finance-anthropic-charges">
       <div class="text-sm font-semibold text-carbon-1 mb-1">Anthropic — per-teammate charges</div>
       <div class="text-[11px] text-carbon-3 mb-3">Homed to the current Business Unit structure.</div>
+      <PagedPeopleControls
+        :people="chargesMeta"
+        :loaded="charges.length"
+        :search="pagedPeople?.anthropic.search.value ?? ''"
+        :stale="pagedPeople?.anthropic.searchPending.value ?? false"
+        :loading-more="pagedPeople?.anthropic.loadingMore.value ?? false"
+        :failed="!!pagedPeople?.anthropic.error.value"
+        :reloaded="pagedPeople?.anthropic.reloaded.value ?? false"
+        testid="finance-charges"
+        :interactive="!!pagedPeople"
+        @update:search="pagedPeople?.anthropic.setSearch($event)"
+        @more="moreCharges"
+        @retry="pagedPeople?.anthropic.retry()"
+      >
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
@@ -190,14 +191,15 @@ function othersTitle(b: DominantLane): string {
               <th scope="col" class="text-right font-semibold py-2">Charge</th>
             </tr>
           </thead>
-          <tbody>
-            <tr v-for="c in drill.anthropicCharges" :key="c.teammateId" class="border-b border-calm-1 last:border-0">
+          <tbody ref="chargesBody" :aria-busy="pagedPeople?.anthropic.loadingMore.value ? 'true' : 'false'">
+            <tr
+              v-for="(c, i) in charges"
+              :key="c.teammateId"
+              :data-row-index="i"
+              tabindex="-1"
+              class="border-b border-calm-1 last:border-0 focus-visible:outline focus-visible:outline-2"
+            >
               <td class="py-2.5 text-carbon-1">{{ c.label }}</td>
-              <!-- Dominant-lane badge (V3, r1-F7): lane chip + label + its share of THIS
-                   row's charge; near-tied splits read via the share % + the "+N surfaces"
-                   tooltip (r2-5) — deliberately NOT a per-row mini-stack. With a negative
-                   (credit) lane in the row the share is suppressed (r3-5: it would read
-                   >100%) — the badge shows the lane's $ instead; the tooltip still itemises. -->
               <td class="py-2.5">
                 <template v-if="laneBadges.get(c.teammateId)">
                   <span
@@ -228,27 +230,31 @@ function othersTitle(b: DominantLane): string {
               </td>
               <td class="py-2.5 text-right tabular-nums text-carbon-1">{{ fmtUsd(c.chargeUsd) }}</td>
             </tr>
-            <tr v-if="!drill.anthropicCharges.length">
+            <tr v-if="chargesMore" class="border-b border-calm-1 text-carbon-3" data-testid="finance-charges-more-row">
+              <th scope="row" colspan="2" class="py-2.5 text-left font-normal">
+                {{ chargesMore.count.toLocaleString('en-US') }} more {{ chargesMore.count === 1 ? 'person' : 'people' }}
+              </th>
+              <td class="py-2.5 text-right tabular-nums">{{ fmtUsd(chargesMore.usd) }}</td>
+            </tr>
+            <tr v-if="!charges.length && !chargesSearched">
               <td colspan="3" class="py-6 text-center text-carbon-3 text-sm">No Anthropic charges for this month.</td>
             </tr>
           </tbody>
           <tfoot>
             <tr class="border-t-2 border-calm-2 text-carbon-2">
-              <td colspan="2" class="py-2.5 font-semibold">Total Anthropic chargeable</td>
-              <td class="py-2.5 text-right tabular-nums font-semibold">{{ fmtUsd(drill.anthropicChargeableUsd) }}</td>
+              <td colspan="2" class="py-2.5 font-semibold" data-testid="finance-charges-total-label">
+                {{ chargesSearched ? 'Total Anthropic chargeable, everyone (not only the matches)' : 'Total Anthropic chargeable' }}
+              </td>
+              <td class="py-2.5 text-right tabular-nums font-semibold" data-testid="finance-charges-total">{{ fmtUsd(chargesTotal) }}</td>
             </tr>
           </tfoot>
         </table>
       </div>
+      </PagedPeopleControls>
     </UiCard>
 
-    <!-- Copilot: per-org pooled lines (chargeback mode) OR pool-utilisation card -->
     <UiCard v-if="drill.copilot.pooledLines" data-testid="finance-copilot-pooled-lines">
       <div class="text-sm font-semibold text-carbon-1 mb-1">Copilot — per-org pooled lines</div>
-      <!-- Both kept facts name money the reader can see in this table and would
-           otherwise misread: the lines are pooled (so no per-user charge exists),
-           and the Unclassified column is shown but never charged. Where the
-           figures are read from went to the comment. -->
       <div class="text-[11px] text-carbon-3 mb-3">Pooled — never a per-user charge. Unclassified lines are shown but never chargeable.</div>
       <div class="overflow-x-auto">
         <table class="w-full text-sm min-w-[560px]">
@@ -306,7 +312,6 @@ function othersTitle(b: DominantLane): string {
           sub="gross ÷ pool"
         />
       </div>
-      <!-- Unclassified is visible in EVERY mode (chargeable in none) — badged, never silent. -->
       <div
         v-if="drill.copilot.poolUtilisation.unclassifiedNetUsd > 0"
         class="mt-3 flex items-center gap-2 text-[12px] text-carbon-2"
@@ -322,7 +327,6 @@ function othersTitle(b: DominantLane): string {
       </div>
     </UiCard>
 
-    <!-- Project overlay (chargeable split, Anthropic) -->
     <UiCard data-testid="finance-project-overlay">
       <div class="text-sm font-semibold text-carbon-1 mb-3">Project overlay (Anthropic chargeable split)</div>
       <DriversTable
@@ -331,11 +335,11 @@ function othersTitle(b: DominantLane): string {
         axis="project"
         :axis-options="PROJECT_AXIS"
         denominator-label="Anthropic chargeable"
+        project-columns
         :drillable="projectDrillable"
       />
     </UiCard>
 
-    <!-- Overage Drivers (INFORMATIONAL — never a charge; D-Q6) -->
     <UiCard v-if="drill.overageDrivers" data-testid="finance-overage-drivers">
       <div class="text-sm font-semibold text-carbon-1 mb-1">Overage drivers</div>
       <div class="text-[11px] text-carbon-3 mb-3" data-testid="finance-overage-note">
@@ -343,12 +347,21 @@ function othersTitle(b: DominantLane): string {
         never a charge.
       </div>
       <DriversTable
-        :rows="drill.overageDrivers.rows"
+        :rows="overageRows"
         :headline-usd="drill.overageDrivers.overageNetUsd"
         axis="teammate"
         :axis-options="OVERAGE_AXIS"
         denominator-label="paid overage (informational)"
         :drillable="teammateDrillable"
+        :people="overageMeta"
+        :people-search="pagedPeople?.overage.search.value ?? ''"
+        :loading-more="pagedPeople?.overage.loadingMore.value ?? false"
+        :people-error="!!pagedPeople?.overage.error.value"
+        :people-stale="pagedPeople?.overage.searchPending.value ?? false"
+        :people-reloaded="pagedPeople?.overage.reloaded.value ?? false"
+        @update:people-search="pagedPeople?.overage.setSearch($event)"
+        @more="pagedPeople?.overage.loadMore()"
+        @retry="pagedPeople?.overage.retry()"
       />
     </UiCard>
   </div>

@@ -1,14 +1,7 @@
-/*
- * useDebouncedSearch (FE-7) — debounce coalescing + the sequence-token stale
- * guard. The guard is the important part: an out-of-order response for an
- * EARLIER term must never overwrite the results of the current one, and
- * cancel() must drop an in-flight response (input cleared mid-flight).
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { effectScope } from 'vue'
 import { useDebouncedSearch } from '../../../app/composables/useDebouncedSearch'
 
-// A search stub whose promises resolve only when the test says so.
 function deferredSearch() {
   const pending = new Map<string, { resolve: (v: string[]) => void; reject: (e: unknown) => void }>()
   const calls: string[] = []
@@ -61,12 +54,11 @@ describe('useDebouncedSearch', () => {
     })
 
     s.run('old')
-    vi.advanceTimersByTime(250) // 'old' request in flight
+    vi.advanceTimersByTime(250)
     s.run('new')
-    vi.advanceTimersByTime(250) // 'new' request in flight
+    vi.advanceTimersByTime(250)
     expect(calls).toEqual(['old', 'new'])
 
-    // Out-of-order: the NEWER response lands first, then the stale one.
     pending.get('new')!.resolve(['new-results'])
     await vi.runAllTimersAsync()
     pending.get('old')!.resolve(['old-results'])
@@ -93,7 +85,7 @@ describe('useDebouncedSearch', () => {
 
     pending.get('first')!.reject(new Error('stale failure'))
     await vi.runAllTimersAsync()
-    expect(errors).toEqual([]) // superseded — not surfaced
+    expect(errors).toEqual([])
 
     pending.get('second')!.reject(new Error('current failure'))
     await vi.runAllTimersAsync()
@@ -110,13 +102,11 @@ describe('useDebouncedSearch', () => {
       onError: () => {},
     })
 
-    // Queued-but-not-fired debounce is dropped.
     s.run('queued')
     s.cancel()
     vi.advanceTimersByTime(250)
     expect(calls).toEqual([])
 
-    // In-flight response is dropped after cancel (input cleared mid-flight).
     s.run('flying')
     vi.advanceTimersByTime(250)
     s.cancel()

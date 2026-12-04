@@ -1,16 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * InfoDot — the (i) carrier of the dashboard-prose ruling (developer pages
- * build D12; owner 2026-08-04, prototype `info()` :210-212): explanatory
- * prose opens on demand, the card body carries data.
- *
- * MUTATIONS these pin:
- *  - drop the focus/hover open → the open tests go red;
- *  - drop the Escape handler → the escape test goes red;
- *  - render the prose inline instead of behind the popover → the
- *    closed-by-default test goes red;
- *  - make `label` optional/unbound → the aria-label test goes red.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import InfoDot from '../../../app/components/ui/InfoDot.vue'
@@ -38,7 +26,6 @@ describe('InfoDot — closed by default, prose behind the popover', () => {
   it('the prose is NOT visible until the dot is engaged', () => {
     const w = mountDot()
     const pop = w.find('[data-testid="info-dot-popover"]')
-    // v-show: in the DOM (real text in the a11y tree once open) but hidden.
     expect(pop.isVisible()).toBe(false)
   })
 })
@@ -64,7 +51,6 @@ describe('InfoDot — opens on hover and on focus (prototype :141-143)', () => {
   it('focus leaving the component closes it', async () => {
     const w = mountDot()
     await w.find('[data-testid="info-dot"]').trigger('focusin')
-    // relatedTarget outside the root (document.body) — focus genuinely left.
     await w.find('[data-testid="info-dot"]').trigger('focusout', { relatedTarget: document.body })
     expect(w.find('[data-testid="info-dot-popover"]').isVisible()).toBe(false)
   })

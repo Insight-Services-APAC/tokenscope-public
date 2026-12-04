@@ -1,15 +1,4 @@
 // @vitest-environment node
-/*
- * #417: a teammate's live devices follow their placement on every move path,
- * and a device provisioned or confirmed during a move lands on the new one.
- *
- * The joiner stamps new records' region / org unit from the device row, so a
- * device left on the old placement keeps billing the old Business Unit. Owner
- * ruling: a move within a region counts as well as a region move.
- *
- * The races are made deterministic with a held lock: one transaction holds
- * the teammate row while the other is started and seen waiting on it.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -30,7 +19,6 @@ let buFrom = ''
 let buTo = ''
 let buOther = ''
 let holding = ''
-// Real v4 UUIDs: the routes validate path ids with z.string().uuid() (CLAUDE.md rule 18).
 const ADMIN_ID = '9a1e0000-0000-4000-8000-0000000004a1'
 const PLATFORM_ID = '9a1e0000-0000-4000-8000-0000000004a2'
 
@@ -78,7 +66,6 @@ async function unit(rid: string, path: string) {
   return r!.id
 }
 
-/** A fresh teammate on buFrom with one live and one ended device. */
 async function subject() {
   const id = randomUUID()
   const oid = `oid-${id}`
@@ -99,10 +86,6 @@ const placement = async (iid: string) =>
     SELECT region_id::text AS region_id, org_unit_id::text AS org_unit_id
       FROM instance_attestation WHERE instance_id = ${iid}::uuid`)[0]!
 
-/**
- * Resolves once a backend running a statement that matches `pattern` is waiting
- * on a lock: the transaction under test is blocked where the test says it is.
- */
 async function untilWaiting(pattern: string) {
   for (let i = 0; i < 200; i++) {
     const [{ n }] = await t.client<{ n: number }[]>`
@@ -114,15 +97,12 @@ async function untilWaiting(pattern: string) {
   throw new Error(`no statement matching ${pattern} ever waited on a lock`)
 }
 
-/** A promise and the function that resolves it. */
 function signal() {
   let fire!: () => void
   const fired = new Promise<void>((r) => (fire = r))
   return { fire, fired }
 }
 
-// The statements the tests wait for: provisioning's and confirmation's locked
-// placement reads, and a move's lock on the teammate.
 const PROVISION_READ = '%FROM teammate WHERE id = % FOR NO KEY UPDATE%'
 const CONFIRM_READ = '%AND NOT provisional%FOR NO KEY UPDATE%'
 const MOVE_LOCK = '%SELECT 1 FROM teammate WHERE id = % FOR NO KEY UPDATE%'
@@ -199,7 +179,6 @@ describe('a provision during a move lands on the new placement, in either order'
     teammateId: s.id,
     principalOid: s.oid,
     email: `${s.id}@x.test`,
-    // The placement provision_emit read BEFORE its transaction (mcp.ts).
     regionId: regionA,
     orgUnitId: buFrom,
   })
@@ -235,8 +214,6 @@ describe('a provision during a move lands on the new placement, in either order'
       await release.fired
     })
     await provisioned.fired
-    // A move as the routes run one: lock, write, then followPlacement in the
-    // same transaction, which must see the device the provision committed.
     const move = t.db.transaction(async (tx) => {
       await tx.execute(dsql`SELECT 1 FROM teammate WHERE id = ${s.id}::uuid FOR NO KEY UPDATE`)
       await tx.execute(dsql`UPDATE teammate SET org_unit_id = ${buTo}::uuid WHERE id = ${s.id}::uuid`)
@@ -280,8 +257,6 @@ describe('identity confirmation takes the teammate before the device', () => {
       await sql`UPDATE teammate SET org_unit_id = ${buTo}::uuid WHERE id = ${real.id}::uuid`
       locked.fire()
       await release.fired
-      // The move's own device step: it must be able to take the device lock,
-      // which a device-first confirmation would hold (the deadlock).
       await sql`SELECT 1 FROM instance_attestation WHERE teammate_id = ${real.id}::uuid AND ts_actual_end IS NULL ORDER BY instance_id FOR UPDATE`
     })
     await locked.fired
@@ -291,7 +266,6 @@ describe('identity confirmation takes the teammate before the device', () => {
       instanceId: iid,
     })
     await untilWaiting(CONFIRM_READ)
-    // Confirmation is waiting on the teammate and does NOT hold the device row.
     const [{ free }] = await t.client<{ free: boolean }[]>`
       SELECT pg_try_advisory_xact_lock(0) AND EXISTS (
         SELECT 1 FROM instance_attestation WHERE instance_id = ${iid}::uuid FOR UPDATE SKIP LOCKED
@@ -309,8 +283,6 @@ describe('the bill worker re-checks rehome-safety under the teammate lock', () =
     const { makePlacementStore } = await import('../../../server/reconciliation/placement-store')
     const store = makePlacementStore(t.db as never)
     const placeholder = await store.createBillTeammate({ email: `bill-${randomUUID()}@x.test`, displayName: null, orgUnitId: holding })
-    // The worker read rehome_safe = true here; then the person signs in and a
-    // device is provisioned before the worker writes.
     await t.client`INSERT INTO instance_attestation
         (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
       VALUES (gen_random_uuid(), 'p', ${placeholder}::uuid, 'claude-code', ${regionA}::uuid, ${buFrom}::uuid, 'h', 'P')`
@@ -323,7 +295,6 @@ describe('the bill worker re-checks rehome-safety under the teammate lock', () =
     const { makePlacementStore } = await import('../../../server/reconciliation/placement-store')
     const store = makePlacementStore(t.db as never)
     const placeholder = await store.createBillTeammate({ email: `bill-${randomUUID()}@x.test`, displayName: null, orgUnitId: holding })
-    // The worker read on_unplaced = true; then an admin placed them on a real unit.
     await t.client`UPDATE teammate SET org_unit_id = ${buFrom}::uuid WHERE id = ${placeholder}::uuid`
     expect(await store.homeTeammate(placeholder, buTo)).toBe(false)
     const [row] = await t.client<{ org_unit_id: string }[]>`SELECT org_unit_id::text AS org_unit_id FROM teammate WHERE id = ${placeholder}::uuid`

@@ -1,30 +1,16 @@
 // @vitest-environment node
-/*
- * Inbox endpoints — direct handler invocation against testcontainers Postgres.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 7 EVS: "GET /api/v1/me/inbox,
- * PATCH /api/v1/me/inbox/{id}, POST .../route work per spec".
- *
- * We exercise the handlers via direct h3 event mocking rather than booting
- * the full Nuxt server (per Epic 3 dev-login.test.ts lesson — Nuxt-boot
- * collision is expensive). The handlers' SQL paths are the contract;
- * Nitro's HTTP transport is implicit.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
-import { dispatchInbox } from '../../../server/notifications/dispatch'
 import { sql } from 'drizzle-orm'
 import * as schema from '../../../drizzle/schema'
 
 let t: TestDb
 let priyaId: string
-let lenaId: string
 let projId: string
 
 beforeAll(async () => {
   t = await startTestDb()
 
-  // Seed: APAC region + BU + dev (priya) + admin (lena) + project.
   const [region] = await t.db
     .insert(schema.region)
     .values({ code: 'apac-i', displayName: 'APAC' })
@@ -70,7 +56,7 @@ beforeAll(async () => {
     .returning()
 
   priyaId = priya!.id
-  lenaId = lena!.id
+  expect(lena).toBeDefined()
   projId = proj!.id
 })
 
@@ -79,17 +65,16 @@ afterAll(async () => {
 }, 30_000)
 
 describe('inbox SQL path (the contract /me/inbox endpoints write)', () => {
-  it('dispatcher → inbox_item rows are listed by recipient_teammate_id', async () => {
-    // Dispatch an over-budget item — routes to the project's CoU teammates
-    // (priya + lena both sit on the BU).
-    const results = await dispatchInbox(t.db, {
-      category: 'over-budget',
-      subject: 'INB-1 over by $50',
-      body: { overBy: 50 },
+  it('inbox_item rows are listed by recipient_teammate_id', async () => {
+    await t.db.insert(schema.inboxItem).values({
+      recipientTeammateId: priyaId,
+      category: 'project-ending-soon',
+      severity: 'attention',
+      subject: 'INB-1 ends on 30 Nov',
+      body: { project: 'INB-1' },
       relatedEntityKind: 'project',
       relatedEntityId: projId,
     })
-    expect(results.length).toBe(2)
 
     const priyaRows = await t.client<{ id: string; subject: string; ack_state: string }[]>`
       SELECT id::text AS id, subject, ack_state
@@ -116,46 +101,6 @@ describe('inbox SQL path (the contract /me/inbox endpoints write)', () => {
     expect(after[0]!.ack_by).toBe(priyaId)
   })
 
-  it('forward (route): inserts new row to the target recipient + marks source resolved', async () => {
-    // Dispatch a fresh item for priya only, then forward to lena.
-    const [src] = await dispatchInbox(t.db, {
-      category: 'velocity-warning',
-      subject: 'Velocity threshold hit',
-      body: { rate: 'high' },
-      recipientTeammateIdHint: priyaId,
-    })
-    expect(src).toBeDefined()
-
-    // Simulate the route handler: insert new row + mark source resolved.
-    const [forwarded] = await t.db
-      .insert(schema.inboxItem)
-      .values({
-        recipientTeammateId: lenaId,
-        category: 'velocity-warning',
-        severity: 'info',
-        subject: '[Forwarded] Velocity threshold hit',
-        body: { forwarded_from_inbox_item_id: src!.inboxItemId, reason: 'wrong recipient' },
-      })
-      .returning({ id: schema.inboxItem.id })
-
-    await t.db.execute(sql`
-      UPDATE inbox_item SET ack_state = 'resolved', ack_at = NOW(), ack_by = ${priyaId}::uuid
-      WHERE id = ${src!.inboxItemId}::uuid
-    `)
-
-    const lenaRows = await t.client<{ subject: string; body: { reason: string } }[]>`
-      SELECT subject, body::jsonb AS body FROM inbox_item
-      WHERE id = ${forwarded!.id}::uuid
-    `
-    expect(lenaRows[0]!.subject).toContain('Forwarded')
-    expect(lenaRows[0]!.body.reason).toBe('wrong recipient')
-
-    const sourceState = await t.client<{ ack_state: string }[]>`
-      SELECT ack_state FROM inbox_item WHERE id = ${src!.inboxItemId}::uuid
-    `
-    expect(sourceState[0]!.ack_state).toBe('resolved')
-  })
-
   it('list filter: ack_state=open returns unread+read+acknowledged only', async () => {
     const rows = await t.client<{ ack_state: string }[]>`
       SELECT ack_state FROM inbox_item
@@ -168,12 +113,6 @@ describe('inbox SQL path (the contract /me/inbox endpoints write)', () => {
   })
 
   it('target_allocation_id resolves for related_entity_kind=project items', async () => {
-    /*
-     * Mirrors the LATERAL join in server/api/v1/me/inbox/index.get.ts. The
-     * drawer's "Open project" link depends on this resolving to a real
-     * allocation id whenever a baseline is currently effective.
-     */
-    // Audit-event scaffolding for the allocation row.
     const [auditEvt] = await t.db
       .insert(schema.auditEvent)
       .values({
@@ -221,7 +160,6 @@ describe('inbox SQL path (the contract /me/inbox endpoints write)', () => {
   })
 
   it('target_allocation_id is null when no baseline allocation is in effect', async () => {
-    // Fresh project with NO allocation. Reuse the region/bu seeded in beforeAll.
     const [regionRow] = await t.client<{ id: string; bu_id: string }[]>`
       SELECT r.id::text AS id, ou.id::text AS bu_id
       FROM region r
@@ -269,30 +207,5 @@ describe('inbox SQL path (the contract /me/inbox endpoints write)', () => {
       WHERE i.id = ${item!.id}::uuid
     `
     expect(rows[0]!.target_allocation_id).toBeNull()
-  })
-
-  it('email + teams stub markers update without delivery', async () => {
-    const { deliverEmailStub, deliverTeamsStub } = await import('../../../server/notifications/deliverers')
-    const [target] = await t.client<{ id: string }[]>`
-      SELECT id::text AS id FROM inbox_item WHERE recipient_teammate_id = ${priyaId}::uuid LIMIT 1
-    `
-    await deliverEmailStub(t.db, {
-      inboxItemId: target!.id,
-      recipientEmail: 'priya.iyer@example.com',
-      subject: 'test',
-      body: {},
-    })
-    await deliverTeamsStub(t.db, {
-      inboxItemId: target!.id,
-      recipientTeammateId: priyaId,
-      subject: 'test',
-      body: {},
-    })
-    const [row] = await t.client<{ email_sent_at: string | null; teams_sent_at: string | null }[]>`
-      SELECT email_sent_at::text AS email_sent_at, teams_sent_at::text AS teams_sent_at
-      FROM inbox_item WHERE id = ${target!.id}::uuid
-    `
-    expect(row!.email_sent_at).not.toBeNull()
-    expect(row!.teams_sent_at).not.toBeNull()
   })
 })

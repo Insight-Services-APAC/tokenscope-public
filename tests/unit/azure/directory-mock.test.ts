@@ -1,19 +1,8 @@
-/*
- * Mock-directory contract tests for the #121 fixtures.
- *
- * The Rio Tanaka pair models one human with a standard `@example.com` account
- * (dir-oid-0007) and a separate privileged/CLD account (dir-oid-0007-cld) on
- * the tenant `*.onmicrosoft.com` domain — the shape the directory-exclusion
- * policy targets. These tests pin the mail/upn provenance so the exclusion
- * matcher has the fields it needs, and confirm each account resolves distinctly
- * by oid (getDirectoryUserByOid does NOT exclude — the policy is applied by the
- * search/guard/worker callers, not the pure Graph client).
- */
 import { describe, it, expect, beforeAll } from 'vitest'
 import { getDirectoryUserByMailOrUpn, getDirectoryUserByOid } from '../../../server/azure/directory'
 
 beforeAll(() => {
-  delete process.env.NUXT_GRAPH_DIRECTORY_MODE // mock directory
+  delete process.env.NUXT_GRAPH_DIRECTORY_MODE
 })
 
 describe('mock directory — #121 fixtures', () => {
@@ -26,7 +15,6 @@ describe('mock directory — #121 fixtures', () => {
     const cld = await getDirectoryUserByOid('dir-oid-0007-cld')
     expect(cld?.upn).toBe('rtanaka-cld@contoso.onmicrosoft.com')
     expect(cld?.mail).toBeNull()
-    // getDirectoryUserByOid resolves it (the policy excludes at the caller, not here).
     expect(cld?.oid).toBe('dir-oid-0007-cld')
   })
 

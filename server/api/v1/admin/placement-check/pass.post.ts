@@ -1,11 +1,4 @@
-/*
- * POST /api/v1/admin/placement-check/pass — run one placement-check pass through the
- * worker dispatch path (single-flight, worker_run ledger), on the worker lane like
- * every other admin-triggered worker. Body `{ retryFailed: true }` re-gathers only
- * the current cycle's failed lookups. Platform-admin only; the trigger is audited
- * before the dispatch.
- */
-import { createError, defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { createError, getHeader } from 'h3'
 import { z } from 'zod'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
@@ -18,6 +11,8 @@ import { getWorker } from '../../../../workers/registry'
 import type { PlacementCheckResult } from '../../../../workers/placement-check'
 import { currentPlacementCycle } from '../../../../reconciliation/placement-check-store'
 import type { PlacementPassResponse } from '../../../../../shared/placement/placement-check'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
 const WORKER = 'placement-check'
 
@@ -31,14 +26,14 @@ function conflict(type: string, title: string, detail: string): never {
   })
 }
 
-export default defineEventHandler(async (event): Promise<PlacementPassResponse> => {
+export default defineDecisionWritingHandler(async (event): Promise<PlacementPassResponse> => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = (await readValidated(event, Body)) ?? {}
   const retryFailed = body.retryFailed === true
   const entry = getWorker(WORKER)
   if (!entry) throw createError({ statusCode: 500, statusMessage: `Worker '${WORKER}' is not registered` })
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   const cycle = await withRequestRls(event, async (tx) => {

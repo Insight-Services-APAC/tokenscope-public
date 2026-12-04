@@ -1,37 +1,9 @@
 // @vitest-environment happy-dom
-/*
- * /projects/[code] member depth (app/pages/projects/[code].vue) — the client
- * halves of T21/T22/T23 (developer-pages W3 D27):
- *
- *  T21 — four hero tiles render with their OWN deltas/sparks; the pace pill
- *        and on-pace line re-derive from the payload's window operands; a
- *        custom range withholds deltas with the NAMED reason and never fakes
- *        a "range pace".
- *  T22 — Top models is ModelSplitPanel (remainders priced in the footer,
- *        never ranked); the three donuts and the cache card are GONE; the
- *        activity strip's segments sum to the window total; the burn card
- *        carries its own trailing 30/90 window (D28 restored it; the assertion
- *        that it did NOT is inverted, not deleted).
- *  T23 — team share bars sum to 100±rounding; Export CSV is present for a
- *        member; a viewer who may manage the project (its PM, or an admin)
- *        sees the Manage button instead of Request more budget, and NOTHING
- *        else differs from the member render (project-transparency).
- *  #477 — the header actions: which button per role, the waiting count, the
- *        member's waiting label, the `#manage` deep link and the drawers.
- *
- * Mounting idiom: my-projects-list.test.ts (stub Nuxt auto-import globals,
- * pass-through UI kit, <Suspense>). Presentational leaves (ScopeKpiTile,
- * ModelSplitPanel, CcHeaderNotes, InfoDot, ExportCsvButton) mount REAL so the
- * page contract is pinned against the shared components, not against stubs
- * of them; only the chart primitives are stubbed.
- */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
-import { defineComponent, ref, type Ref } from 'vue'
+import { defineComponent, ref, toValue, type MaybeRefOrGetter, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
-// The 30/90 control mounts REAL (D28): the point of the restoration is that this
-// page and /usage carry the SAME control, so stubbing it would prove nothing.
 import UsageWindowToggle from '../../../app/components/usage/WindowToggle.vue'
 
 type Payload = Record<string, unknown>
@@ -61,10 +33,6 @@ const payload = (over: Payload = {}): Payload => ({
     { day: '2026-08-01', model: 'claude-fable-5', cost_usd: '40.00' },
     { day: '2026-08-02', model: 'claude-fable-5', cost_usd: '40.00' },
   ],
-  /*
-   * The burn card's OWN trailing window (D28) — note it reaches back into JULY,
-   * which is the whole point of restoring it: the page window is August.
-   */
   burn: {
     window_days: 30,
     from: '2026-07-12',
@@ -108,11 +76,13 @@ const payload = (over: Payload = {}): Payload => ({
   lane_coverage: {
     otel_usd: '300.00',
     reconciled_usd: '100.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
   team: {
+    assigned: [], assigned_usd: '0.00', assigned_people: 0,
     members: [
       {
         teammate_id: 't1',
@@ -145,7 +115,6 @@ const payload = (over: Payload = {}): Payload => ({
   ...over,
 })
 
-/** A custom-range variant: deltas withheld with the NAMED reason (r1-L1). */
 const customRange = (): Payload =>
   payload({
     window: {
@@ -171,6 +140,7 @@ const customRange = (): Payload =>
   })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -178,8 +148,10 @@ const STUBS = {
   UiEmptyState: true,
   UiButton: { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
   NuxtLink: { props: ['to'], template: '<a><slot /></a>' },
-  DateRangeControl: { template: '<div data-testid="date-range-control" />' },
-  // Their own behaviour is not this page's contract; their presence is.
+  DateRangeControl: {
+    props: ['bounds'],
+    template: '<div data-testid="date-range-control" :data-bounds="bounds ? bounds.from + \'..\' + bounds.to : \'\'" />',
+  },
   ManagePanel: {
     props: ['requestsState', 'tab'],
     template: '<div data-testid="project-manage" :data-requests-state="requestsState" :data-tab="tab" />',
@@ -188,7 +160,6 @@ const STUBS = {
     props: ['requestsState'],
     template: '<div data-testid="budget-request-card" :data-requests-state="requestsState" />',
   },
-  // Chart primitives only — the shared panels mount REAL.
   ChartRankedBar: {
     props: ['rows'],
     template: '<div data-testid="ranked-bars">{{ rows.map((r) => r.label).join(",") }}</div>',
@@ -200,45 +171,46 @@ const STUBS = {
   },
 }
 
-/** The pinned server instant: window day 10 of the fixture's August. */
 const TODAY = '2026-08-10T12:00:00Z'
 
 const fmtUsd = (v: string | number) => `$${Number(v).toFixed(2)}`
 const fmtPct = (v: number) => `${Math.round(v * 100)}%`
 const fmtTokens = (v: number) => String(v)
 const fmtTimeAgo = () => 'just now'
+const fmtUtcDay = (day: string | null | undefined) => day ?? ''
 
 const routerReplace = vi.fn()
-/** The project payload the last mount serves, so a test can play a refresh. */
 let projectPayload: Ref<Payload> | null = null
+let reportMonth: Ref<string | null> | null = null
+let reportPatch: ReturnType<typeof vi.fn> | null = null
 
-/** Per-URL fetch results; the project payload answers every URL not listed. */
-type FetchOverrides = Record<string, { data: unknown; error: unknown }>
+type FetchOverrides = Record<string, { data: unknown; error: unknown; refresh?: () => unknown }>
 
 async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '') {
   projectPayload = null
-  // Re-stubbed per mount, not once in beforeEach: one test below calls
-  // `vi.unstubAllGlobals()` between its two mounts.
+  reportPatch = null
+  reportMonth = null
   stubServerClock(TODAY)
   vi.stubGlobal('fmtUsd', fmtUsd)
   vi.stubGlobal('fmtPct', fmtPct)
   vi.stubGlobal('fmtTokens', fmtTokens)
   vi.stubGlobal('fmtTimeAgo', fmtTimeAgo)
+  vi.stubGlobal('fmtUtcDay', fmtUtcDay)
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {}, hash }))
   vi.stubGlobal('useRouter', () => ({ replace: routerReplace }))
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: 't1' }), ensure: async () => {} }))
   vi.stubGlobal('useReportState', () => ({
-    month: ref<string | null>(null),
+    month: (reportMonth ??= ref<string | null>(null)),
     from: ref<string | null>(null),
     to: ref<string | null>(null),
-    patch: vi.fn(),
+    patch: (reportPatch ??= vi.fn()),
   }))
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
-  vi.stubGlobal('useFetch', (url: string | (() => string)) => {
-    const u = typeof url === 'function' ? url() : url
+  vi.stubGlobal('useFetch', (url: MaybeRefOrGetter<string>) => {
+    const u = toValue(url)
     const hit = Object.entries(overrides).find(([suffix]) => u.endsWith(suffix))?.[1]
     return hit
-      ? { data: ref(hit.data), pending: ref(false), error: ref(hit.error), refresh: vi.fn() }
+      ? { data: ref(hit.data), pending: ref(false), error: ref(hit.error), refresh: hit.refresh ?? vi.fn() }
       : { data: (projectPayload ??= ref(data)), pending: ref(false), error: ref(null) }
   })
   const Parent = defineComponent({
@@ -257,32 +229,15 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
 }
 
 beforeEach(() => {
-  /*
-   * MIGRATED BY F1 (clock-rot-audit.md §F-a, the HIGHEST-VALUE landmine).
-   *
-   * This file is the ONLY test of the partial-day render path — i.e. it is what
-   * certifies D4, "a still-filling day is drawn as partial" — and it certified
-   * it against the very clock D4 forbids: `data-partial-day` came from
-   * `projects/[code].vue`'s browser `new Date()`. Deleting it would have shipped
-   * D4 with zero coverage, so it is migrated, not removed.
-   *
-   * Same fixture day: the server's today is window day 10.
-   *   today          2026-08-10   the partial day
-   *   settledThrough 2026-08-09   the axis edge — 9 elapsed days, not 10
-   */
   stubServerClock(TODAY)
 })
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-// ── T21: hero tiles + window re-derivation ───────────────────────────────────
-
 describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
   it('renders the four tiles, each with its OWN delta — except Burn/day (F2/D11)', async () => {
     const w = await mountPage(payload())
-    // Burn/day is EXCLUDED: it is spend ÷ elapsed days, so its month-on-month is
-    // spendPct to four decimals. It withholds and names the reason instead.
     for (const tid of ['tile-spend-vs-budget', 'tile-active-members', 'tile-untagged-pressure']) {
       const tile = w.find(`[data-testid="${tid}"]`)
       expect(tile.exists()).toBe(true)
@@ -292,28 +247,23 @@ describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
     const burn = w.find('[data-testid="tile-burn-per-day"]')
     expect(burn.exists()).toBe(true)
     expect(burn.find('[data-testid="kpi-delta"]').exists()).toBe(false)
-    // Money deltas keep the percentage; the count delta is absolute.
     expect(w.find('[data-testid="tile-spend-vs-budget"]').text()).toContain('18%')
     expect(w.find('[data-testid="tile-active-members"] [data-testid="kpi-delta"]').text()).toContain('1')
-    // Burn/day = 400 / 10 elapsed days.
     expect(w.find('[data-testid="tile-burn-per-day"]').text()).toContain('$40.00')
     expect(w.find('[data-testid="tile-active-members"]').text()).toContain('of 5 members emitted')
     expect(w.find('[data-testid="tile-untagged-pressure"]').text()).toContain('$42.00')
     expect(w.find('[data-testid="tile-untagged-pressure"]').text()).toContain('3 sessions')
   })
 
-  it('the pace pill and on-pace line re-derive from the window operands (fix 1)', async () => {
-    // 400 of 1000 on day 10 of 31 → projected $1,240 → the FORECAST word.
+  it('the pace pill re-derives from the window operands and the tile draws no month-end forecast line', async () => {
     const w = await mountPage(payload())
     expect(w.find('[data-testid="proj-pace-pill"]').text()).toBe('On pace to exceed')
-    expect(w.find('[data-testid="tile-spend-vs-budget"]').text()).toContain(
-      'on pace for ~$1240.00 by Aug 31',
-    )
+    expect(w.find('[data-testid="tile-spend-vs-budget"]').text()).not.toContain('on pace for')
     expect(w.find('[data-testid="project-hero-total"]').text()).toBe('$400.00')
     expect(w.find('[data-testid="project-hero-band"]').text()).toContain('day 10 of 31')
   })
 
-  it('a COMPLETE month keeps the fact states but draws no projection line', async () => {
+  it('a COMPLETE month keeps the fact states', async () => {
     const w = await mountPage(
       payload({
         window: {
@@ -326,7 +276,6 @@ describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
         },
       }),
     )
-    // 400 of 1000 over the WHOLE month → the fact ("Healthy"), no forecast.
     expect(w.find('[data-testid="proj-pace-pill"]').text()).toBe('Healthy')
     expect(w.find('[data-testid="tile-spend-vs-budget"]').text()).not.toContain('on pace for')
     expect(w.find('[data-testid="project-hero-band"]').text()).toContain('July 2026')
@@ -334,9 +283,6 @@ describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
 
   it('a custom range withholds deltas with the NAMED reason and never fakes a range pace', async () => {
     const w = await mountPage(customRange())
-    // Burn/day's reason is its OWN (F2/D11) and does not move with the window:
-    // the day counts cancel whatever the window is. The other three take the
-    // payload's named reason.
     const reasons = w.findAll('[data-testid="kpi-delta-empty"]').map((n) => n.text())
     expect(reasons).toHaveLength(4)
     expect(w.find('[data-testid="tile-burn-per-day"] [data-testid="kpi-delta-empty"]').text()).toBe(
@@ -386,13 +332,14 @@ describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
     }
   })
 
-  it('the lead tile keeps the reconciled/provisional honesty notes (moved, not deleted)', async () => {
+  it('the lead tile keeps the reconciled note and says what was assigned (moved, not deleted)', async () => {
     const w = await mountPage(
       payload({
         lane_coverage: {
           otel_usd: '287.50',
           reconciled_usd: '100.00',
-          provisional_withheld_usd: '12.50',
+          assigned_usd: '12.50',
+          assigned_people: 236,
           member_ingest_only_usd: '0.00',
           member_ingest_only_tools: [],
         },
@@ -400,18 +347,17 @@ describe('/projects/[code] — hero tiles (T21, fix 2)', () => {
     )
     const lead = w.find('[data-testid="tile-spend-vs-budget"]')
     expect(lead.find('[data-testid="proj-reconciled-share"]').text()).toContain('$100.00')
-    expect(lead.find('[data-testid="proj-provisional-withheld"]').text()).toContain('$12.50')
+    const assigned = lead.find('[data-testid="proj-assigned-share"]').text().replace(/\s+/g, ' ')
+    expect(assigned).toContain('incl. $12.50 assigned usage from 236 people')
+    expect(lead.find('[data-testid="proj-provisional-withheld"]').exists()).toBe(false)
   })
 })
-
-// ── T22: models + retired donuts + activity strip + no per-card window ───────
 
 describe('/projects/[code] — Top models & retired surfaces (T22, fix 3/D41)', () => {
   it('ModelSplitPanel ranks ONLY named models; the remainder is priced in the footer', async () => {
     const w = await mountPage(payload())
     expect(w.find('[data-testid="model-split"]').exists()).toBe(true)
     const bars = w.find('[data-testid="ranked-bars"]').text()
-    // Named models rank under their DISPLAY label (modelDisplay), remainders never.
     expect(bars).toContain('Fable 5')
     expect(bars).not.toContain('Awaiting')
     expect(w.find('[data-testid="model-split-footer-awaiting"]').text()).toContain('$100.00')
@@ -431,45 +377,21 @@ describe('/projects/[code] — Top models & retired surfaces (T22, fix 3/D41)', 
     expect(strip.exists()).toBe(true)
     expect(strip.find('[data-testid="activity-seg-feature-dev"]').text()).toContain('$250.00')
     expect(strip.find('[data-testid="activity-seg-untagged"]').text()).toContain('$150.00')
-    // 250 + 150 = the $400 headline — the strip foots to the window total.
     expect(250 + 150).toBe(400)
   })
 
-  /*
-   * SUPERSEDED BY D28 (owner ruling R5, recorded in 04-fix-sprint-design.md's
-   * "Departures from the approved prototypes" table). This test used to assert
-   * the OPPOSITE — "no per-card window toggle, follows the PAGE window" — which
-   * was #237's position. The owner restored the trailing window, so the
-   * assertion is inverted here rather than deleted: the axis half of it (D4,
-   * settled edge vs partial day) is unchanged and still the only coverage of it.
-   */
   it('the burn card carries its OWN trailing window, and the axis is still the settled edge (D28/D4)', async () => {
     const w = await mountPage(payload())
     expect(w.find('[data-testid="window-30"]').exists()).toBe(true)
     expect(w.find('[data-testid="window-90"]').exists()).toBe(true)
     const stack = w.find('[data-testid="stacked-bars-stub"]')
-    /*
-     * The axis is the burn block's own 30 days — NOT the page window's nine
-     * elapsed days. Folding it back onto the page window turns this red.
-     */
     expect(stack.attributes('data-window-days')).toBe('30')
-    /*
-     * D4, restated as figures. The axis runs to the SETTLED edge (08-09) and
-     * today (08-10) is carried separately as the partial day — beyond the edge,
-     * not as the last settled bar.
-     *
-     * The old expectation was `end-day = 2026-08-10`: the axis ended ON the
-     * still-filling day, which is what let a three-hour-old day be zero-filled
-     * and drawn as a collapse.
-     */
     expect(stack.attributes('data-end-day')).toBe('2026-08-09')
     expect(stack.attributes('data-end-day')).not.toBe(stack.attributes('data-partial-day'))
     expect(stack.attributes('data-partial-day')).toBe('2026-08-10')
   })
 
   it('the partial day is TODAY, and the axis edge is the day before it', async () => {
-    // Stated independently of the fixture's `days_elapsed`, because that field
-    // is what the old code derived the edge from — and it names today.
     const w = await mountPage(payload())
     const stack = w.find('[data-testid="stacked-bars-stub"]')
     const end = stack.attributes('data-end-day')!
@@ -485,8 +407,6 @@ describe('/projects/[code] — Top models & retired surfaces (T22, fix 3/D41)', 
     expect(w.find('[data-testid="proj-freshness"]').exists()).toBe(false)
   })
 })
-
-// ── T23: team table + project transparency ───────────────────────────────────
 
 const MANAGER = {
   viewer: { role: 'manager' as const, access: 'member' as const, budget_allocation_id: 'a1', can_manage: true },
@@ -524,11 +444,68 @@ describe('/projects/[code] — team table + transparency (T23)', () => {
     const w = await mountPage(
       payload({
         viewer: { role: 'member', access: 'cou-owner', budget_allocation_id: null, can_manage: false },
-        team: { members: [], member_count: 2, concentration_top2_share: null },
+        team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2, concentration_top2_share: null },
       }),
     )
     expect(w.find('[data-testid="team-owner-aggregate-note"]').exists()).toBe(true)
     expect(w.find('[data-testid="export-csv-button"]').exists()).toBe(false)
+  })
+
+  describe('assigned lines beside the subtotal', () => {
+    const line = (id: string, covered: number, cost: string | null) => ({
+      assignment_id: id,
+      units: covered >= 5 ? ['Finance'] : [],
+      named_count: covered >= 5 ? 0 : covered,
+      covered_count: covered,
+      from_day: '2026-10-01',
+      to_day: null,
+      people: covered,
+      cost_usd: cost,
+    })
+    const A = '9a1e0000-0000-4000-8000-0000000000a1'
+    const B = '9a1e0000-0000-4000-8000-0000000000a2'
+    const C = '9a1e0000-0000-4000-8000-0000000000a3'
+    const flat = (el: { text: () => string }) => el.text().replace(/\s+/g, ' ')
+
+    it('draws the hidden lines as one "Other assignments" amount when the server sends it', async () => {
+      const w = await mountPage(
+        payload({
+          team: {
+            ...payload().team,
+            assigned: [line(A, 7, '109.00'), line(B, 2, null), line(C, 3, null)],
+            assigned_other: { assignments: 2, cost_usd: '16.42' },
+            assigned_usd: '125.42',
+            assigned_people: 12,
+          },
+        }),
+      )
+      expect(w.findAll('[data-testid="team-assigned-line"]')).toHaveLength(3)
+      expect(w.findAll('[data-testid="team-assigned-withheld"]')).toHaveLength(2)
+      const other = flat(w.find('[data-testid="team-assigned-other"]'))
+      expect(other).toContain('Other assignments')
+      expect(other).toContain('The 2 above with no amount of their own, together')
+      expect(other).toContain('$16.42')
+      expect(flat(w.find('[data-testid="team-assigned-subtotal"]'))).toContain('$125.42')
+    })
+
+    it('draws no line amount and no "Other assignments" when the server sends neither', async () => {
+      const w = await mountPage(
+        payload({
+          team: {
+            ...payload().team,
+            assigned: [line(A, 7, null), line(B, 2, null)],
+            assigned_other: null,
+            assigned_usd: '119.42',
+            assigned_people: 9,
+          },
+        }),
+      )
+      expect(w.findAll('[data-testid="team-assigned-withheld"]')).toHaveLength(2)
+      expect(w.find('[data-testid="team-assigned-other"]').exists()).toBe(false)
+      const table = flat(w.find('[data-testid="team-assigned-subtotal"]'))
+      expect(table).toContain('$119.42')
+      expect(w.findAll('[data-testid="team-assigned-line"]').map((l) => flat(l)).join(' ')).not.toContain('$')
+    })
   })
 
   it('a member gets Request more budget; a cou-owner observer does not', async () => {
@@ -581,8 +558,6 @@ describe('/projects/[code] — team table + transparency (T23)', () => {
   })
 })
 
-// ── #477: the header actions and their drawers ───────────────────────────────
-
 const request = (id: string, status: string) => ({
   id: `9a1e0000-0000-4000-8000-00000000${id}`,
   project_id: 'p1',
@@ -598,7 +573,6 @@ const request = (id: string, status: string) => ({
   decision_note: null,
   created_at: '2026-08-09T10:00:00Z',
 })
-/** A drawer is open when it is mounted AND not hidden (bodies stay mounted after close). */
 function shown(w: VueWrapper, testid: string): boolean {
   const el = w.find(`[data-testid="${testid}"]`)
   return el.exists() && (el.element as HTMLElement).style.display !== 'none'
@@ -711,14 +685,251 @@ describe('/projects/[code] — header actions (#477)', () => {
 
   it('an ended project keeps both buttons', async () => {
     const ended = { project: { id: 'p1', code: 'ACME-1', display_name: 'Acme Platform', type: 'billable', wbs_code: null, end_date: '2026-08-05T00:00:00Z', ended: true } }
-    expect((await mountPage(payload({ ...ended, ...MANAGER }))).find('[data-testid="project-manage-open"]').exists()).toBe(true)
+    // why(invariant): an ended project also mounts the close-out, which reads its own endpoint; keep it loading so it does not read the page payload.
+    const closeOutLoading = { '/close-out': { data: null, error: null } }
+    expect((await mountPage(payload({ ...ended, ...MANAGER }), closeOutLoading)).find('[data-testid="project-manage-open"]').exists()).toBe(true)
     vi.unstubAllGlobals()
-    expect((await mountPage(payload(ended))).find('[data-testid="project-request-budget"]').exists()).toBe(true)
+    expect((await mountPage(payload(ended), closeOutLoading)).find('[data-testid="project-request-budget"]').exists()).toBe(true)
   })
 
   it('the bottom cards are gone: nothing renders the drawer bodies until a button is pressed', async () => {
     const w = await mountPage(payload(MANAGER), twoWaiting)
     expect(w.find('[data-testid="project-manage"]').exists()).toBe(false)
     expect(w.find('[data-testid="budget-request-card"]').exists()).toBe(false)
+  })
+})
+
+describe('/projects/[code] — the outlook is read in the browser only (issue 984)', () => {
+  it.each([false, true])('the server render (import.meta.client unset under vitest) starts no outlook read (ended: %s), so its HTML and payload both say loading', async (ended) => {
+    const outlookRefresh = vi.fn()
+    const base = payload()
+    const w = await mountPage(
+      { ...base, ...(ended ? { window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' } } : {}), project: { ...(base.project as Payload), ended, end_date: ended ? '2026-07-31' : null } },
+      { '/outlook': { data: null, error: null, refresh: outlookRefresh }, '/close-out': { data: null, error: null } },
+    )
+    expect(outlookRefresh).not.toHaveBeenCalled()
+    if (ended) {
+      w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-07-31', lastSpendDay: '2026-07-20' })
+      await flushPromises()
+      await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    }
+    expect(w.find('[data-testid="outlook-loading"]').exists()).toBe(true)
+    expect(outlookRefresh).not.toHaveBeenCalled()
+  })
+})
+
+describe('/projects/[code] — an ended project shows its close-out, not the current month (issue 986)', () => {
+  const endedPayload = () => {
+    const base = payload()
+    return { ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-07-31' } }
+  }
+  const closeOutLoading = { '/close-out': { data: null, error: null } }
+
+  it('hides the month view (untagged pressure, forecast, team change, the range control) until the reader asks', async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
+    expect(w.find('[data-testid="date-range-control"]').exists()).toBe(false)
+    expect(w.find('[data-testid="untagged-pressure"]').exists()).toBe(false)
+    expect(w.find('[data-testid="team-card"]').exists()).toBe(false)
+    const toggle = w.find('[data-testid="ended-month-toggle"]')
+    expect(toggle.text()).toBe('Show a month')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+  })
+
+  it("waits for the close-out's dates before picking, then opens on the end month when the project had no spend", async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(w.find('[data-testid="ended-month-toggle"]').text()).toBe('Hide the month view')
+    expect(reportPatch).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
+    expect(w.find('[data-testid="ended-month-loading"]').text()).toBe('Loading the month…')
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-07-31', lastSpendDay: null })
+    await flushPromises()
+    expect(reportPatch).toHaveBeenCalledWith({ month: '2026-07', from: null, to: null })
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(true)
+  })
+
+  it('a project that began after its recorded end has no days inside its dates: it says so and asks for no window', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-12-03', to: '2026-12-03', lastSpendDay: null })
+    await flushPromises()
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="ended-month-loading"]').text()).toContain('no days inside its dates')
+  })
+
+  it('when the close-out fails, the view says it needs its dates and shows no month', async () => {
+    const w = await mountPage(endedPayload(), { '/close-out': { data: null, error: new Error('boom') } })
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
+    expect(w.find('[data-testid="ended-month-loading"]').text()).toContain('did not load')
+  })
+
+  it('a month asked for that overlaps the dates is clipped to them, not replaced by the last month with spend', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })
+    await flushPromises()
+    reportMonth!.value = '2026-06'
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).toHaveBeenLastCalledWith({ month: null, from: '2026-06-22', to: '2026-06-30' })
+  })
+
+  it('an end moved back while the view is open pulls the window inside the new dates, and the close-out is read again', async () => {
+    const closeOutRefresh = vi.fn(async () => {})
+    const base = payload()
+    const w = await mountPage(
+      { ...base, window: { ...(base.window as Payload), from: '2026-09-01', to: '2026-09-30', month: '2026-09' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-09-30' } },
+      { '/close-out': { data: null, error: null, refresh: closeOutRefresh } },
+    )
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-09-30', lastSpendDay: '2026-09-20' })
+    await flushPromises()
+    reportMonth!.value = '2026-09'
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+    const p = projectPayload!.value as Payload
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), end_date: '2026-08-31' } }
+    await flushPromises()
+    expect(reportPatch).toHaveBeenLastCalledWith({ month: '2026-08', from: null, to: null })
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
+    const q = projectPayload!.value as Payload
+    projectPayload!.value = { ...q, window: { ...(q.window as Payload), from: '2026-08-01', to: '2026-08-31', month: '2026-08' } }
+    await flushPromises()
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(true)
+    w.findComponent({ name: 'ProjectOutlook' }).vm.$emit('changed')
+    await flushPromises()
+    expect(closeOutRefresh).toHaveBeenCalled()
+    expect(w.find('[data-testid="ended-month-loading"]').text()).toBe('Loading the month…')
+    reportPatch!.mockClear()
+    reportMonth!.value = '2026-09'
+    await flushPromises()
+    expect(reportPatch).not.toHaveBeenCalled()
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-08-31', lastSpendDay: '2026-06-15' })
+    await flushPromises()
+    expect(reportPatch).toHaveBeenLastCalledWith({ month: null, from: '2026-06-03', to: '2026-06-30' })
+  })
+
+  it('a project reopened forgets its close-out, so ending it again waits for fresh dates', async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-07-31', lastSpendDay: '2026-07-20' })
+    await flushPromises()
+    const p = projectPayload!.value as Payload
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: false, end_date: null } }
+    await flushPromises()
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: true, end_date: '2026-07-31' } }
+    await flushPromises()
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="ended-month-loading"]').exists()).toBe(true)
+  })
+
+  it('opens on the last month with spend inside the dates, not the end month a day of which falls inside them', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })
+    await flushPromises()
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).toHaveBeenCalledWith({ month: '2026-07', from: null, to: null })
+    expect(w.find('[data-testid="date-range-control"]').attributes('data-bounds')).toBe('2026-06-22..2026-08-01')
+  })
+
+  it('with no spend at all, opens on the days of the end month inside the dates', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: null })
+    await flushPromises()
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).toHaveBeenCalledWith({ month: null, from: '2026-08-01', to: '2026-08-01' })
+  })
+
+  it('shows no figure of the current month while the bounded read is still on its way, only a loading line', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-07-31' } }, closeOutLoading)
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
+    expect(w.find('[data-testid="tile-untagged-pressure"]').exists()).toBe(false)
+    expect(w.find('[data-testid="ended-month-loading"]').exists()).toBe(true)
+  })
+
+  it('opened before the close-out loads, it picks the last month with spend once the close-out names it', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })
+    await flushPromises()
+    expect(reportPatch).toHaveBeenLastCalledWith({ month: '2026-07', from: null, to: null })
+  })
+
+  it('a later navigation to a month after the end is pulled back inside the dates', async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-07-31', lastSpendDay: '2026-07-20' })
+    await flushPromises()
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    reportPatch!.mockClear()
+    reportMonth!.value = '2026-09'
+    await flushPromises()
+    expect(reportPatch).toHaveBeenCalledWith({ month: '2026-07', from: null, to: null })
+  })
+
+  it('keeps a month already asked for when it lies inside the dates', async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    reportMonth!.value = '2026-06'
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).not.toHaveBeenCalled()
+  })
+
+  it('the printed header carries the project\'s own dates while the close-out is the view, the month once it is opened', async () => {
+    const w = await mountPage(endedPayload(), closeOutLoading)
+    const closeOut = w.findComponent({ name: 'ProjectCloseOut' })
+    closeOut.vm.$emit('window', { from: '2026-06-03', to: '2026-07-31' })
+    await flushPromises()
+    expect(w.find('[data-testid="report-print-period"]').text()).toBe('3 Jun to 31 Jul 2026 (UTC)')
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="report-print-period"]').text()).not.toContain('3 Jun')
+  })
+
+  it('a running project has no toggle and shows the month view as before', async () => {
+    const w = await mountPage(payload())
+    expect(w.find('[data-testid="date-range-control"]').attributes('data-bounds')).toBe('')
+    expect(w.find('[data-testid="ended-month-toggle"]').exists()).toBe(false)
+    expect(w.find('[data-testid="project-month-view"]').exists()).toBe(true)
+    expect(w.find('[data-testid="team-card"]').exists()).toBe(true)
+  })
+})
+
+describe('/projects/[code] — "vs last month" says what it compares (issue 985)', () => {
+  it('the tiles and the team table name the settled days both sides cover', async () => {
+    const base = payload()
+    const hero = base.hero as { deltas: Record<string, unknown> }
+    const team = base.team as Record<string, unknown>
+    const w = await mountPage({
+      ...base,
+      hero: { ...hero, deltas: { ...hero.deltas, compare_days: 29 } },
+      team: { ...team, change: { label: 'vs last month', days: 29, empty_reason: null, mover_sentence: null, mover_teammate_id: null, members: {} } },
+    })
+    expect(w.find('[data-testid="tile-spend-vs-budget"] [data-testid="kpi-delta"]').text()).toContain('vs last month, first 29 settled days of each month')
+    expect(w.find('[data-testid="team-change-basis"]').text()).toContain('first 29 settled days of each month')
+  })
+
+  it('untagged pressure and active members name the same settled days as the spend tile when no pace window is sent', async () => {
+    const base = payload()
+    const hero = base.hero as { deltas: Record<string, unknown> }
+    const w = await mountPage({ ...base, hero: { ...hero, deltas: { ...hero.deltas, compare_days: 29, pace_days: null } } })
+    for (const tid of ['tile-untagged-pressure', 'tile-active-members']) {
+      expect(w.find(`[data-testid="${tid}"] [data-testid="kpi-delta"]`).text(), tid).toContain('vs last month, first 29 settled days of each month')
+    }
+  })
+
+  it('without a settled day, untagged pressure and active members name their own basis, the month to date against the first days of last month', async () => {
+    const base = payload()
+    const hero = base.hero as { deltas: Record<string, unknown> }
+    const w = await mountPage({ ...base, hero: { ...hero, deltas: { ...hero.deltas, compare_days: 9, pace_days: 10 } } })
+    for (const tid of ['tile-untagged-pressure', 'tile-active-members']) {
+      expect(w.find(`[data-testid="${tid}"] [data-testid="kpi-delta"]`).text(), tid).toContain('vs last month: month to date against its first 10 days')
+    }
   })
 })

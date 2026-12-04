@@ -1,23 +1,19 @@
-/*
- * DELETE /api/v1/admin/org-units/{id}/owners/{teammateId} — revoke a
- * cost-centre ownership (J4, mig 0048). Soft-revoke: the row keeps its
- * history (revoked_at/revoked_by); re-assignment later is a new row.
- * admin (region-scoped) / platform-admin.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole, requireRegionScope } from '../../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../../db/audit'
 import { requireUuidParam } from '../../../../../../utils/require-uuid-param'
+import { defineDecisionWritingHandler } from '../../../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../../../utils/client-address'
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'org unit id')
   const teammateId = requireUuidParam(event, 'teammateId', 'teammate id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

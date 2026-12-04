@@ -1,13 +1,3 @@
-/*
- * Project budgets list (#632): budget lines grouped by project.
- *
- * The server pages by whole projects and sends each project's lines together,
- * newest period first, with `is_current` and the project's `project_budget_now`
- * (the budget in force, from the project page's own reader). This module only
- * arranges them; it never sums a budget of its own. The breakdown line
- * ("$1,000 baseline + $500 top-up") is shown only when the current pool lines
- * add up to the server's figure, so the two can never disagree on screen.
- */
 import { budgetPeriodWords } from '#shared/budgets/period-words'
 
 export interface BudgetLine {
@@ -29,14 +19,10 @@ export interface BudgetGroup {
   key: string
   name: string
   code: string | null
-  /* The line the project's headline row opens and whose period it shows. */
   headline: BudgetLine
-  /* The budget in force now (server's figure); null for a non-project scope. */
   budgetNow: number | null
-  /* "$1,000 baseline + $500 top-up" parts, only when there is a top-up and the parts agree with budgetNow. */
   breakdown: { baselineUsd: number; topupUsd: number } | null
   inForce: boolean
-  /* Every other line, in the server's order. */
   others: BudgetLine[]
   othersLabel: string
 }
@@ -47,7 +33,6 @@ const KIND_WORDS: Record<string, string> = {
   burst: 'Burst',
 }
 
-/** The kind as a word a person reads; a per-developer cap says so. */
 export function kindWord(line: Pick<BudgetLine, 'allocation_kind' | 'is_pool'>): string {
   if (!line.is_pool) return 'Developer cap'
   return KIND_WORDS[line.allocation_kind] ?? line.allocation_kind.replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase())
@@ -70,7 +55,6 @@ function othersLabel(others: BudgetLine[], now: BudgetLine | null): string {
   return n === 1 ? '1 other budget line' : `${n} other budget lines`
 }
 
-/** Group the server's lines (already in order) into one entry per project. */
 export function groupBudgetLines(lines: readonly BudgetLine[]): { inForce: BudgetGroup[]; notInForce: BudgetGroup[] } {
   const byKey = new Map<string, BudgetLine[]>()
   for (const l of lines) {

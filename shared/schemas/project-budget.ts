@@ -1,16 +1,5 @@
-/*
- * Project end date and budget requests — the shapes the project page sends and
- * the routes validate (docs/design/project-requests/00-spec.md §4, §5).
- *
- * "Budget request" is the user-facing name of a quota_request row (A15).
- */
 import { z } from 'zod'
 
-/**
- * A project's end (D1, docs/design/project-lifecycle.md). An ISO timestamp sets
- * it (now = "end now", a future value = a planned end); null clears it. Shared by
- * the admin PATCH and the PM timeline PATCH so both accept exactly the same value.
- */
 export const ProjectEndDateSchema = z.string().datetime({ offset: true }).nullable()
 
 export const ProjectTimelineBody = z.object({
@@ -18,7 +7,6 @@ export const ProjectTimelineBody = z.object({
 })
 export type ProjectTimelineBody = z.infer<typeof ProjectTimelineBody>
 
-/** A positive USD amount, at most 2 decimals, within one top-up's ceiling ($1M). */
 export const BudgetRequestAmountSchema = z
   .string()
   .trim()
@@ -36,9 +24,9 @@ export const BudgetRequestCreateBody = z.object({
 export type BudgetRequestCreateBody = z.infer<typeof BudgetRequestCreateBody>
 
 export const BudgetRequestApproveBody = z.object({
-  /** Omitted = approve the amount asked for. */
   amount_usd: BudgetRequestAmountSchema.optional(),
   note: z.string().trim().max(1000).optional(),
+  acknowledged_warning: z.string().max(600).optional(),
 })
 export type BudgetRequestApproveBody = z.infer<typeof BudgetRequestApproveBody>
 
@@ -64,9 +52,7 @@ export interface BudgetRequestRow {
 }
 
 export interface BudgetRequestListResponse {
-  /** The caller's own requests on this project, newest first. */
   mine: BudgetRequestRow[]
-  /** Every pending request on the project — only for its managers and admins, else null. */
   pending: BudgetRequestRow[] | null
   can_decide: boolean
 }

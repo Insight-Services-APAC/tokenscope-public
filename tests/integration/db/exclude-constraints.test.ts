@@ -1,12 +1,3 @@
-/*
- * EXCLUDE-USING-gist constraint tests.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 2 testing: "EXCLUDE constraints
- * fire on overlap". We assert overlap on the constraint that bites
- * earliest in production — allocation (per-project budget overlaps).
- * The pattern transfers to rate_card / limit_policy / tier_assignment /
- * spill_record per data-model.md (all use the same EXCLUDE shape).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 
@@ -22,7 +13,6 @@ afterAll(async () => {
 
 describe('EXCLUDE USING gist on allocation', () => {
   it('rejects overlapping allocations for the same project + kind', async () => {
-    // Bootstrap minimal seed for the FKs.
     const [region] = await t.client<{ id: string }[]>`
       INSERT INTO region (code, display_name) VALUES ('test-region', 'Test') RETURNING id
     `
@@ -77,7 +67,6 @@ describe('EXCLUDE USING gist on allocation', () => {
       INSERT INTO allocation (scope_type, scope_id, budget_usd, effective, allocation_kind, audit_event_id)
       VALUES ('project', ${project!.id}, 1000.00, '[2026-05-01, 2026-06-01)'::tstzrange, 'baseline', ${event!.id})
     `
-    // Non-overlapping window AND a different kind both succeed.
     await t.client`
       INSERT INTO allocation (scope_type, scope_id, budget_usd, effective, allocation_kind, audit_event_id)
       VALUES ('project', ${project!.id}, 500.00, '[2026-06-01, 2026-07-01)'::tstzrange, 'baseline', ${event!.id})

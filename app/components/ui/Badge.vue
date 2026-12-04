@@ -1,12 +1,4 @@
 <script setup lang="ts">
-/*
- * UiBadge — small label/chip.
- *
- * Kinds map to the tokenised badge styles in styles.css. RAG kinds
- * (rag-green / rag-amber / rag-red) carry their own non-brand palette
- * to keep status reading unambiguous.
- */
-
 withDefaults(
   defineProps<{
     kind?:

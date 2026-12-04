@@ -1,11 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * OAuth consent page loopback delivery: the callback goes to a small popup
- * opened on the Approve click (this page never navigates away, and stays in view
- * behind it), /oauth/code-status decides delivered vs undelivered, the popup is
- * closed once that is known (#478), and nothing outside the scheme guard is
- * opened.
- */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { defineComponent, ref, computed, onBeforeUnmount } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -132,9 +125,7 @@ describe('/oauth/authorize — loopback delivery', () => {
     await vi.advanceTimersByTimeAsync(2000)
     expect(w.find('[data-testid="authorize-undelivered"]').exists()).toBe(true)
     expect(w.find('[data-testid="authorize-copy"]').exists()).toBe(true)
-    // The popup's browser error page would sit in front of these steps (#478).
     expect(tab!.close).toHaveBeenCalledTimes(1)
-    // The steps lead, in the words of Claude Code's own `URL >` prompt.
     const steps = w.find('[data-testid="authorize-undelivered"]').text()
     expect(steps).toContain('Finish signing in from your terminal')
     expect(steps).toContain("the URL from your browser's address bar")
@@ -274,21 +265,21 @@ describe('/oauth/authorize — loopback delivery', () => {
     expect(statusCalls).toBe(0)
   })
   it('Deny with the popup blocked keeps Open + Copy URL, and still offers Copy URL once sent', async () => {
-    open.mockImplementationOnce(() => null) // the pre-opened tab is blocked
+    open.mockImplementationOnce(() => null)
     const denied = `${LOOPBACK}?error=access_denied&state=s1`
     const w = await mountAndSubmit({ action: 'deny', redirectUrl: denied })
     expect(w.find('[data-testid="authorize-handoff"]').exists()).toBe(true)
 
-    open.mockImplementationOnce(() => null) // blocked again
+    open.mockImplementationOnce(() => null)
     await w.find('[data-testid="authorize-handoff-open"]').trigger('click')
     expect(open).toHaveBeenLastCalledWith(denied, '_blank')
-    expect(w.find('[data-testid="authorize-handoff-copy"]').exists()).toBe(true) // still recoverable
+    expect(w.find('[data-testid="authorize-handoff-copy"]').exists()).toBe(true)
 
-    await w.find('[data-testid="authorize-handoff-open"]').trigger('click') // this one opens
+    await w.find('[data-testid="authorize-handoff-open"]').trigger('click')
     await flushPromises()
     expect(tab!.opener).toBeNull()
     expect(w.find('[data-testid="authorize-handoff-sent"]').exists()).toBe(true)
-    expect(w.find('[data-testid="authorize-handoff-copy"]').exists()).toBe(true) // unconfirmable: paste stays
+    expect(w.find('[data-testid="authorize-handoff-copy"]').exists()).toBe(true)
     expect(statusCalls).toBe(0)
   })
 
@@ -307,7 +298,7 @@ describe('/oauth/authorize — loopback delivery', () => {
   it('an https deny also gets the hand-off (there is no automatic delivery for it), URL selectable for a manual copy', async () => {
     const denied = 'https://client.example/cb?error=access_denied&state=s1'
     const w = await mountAndSubmit({ redirectUri: 'https://client.example/cb', action: 'deny', redirectUrl: denied })
-    expect(open).not.toHaveBeenCalled() // no pre-opened tab for https
+    expect(open).not.toHaveBeenCalled()
     expect(w.find('[data-testid="authorize-handoff"]').exists()).toBe(true)
     expect(w.find('[data-testid="authorize-handoff-url"]').text()).toBe(denied)
   })
@@ -328,7 +319,7 @@ describe('/oauth/authorize — loopback delivery', () => {
   it('a tab the user closed while the request ran counts as not delivered (deny keeps the hand-off)', async () => {
     const denied = `${LOOPBACK}?error=access_denied&state=s1`
     const w = await mountAndSubmit({ action: 'deny', redirectUrl: denied, beforePostResolves: () => { tab!.closed = true } })
-    expect(tab!.location.href).toBe('about:blank') // a closed window is never navigated
+    expect(tab!.location.href).toBe('about:blank')
     expect(w.find('[data-testid="authorize-handoff"]').exists()).toBe(true)
   })
 
@@ -360,9 +351,9 @@ describe('/oauth/authorize — loopback delivery', () => {
   it('failed status polls (e.g. 429) back off to the slow interval instead of retrying every second', async () => {
     statusFails = true
     await mountAndSubmit()
-    await vi.advanceTimersByTimeAsync(1000) // first poll fails
+    await vi.advanceTimersByTimeAsync(1000)
     const afterFirst = statusCalls
-    await vi.advanceTimersByTimeAsync(4000) // inside the 5 s back-off
+    await vi.advanceTimersByTimeAsync(4000)
     expect(statusCalls).toBe(afterFirst)
     await vi.advanceTimersByTimeAsync(1000)
     expect(statusCalls).toBe(afterFirst + 1)
@@ -374,7 +365,6 @@ describe('/oauth/authorize — loopback delivery', () => {
 describe('/oauth/authorize — the paste-back is expected, not a surprise (#478)', () => {
   it('a loopback client gets the container/SSH hint under Approve, gone once approved', async () => {
     const w = await mountAndSubmit({ postHangs: true })
-    // Still submitting: the buttons and hint are up.
     expect(w.find('[data-testid="authorize-paste-hint"]').exists()).toBe(true)
     const done = await mountAndSubmit()
     expect(done.find('[data-testid="authorize-paste-hint"]').exists()).toBe(false)

@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * S3 part (f) — regions.post.ts / org-units.post.ts against real handlers
- * (the region-lifecycle.test.ts pattern: inject a session, call the handler
- * directly against withRequestRls + testcontainers).
- *
- * Before part (f), a runtime-created region had ZERO org units — which is what
- * let placedBelowRegionRootPredicate()'s naming arm (`code <> 'default'`) fail
- * open (a runtime region's root, if one ever got created via org-units.post.ts,
- * could be coded ANYTHING) and what made unplacedOrgUnitIdForRegion the only
- * structure such a region ever got. This asserts:
- *   - regions.post.ts plants EXACTLY ONE parentless, code='default',
- *     unit_type='bu', is_cost_owning_unit=true root, in the SAME transaction
- *     as the region insert, mirroring seed-regions.ts's shape+label rule;
- *   - org-units.post.ts reserves 'default' UNCONDITIONALLY (it is never the
- *     writer of the true root — only regions.post.ts's own INSERT is) so a
- *     legitimate non-root unit coded 'default' can no longer exist anywhere,
- *     closing the naming arm's mirror false positive.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -37,8 +19,6 @@ beforeAll(async () => {
   process.env.NUXT_SESSION_SECRET = 'osi-test-padded-to-thirty-two-characters'
   process.env.NUXT_HMAC_SESSION_KEY = 'osi-test-hmac-key-padded-well-beyond-32-chars'
 
-  // A home region + teammate row for the platform-admin caller (recordAuditEvent's
-  // actor_teammate_id FKs onto teammate.id — the region-lifecycle.test.ts pattern).
   const [home] = await t.db.insert(schema.region).values({ code: 'osi-home', displayName: 'OSI Home' }).returning()
   homeRegionId = home!.id
   const [homeOu] = await t.db
@@ -118,12 +98,11 @@ describe('regions.post.ts plants the root org_unit (S3 part f)', () => {
       FROM org_unit WHERE region_id = ${region.id}::uuid
     `)
     const units = [...rows]
-    expect(units.length).toBe(1) // exactly one — no children, no extras
+    expect(units.length).toBe(1)
     expect(units[0]!.parent_id).toBeNull()
     expect(units[0]!.code).toBe('default')
     expect(units[0]!.unit_type).toBe('bu')
     expect(units[0]!.is_cost_owning_unit).toBe(true)
-    // Label rule mirrors seed-regions.ts exactly: code.replace(/-/g, '_').
     expect(units[0]!.path).toBe('osi_new')
   })
 
@@ -151,17 +130,11 @@ describe("org-units.post.ts reserves 'default' (S3 part f)", () => {
         ev({ body: { region_id: region.id, code: 'default', display_name: 'Sneaky Default', unit_type: 'bu' }, session: platformAdmin() }),
       ),
     ).rejects.toMatchObject({ statusCode: 409 })
-    // Still exactly one org_unit in the region — the reservation refused BEFORE
-    // any insert, not after (no orphaned second row, no path collision noise).
     const rows = await t.db.execute<{ n: string }>(sql`SELECT COUNT(*)::text AS n FROM org_unit WHERE region_id = ${region.id}::uuid`)
     expect(Number([...rows][0]!.n)).toBe(1)
   })
 
   it("rejects 'default' UNCONDITIONALLY — even in a region seeded directly with NO existing default root", async () => {
-    // A region that did NOT go through regions.post.ts (e.g. a raw seed insert)
-    // has no 'default' unit yet. The reservation is not "unless none exists" —
-    // it is absolute: only regions.post.ts's own writer may ever create the
-    // parentless code='default' root, so org-units.post.ts refuses it here too.
     const [bareRegion] = await t.db.insert(schema.region).values({ code: 'osi-bare', displayName: 'OSI Bare' }).returning()
     await expect(
       call(

@@ -1,18 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * /projects/new and /projects/request — defaults that come from data landing
- * AFTER setup (the picker units, the server clock).
- *
- *   - Server render: Vue runs a watcher's immediate pass during setup and never
- *     again on the server, so a default seeded by a watcher was missing from the
- *     server's HTML while the client (data already in the payload) had it. For
- *     an admin that flipped the route label: "Project manager" on the server,
- *     "Project manager (optional)" on the client — a hydration mismatch. The
- *     render below lands the data between setup and render, exactly as the
- *     server does.
- *   - The request form: when the session region arrived before the units, the
- *     requester's own Business Unit was never selected.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { createSSRApp, defineComponent, h, nextTick, ref, Suspense, type Ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
@@ -43,11 +29,6 @@ const STUBS = {
   NuxtLink: { template: '<a><slot /></a>' },
 }
 
-/**
- * Stub the Nuxt globals. `units` is the ref every units fetch returns, so a
- * test decides when the picker data lands. `onFetch` runs at each fetch call,
- * i.e. inside the page's setup.
- */
 function stubNuxt(role: string, units: Ref<unknown>, onFetch: () => void = () => {}) {
   vi.stubGlobal('useSession', () => ({
     session: ref({ teammateId: 't1', email: 't1@x.test', displayName: 'T One', role, regionId: REGION }),
@@ -73,11 +54,8 @@ afterEach(() => {
 describe('/projects/new — the server renders what the client hydrates', () => {
   it('a region admin: picker data landing after setup still selects the region, so the PM label is the admin one', async () => {
     const units = ref<unknown>({ units: [], my_unit_id: null })
-    // The server clock lands late too: the period must follow without a watcher.
     const clock = stubServerClock(null)
     let landed = false
-    // Queued from inside the page's (post-await) setup, so the data lands once
-    // setup has finished and before the render, as on the server.
     stubNuxt('admin', units, () => {
       if (landed) return
       landed = true
@@ -126,5 +104,41 @@ describe('/projects/request — the requester’s own Business Unit', () => {
     units.value = { ...unitsPayload }
     await nextTick()
     expect(couSelect(w).value).toBe(OTHER_UNIT)
+  })
+})
+
+describe('the suggested budget on both forms', () => {
+  const HINT = { suggestion: { count: 4, median_usd: '1250.00', min_usd: '800.00', max_usd: '2100.00' } }
+
+  async function mountForm(page: typeof NewProjectPage, role: string) {
+    stubNuxt(role, ref<unknown>(unitsPayload))
+    stubServerClock('2026-08-15T12:00:00Z')
+    vi.stubGlobal('$fetch', vi.fn(async (url: string) => (url.includes('suggested-budget') ? HINT : { projects: [] })))
+    const Parent = defineComponent({ components: { Page: page }, template: '<Suspense><Page /></Suspense>' })
+    const w = mount(Parent, { global: { stubs: STUBS } })
+    await flushPromises()
+    return w
+  }
+
+  it.each([
+    ['new project', NewProjectPage, 'new-project'],
+    ['request', RequestPage, 'project-request'],
+  ] as const)('%s: not pre-filled, and Use this fills the field', async (_n, page, prefix) => {
+    const w = await mountForm(page as typeof NewProjectPage, 'admin')
+    const budget = () => w.get(`input[data-testid="${prefix}-budget"]`).element as HTMLInputElement
+    expect(w.get(`[data-testid="${prefix}-budget-suggestion"]`).text()).toContain('about $1,250 a month')
+    expect(budget().value).toBe('')
+    await w.get(`[data-testid="${prefix}-budget-suggestion-use"]`).trigger('click')
+    expect(budget().value).toBe('1250.00')
+  })
+
+  it('is hidden when the server finds fewer than three ended projects', async () => {
+    stubNuxt('admin', ref<unknown>(unitsPayload))
+    stubServerClock('2026-08-15T12:00:00Z')
+    vi.stubGlobal('$fetch', vi.fn(async () => ({ suggestion: null, projects: [] })))
+    const Parent = defineComponent({ components: { Page: RequestPage }, template: '<Suspense><Page /></Suspense>' })
+    const w = mount(Parent, { global: { stubs: STUBS } })
+    await flushPromises()
+    expect(w.find('[data-testid="project-request-budget-suggestion"]').exists()).toBe(false)
   })
 })

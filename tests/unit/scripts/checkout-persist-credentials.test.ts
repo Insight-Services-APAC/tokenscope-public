@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * A checkout should not leave the job token in .git/config, where every later
- * step (third-party actions included) can read it. Every actions/checkout step
- * sets `persist-credentials: false`: the internal workflows, the public example
- * workflows adopters copy, and the release-validation workflow (internal-only,
- * so absent from the snapshot). The one exemption is the wiki checkout, which
- * wiki-publish.yml pushes from.
- */
 import { describe, it, expect } from 'vitest'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -22,7 +14,6 @@ const workflows = DIRS.filter((d) => existsSync(join(ROOT, d))).flatMap((d) =>
 
 const CHECKOUT = /^\s*(?:- )?uses: actions\/checkout@/m
 
-/** Each step's own lines, named or not: from its `- ` to the next line at or left of it. */
 function steps(src: string): string[] {
   const lines = src.split('\n')
   const out: string[] = []

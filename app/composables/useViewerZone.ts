@@ -1,34 +1,56 @@
-/*
- * useViewerZone — the zone a session's INSTANT renders in (#577).
- *
- * CLAUDE.md "The clock": instants render in the viewer's zone; UTC day buckets
- * never convert. The server cannot know the viewer's zone, so a server render
- * of "14:05" would be the server's 14:05 and hydration would then disagree with
- * the browser's. So the zone is 'UTC' on the server AND through hydration, and
- * becomes the browser's own zone once mounted: the text then updates as a
- * normal reactive change, never as a hydration mismatch.
- *
- * `isLocal` says which one is in force, so a caller can mark a UTC rendering
- * as UTC rather than pass it off as local.
- *
- * This reads no clock: it only chooses how an instant the server sent is
- * written down.
- */
 import { onMounted, ref } from 'vue'
+import { useCookie, useState } from '#imports'
+
+export const VIEWER_ZONE_COOKIE = 'ts_tz'
+
+const COOKIE_MAX_AGE_S = 365 * 86_400
+
+// why(security): the zone cookie is untrusted input; only short IANA-shaped names reach Intl
+export function validZone(value: unknown): string | null {
+  if (typeof value !== 'string' || !/^[A-Za-z][A-Za-z0-9_+\-/]{0,63}$/.test(value)) return null
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone ? value : null
+  } catch {
+    return null
+  }
+}
+
+export function safeDecode(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return ''
+  }
+}
+
+function writeZoneCookie(zone: string): void {
+  const secure = typeof location !== 'undefined' && location.protocol === 'https:' ? '; Secure' : ''
+  document.cookie = `${VIEWER_ZONE_COOKIE}=${encodeURIComponent(zone)}; Path=/; Max-Age=${COOKIE_MAX_AGE_S}; SameSite=Lax${secure}`
+}
+
+const ZONE_UNREADABLE = Symbol('zone-unreadable')
+
+function browserZone(): string | typeof ZONE_UNREADABLE {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || ZONE_UNREADABLE
+  } catch {
+    return ZONE_UNREADABLE
+  }
+}
 
 export function useViewerZone() {
-  const timeZone = ref('UTC')
-  const isLocal = ref(false)
+  const initial = useState<string | null>('viewer-zone-initial', () =>
+    validZone(useCookie<string | null>(VIEWER_ZONE_COOKIE, { decode: safeDecode }).value),
+  )
+  const start = validZone(initial.value)
+  const timeZone = ref(start ?? 'UTC')
+  const isLocal = ref(start != null)
   onMounted(() => {
-    try {
-      const z = Intl.DateTimeFormat().resolvedOptions().timeZone
-      if (z) {
-        timeZone.value = z
-        isLocal.value = true
-      }
-    } catch {
-      // Keep UTC: an unknown zone renders as labelled UTC, not as a guess.
-    }
+    const z = browserZone()
+    if (z === ZONE_UNREADABLE) return
+    timeZone.value = z
+    isLocal.value = true
+    if (z !== initial.value) writeZoneCookie(z)
   })
   return { timeZone, isLocal }
 }

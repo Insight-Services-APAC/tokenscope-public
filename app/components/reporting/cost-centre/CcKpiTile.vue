@@ -1,16 +1,4 @@
 <script setup lang="ts">
-/*
- * CcKpiTile — the quiet, legible KPI tile for the Cost-Centre summary strip.
- *
- * Matches the Across flagship's AcrossKpiTile design language exactly: hairline
- * border, NO coloured top-bar, an uppercase eyebrow label + a big tabular-nums
- * value + a one-line sub. Two cost-centre-specific affordances:
- *   - `rag` renders a small RAG STATUS dot beside the label (over / near /
- *     on-track / none) — the summary's over/near/no-budget counts ARE a budget
- *     status, the one place RAG is legitimate (a delta would be neutral instead).
- *   - `muted` greys the value for the "no budget set" tile so a zero-risk count
- *     never shouts.
- */
 import { computed } from 'vue'
 import { useChartTheme, type RagState } from '../charts/useChartTheme'
 
@@ -19,11 +7,8 @@ const props = withDefaults(
     label: string
     value: string
     sub?: string
-    /** A smaller muted caption under `sub` (e.g. what "Burn" counts). Optional. */
     hint?: string
-    /** RAG status dot beside the label. `none` = a neutral (muted) dot. */
     rag?: RagState | 'none'
-    /** Grey the value (the zero-emphasis "no budget set" tile). */
     muted?: boolean
   }>(),
   { sub: undefined, hint: undefined, rag: undefined, muted: false },
@@ -31,8 +16,6 @@ const props = withDefaults(
 
 const { ragColor, readVar } = useChartTheme()
 
-// Resolve the dot colour from the shared RAG source (never a hardcoded hex), with
-// `none` falling to a recessive neutral so an empty risk bucket stays quiet.
 const dotColor = computed(() => {
   if (props.rag == null) return null
   if (props.rag === 'none') return readVar('--carbon-3')

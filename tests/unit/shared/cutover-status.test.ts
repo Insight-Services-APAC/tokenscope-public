@@ -1,8 +1,3 @@
-/*
- * The governance cutover badge reads from one label map (#545): every status
- * has a label in words, and the map's statuses are exactly the server's
- * CutoverStatus union, so a new status cannot reach the page as a raw key.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'

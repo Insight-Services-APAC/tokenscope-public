@@ -1,20 +1,3 @@
-/*
- * require-front-door across deployment topologies, dispatched through a real
- * h3 app + router over a node socket so the router sees the RAW request path
- * (node:http does not resolve dot segments; fetch would).
- *
- * The route table mirrors the Nitro routes the gate fronts: /api/health,
- * the /api/v1/mcp/** catch-all, /api/v1/oauth/token, the
- * /.well-known/oauth-protected-resource/** catch-all and a /_nuxt asset
- * (the renderer's /** catch-all). Stub handlers name themselves so a bypass
- * shows up as the WRONG handler answering 200.
- *
- * Topologies (docs/DEPLOY-AZURE.md §Optional: Front Door, §4):
- *   - Front Door present: AZURE_FRONT_DOOR_ID set, X-Azure-FDID matches.
- *   - Phase 2: Front Door enabled, AZURE_FRONT_DOOR_ID still empty (no-op).
- *   - Dev: no Front Door, another proxy appends X-Forwarded-For (no-op).
- *   - Local: no env, localhost (no-op).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { createApp, createRouter, defineEventHandler, toNodeListener } from 'h3'
 import { createServer, request, type Server } from 'node:http'
@@ -84,8 +67,6 @@ function send(
   })
 }
 
-// Dot-segment variants the router dispatches to a catch-all while
-// URL-normalisation reads them as /api/health.
 const BYPASS_PATHS = [
   '/api/v1/mcp/x/../../../health',
   '/api/v1/mcp/x/%2e%2e/%2e%2e/%2e%2e/health',

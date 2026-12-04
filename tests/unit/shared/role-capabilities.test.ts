@@ -1,7 +1,3 @@
-/*
- * The role-change confirm dialog says what the new role can do (#543), for
- * every role that can be granted, and names the role with its article.
- */
 import { describe, it, expect } from 'vitest'
 import { ROLE_CAPABILITIES, SELECTABLE_ROLES, roleLabel, roleWithArticle } from '../../../shared/auth/roles'
 

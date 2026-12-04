@@ -1,16 +1,4 @@
 <script setup lang="ts">
-/*
- * AllocatorModeToggle — two-card mode selector for the allocation
- * editor (Shared pool / Per-developer fixed).
- *
- * Per design-notes §Screen 4: bigger touch target than a radio, with
- * room for an inline explanation. Selected card gets a Harmony-tinted
- * border + "Selected" pill.
- *
- * Both modes are selectable: shared-pool draws all assigned devs from
- * one project budget; per-developer-fixed gives each assignee an
- * explicit cap (edited in the allocation editor's per-dev split card).
- */
 import UiBadge from '../ui/Badge.vue'
 
 export type AllocatorMode = 'shared-pool' | 'per-dev-fixed'

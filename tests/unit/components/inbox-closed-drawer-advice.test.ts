@@ -1,9 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #642: an item the period-end sweep (#630) or a raised budget (#631) closed
- * shows no advice about acting on it. Its period is over, so "Add a $50 top-up"
- * contradicts the closed note directly above it. Open items are unchanged.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import InboxDrawer from '../../../app/components/inbox/InboxDrawer.vue'
@@ -58,7 +53,6 @@ const cases = [
     closes: [weekEnded],
     advice: [/What to do/, /resolve this alert/],
   },
-  // DrawerBodySections kinds the sweep also closes (period-close.ts).
   { name: 'untagged backlog', category: 'untagged-backlog', body: { month: '2026-10' }, closes: [monthEnded], advice: [/What to do/] },
   { name: 'reconciliation gap', category: 'reconciliation-gap', body: { month: '2026-10' }, closes: [monthEnded], advice: [/What to do/] },
   { name: 'over attribution', category: 'over-attribution', body: { month: '2026-10' }, closes: [monthEnded], advice: [/What to do/] },

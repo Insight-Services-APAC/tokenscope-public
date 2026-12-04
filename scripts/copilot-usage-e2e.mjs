@@ -1,28 +1,4 @@
 #!/usr/bin/env node
-/*
- * Copilot usage end-to-end check — run by hand on every Copilot CLI upgrade, beside
- * scripts/copilot-extension-isolation-check.mjs (docs/design/copilot-usage-extension.md
- * §Coexistence). Unit tests inject the environment each lane sees; only a real CLI
- * shows what it actually passes (it hides COPILOT_OTEL_FILE_EXPORTER_PATH from hooks
- * and tools, which a unit test cannot know).
- *
- * Runs one real `copilot -p` per case with this checkout's plugin, in a throwaway
- * COPILOT_HOME, against a loopback stub for the token, bearer and ingest endpoints, and
- * a throwaway TOKENSCOPE_STATE_DIR:
- *   - after setup, new terminal: extensions enabled by the real setup function; the
- *     extension posts protobuf carrying the instance and tool, the spool drains, no
- *     drift, the forwarder idles;
- *   - after setup, old terminal (span variable still exported): the extension still
- *     posts everything; the forwarder idles;
- *   - before setup, old terminal: no extension loads; the forwarder posts.
- * Every case fails on any failed plugin hook, or on a post from the wrong lane.
- *
- * Needs an authenticated Copilot CLI. It copies the account's Copilot config into the
- * throwaway home without printing it, dropping the host's installed plugins so only
- * this checkout's plugin loads. Two short model calls.
- *
- *   node scripts/copilot-usage-e2e.mjs [--copilot <bin>]
- */
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -99,7 +75,6 @@ async function runLane({ name, migrated, legacy }) {
     const env = { ...process.env, COPILOT_HOME: home, TOKENSCOPE_STATE_DIR: state }
     if (legacy) env.COPILOT_OTEL_FILE_EXPORTER_PATH = SPAN_PATH
     else delete env.COPILOT_OTEL_FILE_EXPORTER_PATH
-    // Async: the stub answers from this process, so a blocking spawn would starve it.
     const status = await new Promise((resolve) => {
       const c = spawn(copilot, ['--plugin-dir', join(REPO, 'copilot-plugin'), '-p', 'Reply with the single word: ok', '--allow-all-tools'], {
         cwd: repo,

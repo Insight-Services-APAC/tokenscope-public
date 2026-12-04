@@ -1,15 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * UiFreshness — the dot obeys the ONE thresholds module and the fabricated
- * default is DEAD (ops-alerting §A6.1).
- *
- * MUTATIONS these pin (each verified red before landing):
- *  - restore the old `withDefaults(..., { minutes: 12 })` → the no-prop test
- *    goes red (a green dot and "Updated 12 min ago" appear from nothing);
- *  - hardcode the dot green → the aging/stale/unknown tests go red;
- *  - swap a threshold bound → the tier tests go red (bounds themselves are
- *    pinned in tests/unit/shared/freshness-tier.test.ts).
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import Freshness from '../../../app/components/ui/Freshness.vue'
@@ -29,13 +18,19 @@ describe('UiFreshness — tier colours from the shared module', () => {
     const w = mount(Freshness, { props: { minutes: 120 } })
     expect(dot(w).classes()).toContain('bg-rag-amber')
     expect(dot(w).classes()).not.toContain('bg-rag-green')
-    expect(w.text()).toBe('Updated 120 min ago')
+    expect(w.text()).toBe('Updated 2 h ago')
   })
 
   it('stale (> 6 h): red dot', () => {
     const w = mount(Freshness, { props: { minutes: 500 } })
     expect(dot(w).classes()).toContain('bg-rag-red')
     expect(dot(w).classes()).not.toContain('bg-rag-green')
+    expect(w.text()).toBe('Updated 8 h ago')
+  })
+
+  it('a day or more reads in days, not thousands of minutes', () => {
+    expect(mount(Freshness, { props: { minutes: 1900 } }).text()).toBe('Updated 31 h ago')
+    expect(mount(Freshness, { props: { minutes: 3000 } }).text()).toBe('Updated 2 days ago')
   })
 
   it('the tier boundary is the shared module\'s (60 green, 61 amber)', () => {

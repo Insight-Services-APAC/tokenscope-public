@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/admin/teammates — duplicate-identity handling (#121) on the
- * admin Users-page provisioning path. This endpoint had the same latent 500
- * as the owner/member flows: a bare insert whose only conflict target was
- * entra_oid, so an email-unique 23505 escaped raw.
- *
- * Covers: bill: placeholder adoption with the admin's EXPLICIT placement,
- * dual-identity email collision → clean 409, secondary (CLD) pick → 422,
- * duplicate-oid → 409 (pre-existing behaviour preserved).
- *
- * Also covers GET /admin/directory/search's email-level annotation
- * (`teammate_via_other_identity`) that steers the picker before the POST.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -49,7 +36,7 @@ async function seedTeammate(row: { oid: string; email: string; source?: string }
 }
 
 beforeAll(async () => {
-  delete process.env.NUXT_GRAPH_DIRECTORY_MODE // mock directory
+  delete process.env.NUXT_GRAPH_DIRECTORY_MODE
   t = await startTestDb(); process.env.DATABASE_URL = t.url
   const [r] = await t.client<{ id: string }[]>`INSERT INTO region (code, display_name) VALUES ('tp', 'TP') RETURNING id::text AS id`
   regionId = r!.id
@@ -96,7 +83,6 @@ describe('POST /admin/teammates — duplicate identity (#121)', () => {
       return r!.id
     }
 
-    // Placed by derivation (placedVia): refused with the region-scope 403, row untouched.
     const derived = await seedB('bill:9a1e0000-0000-4000-8000-0000000000d1', 'rio.tanaka@example.com', { placedVia: 'manager-chain', placedOwnerOid: 'x' })
     await expect(createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))).rejects.toMatchObject({ statusCode: 403 })
     const [d] = await t.client<{ entra_oid: string; region_id: string }[]>`SELECT entra_oid, region_id::text AS region_id FROM teammate WHERE id = ${derived}::uuid`
@@ -104,14 +90,12 @@ describe('POST /admin/teammates — duplicate identity (#121)', () => {
     expect(d!.region_id).toBe(rb!.id)
     await t.client`DELETE FROM teammate WHERE id = ${derived}::uuid`
 
-    // Placed by an admin (a placement audit event, no provenance): refused.
     const moved = await seedB('bill:9a1e0000-0000-4000-8000-0000000000d2', 'rio.tanaka@example.com', null)
     await t.client`INSERT INTO audit_event (event_type, subject_kind, subject_id, payload)
                    VALUES ('teammate-org-unit-changed', 'teammate', ${moved}::uuid, '{}'::jsonb)`
     await expect(createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))).rejects.toMatchObject({ statusCode: 403 })
     await t.client`DELETE FROM teammate WHERE id = ${moved}::uuid`
 
-    // Never placed: adopted into the caller's region, and the audit names where it came from.
     const minted = await seedB('bill:9a1e0000-0000-4000-8000-0000000000d3', 'rio.tanaka@example.com', null)
     const res = (await createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))) as { id: string; adopted: boolean }
     expect(res.id).toBe(minted)
@@ -139,10 +123,9 @@ describe('POST /admin/teammates — duplicate identity (#121)', () => {
   })
 
   it('adopt + collision are CASE-INSENSITIVE on the email axis (pre-#121 rows may carry mixed case)', async () => {
-    // A historical row inserted before any lowercasing convention.
     const billId = await seedTeammate({ oid: 'bill:66666666-6666-6666-6666-666666666666', email: 'Rio.Tanaka@example.com', source: 'bill' })
     const res = (await createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))) as { id: string; adopted: boolean }
-    expect(res.id).toBe(billId) // lower(email) matched despite the stored casing
+    expect(res.id).toBe(billId)
     expect(res.adopted).toBe(true)
   })
 
@@ -162,9 +145,9 @@ describe('GET /admin/directory/search — email-level annotation (#121)', () => 
     }
     const primary = res.results.find((r) => r.oid === 'dir-oid-0007')
     const cld = res.results.find((r) => r.oid === 'dir-oid-0007-cld')
-    expect(cld?.already_member).toBe(true) // oid-matched
+    expect(cld?.already_member).toBe(true)
     expect(primary?.already_member).toBe(false)
-    expect(primary?.teammate_via_other_identity).toBe(true) // email-matched, different oid
+    expect(primary?.teammate_via_other_identity).toBe(true)
   })
 
   it('returns where an existing teammate sits but never their role, to a manager', async () => {
@@ -198,5 +181,56 @@ describe('GET /admin/directory/search — email-level annotation (#121)', () => 
     })
     const [n] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM teammate WHERE entra_oid = 'dir-oid-0007'`
     expect(n!.n).toBe(0)
+  })
+})
+
+describe('POST /admin/teammates — a person whose personal fields were removed', () => {
+  async function removedRow(region: string, unit: string): Promise<string> {
+    const [r] = await t.client<{ id: string }[]>`
+      INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, source, email_key, personal_removed_at)
+      VALUES ('dir-oid-0007', 'removed-9a1e0000-0000-4000-8000-0000000000e7@removed.invalid', NULL, ${region}::uuid, ${unit}::uuid,
+              'manager', 'directory', 'k-tp-removed', now())
+      RETURNING id::text AS id`
+    return r!.id
+  }
+
+  it('directory search marks them returning, so the Add teammate dialog can select them', async () => {
+    await removedRow(regionId, unitId)
+    const res = (await searchHandler(ev({ session: admin(), method: 'GET', url: '/x?q=rio' }))) as {
+      results: { oid: string; already_member: boolean; returning: boolean }[]
+    }
+    const hit = res.results.find((r) => r.oid === 'dir-oid-0007')
+    expect(hit).toMatchObject({ already_member: true, returning: true })
+    expect(res.results.find((r) => r.oid === 'dir-oid-0007-cld')?.returning).toBe(false)
+  })
+
+  it('restores the same row with the directory email and name, keeps its placement, and audits it', async () => {
+    const id = await removedRow(regionId, unitId)
+    const before = Number((await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM teammate`)[0]!.n)
+    const res = (await createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))) as Record<string, unknown>
+    expect(res).toMatchObject({ id, created: false, adopted: false, restored: true, role: 'manager', region_id: regionId })
+    const [tm] = await t.client<{ email: string; display_name: string | null; removed: boolean; email_key: string | null }[]>`
+      SELECT email, display_name, personal_removed_at IS NOT NULL AS removed, email_key FROM teammate WHERE id = ${id}::uuid`
+    expect(tm).toEqual({ email: 'rio.tanaka@example.com', display_name: 'Rio Tanaka', removed: false, email_key: null })
+    expect(Number((await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM teammate`)[0]!.n)).toBe(before)
+    const audited = await t.client<{ n: string }[]>`
+      SELECT count(*)::text AS n FROM audit_event
+       WHERE event_type = 'teammate-personal-fields-restored' AND subject_id = ${id}::uuid AND actor_teammate_id = ${ADMIN_ID}::uuid`
+    expect(audited[0]!.n).toBe('1')
+  })
+
+  it("refuses an admin of another region and leaves that region's row removed", async () => {
+    const [rb] = await t.client<{ id: string }[]>`
+      INSERT INTO region (code, display_name) VALUES ('tp-b', 'TP B') ON CONFLICT (code) DO UPDATE SET code = EXCLUDED.code
+      RETURNING id::text AS id`
+    const [ub] = await t.client<{ id: string }[]>`
+      INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type)
+      VALUES (${rb!.id}::uuid, NULL, 'tpb'::ltree, 'tpb-default', 'TP B', 'bu')
+      ON CONFLICT (region_id, code) DO UPDATE SET code = EXCLUDED.code
+      RETURNING id::text AS id`
+    const id = await removedRow(rb!.id, ub!.id)
+    await expect(createHandler(ev({ session: admin(), body: body('dir-oid-0007') }))).rejects.toMatchObject({ statusCode: 403 })
+    const [tm] = await t.client<{ removed: boolean }[]>`SELECT personal_removed_at IS NOT NULL AS removed FROM teammate WHERE id = ${id}::uuid`
+    expect(tm!.removed).toBe(true)
   })
 })

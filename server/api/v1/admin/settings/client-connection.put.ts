@@ -1,10 +1,4 @@
-/*
- * PUT /api/v1/admin/settings/client-connection — set the "Client connection"
- * policy the connect dialog renders from (#415, mig 0151). Platform-admin only:
- * it decides which marketplace every developer on the deployment is told to
- * install from. Audited with the before and after values.
- */
-import { defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
@@ -17,12 +11,13 @@ import {
   toWire,
 } from '../../../../db/client-connection'
 import { ClientConnectionBody, type ClientConnectionPolicy } from '../../../../../shared/connect'
+import { clientAddress } from '../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, ClientConnectionBody)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   const next: ClientConnectionPolicy = {
@@ -36,9 +31,6 @@ export default defineEventHandler(async (event) => {
   }
 
   return await withRequestRls(event, async (tx) => {
-    // BEFORE reading `before`: two concurrent saves would otherwise both audit
-    // the same prior value, and the second's `before` would not be the first's
-    // `after`.
     await lockClientConnectionPolicy(tx)
     const before = await getClientConnectionPolicy(tx)
     const row = await upsertClientConnectionPolicy(tx, next, caller.teammateId)

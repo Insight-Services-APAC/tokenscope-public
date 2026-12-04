@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * server/reconciliation/github-coverage.ts — LIVE coverage computation, against a
- * REAL testcontainers DB (provider_enterprise / provider_org are read for real; only
- * the GitHub network layer is injected via buildClient/resolveCredential overrides —
- * mirrors github-health.test.ts's "real DB, mocked provider" convention).
- *
- * Covers:
- *   - PAT-mode enterprise ⇒ census unavailable (not-app-mode), no per-org probing at all
- *   - capability probe: granted / denied (401/403) / unknown (network/5xx)
- *   - a capability DENIAL still classifies KNOWN rows (mislinked/suspended/not-onboarded/
- *     connected) directly from the installation probe — the "authoritative fallback"
- *   - a capped census ⇒ denominator null even though the pull "succeeded"
- *   - the per-pass probe bound (probesCapped) also forces the denominator null
- *   - secrets never appear anywhere in the returned result
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import {
@@ -28,7 +13,7 @@ import { persistEnterpriseCoverage } from '../../../server/reconciliation/covera
 
 let t: TestDb
 let couId = ''
-const FAKE_APP_KEY = 'ZmFrZS1hcHAta2V5LWRvLW5vdC1sZWFrLTEyMzQ1' // base64, never a real PEM
+const FAKE_APP_KEY = 'ZmFrZS1hcHAta2V5LWRvLW5vdC1sZWFrLTEyMzQ1'
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -64,14 +49,12 @@ async function insertOrg(args: {
   return row!.id
 }
 
-/** A fake App-mode client whose listInstallableOrganizations is fully controlled. */
 function fakeClient(
   behavior: () => Promise<{ organizations: Array<{ id: number; login: string }>; pagesCapped: boolean; shortPageBreak: boolean }>,
 ): Pick<GithubCopilotClient, 'listInstallableOrganizations'> {
   return { listInstallableOrganizations: behavior } as unknown as Pick<GithubCopilotClient, 'listInstallableOrganizations'>
 }
 
-/** A fake GithubAppAuth whose orgInstallationDetail is driven by a per-login map. */
 function fakeAppAuth(details: Record<string, InstallationDetail>): GithubAppAuth {
   return {
     orgInstallationDetail: async (org: string) => details[org] ?? { status: 'not-found' },
@@ -185,7 +168,7 @@ describe('computeEnterpriseCoverage — capability denial still classifies KNOWN
 
     expect(result.census.available).toBe(false)
     expect(result.census.reason).toBe('capability-denied')
-    expect(result.summary.denominator).toBeNull() // no N-of-M claim
+    expect(result.summary.denominator).toBeNull()
     const byOrg = Object.fromEntries(result.orgs.map((o) => [o.org, o.state]))
     expect(byOrg['susp-org']).toBe('suspended')
     expect(byOrg['ok-org']).toBe('connected')

@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * recordBearerAuthFailed atomicity (CORE-5, robustness review 2026-06-09).
- *
- * The INSERT … WHERE NOT EXISTS was not atomic under concurrency: two
- * transactions could both pass NOT EXISTS and both insert, and the 0029
- * partial index was non-unique — multiple open bearer-auth-failed rows per
- * instance double-counted the disaster signal. Migration 0043 makes the
- * partial index UNIQUE; the helper adds ON CONFLICT DO NOTHING.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { recordBearerAuthFailed, resolveBearerAuthFailed } from '../../../server/db/instance-health'

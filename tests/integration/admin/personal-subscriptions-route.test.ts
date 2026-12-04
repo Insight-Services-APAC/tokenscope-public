@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/governance/personal-subscriptions — the reviewer's view of
- * teammate-declared personal subscriptions.
- *
- * A declaration is the only usage-provenance statement a teammate creates for
- * themselves. It suppresses the no-bill signal but never changes provider
- * chargeback. These tests pin reviewability, RBAC, and mixed-funding context.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -49,9 +41,6 @@ afterAll(async () => {
 beforeEach(async () => {
   await t.client`DELETE FROM personal_subscription_declaration`
   await t.client`DELETE FROM actual_spend`
-  // Also the §A side. Without this the usage rows planted below leak into every
-  // later test, and "covers nothing" only passes because it happens to run
-  // first — an ordering dependency, not isolation.
   await t.client`DELETE FROM unaccounted_usage`
 })
 
@@ -60,8 +49,6 @@ function ev(opts: { session: Session; query?: Record<string, string> }) {
   const path = `/api/v1/admin/governance/personal-subscriptions${qs}`
   const e = {
     method: 'GET',
-    // h3's getQuery reads event.path, not node.req.url — a mock without it
-    // yields an empty query and every param assertion passes vacuously.
     path,
     context: { params: {} },
     node: {
@@ -117,9 +104,6 @@ async function bill(teammateId: string, tool: string, cost: number, exempt: bool
     VALUES (${teammateId}::uuid, ${date}::date, ${tool}, 0, 0, ${cost}, 'anthropic-analytics-api', ${exempt})`
 }
 
-/** §A usage via arm 2 of v_complete_usage. `unaccounted_usage` is the cheapest
- *  arm to plant (no instance_attestation FK); its ts_event is midnight UTC of
- *  `day`, which is what the interval assertions below key on. */
 async function usage(teammateId: string, tool: string, cost: number, day: string) {
   await t.client`
     INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source)
@@ -174,7 +158,6 @@ describe('GET /admin/governance/personal-subscriptions', () => {
     await declare(alice, 'claude-code', 100)
     await bill(alice, 'claude-code', 42, false)
     await declare(bob, 'claude-code', 50)
-    // bob has a declaration and no provider-backed spend.
 
     const res = (await handler(ev({ session: sess('platform-admin', bob), query: { month: MONTH } }))) as Resp
     const byEmail = new Map(res.declarations.map((d) => [d.email, d]))
@@ -208,7 +191,7 @@ describe('GET /admin/governance/personal-subscriptions', () => {
 
   it('returns only declarations effective during the selected month', async () => {
     await declare(alice, 'claude-code', 100)
-    await bill(alice, 'claude-code', 42, false) // dated 2026-06-10
+    await bill(alice, 'claude-code', 42, false)
     const res = (await handler(ev({ session: sess('platform-admin', bob), query: { month: '2026-07' } }))) as Resp
     expect(res.declarations).toHaveLength(1)
     expect(res.declarations[0]!.providerSpendUsd).toBe('0.000000')
@@ -236,45 +219,21 @@ describe('GET /admin/governance/personal-subscriptions', () => {
     expect(res.totals.providerBackedCount).toBe(1)
   })
 
-  /*
-   * The USAGE side of the effective interval, which nothing else exercises.
-   *
-   * The sibling "correlates spend only inside the declaration effective
-   * interval" test plants three actual_spend rows and no usage rows at all, so
-   * reverting the usage clipping to a plain whole-month window leaves it green.
-   * Verified by mutation: without this test, that revert survives.
-   */
   it('correlates USAGE only inside the declaration effective interval', async () => {
     await declare(alice, 'claude-code', 100, {
       declaredAt: '2026-06-10T00:00:00Z',
       revokedAt: '2026-06-20T00:00:00Z',
     })
-    await usage(alice, 'claude-code', 11, '2026-06-05') // before it was declared
-    await usage(alice, 'claude-code', 22, '2026-06-15') // inside
-    await usage(alice, 'claude-code', 33, '2026-06-25') // after it was revoked
+    await usage(alice, 'claude-code', 11, '2026-06-05')
+    await usage(alice, 'claude-code', 22, '2026-06-15')
+    await usage(alice, 'claude-code', 33, '2026-06-25')
 
     const res = (await handler(ev({ session: sess('platform-admin', bob), query: { month: MONTH } }))) as Resp
     expect(res.declarations).toHaveLength(1)
-    // Not 66: a declaration cannot vouch for usage that predates it or follows
-    // its revocation, and crediting it with the whole month overstates what the
-    // teammate actually declared.
     expect(res.declarations[0]!.usageUsd).toBe('22.000000')
     expect(res.totals.effectiveUsageUsd).toBe('22.000000')
   })
 
-  /*
-   * The MID-DAY handoff — the only shape that makes the correlated
-   * candidate-declaration subquery load-bearing, and the one its sibling test
-   * misses.
-   *
-   * "…change on the same day" below hands over at exactly midnight, so the day
-   * boundary alone separates the two declarations and no day ever has two
-   * candidates. Mutation-verified: neutering the candidate subquery leaves that
-   * test green. Revoke and re-declare mid-day (0105 anticipates exactly this —
-   * "a revoked one does not block a fresh declaration, e.g. switching
-   * subscription type") and BOTH declarations overlap 06-15, so without the
-   * subquery that day's $22 is counted twice and the total reads $88.
-   */
   it('assigns a mid-day handover\'s bill to exactly one declaration', async () => {
     await declare(alice, 'claude-code', 100, {
       declaredAt: '2026-06-01T00:00:00Z',
@@ -284,12 +243,11 @@ describe('GET /admin/governance/personal-subscriptions', () => {
       declaredAt: '2026-06-15T10:00:00Z',
     })
     await bill(alice, 'claude-code', 11, false, '2026-06-10')
-    await bill(alice, 'claude-code', 22, false, '2026-06-15') // both intervals touch this day
+    await bill(alice, 'claude-code', 22, false, '2026-06-15')
     await bill(alice, 'claude-code', 33, false, '2026-06-20')
 
     const res = (await handler(ev({ session: sess('platform-admin', bob), query: { month: MONTH } }))) as Resp
     expect(res.declarations).toHaveLength(2)
-    // The contested day goes to the LATER declaration, once. Never 88.
     expect(res.declarations.map((d) => d.providerSpendUsd).sort()).toEqual(['11.000000', '55.000000'])
     expect(res.totals.effectiveProviderSpendUsd).toBe('66.000000')
   })

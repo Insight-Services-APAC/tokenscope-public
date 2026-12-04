@@ -136,9 +136,29 @@ The reusable spine is the **MCP server** (`plugin/.mcp.json` → `/api/v1/mcp`):
 every MCP client supports tools + prompts, so this is the cross-client surface.
 
 - **MCP tools** (talk to the server): `list_my_projects`, `list_activity_types`,
-  `my_usage`, `tag_session`, `resolve_repo_project`, `provision_emit`.
-- **MCP prompts** (orchestration skills, surfaced in Claude Code's slash menu
-  tagged **(MCP)**): `tokenscope-setup`, `tag`, `project`, `usage`. A prompt tells
+  `my_usage`, `tag_session`, `request_project`, `resolve_repo_project`,
+  `provision_emit`.
+- **MCP skills** (clients that support MCP skills, Claude Code among them): `setup`,
+  `tag`, `project`, `usage` and `how-we-attribute`. The client shows them under the
+  server's name. `how-we-attribute` is written for the person asking: their
+  region's activity types and the tagging guidance an admin wrote on the
+  Activity tags page, or a line saying none has been written.
+- **Forms** (clients that support MCP forms on protocol 2026-07-28, Claude Code
+  among them): `tag_session` with no budget and no activity asks with a form of
+  the person's own budgets and the activity types; moving a session that is
+  already on a budget names each source with its amount (spend on no project
+  included) and the target, and moves nothing until the person confirms; this
+  covers the form's "Not on a project" choice too, while a direct `tag_session`
+  call with `project_id: null` is the person's explicit answer and is applied
+  without a form; a source that changed since the confirmation asks again; "Not listed: request a new budget" and `request_project`
+  open the project request as a form (Business Units from the person's own
+  region only; an admin still approves it in TokenScope). Declining tags nothing.
+  Clients without forms get the same text answers as before.
+- **MCP prompts** (for clients without skills, surfaced in Claude Code's slash menu
+  tagged **(MCP)**): `tokenscope-setup`, `tag`, `project`, `usage`,
+  `how-we-attribute`. With the plugin installed, use the plugin command
+  `/tokenscope:setup` for setup; without it, the `setup` skill or the
+  `tokenscope-setup` prompt. A prompt tells
   the agent which tools to call; the agent does the genuinely local steps — a
   tool never writes the user's disk. It writes `.tokenscope` with its own file
   tool, and it **runs a script** for anything that touches the credential store:

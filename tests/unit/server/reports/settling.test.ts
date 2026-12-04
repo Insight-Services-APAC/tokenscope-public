@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * reports/settling — the settling matrix (build-design §5 / §7(6)):
- *   - each (provider, month, now) flips EXACTLY at settlesAt
- *   - open month → estimated (no horizon)
- *   - the string "finalised" is never emitted
- *   - a `settled` payload still carries closeRun: false (no close machinery)
- */
 import { describe, it, expect } from 'vitest'
 import {
   DEFAULT_GITHUB_SETTLE_DAYS,
@@ -14,19 +7,16 @@ import {
   settlingState,
 } from '../../../../server/reports/settling'
 
-const MONTH = '2026-05' // closes at 2026-06-01T00:00:00Z
+const MONTH = '2026-05'
 
 describe('providerStatesForWindow — the LEAST settled (last) month of a range', () => {
-  // Q2 window [Apr 1, Jul 1) viewed mid-July: April is fully settled, June is not.
   const now = new Date('2026-07-15T00:00:00.000Z')
   const q2 = { monthStr: null, endIso: '2026-07-01T00:00:00.000Z' }
 
   it('reports the LAST month state, never the over-settled start month', () => {
     const win = providerStatesForWindow(q2, now)
-    // Equals the last month (June), NOT the start month (April).
     expect(win).toEqual(providerStatesForMonth('2026-06', now))
     expect(providerStatesForMonth('2026-04', now).every((s) => s.state === 'settled')).toBe(true)
-    // June is still settling → the window must NOT overclaim "settled" off April.
     expect(win.some((s) => s.state !== 'settled')).toBe(true)
   })
 
@@ -49,7 +39,6 @@ describe('open month → estimated (no horizon)', () => {
 })
 
 describe('per-vendor horizons flip exactly at settlesAt', () => {
-  // anthropic +30d = 2026-07-01; github +7d = 2026-06-08; usage +35d = 2026-07-06.
   const cases: Array<{ vendor: 'anthropic' | 'github' | 'usage'; settlesAt: string }> = [
     { vendor: 'anthropic', settlesAt: '2026-07-01T00:00:00.000Z' },
     { vendor: 'github', settlesAt: '2026-06-08T00:00:00.000Z' },
@@ -66,9 +55,9 @@ describe('per-vendor horizons flip exactly at settlesAt', () => {
       expect(justBefore.closeRun).toBe(false)
 
       const atHorizon = settlingState(MONTH, vendor, horizon)
-      expect(atHorizon.state).toBe('settled') // flips exactly AT settlesAt
+      expect(atHorizon.state).toBe('settled')
       expect(atHorizon.settlesAt).toBe(settlesAt)
-      expect(atHorizon.closeRun).toBe(false) // provisional — no close run
+      expect(atHorizon.closeRun).toBe(false)
 
       const wellAfter = settlingState(MONTH, vendor, new Date('2026-09-01T00:00:00Z'))
       expect(wellAfter.state).toBe('settled')
@@ -77,7 +66,7 @@ describe('per-vendor horizons flip exactly at settlesAt', () => {
   }
 
   it('a closed month just after close is settling for anthropic but settled for github (shorter horizon)', () => {
-    const now = new Date('2026-06-09T00:00:00Z') // past github +7, before anthropic +30
+    const now = new Date('2026-06-09T00:00:00Z')
     expect(settlingState(MONTH, 'github', now).state).toBe('settled')
     expect(settlingState(MONTH, 'anthropic', now).state).toBe('settling')
     expect(settlingState(MONTH, 'usage', now).state).toBe('settling')
@@ -92,7 +81,7 @@ describe('github settle window is configurable (provider_enterprise; default 7)'
     const s = settlingState(MONTH, 'github', new Date('2026-06-10T00:00:00Z'), {
       githubSettleDays: 14,
     })
-    expect(s.state).toBe('settling') // 06-10 < 06-15 (close + 14d)
+    expect(s.state).toBe('settling')
     expect(s.settlesAt).toBe('2026-06-15T00:00:00.000Z')
   })
 })

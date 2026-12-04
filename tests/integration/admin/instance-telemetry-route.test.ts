@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/diagnostics/instance-telemetry — the client-vs-server
- * discriminator.
- *
- * This endpoint answers the ONE question that splits an attribution outage in
- * half, so its two dangerous failure modes are not "it 500s" but:
- *   - blaming the CLIENT when our own ingest probe failed, and
- *   - blaming US when nothing ever reached ingest.
- * Both produce a confident, plausible, wrong answer. Both are asserted below.
- *
- * The ingest side is driven by a REAL LocalCollectorReader pointed at a stub HTTP
- * store, not by a mocked reader: the mapping from "what the store returns" to
- * "what the verdict says" is the part that can silently invert, and a mock of the
- * reader would assert nothing about it.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
@@ -33,17 +18,8 @@ let finopsId: string
 let regionBId: string
 let ouBId: string
 
-/** Stub telemetry store: serves whatever `storeUsage` currently holds. */
 let server: http.Server
 let storeUsage: Array<{ tokens: number; tokenType: string; model: string; tsEvent: string }> = []
-/**
- * Counts requests that actually reached the stub store's `/usage` route —
- * i.e. that `LocalCollectorReader.instancePresence` (via getSessionUsage)
- * actually fired an HTTP call. Standing in for a spy on the reader: the
- * region-clamp test asserts this does NOT increase for a denied request, so
- * "the ingest probe never ran" is checked against the real network call, not
- * an assumption about the code path.
- */
 let usageRequestCount = 0
 
 function ev(opts: { session: Session; query?: Record<string, string> }) {
@@ -123,9 +99,8 @@ beforeAll(async () => {
   const [d] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-it-dev', email: 'it-dev@x.test', role: 'developer', regionId, orgUnitId: ouId }).returning()
   devId = d!.id
 
-  // A second region, for the region-clamp case — a region-A admin must never
-  // reach an instance whose instance_attestation row lives here.
   const [rb] = await t.db.insert(schema.region).values({ code: 'it-r-b', displayName: 'IT R B' }).returning()
+  // why(rls): a second region so a region-A admin's reach is tested against a real foreign row
   regionBId = rb!.id
   const [ob] = await t.db
     .insert(schema.orgUnit)
@@ -145,7 +120,7 @@ beforeAll(async () => {
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port
-  Reflect.deleteProperty(process.env, 'NUXT_TELEMETRY_READER') // → LocalCollectorReader
+  Reflect.deleteProperty(process.env, 'NUXT_TELEMETRY_READER')
   process.env.NUXT_AZURE_MONITOR_ENDPOINT = `http://127.0.0.1:${port}`
 }, 180_000)
 
@@ -159,7 +134,6 @@ afterEach(() => {
   usageRequestCount = 0
 })
 
-/** Enrol an instance; optionally with reported client versions. */
 async function enrol(opts: { plugin?: string; cli?: string } = {}): Promise<string> {
   const instanceId = randomUUID()
   await t.client.unsafe(`
@@ -259,20 +233,14 @@ describe('instance-telemetry — the verdict', () => {
   })
 
   it('returns the EVIDENCE behind the verdict, not just the verdict', async () => {
-    // An operator has to be able to check the working. A verdict with no counts
-    // and no timestamps is an assertion, and this endpoint exists precisely
-    // because assertions about where telemetry went could not be checked.
     const id = await enrol()
     storeUsage = [usageAt(20), usageAt(2)]
     await seedAttribution(id, 3)
     const res = (await handler(ev({ session: admin(), query: { instanceId: id, hours: '168' } }))) as Resp
     expect(res.instanceId).toBe(id)
-    // The window is echoed: which window was measured is part of the answer, and
-    // a verdict read against an unstated window is not interpretable.
     expect(res.windowHours).toBe(168)
     expect(res.ingest.records).toBe(2)
     expect(res.ingest.usageRecords).toBe(2)
-    // The seen-range, so "it stopped on the 16th" is visible rather than inferred.
     expect(new Date(res.ingest.firstSeen!).getTime()).toBeLessThan(new Date(res.ingest.lastSeen!).getTime())
     expect(res.attribution.records).toBe(1)
     expect(res.attribution.firstTsEvent).toBeTruthy()
@@ -281,10 +249,8 @@ describe('instance-telemetry — the verdict', () => {
   })
 
   it('the window BOUNDS both sides — records outside it count for neither', async () => {
-    // A comparison across mismatched windows would look authoritative while
-    // contrasting unrelated populations. Both sides must honour the same bound.
     const id = await enrol()
-    storeUsage = [usageAt(200)] // ~8 days ago
+    storeUsage = [usageAt(200)]
     await seedAttribution(id, 200)
     const narrow = (await handler(ev({ session: admin(), query: { instanceId: id, hours: '24' } }))) as Resp
     expect(narrow.ingest.records).toBe(0)
@@ -295,11 +261,9 @@ describe('instance-telemetry — the verdict', () => {
   })
 
   it('an UNREADABLE ingest side is UNANSWERABLE — never "the client sent nothing"', async () => {
-    // The endpoint's worst possible behaviour: our probe breaks and we blame the
-    // device. Simulated by pointing the reader at a dead port.
     const id = await enrol()
     const good = process.env.NUXT_AZURE_MONITOR_ENDPOINT
-    process.env.NUXT_AZURE_MONITOR_ENDPOINT = 'http://127.0.0.1:1' // nothing listens
+    process.env.NUXT_AZURE_MONITOR_ENDPOINT = 'http://127.0.0.1:1'
     try {
       const res = (await handler(ev({ session: admin(), query: { instanceId: id, hours: '168' } }))) as Resp
       expect(res.ingest.reachable).toBe(false)
@@ -330,11 +294,7 @@ describe('instance-telemetry — the client version claims', () => {
     const res = (await handler(ev({ session: admin(), query: { instanceId: id } }))) as Resp
     expect(res.instance?.clientPluginVersion).toBe('0.1.27')
     expect(res.instance?.clientCliVersion).toBe('2.1.212')
-    // WHEN they were reported, so a stale reading from a device that has since
-    // stopped reporting is not mistaken for a current one.
     expect(res.instance?.clientVersionAt).toBeTruthy()
-    // Liveness alongside it — 'behind by N days' means something different for a
-    // device that is still minting than for one that has been closed.
     expect(res.instance?.lastBearerAt).toBeTruthy()
     expect(res.instance?.endedAt).toBeNull()
   })
@@ -366,9 +326,6 @@ describe('instance-telemetry — the client version claims', () => {
   })
 
   it('an UNKNOWN instance id (genuinely does not exist) degrades to unanswerable, without probing ingest', async () => {
-    // No requireRegionScope call is possible here — there is no region to
-    // clamp against — so this must degrade the same way a failed probe does,
-    // rather than ever reaching the ingest probe for an id nobody has issued.
     const before = usageRequestCount
     const res = (await handler(ev({ session: admin(), query: { instanceId: randomUUID() } }))) as Resp
     expect(res.known).toBe(false)
@@ -380,23 +337,8 @@ describe('instance-telemetry — the client version claims', () => {
   })
 
   it('an instance that EXISTS in a DIFFERENT region is DENIED (403) before any of its data is read', async () => {
-    /*
-     * The disclosure this guards. RLS on instance_attestation is INERT at
-     * runtime (the app connects as the table owner, which Postgres never
-     * subjects to RLS regardless of policy or GUCs), so the row for a
-     * region-B instance comes back from the SELECT regardless of the
-     * caller's region — the OLD `inst === null` check could never catch this
-     * case; it only ever fired for a truly nonexistent id (the case above).
-     * The explicit `requireRegionScope` call is the real gate, and it must
-     * run BEFORE the teammate email is read, BEFORE the ledger count, and
-     * BEFORE the ingest probe — clamping after any of those would leave the
-     * disclosure intact even though the final response looked denied.
-     */
     const instanceId = randomUUID()
     const regionBTeammateEmail = 'it-dev-b@x.test'
-    // A REAL region-B teammate — so the LEFT JOIN would actually surface an
-    // email if the clamp failed to run before the read. Without this, a null
-    // teammate_id would make "no email leaked" true for the wrong reason.
     const [devB] = await t.db
       .insert(schema.teammate)
       .values({ entraOid: 'oid-it-dev-b', email: regionBTeammateEmail, role: 'developer', regionId: regionBId, orgUnitId: ouBId })
@@ -413,25 +355,19 @@ describe('instance-telemetry — the client version claims', () => {
     const before = usageRequestCount
     let caught: unknown
     try {
-      await handler(ev({ session: admin(), query: { instanceId } })) // region-A admin
+      await handler(ev({ session: admin(), query: { instanceId } }))
       throw new Error('expected the handler to reject with a 403')
     } catch (err) {
       caught = err
     }
     expect(caught).toMatchObject({ statusCode: 403 })
 
-    // No teammate email — not even indirectly, via the rejected error's own
-    // shape (RFC-9457 problem-details body).
     expect(JSON.stringify(caught)).not.toContain(regionBTeammateEmail)
 
-    // The ingest probe (which would hit the stub store's `/usage` route) must
-    // never have fired: the region clamp runs before it.
     expect(usageRequestCount).toBe(before)
   })
 })
 
-// Current-org lens (§3.2): the clamp follows where the device's teammate sits NOW, so the
-// admin who sees the device on the attribution-gaps list can also diagnose it.
 describe('instance-telemetry — region clamp follows the teammate, not the attestation stamp', () => {
   it('a device stamped region A whose teammate now sits in B: denied to A, served to B with its ledger', async () => {
     const instanceId = randomUUID()
@@ -462,7 +398,6 @@ describe('instance-telemetry — region clamp follows the teammate, not the atte
     const adminBSession: Session = { teammateId: adminB!.id, email: 'it-admin-b@x.test', displayName: 'Admin B', role: 'admin', regionId: regionBId, orgPath: 'it-b.svc' }
     const r = (await handler(ev({ session: adminBSession, query: { instanceId } }))) as Resp
     expect(r.known).toBe(true)
-    // Its records are stamped region A; the ledger count must not drop them for that.
     expect(r.attribution.records).toBe(1)
   })
 })

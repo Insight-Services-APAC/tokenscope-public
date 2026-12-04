@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * The inbox page's bulk actions and older pages (#574, #569), from the external
- * review of round 2 sprint 1:
- *   - a selection past the route's 200-id limit goes in chunks, not a 400;
- *   - a "Load more" answer that arrives after the list was reloaded is dropped,
- *     never appended as duplicates;
- *   - "Mark all N read" names the server's unread count and posts the filters.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
@@ -105,14 +97,12 @@ describe('inbox bulk actions', () => {
     vi.stubGlobal('$fetch', vi.fn((url: string) => {
       if (url.includes('cursor=')) {
         olderCalls += 1
-        // The first older page is slow; the reload's replay of it is not.
         return olderCalls === 1 ? new Promise((r) => { releaseOlder = r }) : Promise.resolve(older)
       }
       return Promise.resolve({ changed: 1, not_changed: [] })
     }))
     const w = await mountPage()
     await w.find('[data-testid="inbox-load-more"]').trigger('click')
-    // An action reloads the list while the older page is still in flight.
     await w.findAll('[data-testid="inbox-row-select"]')[0]!.setValue(true)
     await w.find('[data-testid="inbox-bulk-read"]').trigger('click')
     await flushPromises()
@@ -141,7 +131,6 @@ describe('inbox bulk actions', () => {
     await w.find('[data-testid="inbox-load-more"]').trigger('click')
     await flushPromises()
     expect(w.findAll('[data-testid="inbox-row-select"]')).toHaveLength(60)
-    // Act on row 55 (an older page); while the replay is in flight it stays.
     await w.findAll('[data-testid="inbox-row-select"]')[54]!.setValue(true)
     await w.find('[data-testid="inbox-bulk-read"]').trigger('click')
     await flushPromises()

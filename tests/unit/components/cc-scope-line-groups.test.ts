@@ -1,7 +1,3 @@
-/*
- * CcScopeLine (#635): the Business Unit picker is grouped by region when the
- * reader's units span more than one, with their own unit first under "Yours".
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import CcScopeLine from '../../../app/components/reporting/cost-centre/CcScopeLine.vue'

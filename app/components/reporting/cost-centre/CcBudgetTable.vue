@@ -1,21 +1,4 @@
 <script setup lang="ts">
-/*
- * CcBudgetTable — the ranked BUDGET RISK LIST (the Cost-Centre scope's answer to
- * "which cost-centres are burning fastest, and which are at budget risk?").
- *
- * Replaces the old card-wall of near-identical "$X of no allocation / on track
- * within budget" tiles with a dense, scannable ranked list: one row per cost
- * centre (server-sorted by burn desc), each showing name + region, burn $, a RAG
- * utilisation bar with allocation context, the run-rate "on track for $X", and the
- * projected budget-exhaustion date when applicable. Rows are one accessible
- * <button> each — a click drills into that cost-centre's finance view.
- *
- * COLOUR DISCIPLINE: the utilisation bar + status chip are RAG (ragColor via the
- * shared classifier) — a BUDGET STATUS, the one place RAG is legitimate. The
- * run-rate is NEUTRAL carbon (a projection, not a status). A cost centre with no
- * allocation renders a CLEAN "No budget set" state (muted, with a hint) — never a
- * fake "on track within budget".
- */
 import { computed } from 'vue'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
 import { costCentreBudgetState, type CostCentreBudgetState } from '#shared/reports/types'
@@ -26,7 +9,6 @@ import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
 const props = withDefaults(
   defineProps<{
     cards: CostCentreCard[]
-    /** Active lens: usage shows §A burn as the primary figure, chargeback shows §B chargeUsd. */
     lane?: ReportLane
   }>(),
   { lane: 'usage' },
@@ -36,12 +18,6 @@ const emit = defineEmits<{ select: [ccId: string] }>()
 const isChargeback = computed(() => props.lane === 'chargeback')
 const primaryLabel = computed(() => (isChargeback.value ? 'Chargeback' : 'Burn'))
 
-/*
- * The shared classifier's own union (D26 added `not-started`), aliased rather
- * than re-declared: a local copy is a second definition that drifts, and every
- * `Record<BudgetState, …>` below is the compiler gate that makes a new member
- * impossible to ignore.
- */
 type BudgetState = CostCentreBudgetState
 
 interface RowVm {
@@ -53,7 +29,6 @@ interface RowVm {
   utilLabel: string
   runRate: string | null
   exhaustion: string | null
-  /** Allocation set but zero burn — the $0 is "nothing tagged", not "no data". */
   zeroBurnTagged: boolean
 }
 
@@ -61,12 +36,9 @@ const STATUS_LABEL: Record<BudgetState, string> = {
   over: 'Over budget',
   warn: 'Near budget',
   ok: 'On track',
-  // The word `useRagState.ts:183` and both prototypes already use — never
-  // a second name (`idle`) for one fact.
   'not-started': 'Not started',
   none: 'No budget set',
 }
-// Literal class strings (a map, so Tailwind sees them) — the bar fill + status text.
 const BAR_CLASS: Record<BudgetState, string> = {
   over: 'bg-rag-red',
   warn: 'bg-rag-amber',
@@ -88,8 +60,6 @@ const TEXT_CLASS: Record<BudgetState, string> = {
   'not-started': 'text-carbon-3',
   none: 'text-carbon-3',
 }
-// A thin left accent makes at-risk rows pop in the scan; healthy/no-budget rows
-// keep a transparent accent so the left edge still aligns.
 const ACCENT_CLASS: Record<BudgetState, string> = {
   over: 'border-l-rag-red',
   warn: 'border-l-rag-amber',
@@ -107,8 +77,6 @@ const rows = computed<RowVm[]>(() => {
       state,
       statusLabel: STATUS_LABEL[state],
       hasAlloc,
-      // Clamp the visible fill at 100% — an over-budget bar reads full-red, the
-      // exact % is spelled out beside it.
       fillPct: hasAlloc ? Math.min((card.utilisation ?? 0) * 100, 100) : 0,
       utilLabel: hasAlloc ? fmtPct(card.utilisation) : '',
       runRate: card.forecast ? fmtUsd(card.forecast.projectedUsd) : null,
@@ -116,13 +84,9 @@ const rows = computed<RowVm[]>(() => {
       zeroBurnTagged: card.allocationUsd > 0 && card.burnUsd === 0,
     }
   })
-  // The server sorts cards by §A burn. In chargeback mode the shown figure is §B
-  // chargeUsd, so re-rank by it — otherwise the rank numerals descend by a burn key
-  // the user can no longer see and the §B figures look non-monotonic (round-2 #1).
   return isChargeback.value ? [...mapped].sort((a, b) => b.card.chargeUsd - a.card.chargeUsd) : mapped
 })
 
-// Compact RAG legend (colour + label, never colour alone) for the header.
 const LEGEND: { state: BudgetState; label: string }[] = [
   { state: 'over', label: 'Over' },
   { state: 'warn', label: 'Near' },
@@ -136,7 +100,6 @@ const LEGEND: { state: BudgetState; label: string }[] = [
     class="bg-white rounded-xl border border-calm-2/80 shadow-[0_1px_2px_rgba(62,51,45,0.03)] overflow-hidden"
     data-testid="cc-budget-table"
   >
-    <!-- Header -->
     <header class="px-4 sm:px-5 py-4 border-b border-calm-1 flex items-baseline justify-between gap-4 flex-wrap">
       <div class="min-w-0">
         <h3 class="text-sm font-semibold text-carbon-1">Budget tracker</h3>
@@ -162,7 +125,6 @@ const LEGEND: { state: BudgetState; label: string }[] = [
       </ul>
     </header>
 
-    <!-- Rows -->
     <ul class="divide-y divide-calm-1">
       <li v-for="(row, i) in rows" :key="row.card.id">
         <button
@@ -173,12 +135,10 @@ const LEGEND: { state: BudgetState; label: string }[] = [
           :data-state="row.state"
           @click="emit('select', row.card.id)"
         >
-          <!-- Rank -->
           <span class="hidden md:flex items-center justify-center text-[12px] font-semibold text-carbon-3 tabular-nums">
             {{ i + 1 }}
           </span>
 
-          <!-- Name + region -->
           <div class="min-w-0">
             <div class="text-[14px] font-semibold text-carbon truncate group-hover:text-brand-harmony transition-colors">
               {{ row.card.displayName }}
@@ -188,7 +148,6 @@ const LEGEND: { state: BudgetState; label: string }[] = [
             </div>
           </div>
 
-          <!-- Primary figure — §A burn (usage lane) ⇄ §B chargeback (bill lane) -->
           <div class="md:text-right">
             <div class="md:hidden text-[10px] font-bold uppercase tracking-[1px] text-carbon-3 mb-0.5">{{ primaryLabel }}</div>
             <div class="text-[16px] font-bold tabular-nums text-carbon leading-none">
@@ -203,14 +162,30 @@ const LEGEND: { state: BudgetState; label: string }[] = [
               class="mt-1 text-[10px] text-carbon-3 italic"
               :data-testid="`cc-row-no-tagged-${row.card.code}`"
             >no tagged usage</div>
+            <div
+              v-if="isChargeback && row.card.m365"
+              class="mt-1 text-[10px] text-carbon-3 normal-case tracking-normal md:whitespace-nowrap"
+              :data-testid="`cc-row-m365-${row.card.code}`"
+              :title="row.card.m365.dollarsIncomplete"
+            >
+              <span class="inline-block w-1.5 h-1.5 rounded-full mr-1" style="background: var(--lane-m365)" aria-hidden="true" />
+              Microsoft 365 Copilot
+              <template v-if="row.card.m365.dollarsIncomplete">{{ Math.round(row.card.m365.credits).toLocaleString('en-US') }} credits, {{ row.card.m365.dollarsIncomplete }}</template>
+              <template v-else>{{ fmtUsd(row.card.m365.indicativeUsd) }}</template>
+              (indicative, not charged)
+            </div>
           </div>
 
-          <!-- Utilisation bar + allocation context (RAG budget status). The RAG chip,
-               util% and bar are §A burn-vs-allocation — they describe the BURN, not the
-               §B chargeback figure — so they are SUPPRESSED in chargeback mode; only the
-               allocation context stays (the finance user gets the figure + its budget). -->
           <div class="min-w-0">
-            <template v-if="!isChargeback">
+            <div
+              v-if="!isChargeback && row.card.burnIncomplete"
+              class="text-[11px] text-carbon-3"
+              :data-testid="`cc-row-incomplete-${row.card.code}`"
+            >
+              No budget status: Microsoft 365 Copilot {{ row.card.burnIncomplete }}.
+              <template v-if="row.card.allocationUsd > 0">{{ fmtUsd(row.card.allocationUsd) }} allocated.</template>
+            </div>
+            <template v-else-if="!isChargeback">
               <div class="flex items-center justify-between gap-2 mb-1">
                 <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold" :class="TEXT_CLASS[row.state]">
                   <span class="w-1.5 h-1.5 rounded-full shrink-0" :class="DOT_CLASS[row.state]" aria-hidden="true" />
@@ -241,9 +216,6 @@ const LEGEND: { state: BudgetState; label: string }[] = [
             </div>
           </div>
 
-          <!-- Run-rate (neutral) + projected exhaustion (amber) — both are §A burn
-               projections ("on track for $X" / budget-exhaustion date), so they do NOT
-               describe the §B chargeback figure and are SUPPRESSED in chargeback mode. -->
           <div class="md:text-right space-y-1">
             <template v-if="!isChargeback">
               <div v-if="row.runRate" class="tabular-nums">
@@ -258,11 +230,10 @@ const LEGEND: { state: BudgetState; label: string }[] = [
               >
                 <span aria-hidden="true">⚠</span> budget runs out ~{{ row.exhaustion }}
               </div>
-              <div v-else-if="!row.runRate" class="text-[11px] text-carbon-3 italic">actual for the month</div>
+              <div v-else-if="!row.runRate && !row.card.burnIncomplete" class="text-[11px] text-carbon-3 italic">actual for the month</div>
             </template>
           </div>
 
-          <!-- Drill chevron -->
           <span class="hidden md:flex items-center justify-center text-carbon-3 group-hover:text-brand-harmony transition-colors" aria-hidden="true">
             ›
           </span>

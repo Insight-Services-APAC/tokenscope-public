@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * translatePgConstraintError — the SYS-2 SQLSTATE → HTTP translator.
- *
- * Must catch the code whether it surfaces bare (`.code`, postgres-js) or
- * wrapped (`.cause.code`, DrizzleQueryError), map to the configured
- * 409/404, and RETHROW anything unmapped untouched.
- */
 import { describe, it, expect } from 'vitest'
 import { isError } from 'h3'
 import { translatePgConstraintError } from '../../../server/utils/pg-constraint-error'

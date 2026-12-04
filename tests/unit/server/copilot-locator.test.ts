@@ -1,9 +1,3 @@
-/**
- * #458: the Copilot skills and the server's redeem_command find the plugin's
- * scripts under a marketplace install AND a direct (path) install, and never in
- * a direct folder that belongs to another plugin. The fragment runs in real sh
- * against a throwaway HOME.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -68,8 +62,6 @@ describe.skipIf(process.platform === 'win32')('copilotScriptLocator (POSIX sh)',
     expect(locate()).toBe(market)
   })
 
-  // Copilot review on PR 496: a DIRECT folder named tokenscope-copilot matched the
-  // marketplace glob and skipped the manifest check.
   it('a direct folder called tokenscope-copilot still needs its manifest to name tokenscope', () => {
     install('_direct/tokenscope-copilot', 'unrelated-plugin')
     expect(locate()).toBe('')
@@ -100,7 +92,6 @@ describe('every Copilot locator uses the same fragment', () => {
   ])('%s quotes it for %s', (file, script) => {
     const text = readFileSync(join(ROOT, file), 'utf8')
     expect(text).toContain(copilotScriptLocator(script))
-    // No lookup of the plugin's scripts survives outside a full fragment.
     let rest = text
     for (const f of ['status.mjs', 'device-id.mjs', 'copilot-redeem.mjs', 'copilot-session.mjs']) rest = rest.split(copilotScriptLocator(f)).join('')
     expect(rest).not.toContain('ls -d "$HOME"/.copilot/installed-plugins')

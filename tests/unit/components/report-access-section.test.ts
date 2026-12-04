@@ -1,23 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ReportAccessSection — grant/revoke contract for the per-teammate
- * report-access surface (mig 0129), which replaces the retired org-wide
- * report-visibility dial (report-visibility-section.test.ts). Model: that
- * suite's render + toast + mocked-$fetch shape, plus CouOwnersModal's
- * search/assign/revoke mechanics.
- *
- * Contract under test:
- *  - renders one row per grant: "System (migration)" fallback for a null
- *    granted_by_name, an em-dash for a null expiry, an 'Expired' badge (with
- *    the row action still offered) for status:'expired';
- *  - grant flow: search → pick → permission → confirm → POST body asserted
- *    ({ teammate_id, permission, expires_at? });
- *  - the picker offers exactly the positive permissions (no deny option);
- *  - a served RFC-9457 error on grant surfaces via the err toast, no
- *    `changed` emit;
- *  - the row action is one button, two clicks (arm, then fire) → DELETE with
- *    the row's id, emits `changed`.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ReportAccessSection from '../../../app/components/admin/ReportAccessSection.vue'
@@ -68,7 +49,6 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-/** Type search text and let useDebouncedSearch's 250ms window elapse. */
 async function search(wrapper: ReturnType<typeof mountSection>, term: string) {
   await wrapper.find('[data-testid="report-access-search"]').setValue(term)
   await wrapper.find('[data-testid="report-access-search"]').trigger('input')
@@ -78,31 +58,47 @@ async function search(wrapper: ReturnType<typeof mountSection>, term: string) {
 }
 
 describe('ReportAccessSection', () => {
-  it('renders one row per grant: migration fallback, em-dash expiry, Expired badge', () => {
+  it('renders one row per person, with what they can see, "No end date" and an Ended badge', () => {
     const wrapper = mountSection()
     expect(wrapper.find('[data-testid="report-access-section"]').exists()).toBe(true)
     const rows = wrapper.findAll('tbody tr')
     expect(rows).toHaveLength(2)
 
     expect(rows[0]!.text()).toContain('Priya Iyer')
-    expect(rows[0]!.text()).toContain('System (migration)')
-    expect(rows[0]!.text()).toContain('—')
+    expect(rows[0]!.text()).toContain('the system (migration)')
+    expect(rows[0]!.text()).toContain('No end date')
+    expect(rows[0]!.text()).not.toContain('\u2014')
     expect(rows[0]!.find('[data-testid^="report-access-status-"]').exists()).toBe(false)
 
     expect(rows[1]!.text()).toContain('Mara Holloway')
     expect(rows[1]!.text()).toContain('Lena Park')
     const statusBadge = wrapper.find('[data-testid="report-access-status-9a1e0000-0000-4000-8000-000000000002"]')
     expect(statusBadge.exists()).toBe(true)
-    expect(statusBadge.text()).toContain('Expired')
-    // Revoke stays available on an expired grant (B3).
+    expect(statusBadge.text()).toContain('Ended')
     expect(
       wrapper.find('[data-testid="report-access-revoke-9a1e0000-0000-4000-8000-000000000002"]').exists(),
     ).toBe(true)
+    expect(wrapper.text()).not.toMatch(/WIDEN|SEE\b/)
+  })
+
+  it('a person holding both permissions is one row listing both, each removable on its own', () => {
+    const base = fixture()
+    const wrapper = mountSection({
+      grants: [
+        ...base.grants,
+        { ...base.grants[0]!, id: '9a1e0000-0000-4000-8000-000000000003', permission: 'finance' },
+      ],
+    })
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.text()).toContain('Operational reporting')
+    expect(rows[0]!.text()).toContain('Finance reporting')
+    expect(rows[0]!.findAll('[data-testid^="report-access-revoke-"]')).toHaveLength(2)
   })
 
   it('empty state names what baseline access everyone already has', () => {
     const wrapper = mountSection({ grants: [] })
-    expect(wrapper.text()).toContain('No grants yet')
+    expect(wrapper.text()).toContain('No one has extra access yet')
     expect(wrapper.text()).toContain('role and Business Unit ownership')
   })
 
@@ -221,7 +217,7 @@ describe('ReportAccessSection', () => {
     expect(wrapper.find('[data-testid="report-access-permission-revoke-all"]').exists()).toBe(false)
   })
 
-  it('revoke: one button, two clicks — arm, then DELETE + emit changed', async () => {
+  it('remove access: one button, two clicks — arm, then DELETE + emit changed', async () => {
     const fetchMock = vi.fn(async (url: string, opts?: { method?: string }) => {
       if (opts?.method === 'DELETE') return { revoked: true, id: '9a1e0000-0000-4000-8000-000000000001' }
       throw new Error(`unexpected fetch ${url} ${opts?.method ?? 'GET'}`)

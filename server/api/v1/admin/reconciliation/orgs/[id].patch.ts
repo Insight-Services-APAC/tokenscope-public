@@ -1,22 +1,4 @@
-/*
- * PATCH /api/v1/admin/reconciliation/orgs/{id} — update a provider_org's
- * mutable fields: displayName, reconciliationMode, billing, apiKind,
- * credentialSecretName, providerEnterpriseId, notes.
- *
- * provider + external_org_id are IMMUTABLE here: provider flips the api_kind
- * invariant + the credential env-prefix, and external_org_id is half the UNIQUE
- * identity — re-keying an onboarded org is a delete+create, not a patch.
- *
- * Every supplied field is merged onto the current row and the FULL CHECK
- * invariant set is re-validated (mig 0063 api_kind + reconciled-credential +
- * charset), so a partial PATCH can't leave the row in a state the DB CHECK would
- * reject. Nullable fields use an explicit-null convention: omit a key to leave it
- * unchanged, pass null to clear it.
- *
- * RBAC: requireRole(admin) + assertSameOrigin. Audited. An unmapped org
- * (region_id IS NULL) or a changed credentialSecretName is platform-admin only.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -44,10 +26,11 @@ import {
   type ReconciliationMode,
 } from '../../../../../reconciliation/provider-validation'
 import type { AnthropicApiKind } from '../../../../../reconciliation/adapters/registry'
+import { withStatementLimit, ADMIN_INLINE_STATEMENT_LIMIT_MS } from '../../../../../db/statement-limit'
+import { clientAddress } from '../../../../../utils/client-address'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-// Each key OPTIONAL: omit to leave unchanged. Nullable keys accept null to clear.
 const Body = z
   .object({
     displayName: z.string().min(1).max(200).optional(),
@@ -56,12 +39,7 @@ const Body = z
     apiKind: apiKindSchema.nullish(),
     credentialSecretName: credentialSecretNameSchema.nullish(),
     providerEnterpriseId: z.string().regex(UUID_RE).nullish(),
-    // ADR-0010 D4: the region this license-org bills to (regionForLicenseOrg / the bill-
-    // driven provisioner's floor). null clears it.
     regionId: z.string().regex(UUID_RE).nullish(),
-    // Reporting-consolidation Wave 0 (mig 0079): the GitHub-org → cost-owning-unit map. The
-    // org's POOLED Copilot bill (copilot_pool_bill) homes to this CoU. null clears it (→ the
-    // visible unallocated bucket). Must reference a cost-owning org_unit.
     costOwningUnitId: z.string().regex(UUID_RE).nullish(),
     notes: z.string().max(2000).nullish(),
   })
@@ -109,15 +87,9 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'provider-org id')
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
-  // Region-scope, DESTINATION half: a region admin may only route a
-  // provider_org INTO their own region. The SOURCE half — may they touch this
-  // org at all — is clamped below against the row's own region_id, because a
-  // guard that keys on what the caller SENT is skipped by simply omitting the
-  // field. (The admin UI always round-trips regionId, so this was invisible
-  // through the UI and reachable by any raw API caller.)
   if (body.regionId) await requireRegionScope(event, body.regionId)
 
   const has = (k: keyof typeof body) => Object.prototype.hasOwnProperty.call(body, k)
@@ -133,9 +105,6 @@ export default defineEventHandler(async (event) => {
       FROM provider_org WHERE id = ${id}::uuid LIMIT 1
     `)
     const cur = [...rows][0]
-    // ONE factory, thrown by both the unknown-id path and the region-denied path
-    // below — see [id].delete.ts. Two similar literals would drift and re-open
-    // the existence oracle.
     const notFound = () =>
       createError({
         statusCode: 404,
@@ -150,13 +119,6 @@ export default defineEventHandler(async (event) => {
     if (!cur) throw notFound()
     const provider = cur.provider as Provider
 
-    // ADR-0011 D11 (Required outcome 4): once governance is activated,
-    // provider_org.billing is meaningless for GitHub (the enterprise is
-    // authoritative) — reject the write with a clear, actionable 409 instead
-    // of letting it silently no-op or falling through to the DB trigger's raw
-    // constraint error (mig 0104's provider_org_billing_lock_trg is the
-    // defence-in-depth backstop for a caller that bypasses this app-level
-    // gate entirely, not the primary UX).
     if (has('billing') && provider === 'github' && cutoverStatus === 'activated') {
       throw createError({
         statusCode: 409,
@@ -171,15 +133,10 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Region-scope, SOURCE half. Clamp on the row's CURRENT region so a region-A
-    // admin cannot patch any field of a region-B-mapped org by omitting regionId
-    // from the body. Runs AFTER the 404 above so the endpoint never becomes an
-    // existence oracle for another region's org ids, and inside the transaction
-    // so a denial rolls back — same shape as orgs/[id].delete.ts.
+    // why(security): a foreign-region denial must be the identical 404 an unknown id gets, or it is an existence oracle.
     if (cur.region_id) await requireRegionScopeOrNotFound(event, cur.region_id, notFound())
     else if (!isPlatformAdmin(caller.role)) platformAdminOnly('An unmapped provider org (no region) is estate-wide; only an Admin may write it.')
 
-    // Merge supplied fields onto current to validate the resulting row.
     const nextMode: ReconciliationMode = has('reconciliationMode')
       ? body.reconciliationMode!
       : (cur.reconciliation_mode as ReconciliationMode)
@@ -196,9 +153,6 @@ export default defineEventHandler(async (event) => {
     if (nextCred !== cur.credential_secret_name && !isPlatformAdmin(caller.role)) {
       platformAdminOnly('The credential namespace is deployment-wide; only an Admin may assign credentialSecretName.')
     }
-    // An Anthropic org with no key of its own falls back to its enterprise's key
-    // (resolveOrgCredential), so the link is a credential assignment. GitHub's link is the
-    // billing-unit picker region admins are meant to use.
     if (
       provider === 'anthropic' &&
       has('providerEnterpriseId') &&
@@ -213,11 +167,6 @@ export default defineEventHandler(async (event) => {
     const credErr = validateReconciledCredential(provider, nextMode, nextCred)
     if (credErr) badRequest(credErr)
 
-    // Key-shape write-guard (anthropic only): when the patch touches api_kind OR the
-    // credential and a key is ALREADY wired for the (merged) credential name, the
-    // key's prefix must match the (merged) api_kind. Rejects e.g. flipping an
-    // sk-ant-admin01-keyed org to enterprise-analytics. Skipped when no key is wired
-    // (key-presence is surfaced separately). The key is NEVER echoed.
     if (
       provider === 'anthropic' &&
       nextApiKind &&
@@ -235,7 +184,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Mapped region (when set) must exist (ADR-0010 D4).
     if (has('regionId') && body.regionId != null) {
       const regRows = await tx.execute<{ id: string }>(sql`
         SELECT id::text AS id FROM region WHERE id = ${body.regionId}::uuid LIMIT 1
@@ -254,10 +202,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Mapped cost-owning unit (when set) must exist AND be a cost-owning unit (Copilot pooled
-    // chargeback homes here — a non-CoU target would silently never surface as a charge). When
-    // the (merged) region is set, the CoU must also live in THAT region — routed through the
-    // shared assertOrgUnitInRegion helper, not a hand-rolled variant.
     if (has('costOwningUnitId') && body.costOwningUnitId != null) {
       if (nextRegionId) {
         await assertOrgUnitInRegion(tx, {
@@ -295,13 +239,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // R2: the SAME consistency rule, reached by the other field combination. Moving an
-    // org between regions with a body that carries ONLY regionId leaves the existing
-    // cost_owning_unit_id untouched and, before this check, unrevalidated — so the org
-    // ends up in region B while its pooled Copilot chargeback still homes to a CoU in
-    // region A. Nothing at the DB level prevents it: provider_org has no FK or CHECK
-    // tying cost_owning_unit_id to region_id. The block above only fires when the body
-    // supplies costOwningUnitId, which a pure region move does not.
     if (has('regionId') && !has('costOwningUnitId') && cur.cost_owning_unit_id && nextRegionId) {
       await assertOrgUnitInRegion(tx, {
         orgUnitId: cur.cost_owning_unit_id,
@@ -318,7 +255,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Linked enterprise (when set) must exist + share provider.
     if (has('providerEnterpriseId') && body.providerEnterpriseId != null) {
       const entRows = await tx.execute<{ provider: string }>(sql`
         SELECT provider FROM provider_enterprise WHERE id = ${body.providerEnterpriseId}::uuid LIMIT 1
@@ -343,7 +279,6 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // Build the SET list from only the supplied fields.
     const sets = []
     if (has('displayName')) sets.push(sql`display_name = ${body.displayName}`)
     if (has('reconciliationMode')) sets.push(sql`reconciliation_mode = ${nextMode}`)
@@ -397,42 +332,21 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    // A billing edit recomputes this org's rows NEWEST FIRST in the request, for
-    // up to GOVERNANCE_PATCH_BUDGET_MS, so the current month reflects it on
-    // commit — unless a month it touches is locked elsewhere, in which case the
-    // in-request recompute is skipped rather than waited for. Either way, rows
-    // this request does not reach (`complete: false`) are converged by the
-    // governance-recompute worker's ascending sweep, which revisits every row
-    // within (ceil(N / R) + 1) × 15 min (the bound its header derives). The
-    // billing edit commits regardless. A no-op pre-activation (see the identical
-    // note in enterprises/[id].patch.ts).
-    // Reachable only for anthropic here: a github billing edit was already
-    // rejected above once activated, and pre-activation the legacy heuristic
-    // ignores `billing` entirely for both providers.
     const governanceRecompute = has('billing')
       ? await recomputeScopeNewestFirst(tx, { providerOrgId: id })
       : { complete: true }
 
-    // Targeted governance-key resweep (design §8.4) — linking this org to an
-    // enterprise may resolve previously-unresolved rows keyed by it.
-    //
-    // ON THE REQUEST LANE DELIBERATELY (docs/design/rls-enforcement.md §2, "the
-    // six handlers"): its scope is an explicit parameter (org id + provider +
-    // external id), not the caller's region; its tables carry no RLS; and it
-    // must observe the UPDATE above, which no other connection can see until
-    // this transaction commits. Same for recomputeScopeNewestFirst, scoped by
-    // { providerOrgId }.
     if (has('providerEnterpriseId')) {
-      await resweepProviderOrgReferences(tx, {
-        providerOrgId: id,
-        provider,
-        externalOrgId: cur.external_org_id,
-        providerEnterpriseId: body.providerEnterpriseId ?? null,
-      })
+      await withStatementLimit(tx, ADMIN_INLINE_STATEMENT_LIMIT_MS, () =>
+        resweepProviderOrgReferences(tx, {
+          providerOrgId: id,
+          provider,
+          externalOrgId: cur.external_org_id,
+          providerEnterpriseId: body.providerEnterpriseId ?? null,
+        }),
+      )
     }
 
-    // `governanceRecompute` is always present (additive): `complete: true` when
-    // billing was not edited, since no recompute is owed by this request.
     return { id, updated: true, governanceRecompute }
   })
 })

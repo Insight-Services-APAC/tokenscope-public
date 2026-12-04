@@ -1,11 +1,3 @@
-/*
- * GET /api/v1/admin/repos?region={regionId} — region-scoped repo
- * mappings for the admin Repos tab (design-notes §Screen 5).
- *
- * Joins repo_project_map → project to keep the rows scoped to the
- * requested region. Empty in MVP-Lite (no repos seeded); the tab
- * still renders, with an UiEmptyState in the table.
- */
 import { defineEventHandler } from 'h3'
 import { getValidated } from '../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
@@ -34,9 +26,6 @@ export default defineEventHandler(async (event) => {
   const query = await getValidated(event, Query)
   await requireRegionScope(event, query.region)
 
-  // Rows + a real COUNT(*) in ONE RLS transaction (API-8 — `total` was the
-  // PAGE size, so with >limit mappings the UI saw total=limit and never
-  // paged; API-13 house pattern for the single tx).
   const { rows, total } = await withRequestRls(event, async (tx) => {
     const dataRows = await tx.execute<Row>(sql`
       SELECT rpm.id::text AS id,

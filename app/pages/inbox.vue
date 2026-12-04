@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * Per-actor inbox (design-notes §Screen 7).
- *
- * Filter bar (Category / Severity / Status) sits in its own card.
- * List rows use the hi-fi grid layout (severity icon / subject +
- * meta / category badge / timestamp / chevron) with unread = Hunger
- * dot + bold copy. Click opens a right-side drawer (per design-notes,
- * promoted over the prior inline panel) with a per-kind body.
- */
 import { ref, computed, nextTick, watch } from 'vue'
 import { consola } from 'consola'
 import InboxFilterBar, {
@@ -23,7 +14,6 @@ import { INBOX_BULK_MAX_IDS } from '#shared/schemas/inbox'
 
 const category = ref<InboxCategoryFilter>('all')
 const severity = ref<InboxSeverityFilter>('all')
-// Opens on Open: resolved and dismissed items wait under Closed (#546).
 const status = ref<InboxStatusFilter>('open')
 const drawerId = ref<string | null>(null)
 
@@ -53,31 +43,15 @@ const { data, refresh, pending, error } = useFetch<InboxPage>(fetchUrl, {
   default: () => ({ items: [], total: 0, next_cursor: null }),
 })
 
-/*
- * Older pages (#569, #574). The first page is `data`; "Load more" appends the
- * next one under the SAME filters, from the server's `next_cursor`. Any filter
- * change drops them (a page from other filters must never mix in), and so does
- * the first page reloading.
- */
 const olderItems = ref<InboxItem[]>([])
 const olderCursor = ref<string | null | undefined>(undefined)
 const loadingMore = ref(false)
-/*
- * Bumped whenever the list is replaced (a filter change, or a reload after an
- * action). A "Load more" answer that started under an older generation is
- * dropped: appending it would duplicate rows the reload already shows.
- */
 let listGen = 0
 watch(fetchUrl, () => {
   listGen += 1
   olderItems.value = []
   olderCursor.value = undefined
 })
-/*
- * One row per id: while a reload replaces the first page, the older pages are
- * kept until their replacement lands (so an open drawer on an older item does
- * not vanish), and a row can briefly be in both.
- */
 const allItems = computed<InboxItem[]>(() => {
   const seen = new Set<string>()
   const out: InboxItem[] = []
@@ -95,17 +69,10 @@ const remaining = computed(() => Math.max(0, (data.value?.total ?? 0) - allItems
 
 const OLDER_PAGE_TIMEOUT_MS = 15_000
 async function fetchOlder(cursor: string, url: string): Promise<InboxPage> {
-  // Bounded: list operations run one at a time, so a hung page would hold
-  // back the reload after an action.
   return await $fetch<InboxPage>(`${url}${url.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`, {
     timeout: OLDER_PAGE_TIMEOUT_MS,
   })
 }
-/*
- * Paging and reloading run one at a time (Copilot review on PR 586): a Load
- * more started while a reload replays the older pages would fetch a cursor the
- * replay also fetches, and append that page twice.
- */
 let listOp: Promise<unknown> = Promise.resolve()
 function serialize<T>(fn: () => Promise<T>): Promise<T> {
   const run = listOp.then(fn, fn)
@@ -125,7 +92,6 @@ async function loadMoreNow() {
   const gen = listGen
   try {
     const page = await fetchOlder(cursor, url)
-    // The list was replaced while this was in flight: its page is stale.
     if (gen !== listGen || url !== fetchUrl.value) return
     const have = new Set(olderItems.value.map((i) => i.id))
     olderItems.value = [...olderItems.value, ...page.items.filter((i) => !have.has(i.id))]
@@ -135,10 +101,6 @@ async function loadMoreNow() {
   }
 }
 
-/*
- * After an action, reload the first page and as many older pages as were
- * loaded, so the list keeps its place instead of snapping back to 50.
- */
 function reloadList() {
   return serialize(reloadListNow)
 }
@@ -148,8 +110,6 @@ async function reloadListNow() {
   listGen += 1
   const gen = listGen
   await refresh()
-  // The older pages stay as they are until their replacement has loaded: an
-  // open drawer on an older item stays open, and a failed replay loses nothing.
   let cursor = data.value?.next_cursor ?? null
   const reloaded: InboxItem[] = []
   try {
@@ -159,9 +119,6 @@ async function reloadListNow() {
       cursor = page.next_cursor ?? null
     }
   } catch (err) {
-    // The old pages may hold items that changed, and their cursor may skip
-    // rows: drop them and page again from the refreshed first page. An open
-    // drawer keeps its item (drawerSnapshot).
     consola.warn('inbox: reloading older pages failed', { err })
     if (gen === listGen) {
       olderItems.value = []
@@ -175,14 +132,6 @@ async function reloadListNow() {
   olderCursor.value = reloaded.length > 0 ? cursor : undefined
 }
 
-/*
- * Empty, refused and failed are three different answers, and only the first
- * means "nothing is waiting". `default` fills `data` with an empty list even
- * when the read failed, so the error is checked BEFORE the list: a failed load
- * must never read as an empty inbox. Refused = the server answered with a 4xx
- * and a reason (isConfirmedRejection); anything else (no answer, a 5xx) is a
- * failure, and then we cannot know what is in the inbox.
- */
 const loadState = computed<'refused' | 'failed' | null>(() => {
   if (!error.value) return null
   return isConfirmedRejection(error.value) ? 'refused' : 'failed'
@@ -191,10 +140,6 @@ const refusedDetail = computed(() =>
   apiErrorDetail(error.value, 'none').replace(/\.$/, ''),
 )
 
-/*
- * The inbox opens on Open, so an empty list is not "an empty inbox": it can be
- * holding closed items, or the filters can be hiding the rest.
- */
 const emptyCopy = computed(() => {
   if (category.value !== 'all' || severity.value !== 'all') {
     return { headline: 'Nothing matches these filters.', sub: 'Choose All in Category or Severity to see the rest.' }
@@ -202,7 +147,7 @@ const emptyCopy = computed(() => {
   if (status.value === 'open') {
     return {
       headline: 'Nothing open.',
-      sub: 'Resolved and dismissed items are under Closed. Alerts, conflicts and requests routed to you appear in this inbox, and only here.',
+      sub: 'Resolved and dismissed items are under Closed. This inbox holds things about your own usage, devices and requests.',
     }
   }
   if (status.value === 'unread') {
@@ -213,16 +158,10 @@ const emptyCopy = computed(() => {
   }
   return {
     headline: 'Nothing to see here.',
-    sub: 'Alerts, conflicts and requests routed to you appear in this inbox, and only here. Check back when you want to see them.',
+    sub: 'This inbox holds things about your own usage, devices and requests. Work for admins and owners shows as counts on the pages where it is done.',
   }
 })
 
-/*
- * The list is the newest page the server returns (50 by default), plus any
- * older pages loaded under it, with the full match count in `total`. When more
- * match than are shown the page says so and offers the next page (#569): an
- * older item past the cut is otherwise silently missing.
- */
 const truncationNote = computed(() => {
   const shown = allItems.value.length
   const total = data.value?.total ?? 0
@@ -232,10 +171,6 @@ const truncationNote = computed(() => {
 const PAGE_SIZE = 50
 const loadMoreLabel = computed(() => `Load ${Math.min(PAGE_SIZE, remaining.value)} more`)
 
-/*
- * The open item, as last listed. Kept apart from the list so a reload that
- * drops the older pages does not close a drawer on one of their items.
- */
 const drawerSnapshot = ref<InboxItem | null>(null)
 const drawerItem = computed<InboxItem | null>(() => {
   if (!drawerId.value) return null
@@ -244,8 +179,6 @@ const drawerItem = computed<InboxItem | null>(() => {
   return drawerSnapshot.value?.id === drawerId.value ? drawerSnapshot.value : null
 })
 
-// FE-5: action failures surface as a toast (the admin-pages flashToast house
-// pattern) instead of an unhandled rejection from a template handler.
 const toast = ref<{ kind: 'ok' | 'err'; message: string } | null>(null)
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 function flashToast(kind: 'ok' | 'err', message: string) {
@@ -254,10 +187,6 @@ function flashToast(kind: 'ok' | 'err', message: string) {
   toastTimer = setTimeout(() => { toast.value = null }, 3500)
 }
 
-/**
- * PATCH the ack state. Never throws — failures toast + return false so
- * callers (resolve/dismiss/snooze) only close the drawer on success.
- */
 async function ack(id: string, newState: InboxItem['ack_state']): Promise<boolean> {
   try {
     await $fetch(`/api/v1/me/inbox/${id}`, {
@@ -271,14 +200,10 @@ async function ack(id: string, newState: InboxItem['ack_state']): Promise<boolea
   }
   await reloadList()
   await refreshUnread()
-  // The header bell (keyed 'inbox-open-count', it counts UNREAD since #574)
-  // must re-sync now, not on the next reload.
   await refreshNuxtData('inbox-open-count')
   return true
 }
 
-// Track the element that opened the drawer so we restore focus there on
-// close: focus comes back to the row.
 const lastFocusedEl = ref<HTMLElement | null>(null)
 
 function openDrawer(item: InboxItem, originEl?: HTMLElement | null) {
@@ -286,11 +211,8 @@ function openDrawer(item: InboxItem, originEl?: HTMLElement | null) {
   drawerSnapshot.value = item
   if (originEl) lastFocusedEl.value = originEl
   if (item.ack_state === 'unread') {
-    // ack never rejects — a failed auto-mark-read toasts + logs internally.
     void ack(item.id, 'read')
   }
-  // Move focus to the drawer close button so keyboard users can dismiss
-  // with one keystroke. Wait for the next tick so the drawer is mounted.
   void nextTick(() => {
     const closeBtn = document.querySelector<HTMLElement>('[data-testid="drawer-close"]')
     closeBtn?.focus()
@@ -301,8 +223,6 @@ function closeDrawer() {
   const closedId = drawerId.value
   drawerId.value = null
   drawerSnapshot.value = null
-  // Restore focus to the row that opened the drawer. A reload may have
-  // re-rendered it, so find the row by id when the saved element is detached.
   void nextTick(() => {
     const saved = lastFocusedEl.value
     const row = saved?.isConnected
@@ -315,15 +235,10 @@ function closeDrawer() {
   })
 }
 
-// Escape and the Tab focus trap belong to the drawer (useModalA11y in
-// InboxDrawer.vue), which emits `close` into closeDrawer above.
 watch(drawerId, (v) => {
-  // Defensive: if the underlying item disappears (refresh), close.
   if (v && !drawerItem.value) drawerId.value = null
 })
 
-// FE-5: the drawer closes ONLY when the PATCH succeeded — a failed action
-// keeps it open with the toast explaining why.
 async function handleResolve(id: string) {
   if (await ack(id, 'resolved')) closeDrawer()
 }
@@ -333,18 +248,9 @@ async function handleDismiss(id: string) {
 }
 
 async function handleSnooze(id: string) {
-  // Snooze is "ack + reopen 24h later" in the full model; for the
-  // pilot, treat as acknowledged so the bell badge clears without
-  // closing the inbox row.
   if (await ack(id, 'acknowledged')) closeDrawer()
 }
 
-/*
- * ── Selection and bulk actions (#574) ──────────────────────────────────────
- * A checkbox per row and an action bar: Mark read, Resolve, Dismiss for the
- * ticked rows, through POST /api/v1/me/inbox/bulk. The selection clears when
- * the filters change, so an action never reaches rows the list no longer shows.
- */
 const selected = ref<Set<string>>(new Set())
 watch(fetchUrl, () => { selected.value = new Set() })
 const selectedCount = computed(() => allItems.value.filter((i) => selected.value.has(i.id)).length)
@@ -361,7 +267,6 @@ function toggleAll() {
 const selectAllEl = ref<HTMLInputElement | null>(null)
 function clearSelection() {
   selected.value = new Set()
-  // The bar's actions go away with the selection: keep focus on the list.
   void nextTick(() => selectAllEl.value?.focus())
 }
 
@@ -379,8 +284,6 @@ async function bulk(ackState: 'read' | 'resolved' | 'dismissed') {
   let skipped = 0
   const done: string[] = []
   try {
-    // The route takes at most INBOX_BULK_MAX_IDS per call; four loaded pages
-    // and a select-all can be more.
     for (let i = 0; i < ids.length; i += INBOX_BULK_MAX_IDS) {
       const chunk = ids.slice(i, i + INBOX_BULK_MAX_IDS)
       const res = await $fetch<{ changed: number; not_changed: string[] }>('/api/v1/me/inbox/bulk', {
@@ -406,9 +309,6 @@ async function bulk(ackState: 'read' | 'resolved' | 'dismissed') {
     )
     consola.warn('inbox: bulk failed', { ackState, err })
   } finally {
-    // Unselect only what was sent and applied: nothing else can have been
-    // ticked meanwhile (the checkboxes are disabled while busy), and a failed
-    // remainder stays selected for another try.
     const sent = new Set(done)
     selected.value = new Set([...selected.value].filter((id) => !sent.has(id)))
     bulkBusy.value = false
@@ -419,16 +319,9 @@ async function bulk(ackState: 'read' | 'resolved' | 'dismissed') {
   restoreListFocus()
 }
 
-/*
- * After a bulk action the button that ran it is gone with the selection: put
- * focus back on Select all shown, or on the filters when no rows remain, so
- * the next Tab continues through the inbox (Copilot review on PR 586).
- */
 const pageEl = ref<HTMLElement | null>(null)
 function restoreListFocus() {
   void nextTick(() => {
-    // Only when focus was lost (on the body, or still in this page) and no
-    // drawer has opened since: never pull it out of a drawer or another page.
     if (!pageEl.value?.isConnected || drawerId.value) return
     const active = document.activeElement
     if (active && active !== document.body && !pageEl.value.contains(active)) return
@@ -440,11 +333,6 @@ function restoreListFocus() {
   })
 }
 
-/*
- * "Mark all read" for the current Category and Severity (#574): every unread
- * item they match, including the ones past the pages loaded. Its count comes
- * from the server under the same filters, whatever the Status filter shows.
- */
 const unreadUrl = computed(() => {
   const params = new URLSearchParams({ ack_state: 'unread', limit: '1' })
   if (category.value !== 'all') params.set('group', category.value)
@@ -494,7 +382,7 @@ function severityIconColor(sev: string): string {
     <UiPageHead
       eyebrow="Inbox"
       title="What needs your attention"
-      sub="Conflicts, alerts and action requests routed to you. They appear only here: TokenScope does not send them by Teams or email."
+      sub="Things about your own usage, devices and requests. Work for admins and owners shows as counts on the pages where it is done."
     >
       <template #actions>
         <UiButton
@@ -559,7 +447,6 @@ function severityIconColor(sev: string): string {
     </UiCard>
 
     <template v-else>
-      <!-- #574: select all, always there; the actions appear with a selection. -->
       <div
         class="mb-3 flex items-center gap-3 flex-wrap rounded-lg border px-4 py-2.5"
         :class="selectedCount > 0 ? 'border-calm bg-brand-harmony-sheer' : 'border-calm-2 bg-white'"
@@ -643,7 +530,6 @@ function severityIconColor(sev: string): string {
                 <div class="text-[11px] text-carbon-3 mt-1">
                   <template v-if="inboxEntityLabel(item.related_entity_kind)">{{ inboxEntityLabel(item.related_entity_kind) }} · </template>{{ inboxAckStateLabel(item.ack_state) }}
                 </div>
-                <!-- #630 / #631: how an item the worker closed ended. -->
                 <div
                   v-if="closedNote(item)"
                   class="text-[11px] text-carbon-3 mt-0.5"

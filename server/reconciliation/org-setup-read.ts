@@ -1,8 +1,3 @@
-/*
- * The IO for the Org setup reads (docs/design/org-setup/00-spec.md, Server): one
- * pass over stored evidence, the live config and names; no Graph calls. The
- * decisions themselves are pure (org-setup-tree, -preview, -decisions).
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -25,7 +20,6 @@ import { buildOrgSetupDecisions, dismissalKey, type OrgSetupPrincipal } from './
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** Every active region leader, with the row id the revoke needs. */
 async function loadActiveLeaderRows(db: Pick<Db, 'execute'>): Promise<ActiveLeaderRow[]> {
   const rows = await db.execute<{ id: string; region_id: string; oid: string; name: string | null; email: string }>(sql`
     SELECT id::text AS id, region_id::text AS region_id, leader_oid AS oid, display_name AS name, leader_email AS email
@@ -33,12 +27,6 @@ async function loadActiveLeaderRows(db: Pick<Db, 'execute'>): Promise<ActiveLead
   return [...rows].map((r) => ({ leaderId: r.id, regionId: r.region_id, oid: r.oid, name: r.name, email: r.email }))
 }
 
-/**
- * Where the top person sits in TokenScope today. Org setup never places them. A teammate
- * first seen on a provider bill carries a `bill:` placeholder oid until they sign in, so
- * the directory email finds such a row too (never a row bound to another real oid); a
- * row holding the oid wins.
- */
 async function loadTopHome(db: Pick<Db, 'execute'>, top: { oid: string; email: string | null }): Promise<OrgSetupTopHome> {
   const rows = await db.execute<{ id: string; email: string; region_id: string; region_name: string; region_code: string; unit_name: string }>(sql`
     SELECT t.id::text AS id, t.email, r.id::text AS region_id, r.display_name AS region_name, r.code AS region_code,
@@ -57,7 +45,6 @@ async function loadTopHome(db: Pick<Db, 'execute'>, top: { oid: string; email: s
   return { kind: 'placed', teammateId: t.id, email: t.email, regionId: t.region_id, regionName: t.region_name, unitName: t.unit_name }
 }
 
-/** Each region's `default` unit (parentless, made with the region), by region id. */
 async function loadDefaultUnits(db: Pick<Db, 'execute'>): Promise<Map<string, string>> {
   const rows = await db.execute<{ region_id: string; id: string }>(sql`
     SELECT region_id::text AS region_id, id::text AS id FROM org_unit
@@ -65,12 +52,10 @@ async function loadDefaultUnits(db: Pick<Db, 'execute'>): Promise<Map<string, st
   return new Map([...rows].map((r) => [r.region_id, r.id]))
 }
 
-export async function loadOrgTree(db: Db, opts: { today: string }): Promise<OrgTreeResponse> {
+export async function loadOrgTree(db: Db, opts: { today: string; now?: string }): Promise<OrgTreeResponse> {
   const settings = await loadOrgSetupSettings(db)
-  const read = await loadOrgSetupRead(db)
+  const read = await loadOrgSetupRead(db, opts.now)
   const regionOptions = (await fetchRegionOptions(db)).map((r) => ({ id: r.id, name: r.displayName }))
-  // Coverage is the whole population's current homes (someone never read still
-  // counts), so it needs neither evidence nor a top person; the tree needs both.
   const regions = regionCoverage(await loadPopulationHomes(db), regionOptions, await loadActiveLeaderRows(db))
   if (!settings.top) return { settings, topHome: null, read, regions, nodes: [], outsideTop: 0 }
   const topHome = await loadTopHome(db, settings.top)
@@ -92,9 +77,9 @@ export async function loadOrgSetupPreview(
   return previewOrgSetup(rows, config, changes, names)
 }
 
-export async function loadOrgSetupDecisions(db: Db, opts: { today: string }): Promise<OrgSetupDecisionsResponse> {
+export async function loadOrgSetupDecisions(db: Db, opts: { today: string; now?: string }): Promise<OrgSetupDecisionsResponse> {
   const settings = await loadOrgSetupSettings(db)
-  const read = await loadOrgSetupRead(db)
+  const read = await loadOrgSetupRead(db, opts.now)
   const config = await loadPlacementConfig(db)
   const names = await loadNames(db)
   const rows = await loadEvidenceRows(db, { today: opts.today })
@@ -113,9 +98,6 @@ export async function loadOrgSetupDecisions(db: Db, opts: { today: string }): Pr
     for (const d of dis) dismissed.add(dismissalKey(d.kind, d.subject_key))
   }
 
-  // Owners and leaders: names for the cards, and the ids a replacement revokes
-  // (the leader row for a leader; the teammate for an owner, whose cou_owner row
-  // is keyed on it).
   const principals = new Map<string, OrgSetupPrincipal>()
   const oids = [...new Set([...config.unitOwnerMap.keys(), ...config.leaderMap.keys()])]
   if (oids.length) {
@@ -144,4 +126,18 @@ export async function loadOrgSetupDecisions(db: Db, opts: { today: string }): Pr
     defaultUnits,
   })
   return { read, decisions }
+}
+
+const OPEN_DECISION_RECOUNT_LOCK = 7_265_001
+
+// why(invariant): the recount and its write run in one transaction behind an advisory lock, so recounts in any process take turns and each reads what the one before it committed
+export async function refreshOpenDecisionCount(db: Db, opts: { today: string; now?: string }): Promise<number | null> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${OPEN_DECISION_RECOUNT_LOCK})`)
+    const settings = await loadOrgSetupSettings(tx)
+    const count = settings.top ? (await loadOrgSetupDecisions(tx as unknown as Db, opts)).decisions.length : null
+    await tx.execute(sql`
+      UPDATE org_setup_setting SET open_decisions = ${count}::integer, open_decisions_at = clock_timestamp() WHERE id`)
+    return count
+  })
 }

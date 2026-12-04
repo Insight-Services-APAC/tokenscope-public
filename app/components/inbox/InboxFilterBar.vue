@@ -1,17 +1,4 @@
 <script setup lang="ts">
-/*
- * InboxFilterBar: Category / Severity / Status, in its own card above the
- * list (design-notes §Screen 7).
- *
- * Category is one of six groups people recognise (#546), not a category key:
- * every category the server writes sits in exactly one group
- * (shared/inbox/categories.ts), so nothing is unfilterable. Status opens on
- * Open (unread, read, acknowledged); Closed is resolved and dismissed, the
- * list route's `open` / `closed` shorthands.
- *
- * Each row of buttons is a labelled group and every button carries
- * aria-pressed, like the app's other toggles (WindowToggle, RegionSelector).
- */
 import UiCard from '../ui/Card.vue'
 import { INBOX_CATEGORY_GROUPS, INBOX_GROUP_LABELS, type InboxCategoryGroup } from '#shared/inbox/categories'
 
@@ -44,7 +31,6 @@ defineProps<{
   category: InboxCategoryFilter
   severity: InboxSeverityFilter
   status: InboxStatusFilter
-  /** Items per group under the current status and severity; absent until loaded. */
   groupCounts?: Partial<Record<InboxCategoryGroup, number>> | null
 }>()
 

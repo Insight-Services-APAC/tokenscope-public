@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/me/activity/{activity} — the tag/activity drill-down, against
- * real Postgres via the REAL handler (AGENTS.md §"Never mock Drizzle").
- * Contract: teammate + activity + window scoped totals, model mix (cost desc),
- * token lanes, the session list (cost desc), requester scoping, and the empty
- * (untagged label) case.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -126,12 +119,10 @@ beforeAll(async () => {
       ...over,
     } as never)
 
-  // research: conv r1 (fable input+output), conv r2 (haiku input); feature-dev: f1.
   await insert(devId, 'conv-r1', { sourceRunId: 'r1a', tokens: 100_000n, costUsd: '0.300000' })
   await insert(devId, 'conv-r1', { sourceRunId: 'r1b', tokenType: 'output', tokens: 10_000n, costUsd: '0.150000' })
   await insert(devId, 'conv-r2', { sourceRunId: 'r2a', model: 'claude-haiku-4-5', tokens: 50_000n, costUsd: '0.100000' })
   await insert(devId, 'conv-f1', { sourceRunId: 'f1a', activity: 'feature-dev', tokens: 20_000n, costUsd: '0.050000' })
-  // another teammate's research — must never leak.
   await insert(otherId, 'conv-o1', { sourceRunId: 'o1a', tokens: 500_000n, costUsd: '5.000000' })
 }, 60_000)
 
@@ -145,13 +136,10 @@ describe('/api/v1/me/activity/{activity}', () => {
     expect(res.activity).toBe('research')
     expect(Number(res.total_cost_usd)).toBeCloseTo(0.55, 2)
     expect(res.total_tokens).toBe(160_000)
-    // model mix, cost desc: fable (0.45) then haiku (0.10)
     expect(res.by_model.map((m) => m.model)).toEqual(['claude-fable-5', 'claude-haiku-4-5'])
-    // token lanes: input (0.40) + output (0.15)
     const lanes = Object.fromEntries(res.by_token_type.map((l) => [l.token_type, Number(l.cost_usd)]))
     expect(lanes.input).toBeCloseTo(0.4, 2)
     expect(lanes.output).toBeCloseTo(0.15, 2)
-    // two sessions, cost desc (r1 0.45 before r2 0.10)
     expect(res.session_count).toBe(2)
     expect(res.sessions[0]!.session_id).toBe('conv-r1')
     expect(Number(res.sessions[0]!.cost_usd)).toBeCloseTo(0.45, 2)
@@ -160,7 +148,7 @@ describe('/api/v1/me/activity/{activity}', () => {
 
   it('is requester-scoped — another teammate’s spend on the same tag never leaks', async () => {
     const res = await activityHandler(ev(sess(devId), 'research', 30))
-    expect(Number(res.total_cost_usd)).toBeLessThan(1) // not 5.55
+    expect(Number(res.total_cost_usd)).toBeLessThan(1)
   })
 
   it('scopes to the requested activity only', async () => {

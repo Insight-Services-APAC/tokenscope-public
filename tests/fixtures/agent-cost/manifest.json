@@ -1,0 +1,10 @@
+{
+  "manifestVersion": "2021-01-01",
+  "byteCount": 1000,
+  "blobCount": 1,
+  "dataRowCount": 7,
+  "exportConfig": { "exportName": "agents", "type": "ActualCost", "timeFrame": "MonthToDate", "granularity": "Daily" },
+  "deliveryConfig": { "partitionData": true, "dataOverwriteBehavior": "OverwritePreviousReport", "fileFormat": "Csv", "compressionMode": "None" },
+  "blobs": [{ "blobName": "exports/agents/20261101-20261130/run-0001/part_0_0001.csv", "byteCount": 1000, "dataRowCount": 7 }],
+  "runInfo": { "executionType": "Scheduled", "submittedTime": "2026-11-05T06:00:00.0000000Z", "runId": "run-0001", "startDate": "2026-11-01T00:00:00.0000000Z", "endDate": "2026-11-05T00:00:00.0000000Z" }
+}

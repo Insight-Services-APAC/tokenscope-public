@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/me/inbox filters by category group, and counts per group (#546).
- *
- * One item of every category the server writes is seeded for one teammate
- * (open), plus one resolved and one dismissed item. Each group returns exactly
- * its own categories; `open` hides resolved and dismissed, `closed` shows only
- * them; group_counts follows status and ignores the group. Runs the REAL
- * handler against Postgres (same event shape as open-project-link.test.ts).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -57,14 +48,11 @@ beforeAll(async () => {
     await t.client`INSERT INTO teammate (id, entra_oid, email, region_id, org_unit_id, role)
       VALUES (${id}::uuid, ${`oid-${id}`}, ${`${id}@x.test`}, ${regionId}::uuid, ${unitId}::uuid, 'developer')`
   }
-  // Open items in all three open states, and two severities, so Open and the
-  // counts are proven across states rather than on unread alone.
   const OPEN_STATES = ['unread', 'read', 'acknowledged'] as const
   for (const [i, category] of KNOWN_INBOX_CATEGORIES.entries()) {
     await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body, ack_state)
       VALUES (${ME}::uuid, ${category}, ${i === 0 ? 'urgent' : 'info'}, ${`open ${category}`}, '{}'::jsonb, ${OPEN_STATES[i % 3]!})`
   }
-  // A category this build does not know (a newer producer mid-deploy).
   await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body)
     VALUES (${ME}::uuid, ${UNKNOWN}, 'info', 'from a newer server', '{}'::jsonb)`
   await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body, ack_state)

@@ -1,12 +1,4 @@
 <script setup lang="ts">
-/*
- * ConsumptionCard — sticky right-column card showing live consumption
- * against the aggregate allocation (focused row + siblings).
- *
- * Per design-notes §Screen 4: accent-bordered Hunger when over;
- * over-banner copy "Project is over allocation. Add a top-up below,
- * or talk to the team — TokenScope won't block sessions."
- */
 import { computed } from 'vue'
 import UiCard from '../ui/Card.vue'
 import UiPbar from '../ui/Pbar.vue'
@@ -18,12 +10,6 @@ const props = withDefaults(
   defineProps<{
     usedUsd: number
     totalUsd: number
-    /**
-     * The share of `usedUsd` that arrived through provider reconciliation
-     * rather than emitted telemetry. Same figure, same lane and same window as
-     * the project page's headline — shown so a PM deciding on a top-up can see
-     * where the number came from instead of assuming it is all telemetry.
-     */
     reconciledUsd?: number
   }>(),
   { reconciledUsd: 0 },
@@ -34,7 +20,6 @@ const sev = computed(() => ragOf(pct.value))
 const isOver = computed(() => pct.value > 1)
 const statusLabel = computed(() => ragLabel(pct.value))
 const overByUsd = computed(() => Math.max(0, props.usedUsd - props.totalUsd))
-// Money cells use the shared guarded formatter (SYS-5).
 </script>
 
 <template>

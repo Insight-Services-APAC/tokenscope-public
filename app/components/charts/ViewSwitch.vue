@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/*
- * ChartsViewSwitch — the "Chart / Table" pair on a day-grain chart (#584).
- * Two real buttons with aria-pressed, so a keyboard or screen-reader user can
- * reach the numbers the chart only drew.
- */
 const view = defineModel<'chart' | 'table'>({ required: true })
 defineProps<{ label: string }>()
 </script>

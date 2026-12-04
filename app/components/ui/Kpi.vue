@@ -1,12 +1,4 @@
 <script setup lang="ts">
-/*
- * UiKpi — KPI tile.
- *
- * 32px tabular-num value + 11px eyebrow label + optional delta + sub.
- * Accent adds a 3px brand-coloured top border. Sparkline + spark colour
- * come later (Epic 8) — leaving the slot in place keeps the API stable.
- */
-
 defineProps<{
   label: string
   value: string

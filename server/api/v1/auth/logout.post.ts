@@ -1,13 +1,3 @@
-/*
- * POST /api/v1/auth/logout — clears the override sidecar cookie.
- *
- * The OIDC session itself is cleared by nuxt-oidc-auth's own logout
- * endpoint (/auth/<provider>/logout); the UI navigates there after
- * calling this. This handler is responsible only for tearing down the
- * sandbox persona-override sidecar so the next sign-in starts clean.
- *
- * Always responds 200, even when no override was active.
- */
 import { defineEventHandler } from 'h3'
 import { assertSameOrigin } from '../../../auth/csrf'
 import { tryAuth } from '../../../utils/auth'
@@ -20,9 +10,6 @@ export default defineEventHandler(async (event) => {
   const session = await tryAuth(event)
   clearPersonaOverrideCookie(event)
   if (session) {
-    // Inside the `if (session)` the caller IS authenticated, so withRequestRls's
-    // internal requireAuth resolves the same session tryAuth just cached on the
-    // event — no second lookup, and the audit INSERT carries an RLS identity.
     await withRequestRls(event, (tx) =>
       recordAuditEvent(tx, {
         eventType: 'logout',

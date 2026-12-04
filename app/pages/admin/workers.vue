@@ -1,43 +1,21 @@
 <script setup lang="ts">
-/*
- * Admin -> Operations -> Worker controls.
- *
- * Turning a worker on or off is an ACTION, not an observation, so it lives on
- * its own page rather than inside Diagnostics. Diagnostics answers "are the
- * workers running correctly"; this page answers "which ones should be running".
- * Keeping a mutating control inside a read-only health page made the destructive
- * affordance easy to hit while scanning for a fault, and made the health page
- * the answer to two unrelated questions.
- *
- * The two surfaces stay linked, in both directions, because you almost always
- * arrive at one from the other: you disable a worker BECAUSE its health is bad,
- * and you check health AFTER disabling something.
- *
- * The cron keeps firing when a worker is off (mig 0090) — the dispatch
- * short-circuits and records a 'skipped' run, so Diagnostics shows WHY nothing
- * happened rather than an unexplained gap.
- */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
+import type { ProviderRetentionData } from '../../components/admin/ProviderRetentionCard.vue'
+import type { PersonalRemovalData } from '../../components/admin/PersonalRemovalCard.vue'
+import { workerLabel } from '#shared/workers/worker-labels'
+import { retentionCheckFailed, retentionCheckNote, retentionCheckOutcome, retentionCheckStarted, retentionCheckWindowOver, type RetentionCheckNote, type RetentionLastRun, type RetentionCheckResult } from '../../utils/retention-check-note'
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 useHead({ title: 'Worker controls · TokenScope' })
 
 const { session } = useSession()
 
-// The two enablement endpoints sit at DIFFERENT tiers, so this page needs two
-// checks, not one. Reading is admin / platform-admin (enablement.get); the fetch
-// stays cold for anyone else so an unauthorised visit does not fire a 403 on load.
 const isAdmin = computed(() => {
   const r = session.value?.role
   return r === 'admin' || r === 'platform-admin'
 })
 
-// Writing is platform-admin only (enablement.put) — `worker_enablement` has no
-// region column and every worker it governs runs estate-wide, so a toggle exceeds
-// a region admin's scope. A region admin still SEES the card: knowing which
-// kill-switches are thrown is not a region boundary crossing, and hiding it would
-// leave them unable to explain a gap in their own region's attribution. The API is
-// the real gate — withholding the button just avoids offering a certain 403.
 const canToggle = computed(() => {
   const r = session.value?.role
   return r === 'platform-admin'
@@ -53,23 +31,18 @@ interface WorkerEnablementRow {
   explicit: boolean
 }
 
-// Lazy, client-only, null default: docs/design/admin-nav-responsiveness.md D1/D2.
 const {
   data: enablementData,
   error: enablementError,
   refresh: refreshEnablement,
-  pending: enablementPending,
+  pending: enablementLoading,
 } = useLazyFetch<{ workers: WorkerEnablementRow[] } | null>('/api/v1/admin/workers/enablement', {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
 })
+const enablementPending = useBusyAfterMount(enablementLoading)
 
-// 24 h duty-cycle summary — this card is O4's SPECIFIED consumer
-// (docs/design/performance-observability-baseline.md, dr-H7). Same read gate as
-// the list above (admin | platform-admin), so the same cold-fetch guard applies.
-// A worker with no completed run in the window has no entry; the row renders
-// em-dashes for it.
 const {
   data: summaryData,
   error: summaryError,
@@ -93,16 +66,84 @@ const summaryByWorker = computed(
   () => new Map((summaryData.value?.summary ?? []).map((s) => [s.workerName, s])),
 )
 
+const isPlatformAdmin = computed(() => session.value?.role === 'platform-admin')
+const {
+  data: retentionData,
+  error: retentionError,
+  refresh: refreshRetention,
+} = useLazyFetch<ProviderRetentionData | null>('/api/v1/admin/provider-retention', {
+  server: false,
+  default: () => null,
+  immediate: isPlatformAdmin.value,
+})
+
+const {
+  data: personalRemovalData,
+  error: personalRemovalError,
+  refresh: refreshPersonalRemoval,
+} = useLazyFetch<PersonalRemovalData | null>('/api/v1/admin/personal-removal', {
+  server: false,
+  default: () => null,
+  immediate: isPlatformAdmin.value,
+})
+
+const checkingRetention = ref(false)
+const retentionCheckNoteShown = ref<RetentionCheckNote | null>(null)
+async function checkRetention() {
+  if (checkingRetention.value) return
+  checkingRetention.value = true
+  retentionCheckNoteShown.value = null
+  try {
+    const out = await $fetch<{ result?: RetentionCheckResult; started?: boolean; runId?: string | null }>(
+      '/api/v1/admin/provider-retention/check',
+      { method: 'POST', timeout: POST_TIMEOUT_MS },
+    )
+    if (out.started) {
+      retentionCheckNoteShown.value = retentionCheckStarted()
+      const until = Date.now() + CHECK_DEADLINE_MS
+      while (Date.now() < until && !leftPage) {
+        await new Promise((r) => setTimeout(r, RETENTION_POLL_MS))
+        if (leftPage) return
+        const [, run] = await Promise.all([readRetentionBounded(), readRunBounded(out.runId ?? null)])
+        const ended = retentionCheckOutcome(out.runId ?? null, run)
+        if (ended) {
+          retentionCheckNoteShown.value = ended
+          return
+        }
+      }
+      retentionCheckNoteShown.value = retentionCheckWindowOver()
+    } else if (out.result) {
+      retentionCheckNoteShown.value = retentionCheckNote(out.result)
+    }
+  } catch (e: unknown) {
+    retentionCheckNoteShown.value = retentionCheckFailed((e as { statusCode?: number })?.statusCode)
+  } finally {
+    checkingRetention.value = false
+    if (!leftPage) void readRetentionBounded()
+  }
+}
+function readRunBounded(id: string | null): Promise<RetentionLastRun | null> {
+  if (!id) return Promise.resolve(null)
+  return Promise.race([
+    $fetch<RetentionLastRun>(`/api/v1/admin/worker-runs/${encodeURIComponent(id)}`, { timeout: RETENTION_POLL_MS }).catch(() => null),
+    new Promise<null>((r) => setTimeout(() => r(null), RETENTION_POLL_MS)),
+  ])
+}
+function readRetentionBounded(): Promise<unknown> {
+  return Promise.race([refreshRetention().catch(() => {}), new Promise((r) => setTimeout(r, RETENTION_POLL_MS))])
+}
+const CHECK_DEADLINE_MS = 160_000
+const RETENTION_POLL_MS = 10_000
+const POST_TIMEOUT_MS = 30_000
+let leftPage = false
+onBeforeUnmount(() => {
+  leftPage = true
+})
+
 async function refreshAll() {
-  await Promise.all([refreshEnablement(), refreshSummary()])
+  await Promise.all([refreshEnablement(), refreshSummary(), refreshRetention(), refreshPersonalRemoval()])
 }
 
-/*
- * Which worker's recent-runs panel is open (docs/design/alert-diagnosability.md
- * D5). One at a time: an operator arrives here holding a page about ONE worker,
- * and an accordion keeps the run reads on demand — the panel is only mounted
- * while open, so nothing here is fetched during navigation.
- */
 const openRunsWorker = ref<string | null>(null)
 function toggleRuns(name: string) {
   openRunsWorker.value = openRunsWorker.value === name ? null : name
@@ -111,10 +152,8 @@ function toggleRuns(name: string) {
 const togglingWorker = ref<string | null>(null)
 async function toggleWorker(w: WorkerEnablementRow) {
   const turningOff = w.enabled
-  // A disable must say why — the next person (or the next incident) should not
-  // have to guess, and the API rejects a reasonless disable.
   const reason = turningOff
-    ? (globalThis.prompt(`Disable "${w.name}"? Give a reason (recorded + audited):`) ?? '').trim()
+    ? (globalThis.prompt(`Turn off "${workerLabel(w.name)?.title ?? w.name}"? Give a reason (it is recorded):`) ?? '').trim()
     : ''
   if (turningOff && !reason) return
   togglingWorker.value = w.name
@@ -132,9 +171,7 @@ async function toggleWorker(w: WorkerEnablementRow) {
 
 <template>
   <div class="max-w-[1600px] mx-auto px-10 py-8 pb-20 flex flex-col gap-4" data-admin-page="/admin/workers">
-    <!-- The admin page frame every other admin page uses: page padding and the
-         shared page head (it had neither, so it ran to the right edge). -->
-    <UiPageHead eyebrow="Administration" title="Worker controls">
+    <UiPageHead eyebrow="Operations" title="Worker controls">
       <template #actions>
         <UiButton
           kind="secondary"
@@ -148,18 +185,14 @@ async function toggleWorker(w: WorkerEnablementRow) {
       </template>
     </UiPageHead>
     <p class="-mt-4 text-xs text-carbon-3 max-w-2xl">
-      Turn a scheduled worker off without a deploy — it takes effect on its next tick.
-      Disabling is audited and needs a reason. A disabled worker still records a
-      <span class="font-mono">skipped</span> run, so it never looks like a silent gap.
-      To see whether the workers are actually succeeding, use
-      <NuxtLink to="/admin/diagnostics" class="text-brand-harmony underline">Diagnostics</NuxtLink>.
-      <span class="font-bold">Recent runs</span> on a row opens that worker's run history and
-      what each run recorded.
+      Each worker does one job on a schedule. Turn one off without a deploy and it stops from its next run.
+      Turning one off is recorded and needs a reason. A worker that is off still logs a "skipped" run, so it never looks like a silent gap.
+      To see whether the workers are succeeding, open
+      <NuxtLink to="/admin/diagnostics" class="text-brand-harmony underline">Health</NuxtLink>.
+      <span class="font-bold">Recent runs</span> on a row shows that worker's history and what each run recorded.
     </p>
 
     <UiCard accent="vision" data-testid="admin-worker-enablement">
-      <!-- A failed summary fetch must be DISTINGUISHABLE from "no completed
-           runs" (r3-M4): silent em-dashes would read as a healthy idle fleet. -->
       <p
         v-if="summaryError"
         class="mb-2 text-xs text-rag-amber"
@@ -190,6 +223,37 @@ async function toggleWorker(w: WorkerEnablementRow) {
       <p v-else class="text-sm text-carbon-3 italic">
         No workers registered. This is a bootstrap state, not a healthy one.
       </p>
+    </UiCard>
+
+    <UiCard v-if="isPlatformAdmin" accent="vision" data-testid="admin-provider-retention-card">
+      <h2 class="text-sm font-bold text-carbon mb-2">Provider data retention</h2>
+      <AdminProviderRetentionCard
+        v-if="retentionData"
+        :data="retentionData"
+        :checking="checkingRetention"
+        @check="checkRetention()"
+      />
+      <p v-else-if="retentionError" class="text-sm text-rag-red" role="alert" data-testid="provider-retention-error">
+        Could not load the retention status ({{ retentionError.statusCode ?? 'no answer' }}). Use Refresh to try again.
+      </p>
+      <p v-else class="text-sm text-carbon-3 italic">Loading…</p>
+      <p
+        v-if="retentionCheckNoteShown"
+        class="text-xs mt-2"
+        :class="retentionCheckNoteShown.ok ? 'text-carbon-3' : 'text-rag-red'"
+        role="status"
+        data-testid="provider-retention-check-note"
+      >
+        {{ retentionCheckNoteShown.text }}
+      </p>
+    </UiCard>
+    <UiCard v-if="isPlatformAdmin" accent="vision" data-testid="admin-personal-removal-card">
+      <h2 class="text-sm font-bold text-carbon mb-2">Personal fields of long-gone people</h2>
+      <AdminPersonalRemovalCard v-if="personalRemovalData" :data="personalRemovalData" />
+      <p v-else-if="personalRemovalError" class="text-sm text-rag-red" role="alert" data-testid="personal-removal-error">
+        Could not load the removal status ({{ personalRemovalError.statusCode ?? 'no answer' }}). Use Refresh to try again.
+      </p>
+      <p v-else class="text-sm text-carbon-3 italic">Loading…</p>
     </UiCard>
   </div>
 </template>

@@ -1,12 +1,3 @@
-/*
- * requireRole + requireAuth — fake H3 events to exercise the allow/deny
- * paths without spinning up Nitro.
- *
- * Auth resolution post-refactor: requireAuth/requireRole call tryAuth()
- * which reads from event.context['__tokenscope_session'] (per-event
- * cache). Tests bypass OIDC + DB by injecting directly into that cache
- * via injectTestSession.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { consola } from 'consola'
 import { requireAuth, requireRole, requireRegionScope } from '../../../server/auth/rbac'
@@ -89,11 +80,6 @@ describe('requireRole', () => {
   })
 })
 
-// ── CORE-3 (robustness-review-2026-06-09): the scope helpers fail CLOSED ──────
-// Every helper carries its own explicit role allowlist with a 403 default —
-// a handler that forgets requireRole, or a future role added to the enum, must
-// get DENIED scope, never silently-unbounded scope.
-
 describe('requireRegionScope — explicit allowlist, 403 default (CORE-3)', () => {
   const TARGET_REGION = '22222222-2222-2222-2222-222222222222'
 
@@ -113,10 +99,6 @@ describe('requireRegionScope — explicit allowlist, 403 default (CORE-3)', () =
 
   it('platform-admin is region-unbounded — and the RETIRED role is not', async () => {
     await expect(regionScope({ ...DEV, role: 'platform-admin' }, TARGET_REGION)).resolves.toBeTruthy()
-    // The second assertion here used to be a duplicate of the first: the rename
-    // turned `global-finops` into `platform-admin` and the case silently stopped
-    // testing the retirement boundary it was written for. A stale session still
-    // carrying the retired role must NOT be region-unbounded.
     await expect(
       regionScope({ ...DEV, role: 'global-finops' } as Session, TARGET_REGION),
     ).rejects.toMatchObject({ statusCode: 403 })
@@ -140,7 +122,6 @@ describe('requireRegionScope — explicit allowlist, 403 default (CORE-3)', () =
 describe('assertProjectScope — explicit allowlist, 403 default (CORE-3)', () => {
   const project = { regionId: DEV.regionId, couPath: 'apac.services.delta' }
 
-  /** Stands in for the request transaction: answers the region-root probe. */
   const homeTx = (placedBelowRoot: boolean) =>
     ({ execute: async () => [{ ok: placedBelowRoot }] }) as unknown as Parameters<typeof assertProjectScope>[2]
 
@@ -173,13 +154,6 @@ describe('assertProjectScope — explicit allowlist, 403 default (CORE-3)', () =
     }
   })
 
-  // ── S13a: the region clamp the SQL twins carry ────────────────────────────
-  // allocation-scope.ts:57 / org-subtree-scope.ts:51 both wrap the `<@` in
-  // `region_id = app.user_region_id`, because org_unit paths are unique only
-  // per region. The manager arm here had the `<@` and not the clamp. Proven at
-  // the ROUTE boundary in tests/integration/allocations/project-scope-region-clamp.test.ts
-  // (a module test cannot see the handlers this gate is the sole gate for);
-  // these cases pin the helper's own truth table.
   it('manager in ANOTHER region → 403 on the very same cou path', async () => {
     await expect(
       projectScope({ ...DEV, role: 'manager', regionId: '9a1e0000-0000-4000-8000-333333333333' }),
@@ -189,11 +163,9 @@ describe('assertProjectScope — explicit allowlist, 403 default (CORE-3)', () =
   it('a missing/empty region on EITHER side fails CLOSED — including both at once', async () => {
     const blanks = [undefined, null, ''] as unknown as string[]
     for (const bad of blanks) {
-      // session side blank
       await expect(projectScope({ ...DEV, role: 'manager', regionId: bad })).rejects.toMatchObject({
         statusCode: 403,
       })
-      // project side blank
       await expect(
         assertProjectScope(
           makeEvent({ ...DEV, role: 'manager' }) as unknown as Parameters<
@@ -203,7 +175,6 @@ describe('assertProjectScope — explicit allowlist, 403 default (CORE-3)', () =
           homeTx(true),
         ),
       ).rejects.toMatchObject({ statusCode: 403 })
-      // BOTH blank — the `undefined === undefined` grant this must never be
       await expect(
         assertProjectScope(
           makeEvent({ ...DEV, role: 'manager', regionId: bad }) as unknown as Parameters<

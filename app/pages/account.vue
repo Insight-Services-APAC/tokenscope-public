@@ -1,33 +1,5 @@
 <script setup lang="ts">
-/*
- * My account (#581): the identities you use, your devices, your connections,
- * how to connect a tool, how to tag a repo, and a personal subscription.
- *
- * ONE PAGE THAT NEVER SHOWS A FALSE "NONE YET". The six reads are lazy and run
- * in parallel, so the head and the section list show at once and each card
- * fills in as its read lands (app/app.vue: pages do not hold the shell for
- * data). Each read keeps its error: a failed read says it failed and offers
- * Retry (AccountReadState); only a read that LANDED can say "none yet". This
- * is the class round 1 fixed on the playbook and the allocation page
- * (DESIGN-BRIEF A5).
- *
- * Identities: a teammate adds the Claude / GitHub / client emails they use so
- * spend across all of them attributes to them (teammate_identity_map).
- * Integrity: you can't claim an identity owned by another teammate or already
- * linked (server-enforced); links are unverified and audited. See
- * docs/design/client-attribution-auth-spec.md §2.
- *
- * Devices (#576): each device can carry a name its owner gives it here. The
- * name is display only and personal: it shows wherever the device appears to
- * you, is purged after 12 months, and is never in a report or export.
- *
- * ANCHORS. Every section has one, and the old ones still work:
- * #identities, #your-devices (the inbox's "Open my devices"), #connections,
- * #connect-a-tool, #connect-copilot-cli, #tag-a-repo, #personal-subscription.
- */
-// Render-boundary sanitizer for a self-registered client_name — see S6: names
-// registered before the bounds fix shipped may still carry control/bidi
-// characters, so this strips them defensively wherever the name is displayed.
+// why(security): strip control and bidi characters from a self-registered client_name at render
 import { computed, nextTick, ref } from 'vue'
 import { sanitizeClientNameForDisplay } from '#shared/schemas/oauth'
 import {
@@ -43,11 +15,11 @@ import { useConnectConfig } from '../composables/useConnectConfig'
 import { useViewerZone } from '../composables/useViewerZone'
 import { fmtTimeAgo, fmtUsd, parseInstantMs } from '../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
+import { REPO_TAG_COMMAND } from '#shared/projects/repo-tag-command'
 import AccountReadState from '../components/account/ReadState.vue'
+import AccountMailSettings from '../components/account/MailSettings.vue'
+import type { MailPreferences } from '#shared/alerts/mail'
 
-// ── Instants (a link made, a device connected) render in the viewer's zone.
-// UTC on the server and through hydration, then local (useViewerZone), so the
-// page never hydrates one zone's text over another's.
 const { timeZone, isLocal } = useViewerZone()
 function fmtTs(v: string | null): string {
   if (!v) return '—'
@@ -65,7 +37,6 @@ function fmtDay(v: string | null): string {
   return formatMonthWords('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: timeZone.value }, t)
 }
 
-// ── Identities ───────────────────────────────────────────────────────────────
 interface Identity {
   id: string
   system: string
@@ -120,10 +91,6 @@ async function removeIdentity(id: string) {
   }
 }
 
-// ── Tag a repo's project ─────────────────────────────────────────────────────
-// Tagging is the `project` MCP prompt: it lists the projects you can bill, you
-// pick one, and it writes the committable `.tokenscope` + tags the repo (no code
-// to type, no token). Surfaced in Claude Code as a slash command.
 const {
   data: projData,
   pending: projPending,
@@ -132,21 +99,14 @@ const {
 } = useLazyFetch<{ projects: { id: string; code: string; display_name: string }[] }>('/api/v1/me/projects', {
   key: 'account-projects',
 })
-const applyCmd = '/plugin:tokenscope:tokenscope:project'
+const applyCmd = REPO_TAG_COMMAND
 
-// Install commands live in the shared ConnectClientGuide component (the single
-// source for both this page and the homepage connect dialog), built from this
-// deployment's connect config (#415).
 const {
   config: connectConfig,
   failed: connectConfigFailed,
   isEnabled: isClientEnabled,
 } = useConnectConfig()
 
-// ── Your devices (ADR-0005 decision 3: dev spots and blocks their own) ───────
-// The caller's own enrolled instances with per-device spend and anomaly flags,
-// a self-service revoke that sets ts_actual_end (so /bearer 401s and emission
-// stops), and a name (#576). Owner-scoped server-side (teammate_id = session).
 interface MyInstance {
   instance_id: string
   tool: string
@@ -190,21 +150,18 @@ async function revokeInstance(id: string) {
   }
 }
 
-// ── The fold (#592): devices nobody is using, out of the way but still live. ──
-// In-use devices stay in the open list, a fault first. Not in use and revoked
-// fold under one line, closed by default; the choice is not remembered.
 const notInUseOpen = ref(false)
 const inUseDevices = computed(() =>
   (instData.value?.instances ?? [])
     .filter((i) => i.state === 'sending' || i.state === 'idle' || i.state === 'cannot-send')
     .sort((a, b) =>
       Number(b.state === 'cannot-send') - Number(a.state === 'cannot-send')
-      || (b.last_emission ?? '').localeCompare(a.last_emission ?? '')),
+      || (b.last_emission ?? '').localeCompare(a.last_emission ?? '', 'en')),
 )
 const notInUseDevices = computed(() =>
   (instData.value?.instances ?? [])
     .filter((i) => i.state === 'not-in-use')
-    .sort((a, b) => (b.last_emission ?? '').localeCompare(a.last_emission ?? '')),
+    .sort((a, b) => (b.last_emission ?? '').localeCompare(a.last_emission ?? '', 'en')),
 )
 const revokedDevices = computed(() => (instData.value?.instances ?? []).filter((i) => i.state === 'revoked'))
 
@@ -213,7 +170,6 @@ type DeviceItem =
   | { kind: 'fold'; key: string }
   | { kind: 'revoked-heading'; key: string }
 
-/** One flat list, so every device renders through the same row. */
 const deviceItems = computed<DeviceItem[]>(() => {
   const asItem = (inst: MyInstance, selectable = false): DeviceItem => ({ kind: 'device', key: inst.instance_id, inst, selectable })
   const items = inUseDevices.value.map((i) => asItem(i))
@@ -235,7 +191,6 @@ function toggleBulk(id: string) {
   else next.add(id)
   bulkSelected.value = next
 }
-/** Ticked devices that are still in the fold; none ticked means all of them. */
 const bulkTargets = computed(() => {
   const ticked = notInUseDevices.value.filter((i) => bulkSelected.value.has(i.instance_id))
   return ticked.length ? ticked : notInUseDevices.value
@@ -246,11 +201,6 @@ const bulkLabel = computed(() => {
 })
 const bulkRevoking = ref(false)
 
-/**
- * One confirmation, then the existing single-revoke route once per device, so
- * each revoke is audited exactly as today and there is no new write route. A
- * failure names the device and the rest still go through.
- */
 async function revokeNotInUse() {
   const targets = bulkTargets.value
   const n = targets.length
@@ -274,8 +224,6 @@ async function revokeNotInUse() {
   else flashInstToast('ok', n === 1 ? 'Device revoked. It stops sending when its current access runs out.' : `${n} devices revoked. They stop sending when their current access runs out.`)
 }
 
-// Inline rename (#576). One device at a time; Enter saves, Escape cancels, an
-// empty name clears it. The server trims and enforces the same 40 characters.
 const renamingId = ref<string | null>(null)
 const renameValue = ref('')
 const renameError = ref<string | null>(null)
@@ -291,7 +239,6 @@ async function startRename(inst: MyInstance) {
   const el = Array.isArray(renameInput.value) ? renameInput.value[0] : renameInput.value
   el?.focus()
 }
-/** After the field closes, focus goes back to that device's Rename button. */
 async function closeRename(id: string) {
   renamingId.value = null
   renameError.value = null
@@ -321,13 +268,6 @@ async function saveRename(inst: MyInstance) {
   }
 }
 
-// ── Devices awaiting confirmation (emit-on-install, slice 5) ──
-// Provisional devices that emitted under YOUR claimed email BEFORE you signed in
-// (the plugin enrols + emits on install, no login). Confirming one is the audited
-// merge that folds its pre-sign-in usage onto your real identity — display only,
-// it NEVER moves money (finance tracks the provider bill, not identity_state).
-// Owner-scoped by email match server-side: only devices that claimed YOUR email
-// are ever returned, so this list leaks nothing about anyone else.
 interface ProvisionalInstance {
   instance_id: string
   tool: string
@@ -358,8 +298,6 @@ async function confirmInstance(id: string) {
   try {
     await $fetch(`/api/v1/me/provisional-instances/${id}/confirm`, { method: 'POST', body: {} })
     flashProvToast('ok', 'Device confirmed. Its earlier usage is now yours.')
-    // The device moves provisional → confirmed: drop it from this list and let it
-    // surface under "Your devices".
     await Promise.all([refreshProvisional(), refreshInstances()])
   } catch (e: unknown) {
     flashProvToast('err', apiErrorDetail(e, 'Confirm failed.'))
@@ -370,11 +308,6 @@ async function confirmInstance(id: string) {
   }
 }
 
-// ── Authorized connections (oauth grants) ──
-// MCP/OAuth clients the dev approved (the consent flow's grant rows). Each shows
-// the client, plain-language scopes, derived state, and a Revoke. Revoking a
-// read+tag grant logs that client out; revoking an emit grant ALSO stops the
-// device emitting (the server cascades ts_actual_end). Owner-scoped server-side.
 interface Grant {
   id: string
   client_id: string
@@ -412,8 +345,6 @@ function grantBadge(g: Grant): { kind: 'hunger' | 'rag-amber' | 'rag-green'; lab
 }
 
 async function revokeGrant(g: Grant) {
-  // Cascade-aware confirm: emit grants stop the device emitting; read+tag grants
-  // just log the client out.
   const msg = g.is_emit
     ? 'Revoke this connection? The device stops sending when its current access runs out. You can connect it again later.'
     : 'Revoke this connection? Revoking this MCP grant logs that client out. It will need to reconnect (re-consent) to use TokenScope again.'
@@ -432,11 +363,6 @@ async function revokeGrant(g: Grant) {
   }
 }
 
-// ── Personal subscription declaration (ADR-0011 D3/D4) ──
-// A teammate-level attribute, not an org one — see docs/design/
-// usage-completeness-and-provider-governance.md §4.3. Declaring a tool as
-// personal exempts ITS usage from the "no bill to corroborate" suspicion and
-// from chargeback; it never auto-classifies (only this form ever creates one).
 interface PersonalSubscriptionDeclaration {
   id: string
   tool: string
@@ -499,9 +425,6 @@ async function revokePersonalSubscription(tool: string) {
   }
 }
 
-// ── The status line and the section list ─────────────────────────────────────
-// Facts only from reads that LANDED: a read still loading or failed says so,
-// never a zero.
 const identityCount = computed(() => (data.value ? 1 + (data.value.identities?.length ?? 0) : null))
 const liveDevices = computed(() => (instData.value ? instData.value.instances.filter((i) => !i.revoked) : null))
 const cannotSendCount = computed(() => liveDevices.value?.filter((i) => i.state === 'cannot-send').length ?? null)
@@ -536,6 +459,12 @@ const statusParts = computed(() => {
   return parts
 })
 
+const { data: mailPrefs, refresh: refreshMailPrefs } = useLazyFetch<MailPreferences | null>('/api/v1/me/mail-preferences', {
+  server: false,
+  default: () => null,
+})
+const mailAvailable = computed(() => mailPrefs.value?.available === true)
+
 const sections = computed(() => [
   { id: 'identities', label: 'Identities', count: identityCount.value },
   { id: 'your-devices', label: 'Devices', count: null as number | null, cannotSend: cannotSendCount.value ?? 0 },
@@ -543,6 +472,7 @@ const sections = computed(() => [
   { id: 'connect-a-tool', label: 'Connect a tool', count: null },
   { id: 'tag-a-repo', label: "Tag a repo's project", count: null },
   { id: 'personal-subscription', label: 'Personal subscription', count: null },
+  ...(mailAvailable.value ? [{ id: 'email', label: 'Email', count: null }] : []),
 ])
 </script>
 
@@ -567,7 +497,6 @@ const sections = computed(() => [
     </p>
 
     <div class="flex flex-col lg:flex-row gap-6 lg:items-start">
-      <!-- The section list: above the cards on narrow screens, in view beside them on wide ones. -->
       <nav
         aria-label="On this page"
         class="lg:w-56 lg:shrink-0 lg:sticky lg:top-6 rounded-xl border border-calm-2 bg-white px-3 py-3"
@@ -590,7 +519,6 @@ const sections = computed(() => [
       </nav>
 
       <div class="min-w-0 flex-1 space-y-5">
-        <!-- Identities: primary, linked, and link another -->
         <UiCard id="identities" class="scroll-mt-6" data-testid="account-identities">
           <UiEyebrow>Identities</UiEyebrow>
           <p class="text-sm text-carbon-2 mt-1">
@@ -668,11 +596,7 @@ const sections = computed(() => [
           </p>
         </UiCard>
 
-        <!-- Devices -->
         <section id="your-devices" class="scroll-mt-6 space-y-5">
-          <!-- Confirm-result toast lives OUTSIDE the conditional card: confirming your
-               LAST provisional device empties the list and unmounts the card, so a toast
-               nested inside would flash away before it's readable. -->
           <div
             v-if="provToast"
             :data-testid="`provisional-toast-${provToast.kind}`"
@@ -684,11 +608,6 @@ const sections = computed(() => [
             {{ provToast.message }}
           </div>
 
-          <!-- Devices awaiting confirmation: provisional emit-on-install devices that
-               claimed your email before you signed in. Only rendered when there's
-               something to confirm (an action list, not a persistent surface), or when
-               the check itself failed. Confirming merges their pre-sign-in usage onto
-               you (display only). -->
           <UiCard v-if="provError" data-testid="provisional-instances-failed">
             <UiEyebrow>Devices awaiting confirmation</UiEyebrow>
             <AccountReadState
@@ -749,7 +668,6 @@ const sections = computed(() => [
             </ul>
           </UiCard>
 
-          <!-- Your devices: per-device spend, anomaly flags, a name, self-service revoke -->
           <UiCard data-testid="my-instances">
             <UiEyebrow>Your devices</UiEyebrow>
             <p class="text-sm text-carbon-2 mt-1">
@@ -870,8 +788,6 @@ const sections = computed(() => [
                         {{ deviceToolName(item.inst.tool) }}
                         <code class="text-[11px] bg-calm/40 px-1 rounded font-normal">{{ item.inst.instance_id.slice(0, 8) }}</code>
                       </span>
-                      <!-- Revoked devices too: the owner can still rename or clear a name
-                           until the purge clears it (#576). -->
                       <button
                         type="button"
                         class="text-[12px] font-semibold text-brand-harmony hover:underline underline-offset-2"
@@ -916,7 +832,6 @@ const sections = computed(() => [
           </UiCard>
         </section>
 
-        <!-- Authorized connections: the OAuth/MCP grants the dev consented to -->
         <UiCard id="connections" class="scroll-mt-6" data-testid="my-grants">
           <UiEyebrow>Connections</UiEyebrow>
           <p class="text-sm text-carbon-2 mt-1">
@@ -1000,10 +915,6 @@ const sections = computed(() => [
           </AccountReadState>
         </UiCard>
 
-        <!-- Connect a tool: Claude Desktop, then the Claude Code CLI (one policy client,
-             two installs: the app cannot add a URL marketplace), then Copilot CLI. The
-             instructions live in ConnectClientGuide so they can't drift from the
-             homepage dialog. -->
         <section id="connect-a-tool" class="scroll-mt-6 space-y-5" data-testid="connect-a-tool">
           <UiCard v-if="isClientEnabled('claude-code')">
             <ConnectClientGuide kind="claude-desktop" :config="connectConfig" :failed="connectConfigFailed" />
@@ -1016,7 +927,6 @@ const sections = computed(() => [
           </UiCard>
         </section>
 
-        <!-- Tag a repo's project (one step: writes .tokenscope + tags) -->
         <UiCard id="tag-a-repo" class="scroll-mt-6" data-testid="tag-project">
           <UiEyebrow>Tag a repo's project</UiEyebrow>
           <p class="text-sm text-carbon-2 mt-1">
@@ -1145,6 +1055,11 @@ const sections = computed(() => [
             </UiButton>
           </div>
           <p v-if="subError" class="text-xs text-rag-red mt-2" data-testid="personal-subscription-error">{{ subError }}</p>
+        </UiCard>
+
+        <UiCard v-if="mailAvailable && mailPrefs" id="email" class="scroll-mt-6" data-testid="account-email">
+          <UiEyebrow>Email</UiEyebrow>
+          <AccountMailSettings class="mt-2" :prefs="mailPrefs" @saved="refreshMailPrefs" />
         </UiCard>
       </div>
     </div>

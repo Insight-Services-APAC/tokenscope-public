@@ -1,24 +1,4 @@
 // @vitest-environment node
-/*
- * runHeartbeatCoverage — quarantined-spend detector integration test
- * (MCP client backbone §"Heartbeat-coverage / quarantined spend").
- *
- * Real testcontainers Postgres (per AGENTS.md §"Never mock Drizzle"). The check is
- * pure SQL: per-session [min,max] ts_event vs the instance's authenticated-live
- * window [ts_start, last_bearer_at + grace], with a historical-data guard
- * (last_bearer_at IS NOT NULL).
- *
- * Covers:
- *   1. covered session (heartbeat spans the event window) → NOT quarantined.
- *   2. uncovered session (events past last_bearer_at + grace) → QUARANTINED, and
- *      the audit event is written, with no auto-revoke side effect.
- *   3. historical guard: an instance with last_bearer_at IS NULL → NOT quarantined
- *      (pre-rollout / never-heartbeated spend is never flagged retroactively).
- *   4. grace: a session whose last event lands just inside the grace tail → covered.
- *   5. auto-resolve: a session that was quarantined and is now covered → resolved.
- *   6. the read query (getMyQuarantinedSpend) returns ONLY the caller's open rows.
- *   7. idempotent: a second run does not duplicate the quarantine row.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -98,7 +78,6 @@ async function createInstance(
   return instanceId
 }
 
-/** Insert one attribution_record event for (instance, conversation) at ts. */
 async function addEvent(
   instanceId: string,
   teammateId: string,
@@ -139,7 +118,6 @@ async function quarantineRows(conversationId: string, openOnly = false): Promise
 describe('runHeartbeatCoverage', () => {
   it('does NOT quarantine a session whose heartbeat spans its event window', async () => {
     const teammateId = await createTeammate('covered')
-    // Instance enrolled 3h ago, last heartbeat 30min ago. Session events between.
     const instanceId = await createInstance(teammateId, { tsStart: ago(3 * HOUR), lastBearerAt: ago(30 * 60_000) })
     const conv = `conv-covered-${randomUUID()}`
     await addEvent(instanceId, teammateId, conv, ago(2 * HOUR))
@@ -152,8 +130,6 @@ describe('runHeartbeatCoverage', () => {
 
   it('QUARANTINES a session whose events fall outside the heartbeat window + audits, no auto-revoke', async () => {
     const teammateId = await createTeammate('spoofed')
-    // Heartbeat is OLD (3h ago); the session has events 30min ago — well past
-    // last_bearer_at + 35min grace. This is the cross-instance-spoof shape.
     const instanceId = await createInstance(teammateId, { tsStart: ago(5 * HOUR), lastBearerAt: ago(3 * HOUR) })
     const conv = `conv-spoof-${randomUUID()}`
     await addEvent(instanceId, teammateId, conv, ago(40 * 60_000))
@@ -163,7 +139,6 @@ describe('runHeartbeatCoverage', () => {
     expect(res.quarantined).toBeGreaterThanOrEqual(1)
     expect(await quarantineRows(conv, true)).toBe(1)
 
-    // Row carries the why (window + spend).
     const rows = await t.client<{ reason: string; cost_usd: string; instance_id: string }[]>`
       SELECT reason, cost_usd::text AS cost_usd, instance_id::text AS instance_id
         FROM session_quarantine WHERE conversation_id = ${conv}`
@@ -171,33 +146,22 @@ describe('runHeartbeatCoverage', () => {
     expect(Number(rows[0]!.cost_usd)).toBeCloseTo(3.5, 4)
     expect(rows[0]!.instance_id).toBe(instanceId)
 
-    // Audit event written — informational detection, not enforcement.
     const audit = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM audit_event
        WHERE event_type = 'spend-quarantined' AND subject_id = ${teammateId}::uuid`
     expect(Number(audit[0]!.c)).toBeGreaterThanOrEqual(1)
 
-    // NO auto-revoke: the instance is untouched (ts_actual_end still NULL).
     const inst = await t.client<{ ts_actual_end: string | null }[]>`
       SELECT ts_actual_end FROM instance_attestation WHERE instance_id = ${instanceId}::uuid`
     expect(inst[0]!.ts_actual_end).toBeNull()
   })
 
   it('NEVER resolves a dev-confirmed FORGERY row (shared unique key, different lane)', async () => {
-    // session_quarantine has ONE unique key (conversation_id, instance_id) shared
-    // between this worker's informational 'no-covering-heartbeat' rows and the
-    // dev-confirmed 'api-uncorroborated' forgery rows written by
-    // /me/over-emission/resolve — the rows that keep forged spend OUT of
-    // v_complete_usage. Before the reason guard, one COVERED tick silently
-    // resolved the forgery, re-admitting that spend to every §A surface (and,
-    // since budget-alert/velocity-watch now read the view, to a PM's page).
     const teammateId = await createTeammate('forgery-victim')
     const instanceId = await createInstance(teammateId, { tsStart: ago(3 * HOUR), lastBearerAt: ago(60_000) })
     const conv = `conv-forgery-${randomUUID()}`
-    // A session that IS covered (events well inside the heartbeat window).
     await addEvent(instanceId, teammateId, conv, ago(30 * 60_000))
 
-    // The dev confirmed this conversation is a forgery.
     await t.client.unsafe(`
       INSERT INTO session_quarantine
         (conversation_id, instance_id, teammate_id, region_id, org_unit_id,
@@ -216,16 +180,12 @@ describe('runHeartbeatCoverage', () => {
       SELECT reason, resolved_at, cost_usd::text AS cost_usd
         FROM session_quarantine WHERE conversation_id = ${conv}`
     expect(rows).toHaveLength(1)
-    expect(rows[0]!.reason).toBe('api-uncorroborated') // lane untouched
-    expect(rows[0]!.resolved_at).toBeNull() // STILL open — the forgery stands
-    expect(Number(rows[0]!.cost_usd)).toBeCloseTo(99, 4) // cost not overwritten
+    expect(rows[0]!.reason).toBe('api-uncorroborated')
+    expect(rows[0]!.resolved_at).toBeNull()
+    expect(Number(rows[0]!.cost_usd)).toBeCloseTo(99, 4)
   })
 
   it('NEVER quarantines a copilot-cli session, even in the exact spoof shape', async () => {
-    // copilot-cli mints /bearer reactively (~hourly), so last_bearer_at lags a
-    // long session and the Claude-tuned grace would false-quarantine it. This
-    // worker is claude-only; Copilot spoof-defense is §A reconciliation. The
-    // fixture is byte-for-byte the QUARANTINES case above but tool='copilot-cli'.
     const teammateId = await createTeammate('copilot-dev')
     const instanceId = await createInstance(teammateId, { tsStart: ago(5 * HOUR), lastBearerAt: ago(3 * HOUR) })
     const conv = `conv-copilot-${randomUUID()}`
@@ -233,17 +193,11 @@ describe('runHeartbeatCoverage', () => {
     await addEvent(instanceId, teammateId, conv, ago(30 * 60_000), '2.500000', 'copilot-cli')
 
     await runHeartbeatCoverage(t.db, { now: NOW, graceMinutes: GRACE })
-    // Assert on THIS conversation (the run-global count is polluted by sibling
-    // tests' claude rows in the shared lookback window). A claude row in this
-    // exact shape WOULD be quarantined (the test above proves it); the only
-    // difference here is tool='copilot-cli', so a 0 is the tool filter working.
     expect(await quarantineRows(conv, false)).toBe(0)
   })
 
   it('historical guard: an instance with last_bearer_at IS NULL is never quarantined', async () => {
     const teammateId = await createTeammate('historical')
-    // Pre-rollout instance: never minted a /bearer → last_bearer_at NULL. Its
-    // spend must NOT be flagged retroactively even though there's no heartbeat.
     const instanceId = await createInstance(teammateId, { tsStart: ago(10 * HOUR), lastBearerAt: null })
     const conv = `conv-hist-${randomUUID()}`
     await addEvent(instanceId, teammateId, conv, ago(2 * HOUR))
@@ -254,9 +208,6 @@ describe('runHeartbeatCoverage', () => {
 
   it('grace: a session whose last event is within the grace tail of the heartbeat is covered', async () => {
     const teammateId = await createTeammate('grace')
-    // Last heartbeat 1h ago; the session's last event is 40min ago — that's 20min
-    // AFTER the heartbeat, INSIDE the 35min grace. Must be covered (normal refresh
-    // cadence, not a spoof).
     const instanceId = await createInstance(teammateId, { tsStart: ago(3 * HOUR), lastBearerAt: ago(1 * HOUR) })
     const conv = `conv-grace-${randomUUID()}`
     await addEvent(instanceId, teammateId, conv, ago(50 * 60_000))
@@ -272,18 +223,15 @@ describe('runHeartbeatCoverage', () => {
     const conv = `conv-resolve-${randomUUID()}`
     await addEvent(instanceId, teammateId, conv, ago(40 * 60_000))
 
-    // First run: uncovered → quarantined.
     await runHeartbeatCoverage(t.db, { now: NOW, graceMinutes: GRACE })
     expect(await quarantineRows(conv, true)).toBe(1)
 
-    // The owner's client mints a fresh /bearer → last_bearer_at advances to now,
-    // which now spans the session window.
     await t.client`UPDATE instance_attestation SET last_bearer_at = ${NOW.toISOString()}::timestamptz WHERE instance_id = ${instanceId}::uuid`
 
     const res = await runHeartbeatCoverage(t.db, { now: NOW, graceMinutes: GRACE })
     expect(res.resolved).toBeGreaterThanOrEqual(1)
-    expect(await quarantineRows(conv, true)).toBe(0) // no open rows
-    expect(await quarantineRows(conv)).toBe(1) // cleared, not deleted (audit trail)
+    expect(await quarantineRows(conv, true)).toBe(0)
+    expect(await quarantineRows(conv)).toBe(1)
   })
 
   it('is idempotent: a second run does not duplicate the quarantine row', async () => {
@@ -321,7 +269,6 @@ describe('getMyQuarantinedSpend — teammate-scoped read', () => {
     expect(myRow.cost_usd).toBe('4.00')
     expect(myRow.reason).toBe('no-covering-heartbeat')
 
-    // The other teammate sees only theirs.
     const theirs = await getMyQuarantinedSpend(t.db, other)
     expect(theirs.map((s) => s.session_id)).toEqual(expect.arrayContaining([otherConv]))
     expect(theirs.map((s) => s.session_id)).not.toContain(myConv)

@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * GitHub Copilot identity resolver — APP-MODE DB path against testcontainers Postgres.
- *
- * App mode now bridges identity PER-ORG (mirroring PAT mode) — the enterprise consumed-licenses
- * endpoint is App-blocked for installation tokens. syncGithubIdentities enumerates the
- * enterprise's onboarded license orgs (provider_org) and, per org, reads its Copilot SEATS
- * (listOrgCopilotSeats) + externalIdentities (listSamlIdentities) with that org's installation
- * token, then UPSERTs teammate_identity_map keyed by enterprise_slug with the CORRECT license_org.
- * Only SEAT-HOLDERS are bound/provisioned (ADR-0010 rule 1): an SSO org member with no Copilot
- * seat is never provisioned.
- *
- * PAT (SAML) mode is unchanged and covered by github-identity.test.ts (back-compat).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { syncGithubIdentities } from '../../../server/reconciliation/adapters/github-identity'
@@ -24,9 +11,6 @@ let entId = ''
 const ENT = 'acme-partner-demo'
 const ORG = 'acme-org'
 
-// App-mode credential is wired in the DB (github_app_id) + env (App key) so
-// resolveEnterpriseCredential returns kind='github-app'. The client is stubbed, so the
-// key value is never parsed — NOT PEM-armoured (armour trips secret scanners).
 const APP_KEY_B64 = Buffer.from('stub-app-key-never-parsed-by-the-stubbed-client').toString('base64')
 process.env.NUXT_GITHUB_APP_KEY_PARTNER_DEMO = APP_KEY_B64
 
@@ -44,13 +28,11 @@ beforeAll(async () => {
   const [tm] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE entra_oid = 'oid-ida'`
   teammateId = tm!.id
 
-  // App-mode enterprise: github_app_id set, credential_secret_name 'partner-demo'.
   await t.client`
     INSERT INTO provider_enterprise (provider, external_id, display_name, reconciliation_mode, credential_secret_name, github_app_id)
     VALUES ('github', ${ENT}, 'Acme Partner Demo', 'reconciled', 'partner-demo', '1234567')`
   const [ent] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM provider_enterprise WHERE external_id = ${ENT}`
   entId = ent!.id
-  // The onboarded license org, linked to its enterprise (mig 0038 lane link).
   await t.client`
     INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, provider_enterprise_id)
     VALUES ('github', ${ORG}, 'Acme Org', 'reconciled', ${entId})`
@@ -65,8 +47,6 @@ beforeEach(async () => {
   await t.client`DELETE FROM teammate_identity_map WHERE system = 'github'`
 })
 
-/* An App-mode stub: per-org Copilot seats + per-org externalIdentities. PAT's listSeats must
- * NOT be called (proves App mode branched correctly). */
 function appStubClient(
   seatsByOrg: Record<string, { login: string; org: string }[]>,
   samlByOrg: Record<string, SamlIdentity[]>,
@@ -83,9 +63,6 @@ function appStubClient(
 const deps = (client: GithubDirectoryClient) => ({
   clientFor: () => client,
   now: () => new Date('2026-06-08T00:00:00.000Z'),
-  // Provisioning disabled (ADR-0010 rule 1): a seat-holder whose SSO email matches no teammate
-  // must carry forward (NOT be provisioned) so this suite tests the mapping/binding path in
-  // isolation, without touching Graph/placement. The provisioning path is covered elsewhere.
   provisionSeatHolder: async () => null,
 })
 
@@ -101,9 +78,9 @@ describe('syncGithubIdentities (App mode, per-org seats + externalIdentities)', 
       { [ORG]: [{ login: 'octocat', org: ORG }, { login: 'stranger', org: ORG }] },
       {
         [ORG]: [
-          { login: 'octocat', ssoEmail: 'veli@example.com' }, // seat + resolves → upserted
-          { login: 'stranger', ssoEmail: 'stranger@elsewhere.com' }, // seat but no teammate → carry forward
-          { login: 'ghost', ssoEmail: 'ghost@example.com' }, // SSO member but NOT a seat → ignored
+          { login: 'octocat', ssoEmail: 'veli@example.com' },
+          { login: 'stranger', ssoEmail: 'stranger@elsewhere.com' },
+          { login: 'ghost', ssoEmail: 'ghost@example.com' },
         ],
       },
     )
@@ -117,12 +94,9 @@ describe('syncGithubIdentities (App mode, per-org seats + externalIdentities)', 
       teammate_id: teammateId,
       enterprise_slug: ENT,
       sso_email: 'veli@example.com',
-      // Per-org path populates the license org (unlike the old consumed-licenses NULL).
       license_org: ORG,
       source: 'directory-sync',
     })
-    // 'ghost' (a non-seat SSO member) is never bound; provisioning disabled → 'stranger' carried
-    // forward. Neither should have been provisioned as a teammate.
     const strays = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM teammate WHERE email IN ('ghost@example.com','stranger@elsewhere.com')`
     expect(strays[0]!.c).toBe('0')
@@ -167,7 +141,6 @@ describe('syncGithubIdentities (App mode, per-org seats + externalIdentities)', 
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('no license orgs onboarded'))
     } finally {
       warn.mockRestore()
-      // Restore the org so test ordering can't leak this deletion.
       await t.client`
         INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, provider_enterprise_id)
         VALUES ('github', ${ORG}, 'Acme Org', 'reconciled', ${entId})`

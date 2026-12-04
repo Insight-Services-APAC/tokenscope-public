@@ -149,6 +149,25 @@ What this means in practice:
   `npm run check:copilot-usage-e2e` (its own stub; needs a signed-in Copilot
   CLI).
 
+## Optional: agent run cost
+
+Off by default, and nothing in the local stack needs it. To read a real Azure Cost Management
+export from a local run or a container outside Azure, create the export as in
+[DEPLOY-AZURE.md, Agent run cost](DEPLOY-AZURE.md#optional-agent-run-cost), create a service
+principal, grant it **Storage Blob Data Reader** on the export's container, and set in
+`.env` (or the environment of your container):
+
+```bash
+NUXT_AGENT_COST_EXPORT_CONTAINER_URL=https://<account>.blob.core.windows.net/<container>
+NUXT_AGENT_COST_EXPORT_PATH=<directory>
+AZURE_TENANT_ID=<tenant id>
+AZURE_CLIENT_ID=<service principal application id>
+AZURE_CLIENT_SECRET=<its secret>
+```
+
+The sign-in is the standard Azure credential chain, so any of its other forms works too. Keep the
+secret out of version control. The settings are described in
+[CONFIGURATION.md](CONFIGURATION.md#optional-agent-run-cost-foundry).
 ## Tests
 
 ```bash

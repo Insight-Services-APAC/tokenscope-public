@@ -1,8 +1,4 @@
 // @vitest-environment node
-/*
- * Project-lifecycle policy (D9): platform default + region override, the
- * resolver precedence, and the admin endpoints' authorization.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -95,10 +91,8 @@ describe('resolver precedence', () => {
     await regionPut(ev({ method: 'PUT', id: regionId, body: { grace_hours: 12, warn_days: 14 }, session: admin() }))
     const p = await resolveProjectLifecyclePolicy(t.db, regionId)
     expect(p).toEqual({ graceHours: 12, warnDays: 14 })
-    // A different region still inherits the platform default.
     const other = await resolveProjectLifecyclePolicy(t.db, '00000000-0000-0000-0000-000000000000')
     expect(other).toEqual({ graceHours: 2, warnDays: 7 })
-    // The batch resolver agrees.
     const fn = await loadLifecyclePolicyResolver(t.db)
     expect(fn(regionId)).toEqual({ graceHours: 12, warnDays: 14 })
   })
@@ -133,7 +127,7 @@ describe('region GET shows override + effective + platform', () => {
       effective: { grace_hours: number; warn_days: number }
     }
     expect(before.override).toBeNull()
-    expect(before.effective).toEqual({ grace_hours: 4, warn_days: 10 }) // the platform default set above
+    expect(before.effective).toEqual({ grace_hours: 4, warn_days: 10 })
 
     await regionPut(ev({ method: 'PUT', id: regionId, body: { grace_hours: 24, warn_days: 3 }, session: admin() }))
     const after = (await regionGet(ev({ method: 'GET', id: regionId, session: admin() }))) as {

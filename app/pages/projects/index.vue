@@ -1,24 +1,4 @@
 <script setup lang="ts">
-/*
- * My projects (brief §5.6; developer-pages W3 D25/D26) — one card per project
- * the caller is currently a member of, ordered by PACE SEVERITY (the project
- * needing attention first), under a headline band that answers "what did I
- * contribute, across how many projects, how far through the month are we".
- * Project transparency: every current member sees the same card a PM sees.
- *
- * ONE pace vocabulary (D15/fix 4): the pill and the "on pace for ~$X" line are
- * `budgetPace`/`projectedMonthEnd` — the same word set the reports pages use,
- * fact ("Over") vs forecast ("On pace to exceed") split intact. The page-local
- * utilisation/exhaustion copy retired with it (D41).
- *
- * THIS MONTH OR LAST MONTH (#595, REMAINING B12 decided): a two-way switch in
- * the address, `?period=last`. A finished month has facts only, so Last month
- * has no pace sentence, no "too early" and no velocity line.
- *
- * ENDED PROJECTS FOLD AWAY (#594). Live projects keep their cards. Ended ones
- * become one closed fold under the grid, except an ended project that still took
- * spend in the month shown, which stays listed because it needs someone.
- */
 import { computed, ref } from 'vue'
 import ReportSkeleton from '../../components/reporting/ReportSkeleton.vue'
 import InfoDot from '../../components/ui/InfoDot.vue'
@@ -32,23 +12,18 @@ import {
   PACE_MIN_DAYS,
   type BudgetPace,
 } from '../../composables/useRagState'
-// `#shared`, never a relative path: an app->shared RUNTIME import written
-// relatively resolves fine in dev and in vitest, then fails the prod nitro build
-// with UNRESOLVED_IMPORT. CI does not run `npm run build`, so this only ever
-// surfaces at deploy. `useChartScale.ts` imports this module's sibling the same way.
 import { utcDayOfMonth, utcDaysInMonth, utcMonthEnd } from '#shared/reports/clock'
 import { fmtUtcDay } from '../../composables/useFormat'
 import { denseDays } from '#shared/reports/day-axis'
 import type { ProjectCard } from '#shared/schemas/usage'
+import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
+import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
+import { closeOnFillingDay } from '../../utils/spark-filling'
+import TotalsFreshnessChip from '../../components/projects/TotalsFreshnessChip.vue'
 
 const { session, ensure } = useSession()
 await ensure()
 
-/*
- * Set by /projects/new when a Project Manager created a project for someone
- * else: they are not a member, so the project page would 404 and the project
- * is not in this list. Say which project was created and where it lives.
- */
 const route = useRoute()
 const createdCode = computed(() => {
   const c = route.query.created
@@ -58,14 +33,11 @@ const createdCode = computed(() => {
 interface ProjectsSummary {
   projects: ProjectCard[]
   total: number
-  /** The month shown, resolved on the server (#595). */
   period?: { kind: 'current' | 'last'; month: string; last_day: string; days_in_month: number }
-  /** The caller's own taggable-but-untagged MTD spend (D25); null for last month. */
   untagged_usd: string | null
+  totals_freshness?: AssignedFreshness | null
   page_freshness: {
-    /** The STALEST project's rollup age, not the freshest. */
     aggregate_minutes_ago: number | null
-    /** Projects with no rollup row at all — age unknown, never "fresh". */
     projects_never_rolled_up: number
     worst_minutes_ago: number | null
   }
@@ -77,24 +49,8 @@ const { data, pending, error } = await useFetch<ProjectsSummary>(
   { lazy: true, query: computed(() => (isLastMonth.value ? { period: 'last' } : {})) },
 )
 
-/*
- * ── The month clock: the SERVER's, not the browser's (F1/D3) ────────────────
- *
- * This block was `const now = new Date()`, and it is the ONE browser clock in
- * the codebase that reached a money-shaped output: `dayOfMonth` is `paceOf`'s
- * DIVISOR, so every card's "on pace for ~$X" was computed against whichever
- * month the viewer's browser happened to be in. On 1 September at 09:00 Sydney
- * the browser says day 1 while the server's UTC month still has ten hours to
- * run (clock-rot-audit.md §B, HIGH).
- *
- * The derivations below are PURE functions of the server's `today` — no clock is
- * consulted here, only a string the server resolved. `dayOfMonth` is 0 until it
- * lands, which `paceMissing` turns into "too early to project" rather than a
- * fabricated pace: a divisor is not something to guess at.
- */
 const { clock: serverClock } = useServerClock()
 const todayUtc = computed<string | null>(() => serverClock.value?.today ?? null)
-/** The last COMPLETE UTC day — the right edge of anything zero-filled (F1/D2). */
 const settledUtc = computed<string | null>(() => serverClock.value?.settledThrough ?? null)
 const dayOfMonth = computed(() => (todayUtc.value ? utcDayOfMonth(todayUtc.value) : 0))
 const daysInMonth = computed(() => (todayUtc.value ? utcDaysInMonth(todayUtc.value) : 0))
@@ -109,24 +65,23 @@ const monthWord = computed(() => {
 })
 const monthEndLabel = computed(() => (todayUtc.value ? fmtUtcDay(utcMonthEnd(todayUtc.value)) : ''))
 
-// ── ONE pace vocabulary per card (D15/D26) ──────────────────────────────────
-function paceOf(p: ProjectCard): BudgetPace {
-  return budgetPace(
-    Number(p.mtd_cost_usd),
-    Number(p.allocation_usd),
-    dayOfMonth.value,
-    daysInMonth.value,
-  )
+// why(invariant): an agent total with a gap is a lower bound, so no pace, percentage or projection is stated from it (the member page words it the same way); the Microsoft note alone leaves them as they were.
+const agentGap = (p: ProjectCard) => p.agent_incomplete === true
+// why(invariant): agent days still filling count at the outlook's own estimate in pace and projection, as on the project's own page; the figure shown stays the actual spend, and last month has nothing filling.
+const paceSpend = (p: ProjectCard) => Number(p.mtd_cost_usd) + (isLastMonth.value ? 0 : Number(p.filling_estimate_usd ?? 0))
+function paceOf(p: ProjectCard): BudgetPace | 'incomplete' {
+  if (agentGap(p) && Number(p.allocation_usd) > 0) return 'incomplete'
+  return budgetPace(paceSpend(p), Number(p.allocation_usd), dayOfMonth.value, daysInMonth.value)
 }
-/** "$60.00 of $200 · 30% used · on pace for ~$130 by Aug 31" — the card's money line. */
 function spendLine(p: ProjectCard): string {
   const spend = Number(p.mtd_cost_usd)
   const alloc = Number(p.allocation_usd)
   if (!(alloc > 0)) return `${fmtUsd(p.mtd_cost_usd)} · no budget set`
+  if (agentGap(p)) return `${fmtUsd(p.mtd_cost_usd)} of ${fmtUsd(alloc)} · incomplete, so no budget status is shown`
   const used = Math.round((spend / alloc) * 100)
   if (isLastMonth.value) return `${fmtUsd(p.mtd_cost_usd)} of ${fmtUsd(alloc)} · ${used}% used`
   const day = dayOfMonth.value
-  const projected = projectedMonthEnd(spend, day, daysInMonth.value)
+  const projected = projectedMonthEnd(paceSpend(p), day, daysInMonth.value)
   const paceLeg =
     day < PACE_MIN_DAYS
       ? ' · too early to project'
@@ -136,85 +91,61 @@ function spendLine(p: ProjectCard): string {
   return `${fmtUsd(p.mtd_cost_usd)} of ${fmtUsd(alloc)} · ${used}% used${paceLeg}`
 }
 
-/*
- * PACE-SEVERITY ordering: the card that needs attention sorts first — the
- * over-budget FACT ahead of the forecast, forecasts ahead of health, the
- * unknowable states last. Ties keep the stable code order.
- */
-const PACE_RANK: Record<BudgetPace, number> = {
+const PACE_RANK: Record<BudgetPace | 'incomplete', number> = {
   'over': 0,
   'pace-over': 1,
   'warning': 2,
   'healthy': 3,
   'too-early': 4,
+  'incomplete': 4,
   'not-started': 5,
   'no-budget': 6,
 }
-// A finished month has facts only: the three words and their severity order.
-type FactPace = 'over' | 'within' | 'none'
+type FactPace = 'over' | 'within' | 'none' | 'incomplete'
 function factOf(p: ProjectCard): FactPace {
   const alloc = Number(p.allocation_usd)
   if (!(alloc > 0)) return 'none'
+  if (agentGap(p)) return 'incomplete'
   return Number(p.mtd_cost_usd) > alloc ? 'over' : 'within'
 }
-const FACT_RANK: Record<FactPace, number> = { over: 0, within: 1, none: 2 }
-const FACT_LABEL: Record<FactPace, string> = { over: 'Over', within: 'Within budget', none: 'No budget' }
-const FACT_KIND: Record<FactPace, 'rag-red' | 'rag-green' | 'neutral'> = { over: 'rag-red', within: 'rag-green', none: 'neutral' }
-const pillLabel = (p: ProjectCard) => (isLastMonth.value ? FACT_LABEL[factOf(p)] : budgetPaceLabel(paceOf(p)))
-const pillKind = (p: ProjectCard) => (isLastMonth.value ? FACT_KIND[factOf(p)] : budgetPaceKind(paceOf(p)))
+const FACT_RANK: Record<FactPace, number> = { over: 0, within: 1, none: 2, incomplete: 2 }
+const FACT_LABEL: Record<FactPace, string> = { over: 'Over', within: 'Within budget', none: 'No budget', incomplete: 'Incomplete' }
+const FACT_KIND: Record<FactPace, 'rag-red' | 'rag-green' | 'neutral'> = { over: 'rag-red', within: 'rag-green', none: 'neutral', incomplete: 'neutral' }
+const paceLabel = (v: BudgetPace | 'incomplete') => (v === 'incomplete' ? 'Incomplete' : budgetPaceLabel(v))
+const paceKind = (v: BudgetPace | 'incomplete') => (v === 'incomplete' ? 'neutral' : budgetPaceKind(v))
+const pillLabel = (p: ProjectCard) =>
+  isLastMonth.value ? FACT_LABEL[factOf(p)] : paceLabel(paceOf(p))
+const pillKind = (p: ProjectCard) =>
+  isLastMonth.value ? FACT_KIND[factOf(p)] : paceKind(paceOf(p))
 
-// ── Live projects keep cards; ended ones fold (#594). ────────────────────────
 const isFolded = (p: ProjectCard) => p.ended_before_period ?? p.ended
 const liveProjects = computed(() =>
   (data.value?.projects ?? [])
     .filter((p) => !isFolded(p))
     .sort((a, b) =>
       isLastMonth.value
-        ? FACT_RANK[factOf(a)] - FACT_RANK[factOf(b)] || a.code.localeCompare(b.code)
-        : PACE_RANK[paceOf(a)] - PACE_RANK[paceOf(b)] || a.code.localeCompare(b.code),
+        ? FACT_RANK[factOf(a)] - FACT_RANK[factOf(b)] || a.code.localeCompare(b.code, 'en')
+        : PACE_RANK[paceOf(a)] - PACE_RANK[paceOf(b)] || a.code.localeCompare(b.code, 'en'),
     ),
 )
 const endedProjects = computed(() => (data.value?.projects ?? []).filter(isFolded))
-/** Ended, with spend in the month shown: listed beside the live ones, not folded. */
 const endedWithSpend = computed(() => endedProjects.value.filter((p) => Number(p.mtd_cost_usd) > 0))
 const endedQuiet = computed(() =>
-  endedProjects.value.filter((p) => !(Number(p.mtd_cost_usd) > 0)).sort((a, b) => a.code.localeCompare(b.code)),
+  endedProjects.value.filter((p) => !(Number(p.mtd_cost_usd) > 0)).sort((a, b) => a.code.localeCompare(b.code, 'en')),
 )
 const endedOpen = ref(false)
 const periodWord = computed(() => (isLastMonth.value ? 'last month' : 'this month'))
 const endedOn = (p: ProjectCard) => (p.end_date ? `ended ${fmtUtcDay(p.end_date, { year: true })}` : 'ended')
 const endedContributes = computed(() => endedProjects.value.some((p) => Number(p.mine_mtd_usd) > 0))
 
-// ── The headline band (D25) ─────────────────────────────────────────────────
-// Σ of the caller's own contribution — summed FROM the cards' `mine` values,
-// so the band and the cards cannot disagree (the identity holds by
-// construction, and T20 pins it).
 const mineTotal = computed(() =>
   (data.value?.projects ?? []).reduce((a, p) => a + Number(p.mine_mtd_usd), 0),
 )
 const untaggedUsd = computed(() => (isLastMonth.value ? 0 : Number(data.value?.untagged_usd ?? 0)))
 
-// ── Per-card derivations ────────────────────────────────────────────────────
-/*
- * The card sparkline's series and its partial flag.
- *
- * ZERO-FILLED THROUGH THE SETTLED EDGE — AND NOT ONE DAY FURTHER (F1, external
- * review). This walked `denseDays(today, dayOfMonth(today))`, so it zero-filled
- * every elapsed day INCLUDING today, a day the server has not finished
- * measuring. At 09:00 UTC that fabricated a `0` endpoint on a day with real
- * spend still landing, and MonthSpark then drew the line down to the baseline:
- * the morning dip F1 exists to remove, rebuilt one layer up. NULL is not 0.
- *
- * A settled day with no rows IS a measured zero and is still filled. Today is
- * admitted only when it CARRIES data — otherwise the line stops at the settled
- * edge and today joins the "still to come" dots, which is what silence looks
- * like. `partial` states which of the two happened, so the hollow endpoint is
- * never drawn on a settled day.
- */
 function sparkOf(p: ProjectCard): { data: number[]; partial: boolean } {
   const last = lastMonthPeriod.value
   if (last) {
-    // A finished month: every day is settled, none is partial.
     const byDay = new Map(p.spark.map((d) => [d.day, Number(d.cost_usd)]))
     return { data: denseDays(last.last_day, last.days_in_month).map((day) => byDay.get(day) ?? 0), partial: false }
   }
@@ -222,39 +153,29 @@ function sparkOf(p: ProjectCard): { data: number[]; partial: boolean } {
   const settled = settledUtc.value
   if (!t || !settled) return { data: [], partial: false }
   const byDay = new Map(p.spark.map((d) => [d.day, Number(d.cost_usd)]))
-  // Settled elapsed days of the SERVER's month. `settledThrough` is `today − 1`
-  // by construction, so on the 1st there are none and the month opens empty
-  // rather than with a fabricated zero.
   const settledCount = utcDayOfMonth(t) - 1
   const data = (settledCount > 0 ? denseDays(settled, settledCount) : []).map(
     (day) => byDay.get(day) ?? 0,
   )
+  const closed = closeOnFillingDay(data, `${t.slice(0, 7)}-01`, p.agent_still_filling ?? [], settled, byDay)
+  if (closed) return closed
   const todayUsd = byDay.get(t)
   if (todayUsd === undefined) return { data, partial: false }
   return { data: [...data, todayUsd], partial: true }
 }
-/*
- * NO FLOOR (F2/D7). This card used to carry `SPARK_MIN_DAYS = 7` too — the same
- * gate as ScopeKpiTile, and the same bug: for the first six days of every month
- * every card on this page replaced its shape with "not enough days yet". The
- * spark now spans the whole month, so a short month-start draws a short line and
- * dots for the days still to come. `daysInMonth` is server-resolved (see the
- * clock note above), which is what makes the frame safe to draw.
- */
 
 function minePct(p: ProjectCard): number | null {
   const total = Number(p.mtd_cost_usd)
   if (!(total > 0)) return null
-  return Math.round((Number(p.mine_mtd_usd) / total) * 100)
+  return Math.min(100, Math.round((Number(p.mine_mtd_usd) / total) * 100))
 }
+
 
 function endState(p: ProjectCard): string | null {
   if (p.ended) return 'ended'
   if (p.end_date) return `ends ${fmtUtcDay(p.end_date, { year: true })}`
   return null
 }
-// Velocity stays real and as-built (D26): the 4-week-mean note whenever a
-// baseline exists — and day-1 HONESTY when it does not: unknown, not quiet.
 function velocityNote(p: ProjectCard): string | null {
   const d = p.velocity.delta_pct
   if (d == null) return null
@@ -262,8 +183,6 @@ function velocityNote(p: ProjectCard): string | null {
   return `this week ${pct > 0 ? '+' : ''}${pct}% vs 4-week avg`
 }
 
-// Rollup honesty for the (i): the velocity flag is the one cron-fed figure on
-// this page — quoted at its STALEST so one fresh project can't speak for all.
 const aggregateAge = computed(() => {
   const m = data.value?.page_freshness?.aggregate_minutes_ago
   if (m == null) return null
@@ -275,7 +194,7 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
 </script>
 
 <template>
-  <div v-if="session" class="max-w-[1400px] mx-auto px-10 py-8 pb-20" data-testid="my-projects">
+  <div v-if="session" class="max-w-[1400px] mx-auto px-4 sm:px-10 py-8 pb-20" data-testid="my-projects">
     <UiPageHead
       eyebrow="My projects"
       title="My projects"
@@ -293,23 +212,26 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
       so it does not appear in this list: its project manager runs it from their My projects.
     </div>
 
+    <AlertsAlertList menu="my-projects" hide-when-empty />
+
     <ProjectRequestsPanel />
 
-    <!-- §A once, with the prose behind (i) (fix 6 / D12) — no lane toggle. -->
-    <div class="flex items-center gap-2 mb-3">
+    <div class="flex flex-wrap items-center gap-2 mb-3">
       <UiBadge kind="neutral" data-testid="projects-lane-pill">Attributed usage · {{ isLastMonth ? monthWord : 'month to date' }}</UiBadge>
       <InfoDot label="About these figures">
         Indicative attributed usage, the lens budgets read, so there is no lane toggle
         here; each project's own page has a Chargeback lens.
         <template v-if="isLastMonth">Each figure is the month's attributed usage, against the budget in force at its end.</template>
-        <template v-else>Month-to-date burn and your contribution are
-        live off attributed usage; the velocity flag comes from the
-        rollup<template v-if="aggregateAge">, last refreshed {{ aggregateAge }} ago for the least
+        <template v-else>Each project's month-to-date total and sparkline take finished days from
+        the daily rollup and today live, so they are as current as the line above them says;
+        your contribution is live. The velocity flag comes from the
+        rollup too<template v-if="aggregateAge">, last refreshed {{ aggregateAge }} ago for the least
           recently updated project</template>.<template v-if="neverRolledUp > 0">
           {{ neverRolledUp }} project<template v-if="neverRolledUp > 1">s have</template><template v-else> has</template>
           no rollup yet, so the velocity flag there is unknown rather than quiet.</template></template>
         The list shows this month or last month. Membership is who is on a project now, so a project you
         have left is not listed for either month.
+        <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
       </InfoDot>
       <div class="ml-auto inline-flex rounded-md border border-calm-2 overflow-hidden text-[12px] font-semibold" data-testid="projects-period">
         <NuxtLink
@@ -329,7 +251,6 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
       </div>
     </div>
 
-    <!-- The headline band (D25): your Σ · N projects · day X of Y · untagged pull-through. -->
     <section
       v-if="data?.projects?.length"
       class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3 mb-5"
@@ -353,6 +274,10 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
       >{{ fmtUsd(untaggedUsd) }} untagged → worklist</NuxtLink>
     </section>
 
+    <p v-if="data?.totals_freshness && data.projects.length" class="-mt-2 mb-4" data-testid="projects-totals-freshness">
+      <AssignedFreshnessNote :freshness="data.totals_freshness" what="project-total" />
+    </p>
+
     <div v-if="liveProjects.length" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
       <NuxtLink
         v-for="p in liveProjects"
@@ -373,10 +298,10 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
               </div>
             </div>
             <div class="flex flex-col items-end gap-1 shrink-0">
-              <!-- ONE pace vocabulary (fix 4): budgetPace's word, fact vs forecast intact. -->
               <UiBadge :kind="pillKind(p)" :data-testid="`pace-${p.code}`">
                 {{ pillLabel(p) }}
               </UiBadge>
+              <TotalsFreshnessChip :freshness="p.totals_freshness" show="chip" />
               <UiBadge v-if="!isLastMonth && p.velocity.is_flagged" kind="rag-amber" data-testid="velocity-flag">
                 velocity ↑
               </UiBadge>
@@ -386,17 +311,13 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
             </div>
           </div>
 
-          <!-- Same-window sparkline (D26): the month's own shape, not a trailing
-               one — and the WHOLE month, elapsed days as a line, the rest as
-               baseline dots (F2/D7). -->
           <div class="mt-3">
             <MonthSpark v-bind="sparkOf(p)" :span="lastMonthPeriod?.days_in_month ?? daysInMonth" :height="34" />
           </div>
 
           <div class="mt-3">
-            <!-- No `label`: the bar's own label row and the spend line below it
-                 render the SAME sentence, so the card said its budget twice. -->
             <ChartsUtilBar
+              v-if="!agentGap(p)"
               :used="Number(p.mtd_cost_usd)"
               :total="Number(p.allocation_usd) > 0 ? Number(p.allocation_usd) : null"
             />
@@ -407,8 +328,15 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
             >
               {{ spendLine(p) }}
             </p>
+            <p v-if="p.totals_freshness" class="mt-0.5" :data-testid="`totals-freshness-${p.code}`">
+              <TotalsFreshnessChip :freshness="p.totals_freshness" show="text" />
+            </p>
+            <p
+              v-if="p.dollars_incomplete"
+              class="text-[11px] font-semibold text-rag-amber mt-0.5"
+              :data-testid="`incomplete-${p.code}`"
+            >{{ p.dollars_incomplete }}</p>
 
-            <!-- "yours $X · N%" with a mini share bar (D25/D26). -->
             <p
               class="text-[11px] text-carbon-3 mt-1 flex items-center gap-2"
               style="font-variant-numeric: tabular-nums"
@@ -428,7 +356,6 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
               </span>
             </p>
 
-            <!-- Velocity, real and as-built — with day-1 honesty (D26). -->
             <p
               v-if="!isLastMonth && velocityNote(p)"
               class="text-[11px] text-carbon-3 mt-1"
@@ -459,13 +386,8 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
       headline="No project memberships"
       sub="You'll see a card here for every project you're assigned to."
     />
-    <!-- D13 (fix 12): the pending state is the report skeleton, not prose — the
-         same settle() signal parity-shots keys on (skeleton gone + rendered money).
-         No KPI band on the card list; the rows sketch the project cards. -->
     <ReportSkeleton v-else :kpis="0" :rows="8" />
 
-    <!-- An ended project with spend in the month shown. Re-tagging does not move rows
-         already on an ended project (tag-session.ts), so this states the fact only. -->
     <ul v-if="endedWithSpend.length" class="mt-5 divide-y divide-calm-2 border-y border-calm-2" data-testid="projects-ended-spend">
       <li v-for="p in endedWithSpend" :key="p.id">
         <NuxtLink
@@ -476,12 +398,12 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
           <span class="font-semibold text-carbon">{{ p.display_name }}</span>
           <span class="text-[11px] text-carbon-3 font-mono">{{ p.code }}</span>
           <span class="text-carbon-2 text-[12.5px]">ended, {{ fmtUsd(p.mtd_cost_usd) }} {{ periodWord }}</span>
+          <TotalsFreshnessChip :freshness="p.totals_freshness" />
           <span class="ml-auto text-[12px] font-semibold text-brand-harmony">Open</span>
         </NuxtLink>
       </li>
     </ul>
 
-    <!-- The fold (#594): closed by default, and the choice is not remembered. -->
     <section v-if="endedQuiet.length" class="mt-5" data-testid="projects-ended-fold">
       <button
         type="button"

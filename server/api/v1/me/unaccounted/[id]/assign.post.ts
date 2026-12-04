@@ -1,18 +1,3 @@
-/*
- * POST /api/v1/me/unaccounted/{id}/assign  { project_id?, activity? } — tag a per-day
- * "unaccounted usage" record (the provider API truth that OTel didn't capture; see
- * docs/design/provider-billing-attribution-model.md §A). Same correction primitive as a
- * session tag, but the unit is a (teammate, day, tool) reconciled record, not a
- * conversation:
- *   - project_id: uuid → attribute this day's unaccounted usage to a project budget
- *                        (membership-gated, same rule as sessions)
- *   - project_id: null → move it back to unallocated ("needs tagging")
- *   - activity: string → tag the activity axis; null = clear; omitted = preserve
- *
- * The logic lives in tagUnaccountedTx (shared with the bulk worklist action):
- * ownership + ended-budget + membership gates, then the update + audit, atomically.
- * At least one field must be present.
- */
 import { ACTIVITY_LABEL_MAX, displayText } from '../../../../../../shared/schemas/display-text'
 import { defineEventHandler, getRouterParam, createError } from 'h3'
 import { z } from 'zod'
@@ -39,8 +24,6 @@ export default defineEventHandler(async (event) => {
   const id = idParsed.data
   const body = await readValidated(event, Body)
 
-  // withRequestRls IS the transaction — same atomicity, now carrying the
-  // caller's RLS identity (docs/design/rls-enforcement.md §2, request lane).
   return await withRequestRls(event, (tx) =>
     tagUnaccountedTx(
       tx,

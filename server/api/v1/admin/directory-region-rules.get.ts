@@ -1,22 +1,3 @@
-/*
- * GET /api/v1/admin/directory-region-rules[?region={regionId}] — the curated
- * directory placement rules (mig 0089 + the mig 0112 unit target), joined to
- * their region and, for a unit rule, to the cost centre they place into.
- *
- * TWO MODES, because the two rule kinds have two audiences:
- *
- *   no `region`    every rule, region and unit alike. GLOBAL roles only — the
- *                  region rules in it are cross-region placement config, and this
- *                  is the list /admin/department-map renders.
- *   `?region=…`    ONLY the UNIT rules that place into that region, for the
- *                  region admin who created them from the placement worklist.
- *                  `admin` + requireRegionScope, the same gate as every other
- *                  region-scoped surface.
- *
- * The scoped mode deliberately does NOT include region rules that happen to name
- * this region: those are org-wide config a region admin cannot edit, and listing
- * a row beside a Remove button that will 403 teaches the admin the page is broken.
- */
 import { defineEventHandler } from 'h3'
 import { getValidated } from '../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
@@ -87,13 +68,6 @@ export default defineEventHandler(async (event) => {
         org_unit_id: r.org_unit_id,
         org_unit_code: r.org_unit_code,
         org_unit_display_name: r.org_unit_display_name,
-        /*
-         * A unit rule whose target has been retired or un-flagged places NOBODY
-         * — the rule loader DROPS it (placement-store.ts) rather than degrading
-         * it to a region rule, which would hand its region-admin author org-wide
-         * placement configuration they could not have written. Surfaced so the
-         * row can say so instead of looking like a rule that works.
-         */
         target_placeable: r.org_unit_id ? r.org_unit_retired === false && r.org_unit_cost_owning === true : null,
       })),
     }

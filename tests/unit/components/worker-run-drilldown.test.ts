@@ -1,13 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * The worker-run drill-down on Admin → Workers (docs/design/alert-diagnosability
- * .md D5).
- *
- * What is pinned: the SLOW run is findable from the list, and a condition's
- * severity, reason, count and correlation id survive to the screen — including
- * for a run recorded before D1 added the last two, which must degrade to an
- * em-dash, never to a crash or a claim.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import WorkerRunsPanel from '../../../app/components/admin/WorkerRunsPanel.vue'
@@ -87,17 +78,15 @@ describe('AdminWorkerRunDetail — the evidence a run recorded', () => {
     expect(row.exists()).toBe(true)
     const code = row.find('code')
     expect(code.text()).toBe('abc-123-def-456')
-    // Selectable in one click — the operator pastes this into the provider console.
     expect(code.classes()).toContain('select-all')
   })
 
-  it('a run recorded BEFORE D1 has no reason and no correlation id — em-dash, no crash', () => {
-    // The pre-D1 shape is exactly `{ severity, count? }`. It must still render
-    // the severity it does have, and must not imply a reason it never carried.
+  it('a run recorded BEFORE D1 has no reason and no correlation id: says None, no crash', () => {
     const w = mountDetail(detail({ result: { conditions: { 'worker-fleet': { severity: 'critical', count: 2 } } } }))
     const row = w.find('[data-testid="worker-run-condition-worker-fleet"]')
     expect(row.text()).toContain('critical')
-    expect(row.text()).toContain('—')
+    expect(row.text()).toContain('None')
+    expect(row.text()).not.toContain('—')
     expect(row.text()).toContain('2')
     expect(w.find('[data-testid="worker-run-correlation-worker-fleet"]').exists()).toBe(false)
   })
@@ -115,26 +104,40 @@ describe('AdminWorkerRunDetail — the evidence a run recorded', () => {
     expect(w.find('[data-testid="worker-run-conditions"]').exists()).toBe(false)
   })
 
-  it('another worker\'s arbitrary result renders — scalars as pairs, nesting as JSON', () => {
-    // Never `[object Object]`: this component does not know these shapes and
-    // does not pretend to.
+  it('another worker\'s arbitrary result renders: unknown keys as they are, deep nesting as JSON', () => {
     const w = mountDetail(detail({
       worker: 'reconciliation-sync',
-      result: { scopesRun: 4, ok: true, skipped: null, byScope: { anthropic: 2, github: 2 } },
+      result: { someNewField: 4, ok: true, skippedThing: null, byScope: { anthropic: { a: 2 }, github: { b: 2 } } },
     }))
     const scalars = w.find('[data-testid="worker-run-result-scalars"]').text()
-    expect(scalars).toContain('scopesRun')
+    expect(scalars).toContain('someNewField')
     expect(scalars).toContain('4')
-    expect(scalars).toContain('true')
+    expect(scalars).toContain('Yes')
+    expect(scalars).toContain('None')
     expect(w.text()).not.toContain('[object Object]')
     const json = w.find('[data-testid="worker-run-result-json"]')
     expect(json.text()).toContain('byScope')
-    expect(json.find('pre').text()).toContain('"anthropic": 2')
+    expect(json.find('pre').text()).toContain('"anthropic"')
+  })
+
+  it('known keys read as labelled sentences, zero counters fold into one line, and the toggle brings the keys back', async () => {
+    const w = mountDetail(detail({
+      worker: 'placement-sync',
+      result: { placed: 3, provisioned: 0, deriveMs: 526, nothingLikeThisKey: 1 },
+    }))
+    const text = w.find('[data-testid="worker-run-result-scalars"]').text()
+    expect(text).not.toContain('deriveMs')
+    expect(text).toContain('526 ms')
+    expect(text).toContain('nothingLikeThisKey')
+    const zeros = w.find('[data-testid="worker-run-zeros"]').text()
+    expect(zeros).toContain('Nothing this run for')
+    expect(zeros).not.toContain('provisioned')
+    await w.find('[data-testid="worker-run-show-keys"]').trigger('click')
+    expect(w.find('[data-testid="worker-run-result-scalars"]').text()).toContain('deriveMs')
+    expect(w.find('[data-testid="worker-run-zeros"]').text()).toContain('provisioned')
   })
 
   it('a `conditions` key that is NOT the shape we understand falls back to JSON', () => {
-    // Tolerating an unexpected shape matters more than rendering it prettily —
-    // the alternative is a table of undefineds over a real incident.
     const w = mountDetail(detail({ result: { conditions: ['telemetry-read'] } }))
     expect(w.find('[data-testid="worker-run-conditions"]').exists()).toBe(false)
     expect(w.find('[data-testid="worker-run-conditions-empty"]').exists()).toBe(false)
@@ -152,15 +155,12 @@ describe('AdminWorkerRunDetail — the evidence a run recorded', () => {
   })
 
   it('keeps the exact millisecond count beside the rounded one', () => {
-    // 5 293 ms against a 5 000 ms budget IS the diagnosis; "5.3s" alone loses
-    // the comparison to the budget.
     expect(mountDetail(detail({ durationMs: 5293 })).find('[data-testid="worker-run-duration"]').text())
       .toBe('5.3s (5,293 ms)')
-    // Sub-second needs no second form — it is already exact.
     expect(mountDetail(detail({ durationMs: 288 })).find('[data-testid="worker-run-duration"]').text())
       .toBe('288ms')
     expect(mountDetail(detail({ durationMs: null })).find('[data-testid="worker-run-duration"]').text())
-      .toBe('—')
+      .toBe('None')
   })
 
   it('surfaces the error text and the derived warnings', () => {
@@ -185,8 +185,6 @@ describe('AdminWorkerRunsPanel — finding the run that paged you', () => {
     mount(WorkerRunsPanel, { props: { worker }, global: { components: COMPONENTS } })
 
   it('reads only its own worker, only on mount, and only 30 runs', async () => {
-    // On demand by construction: this component is mounted by a click, so the
-    // workers page still awaits no network call at setup (nav D1).
     fetchMock.mockResolvedValue({ runs: [listRow()] })
     const w = mountPanel()
     await flushPromises()
@@ -212,14 +210,11 @@ describe('AdminWorkerRunsPanel — finding the run that paged you', () => {
     const slowRow = w.find(`[data-testid="worker-run-${RUN_B}"]`)
     expect(slowRow.find('[data-testid="worker-run-slowest"]').exists()).toBe(true)
     expect(slowRow.text()).toContain('5.3s')
-    // The cue is "the max of what you are looking at", not an invented threshold.
     expect(slowRow.find('[data-testid="worker-run-slowest"]').attributes('title'))
       .toBe('Slowest of the runs listed here')
   })
 
   it('a run with NO recorded duration cannot be the slowest', async () => {
-    // A reaped row has no duration_ms. Treating a missing number as the maximum
-    // would point the operator at the one run that measured nothing.
     fetchMock.mockResolvedValue({
       runs: [listRow({ id: RUN_A, durationMs: null, status: 'failure' }), listRow({ id: RUN_B, durationMs: 1200 })],
     })
@@ -227,16 +222,10 @@ describe('AdminWorkerRunsPanel — finding the run that paged you', () => {
     await flushPromises()
     expect(w.find(`[data-testid="worker-run-${RUN_A}"]`).find('[data-testid="worker-run-slowest"]').exists()).toBe(false)
     expect(w.find(`[data-testid="worker-run-${RUN_B}"]`).find('[data-testid="worker-run-slowest"]').exists()).toBe(true)
-    expect(w.find(`[data-testid="worker-run-${RUN_A}"]`).text()).toContain('—')
+    expect(w.find(`[data-testid="worker-run-${RUN_A}"]`).text()).not.toContain('—')
   })
 
   it('when NO run has a duration, nothing is marked slowest', async () => {
-    /*
-     * The assertion that actually holds the guard up. In a mixed list the
-     * arithmetic picks the measured run either way, so dropping the null check
-     * costs nothing there — it only shows here, where the marker would land on
-     * a run that measured nothing at all.
-     */
     fetchMock.mockResolvedValue({
       runs: [listRow({ id: RUN_A, durationMs: null }), listRow({ id: RUN_B, durationMs: null })],
     })

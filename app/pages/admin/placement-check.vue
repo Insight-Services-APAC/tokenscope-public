@@ -1,21 +1,16 @@
 <script setup lang="ts">
-/*
- * Admin → Placement check (docs/design/placement-check/00-spec.md P6).
- * Platform admin only, like its API. Compares each teammate's current region
- * and Business Unit with what the directory derives NOW from stored evidence,
- * and applies the selected moves.
- *
- * Verdicts are computed by the server at read time against the live rules,
- * owners and leaders; this page only filters, explains and submits them.
- */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { refreshPlacementBadge } from '../../composables/useAlertCounts'
+import { usePagedPeople } from '../../composables/usePagedPeople'
 import { usePlacementRead } from '../../composables/usePlacementRead'
 import { fmtTimeAgo, fmtUsd } from '../../composables/useFormat'
 import AdminDataTable, { type AdminColumn } from '../../components/admin/AdminDataTable.vue'
 import PlacementWhy from '../../components/admin/PlacementWhy.vue'
 import PlacementApplyDialog from '../../components/admin/PlacementApplyDialog.vue'
+import PlacementIntro from '../../components/admin/PlacementIntro.vue'
+import PagedPeopleControls from '../../components/reporting/PagedPeopleControls.vue'
 import {
   PLACEMENT_VERDICTS,
   type PlacementCheckResponse,
@@ -26,16 +21,12 @@ import { BU_LABEL } from '#shared/reports/vocabulary'
 import {
   PLACEMENT_VERDICT_TEXT,
   bulkSelectablePlacementIds,
-  filterPlacementRows,
   placementFiltersFromQuery,
-  groupNeedsOwnerByManager,
+  placementFiltersToQuery,
   isPlacementApplicable,
   placementAmbiguousWarning,
   placementHomeText,
   placementProvenanceText,
-  placementRegionOptions,
-  placementUnitOptions,
-  unknownHomeFilters,
   type HomeFilterKey,
   type PlacementFilters,
 } from '../../utils/placement-check-view'
@@ -44,17 +35,36 @@ definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 const { isPlatform } = useAdminAccess()
 
-// Lazy, client-only, null default: docs/design/admin-nav-responsiveness.md D1/D2.
-const { data, error: fetchError, refresh } = useLazyFetch<PlacementCheckResponse | null>(
-  '/api/v1/admin/placement-check',
-  { server: false, default: () => null, immediate: isPlatform.value },
-)
-const rows = computed<PlacementCheckRow[]>(() => data.value?.rows ?? [])
+const PLACEMENT_URL = '/api/v1/admin/placement-check'
+const filters = ref<PlacementFilters>(placementFiltersFromQuery(useRoute().query))
+const filterQuery = computed(() => placementFiltersToQuery(filters.value))
 
-// ── Check controls ──────────────────────────────────────────────────────────
+const { data, error: fetchError, refresh } = useLazyFetch<PlacementCheckResponse | null>(PLACEMENT_URL, {
+  server: false,
+  default: () => null,
+  immediate: isPlatform.value,
+  query: filterQuery,
+})
+
+const people = usePagedPeople<PlacementCheckResponse, PlacementCheckRow>({
+  first: data,
+  fetchPage: (p) => $fetch<PlacementCheckResponse>(PLACEMENT_URL, { query: { ...filterQuery.value, ...p } }),
+  keyOf: (r) => r.teammateId,
+  scopeKey: () => JSON.stringify(filterQuery.value),
+})
+const rows = people.rows
+const filtering = ref(false)
+watch(filterQuery, (now, before) => {
+  if (JSON.stringify(now) !== JSON.stringify(before)) filtering.value = true
+})
+watch([data, fetchError], () => (filtering.value = false))
+const listPending = computed(() => filtering.value || people.searchPending.value)
+
 const starting = ref(false)
 const startError = ref<string | null>(null)
-const read = usePlacementRead({ refresh, remaining: () => data.value?.remaining ?? 0 })
+const intro = ref<{ refresh: () => Promise<void> } | null>(null)
+// why(invariant): the intro holds its own freshness read, so every pass run from this page refreshes it too, or its failed count outlives the retry that cleared it.
+const read = usePlacementRead({ refresh: async () => { await Promise.all([refresh(), intro.value?.refresh()]) }, remaining: () => data.value?.remaining ?? 0 })
 const { stopRequested, runStartRemaining, retryResult, runPass } = read
 const busy = computed<'start' | 'pass' | 'retry' | null>(() => (starting.value ? 'start' : read.busy.value))
 const actionError = computed(() => startError.value ?? read.error.value)
@@ -67,6 +77,7 @@ async function startCheck() {
   try {
     await $fetch('/api/v1/admin/placement-check/cycle', { method: 'POST' })
     await refresh()
+    refreshPlacementBadge()
   } catch (e: unknown) {
     startError.value = apiErrorDetail(e, 'Could not start a check.')
   } finally {
@@ -78,20 +89,15 @@ const remaining = computed(() => data.value?.remaining ?? 0)
 const failedThisCycle = computed(() => data.value?.failedThisCycle ?? 0)
 const readNext = computed(() => data.value?.cycle != null && remaining.value > 0)
 
-// ── Summary ─────────────────────────────────────────────────────────────────
 const summary = computed(() => {
   const byVerdict = new Map((data.value?.summary ?? []).map((s) => [s.verdict, s]))
   return PLACEMENT_VERDICTS.map((v) => ({ verdict: v, count: byVerdict.get(v)?.count ?? 0, spend30d: byVerdict.get(v)?.spend30d ?? 0 })).filter(
     (s) => s.count > 0,
   )
 })
+const decidedCount = computed(() => summary.value.reduce((n, s) => n + s.count, 0))
 
-// ── Filters + table ─────────────────────────────────────────────────────────
-// A link from Org setup ("See who", "Review one by one") arrives filtered to its
-// group. A region or unit id no row has stays applied (an empty table, named as
-// such in its select), never dropped: dropping it would show other groups' people.
-const filters = ref<PlacementFilters>(placementFiltersFromQuery(useRoute().query))
-const unknownFilters = computed<HomeFilterKey[]>(() => (rows.value.length ? unknownHomeFilters(filters.value, rows.value) : []))
+const unknownFilters = computed<HomeFilterKey[]>(() => data.value?.unknownFilters ?? [])
 const isUnknown = (k: HomeFilterKey) => unknownFilters.value.includes(k)
 const UNKNOWN_FILTER_TEXT: Record<HomeFilterKey, string> = {
   currentRegion: 'No region matches this filter',
@@ -100,8 +106,9 @@ const UNKNOWN_FILTER_TEXT: Record<HomeFilterKey, string> = {
   derivedUnit: `No ${BU_LABEL} matches this filter`,
 }
 const emptySub = computed(() => {
-  if (!rows.value.length) return data.value?.cycle ? 'Nobody read yet. Press Read directory.' : 'No evidence yet. Start a check.'
+  if (!decidedCount.value) return data.value?.cycle ? 'Nobody read yet. Press Read directory.' : 'No evidence yet. Start a check.'
   if (unknownFilters.value.length) return `Nobody has the ${unknownFilters.value.some((k) => k.endsWith('Unit')) ? BU_LABEL : 'region'} this link names. Pick Any to widen the view.`
+  if (people.appliedQ.value) return 'No people match. Clear the search to see everyone these filters show.'
   return 'No teammate matches these filters.'
 })
 const view = ref<'people' | 'managers'>('people')
@@ -109,20 +116,20 @@ function showVerdict(v: PlacementVerdict) {
   view.value = 'people'
   filters.value = { ...filters.value, verdict: v }
 }
-const shown = computed(() => filterPlacementRows(rows.value, filters.value))
-const currentRegions = computed(() => placementRegionOptions(rows.value, 'current'))
-const derivedRegions = computed(() => placementRegionOptions(rows.value, 'derived'))
-const currentUnits = computed(() => placementUnitOptions(rows.value, 'current'))
-const derivedUnits = computed(() => placementUnitOptions(rows.value, 'derived'))
+const currentRegions = computed(() => data.value?.options.currentRegions ?? [])
+const derivedRegions = computed(() => data.value?.options.derivedRegions ?? [])
+const currentUnits = computed(() => data.value?.options.currentUnits ?? [])
+const derivedUnits = computed(() => data.value?.options.derivedUnits ?? [])
 
-// Selection is scoped to what is on screen; a filter change drops it.
 const selected = ref<string[]>([])
 watch(filters, () => (selected.value = []), { deep: true })
+watch(people.appliedQ, () => (selected.value = []))
 const selectedSet = computed(() => new Set(selected.value))
+const selectedRows = computed(() => (listPending.value ? [] : rows.value).filter((r) => selectedSet.value.has(r.teammateId) && isPlacementApplicable(r)))
 function toggle(id: string) {
   selected.value = selectedSet.value.has(id) ? selected.value.filter((k) => k !== id) : [...selected.value, id]
 }
-const bulkIds = computed(() => bulkSelectablePlacementIds(shown.value))
+const bulkIds = computed(() => (listPending.value ? [] : bulkSelectablePlacementIds(rows.value)))
 function selectAllMovable() {
   selected.value = [...new Set([...selected.value, ...bulkIds.value])]
 }
@@ -146,25 +153,37 @@ const columns: AdminColumn[] = [
   { key: 'why', label: '' },
 ]
 const asRow = (r: Record<string, unknown>) => r as unknown as PlacementCheckRow
-const tableRows = computed(() => shown.value as unknown as Record<string, unknown>[])
+const tableRows = computed(() => rows.value as unknown as Record<string, unknown>[])
 
-// ── Group by manager (needs-owner) ──────────────────────────────────────────
-const managerGroups = computed(() => groupNeedsOwnerByManager(rows.value))
-const needsOwnerCount = computed(() => managerGroups.value.reduce((n, g) => n + g.count, 0))
+const tableEl = ref<{ $el?: HTMLElement } | null>(null)
+async function showMore(): Promise<void> {
+  const before = rows.value.length
+  await people.loadMore()
+  await nextTick()
+  if (rows.value.length > before) {
+    tableEl.value?.$el?.querySelector<HTMLElement>(`[data-row-index="${before}"]`)?.focus()
+  }
+}
 
-// ── Apply ───────────────────────────────────────────────────────────────────
-// Snapshot at open: the refetch after apply must not change what the dialog reports on.
+const managerGroups = computed(() => data.value?.managerGroups ?? [])
+const moreManagers = computed(() => data.value?.moreManagers ?? { groups: 0, people: 0 })
+const needsOwnerCount = computed(() => data.value?.needsOwnerCount ?? 0)
+
 const applyRows = ref<PlacementCheckRow[]>([])
 const applyOpen = ref(false)
 function openApply() {
-  const ids = selectedSet.value
-  applyRows.value = rows.value.filter((r) => ids.has(r.teammateId) && isPlacementApplicable(r))
+  applyRows.value = selectedRows.value
   applyOpen.value = true
+}
+async function onRead() {
+  await refresh()
+  refreshPlacementBadge()
 }
 async function onApplied() {
   selected.value = []
   runStartRemaining.value = null
   await refresh()
+  refreshPlacementBadge()
 }
 </script>
 
@@ -172,9 +191,10 @@ async function onApplied() {
   <div class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-placement-check" data-admin-page="/admin/placement-check">
     <UiPageHead
       eyebrow="Organisation"
-      title="Placement check"
+      title="Check"
       :sub="`Compare each teammate's region and ${BU_LABEL} with what the directory derives now.`"
     />
+    <PlacementIntro ref="intro" @read="onRead" />
     <p v-if="!isPlatform" class="text-sm text-carbon-2">Only an Admin can run the placement check.</p>
     <template v-else>
       <UiFetchErrorBanner v-if="fetchError" :error="fetchError" label="the placement check" @retry="refresh" />
@@ -289,17 +309,40 @@ async function onApplied() {
                   <span v-if="g.above" class="text-[11px] text-carbon-3">reports to {{ g.above }}</span>
                 </summary>
                 <ul class="mt-2 pl-4 text-[12px] text-carbon-2 space-y-0.5">
-                  <li v-for="p in g.people" :key="p.teammateId">{{ p.name ?? p.email }} · {{ placementHomeText(p.current) }}</li>
+                  <li v-for="p in g.people" :key="p.teammateId">{{ p.label }} · {{ p.currentText }}</li>
+                  <li v-if="g.count > g.people.length" class="text-carbon-3" :data-testid="`placement-manager-more-${g.oid ?? 'none'}`">
+                    and {{ (g.count - g.people.length).toLocaleString('en') }} more {{ g.count - g.people.length === 1 ? 'person' : 'people' }}
+                  </li>
                 </ul>
               </details>
             </li>
           </ul>
+          <p v-if="moreManagers.groups > 0" class="mt-3 text-[12px] text-carbon-3" data-testid="placement-managers-more">
+            And {{ moreManagers.groups.toLocaleString('en') }} more {{ moreManagers.groups === 1 ? 'manager' : 'managers' }}
+            with {{ moreManagers.people.toLocaleString('en') }} {{ moreManagers.people === 1 ? 'person' : 'people' }}.
+            The People view lists everyone who needs an owner.
+          </p>
         </UiCard>
 
-        <AdminDataTable
+        <PagedPeopleControls
           v-else
+          :people="people.meta.value"
+          :loaded="rows.length"
+          :search="people.search.value"
+          :stale="people.searchPending.value"
+          :loading-more="people.loadingMore.value"
+          :failed="!!people.error.value"
+          :reloaded="people.reloaded.value"
+          testid="placement-people"
+          @update:search="people.setSearch($event)"
+          @more="showMore"
+          @retry="people.retry()"
+        >
+        <AdminDataTable
+          ref="tableEl"
           :rows="tableRows"
           :columns="columns"
+          :loading="filtering"
           empty-headline="Nothing to show"
           :empty-sub="emptySub"
           data-testid="placement-check-table"
@@ -347,14 +390,19 @@ async function onApplied() {
             </label>
             <span class="flex-1" />
             <UiButton size="sm" :disabled="!bulkIds.length" data-testid="placement-select-all" @click="selectAllMovable">
-              Select all movable ({{ bulkIds.length }})
+              Select movable shown ({{ bulkIds.length }})
             </UiButton>
-            <UiButton kind="primary" size="sm" :disabled="!selected.length" data-testid="placement-apply-open" @click="openApply">
-              Apply {{ selected.length }}
+            <UiButton kind="primary" size="sm" :disabled="!selectedRows.length" data-testid="placement-apply-open" @click="openApply">
+              Apply to {{ selectedRows.length }} selected
             </UiButton>
           </template>
-          <template #row="{ row: raw }">
-            <tr class="hover:bg-brand-harmony-sheer/30" :data-testid="`placement-row-${asRow(raw).teammateId}`">
+          <template #row="{ row: raw, index }">
+            <tr
+              class="hover:bg-brand-harmony-sheer/30 focus-visible:outline focus-visible:outline-2"
+              :data-row-index="index"
+              tabindex="-1"
+              :data-testid="`placement-row-${asRow(raw).teammateId}`"
+            >
               <td class="px-5 py-3 w-10">
                 <input
                   v-if="isPlacementApplicable(asRow(raw))"
@@ -366,7 +414,7 @@ async function onApplied() {
                   @change="toggle(asRow(raw).teammateId)"
                 >
               </td>
-              <td class="px-5 py-3 text-sm text-carbon">{{ asRow(raw).name ?? '—' }}</td>
+              <td class="px-5 py-3 text-sm text-carbon">{{ asRow(raw).name ?? '' }}</td>
               <td class="px-5 py-3 text-sm text-carbon-2">{{ asRow(raw).email }}</td>
               <td class="px-5 py-3 text-sm text-carbon">
                 {{ placementHomeText(asRow(raw).current) }}
@@ -405,6 +453,7 @@ async function onApplied() {
             </tr>
           </template>
         </AdminDataTable>
+        </PagedPeopleControls>
       </template>
     </template>
 

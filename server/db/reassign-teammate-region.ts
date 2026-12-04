@@ -1,17 +1,4 @@
-/*
- * reassignTeammateRegion — THE write that moves one teammate to another region.
- * Callers: the region PATCH and placement-check apply. Authorisation is the
- * caller's (platform-admin only); this owns the cascade.
- *
- * Re-scoping a teammate changes what they can see, so `revoked_at` is bumped
- * (their cookie 401s on its next request and they re-login into the new scope)
- * and their interactive credentials die. Devices keep emitting and move with
- * them (#414, #417). Placement provenance is stripped: an admin move overrides
- * the derivation, so no worker may re-derive them back.
- *
- * With no `orgUnitId` the teammate lands on the target region's `__UNPLACED__`
- * holding node (S3), never the region root, whose subtree is the whole region.
- */
+// why(rbac): re-scoping a teammate changes what they can see, so revoked_at is bumped and their sessions and interactive credentials die.
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -27,12 +14,9 @@ type Tx = PostgresJsDatabase<Record<string, unknown>>
 export interface ReassignTeammateRegionOpts {
   teammateId: string
   regionId: string
-  /** Must be in `regionId`; omitted = that region's holding node. */
   orgUnitId?: string
   caller: { teammateId: string }
-  /** Correlates the audit rows of one batch. */
   batchId?: string | null
-  /** Extra audit payload keys from the caller (placement-check: source, step, provenance). */
   auditContext?: Record<string, unknown>
   ipAddress?: string | null
   userAgent?: string | null
@@ -45,15 +29,10 @@ export interface ReassignTeammateRegionResult {
   rehomedInstanceIds: string[]
 }
 
-/** Throws h3 404 (no teammate) / 422 (provisional, unknown region, unit not in region). */
 export async function reassignTeammateRegion(
   tx: Tx,
   opts: ReassignTeammateRegionOpts,
 ): Promise<ReassignTeammateRegionResult> {
-  // Locked first: a concurrent provision or confirmation takes this row the same
-  // way before writing a device's placement (#417). NO KEY UPDATE so it does not
-  // conflict with the FOR KEY SHARE a device-first path takes (session-gc's audit
-  // insert), which would deadlock against followPlacement below.
   const targetRows = await tx.execute<{ id: string; region_id: string; email: string; provisional: boolean }>(sql`
     SELECT id::text AS id, region_id::text AS region_id, email, provisional
     FROM teammate WHERE id = ${opts.teammateId}::uuid LIMIT 1
@@ -61,8 +40,6 @@ export async function reassignTeammateRegion(
   `)
   const target = [...targetRows][0]
   if (!target) throw createError({ statusCode: 404, statusMessage: 'Teammate not found' })
-  // A provisional teammate is placed by identity confirmation, which also places
-  // its devices; an admin move would leave them behind (#417).
   if (target.provisional) {
     throw createError({ statusCode: 422, statusMessage: 'A provisional teammate is placed when their device is confirmed, not by a placement move' })
   }
@@ -88,8 +65,6 @@ export async function reassignTeammateRegion(
         metadata = (coalesce(metadata, '{}'::jsonb) ${stripProvenanceKeys()})
     WHERE id = ${target.id}::uuid
   `)
-  // Live devices follow; ended devices and attributed history keep the placement
-  // they were emitted under. Lock order: teammate, devices, oauth_token.
   const rehomedInstanceIds = await followPlacement(tx as never, target.id)
   await revokeInteractiveCredentialsOf(tx as never, target.id)
 

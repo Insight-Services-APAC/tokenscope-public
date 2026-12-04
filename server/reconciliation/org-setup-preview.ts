@@ -1,9 +1,3 @@
-/*
- * What a proposed Org setup change does (docs/design/org-setup/00-spec.md, "The rule
- * every screen follows"): every person decided by decidePlacement under the live
- * config with the proposal applied, and judged by classifyPlacement against their
- * current home exactly as the placement check judges them. Pure.
- */
 import {
   APPLICABLE_VERDICTS,
   type PlacementVerdict,
@@ -16,13 +10,8 @@ import { decidePlacement, type OwnedUnit, type PlacementConfig, type PlacementDe
 
 export const EMPTY_PROPOSAL: ProposedChanges = { leaders: [], newUnits: [] }
 
-/** Verdicts Apply takes; `manual` is listed apart, before this is consulted. */
 const MOVED_VERDICTS: ReadonlySet<PlacementVerdict> = new Set(APPLICABLE_VERDICTS)
 
-/**
- * The live config with the proposal applied, on copies. A new unit for someone who
- * already owns one is left out: saving it is refused (one owner, one Business Unit).
- */
 export function withProposedChanges(live: PlacementConfig, changes: ProposedChanges): PlacementConfig {
   const leaderMap = new Map(live.leaderMap)
   for (const l of changes.leaders) {
@@ -90,15 +79,6 @@ function homeLabel(h: Home): string {
 
 const derivedHomeKey = (d: PlacementDecision) => `${d.regionId ?? ''}|${d.orgUnitId ?? ''}`
 
-/**
- * Who would move under the proposal: `groups`, `notMoved` and `manual` describe
- * everyone whose verdict is not `ok` under the live config with the proposal
- * applied, moves already waiting included. `byNode` is narrower: per chain member,
- * the people at or under them whom Apply would move AND whose derived home the
- * proposal changed (it differs from what the live config alone derives). A move
- * that was waiting before the proposal is not the proposal's doing, so a row's
- * "what this changes" stays 0 for a choice that does not touch it.
- */
 export function previewOrgSetup(
   rows: readonly OrgSetupRow[],
   live: PlacementConfig,
@@ -134,9 +114,8 @@ export function previewOrgSetup(
       continue
     }
     addToGroups(groups, j, name)
-    if (derivedHomeKey(j.decision) === baseline[i]) continue // waiting already; not this proposal's change
+    if (derivedHomeKey(j.decision) === baseline[i]) continue
     const regionChange = j.decision.regionId !== j.row.regionId
-    // A region-only move lands on the target region's holding node: a unit change too.
     const unitChange = (j.decision.orgUnitId ?? null) !== j.row.orgUnitId
     for (const link of j.row.evidence.chain) {
       const n = byNode[link.oid]!

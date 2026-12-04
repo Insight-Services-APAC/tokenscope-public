@@ -1,16 +1,11 @@
-/*
- * POST /api/v1/admin/governance-cutover/rollback { reason } — reverts to the
- * legacy heuristic path. Only allowed while ACTIVATED and before any closed
- * period has used the new regime (design: "allowed only before any closed
- * period uses the new regime"). platform-admin ONLY.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { z } from 'zod'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { readValidated } from '../../../../utils/validated-body'
 import { rollbackGovernanceCutover, CutoverError } from '../../../../governance/cutover'
+import { clientAddress } from '../../../../utils/client-address'
 
 const STATUS_BY_CODE: Record<CutoverError['code'], number> = {
   'wrong-state': 409,
@@ -27,7 +22,7 @@ export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

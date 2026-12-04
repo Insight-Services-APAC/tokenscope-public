@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Reconciliation engine — conflict-key aggregation (ING-4, robustness review
- * 2026-06-09). Two ReconciledLines colliding on the proposed-record key
- * (provider, enterprise_ref, period_date, category, scope, teammate) previously
- * REPLACED each other via the DO UPDATE upsert — and each was classified against
- * the full-day OTel operand, producing nonsense deltas. They must SUM first.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReconcileEngine } from '../../../server/reconciliation/engine'
@@ -66,15 +59,15 @@ describe('runReconcileEngine — aggregate by conflict key (ING-4)', () => {
       { now: NOW },
     )
     expect(r.linesProcessed).toBe(2)
-    expect(r.recordsWritten).toBe(1) // ONE merged record
+    expect(r.recordsWritten).toBe(1)
 
     const rows = await t.client<{ actual_usd: string; actual_qty: string; raw: unknown }[]>`
       SELECT actual_usd::text AS actual_usd, actual_qty::text AS actual_qty, raw
       FROM reconciliation_record`
     expect(rows.length).toBe(1)
-    expect(Number(rows[0]!.actual_usd)).toBeCloseTo(7.5, 6) // 5.00 + 2.50, not 2.50
+    expect(Number(rows[0]!.actual_usd)).toBeCloseTo(7.5, 6)
     expect(Number(rows[0]!.actual_qty)).toBeCloseTo(1500, 6)
-    expect(Array.isArray(rows[0]!.raw)).toBe(true) // both contributors preserved
+    expect(Array.isArray(rows[0]!.raw)).toBe(true)
   })
 
   it('distinct keys still write distinct records', async () => {

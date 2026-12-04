@@ -1,11 +1,9 @@
 <script setup lang="ts">
-/*
- * An escalated over-emission flag (server/notifications/over-emission.ts): one
- * teammate's tool reported more for a UTC day than the provider confirms, and
- * the flag left the teammate's own queue, by their choice or the sweep's.
- */
 import { computed } from 'vue'
 import { fmtInstant, fmtUsd } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 const props = defineProps<{
   body: Record<string, unknown>
@@ -22,7 +20,6 @@ function number(key: string): number | null {
 }
 
 const usd = (n: number | null) => (n === null ? '—' : fmtUsd(n))
-// Computed: the drawer reuses this component when another item is selected.
 const teammate = computed(() => text('teammateName') ?? 'This teammate')
 const tool = computed(() => text('tool'))
 const day = computed(() => text('day'))
@@ -47,7 +44,7 @@ const actionHref = computed(() => text('actionHref'))
         </template>
       </p>
       <p class="mt-2 text-[12px] text-carbon-3 leading-relaxed" data-testid="over-emission-current">
-        Unconfirmed now: {{ usd(currentOverUsd) }}<span v-if="computedAt">, as of {{ fmtInstant(computedAt) }}</span>.
+        Unconfirmed now: {{ usd(currentOverUsd) }}<span v-if="computedAt">, as of {{ fmtInstant(computedAt, viewerZone) }}</span>.
         It is recomputed as provider data arrives.
       </p>
     </div>

@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Rate-card CRUD (PRD COST-5, safe half): create-with-lines transactionality,
- * per-tier version increments, the 0050 EXCLUDE surfacing as a clean 409
- * (overlap WITHIN a tier only — different tiers may share a period), retire
- * one-shot semantics, scope authority, and the list's in_use EXISTS contract
- * (attribution_record pinning — COST-7).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -123,8 +116,8 @@ async function lineCount(scopeKey: string): Promise<number> {
   return Number([...rows][0]!.n)
 }
 
-let globalCardV1 = '' // acme:tool-a global [jan,feb) v1 — pinned by attribution later
-let regionCard = '' // acme:tool-a region [jan15,mar) v1
+let globalCardV1 = ''
+let regionCard = ''
 
 describe('create — transactionality + versioning + overlap tiers', () => {
   it('creates a card with its lines in one shot; first card in a tier is v1; audited with the full payload', async () => {
@@ -156,11 +149,8 @@ describe('create — transactionality + versioning + overlap tiers', () => {
       body: { scope_key: 'acme:tool-a', region_id: null, effective: '[2026-02-01,2026-03-01)', basis: 'negotiated', provenance: { source: 'test' }, lines: LINES },
       session: finops(),
     }))) as CreateResult
-    expect(second.version).toBe(2) // same global tier → 1 + max(version)
+    expect(second.version).toBe(2)
 
-    // Region card OVERLAPPING both global periods — legal (0050: the
-    // no-overlap invariant holds within a (scope_key, region, cou) tier only)
-    // and versioned independently (v1, not v3).
     const regional = (await createPost(ev({
       method: 'POST',
       body: { scope_key: 'acme:tool-a', region_id: regionId, effective: '[2026-01-15,2026-03-01)', basis: 'list', provenance: { source: 'test' }, lines: LINES },
@@ -184,7 +174,6 @@ describe('create — transactionality + versioning + overlap tiers', () => {
       statusCode: 409,
       data: { status: 409, detail: 'A card already covers this period for this scope.' },
     })
-    // The card INSERT failed inside the transaction — no card, no orphan lines.
     expect(await cardCount('acme:tool-a')).toBe(cardsBefore)
     expect(await lineCount('acme:tool-a')).toBe(linesBefore)
   })
@@ -254,13 +243,11 @@ describe('create — transactionality + versioning + overlap tiers', () => {
 
 describe('list — in_use EXISTS contract + region scoping', () => {
   beforeAll(async () => {
-    // A card in the OTHER region (a region admin must not see it) …
     await createPost(ev({
       method: 'POST',
       body: { scope_key: 'acme:tool-a', region_id: otherRegionId, effective: '[2026-01-01,2026-02-01)', basis: 'list', provenance: { source: 'test' }, lines: LINES },
       session: finops(),
     }))
-    // … and an attribution record PINNING the first global card (COST-7).
     await t.client.unsafe(`
       INSERT INTO instance_attestation
         (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code,
@@ -296,7 +283,6 @@ describe('list — in_use EXISTS contract + region scoping', () => {
     const scoped = (await listGet(ev({ method: 'GET', session: admin() }))) as ListResult
     expect(scoped.rate_cards.length).toBeGreaterThan(0)
     expect(scoped.rate_cards.every((c) => c.region_id === null || c.region_id === regionId)).toBe(true)
-    // The seeded anthropic:claude-code global card (mig 0004) rides along.
     expect(scoped.rate_cards.some((c) => c.scope_key === 'anthropic:claude-code')).toBe(true)
   })
 
@@ -349,7 +335,6 @@ describe('retire — one-shot, scoped, audited', () => {
       retired_at: string
     }
     expect(res.retired_at).toBeTruthy()
-    // The pin (in_use) survives retire — retire never deletes (COST-7).
     const got = (await listGet(ev({ method: 'GET', session: finops() }))) as ListResult
     const pinned = got.rate_cards.find((c) => c.id === globalCardV1)
     expect(pinned!.retired_at).toBeTruthy()

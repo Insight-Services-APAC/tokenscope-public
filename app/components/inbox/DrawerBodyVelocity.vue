@@ -1,27 +1,8 @@
 <script setup lang="ts">
-/*
- * DrawerBodyVelocity — body content for a velocity-warning inbox item.
- *
- * Per design-notes §Screen 7: small spark chart + suggested action.
- * Spark is an inline-SVG sparkline from `body.weeklySeries` (array of
- * numbers — recent weekly spends; last entry is current week).
- *
- * Body payload fields read (all optional):
- *   - weeklySeries : number[]
- *   - meanUsd      : number    (rolling 4w mean)
- *   - currentUsd   : number    (this week's spend)
- *   - deltaPct     : number    (e.g. 0.38 for +38%)
- *
- * #587: the same What happened / What it means / What to do layout as every
- * other kind. The bell counts UNREAD items (#574), so opening this alert is
- * what clears it; the copy no longer claims Acknowledge does.
- */
 import { fmtUsd } from '../../composables/useFormat'
 
 const props = defineProps<{
   body: Record<string, unknown>
-  /* #642: the item was closed by the period-end sweep or a raised budget, so
-   * advice about acting on it no longer applies and is not shown. */
   closed?: boolean
 }>()
 
@@ -56,8 +37,6 @@ const spark =
 const currentUsd = num('currentUsd')
 const meanUsd = num('meanUsd')
 const deltaPct = num('deltaPct')
-// Stroke colour follows severity — Hunger only when the trend actually
-// crosses the velocity-worker's 25% threshold; Vision otherwise.
 const strokeColor =
   deltaPct !== null && deltaPct >= 0.25 ? 'var(--brand-hunger)' : 'var(--brand-vision)'
 </script>

@@ -1,71 +1,41 @@
 <script setup lang="ts">
-/*
- * TagSessionDialog — the universal tag / re-tag / correction editor for a Claude
- * conversation. Opened from a needs-tagging "Tag" button or a recent-session
- * "Re-tag"; pre-filled with the session's current project + activity. Sends BOTH
- * axes explicitly on save (null = clear), so it can also move a session OFF budget
- * or clear an activity. Self-contained: owns its form state + the assign call, and
- * emits `saved` so the parent can refresh.
- *
- * Accessibility: role="dialog" + aria-modal + aria-labelledby, Escape closes,
- * first field is focused on open, the error is an aria-live alert.
- */
-import { ref, computed, type Ref } from 'vue'
+import { ref, computed, watch, type Ref } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, clientMeta } from '../../composables/useFormat'
+import { fmtUsd, fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, fmtUtcDay, clientMeta } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { deviceLabel } from '#shared/schemas/device-name'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { useModalA11y } from '../../composables/useModalA11y'
-// The product's word for the object the wire keys as `'project'`. This dialog is
-// where it was already right; the reporting layer now reads the SAME constant
-// rather than a second copy of the string.
-import { BUDGET_LABEL } from '#shared/reports/vocabulary'
+import { useMyAssignmentsRead } from '../../composables/useMyAssignments'
+import {
+  ASSIGNED_TAG_FAILED_NOTE,
+  ASSIGNED_TAG_GROUP_LABEL,
+  ASSIGNED_TAG_NOTE,
+  ASSIGNED_TAG_NOTE_BULK,
+  BUDGET_LABEL,
+  OWN_NO_PROJECT_LABEL,
+  OWN_NO_PROJECT_NOTE,
+} from '#shared/reports/vocabulary'
+import { keptOnEndedNote, type TagSaveResult } from '#shared/usage/counts-towards'
 
 export interface TagTarget {
   session_id: string
   instance_id: string | null
   tool: string
   cost_usd: string | number
-  /*
-   * NULL = the provider reported no token quantity, which is EVERY Copilot
-   * provider-day: GitHub's `ai_credit/usage` meters in ai-credits and reports no
-   * tokens at all (`shared/schemas/activity.ts`). It renders as absence, never
-   * as `0` — a measured-looking zero beside a real cost is a measurement nobody
-   * made. Sessions are OTel-observed and always carry a number.
-   */
   tokens: number | null
   last_event: string
-  /*
-   * When the session started (#577). With `last_event` it gives the "When" row
-   * ("Mon 9 Nov, 14:05 to 16:40"); absent, the dialog says only how long ago it
-   * last ran. Sessions only: a provider-recorded day has no instant.
-   */
   first_event?: string
-  /** The owner's name for the session's device (#576); absent or null = unnamed. */
   device_name?: string | null
   project_id: string | null
+  no_project?: boolean
   activity: string | null
-  // Model mix (cost-share desc) — renders the dominant-model chip in the
-  // header. Optional: legacy callers / conversations without a breakdown.
   by_model?: { model: string; tokens: number; cost_usd: string }[]
-  // POST target for the save. Default (omitted) = the session-assign endpoint.
-  // The per-day "unaccounted usage" worklist sets this to
-  // /api/v1/me/unaccounted/{id}/assign so it reuses this exact picker (§A) — same
-  // { project_id, activity } body, different subject (a day, not a conversation).
   assign_url?: string
-  // Display variant. 'session' (default) renders the Session/Instance rows;
-  // 'day' renders a single "Day" row (unaccounted records have no session id);
-  // 'bulk' renders the selection's counts + total.
   subject_kind?: 'session' | 'day' | 'bulk'
-  // The label shown in the subject row when subject_kind === 'day' (e.g. the date).
   subject_label?: string
-  // BULK mode: the worklist ids this ONE save applies to. Present = the save
-  // goes to /me/worklist/bulk (action 'tag') instead of a per-item assign, so a
-  // month's backlog is cleared in a single atomic call. Because every item in
-  // the queue is untagged by definition, bulk mode requires the developer to SET
-  // something — saving with both axes empty would be a no-op reporting success.
-  bulk?: { sessions: string[]; unaccounted: string[] }
+  credits?: string
+  bulk?: { sessions: string[]; unaccounted: string[]; m365_sessions?: string[] }
 }
 
 const props = defineProps<{
@@ -74,15 +44,6 @@ const props = defineProps<{
   activityTypes: { label: string; is_mine?: boolean }[]
 }>()
 
-// Budgets are TYPED (billable / pursuit / internal) — group the picker by type so
-// it reads as "Budgeted spend" (a budget of some kind), not project-only. A budget
-// IS a project under the hood; the type is the category it bills under.
-//
-// INTERIM: these display labels are hardcoded. They should ultimately be
-// REGION-CONFIGURABLE with enterprise defaults — the same hybrid pattern as the
-// activity-tag vocabulary (activity_type: global standard + per-region overrides,
-// managed by the region-admin Activity-tags page). A future budget_type_label (or
-// equivalent) table + admin surface replaces this map. Tracked, not built yet.
 const BUDGET_TYPE_LABELS: Record<string, string> = {
   billable: 'Billable',
   pursuit: 'Pursuit',
@@ -101,17 +62,11 @@ const budgetGroups = computed(() => {
     .map((k) => ({ key: k, label: BUDGET_TYPE_LABELS[k] ?? 'Other', projects: byType.get(k)! }))
 })
 
-// The caller's OWN previously-used tags — surfaced as one-click quick-picks above
-// the input so they don't have to retype (or hunt the datalist) for a tag they
-// already use. The full vocabulary still lives in the datalist below.
 const myActivities = computed(() => props.activityTypes.filter((a) => a.is_mine).map((a) => a.label))
 
-// Bulk subject: how many, of which kinds. The two kinds are named because they
-// behave differently downstream (a day carries no session id), so "12 items"
-// alone would hide what is about to be tagged.
 const bulkCount = computed(() => {
   const b = props.target?.bulk
-  return b ? b.sessions.length + b.unaccounted.length : 0
+  return b ? b.sessions.length + b.unaccounted.length + (b.m365_sessions?.length ?? 0) : 0
 })
 const bulkBreakdown = computed(() => {
   const b = props.target?.bulk
@@ -119,9 +74,10 @@ const bulkBreakdown = computed(() => {
   const parts: string[] = []
   if (b.sessions.length) parts.push(`${b.sessions.length} session${b.sessions.length === 1 ? '' : 's'}`)
   if (b.unaccounted.length) parts.push(`${b.unaccounted.length} provider-recorded day${b.unaccounted.length === 1 ? '' : 's'}`)
+  const ms = b.m365_sessions?.length ?? 0
+  if (ms) parts.push(`${ms} Microsoft 365 Copilot session${ms === 1 ? '' : 's'}`)
   return parts.join(' · ')
 })
-// When and where the session ran (#577), in the viewer's zone once mounted.
 const { timeZone, isLocal } = useViewerZone()
 const sessionWhen = computed(() => {
   const t = props.target
@@ -137,9 +93,31 @@ const sessionDevice = computed(() => {
   return deviceLabel({ instance_id: t.instance_id, tool: t.tool, display_name: t.device_name })
 })
 
-const emit = defineEmits<{ close: []; saved: [] }>()
+const M365_TOOL_KEY = 'm365-copilot'
+const isM365 = computed(() => {
+  const t = props.target
+  if (!t || t.bulk || t.subject_kind === 'day') return false
+  return t.tool === M365_TOOL_KEY || t.credits !== undefined
+})
+const m365Credits = computed(() => {
+  const c = props.target?.credits
+  return c === undefined ? '' : `${Math.round(Number(c)).toLocaleString('en-US')} credits`
+})
+const m365When = computed(() => {
+  const t = props.target
+  if (!t || !isM365.value) return null
+  if (t.first_event) return sessionWhen.value ?? `last activity ${fmtTimeAgo(t.last_event)}`
+  const day = t.subject_label ?? t.last_event
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return `${fmtUtcDay(day, { year: true })} (UTC day) · time not reported`
+  return `last activity ${fmtTimeAgo(t.last_event)}`
+})
+
+const emit = defineEmits<{ close: []; saved: [result: TagSaveResult] }>()
+
+const NOT_ON_A_PROJECT = '__not_on_a_project'
 
 const projectId = ref('')
+const openedProjectId = ref('')
 const activity = ref('')
 const saving = ref(false)
 const error = ref<string | null>(null)
@@ -147,31 +125,99 @@ const firstField = ref<HTMLSelectElement | null>(null)
 const dialogEl = ref<HTMLElement | null>(null)
 const titleId = 'tag-dialog-title'
 
-// Shared dialog a11y (Escape-close, Tab focus-trap, focus first field on open,
-// focus-restore on close). onOpen carries this dialog's prefill.
+watch(
+  () => props.target,
+  (t) => {
+    if (!t) return
+    projectId.value = t.project_id ?? (t.no_project ? NOT_ON_A_PROJECT : '')
+    openedProjectId.value = projectId.value
+    activity.value = t.activity ?? ''
+    error.value = null
+  },
+  { immediate: true },
+)
+
+const coverage = useMyAssignmentsRead<{ assignments: unknown[] }>('/api/v1/me/assignments')
+const covered = computed(() => coverage.ready.value && (coverage.data.value?.assignments.length ?? 0) > 0)
+const mayBeCovered = computed(() => covered.value || coverage.failed.value)
+const assigned = ref<{ id: string; code: string; display_name: string }[]>([])
+const assignedFailed = ref(false)
+let assignedAsk = 0
+async function loadAssigned() {
+  const mine = ++assignedAsk
+  assigned.value = []
+  assignedFailed.value = false
+  const t = props.target
+  if (!t || !mayBeCovered.value) return
+  const query = t.bulk
+    ? {}
+    : isM365.value
+      ? { m365_session: t.session_id }
+      : t.subject_kind === 'day'
+        ? { day: t.session_id }
+        : { session: t.session_id }
+  try {
+    const res = await $fetch<{ projects: { id: string; code: string; display_name: string }[] }>(
+      '/api/v1/me/tag-projects',
+      { query },
+    )
+    if (mine === assignedAsk) assigned.value = res?.projects ?? []
+  } catch (err) {
+    const code = (err as { statusCode?: number } | null)?.statusCode
+    if (code === 404 || code === 403) return
+    if (mine === assignedAsk) assignedFailed.value = true
+  }
+}
+watch([() => props.target, mayBeCovered], loadAssigned, { immediate: true })
+const isAssignedChoice = computed(() => assigned.value.some((p) => p.id === projectId.value))
+
 useModalA11y({
   isOpen: () => !!props.target,
   dialogEl,
   firstField: firstField as Ref<HTMLElement | null>,
   onClose: () => emit('close'),
-  onOpen: () => {
-    const t = props.target
-    if (!t) return
-    projectId.value = t.project_id ?? ''
-    activity.value = t.activity ?? ''
-    error.value = null
-  },
 })
 
-// Bulk needs at least one axis SET (see TagTarget.bulk); the single-item paths
-// keep accepting "no budget + no activity" as the clear-everything correction.
+function budgetAxis(): { project_id?: string | null } {
+  if (projectId.value === openedProjectId.value || projectId.value === '') return {}
+  return { project_id: projectId.value === NOT_ON_A_PROJECT ? null : projectId.value }
+}
+
 const canSave = computed(
   () => !props.target?.bulk || !!projectId.value || activity.value.trim().length > 0,
 )
 
+const budgetNote = computed(() => {
+  if (projectId.value === NOT_ON_A_PROJECT) return OWN_NO_PROJECT_NOTE
+  if (isAssignedChoice.value && projectId.value !== openedProjectId.value) {
+    return props.target?.bulk ? ASSIGNED_TAG_NOTE_BULK : ASSIGNED_TAG_NOTE
+  }
+  if (projectId.value && projectId.value !== openedProjectId.value) {
+    return 'Your own tag. It overrides your default project and any assignment.'
+  }
+  return null
+})
+
+interface Refusal {
+  data?: {
+    data?: {
+      type?: string
+      uncovered?: { tool: string; day: string }[]
+      uncovered_count?: number
+    }
+  }
+}
+function refusalText(e: unknown, subject: 'session' | 'day' | 'bulk'): string {
+  const d = (e as Refusal | null)?.data?.data
+  if (!d?.type?.endsWith('/errors/not-covered')) return apiErrorDetail(e, 'Save failed')
+  const listed = (d.uncovered ?? []).map((u) => `${fmtUtcDay(u.day)} (${clientMeta(u.tool).name})`)
+  const more = (d.uncovered_count ?? listed.length) - listed.length
+  const days = listed.length ? ` Not covered: ${listed.join(', ')}${more > 0 ? ` and ${more} more` : ''}.` : ''
+  const what = subject === 'bulk' ? 'Some of these items have' : subject === 'day' ? 'This day has' : 'This session has'
+  return `You are not a member of this budget. An assignment lets you tag to it only on the days and tools it covers you. ${what} usage outside them.${days} Nothing was changed.`
+}
+
 async function save() {
-  // FE-9: the Save button is disabled while saving, but the activity input's
-  // @keyup.enter is not — guard here so Enter cannot double-fire the assign.
   if (saving.value) return
   const t = props.target
   if (!t) return
@@ -180,26 +226,30 @@ async function save() {
   error.value = null
   try {
     if (t.bulk) {
-      await $fetch('/api/v1/me/worklist/bulk', {
+      const res = await $fetch<{ kept_on_ended?: number } | null>('/api/v1/me/worklist/bulk', {
         method: 'POST',
         body: {
           action: 'tag',
           sessions: t.bulk.sessions,
           unaccounted: t.bulk.unaccounted,
-          project_id: projectId.value || null,
+          ...(t.bulk.m365_sessions?.length ? { m365_sessions: t.bulk.m365_sessions } : {}),
+          ...budgetAxis(),
           activity: activity.value.trim() || null,
         },
       })
-      emit('saved')
+      emit('saved', { note: keptOnEndedNote(res?.kept_on_ended ?? 0) })
       return
     }
-    await $fetch(t.assign_url ?? `/api/v1/me/sessions/${t.session_id}/assign`, {
-      method: 'POST',
-      body: { project_id: projectId.value || null, activity: activity.value.trim() || null },
-    })
-    emit('saved')
+    const res = await $fetch<{ kept_on_ended?: { project_code: string; days: number } | null } | null>(
+      t.assign_url ?? `/api/v1/me/sessions/${t.session_id}/assign`,
+      {
+        method: 'POST',
+        body: { ...budgetAxis(), activity: activity.value.trim() || null },
+      },
+    )
+    emit('saved', { note: keptOnEndedNote(res?.kept_on_ended?.days ?? 0, { unit: 'day', projectCode: res?.kept_on_ended?.project_code }) })
   } catch (e: unknown) {
-    error.value = apiErrorDetail(e, 'Save failed')
+    error.value = refusalText(e, t.bulk ? 'bulk' : t.subject_kind === 'day' ? 'day' : 'session')
   } finally {
     saving.value = false
   }
@@ -225,10 +275,14 @@ async function save() {
           <p class="text-xs font-bold uppercase tracking-[1.4px] text-brand-harmony">
             <template v-if="target.bulk">Tag selected items</template>
             <template v-else-if="target.subject_kind === 'day'">{{ target.project_id || target.activity ? 'Re-tag usage' : 'Tag unaccounted usage' }}</template>
+            <template v-else-if="isM365">{{ target.project_id || target.activity ? 'Re-tag Microsoft 365 Copilot session' : 'Tag Microsoft 365 Copilot session' }}</template>
             <template v-else>{{ target.project_id || target.activity ? 'Re-tag session' : 'Tag session' }}</template>
           </p>
           <h2 v-if="target.bulk" :id="titleId" class="text-lg font-bold text-carbon mt-0.5">
             {{ bulkCount }} {{ bulkCount === 1 ? 'item' : 'items' }}
+          </h2>
+          <h2 v-else-if="isM365" :id="titleId" class="inline-flex items-center gap-1.5 text-lg font-bold text-carbon mt-0.5">
+            Microsoft 365 Copilot
           </h2>
           <h2 v-else :id="titleId" class="inline-flex items-center gap-1.5 text-lg font-bold text-carbon mt-0.5">
             <Icon :name="clientMeta(target.tool).icon" class="text-base" aria-hidden="true" />
@@ -254,6 +308,15 @@ async function save() {
               {{ fmtUsd(target.cost_usd) }} ·
               <span v-if="target.tokens == null" class="italic text-carbon-3" title="This provider reports no token quantity for a recorded day: the cost is real, the token count was never measured.">tokens not reported</span>
               <template v-else>{{ fmtTokens(target.tokens) }} tokens</template>
+            </dd>
+          </template>
+          <template v-else-if="isM365">
+            <dt class="text-carbon-3">When</dt>
+            <dd class="text-carbon" data-testid="tag-m365-when">{{ m365When }}</dd>
+            <dt class="text-carbon-3">Usage</dt>
+            <dd class="text-carbon" data-testid="tag-m365-usage">
+              {{ fmtUsd(target.cost_usd) }}<template v-if="m365Credits"> · {{ m365Credits }}</template> ·
+              <span class="italic text-carbon-3" title="Microsoft meters credits and reports no tokens: the credits are real, the token count was never measured.">tokens not reported</span>
             </dd>
           </template>
           <template v-else>
@@ -282,11 +345,14 @@ async function save() {
           One save for every selected item. Pick a <strong>budget</strong> and/or an
           <strong>activity</strong> : it applies to all of them, or to none if any item fails.
         </p>
+        <p v-else-if="isM365" class="text-[12px] text-carbon-2 mb-3">
+          Assign a <strong>budget</strong> and/or an <strong>activity</strong> to this Microsoft 365 Copilot session. Choose “{{ OWN_NO_PROJECT_LABEL }}” if it belongs on none of them; clear the activity to untag it.
+        </p>
         <p v-else-if="target.subject_kind === 'day'" class="text-[12px] text-carbon-2 mb-3">
           This day's usage was counted by the provider but never captured by OTel (e.g. an un-enrolled container). Assign a <strong>budget</strong> and/or an <strong>activity</strong>, same as a session.
         </p>
         <p v-else class="text-[12px] text-carbon-2 mb-3">
-          Assign a <strong>budget</strong> and/or an <strong>activity</strong>. Budgets are billable, pursuit or internal. Choose “No budget” to leave it unallocated; clear the activity to untag it.
+          Assign a <strong>budget</strong> and/or an <strong>activity</strong>. Budgets are billable, pursuit or internal. Choose “{{ OWN_NO_PROJECT_LABEL }}” if this belongs on none of them; clear the activity to untag it.
         </p>
 
         <label for="tag-budget" class="text-[12px] font-semibold text-carbon">{{ BUDGET_LABEL }}</label>
@@ -294,14 +360,27 @@ async function save() {
           id="tag-budget"
           ref="firstField"
           v-model="projectId"
-          class="mt-1 mb-3 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
+          class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
+          aria-describedby="tag-budget-note"
           data-testid="tag-project"
         >
-          <option value="">No budget (unallocated)</option>
+          <option v-if="openedProjectId === ''" value="">{{ target.bulk ? 'Choose a budget' : 'No change' }}</option>
           <optgroup v-for="g in budgetGroups" :key="g.key" :label="g.label">
             <option v-for="p in g.projects" :key="p.id" :value="p.id">{{ p.code }}: {{ p.display_name }}</option>
           </optgroup>
+          <optgroup v-if="assigned.length" :label="ASSIGNED_TAG_GROUP_LABEL" data-testid="tag-project-assigned">
+            <option v-for="p in assigned" :key="p.id" :value="p.id">{{ p.code }}: {{ p.display_name }}</option>
+          </optgroup>
+          <option v-if="!target.bulk" :value="NOT_ON_A_PROJECT" data-testid="tag-project-none">{{ OWN_NO_PROJECT_LABEL }}</option>
         </select>
+        <p id="tag-budget-note" class="mt-1 mb-3 min-h-[1rem] text-[11px] text-carbon-2" data-testid="tag-budget-note">
+          <template v-if="budgetNote">{{ budgetNote }}</template>
+          <template v-else-if="target.bulk">To answer “{{ OWN_NO_PROJECT_LABEL }}” for several items, use Dismiss in the list.</template>
+        </p>
+        <p v-if="assignedFailed" class="-mt-2 mb-3 text-[11px] text-carbon-2" role="status" data-testid="tag-assigned-failed">
+          {{ ASSIGNED_TAG_FAILED_NOTE }}
+          <button type="button" class="ml-1 underline underline-offset-2 hover:text-brand-harmony" data-testid="tag-assigned-retry" @click="loadAssigned()">Try again</button>
+        </p>
 
         <label for="tag-activity-input" class="text-[12px] font-semibold text-carbon">Activity</label>
         <div v-if="myActivities.length" class="flex flex-wrap gap-1.5 mt-1 mb-1.5" data-testid="tag-activity-mine">

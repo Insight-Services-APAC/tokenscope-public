@@ -1,32 +1,17 @@
 <script setup lang="ts">
-/*
- * Region detail (feat/admin-region-lifecycle). Absorbs the old admin
- * mega-tab (app/pages/admin/region.vue) into a per-region page reached
- * from /admin/regions, and adds an EDITABLE Business Unit (org-unit) tree.
- *
- * Tabs (URL `?tab=`): Business Units (default, slug stays `cost-centres`) / Teammates / Setup
- * checklist / Connectors.
- *
- * RBAC: admin / platform-admin. Region scoping is
- * server-enforced; a region-bounded admin hitting another region's id
- * gets a 403 → the `regionError` state renders. Platform-admin can
- * additionally rename the region inline.
- *
- * Business Unit edit affordances live in THIS page (a compact depth-
- * indented list) rather than OrgTree, which stays a read-only renderer.
- * Re-parent is deferred server-side, so the UI signposts it as
- * coming-soon rather than hiding it.
- */
 
 import AdminResultToast from '../../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../../composables/useResultToast'
 import { fmtInstant } from '../../../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
+import { lifecycleWarnings } from '#shared/override-warnings'
+import { warningFromError } from '../../../utils/warning-from-error'
 import { computed, ref, watch, type ComponentPublicInstance } from 'vue'
 import { consola } from 'consola'
 import AdminTabs, { type AdminTab } from '../../../components/admin/AdminTabs.vue'
 import type { OrgNode } from '../../../components/admin/OrgTree.vue'
 import OrgUnitDialog from '../../../components/admin/OrgUnitDialog.vue'
+import OrgUnitFinanceCode from '../../../components/admin/OrgUnitFinanceCode.vue'
 import MoveOrgUnitDialog from '../../../components/admin/MoveOrgUnitDialog.vue'
 import EntityTable from '../../../components/admin/EntityTable.vue'
 import ChecklistRow from '../../../components/admin/ChecklistRow.vue'
@@ -36,18 +21,23 @@ import PlacementRuleOffer from '../../../components/admin/PlacementRuleOffer.vue
 import ReResolvePlacementDialog from '../../../components/admin/ReResolvePlacementDialog.vue'
 import DefaultUnitClustersDialog from '../../../components/admin/DefaultUnitClustersDialog.vue'
 import { useModalA11y } from '../../../composables/useModalA11y'
-// `#shared`, never a relative path: a relative `shared/` import resolves in dev
-// and vitest but RollupErrors in the Nitro prod build (which CI does not run).
 import { HOLDING_UNIT_TYPE } from '#shared/placement/holding-nodes'
 import { isPlacementFilter, type PlacementFilter } from '#shared/placement/placement-filter'
+import {
+  PEOPLE_KIND_OPTIONS,
+  isPeopleKindFilter,
+  peopleKindLabel,
+  type PeopleKindFilter,
+} from '#shared/people/people-kind'
+import { blankIfEmpty, regionName, unitName } from '#shared/admin/names'
 import { regionAttributeLabel } from '#shared/placement/region-attributes'
 import { BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
+import { useViewerZone } from '../../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({
   layout: 'admin',
   middleware: 'admin',
-  // Remount on region-id change (not on ?tab= changes) so route-param-derived
-  // reads — and the breadcrumb tail — never serve a stale region when Vue Router
-  // reuses this component between two /admin/regions/:id navigations.
   key: (route) => String(route.params.id),
 })
 
@@ -74,10 +64,24 @@ const isPlatformAdmin = computed(() => session.value?.role === 'platform-admin')
 
 const route = useRoute()
 const router = useRouter()
-const regionId = String(route.params.id)
-// Interpolated into request URLs below, and Vue Router has already decoded it:
-// a crafted `..%2F` link must not re-route a PATCH to another resource.
-if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(regionId)) {
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CODE_SHAPE = /^[a-z0-9][a-z0-9-]{0,39}$/
+const routeParam = String(route.params.id)
+let resolvedRegionId = routeParam
+if (!UUID_SHAPE.test(routeParam)) {
+  const code = routeParam.toLowerCase()
+  if (!CODE_SHAPE.test(code)) {
+    throw createError({ statusCode: 404, statusMessage: 'Region not found', fatal: true })
+  }
+  // why(rbac): the route resolves the code and checks region scope on the result; a region it will not name reads as not found.
+  const { data: found } = await useFetch<{ id: string } | null>(
+    `/api/v1/admin/regions/by-code/${encodeURIComponent(code)}`,
+    { key: `admin-region-by-code-${code}`, default: () => null },
+  )
+  resolvedRegionId = found.value?.id ?? ''
+}
+const regionId = resolvedRegionId
+if (!UUID_SHAPE.test(regionId)) {
   throw createError({ statusCode: 404, statusMessage: 'Region not found', fatal: true })
 }
 
@@ -86,44 +90,34 @@ function setTab(key: string) {
   router.push({ query: { ...route.query, tab: key } })
 }
 
-/*
- * C1 — the placement filter lives in the URL, not in local state, so every
- * surface that wants to hand an admin a worklist can deep-link to it
- * (?tab=teammates&placement=unplaced) instead of re-implementing the filter.
- * The Unplaced row's count (C2) and the setup checklist (C6) are both just
- * links to this one view.
- *
- * An unrecognised value falls back to 'all' rather than 404ing the tab: a URL is
- * user-editable, and the honest response to "placement=banana" is the unfiltered
- * list, not a broken page.
- */
 const placement = computed<PlacementFilter>(() =>
   isPlacementFilter(route.query.placement) ? route.query.placement : 'all',
 )
 function setPlacement(next: PlacementFilter) {
-  // Selection is scoped to what is on screen; changing the filter changes that
-  // set, so carrying a selection across it would act on rows nobody can see.
   selectedTeammateIds.value = []
   router.push({ query: { ...route.query, tab: 'teammates', placement: next } })
+}
+const peopleKind = computed<PeopleKindFilter>(() =>
+  isPeopleKindFilter(route.query.uses) ? route.query.uses : 'all',
+)
+function setPeopleKind(next: PeopleKindFilter) {
+  selectedTeammateIds.value = []
+  router.push({ query: { ...route.query, tab: 'teammates', uses: next } })
 }
 function openUnplacedWorklist() {
   setPlacement('unplaced')
 }
 
-// All five reads are lazy, client-only, null-default and never awaited — concurrent
-// by construction: docs/design/admin-nav-responsiveness.md D1/D2.
 const { data: region, error: regionError, refresh: refreshRegion } = useLazyFetch<RegionResp | null>(
   () => `/api/v1/admin/region/${encodeURIComponent(regionId)}`,
   { server: false, default: () => null, immediate: isAdmin.value },
 )
 
-// Contribute the region name as the trailing breadcrumb (Admin › Regions › X).
-// Cleared automatically on navigation away by the admin layout.
 const { setTail } = useAdminBreadcrumbTail()
 watch(
   region,
   () => {
-    const name = region.value?.region?.display_name
+    const name = region.value ? regionName(region.value.region) : ''
     setTail(name ? [{ label: name }] : [])
   },
   { immediate: true },
@@ -137,43 +131,23 @@ const { data: tree, error: treeError, refresh: refreshTree } = useLazyFetch<
   immediate: isAdmin.value,
 })
 
-/*
- * C5 — the standing rules that place people into THIS region's Business Units.
- *
- * Region-scoped on purpose: the same endpoint's unscoped mode lists org-wide
- * REGION rules, which are global config a region admin can neither edit nor
- * remove. Listing a row beside a Remove button that will 403 teaches an admin the
- * page is broken, so this list is exactly the rules they own.
- */
+// why(rbac): list only this region's rules; the unscoped mode returns org-wide rules a region admin cannot edit
 interface UnitRule {
   id: string
   attribute: string
   match_mode: string
-  /** Normalised — what the matcher actually compares against. */
   match_value: string
   match_value_raw: string
   org_unit_id: string | null
   org_unit_display_name: string | null
   target_placeable: boolean | null
 }
-// The rules read keeps its `error`: collapsed into `[]` the whole Placement
-// rules block disappears and reads as "this region has no standing rules" — the
-// false empty D2 forbids (docs/design/admin-nav-responsiveness.md). The same `[]`
-// silently disables PlacementRuleOffer's shadow check (`existingRuleFor` can only
-// return null over an empty list), so the offer would promise an outcome a
-// higher-precedence rule already overrides — it is withheld instead.
 const { data: rulesData, error: rulesError, refresh: refreshRules } = useLazyFetch<{ rules: UnitRule[] } | null>(
   () => `/api/v1/admin/directory-region-rules?region=${encodeURIComponent(regionId)}`,
   { server: false, default: () => null, immediate: isAdmin.value },
 )
 const unitRules = computed(() => rulesData.value?.rules ?? [])
 
-/*
- * The teammates worklist. `limit=200` is the endpoint's maximum and the bulk
- * action's cap — one page, one selectable set, one number. Re-fetched on the
- * placement filter (watch) so the deep link lands on the filtered table with no
- * further clicks.
- */
 interface TeammateRow extends Record<string, unknown> {
   id: string
   email: string
@@ -193,20 +167,16 @@ interface TeammatesResp {
   spend_window: { start: string; end: string }
 }
 const { data: teammates, error: teammatesError, refresh: refreshTeammates } = useLazyFetch<TeammatesResp | null>(
-  () => `/api/v1/admin/teammates?region=${encodeURIComponent(regionId)}&limit=200&placement=${placement.value}`,
-  { server: false, default: () => null, immediate: isAdmin.value, watch: [placement] },
+  () =>
+    `/api/v1/admin/teammates?region=${encodeURIComponent(regionId)}&limit=200&placement=${placement.value}&uses=${peopleKind.value}`,
+  { server: false, default: () => null, immediate: isAdmin.value, watch: [placement, peopleKind] },
 )
 
-// Project-lifecycle region override (D9): grace/warn for this region, or the
-// inherited platform default. Region admins (and org-wide) can set/clear it.
 interface LifecycleResp {
   override: { grace_hours: number; warn_days: number } | null
   platform: { grace_hours: number; warn_days: number }
   effective: { grace_hours: number; warn_days: number }
 }
-// Its `error` is kept for the opposite reason to the pickers: the captions below
-// fall back to LITERAL 2h/7d, so a failed read renders a fabricated platform
-// default as fact and seeds nothing into the two inputs.
 const { data: lifecycle, error: lifecycleError, refresh: refreshLifecycle } = useLazyFetch<LifecycleResp | null>(
   () => `/api/v1/admin/regions/${encodeURIComponent(regionId)}/project-lifecycle`,
   { server: false, default: () => null, immediate: isAdmin.value },
@@ -214,6 +184,11 @@ const { data: lifecycle, error: lifecycleError, refresh: refreshLifecycle } = us
 const lcGrace = ref<number | null>(null)
 const lcWarn = ref<number | null>(null)
 const lcSaving = ref(false)
+const lcWarning = computed(() =>
+  lcGrace.value === null || lcWarn.value === null || lcGrace.value < 0 || lcWarn.value < 1
+    ? null
+    : lifecycleWarnings(lcGrace.value, lcWarn.value),
+)
 watch(
   lifecycle,
   (v) => {
@@ -230,12 +205,13 @@ async function saveLifecycleOverride() {
   try {
     await $fetch(`/api/v1/admin/regions/${encodeURIComponent(regionId)}/project-lifecycle`, {
       method: 'PUT',
-      body: { grace_hours: lcGrace.value, warn_days: lcWarn.value },
+      body: { grace_hours: lcGrace.value, warn_days: lcWarn.value, acknowledged_warning: lcWarning.value ?? undefined },
     })
     flashToast('ok', 'Region lifecycle override saved.')
     await refreshLifecycle()
   } catch (err) {
-    flashToast('err', apiErrorDetail(err, 'Save failed.'))
+    const changed = warningFromError(err)
+    flashToast('err', changed ? `The warning changed: ${changed} Check it, then save again.` : apiErrorDetail(err, 'Save failed.'))
   } finally {
     lcSaving.value = false
   }
@@ -257,26 +233,21 @@ const nodes = computed<OrgNode[]>(() => tree.value?.nodes ?? [])
 
 const tabs = computed<AdminTab[]>(() => [
   { key: 'cost-centres', label: BU_LABEL_PLURAL, count: nodes.value.length },
-  // The tab count follows the FILTER (C1) — an admin working the unplaced
-  // worklist needs the tab to agree with the table in front of them. The
-  // unfiltered total stays visible on the filter control below it.
   { key: 'teammates', label: 'Teammates', count: teammates.value?.total ?? 0 },
   { key: 'checklist', label: 'Setup checklist' },
   { key: 'connectors', label: 'Connectors' },
 ])
 
-const headline = computed(() => `${region.value?.region.display_name ?? '—'} region`)
+const regionTitle = computed(() => (region.value ? regionName(region.value.region) : ''))
+const headline = computed(() => (regionTitle.value ? `${regionTitle.value} region` : 'Region'))
 const headsUpVisible = computed(() => region.value?.connector?.status === 'none')
 
-// ── Toast (users.vue pattern) ─────────────────────────────────────────────
 const { toast, flashToast, dismissToast } = useResultToast()
 
-// ── Business Unit dialog ────────────────────────────────────────────────────
 const dialog = ref<{ mode: 'create' | 'edit'; node: OrgNode | null } | null>(null)
 function openCreate() { dialog.value = { mode: 'create', node: null } }
 function openEdit(node: OrgNode) { dialog.value = { mode: 'edit', node } }
 
-// ── CC-owner assignment (J4, mig 0048) ────────────────────────────────────
 const ownersFor = ref<OrgNode | null>(null)
 function openOwners(node: OrgNode) { ownersFor.value = node }
 function onOwnersChanged() {
@@ -291,7 +262,6 @@ function onSaved() {
   refreshRegion()
 }
 
-// ── Business Unit move (reparent) ───────────────────────────────────────────
 const moveFor = ref<OrgNode | null>(null)
 function openMove(node: OrgNode) { moveFor.value = node }
 function onMoved() {
@@ -302,10 +272,10 @@ function onMoved() {
 }
 
 async function retire(node: OrgNode) {
-  if (!confirm(`Retire Business Unit "${node.display_name}" (${node.code})? This cannot be undone.`)) return
+  if (!confirm(`Retire Business Unit "${unitName(node)}"? This cannot be undone.`)) return
   try {
     await $fetch(`/api/v1/admin/org-units/${node.id}`, { method: 'DELETE' })
-    flashToast('ok', `Retired ${node.display_name}.`)
+    flashToast('ok', `Retired ${unitName(node)}.`)
     await refreshTree()
     await refreshRegion()
   } catch (err) {
@@ -317,7 +287,6 @@ async function retire(node: OrgNode) {
   }
 }
 
-// ── Region rename (platform-admin only) ───────────────────────────────────
 const renaming = ref(false)
 const renameValue = ref('')
 const renameSaving = ref(false)
@@ -325,8 +294,6 @@ function openRename() {
   renameValue.value = region.value?.region.display_name ?? ''
   renaming.value = true
 }
-// Both region dialogs use the shared contract: Escape closes, Tab is trapped,
-// focus moves in on open and returns to the opener on close.
 const renameDialogEl = ref<HTMLElement | null>(null)
 const renameInputEl = ref<HTMLInputElement | null>(null)
 useModalA11y({
@@ -354,9 +321,6 @@ async function saveRename() {
   }
 }
 
-// ── Region delete (platform-admin only) ───────────────────────────────────
-// Only an empty region can go; the server decides and its refusal names what
-// is left, so the page does not repeat the rule.
 const deleting = ref(false)
 const deleteBusy = ref(false)
 const deleteError = ref<string | null>(null)
@@ -364,7 +328,6 @@ function openDelete() {
   deleteError.value = null
   deleting.value = true
 }
-// Focus starts on Cancel, the safe choice, not on the destructive button.
 const deleteDialogEl = ref<HTMLElement | null>(null)
 const deleteCancelEl = ref<ComponentPublicInstance | null>(null)
 useModalA11y({
@@ -389,21 +352,9 @@ async function confirmDelete() {
   }
 }
 
-// ── Region leaders (region derivation, mig 0068) ──────────────────────────
-// The manager-walk fallback target: unplaced users whose manager chain reaches
-// a leader are homed in that leader's region.
 const leadersOpen = ref(false)
 function openLeaders() { leadersOpen.value = true }
 
-/*
- * Checklist → action wiring. The Setup checklist used to be read-only; each
- * row now deep-links to the thing it's asking you to do — switch to the
- * relevant tab (and open the right dialog) or jump to the page that owns the
- * entity. Keyed off the server's checklist item `key`s
- * (see server/api/v1/admin/region/[regionId]/index.get.ts). Unknown keys get
- * no action (ChecklistRow falls back to its disabled placeholder), so the
- * checklist degrades gracefully if the server adds an item we don't map yet.
- */
 const checklistActions: Record<string, { label: string; run: () => void }> = {
   'org-units': {
     label: 'Add Business Unit',
@@ -413,9 +364,6 @@ const checklistActions: Record<string, { label: string; run: () => void }> = {
     label: 'Add teammates',
     run: () => { setTab('teammates') },
   },
-  // C6 — the checklist row that owns the biggest attribution defect. Its action
-  // IS C1's filtered view: one worklist, reached from wherever the admin noticed
-  // the problem.
   'teammates-placed': {
     label: 'Place teammates',
     run: () => { openUnplacedWorklist() },
@@ -445,35 +393,6 @@ function runChecklistAction(key: string) {
   checklistActions[key]?.run()
 }
 
-/*
- * C3 — what the directory knows, and what it costs.
- *
- * Department + Company are the two attributes this estate populates and the two
- * an admin groups by to recognise a cluster ("40 people in Sales-Solution Sales
- * Management obviously belong in EMEA Solutions Core"). There is deliberately NO
- * cost-centre column: employeeOrgData.costCenter is empty across this estate, so
- * a column for it would be blank for everyone and imply the data exists.
- *
- * Both render '—' when we have no directory snapshot for that teammate yet
- * (the placement lanes capture it — see server/reconciliation/directory-
- * snapshot.ts), which is "not known" rather than "empty in the directory".
- *
- * "DIRECTORY AS OF" IS PART OF THAT PAIR, not an extra. They are a SNAPSHOT, and
- * a snapshot with no date on screen reads as live truth: the admin about to move
- * forty people because they share a department has no way to see the department
- * was captured six months ago. The capture date is what makes the two columns
- * beside it honest.
- *
- * THE SPEND COLUMN NAMES ITS PROVIDER. It sums v_finance_bill_chargeback, which
- * excludes every Copilot lane by construction (§B Copilot money is pooled per
- * Business Unit and has no per-user figure — provider-billing-attribution-model.md
- * §B). A Copilot-only teammate reads $0.00 and always will, so a generic "Spend"
- * header over this number tells an admin that person costs nothing. It says
- * Claude.
- *
- * Spend sorts on the NUMBER, not the rendered text: '$9.00' sorts above '$10.00'
- * as a string, which is exactly backwards for "deal with the largest first".
- */
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const spendWindowLabel = computed(() => {
   const start = teammates.value?.spend_window?.start
@@ -490,15 +409,12 @@ const teammateColumns = computed(() => [
     key: 'directory_captured_at',
     label: 'Directory as of',
     sortable: true,
-    // Sort on the raw timestamp, never the rendered '3 Jul 2026' — that string
-    // orders alphabetically, which is not chronological.
     sortValue: (row: Record<string, unknown>) => String(row.directory_captured_at ?? ''),
     render: (row: Record<string, unknown>) => {
       const at = row.directory_captured_at
       if (!at) return 'never'
-      // An instant (when the directory was read): the viewer's zone, #633.
-      const shown = fmtInstant(String(at))
-      return shown === '—' ? 'never' : shown
+      const shown = fmtInstant(String(at), viewerZone.value)
+      return blankIfEmpty(shown) === '' ? 'never' : shown
     },
   },
   {
@@ -509,39 +425,29 @@ const teammateColumns = computed(() => [
     sortValue: (row: Record<string, unknown>) => Number(row.spend_usd ?? 0),
     render: (row: Record<string, unknown>) => money.format(Number(row.spend_usd ?? 0)),
   },
+  {
+    key: 'uses_tokenscope',
+    label: 'Kind',
+    sortable: true,
+    sortValue: (row: Record<string, unknown>) => (row.uses_tokenscope ? 0 : 1),
+    render: (row: Record<string, unknown>) => peopleKindLabel(Boolean(row.uses_tokenscope)),
+  },
   { key: 'source', label: 'Source' },
 ])
 
-// ── C4: bulk place ────────────────────────────────────────────────────────
 const selectedTeammateIds = ref<string[]>([])
 const bulkPlaceOpen = ref(false)
 const teammateRowKey = (row: Record<string, unknown>) => String(row.id)
 
-/*
- * Only cost-owning units are offered as targets: the bulk action's purpose is to
- * make spend reach a Business Unit, and the server refuses anything else (422). A
- * picker that offers a destination the write will reject is a picker that teaches
- * the admin the feature is broken.
- */
 const placementTargets = computed(() =>
   nodes.value.filter((n) => n.is_cost_owning_unit && n.unit_type !== HOLDING_UNIT_TYPE),
 )
 
-/** Name a teammate in a per-id refusal — a uuid tells the admin nothing. */
 function teammateLabelFor(teammateId: string): string {
   const row = teammates.value?.teammates.find((t) => t.id === teammateId)
   return row?.display_name ?? row?.email ?? teammateId
 }
 
-/*
- * C5 — the rule offer, which exists only after a batch actually committed.
- *
- * The ROWS are snapshotted here rather than read live from `teammates`, because
- * the refresh below re-fetches the worklist and the placed people drop straight
- * out of the (unplaced) filter — the offer would then be computed from an empty
- * intersection and never appear. It is the batch that was placed, not whatever
- * the table shows a moment later.
- */
 const ruleOffer = ref<{
   teammateIds: string[]
   rows: Array<{ id: string; department: string | null; company_name: string | null }>
@@ -549,7 +455,6 @@ const ruleOffer = ref<{
   orgUnitName: string
 } | null>(null)
 
-/** Every id succeeded (or was already there): close, say so, resync. */
 async function onBulkPlaced(summary: {
   placed: number
   noop: number
@@ -559,7 +464,6 @@ async function onBulkPlaced(summary: {
 }) {
   bulkPlaceOpen.value = false
   selectedTeammateIds.value = []
-  // A no-op is not a placement: those people did not move, so they are named apart.
   const already = summary.noop ? ` ${summary.noop} were already there.` : ''
   flashToast(
     'ok',
@@ -587,12 +491,6 @@ async function onRuleCreated(summary: { attribute: string; value: string }) {
 }
 
 async function removeUnitRule(rule: UnitRule) {
-  // NOT "they stay where they are". A rule placement is a DERIVED placement:
-  // rows carry placedVia='attribute-rule' and are re-derived by re-resolve and by
-  // region-reenrichment, so removing the rule does eventually move them — to
-  // whatever the chain resolves next, or to the holding node if nothing does.
-  // Promising immutability here would be the pleasant version of the truth, and
-  // the admin would discover the real one after the next pass.
   if (!confirm(`Remove the rule ${regionAttributeLabel(rule.attribute)} “${rule.match_value_raw}” → ${rule.org_unit_display_name}? People it placed keep their unit until the next re-resolve, which will re-derive them without it.`)) return
   try {
     await $fetch(`/api/v1/admin/directory-region-rules/${rule.id}`, { method: 'DELETE' })
@@ -604,7 +502,6 @@ async function removeUnitRule(rule: UnitRule) {
   }
 }
 
-// ── C7: re-resolve placement, on the page where the config was changed ────
 const reResolveOpen = ref(false)
 async function onReResolveApplied(summary: { moved: number; more: boolean }) {
   if (summary.moved === 0) return
@@ -615,18 +512,9 @@ async function onReResolveApplied(summary: { moved: number; more: boolean }) {
   await refreshAfterPlacement()
 }
 
-// ── C9: the catch-all's manager clusters ──────────────────────────────────
 const clustersFor = ref<OrgNode | null>(null)
 function openClusters(node: OrgNode) { clustersFor.value = node }
 
-/*
- * Some committed, some were refused. The dialog STAYS open listing the refusals,
- * so this handler's whole job is the part the dialog cannot do: make the page
- * behind it agree with what actually committed, and narrow the selection to the
- * ids still to place. Without the refresh the successful rows sit there as
- * unplaced; without the reselect, retrying resubmits people who are already
- * placed.
- */
 async function onBulkPartial(summary: {
   placed: number
   noop: number
@@ -638,9 +526,6 @@ async function onBulkPartial(summary: {
   await refreshAfterPlacement()
 }
 
-// The tree's per-node counts (including C9's catch-all occupancy), the region's
-// unplaced count and the worklist all moved — refresh all three rather than the
-// one the eye is on.
 async function refreshAfterPlacement() {
   await Promise.all([refreshTeammates(), refreshTree(), refreshRegion()])
 }
@@ -653,7 +538,7 @@ async function refreshAfterPlacement() {
 
   <div v-else-if="!regionError && region" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="region-detail" data-admin-page="/admin/regions/[id]">
     <UiPageHead
-      eyebrow="Region"
+      eyebrow="Organisation"
       :title="headline"
     >
       <template #actions>
@@ -669,8 +554,6 @@ async function refreshAfterPlacement() {
           </UiButton>
           <AdminHelpLink anchor="region-leader" label="a Region leader" />
         </span>
-        <!-- C7: apply the configuration to the people who already exist, from
-             the page where the configuration was changed. Preview first. -->
         <UiButton
           kind="ghost"
           size="sm"
@@ -706,10 +589,8 @@ async function refreshAfterPlacement() {
       </template>
     </UiPageHead>
 
-    <!-- Toast -->
     <AdminResultToast :toast="toast" testid="region-detail-toast" @dismiss="dismissToast" />
 
-    <!-- KPI row -->
     <div class="grid grid-cols-1 md:grid-cols-4 gap-5 mb-8" data-testid="admin-kpi-row">
       <UiKpi accent="harmony" label="Org units" :value="String(region.counts.org_units ?? 0)" :sub="`across ${region.counts.bus ?? 0} business ${region.counts.bus === 1 ? 'unit' : 'units'}`" />
       <UiKpi accent="vision" label="Teammates" :value="String(region.counts.teammates ?? 0)" sub="in this region" />
@@ -719,7 +600,6 @@ async function refreshAfterPlacement() {
 
     <AdminTabs :tabs="tabs" :model-value="activeTab" @update:model-value="setTab" />
 
-    <!-- Business Units -->
     <UiCard v-if="activeTab === 'cost-centres'" data-testid="panel-cost-centres">
       <div class="flex items-start justify-between mb-4 gap-3 flex-wrap">
         <p class="text-[11px] text-carbon-3 max-w-xl leading-relaxed m-0">
@@ -738,8 +618,6 @@ async function refreshAfterPlacement() {
       <UiFetchErrorBanner v-if="treeError" :error="treeError" label="the Business Unit tree" @retry="refreshTree" />
       <AdminPageSkeleton v-else-if="tree == null" :rows="6" :toolbar="false" />
 
-      <!-- Get-started CTA: shown when the Business Unit tree is empty so a new
-           region admin sees the very first action front-and-centre. -->
       <div
         v-if="tree && !nodes.length"
         class="mb-5 p-5 rounded-lg bg-brand-harmony-sheer border border-brand-harmony/25"
@@ -769,12 +647,8 @@ async function refreshAfterPlacement() {
           :data-path="node.path"
         >
           <div class="flex items-center gap-2 min-w-0 flex-wrap">
-            <span class="text-sm font-bold text-carbon truncate">{{ node.display_name }}</span>
-            <span class="text-[10px] text-carbon-3 font-mono">{{ node.code }}</span>
+            <span class="text-sm font-bold text-carbon truncate">{{ unitName(node) }}</span>
             <UiBadge v-if="node.is_cost_owning_unit" kind="zeal" :data-testid="`cc-cou-${node.code}`" title="A Business Unit: a P&L node that projects bill to.">Business Unit</UiBadge>
-            <!-- C2: on the holding node the teammate count is the ENTRY POINT to
-                 the placement worklist, not a label. Everywhere else it stays a
-                 plain count — placement is a teammate action, not a node one. -->
             <span class="text-[11px] text-carbon-3">
               <button
                 v-if="node.unit_type === HOLDING_UNIT_TYPE && node.teammate_count > 0"
@@ -801,9 +675,7 @@ async function refreshAfterPlacement() {
                 ? `Owner: ${node.owners.map((o) => o.display_name ?? o.email).join(', ')}`
                 : 'No owner' }}
             </span>
-            <!-- C8b: an owner the manager-chain walk cannot use places NOBODY,
-                 on either of their units, and until now looked identical on this
-                 row to one that works. -->
+            <OrgUnitFinanceCode :code="node.code" :finance-code="node.finance_code" />
             <span
               v-for="o in node.owners.filter((x) => x.placement_status === 'ambiguous')"
               :key="`amb-${o.teammate_id}`"
@@ -813,10 +685,6 @@ async function refreshAfterPlacement() {
             >
               ⚠ Ambiguous owner
             </span>
-            <!-- C9: the catch-all is only honest while it nags. A default unit
-                 holding people who do not report to its owner is the org tree
-                 saying which units have no owner — and every report downstream
-                 reads them as placed. -->
             <button
               v-if="node.default_occupancy?.warn"
               type="button"
@@ -850,7 +718,6 @@ async function refreshAfterPlacement() {
               Owners
             </UiButton>
             <UiButton kind="ghost" size="sm" :data-testid="`cc-edit-${node.code}`" @click="openEdit(node)">Edit</UiButton>
-            <!-- The region's default unit and its holding node never move (move.post.ts). -->
             <UiButton
               v-if="!(node.code === 'default' && !node.parent_id) && node.unit_type !== HOLDING_UNIT_TYPE"
               kind="ghost"
@@ -866,9 +733,6 @@ async function refreshAfterPlacement() {
         </div>
       </div>
 
-      <!-- C5: the standing rules that place people into this region's cost
-           centres. Created from the offer after a bulk place, and removable
-           here — an offer whose result an admin cannot see or undo is a trap. -->
       <div v-if="rulesError" class="mt-6 pt-5 border-t border-calm-2" data-testid="unit-rules-unavailable">
         <div class="text-[12px] font-semibold text-carbon uppercase tracking-wide">Placement rules</div>
         <UiAuxFetchError
@@ -902,9 +766,6 @@ async function refreshAfterPlacement() {
               <UiBadge v-if="r.match_mode === 'prefix'" kind="neutral">prefix</UiBadge>
               <span class="text-carbon-3 text-sm">→</span>
               <UiBadge kind="harmony">{{ r.org_unit_display_name }}</UiBadge>
-              <!-- A rule whose target has been retired or un-flagged places
-                   NOBODY: the loader drops the unit and the rule degrades to its
-                   region. Say so rather than let it look like it works. -->
               <span
                 v-if="r.target_placeable === false"
                 class="text-[11px] font-bold text-rag-amber"
@@ -925,11 +786,8 @@ async function refreshAfterPlacement() {
           </div>
         </div>
       </div>
-      <!-- Empty state is handled by the get-started CTA above (shown when
-           `!nodes.length`) — a single, action-first treatment. -->
     </UiCard>
 
-    <!-- Teammates: also the placement worklist (C1/C3/C4). -->
     <UiFetchErrorBanner
       v-else-if="activeTab === 'teammates' && teammatesError"
       :error="teammatesError"
@@ -951,9 +809,6 @@ async function refreshAfterPlacement() {
         : undefined"
     >
       <template #toolbar>
-        <!-- C5: offered ONLY after a batch actually committed, and never acted
-             on without a click. This is what turns a one-off clean-up into
-             something that stops the cluster coming back next month. -->
         <PlacementRuleOffer
           v-if="isPlatformAdmin && ruleOffer && !rulesError"
           class="w-full"
@@ -994,15 +849,27 @@ async function refreshAfterPlacement() {
               {{ opt.label }}
             </button>
           </div>
-          <!-- The unfiltered total stays visible so the admin reads "290 of 513",
-               not an unqualified 290. -->
+          <span class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 ml-2">People</span>
+          <div class="inline-flex rounded-md border border-calm-2 overflow-hidden" data-testid="teammates-kind-filter">
+            <button
+              v-for="opt in PEOPLE_KIND_OPTIONS"
+              :key="opt.key"
+              type="button"
+              class="px-3 py-1.5 text-xs font-bold transition-colors"
+              :class="peopleKind === opt.key
+                ? 'bg-brand-harmony text-white'
+                : 'bg-white text-carbon-2 hover:text-brand-harmony'"
+              :aria-pressed="peopleKind === opt.key"
+              :data-testid="`kind-filter-${opt.key}`"
+              @click="setPeopleKind(opt.key)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
           <span class="text-[11px] text-carbon-3" data-testid="teammates-filter-count">
             {{ teammates?.total ?? 0 }} of {{ teammates?.unfiltered_total ?? 0 }}
           </span>
         </div>
-        <!-- What the two data columns are and are not. Both would otherwise be
-             read as live, complete truth: the directory pair is a snapshot, and
-             the money is Claude's only. -->
         <p class="w-full text-[11px] text-carbon-3 m-0 leading-relaxed" data-testid="teammates-column-caveats">
           Department and Company are a <strong>snapshot</strong> taken the last time a
           placement run looked this person up; the “Directory as of” column dates it.
@@ -1022,10 +889,9 @@ async function refreshAfterPlacement() {
         </UiButton>
       </template>
 
-      <template #addHint>Teammates self-onboard on first sign-in — set role + region from Admin → Users.</template>
+      <template #addHint>Teammates self-onboard on first sign-in — set role and region from Admin → Teammates.</template>
     </EntityTable>
 
-    <!-- Setup checklist -->
     <UiCard v-else-if="activeTab === 'checklist'" data-testid="panel-checklist">
       <SetupProgressBar
         :done="region.checklist.done"
@@ -1050,17 +916,13 @@ async function refreshAfterPlacement() {
         data-testid="checklist-headsup"
       >
         <span class="font-bold">Heads up.</span>
-        {{ region.region.display_name }} has no finance-system connector.
+        {{ regionTitle }} has no finance-system connector.
         Teammates, projects and repositories are set up by hand, and every
         session can still be attributed.
       </div>
 
-      <!-- Project-lifecycle override (D9) -->
       <div class="mt-6 pt-5 border-t border-calm-2" data-testid="region-lifecycle">
         <div class="text-[12px] font-semibold text-carbon uppercase tracking-wide">Project lifecycle</div>
-        <!-- The platform figures render only once the read has landed. The old
-             `?? 2` / `?? 7` fallbacks stated a default nobody had fetched, which
-             on a failed or in-flight read is a fabricated fact, not a default. -->
         <UiAuxFetchError
           v-if="lifecycleError"
           :error="lifecycleError"
@@ -1073,7 +935,7 @@ async function refreshAfterPlacement() {
           End-date cadence for this region. Leave at the platform default<span
             v-if="lifecycle"> ({{ lifecycle.platform.grace_hours }}h grace /
             {{ lifecycle.platform.warn_days }}d warning)</span>,
-          or override it for {{ region.region.display_name }}.
+          or override it for {{ regionTitle }}.
           <span v-if="lifecycle?.override" class="text-brand-zeal-ink font-semibold" data-testid="region-lifecycle-overridden">
             Currently overridden.
           </span>
@@ -1085,7 +947,6 @@ async function refreshAfterPlacement() {
               v-model.number="lcGrace"
               type="number"
               min="0"
-              max="168"
               data-testid="region-lifecycle-grace"
               class="mt-1 block w-28 px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
             >
@@ -1096,7 +957,6 @@ async function refreshAfterPlacement() {
               v-model.number="lcWarn"
               type="number"
               min="1"
-              max="90"
               data-testid="region-lifecycle-warn"
               class="mt-1 block w-28 px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
             >
@@ -1121,18 +981,16 @@ async function refreshAfterPlacement() {
             Revert to default
           </UiButton>
         </div>
+        <UiWarning v-if="lcWarning" class="mt-3" data-testid="region-lifecycle-warning">{{ lcWarning }}</UiWarning>
       </div>
     </UiCard>
 
-    <!-- Connectors. No finance- or HR-system connector exists yet, for any
-         region, so this tab says so plainly instead of showing pilot-era cards
-         with disabled buttons that named other regions and future vendors. -->
     <div v-else-if="activeTab === 'connectors'" data-testid="panel-connectors">
       <UiCard data-testid="connectors-none">
         <div class="text-sm font-bold text-carbon">No finance-system connector</div>
         <p class="text-sm text-carbon-2 mt-1 leading-relaxed">
           TokenScope does not connect to a finance or HR system yet, so
-          {{ region.region.display_name }} is set up by hand: teammates join as they sign in or
+          {{ regionTitle }} is set up by hand: teammates join as they sign in or
           are added from the directory, and Business Units and projects are created on the tabs
           above. Provider usage and bills arrive through the provider connections, which are set up
           for every region on
@@ -1141,7 +999,6 @@ async function refreshAfterPlacement() {
       </UiCard>
     </div>
 
-    <!-- Business Unit create/edit dialog -->
     <OrgUnitDialog
       v-if="dialog"
       :mode="dialog.mode"
@@ -1152,7 +1009,6 @@ async function refreshAfterPlacement() {
       @saved="onSaved"
     />
 
-    <!-- Business Unit move (reparent) dialog -->
     <MoveOrgUnitDialog
       v-if="moveFor"
       :node="moveFor"
@@ -1161,7 +1017,6 @@ async function refreshAfterPlacement() {
       @moved="onMoved"
     />
 
-    <!-- Bulk placement (C4) -->
     <BulkPlaceDialog
       :open="bulkPlaceOpen"
       :teammate-ids="selectedTeammateIds"
@@ -1172,16 +1027,14 @@ async function refreshAfterPlacement() {
       @partial="onBulkPartial"
     />
 
-    <!-- Re-resolve placement (C7) — preview, then apply, batched -->
     <ReResolvePlacementDialog
       :open="reResolveOpen"
       :region-id="regionId"
-      :region-name="region.region.display_name"
+      :region-name="regionTitle"
       @close="reResolveOpen = false"
       @applied="onReResolveApplied"
     />
 
-    <!-- The catch-all's manager clusters (C9) -->
     <DefaultUnitClustersDialog
       :org-unit-id="clustersFor?.id ?? null"
       :unit-name="clustersFor?.display_name ?? ''"
@@ -1189,7 +1042,6 @@ async function refreshAfterPlacement() {
       @open-worklist="clustersFor = null; openUnplacedWorklist()"
     />
 
-    <!-- CC-owner assignment (J4) -->
     <AdminCouOwnersModal
       :cou="ownersFor"
       :region-id="regionId"
@@ -1197,17 +1049,15 @@ async function refreshAfterPlacement() {
       @changed="onOwnersChanged"
     />
 
-    <!-- Region leaders — manager-walk fallback target (mig 0068) -->
     <AdminRegionLeadersModal
       :region-id="leadersOpen ? regionId : null"
-      :region-name="region.region.display_name"
+      :region-name="regionTitle"
       :region-code="region.region.code"
       :read-only="!isPlatformAdmin"
       @close="leadersOpen = false"
       @changed="refreshRegion"
     />
 
-    <!-- Rename region (platform-admin) -->
     <div
       v-if="renaming"
       class="fixed inset-0 z-50 flex items-center justify-center bg-carbon/40 p-4"
@@ -1246,7 +1096,6 @@ async function refreshAfterPlacement() {
       </div>
     </div>
 
-    <!-- Delete region (platform-admin) -->
     <div
       v-if="deleting"
       class="fixed inset-0 z-50 flex items-center justify-center bg-carbon/40 p-4"
@@ -1263,7 +1112,7 @@ async function refreshAfterPlacement() {
       >
         <div class="px-6 py-4 border-b border-calm-2">
           <p class="text-xs font-bold uppercase tracking-[1.4px] text-brand-harmony">Region</p>
-          <h2 id="region-delete-title" class="text-lg font-bold text-carbon mt-0.5">Delete {{ region.region.display_name }}?</h2>
+          <h2 id="region-delete-title" class="text-lg font-bold text-carbon mt-0.5">Delete {{ regionTitle }}?</h2>
         </div>
         <div class="px-6 py-4">
           <p class="text-sm text-carbon-2">

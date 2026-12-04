@@ -1,26 +1,3 @@
-/*
- * GET /api/v1/admin/instances — region-scoped instance (device)
- * visibility for admins (ADR-0005 decision 3: "admin: region-wide").
- *
- * Two-layer RBAC: requireRole(admin) at the edge +
- * requireRegionScope(region) so a region admin can't pivot to another
- * region by passing ?region=. The READ carries an EXPLICIT region predicate
- * — RLS is inert under the owner connection (request-rls.ts), so the same
- * region boundary that bounds the revoke action must bound the read
- * (ADR-0005 STRIDE fix). Both use the region the device's teammate sits in
- * now, not the one stamped on the device at enrolment
- * (docs/design/current-org-lens/00-design.md).
- *
- * Per instance: the same fields as /me/instances (revoked/state/
- * last_emission/spend_usd_mtd) PLUS the owning teammate (email,
- * display_name). Server search and filters (#582): `q` matches the owning
- * teammate's name or email, `status` keeps one device state (the same rule the
- * row's badge uses: instanceStatePredicate), `tool` keeps one tool. They
- * apply to the rows AND the COUNT inside the region predicate. `tools` lists
- * the tools present in the region, so the filter offers only real values.
- * Admin revoke already exists — DELETE
- * /api/v1/instances/{id} (admin + region-scoped); this is read-only.
- */
 import { defineEventHandler } from 'h3'
 import { getValidated } from '../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
@@ -48,25 +25,22 @@ const Query = z.object({
   tool: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/).optional(),
 })
 
-// The admin variant carries the owning-teammate identity on top of the shared
-// per-instance projection.
 interface AdminInstanceRow extends InstanceMetricRow, Record<string, unknown> {
   teammate_id: string
   teammate_email: string
   teammate_display_name: string | null
   last_bearer_at: string | null
+  client_platform: string | null
 }
 
 export default defineEventHandler(async (event) => {
   const session = await requireRole(event, 'admin')
   const query = await getValidated(event, Query)
-  // Default to the caller's home region; an org-wide role may target any.
   const region = query.region ?? session.regionId
   await requireRegionScope(event, region)
 
   const window = instanceProjectionWindow(new Date(requestClock(event).now))
 
-  // The filters, ANDed onto the region predicate (never instead of it).
   const like = query.q ? `%${escapeLikeLiteral(query.q)}%` : null
   const filters = sql.join(
     [
@@ -79,8 +53,6 @@ export default defineEventHandler(async (event) => {
     sql` `,
   )
 
-  // Bounded + paginated (API-17 — the list was unbounded) with a real
-  // COUNT(*) in the same RLS tx like the other admin lists.
   const { rows, total, tools } = await withRequestRls(event, async (tx) => {
     const dataRows = await tx.execute<AdminInstanceRow>(sql`
       SELECT
@@ -90,13 +62,8 @@ export default defineEventHandler(async (event) => {
         ia.raw_project_code                                         AS raw_project_code,
         ia.ts_start::text                                           AS ts_start,
         ia.ts_actual_end::text                                      AS ts_actual_end,
-        -- THE OTHER HALF OF THE ATTRIBUTION-STALL EVIDENCE. Stamped by every
-        -- /bearer mint, which Claude Code issues at startup and every ~29
-        -- minutes for the life of the process — so a fresh value means "a
-        -- client is running", NOT "a client is emitting". An operator asking
-        -- why a stall paged needs to see that distinction, and until this
-        -- column was exposed no page carried it at all.
         ia.last_bearer_at::text                                     AS last_bearer_at,
+        ia.client_platform                                          AS client_platform,
         ia.teammate_id::text                                        AS teammate_id,
         t.email                                                     AS teammate_email,
         t.display_name                                              AS teammate_display_name,
@@ -136,6 +103,7 @@ export default defineEventHandler(async (event) => {
       teammate_id: r.teammate_id,
       teammate_email: r.teammate_email,
       teammate_display_name: r.teammate_display_name,
+      client_platform: r.client_platform,
     })),
     total,
     tools,

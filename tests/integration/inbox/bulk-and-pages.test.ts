@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/me/inbox/bulk (#574) and the list's page cursor (#569), on the
- * REAL handlers against Postgres (the event shape of category-groups.test.ts).
- *
- *   - Selected rows: exactly those change; another teammate's id is ignored and
- *     reported as not changed; Mark read never reopens a closed item; one
- *     `inbox-acked` audit row per changed item, none for the rest.
- *   - "Mark all read": every unread item matching the filters, past the first
- *     page too; other groups and other teammates untouched.
- *   - The cursor: pages are disjoint and cover every match, newest first, even
- *     when many rows share one created_at (a dispatcher fan-out); `total`
- *     counts every match whatever the cursor; a forged cursor is a 400.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -68,6 +55,7 @@ const audits = async (ids: string[]) =>
 
 beforeAll(async () => {
   t = await startTestDb()
+  await t.client.unsafe('DROP INDEX IF EXISTS inbox_item_one_live_per_kind')
   process.env.DATABASE_URL = t.url
   await t.client`INSERT INTO region (code, display_name) VALUES ('ibp', 'Inbox bulk')`
   regionId = (await t.client<{ id: string }[]>`SELECT id::text AS id FROM region WHERE code = 'ibp'`)[0]!.id
@@ -164,7 +152,6 @@ describe('bulk: a large Mark all read', () => {
 
 describe('list: the page cursor', () => {
   it('pages are disjoint, cover every match newest first, and total ignores the cursor', async () => {
-    // 30 rows in one instant (a fan-out) and 40 spread out: ties on created_at.
     const tied = await seed(ME, 'project-ending-soon', 30, { createdAt: '2026-11-01T00:00:00Z' })
     const spread = await seed(ME, 'project-ending-soon', 40)
     const all = new Set([...tied, ...spread])

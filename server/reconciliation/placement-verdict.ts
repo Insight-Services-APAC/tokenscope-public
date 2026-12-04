@@ -1,8 +1,3 @@
-/*
- * Placement-check verdicts and the rule preview diff (docs/design/placement-check/
- * 00-spec.md P5, P8). Pure: the caller supplies stored evidence, the current home
- * and the live config; nothing here reads the database or the directory.
- */
 import type { PlacementVerdict, WalkEnd } from '../../shared/placement/placement-check'
 import type { RegionAttributeKey, MatchMode } from '../../shared/placement/region-attributes'
 import {
@@ -21,19 +16,14 @@ export interface CurrentHome {
   onHolding: boolean
 }
 
-/** Evidence the decision can speak for; a failed lookup is undecided. */
 export function isUsableEvidence(walkEnd: WalkEnd): boolean {
   return walkEnd !== 'graph-error' && walkEnd !== 'not-in-directory'
 }
 
-/** A unit rule and the nearest usable owner are final whatever lies further up the
- *  chain; every other step could be overruled by an owner above an incomplete walk. */
 function stepIsChainFinal(step: PlacementDecision['step']): boolean {
   return step === 'unit-rule' || step === 'chain-unit'
 }
 
-/** Verdicts that propose moving the person; `manual` replaces them when an admin
- *  placed the person by hand. */
 const MOVE_VERDICTS: ReadonlySet<PlacementVerdict> = new Set(['move-region', 'move-unit', 'place'])
 
 export function classifyPlacement(input: {
@@ -58,7 +48,6 @@ function classifyDerivation({
   if (!isUsableEvidence(walkEnd)) return 'lookup-failed'
   const walkComplete = walkEnd === 'top-of-chart'
   if (!walkComplete && !stepIsChainFinal(d.step)) return 'walk-incomplete'
-  // An owner of several units hides nothing once a unit is decided; the row still names them.
   if (d.ambiguousOwners.length > 0 && !stepIsChainFinal(d.step)) return 'ambiguous-owner'
   if (!d.regionId) return 'no-signal'
   if (d.regionId !== current.regionId) return 'move-region'
@@ -69,8 +58,6 @@ function classifyDerivation({
   return current.onHolding ? 'needs-owner' : 'unit-unverified'
 }
 
-/** The region rule that matched the evidence but lost to the reporting line (a chain
- *  unit or chain region decided); null otherwise. */
 export function overruledRegionRule(
   evidence: PlacementEvidence,
   config: PlacementConfig,
@@ -81,11 +68,6 @@ export function overruledRegionRule(
   return match && !match.orgUnitId ? { attribute: match.attribute, value: match.value } : null
 }
 
-/**
- * The live rule set with `rule` upserted the way directory-region-rules.post.ts
- * upserts it: keyed on (attribute, normalised value), so a rule already holding
- * that key is replaced, whatever its mode.
- */
 export function withProposedRule(
   rules: RegionRuleSet,
   rule: { attribute: RegionAttributeKey; matchMode: MatchMode; value: string; target: RuleTarget },
@@ -113,8 +95,6 @@ export interface PreviewChange<T> {
   to: PlacementDecision
 }
 
-/** Rows whose derived (region, unit) differs between the two configs. Rows without
- *  usable evidence are skipped. */
 export function previewPlacementChanges<T extends { evidence: PlacementEvidence }>(
   rows: readonly T[],
   live: PlacementConfig,

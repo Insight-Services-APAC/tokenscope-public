@@ -1,34 +1,9 @@
 <script setup lang="ts">
-/*
- * HomeToolStatusStrip — "are my tools sending?" on Home (#580).
- *
- * It replaces three always-on Connect buttons with one line per client this
- * deployment enables: sending (and when the last usage was), idle (grey, no
- * warning), cannot send (amber, with Fix to My account's devices), or not
- * connected (with Connect, which opens the same guide dialog as before).
- *
- * ONE LINE PER CLIENT. Claude Desktop and the Claude Code CLI are one client
- * policy with two installs, and a device row cannot yet say which install it is
- * (#454), so Claude Code is one line; when it is not connected it offers both
- * guides.
- *
- * THE SERVER'S VERDICTS, NOT THE BROWSER'S. Each device's `state` comes from
- * /me/instances (#592); this component computes no window and reads no clock.
- * Only Cannot send warns: no usage cannot tell a broken device from an unused
- * one, so idle and not-in-use devices raise nothing, and a not-in-use device is
- * not mentioned here at all. A device is shown with when its last usage was
- * recorded, which is all the strip knows: it does not claim the device is
- * sending at this moment. "Last usage" is an instant, shown relative to now in
- * the browser.
- *
- * NEVER "NOT CONNECTED" WITHOUT AN ANSWER. The read is client-only (an instant
- * relative to now has no server rendering that hydrates cleanly), so until it
- * lands the strip says it is checking; if it fails, it says it could not check
- * and still offers Connect.
- */
 import { computed } from 'vue'
 import type { InstanceState } from '#shared/schemas/device-name'
 import { fmtTimeAgo } from '../../composables/useFormat'
+import { useLoadingFromStatus } from '../../composables/useBusyAfterMount'
+import { earlyFetchOption } from '../../utils/early-fetch'
 
 type GuideKind = 'claude-desktop' | 'claude-cli' | 'copilot-cli'
 
@@ -42,19 +17,18 @@ interface StripInstance {
 }
 
 const props = defineProps<{
-  /** Which clients this deployment enables (useConnectConfig().isEnabled). */
   clients: { tool: 'claude-code' | 'copilot-cli'; enabled: boolean }[]
 }>()
 
 const emit = defineEmits<{ connect: [kind: GuideKind] }>()
 
-// The route's own ceiling (500), newest first: a person with more live devices
-// than that is not a case this strip has to meet.
-const { data, pending, error, refresh } = useLazyFetch<{ instances: StripInstance[] }>('/api/v1/me/instances', {
+const { data, status: instancesStatus, error, refresh } = useLazyFetch<{ instances: StripInstance[] }>('/api/v1/me/instances', {
   key: 'home-tool-status',
-  query: { limit: 500 },
+  query: { limit: 500, spend: 'none' },
   server: false,
+  $fetch: earlyFetchOption,
 })
+const pending = useLoadingFromStatus(instancesStatus)
 
 const NAMES: Record<string, string> = { 'claude-code': 'Claude Code', 'copilot-cli': 'Copilot CLI' }
 const GUIDES: Record<string, { kind: GuideKind; label: string }[]> = {
@@ -68,14 +42,13 @@ const GUIDES: Record<string, { kind: GuideKind; label: string }[]> = {
 type LineState =
   | { state: 'unknown' }
   | { state: 'none' }
-  /** Every live device of this tool is not in use: the fold on My account has them. */
   | { state: 'unused' }
   | { state: 'sending'; device: string; lastUsage: string; cannotOthers: number }
   | { state: 'idle'; device: string; lastUsage: string | null; cannotOthers: number }
   | { state: 'cannot-send'; count: number }
 
 const latest = (list: StripInstance[]) =>
-  [...list].sort((a, b) => (b.last_emission ?? '').localeCompare(a.last_emission ?? ''))[0]
+  [...list].sort((a, b) => (b.last_emission ?? '').localeCompare(a.last_emission ?? '', 'en'))[0]
 
 const lines = computed(() =>
   props.clients
@@ -88,8 +61,6 @@ const lines = computed(() =>
         const sending = live.filter((i) => i.state === 'sending')
         const idle = live.filter((i) => i.state === 'idle')
         const cannot = live.filter((i) => i.state === 'cannot-send')
-        // The line's label already names the tool, so an unnamed device
-        // reads "device 77d7c923", not the tool a second time (#591).
         const device = (i: StripInstance) => i.display_name?.trim() || `device ${i.instance_id.slice(0, 8)}`
         if (!live.length) st = { state: 'none' }
         else if (sending.length) {
@@ -174,5 +145,10 @@ const lines = computed(() =>
         </template>
       </li>
     </ul>
+    <NuxtLink
+      to="/account#connect-a-tool"
+      class="mt-1 inline-block text-[12px] font-semibold text-brand-harmony hover:underline"
+      data-testid="home-tool-connect-another"
+    >Connect another device →</NuxtLink>
   </div>
 </template>

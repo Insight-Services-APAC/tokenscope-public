@@ -1,56 +1,12 @@
 #!/usr/bin/env node
-/*
- * gh-enterprise-install-app.mjs — bulk-install an enterprise-owned GitHub App across the
- * organizations of a GitHub Enterprise, WITHOUT per-org ownership or the SAML re-auth wall.
- *
- * WHY: the normal app-install page is gated on being an OWNER of each target org, and a
- * SAML-ENFORCED org blocks "join as owner" until you've joined as a SAML-authenticated member
- * (GitHub docs: an enterprise owner "cannot use the enterprise settings to join the
- * organization" when SAML is enforced). The ONLY documented way around this at scale is the
- * enterprise-level installation-automation API (GHEC, GA 2025-07-01):
- *
- *   POST /enterprises/{enterprise}/apps/organizations/{org}/installations   { client_id, repository_selection }
- *   GET  /enterprises/{enterprise}/apps/installable_organizations
- *   GET  /enterprises/{enterprise}/apps/organizations/{org}/installations
- *
- * These are authenticated as a GitHub App — no human browser session — so there is no
- * org-ownership check and no SAML re-auth. See docs/build/copilot-enterprise-app-install.md.
- *
- * TWO apps are involved (do not conflate):
- *   - the INSTALLER app: a small enterprise-owned App holding "Enterprise organization
- *     installations: write", installed ON THE ENTERPRISE. This script authenticates as it.
- *   - the TARGET app: the app you actually want on every org (the reconciliation app,
- *     client_id Iv23lierxwQlXzgBy2dz by default). It needs no repo access.
- *
- * SECURITY: never prints the PEM, the App JWT, or any installation token. Reads the PEM by
- * path only. Installs the TARGET with repository_selection='none' (no repo access requested).
- *
- * Usage:
- *   INSTALLER_APP_ID=<id> INSTALLER_PEM=<path> \
- *     node scripts/gh-enterprise-install-app.mjs <command> [orgs...] [--options]
- *
- * Commands:
- *   list-orgs                 List the enterprise's installable organizations.
- *   check                     Show whether the TARGET app is installed per org.
- *   install <org> [org...]    Install the TARGET on the named org(s) (pilot — do the SAML-enforced one first).
- *   install-all               Install the TARGET on ALL installable orgs.
- *
- * Options (or env):
- *   --enterprise <slug>       ENTERPRISE           (required; e.g. acme-partner-demo)
- *   --installer-app-id <id>   INSTALLER_APP_ID     (required)
- *   --installer-pem <path>    INSTALLER_PEM        (required)
- *   --target-client-id <id>   TARGET_CLIENT_ID     (default: the reconciliation app)
- *   --dry-run                 Print intended installs, change nothing.
- */
  
 import { createSign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 const API = 'https://api.github.com'
-const API_VERSION = '2026-03-10' // enterprise org-installation endpoints (verified against the docs)
-const DEFAULT_TARGET_CLIENT_ID = 'Iv23lierxwQlXzgBy2dz' // TokenScope Copilot Reconciliation (app id 4178824)
+const API_VERSION = '2026-03-10'
+const DEFAULT_TARGET_CLIENT_ID = 'Iv23lierxwQlXzgBy2dz'
 
-// ── tiny arg parser ───────────────────────────────────────────────────────────
 const argv = process.argv.slice(2)
 const command = argv[0]
 const positionals = []
@@ -81,8 +37,7 @@ if (!enterprise) die('--enterprise (or ENTERPRISE) is required')
 if (!installerAppId || !/^\d+$/.test(installerAppId)) die('--installer-app-id (or INSTALLER_APP_ID) must be the numeric installer App id')
 if (!installerPem) die('--installer-pem (or INSTALLER_PEM) path is required')
 
-// ── App JWT (RS256, iss=installer app id) — mirrors server/reconciliation/adapters/github-app-auth.ts ──
-const PRIVATE_KEY = readFileSync(installerPem, 'utf8') // never logged
+const PRIVATE_KEY = readFileSync(installerPem, 'utf8')
 const b64url = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 function appJwt() {
   const now = Math.floor(Date.now() / 1000)
@@ -115,7 +70,6 @@ async function gh(method, path, token, body) {
   return { status: res.status, ok: res.ok, json }
 }
 
-// ── installer app → ENTERPRISE installation token (the installer app is installed on the enterprise) ──
 async function enterpriseInstallToken() {
   const jwt = appJwt()
   const inst = await gh('GET', `/enterprises/${encodeURIComponent(enterprise)}/installation`, jwt)
@@ -123,7 +77,7 @@ async function enterpriseInstallToken() {
   if (!inst.ok) die(`GET /enterprises/${enterprise}/installation → ${inst.status} ${JSON.stringify(inst.json)?.slice(0, 200)}`)
   const tok = await gh('POST', `/app/installations/${inst.json.id}/access_tokens`, jwt)
   if (!tok.ok) die(`token exchange → ${tok.status} ${JSON.stringify(tok.json)?.slice(0, 200)}`)
-  return tok.json.token // never logged
+  return tok.json.token
 }
 
 async function listInstallableOrgs(token) {
@@ -156,7 +110,6 @@ async function installTargetOn(org, token) {
   return { status: 'FAILED', detail: `HTTP ${r.status} ${JSON.stringify(r.json)?.slice(0, 200)}` }
 }
 
-// ── main ──────────────────────────────────────────────────────────────────────
 const token = await enterpriseInstallToken()
 console.log(`enterprise: ${enterprise} · target client_id: ${targetClientId}${dryRun ? ' · DRY-RUN' : ''}`)
 

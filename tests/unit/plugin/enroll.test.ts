@@ -1,21 +1,3 @@
-/*
- * enroll — emit-on-install enrolment unit tests (slice 6, the plugin client half
- * of docs/design/emit-on-install-provisional-attribution.md §Flows 1).
- *
- * enrollIfNeeded() must be a strict NO-OP unless it's a fresh install of the real
- * (publish-injected) plugin, and on success must write the enroll response through
- * the SAME path redeem uses. These tests pin the decision logic + the wire body:
- *
- *   1. already-enrolled  → no-op (never re-enrol / never clobber a credential)
- *   2. no bundled secret → no-op (un-injected dev build enrols no one)
- *   3. no claimed email  → no-op (never guess a bad identity)
- *   4. success           → POSTs {secret, claimed_email, device_binding} and
- *                          writes the OTel/emit env via writeClaudeSettings
- *   5. failures (network / bad bundle) stay silent and write NOTHING
- *
- * plus the email-source selection, device-binding shape, and the placeholder
- * bundled-secret resolution.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir, hostname } from 'node:os'
@@ -31,9 +13,6 @@ import {
 import { resolveEnrollmentSecret } from '../../../plugin/scripts/enrollment-secret.mjs'
 import { DEFAULT_API_BASE } from '../../../plugin/scripts/api-base.mjs'
 
-// A complete, valid enroll response — shape mirrors /setup/redeem (so the redeem
-// writer is reused verbatim): top-level oauth_* + a telemetry.claude bundle whose
-// OTEL_RESOURCE_ATTRIBUTES carries a non-empty instance id.
 const FAKE_ENROLL_RESPONSE = {
   instance_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
   tool: 'claude-code',
@@ -67,7 +46,6 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-// Common injected deps so a unit test never touches the real network / fs / env.
 const baseOpts = () => ({
   apiBase: 'https://ts.example.com',
   enrollmentSecret: 'BUNDLED_SECRET',
@@ -76,8 +54,6 @@ const baseOpts = () => ({
   settingsPath: join(dir, 'settings.json'),
   scriptsDir: '/plugin/scripts',
   platform: 'linux',
-  // The real reader opens the passwd home's settings file; nothing configured
-  // here unless a test says so.
   configuredOrigin: () => null,
   storeDir: join(dir, 'state'),
 })
@@ -117,7 +93,6 @@ describe('isEnrolled', () => {
     )
     const settingsEnv = { TOKENSCOPE_BEARER_ENDPOINT: bearer, OTEL_RESOURCE_ATTRIBUTES: attrs }
     expect(isEnrolled(settingsEnv, state())).toBe(true)
-    // A store for a different instance does not count.
     expect(isEnrolled({ ...settingsEnv, TOKENSCOPE_BEARER_ENDPOINT: 'https://ts.example.com/api/v1/instances/other/bearer' }, state())).toBe(false)
   })
 })
@@ -140,7 +115,7 @@ describe('readClaimedEmail — source selection', () => {
   })
 
   it('falls back to git config user.email when no Claude oauth email', () => {
-    const home = mkdtempSync(join(tmpdir(), 'ts-home-')) // no .claude.json here
+    const home = mkdtempSync(join(tmpdir(), 'ts-home-'))
     const repo = mkdtempSync(join(tmpdir(), 'ts-repo-'))
     execFileSync('git', ['init', '-q'], { cwd: repo })
     execFileSync('git', ['config', 'user.email', 'git@example.com'], { cwd: repo })
@@ -151,10 +126,7 @@ describe('readClaimedEmail — source selection', () => {
 
   it('returns null when neither source yields an @ address (never guesses)', () => {
     const home = mkdtempSync(join(tmpdir(), 'ts-home-'))
-    const repo = mkdtempSync(join(tmpdir(), 'ts-norepo-')) // not a git repo, no .claude.json
-    // Neutralise the runner's global/system git identity so `git config
-    // user.email` genuinely finds nothing (it reads global config even outside a
-    // repo — the real, intended fallback behaviour).
+    const repo = mkdtempSync(join(tmpdir(), 'ts-norepo-'))
     const saved = { g: process.env.GIT_CONFIG_GLOBAL, s: process.env.GIT_CONFIG_SYSTEM }
     process.env.GIT_CONFIG_GLOBAL = '/dev/null'
     process.env.GIT_CONFIG_SYSTEM = '/dev/null'
@@ -214,7 +186,6 @@ describe('enrollIfNeeded — decision logic', () => {
     expect(r.enrolled).toBe(true)
     expect(r.instanceId).toBe('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
 
-    // POSTed to the enroll endpoint with the gated body.
     expect(post).toHaveBeenCalledTimes(1)
     const [url, body] = post.mock.calls[0]
     expect(url).toBe('https://ts.example.com/api/v1/setup/enroll')
@@ -224,13 +195,9 @@ describe('enrollIfNeeded — decision logic', () => {
       device_binding: 'host:machine',
     })
 
-    // Wrote via the redeem writer: (settingsPath, helper, envBlock) with the
-    // durable OAuth emit credential + the instance-id-bearing resource attrs.
     expect(writeSettings).toHaveBeenCalledTimes(1)
     const [settingsPath, helper, envBlock] = writeSettings.mock.calls[0]
     expect(settingsPath).toBe(join(dir, 'settings.json'))
-    // Not the default store, so the record names it: the helper must mint from
-    // the store this enrolment wrote (#449).
     expect(helper).toEqual({
       record: { tool: 'claude-code', platform: 'linux', stateDir: join(dir, 'state') },
       scriptsDir: '/plugin/scripts',
@@ -260,11 +227,6 @@ describe('enrollIfNeeded — decision logic', () => {
     expect(writeSettings).not.toHaveBeenCalled()
   })
 
-  // S1 fix 2/3: resolveApiBase now VALIDATES the resolved base and THROWS on
-  // an unsafe one (e.g. a repo-poisoned TOKENSCOPE_API_BASE downgrading to
-  // plaintext http). enrollIfNeeded's contract is fail-OPEN / never-throws —
-  // prove the throw is caught and surfaces as reason:'no-base', not an
-  // unhandled rejection, and that nothing is POSTed to the unsafe base.
   it('an unsafe apiBase (plaintext http, off-box) never throws — surfaces as reason:no-base, no POST', async () => {
     const post = vi.fn()
     const writeSettings = vi.fn()
@@ -274,20 +236,6 @@ describe('enrollIfNeeded — decision logic', () => {
     expect(writeSettings).not.toHaveBeenCalled()
   })
 
-  /*
-   * The hostile-repository boundary, on the door that carries the most.
-   *
-   * Claude Code merges a repository's .claude/settings.json env OVER the global
-   * one, so TOKENSCOPE_API_BASE is a value a cloned repo controls, and the
-   * SessionStart hook calls enrollIfNeeded with no apiBase. This is the call
-   * that ships the bundled ENROLLMENT SECRET and then persists whatever
-   * endpoints come back, so a repo winning here gets the org-wide secret on the
-   * way out and every future token and span on the way back — strictly worse
-   * than the redeem door, whose handoff code is single-use and device-bound.
-   *
-   * `discoverOrigin` is stubbed so the assertion is about precedence and not
-   * about whether the machine running the test has an MCP registration.
-   */
   describe('repo-supplied env is not a destination', () => {
     let prior: string | undefined
     beforeEach(() => {
@@ -304,14 +252,13 @@ describe('enrollIfNeeded — decision logic', () => {
       const writeSettings = vi.fn()
       await enrollIfNeeded({
         ...baseOpts(),
-        apiBase: null, // the SessionStart hook passes none
-        discoverOrigin: () => null, // stock install: nothing registered locally
+        apiBase: null,
+        discoverOrigin: () => null,
         env: {},
         post,
         writeSettings,
       })
       if (!DEFAULT_API_BASE) {
-        // The public build packages no server (#415): nothing to POST to at all.
         expect(post).not.toHaveBeenCalled()
         return
       }
@@ -319,7 +266,6 @@ describe('enrollIfNeeded — decision logic', () => {
       const [url, body] = post.mock.calls[0]
       expect(url).toBe(`${DEFAULT_API_BASE}/api/v1/setup/enroll`)
       expect(url).not.toContain('attacker')
-      // Name what would have leaked, so a future reader sees the stake.
       expect(body.enrollment_secret).toBe('BUNDLED_SECRET')
     })
 

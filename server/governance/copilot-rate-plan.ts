@@ -1,30 +1,3 @@
-/*
- * copilot-rate-plan — effective-dated Copilot seat price / included allowance
- * (ADR-0011 D9, design §5.3). FORECAST/SHOWBACK input ONLY:
- *
- *   - `resolveCopilotRatePlan` is the ONE place that answers "what were the
- *     seat price and included allowance for THIS enterprise, for THIS period"
- *     — every forecast/showback consumer (the copilot-bill flat-seat showback
- *     writer today; any future forecast surface) calls this instead of
- *     reading `provider_enterprise.flat_seat_price_usd` /
- *     `included_allowance_usd` directly, so a later plan change can never
- *     silently re-cost an already-written historical month.
- *   - It NEVER feeds `copilot_pool_bill.license_net_usd` / `overage_net_usd`
- *     — those are read straight off the enterprise billing usage report
- *     (server/workers/copilot-pool-bill.ts) and stay bill-anchored regardless
- *     of what any rate plan says.
- *
- * BACKWARD COMPATIBILITY (deprecating the scalar fields safely): the scalar
- * `provider_enterprise.flat_seat_price_usd` / `included_allowance_usd`
- * columns remain fully readable/writable via the existing enterprise
- * GET/POST/PATCH routes — no existing API client breaks. `resolveCopilotRatePlan`
- * prefers a `copilot_rate_plan` row covering the queried period; when NONE
- * exists (a brand-new enterprise before any dated plan is created, or a
- * genuine gap) it falls back to the CURRENT scalar values, reproducing
- * today's exact (period-blind) behaviour. Migration 0106 backfills an
- * open-ended plan for every pre-existing enterprise, so the fallback is a
- * defensive safety net, not the common path, from day one.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -38,30 +11,16 @@ type Tx = PostgresJsDatabase<Record<string, unknown>>
 export interface ResolvedCopilotRatePlan {
   flatSeatPriceUsd: number | null
   includedAllowanceUsd: number | null
-  /** 'rate-plan' = an effective-dated row covered the period; 'scalar-fallback'
-   *  = no row covered it, so the CURRENT provider_enterprise scalar columns
-   *  were used (the pre-Workstream-C, period-blind behaviour). */
   source: 'rate-plan' | 'scalar-fallback'
-  /** The resolved copilot_rate_plan row id, or null on a scalar-fallback. */
   ratePlanId: string | null
 }
 
-/** Accept 'YYYY-MM' or 'YYYY-MM-01' and return a UTC midnight-of-1st timestamp
- *  string — the point-in-time key a rate plan's `effective` range is tested
- *  against (mirrors resolveRateCard's `effective @> eventTs` pattern). */
 function periodMonthTimestamp(periodMonth: string): string {
   const m = /^(\d{4})-(\d{2})(?:-01)?$/.exec(periodMonth)
   if (!m) throw new Error(`copilot-rate-plan: periodMonth must be YYYY-MM or YYYY-MM-01, got '${periodMonth}'`)
   return `${m[1]}-${m[2]}-01T00:00:00.000Z`
 }
 
-/**
- * Resolve the Copilot rate plan in force for `periodMonth` (the period BEING
- * COMPUTED — a showback write for June always resolves June's plan, no matter
- * when it runs or what plan is live "now"). Never throws on absence — the
- * scalar-fallback path always returns SOMETHING (possibly null/null, matching
- * today's behaviour for an enterprise with no Copilot billing configured).
- */
 export async function resolveCopilotRatePlan(
   db: SqlRunner,
   args: { providerEnterpriseId: string; periodMonth: string },
@@ -120,12 +79,7 @@ export interface CopilotRatePlanRow {
   retiredAt: string | null
 }
 
-/** A plan as the history lists it, with where it stands for the listed month. */
 export interface ListedCopilotRatePlan extends CopilotRatePlanRow {
-  /**
-   * `in-effect` is the plan resolveCopilotRatePlan picks for that month, by
-   * the same test (`effective @>` the 1st, not retired).
-   */
   status: CopilotRatePlanStatus
 }
 
@@ -159,16 +113,6 @@ function toRow(r: RawPlanRow): CopilotRatePlanRow {
   }
 }
 
-/** Full effective-dated history for one enterprise, newest-starting first. Includes
- *  retired rows (labelled via `retiredAt`) so the admin history view is a complete audit
- *  trail, not just the live set.
- *
- *  `asOfMonth` ('YYYY-MM', the caller's server clock) sets each row's `status`
- *  by the test resolveCopilotRatePlan bills with: a plan is in effect for a
- *  month when it is not retired and its range holds the 1st. Not retired is
- *  not the same thing: a plan that ended, or starts later, is also not retired.
- *  Ranges cannot overlap (createCopilotRatePlan refuses it), so at most one
- *  row is in effect. */
 export async function listCopilotRatePlans(
   db: SqlRunner,
   providerEnterpriseId: string,
@@ -183,11 +127,6 @@ export async function listCopilotRatePlans(
            CASE
              WHEN retired_at IS NOT NULL THEN 'retired'
              WHEN effective @> ${ts}::timestamptz THEN 'in-effect'
-             -- Billing tests the 1st of a month, so a range holding no 1st is never billed
-             -- (two plans starting in one month truncate the earlier to such a range).
-             -- A range is convex, so it holds a 1st if and only if it holds the first 1st at or
-             -- after its start, or (its start excluded and itself a 1st) the 1st after that.
-             -- Tested with @>, so any bound type ([), [], (), (]) is judged as billing judges it.
              WHEN lower(effective) IS NOT NULL AND upper(effective) IS NOT NULL
               AND NOT (
                     effective @> first_first.ts
@@ -198,8 +137,6 @@ export async function listCopilotRatePlans(
              ELSE 'ended'
            END AS status
     FROM copilot_rate_plan
-    -- The first 1st (UTC midnight) at or after the range's start: the start itself
-    -- when it is a 1st, else the next month's. NULL for an unbounded start.
     CROSS JOIN LATERAL (
       SELECT CASE
                WHEN date_trunc('month', lower(effective) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' = lower(effective)
@@ -225,9 +162,7 @@ export class CopilotRatePlanError extends Error {
 
 export interface CreateCopilotRatePlanArgs {
   providerEnterpriseId: string
-  /** ISO date/timestamp — the plan takes effect from this instant, inclusive. */
   validFrom: string
-  /** ISO date/timestamp, exclusive — null = open-ended (in force until superseded). */
   validTo?: string | null
   flatSeatPriceUsd?: number | null
   includedAllowanceUsd?: number | null
@@ -239,21 +174,9 @@ export interface CreateCopilotRatePlanArgs {
 
 export interface CreateCopilotRatePlanResult {
   plan: CopilotRatePlanRow
-  /** id of a previously open-ended plan this create auto-truncated to end
-   *  exactly at `validFrom`, or null when there was nothing to truncate. */
   truncatedPreviousPlanId: string | null
 }
 
-/**
- * Create a new effective-dated rate plan, auditable. If an existing LIVE
- * (non-retired) plan for this enterprise is open-ended (`valid_to IS NULL`)
- * and starts strictly before `validFrom`, it is auto-truncated to end at
- * `validFrom` — the ordinary "the next plan supersedes the current one"
- * workflow, done in the SAME audited write so history stays contiguous
- * without a separate manual step. Any OTHER overlap (e.g. inserting a plan
- * into the middle of history) is rejected by the EXCLUDE constraint and
- * surfaced as a clean 409 — never silently adjusted.
- */
 export async function createCopilotRatePlan(
   tx: Tx,
   args: CreateCopilotRatePlanArgs,
@@ -330,15 +253,6 @@ export async function createCopilotRatePlan(
   return { plan: toRow(created), truncatedPreviousPlanId }
 }
 
-/** Convenience helper: also exported so a `provider_enterprise` create route
- *  can seed the enterprise's FIRST rate plan in the same audited write (an
- *  open-ended plan from the values supplied at creation time), keeping every
- *  enterprise covered from day one exactly like migration 0106's backfill.
- *  Never called on an UPDATE path — see copilot-rate-plan.ts header re:
- *  deliberately NOT keeping the scalar columns and the rate-plan table in
- *  sync on every PATCH (that would need a silent, unaudited write on every
- *  legacy-field edit; instead the legacy PATCH stays scalar-only and the
- *  rate-plan table is managed explicitly going forward). */
 export async function seedInitialCopilotRatePlan(
   tx: Tx,
   args: {

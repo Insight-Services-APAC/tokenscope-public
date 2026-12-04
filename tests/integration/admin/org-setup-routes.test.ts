@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * The Org setup routes (docs/design/org-setup/00-spec.md): tree, preview, units and
- * decisions against real Postgres, over evidence seeded straight into
- * placement_evidence, with the directory stubbed for the owner picks.
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -22,19 +17,10 @@ import { directoryAttributesOf } from '../../../server/reconciliation/region-der
 
 const dir = vi.hoisted(() => ({
   users: new Map<string, { oid: string; email: string; displayName: string }>(),
-  /** Every strict lookup the route made, with the deadline it was handed. */
   calls: [] as { oid: string; deadline: number | undefined }[],
-  /** Runs inside each strict lookup, before it answers (the budget test moves the clock here). */
   onLookup: null as ((oid: string) => void) | null,
 }))
 
-/*
- * The STRICT lookup is what units.post uses, so that a thrown Graph failure is the
- * item's `directory-error`. Only it is stubbed: the lenient getDirectoryUserByOid
- * stays real and resolves against the built-in mock directory, where none of
- * these people exist — a route that slipped back to it would report every owner
- * as `directory-user`.
- */
 vi.mock('../../../server/azure/directory', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../../server/azure/directory')>()
   return {
@@ -58,6 +44,11 @@ const { default: getTree } = await import('../../../server/api/v1/admin/org-setu
 const { default: postPreview } = await import('../../../server/api/v1/admin/org-setup/preview.post')
 const { default: postUnits, UNITS_REQUEST_BUDGET_MS } = await import('../../../server/api/v1/admin/org-setup/units.post')
 const { default: getDecisions } = await import('../../../server/api/v1/admin/org-setup/decisions.get')
+const { default: putSettings } = await import('../../../server/api/v1/admin/org-setup/settings.put')
+const { default: postDismissal } = await import('../../../server/api/v1/admin/org-setup/dismissals.post')
+const { settleOpenDecisionRefresh } = await import('../../../server/reconciliation/open-decisions-refresh')
+const { default: getAlertCounts } = await import('../../../server/api/v1/me/alert-counts.get')
+const { refreshOpenDecisionCount } = await import('../../../server/reconciliation/org-setup-read')
 
 let t: TestDb
 let r1 = ''
@@ -103,7 +94,6 @@ async function unit(regionId: string, path: string, code: string, name: string):
   return o!.id
 }
 
-/** A teammate with evidence: `chain` is the managers above them, nearest first. */
 async function person(key: string, chain: string[], home: { regionId: string; orgUnitId: string }, opts: { walkEnd?: 'graph-error' } = {}) {
   const [tm] = await t.db.insert(schema.teammate)
     .values({ entraOid: `oid-${key}`, email: `${key}@os.test`, displayName: key.toUpperCase(), ...home })
@@ -122,16 +112,6 @@ async function person(key: string, chain: string[], home: { regionId: string; or
 const utcDay = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
 const setTop = (oid: string | null) => t.client`UPDATE org_setup_setting SET top_oid = ${oid}, top_name = ${oid ? 'CEO' : null}`
 
-/*
- * ceo
- * ├─ apac (Grace Liu, leads Region Two; not a user)
- * │   ├─ mgra → a1, a2, a3       on Region One's Unplaced: move to Region Two, a new team
- * │   └─ ownerx (owns Unit One) → x1
- * ├─ emea (leads Region Two)  → e1 on Region Two's Unplaced
- * └─ misc → n1                   no region (no-signal)
- * o1 → other (outside the top); f1 failed lookup
- * never1 (Region One's Unplaced) and never2 (Unit Two): in the population, never read
- */
 beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
@@ -161,7 +141,6 @@ beforeAll(async () => {
   await person('n1', ['misc', 'ceo'], R1H)
   await person('o1', ['other'], R1H)
   await person('f1', [], R1H, { walkEnd: 'graph-error' })
-  // Population members with no evidence row at all: coverage must still count them.
   await t.db.insert(schema.teammate).values([
     { entraOid: 'oid-never1', email: 'never1@os.test', displayName: 'NEVER1', ...R1H },
     { entraOid: 'oid-never2', email: 'never2@os.test', displayName: 'NEVER2', regionId: r2, orgUnitId: u2 },
@@ -205,10 +184,6 @@ describe('GET tree', () => {
     expect(res.nodes).toEqual([])
     const leaderIds = await t.client<{ id: string; oid: string }[]>`SELECT id::text AS id, leader_oid AS oid FROM region_leader WHERE revoked_at IS NULL ORDER BY leader_oid`
     expect(leaderIds.map((l) => l.oid)).toEqual(['oid-apac', 'oid-emea'])
-    // Current homes over the WHOLE population, chains ignored: o1 (outside the top)
-    // and f1 (failed lookup) count where they sit, and so do never1 and never2, who
-    // have no evidence row — one on a holding node, one in a unit. The two inactive
-    // admins are outside the population and count nowhere.
     expect(res.regions).toEqual([
       { id: r1, name: 'Region One', users: 10, inUnit: 2, leaders: [] },
       {
@@ -237,7 +212,6 @@ describe('GET tree', () => {
     expect(by.get('oid-ownerx')!.owns).toEqual([{ orgUnitId: u1, name: 'Unit One', regionId: r1 }])
     expect(res.outsideTop).toBe(1)
     expect(by.has('oid-o1')).toBe(false)
-    // Nobody in TokenScope holds the top person's oid.
     expect(res.topHome).toEqual({ kind: 'not-a-user' })
   })
 
@@ -270,7 +244,6 @@ describe('GET tree', () => {
       const res = (await getTree(ev({ method: 'GET', session: platform() }))) as OrgTreeResponse
       expect(res.topHome).toMatchObject({ kind: 'placed', teammateId: ceo!.id, regionId: r2 })
 
-      // The same email on a row bound to another real identity is someone else.
       await t.client`UPDATE teammate SET entra_oid = 'oid-someone-else' WHERE id = ${ceo!.id}::uuid`
       const other = (await getTree(ev({ method: 'GET', session: platform() }))) as OrgTreeResponse
       expect(other.topHome).toEqual({ kind: 'not-a-user' })
@@ -339,7 +312,6 @@ describe('GET decisions', () => {
     const card = (kind: string) => res.decisions.find((d) => d.kind === kind)!
     expect(card('moves-waiting').title).toBe('4 people are waiting to move.')
     expect(card('new-team').title).toBe('MGRA has 3 people under them and no Business Unit above them.')
-    // No owned unit above mgra: a unit made from the card sits in Region One's default unit.
     expect(card('new-team').data).toMatchObject({ regionId: r1, parentUnitId: def!.id, parentUnitName: 'Region One (default)' })
     expect(card('owner-left').title).toBe('OWNERX owns Unit One but was not found in the directory.')
     expect(card('owner-left').data).toMatchObject({ ownerTeammateId: ids.ownerx, orgUnitId: u1 })
@@ -373,6 +345,59 @@ describe('GET decisions', () => {
     expect(kinds).not.toContain('owner-left')
     expect(kinds).not.toContain('leader-left')
     await t.client`DELETE FROM placement_check_cycle WHERE id = ${c!.id}::uuid`
+  })
+})
+
+describe('the open decision count behind the Placement badge', () => {
+  it('is stored from the same decisions the page lists, and served to a platform admin only', async () => {
+    const res = (await getDecisions(ev({ method: 'GET', session: platform() }))) as OrgSetupDecisionsResponse
+    const n = await refreshOpenDecisionCount(t.db, { today: utcDay(0) })
+    expect(n).toBe(res.decisions.length)
+    expect(n).toBeGreaterThan(0)
+    const mine = (await getAlertCounts(ev({ method: 'GET', session: platform() }))) as { entries: Record<string, number> }
+    expect(mine.entries['placement-decisions']).toBe(n)
+    const theirs = (await getAlertCounts(ev({ method: 'GET', session: regionAdmin() }))) as { entries: Record<string, number> }
+    expect(theirs.entries['placement-decisions']).toBeUndefined()
+  })
+
+  it('a write route refreshes the stored count after it commits, so the badge does not wait for the worker', async () => {
+    await t.client`UPDATE org_setup_setting SET open_decisions = 999, open_decisions_at = now() - interval '1 day'`
+    await putSettings(ev({ method: 'PUT', session: platform(), body: { readCadence: 'month' } }))
+    await settleOpenDecisionRefresh()
+    const res = (await getDecisions(ev({ method: 'GET', session: platform() }))) as OrgSetupDecisionsResponse
+    const [row] = await t.client<{ open_decisions: number; fresh: boolean }[]>`
+      SELECT open_decisions, (open_decisions_at > now() - interval '1 minute') AS fresh FROM org_setup_setting`
+    expect(row).toEqual({ open_decisions: res.decisions.length, fresh: true })
+  })
+
+  it('a count that was never taken shows no badge, and the first read asks for one in the background', async () => {
+    await t.client`UPDATE org_setup_setting SET open_decisions = NULL, open_decisions_at = NULL`
+    const first = (await getAlertCounts(ev({ method: 'GET', session: platform() }))) as { entries: Record<string, number> }
+    expect(first.entries['placement-decisions']).toBeUndefined()
+    await settleOpenDecisionRefresh()
+    const [row] = await t.client<{ open_decisions: number | null }[]>`SELECT open_decisions FROM org_setup_setting`
+    expect(row!.open_decisions).not.toBeNull()
+  })
+
+  it('after a dismissal through the route, the stored count has dropped by that card', async () => {
+    await t.client`DELETE FROM org_setup_dismissal`
+    const before = (await getDecisions(ev({ method: 'GET', session: platform() }))) as OrgSetupDecisionsResponse
+    const target = before.decisions.find((d) => (['new-team', 'new-head', 'unit-under-other-region'] as string[]).includes(d.kind))
+    expect(target).toBeDefined()
+    await postDismissal(ev({ method: 'POST', session: platform(), body: { kind: target!.kind, subjectKey: target!.subjectKey } }))
+    await settleOpenDecisionRefresh()
+    const after = (await getDecisions(ev({ method: 'GET', session: platform() }))) as OrgSetupDecisionsResponse
+    expect(after.decisions.length).toBe(before.decisions.length - 1)
+    const [row] = await t.client<{ open_decisions: number }[]>`SELECT open_decisions FROM org_setup_setting`
+    expect(row!.open_decisions).toBe(after.decisions.length)
+  })
+
+  it('is cleared when the top of the organisation is unset, and the badge goes with it', async () => {
+    await setTop(null)
+    expect(await refreshOpenDecisionCount(t.db, { today: utcDay(0) })).toBeNull()
+    const mine = (await getAlertCounts(ev({ method: 'GET', session: platform() }))) as { entries: Record<string, number> }
+    expect(mine.entries['placement-decisions']).toBeUndefined()
+    await setTop('oid-ceo')
   })
 })
 
@@ -417,7 +442,6 @@ describe('POST units', () => {
     const [refusedUnits] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM org_unit WHERE display_name IN ('Second Unit', 'Ghost', 'Wrong Parent')`
     expect(refusedUnits!.n).toBe(0)
 
-    // One transaction: every row shares its timestamp, so compare as a set.
     const audit = await t.client<{ event_type: string; subject_id: string; actor: string }[]>`
       SELECT event_type, subject_id::text AS subject_id, actor_teammate_id::text AS actor FROM audit_event
       WHERE event_type IN ('org-unit-created', 'cou-owner-assigned')`
@@ -430,8 +454,6 @@ describe('POST units', () => {
   })
 
   it('a directory error and a database error each refuse their own item; the others in the request are created and kept', async () => {
-    // A NUL byte is rejected by Postgres at the INSERT, after every HTTP-shaped
-    // refusal has passed: a raw database error, not a createError.
     const res = (await postUnits(ev({
       method: 'POST', session: platform(),
       body: {
@@ -447,7 +469,6 @@ describe('POST units', () => {
       ['oid-x1', 'created'], ['oid-boom', 'refused'], ['oid-n1', 'refused'], ['oid-e1', 'created'],
     ])
     const [, boom, bad] = res.results
-    // A throttle or outage is the item's error, with Graph's own message, never "no such user".
     expect(boom).toMatchObject({ reason: 'directory-error', detail: 'Graph request failed (503) for /users/oid-boom.' })
     expect(bad).toMatchObject({ reason: 'error' })
     expect(bad!.status === 'refused' && bad!.detail.length).toBeGreaterThan(0)
@@ -462,10 +483,6 @@ describe('POST units', () => {
   })
 
   it('the request has one budget: an item not started before it runs out is refused not-started; the ones before it are kept', async () => {
-    // Only Date is faked (the database driver keeps its real timers). The first
-    // lookup eats the whole budget; every later item must not be started, and the
-    // budget's deadline must reach the lookups themselves so a slow one cannot wait
-    // past it either.
     const T0 = Date.UTC(2026, 9, 22, 1, 0, 0)
     for (const k of ['slow', 'b2', 'b3']) dir.users.set(`oid-${k}`, { oid: `oid-${k}`, email: `${k}@os.test`, displayName: k.toUpperCase() })
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -495,7 +512,6 @@ describe('POST units', () => {
   })
 
   it("a unit with no parent goes under the region's default unit, never beside it", async () => {
-    // A region with no default unit refuses; r1 may already hold one from an earlier test.
     const [bare] = await t.client<{ id: string }[]>`
       INSERT INTO region (code, display_name) VALUES ('os-bare', 'Bare') RETURNING id::text AS id`
     const noDefault = { items: [item('oid-a3', 'Ünïts!', { regionId: bare!.id, parentUnitId: null })] }

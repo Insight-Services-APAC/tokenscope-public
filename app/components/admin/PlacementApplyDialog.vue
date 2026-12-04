@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * PlacementApplyDialog: confirm and apply the selected placement-check rows.
- * POST /api/v1/admin/placement-check/apply.
- *
- * Says how many move region (signed out of the web app, as a region move is)
- * versus Business Unit. Rows an admin placed by hand need a second, explicit
- * confirmation. After the call it lists every row's outcome and stays open;
- * the parent refetches on `applied`.
- */
 import { computed, ref, type ComponentPublicInstance } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { mutationErrorDetail } from '../../composables/useApiError'
@@ -69,7 +60,6 @@ async function submit() {
   error.value = null
   const { done, error: e } = await applyPlacementInBatches(buildPlacementApplyItems(props.rows, confirmManual.value))
   if (e) {
-    // "Not changed" only when the server refused the batch; otherwise it may have landed.
     error.value = done.results.length
       ? mutationErrorDetail(
           e,

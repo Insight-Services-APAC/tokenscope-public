@@ -1,9 +1,3 @@
-/**
- * #447: when one ~/.claude is shared by a host and a container, the side whose
- * helper path was written by the other one is told it is not sending usage, and
- * how to fix it. The self-heal no longer rewrites the path (that broke the
- * other side, which rewrote it back).
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

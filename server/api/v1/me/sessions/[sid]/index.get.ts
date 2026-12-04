@@ -1,15 +1,3 @@
-/*
- * GET /api/v1/me/sessions/{sid} — full granularity detail for ONE of the
- * caller's conversations (design: docs/design/session-granularity-sprint.md
- * §3.2). This is the session drill-down CONTRACT for next sprint's
- * My Consumption views — shipped server-side now so that work starts on UI,
- * not plumbing. Response shape: shared/schemas/usage.ts::SessionDetail.
- *
- * Ownership is AR-based, like assign.post.ts: the conversation must have
- * attribution_record rows for THIS teammate. A conversation id that exists
- * but belongs to someone else is indistinguishable from one that doesn't
- * exist → 404 either way (no cross-teammate probing).
- */
 import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -18,6 +6,13 @@ import { withRequestRls } from '../../../../../db/request-rls'
 import { conversationKeyExpr } from '../../../../../db/conversation-key'
 import type { SessionDetail } from '../../../../../../shared/schemas/usage'
 import { ownDeviceNames } from '../../../../../utils/device-names'
+import { fetchRateLinesDuring } from '../../../../../usage/insights'
+import { isPreviewOn } from '../../../../../db/preview-features'
+import { countsTowardsKey, fetchCountsTowards } from '../../../../../usage/counts-towards'
+import { sessionTypical } from '../../../../../usage/session-economics'
+import { resolveRollupGate } from '../../../../../usage/rollup-gate'
+import { requestClock } from '../../../../../utils/request-clock'
+import { nextMonthStartIso } from '../../../../../utils/period'
 import {
   fetchBreakdownCells,
   fetchQuerySourceSplit,
@@ -29,11 +24,15 @@ import {
 interface HeaderRow extends Record<string, unknown> {
   instance_id: string | null
   tool: string
+  region_id: string | null
+  region_count: string
   project_id: string | null
   project_code: string | null
   project_display_name: string | null
   activity: string | null
   ts_start: string
+  month_start: string
+  spans_months: boolean
   ts_last: string
   record_count: string
   span_count: string
@@ -43,8 +42,6 @@ interface HeaderRow extends Record<string, unknown> {
 
 export default defineEventHandler(async (event): Promise<SessionDetail> => {
   const session = await requireAuth(event)
-  // Claude's session.id — a non-empty string we never mint (same bound as
-  // assign.post.ts), OR an instance uuid for legacy pre-claude_session_id rows.
   const sidParsed = z.string().min(1).max(256).safeParse(getRouterParam(event, 'sid'))
   if (!sidParsed.success) {
     throw createError({ statusCode: 400, statusMessage: 'Invalid conversation id' })
@@ -56,11 +53,15 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       SELECT
         MAX(ar.instance_id::text) AS instance_id,
         MAX(ar.tool) AS tool,
+        MIN(ar.region_id::text) AS region_id,
+        COUNT(DISTINCT ar.region_id)::text AS region_count,
         MAX(ar.project_id::text) AS project_id,
         MAX(p.code) AS project_code,
         MAX(p.display_name) AS project_display_name,
         MAX(ar.activity) AS activity,
         MIN(ar.ts_event)::text AS ts_start,
+        date_trunc('month', MIN(ar.ts_event) AT TIME ZONE 'UTC')::date::text AS month_start,
+        (date_trunc('month', MIN(ar.ts_event) AT TIME ZONE 'UTC') <> date_trunc('month', MAX(ar.ts_event) AT TIME ZONE 'UTC')) AS spans_months,
         MAX(ar.ts_event)::text AS ts_last,
         COUNT(*)::text AS record_count,
         COUNT(DISTINCT (ar.ts_event, COALESCE(ar.source_run_id, '')))::text AS span_count,
@@ -87,11 +88,48 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
 
     const cells = await fetchBreakdownCells(tx, session.teammateId, [conversationId])
     const byQuerySource = await fetchQuerySourceSplit(tx, session.teammateId, conversationId)
-    // The lane axis (D14/D15). On a credit-priced session the per-lane money is
-    // a carrier convention, not a set of prices, so it ships as NULL rather than
-    // as fabricated zeros — the session's money is stated once, in cost_usd.
-    const lanes = sessionLaneView(cells)
+    const rateLines =
+      header.tool === 'claude-code' && Number(header.region_count) === 1
+        ? await fetchRateLinesDuring(tx, header.ts_start, header.ts_last, header.region_id)
+        : []
+    const lanes = sessionLaneView(cells, { tool: header.tool, rateLines })
     const names = await ownDeviceNames(tx, session.teammateId, [header.instance_id])
+    const countsTowards = (await isPreviewOn(tx, 'ai-budget'))
+      ? (await fetchCountsTowards(tx, session.teammateId, { sessionIds: [conversationId], dayIds: [] })).get(
+          countsTowardsKey('session', conversationId),
+        )
+      : undefined
+
+    // why(invariant): the window is the session's own UTC month, cut at the request's now, so a still-open month is read the way the Usage page reads it.
+    const nowIso = requestClock(event).now
+    const monthStart = new Date(`${header.month_start}T00:00:00.000Z`)
+    const nextMonth = nextMonthStartIso(monthStart)
+    const window = { startIso: monthStart.toISOString(), endIso: nextMonth <= nowIso ? nextMonth : nowIso }
+    // why(invariant): a session that spans months is placed by what it cost inside that month, because the distribution it is compared with holds each session's cost in that month only. A session inside one month costs its header total, read in the same statement as its dates; a spanning one is read again and capped at that total, so a live session's later rows can never make the month part larger than the whole.
+    const lifetimeCostUsd = Number(header.cost_usd)
+    const spansMonths = header.spans_months === true
+    let monthCostUsd = lifetimeCostUsd
+    if (spansMonths) {
+      const inMonthRows = await tx.execute<{ cost_usd: string | null }>(sql`
+        SELECT SUM(ar.cost_usd)::text AS cost_usd
+          FROM attribution_record ar
+         WHERE ar.teammate_id = ${session.teammateId}::uuid
+           AND ${conversationKeyExpr('ar')} = ${conversationId}
+           AND ar.ts_event >= ${window.startIso}::timestamptz
+           AND ar.ts_event <  ${window.endIso}::timestamptz`)
+      monthCostUsd = Math.min(Number([...inMonthRows][0]?.cost_usd ?? 0), lifetimeCostUsd)
+    }
+    const cacheWrite = lanes.by_token_type.find((l) => l.token_type === 'cache-write')
+    const typical = await sessionTypical(tx, session.teammateId, {
+      month: header.month_start.slice(0, 7),
+      window,
+      gate: await resolveRollupGate(tx, window, nowIso, session.teammateId),
+      costUsd: monthCostUsd,
+      spansMonths,
+      lifetimeCostUsd,
+      tool: header.tool,
+      cacheWriteUsd: cacheWrite?.cost_usd == null ? null : Number(cacheWrite.cost_usd),
+    })
 
     return {
       session_id: conversationId,
@@ -109,12 +147,16 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       tokens: Number(header.tokens),
       cost_usd: Number(header.cost_usd).toFixed(2),
       priced_per_lane: lanes.priced_per_lane,
+      lane_pricing: lanes.lane_pricing,
+      lane_pricing_note: lanes.lane_pricing_note,
       matrix: lanes.matrix,
       by_model: pivotByModel(cells),
       by_token_type: lanes.by_token_type,
       by_query_source: byQuerySource,
       cache: lanes.cache,
       fidelity: fidelitySplit(cells),
+      ...(countsTowards ? { counts_towards: countsTowards } : {}),
+      typical,
     }
   })
 })

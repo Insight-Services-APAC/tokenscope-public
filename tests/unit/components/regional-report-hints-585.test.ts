@@ -1,13 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #585: the Region report's hints only point to pages the viewer can open.
- *
- * - The chargeback card says "Per-teammate detail lives in Finance" only to a
- *   reader who holds the Finance report scope (most viewers have no Finance tab).
- * - The practice ranking's unplaced bucket links to the region's placement list
- *   only for an admin who can open it; everyone else reads plain words.
- * Both components fail closed: without the flags, no hint and no link.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import RegionalChargebackRank from '../../../app/components/reporting/regional/RegionalChargebackRank.vue'

@@ -1,19 +1,6 @@
 <script setup lang="ts">
-/*
- * UsageOnlyCard — the DELIBERATE "usage-only" placeholder shown in CHARGEBACK mode
- * wherever a card is inherently §A (daily trend, seasonality, provider/model split,
- * drivers, concentration): metrics that have NO §B analogue (the bill lane is
- * month-grained, has no tokens / models / per-day / per-user grain). Rather than
- * DROP the card (which would shift the layout), we swap it for this quiet, muted
- * placeholder so the page stays stable and the emptiness reads as INTENTIONAL, not
- * broken — a subtle diagonal hatch + carbon-3 ink + a "switch to Usage" line.
- *
- * A consistent treatment across every §A-only surface (the §A/§B re-lens contract).
- */
 defineProps<{
-  /** The name of the card this stands in for (echoed so the reader keeps their place). */
   title: string
-  /** Optional minimum height so tall charts don't collapse the layout when swapped. */
   minHeight?: number
 }>()
 </script>
@@ -34,8 +21,6 @@ defineProps<{
 </template>
 
 <style scoped>
-/* A quiet diagonal hatch so the placeholder reads as a deliberate "not applicable"
-   surface (muted, low-contrast) rather than an empty/broken card. */
 .usage-only {
   background-image: repeating-linear-gradient(
     45deg,

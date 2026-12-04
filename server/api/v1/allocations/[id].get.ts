@@ -1,14 +1,3 @@
-/*
- * GET /api/v1/allocations/{id} — focused allocation row + siblings +
- * project metadata + assigned developer list + topup history + audit
- * trail (last 5 events).
- *
- * Drives the two-column allocation editor at /allocations/[id]
- * (design-notes §Screen 4). The "focused" row is the one the editor
- * acts on (typically the baseline); siblings (other rows for the
- * same project) are returned so the consumption-to-date can sum
- * them in aggregate.
- */
 import { defineEventHandler, createError } from 'h3'
 import { sql, type SQL } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'
@@ -18,6 +7,8 @@ import { withRequestRls } from '../../../db/request-rls'
 import { requireUuidParam } from '../../../utils/require-uuid-param'
 import { parseTstzrangeText } from '../../../utils/allocation-validation'
 import { endedProjectExpr } from '../../../db/project-predicates'
+import { topupWarnUsd } from '../../../db/topup-warning'
+import { projectPoolCents } from '../../../allocations/pool-total'
 
 interface FocusedRow extends Record<string, unknown> {
   id: string
@@ -80,9 +71,6 @@ interface AuditRow extends Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event) => {
-  // J2/J5: the editor admits via org role OR a currently-effective PM
-  // assignment on the allocation's project — same dual gate (and same
-  // 404 existence-parity) as the topups POST on this path.
   const session = await requireAuth(event)
   const hasOrgRole =
     isPlatformAdmin(session.role) ||
@@ -91,12 +79,7 @@ export default defineEventHandler(async (event) => {
   const id = requireUuidParam(event, 'id', 'allocation id')
 
   return await withRequestRls(event, async (tx) => {
-    // Two gates, a true OR (R1 F4): org roles try the scope predicate;
-    // the PM relationship is tried for EVERYONE on a miss (a manager-role
-    // PM of a project outside their subtree must not be locked out of an
-    // editor a developer-role PM can open). The PM arm proves the
-    // relationship inside one query — a non-role caller costs exactly one
-    // round-trip whether the id exists or not (no timing oracle).
+    // why(security): the PM arm runs in one query for every caller, so the id costs one round-trip whether it exists or not.
     const selectFocused = (extraPredicate: SQL) =>
       tx.execute<FocusedRow>(sql`
         SELECT a.id::text AS id,
@@ -140,8 +123,6 @@ export default defineEventHandler(async (event) => {
       focusedRow = [...(await selectFocused(pmPredicate))][0]
     }
     if (!focusedRow) {
-      // 404 (not 403) so an out-of-scope id is indistinguishable from a
-      // non-existent one — no existence oracle for other orgs' allocations.
       throw createError({ statusCode: 404, statusMessage: 'Allocation not found' })
     }
 
@@ -155,9 +136,6 @@ export default defineEventHandler(async (event) => {
               AND scope_id = ${focusedRow.scope_id}::uuid
               AND teammate_id IS NULL
               AND id <> ${id}::uuid
-              -- Only rows that share the displayed row's period: the editor
-              -- adds these to it as that period's budget, so an expired or
-              -- future row would inflate the figure.
               AND effective && ${focusedRow.effective}::tstzrange
             ORDER BY effective DESC
           `)
@@ -173,14 +151,11 @@ export default defineEventHandler(async (event) => {
             FROM project_assignment pa
             JOIN teammate t ON t.id = pa.teammate_id
             WHERE pa.project_id = ${focusedRow.project_id}::uuid
-              -- effective @> now() (R2 F5): same "current member" predicate
-              -- as the budget gates — future-dated assignments don't list.
               AND pa.effective @> now()
             ORDER BY t.display_name NULLS LAST, t.email
           `)
         : []
 
-    // Topups are allocation rows with allocation_kind='top-up' for this project.
     const topups =
       focusedRow.scope_type === 'project' && focusedRow.scope_id
         ? await tx.execute<TopupRow>(sql`
@@ -200,16 +175,11 @@ export default defineEventHandler(async (event) => {
               AND a.scope_id = ${focusedRow.scope_id}::uuid
               AND a.teammate_id IS NULL
               AND a.allocation_kind = 'top-up'
-            -- Most-recent first; cap generous since top-ups now STACK
-            -- (mig 0052) so a long-lived project can accrue many. The budget
-            -- SUM (fetchProjectAllocation) is uncapped regardless — this only
-            -- bounds the editor's history list.
             ORDER BY ae.ts_recorded DESC NULLS LAST
             LIMIT 200
           `)
         : []
 
-    // Per-developer caps (per_dev_fixed mode) for this project + period.
     const perDevCaps =
       focusedRow.scope_type === 'project' && focusedRow.scope_id
         ? await tx.execute<PerDevCapRow>(sql`
@@ -251,11 +221,12 @@ export default defineEventHandler(async (event) => {
           `)
         : []
 
-    // FE-1 (server half): normalised ISO-8601 bounds parsed server-side from
-    // the range. The raw `effective` text stays for compatibility, but clients
-    // must consume these instead of regex-parsing the PG range literal (the
-    // quoted-bound text only parses under V8 date leniency — Safari breaks).
     const effectiveBounds = parseTstzrangeText(focusedRow.effective)
+    const isPool = focusedRow.scope_type === 'project' && focusedRow.allocation_kind === 'baseline'
+    const poolTotalUsd = isPool
+      ? (await projectPoolCents(tx, focusedRow.scope_id, focusedRow.effective, focusedRow.budget_usd)) / 100
+      : null
+    const topupWarnAboveUsd = await topupWarnUsd(tx)
 
     return {
       focused: {
@@ -274,8 +245,6 @@ export default defineEventHandler(async (event) => {
         project_display_name: focusedRow.project_display_name,
         allocation_mode: focusedRow.allocation_mode,
         region_code: focusedRow.region_code,
-        // #640: the editor shows the region's name and the project's real
-        // lifecycle state (ended, ending on a date, or open-ended).
         region_name: focusedRow.region_name,
         project_end_date: focusedRow.project_end_date,
         project_ended: focusedRow.project_ended === true,
@@ -284,13 +253,13 @@ export default defineEventHandler(async (event) => {
       },
       siblings: [...siblings],
       devs: [...devs],
-      // #633: each top-up's period parsed here too, so the log shows UTC days
-      // without the browser reading the range text.
       topups: [...topups].map((tu) => {
         const b = parseTstzrangeText(tu.effective)
         return { ...tu, effective_from: b.from, effective_to: b.to }
       }),
       per_dev_caps: [...perDevCaps],
+      pool_total_usd: poolTotalUsd,
+      topup_warn_usd: topupWarnAboveUsd,
       audit: [...audit],
     }
   })

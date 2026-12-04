@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * Epic 12 allocator editor — SQL-contract integration test.
- *
- * Exercises the read query at GET /api/v1/allocations/{id}, the
- * PATCH-with-audit transaction, and the POST topups append-only path
- * directly against testcontainers Postgres. Per the existing
- * tests/integration/inbox/endpoints.test.ts pattern — assert the
- * SQL contract, not the Nitro transport.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -218,7 +209,6 @@ describe('POST /allocations/{id}/topups append-only invariant', () => {
     expect(topup?.id).toBeDefined()
     expect(topup?.id).not.toBe(allocationId)
 
-    // Focused baseline row unchanged.
     const baseline = await t.db.execute<{ id: string; budget_usd: string; allocation_kind: string }>(sql`
       SELECT id::text AS id, budget_usd::text AS budget_usd, allocation_kind
       FROM allocation WHERE id = ${allocationId}::uuid
@@ -226,7 +216,6 @@ describe('POST /allocations/{id}/topups append-only invariant', () => {
     const baseRow = [...baseline][0]
     expect(baseRow?.allocation_kind).toBe('baseline')
 
-    // Both rows visible for the project (baseline + top-up).
     const all = await t.db.execute<{ id: string; allocation_kind: string }>(sql`
       SELECT id::text AS id, allocation_kind
       FROM allocation WHERE scope_type = 'project' AND scope_id = ${projectId}::uuid
@@ -240,7 +229,6 @@ describe('POST /allocations/{id}/topups append-only invariant', () => {
 
 describe('velocity worker SQL contract', () => {
   it('flags a teammate with current-week spend ≥ 25% above the rolling mean', async () => {
-    // Seed 4 weeks of prior history + an inflated current week for priya.
     const now = new Date()
     const [rc] = await t.db
       .select({ id: schema.rateCard.id, version: schema.rateCard.version })
@@ -281,7 +269,6 @@ describe('velocity worker SQL contract', () => {
         tsEvent: ts,
       })
     }
-    // Prior 4 weeks: $100/wk each. Current week: $150 (50% above mean).
     await emit(4, 100)
     await emit(3, 100)
     await emit(2, 100)

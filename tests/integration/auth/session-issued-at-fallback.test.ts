@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * `issuedAt` falls back to EPOCH, not now() (audit round 2, #3).
- *
- * DEFENCE IN DEPTH, NOT A LIVE DEFECT. nuxt-oidc-auth always writes
- * `loggedInAt` as a number (dist/runtime/server/handler/callback.js), so the
- * fallback branch in oidcLoggedInAtIso is unreachable in production today. This
- * file pins its DIRECTION so a future session shape cannot quietly acquire a
- * revocation bypass.
- *
- * Why the direction matters: `issuedAt` exists only to answer "was this session
- * minted before the revocation?" (isRevoked compares `revoked_at > issuedAt`).
- * An unknown mint time must therefore sort BEFORE every revocation. Defaulting
- * to now() would make a session with an unreadable loggedInAt look NEWER than
- * any revoked_at ever stamped — surviving revocation exactly when we know least
- * about it. Epoch fails closed.
- *
- * Kept in its own file rather than folded into deactivated-teammate.test.ts so
- * that the higher-value is_active change stays revertable on its own.
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -65,8 +46,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-/** Drive tryAuth with an OIDC session whose loggedInAt is whatever we say —
- *  including absent, which is the branch under test. */
 async function tryAuthWithLoggedInAt(loggedInAt: unknown) {
   vi.doMock('nuxt-oidc-auth/runtime/server/utils/session.js', () => ({
     getUserSession: async () => ({
@@ -127,13 +106,10 @@ describe('a session with no readable loggedInAt is treated as issued at the epoc
   })
 
   it('and is therefore REVOKED by any revoked_at — with now() it would have survived', async () => {
-    // The whole point. revoked_at is in the past, so a now() fallback would sort
-    // after it and the session would resolve.
     await t.client`UPDATE teammate SET revoked_at = now() - interval '1 hour'
                     WHERE id = ${teammateId}::uuid`
     expect(await tryAuthWithLoggedInAt(undefined)).toBeNull()
 
-    // Same teammate, same revocation, a real mint time after it → still fine.
     const session = await tryAuthWithLoggedInAt(Math.floor(Date.now() / 1000))
     expect(session?.teammateId).toBe(teammateId)
   })

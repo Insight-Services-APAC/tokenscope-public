@@ -1,7 +1,3 @@
-/*
- * shared/schemas/display-text.ts: the write validator and the read-side cleaner
- * for admin-authored names that reach every member's agent (#1394).
- */
 import { describe, it, expect } from 'vitest'
 import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, cleanDisplayText, displayText } from '../../../shared/schemas/display-text'
 

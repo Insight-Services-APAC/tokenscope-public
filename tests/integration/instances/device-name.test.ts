@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * Device names (#576): PATCH /api/v1/me/instances/{id}, and every read that
- * shows a name. Real Postgres; the handlers called directly.
- *
- * What is pinned:
- *   - only the device's own teammate can name it (a peer's id answers 404, and
- *     the name is untouched); trimmed, at most 40 characters, refused with
- *     control characters; empty clears; a purged device refuses (409);
- *   - the audit event says a name was set or cleared and never carries it;
- *   - the name shows on My account's list, Admin > Devices (read-only), the
- *     Activity page, the worklist, the session drawer and the silent-device
- *     alert, and ONLY for the caller's own device;
- *   - the Activity CSV never carries it.
- * The 12-month purge clearing it is pinned beside the existing purge test
- * (tests/integration/sessions/workers.test.ts).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -45,6 +29,7 @@ const CONV = 'conv-device-name-1'
 
 beforeAll(async () => {
   t = await startTestDb()
+  await t.client.unsafe('DROP INDEX IF EXISTS inbox_item_one_live_per_kind')
   process.env.DATABASE_URL = t.url
   process.env.NUXT_SESSION_SECRET = 'device-name-test-padded-to-thirty-two-chars'
   process.env.NUXT_HMAC_SESSION_KEY = 'device-name-test-hmac-key-padded-well-beyond-32'
@@ -80,8 +65,6 @@ beforeAll(async () => {
     },
   ])
 
-  // One untagged session on the dev's device, and one on the peer's device
-  // recorded under the DEV (the foil: the dev must not learn the peer's name).
   const [rc] = await t.db.select({ id: schema.rateCard.id, version: schema.rateCard.version }).from(schema.rateCard).limit(1)
   const rec = (instanceId: string, conv: string, at: string) => ({
     instanceId,
@@ -102,8 +85,6 @@ beforeAll(async () => {
     costBasis: 'estimated',
     tsEvent: new Date(at),
   })
-  // A project, so the conversation can have a TAGGED first hour: the worklist
-  // must still say the session started then (#577).
   const [proj] = await t.db
     .insert(schema.project)
     .values({ code: 'DN-P', codeHash: 'h-dn-p', displayName: 'DN Project', type: 'billable', regionId, costOwningUnitId: ouId })
@@ -232,7 +213,6 @@ describe('where the name shows, and only to its owner', () => {
     const out = (await (untagged as (e: never) => Promise<{ sessions: { session_id: string; device_name: string | null; session_first: string; first_event: string }[] }>)(ev({ session: dev() })))
     const own = out.sessions.find((s) => s.session_id === CONV)!
     expect(own.device_name).toBe('Work laptop')
-    // The tagged first hour counts for "when it ran"; the untagged slice starts later.
     expect(own.session_first).toMatch(/^2026-11-09 03:00:00/)
     expect(own.first_event).toMatch(/^2026-11-09 04:05:00/)
     expect(out.sessions.find((s) => s.session_id === 'conv-device-name-foil')!.device_name).toBeNull()

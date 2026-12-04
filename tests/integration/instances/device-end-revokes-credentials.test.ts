@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Ending a device revokes the credentials bound to it (mig 0141). Before, only
- * re-provisioning did: every other path ended the device and left its
- * credential live, so an access token minted BEFORE the end kept working on
- * /instances/{id}/project-resolve (which does not re-check the device) until its
- * own 30-day expiry.
- *
- * The rule is a trigger, so each test ends the device through a DIFFERENT
- * writer and then presents the pre-end access token at the route.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -75,7 +65,6 @@ async function enrolDevice(opts: { ageDays?: number; expectedEnd?: Date } = {}):
   return instanceId
 }
 
-/** A bound credential plus an access token minted from it while the device is live. */
 async function liveDeviceCredential(instanceId: string) {
   const cred = await t.db.transaction((tx) =>
     issueInstanceEmitCredentialTx(tx as never, ownerId, instanceId, issueEmitCredential),
@@ -159,8 +148,6 @@ describe('the pre-end access token stops working the moment its device ends', ()
   it('purged by soft-purge', async () => {
     const instanceId = await enrolDevice({ ageDays: 400 })
     const cred = await liveDeviceCredential(instanceId)
-    // soft-purge retires ended devices only; end it without the trigger's
-    // help first so the purge arm is what this test proves.
     await t.client.begin(async (tx) => {
       await tx`ALTER TABLE instance_attestation DISABLE TRIGGER instance_attestation_end_revokes_credentials`
       await tx`UPDATE instance_attestation SET ts_actual_end = now() WHERE instance_id = ${instanceId}::uuid`
@@ -220,14 +207,13 @@ describe('a handoff cannot mint a credential for an ended device', () => {
   it('the binder refuses an ended device even for a handoff the end did not see (409, nothing minted)', async () => {
     const instanceId = await enrolDevice()
     await t.client`UPDATE instance_attestation SET ts_actual_end = now() WHERE instance_id = ${instanceId}::uuid`
-    const { code } = await mintEmitHandoff(t.db as never, ownerId, instanceId) // minted after the end
+    const { code } = await mintEmitHandoff(t.db as never, ownerId, instanceId)
 
     await expect(redeemHandler(redeemEvent(code) as never)).rejects.toMatchObject({ statusCode: 409 })
     expect(await liveBoundCredentials(instanceId)).toBe(0)
   })
 })
 
-/** Resolves once another backend is parked on a lock (ordering by fact, not by sleep). */
 async function untilBlockedOnRowLock(timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -290,13 +276,10 @@ describe('one lock order: a redeem racing a device end resolves cleanly, never a
     const { code } = await mintEmitHandoff(t.db as never, ownerId, instanceId)
     let redeem: Promise<unknown> | undefined
     await t.client.begin(async (tx) => {
-      // The ender holds the device row, as every device-ending UPDATE does...
       await tx`SELECT 1 FROM instance_attestation WHERE instance_id = ${instanceId}::uuid FOR UPDATE`
       redeem = redeemHandler(redeemEvent(code) as never)
       redeem.catch(() => {})
       await untilBlockedOnRowLock()
-      // ...then ends it, which (trigger) touches the handoff. A redeem that had
-      // claimed the handoff first would now be waiting on us: a deadlock.
       await tx`UPDATE instance_attestation SET ts_actual_end = now() WHERE instance_id = ${instanceId}::uuid`
     })
     await expect(redeem).rejects.toMatchObject({ statusCode: 401 })
@@ -312,9 +295,7 @@ describe('one lock order: a grant revoke racing a credential rotation resolves c
       SELECT id::text AS id FROM oauth_token WHERE refresh_token_hash = ${hashSessionToken(cred.refreshToken)}`
     let revoking: Promise<unknown> | undefined
     await t.client.begin(async (tx) => {
-      // The binder's shape: device row, then this device's oauth_token rows.
       await tx`SELECT 1 FROM instance_attestation WHERE instance_id = ${instanceId}::uuid FOR UPDATE`
-      // In a transaction, as both production callers (me/admin grant revoke) run it.
       revoking = t.db.transaction((rtx) =>
         revokeGrant(rtx as never, {
           id: grant!.id,
@@ -334,8 +315,6 @@ describe('one lock order: a grant revoke racing a credential rotation resolves c
 })
 
 describe('mig 0143: the database refuses binding a live credential to a device that is not live and owned', () => {
-  // Raw SQL is the point: a binder that predates issueInstanceEmitCredentialTx's
-  // check (an old replica mid-rollout) writes exactly this.
   const bind = (refreshToken: string, instanceId: string) => t.client`
     UPDATE oauth_token SET instance_id = ${instanceId}::uuid
      WHERE refresh_token_hash = ${hashSessionToken(refreshToken)}`
@@ -370,7 +349,7 @@ describe('mig 0143: the database refuses binding a live credential to a device t
                 WHERE refresh_token_hash = ${hashSessionToken(cred.tokens.refresh_token)}`
       await tx`ALTER TABLE oauth_token ENABLE TRIGGER oauth_token_bind_only_to_live_device`
     })
-    expect(await isRevoked(cred.tokens.refresh_token)).toBe(false) // the gap state
+    expect(await isRevoked(cred.tokens.refresh_token)).toBe(false)
 
     await t.client.unsafe(
       readFileSync(join(process.cwd(), 'drizzle', 'migrations', '0143_bind_only_to_live_device.sql'), 'utf8'),
@@ -404,7 +383,7 @@ describe('grant re-revoke of a STALE grant leaves the re-provisioned device alon
   it('re-revoking the old grant neither ends the reused device nor revokes its new credential', async () => {
     const instanceId = await enrolDevice()
     const old = await liveDeviceCredential(instanceId)
-    const fresh = await liveDeviceCredential(instanceId) // re-provision: same device, old grant rotated out
+    const fresh = await liveDeviceCredential(instanceId)
     expect(await isRevoked(old.refreshToken)).toBe(true)
     const [row] = await t.client<{ id: string }[]>`
       SELECT id::text AS id FROM oauth_token WHERE refresh_token_hash = ${hashSessionToken(old.refreshToken)}`
@@ -426,9 +405,7 @@ describe('grant revoke racing a re-provision decides on the grant AFTER the lock
       SELECT id::text AS id FROM oauth_token WHERE refresh_token_hash = ${hashSessionToken(old.refreshToken)}`
     let revoking: Promise<{ revoked: boolean; instancesEnded: number }> | undefined
     await t.client.begin(async (tx) => {
-      // A re-provision: holds the device, then rotates the old grant out.
       await tx`SELECT 1 FROM instance_attestation WHERE instance_id = ${instanceId}::uuid FOR UPDATE`
-      // The caller read the grant as LIVE before either lock existed.
       revoking = t.db.transaction((rtx) =>
         revokeGrant(rtx as never, { id: row!.id, teammateId: ownerId, scope: 'tokenscope.emit', revokedAt: null, instanceId }),
       )
@@ -472,8 +449,6 @@ describe('multi-device ends lock in instance_id order (server/utils/device-lifec
       .insert(schema.teammate)
       .values({ entraOid: `oid-der-${randomUUID()}`, email: `der-${randomUUID()}@x.test`, role: 'developer', regionId, orgUnitId: ouId })
       .returning()
-    // Inserted HIGH id first, so heap (scan) order is the reverse of id order:
-    // an unordered UPDATE would lock `high` first.
     const high = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
     const low = '00000000-0000-4000-8000-000000000001'
     for (const id of [high, low]) {
@@ -487,7 +462,6 @@ describe('multi-device ends lock in instance_id order (server/utils/device-lifec
       bulk = t.db.transaction((btx) => endLiveDevicesOf(btx as never, tm!.id))
       bulk.catch(() => {})
       await untilBlockedOnRowLock()
-      // A second multi-device path now takes `high`. If the bulk end held it, this deadlocks.
       await tx`SELECT 1 FROM instance_attestation WHERE instance_id = ${high}::uuid FOR UPDATE`
     })
     expect((await bulk)!.sort()).toEqual([low, high])
@@ -519,7 +493,7 @@ describe('grant revoke refuses a grant re-pointed since the caller read it', () 
       t.db.transaction((tx) =>
         revokeGrant(tx as never, {
           id: row!.id,
-          teammateId: '9a1e0000-0000-4000-8000-00000000beef', // the snapshot's (stale) owner
+          teammateId: '9a1e0000-0000-4000-8000-00000000beef',
           scope: 'tokenscope.emit',
           revokedAt: null,
           instanceId,
@@ -586,7 +560,7 @@ describe('mig 0141 backfill: devices ended BEFORE the rule existed', () => {
       await tx`UPDATE instance_attestation SET ts_actual_end = now() WHERE instance_id = ${instanceId}::uuid`
       await tx`ALTER TABLE instance_attestation ENABLE TRIGGER instance_attestation_end_revokes_credentials`
     })
-    expect(await isRevoked(cred.refreshToken)).toBe(false) // the pre-0141 state
+    expect(await isRevoked(cred.refreshToken)).toBe(false)
 
     const migration = readFileSync(
       join(process.cwd(), 'drizzle', 'migrations', '0141_end_device_revokes_its_credentials.sql'),

@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * Admin surfaces for org-Entra region derivation (mig 0068;
- * docs/design/org-entra-region-derivation.md):
- *   - region_leader CRUD  — GET/POST /admin/regions/{id}/leaders,
- *                           DELETE …/leaders/{leaderId} (soft-revoke)
- *   - region-delete emptiness fix — a region with a leader or a department rule
- *     is BLOCKED (clean 409, not a raw 23503 500).
- *
- * Mirrors the activity-types integration test's h3-event harness +
- * injectTestSession; runs against testcontainers Postgres so the real
- * partial-unique index, the upsert, and the FK posture are exercised.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -119,7 +107,6 @@ describe('region_leader — add / list / revoke', () => {
       }),
     )) as Leader
     expect(created.leader_oid).toBe('oid-leader-1')
-    // email is normalised to lower-case on store.
     expect(created.leader_email).toBe('leader.one@x.test')
 
     const listed = (await leadersGet(
@@ -132,13 +119,11 @@ describe('region_leader — add / list / revoke', () => {
     )) as { revoked: boolean }
     expect(revoked.revoked).toBe(true)
 
-    // Gone from the active list.
     const after = (await leadersGet(
       ev({ method: 'GET', params: { id: regionA }, session: adminA() }),
     )) as LeadersResp
     expect(after.leaders.find((l) => l.id === created.id)).toBeUndefined()
 
-    // The audit trail recorded both the assign and the revoke.
     const audit = await t.client<{ event_type: string }[]>`
       SELECT event_type FROM audit_event WHERE event_type IN ('region-leader-assigned','region-leader-revoked')`
     const types = audit.map((a) => a.event_type)
@@ -283,13 +268,11 @@ describe('directory_region_rule — generalised rules API + diagnostic (GLOBAL r
     expect(created.attribute).toBe('companyName')
     expect(created.match_value).toBe('insight australia')
 
-    // re-add (case-insensitive) → re-points, same row id
     const re = (await rulesPost(
       ev({ method: 'POST', body: { attribute: 'companyName', match_value: 'insight australia', region_id: regionA }, session: platformAdmin() }),
     )) as { id: string }
     expect(re.id).toBe(created.id)
 
-    // a prefix rule on a different attribute
     await rulesPost(
       ev({ method: 'POST', body: { attribute: 'officeLocation', match_mode: 'prefix', match_value: 'AU-', region_id: regionA }, session: platformAdmin() }),
     )

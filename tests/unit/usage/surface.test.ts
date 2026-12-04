@@ -1,20 +1,3 @@
-/*
- * shared/usage/surface — the single product→tool mapping for the #142
- * per-surface chargeback split.
- *
- * Pins:
- *   - every DOCUMENTED Enterprise Analytics `product` maps to its named lane
- *     (incl. BOTH Slack spellings — hyphenated Claude Tag and the retiring
- *     underscore v1 bot — onto ONE claude-slack lane);
- *   - the enum is OPEN: unknown values, the API's own 'other', and null /
- *     undefined all land in the labelled claude-other lane (never dropped,
- *     never re-collapsed into claude-code);
- *   - every lane the poller can write has a human-readable label;
- *   - THE DRIFT GUARD: migration 0084's NOT IN exclusion list (a SQL view
- *     cannot import TS) is parsed from disk and pinned to equal
- *     ['copilot-cli', ...NON_CODE_CLAUDE_TOOLS] exactly. If either side moves
- *     without the other, this test fails CI.
- */
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,8 +16,6 @@ import {
 } from '../../../shared/usage/surface'
 import { GITHUB_USAGE_VIEW_TOOLS, COPILOT_AGENT_TOOL } from '../../../shared/usage/github-surface'
 
-/* The documented product enum (platform.claude.com/docs/en/api/admin/analytics,
- * verified 2026-07-14) and the lane each maps to. */
 const DOCUMENTED: Array<[product: string, tool: string]> = [
   ['claude_code', 'claude-code'],
   ['chat', 'claude-ai'],
@@ -42,8 +23,8 @@ const DOCUMENTED: Array<[product: string, tool: string]> = [
   ['office_agent', 'claude-office'],
   ['claude_in_chrome', 'claude-chrome'],
   ['claude_design', 'claude-design'],
-  ['claude-in-slack', 'claude-slack'], // Claude Tag (hyphens)
-  ['claude_in_slack', 'claude-slack'], // legacy v1 Slack bot (underscores)
+  ['claude-in-slack', 'claude-slack'],
+  ['claude_in_slack', 'claude-slack'],
 ]
 
 describe('mapProductToTool', () => {
@@ -62,7 +43,6 @@ describe('mapProductToTool', () => {
 
   it('an unknown / future product → claude-other (open enum, never re-collapsed)', () => {
     expect(mapProductToTool('weird_new_surface')).toBe(CLAUDE_OTHER_TOOL)
-    // Made-up fixture values from older tests fall through by design too.
     expect(mapProductToTool('claude_api')).toBe(CLAUDE_OTHER_TOOL)
     expect(mapProductToTool('copilot')).toBe(CLAUDE_OTHER_TOOL)
   })
@@ -126,7 +106,7 @@ describe('labels', () => {
     for (const tool of CLAUDE_FAMILY_TOOLS) {
       const label = CLAUDE_TOOL_LABELS[tool]
       expect(label, `missing label for lane ${tool}`).toBeTruthy()
-      expect(label).not.toBe(tool) // a real display name, not the raw id
+      expect(label).not.toBe(tool)
     }
   })
 
@@ -150,14 +130,10 @@ describe('migration 0084 pin (the TS↔SQL drift guard)', () => {
 
   it("the view's a.tool NOT IN list == ['copilot-cli', ...NON_CODE_CLAUDE_TOOLS] EXACTLY", () => {
     const raw = readFileSync(MIGRATION, 'utf8')
-    // Strip SQL line comments FIRST — the list is annotated inline and a comment
-    // may contain parens/quotes that would confuse the extraction below.
     const stripped = raw.replace(/--[^\n]*/g, '')
     const clause = stripped.match(/a\.tool\s+NOT\s+IN\s*\(([^)]*)\)/)
     expect(clause, 'migration 0084 must carry an `a.tool NOT IN (...)` exclusion').not.toBeNull()
     const literals = [...clause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!)
-    // Exact list AND order: copilot-cli (the pre-existing exclusion) first, then
-    // the non-Code Claude lanes in their canonical surface.ts order.
     expect(literals).toEqual(['copilot-cli', ...NON_CODE_CLAUDE_TOOLS])
   })
 
@@ -168,14 +144,6 @@ describe('migration 0084 pin (the TS↔SQL drift guard)', () => {
   })
 })
 
-/*
- * Migration 0086 supersedes 0084's view definition (D4 copilot usage-lane
- * split) — pin the DEPLOYED definition's exclusion list too. The Claude list
- * is unchanged; the delta is 'copilot-agent' joining 'copilot-cli' (both
- * copilot usage tools source from reconciliation_record — GITHUB_USAGE_VIEW_TOOLS
- * in shared/usage/github-surface.ts — so neither may ever double-count from
- * actual_spend).
- */
 describe('migration 0086 pin (the TS↔SQL drift guard, deployed view)', () => {
   const MIGRATION = join(
     dirname(fileURLToPath(import.meta.url)),
@@ -205,13 +173,6 @@ describe('migration 0086 pin (the TS↔SQL drift guard, deployed view)', () => {
   })
 })
 
-/*
- * Migration 0101 (Workstream A) supersedes 0086's v_teammate_usage_daily
- * definition (A1: reverts 0084's non-Code exclusion) and 0089's v_complete_usage
- * definition (A3: the ingest-only completeness arm). Four independent TS↔SQL
- * drift guards, one per exclusion/inclusion clause — a SQL view cannot import
- * TS, so each pin is load-bearing on its own.
- */
 describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => {
   const MIGRATION = join(
     dirname(fileURLToPath(import.meta.url)),
@@ -230,7 +191,6 @@ describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => 
     expect(clause, '0101 must carry an `a.tool NOT IN (...)` exclusion on the actual_spend branch').not.toBeNull()
     const literals = [...clause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!)
     expect(literals).toEqual([...GITHUB_USAGE_VIEW_TOOLS])
-    // Explicitly NOT the 0084/0086 shape any more (drift the other direction).
     expect(literals).not.toEqual([...GITHUB_USAGE_VIEW_TOOLS, ...NON_CODE_CLAUDE_TOOLS])
   })
 
@@ -257,7 +217,6 @@ describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => 
 
   it('INGEST_ONLY_USAGE_TOOLS itself == [COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS] — the provider-neutral generalisation A2 introduces', () => {
     expect(INGEST_ONLY_USAGE_TOOLS).toEqual([COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS])
-    // copilot-cli is deliberately NOT a member — it stays ordinarily taggable.
     expect(INGEST_ONLY_USAGE_TOOLS).not.toContain('copilot-cli')
   })
 

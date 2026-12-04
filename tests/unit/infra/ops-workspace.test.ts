@@ -1,8 +1,3 @@
-/*
- * Platform logs go to the ops workspace; usage telemetry and its reader stay on
- * the telemetry workspace. Each wire is a plain string in Bicep and no deploy
- * fails when one is crossed.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -12,11 +7,9 @@ const ROOT = resolve(__dirname, '../../..')
 const MAIN = readFileSync(resolve(ROOT, 'infra/main.bicep'), 'utf8')
 const MONITORING = readFileSync(resolve(ROOT, 'infra/modules/monitoring.bicep'), 'utf8')
 const CONTAINER_APP = readFileSync(resolve(ROOT, 'infra/modules/container-app.bicep'), 'utf8')
-// dev.bicepparam is internal-only: read here, skipped in the public snapshot.
 const DEV_PARAMS = PUBLIC_SNAPSHOT ? null : readFileSync(resolve(ROOT, 'infra/parameters/dev.bicepparam'), 'utf8')
 const OPS_ALERTS = readFileSync(resolve(ROOT, 'infra/modules/ops-alerts.bicep'), 'utf8')
 
-/** The body of `resource <symbol> '...' = ... { ... }` up to the next top-level declaration. */
 function resourceBlock(src: string, symbol: string): string {
   const start = src.search(new RegExp(`^resource ${symbol} `, 'm'))
   expect(start, `resource ${symbol} not found`).toBeGreaterThanOrEqual(0)
@@ -48,15 +41,11 @@ describe('ops / telemetry workspace split', () => {
     const wires = [...MAIN.matchAll(/logAnalyticsId:\s*(\S+)/g)].map((m) => m[1])
     expect(wires.length, 'no logAnalyticsId wires found — did main.bicep change shape?').toBeGreaterThan(0)
     expect(wires.filter((w) => w !== 'monitoring.outputs.opsLogAnalyticsId')).toEqual([])
-    // Whatever a new wire is called, the telemetry workspace's id and name have
-    // no business in main.bicep: only the reader's customer id crosses over.
     expect(MAIN).not.toContain('monitoring.outputs.logAnalyticsId')
     expect(MAIN).not.toContain('monitoring.outputs.logAnalyticsName')
   })
 
   it('opsWorkspaceId resolves to the ops workspace whenever the split is on', () => {
-    // Every wire above routes through this one variable; aliasing it back to the
-    // telemetry workspace would leave every string assertion green.
     expect(MONITORING).toMatch(/^var opsWorkspaceId = separateOpsWorkspace \? opsLogAnalytics!\.id : logAnalytics\.id$/m)
     expect(MONITORING).toMatch(/^output opsLogAnalyticsId string = opsWorkspaceId$/m)
     expect(MONITORING).toMatch(/^output opsLogAnalyticsCustomerId string = separateOpsWorkspace \? opsLogAnalytics!\.properties\.customerId : /m)
@@ -64,8 +53,6 @@ describe('ops / telemetry workspace split', () => {
   })
 
   it('the telemetry ingestion path stays on the telemetry workspace', () => {
-    // The DCR lands the OTel streams, enriched with the App Insights component —
-    // both belong to the private side.
     expect(resourceBlock(MONITORING, 'dataCollectionRule')).toMatch(/workspaceResourceId:\s*logAnalytics\.id/)
     expect(resourceBlock(MONITORING, 'appInsights')).toContain('WorkspaceResourceId: logAnalytics.id')
   })
@@ -79,14 +66,10 @@ describe('ops / telemetry workspace split', () => {
   })
 
   it('a split environment ships its logs by diagnostic setting, not from inside the VNet', () => {
-    // The ops workspace is outside the private link scope the VNet resolves
-    // Azure Monitor through, so the direct destination may never reach it.
     expect(MAIN).toContain('appLogsViaDiagnosticSettings: separateOpsWorkspace')
     expect(MAIN).toContain('appLogsWorkspaceId: monitoring.outputs.opsLogAnalyticsId')
     expect(resourceBlock(CONTAINER_APP, 'containerAppEnv')).toMatch(/appLogsViaDiagnosticSettings \? \{\s*destination: 'azure-monitor'/)
     const diag = resourceBlock(CONTAINER_APP, 'containerAppEnvDiagnostics')
-    // The env switches to azure-monitor on this same flag; a setting gated on
-    // anything else would leave it shipping logs nowhere.
     expect(diag).toMatch(/= if \(appLogsViaDiagnosticSettings && !empty\(appLogsWorkspaceId\)\) \{/)
     expect(diag).toContain('scope: containerAppEnv')
     expect(diag).toContain('workspaceId: appLogsWorkspaceId')
@@ -95,8 +78,6 @@ describe('ops / telemetry workspace split', () => {
   })
 
   it('the audit-write rule is renamed when it moves to the ops workspace', () => {
-    // A scheduled-query rule's scope cannot be updated in place; same name, new
-    // scope fails the whole ops-alerts deployment.
     expect(resourceBlock(OPS_ALERTS, 'securityAuditWriteAlert')).toContain(
       "name: logsOnOpsWorkspace ? 'alert-security-audit-write-ops-${name}' : 'alert-security-audit-write-${name}'",
     )
@@ -105,7 +86,6 @@ describe('ops / telemetry workspace split', () => {
 
   it('a silent platform-log workspace pages, so a broken delivery cannot hide', () => {
     const rule = resourceBlock(OPS_ALERTS, 'platformLogsSilentAlert')
-    // Without the cron jobs there is no steady log line, so the rule would page on a quiet app.
     expect(rule).toMatch(/= if \(!empty\(logAnalyticsId\) && !empty\(opsAlertJobId\)\) \{/)
     expect(rule).toContain('scopes: [logAnalyticsId]')
     expect(rule).toMatch(/ContainerAppConsoleLogs_CL/)

@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * AUTH-4 (robustness-review-2026-06-09) — the /oauth/token authorization_code
- * exchange runs consumeAuthCode→issueTokens→recordAuditEvent in ONE
- * transaction. A transient failure after the consume (injected here as a
- * throwing audit insert) must roll the consume back so the code stays
- * exchangeable on retry — no permanently burned code, no orphaned token pair
- * the client never received.
- *
- * Counter-check: VALIDATION failures (e.g. wrong PKCE verifier) must still
- * BURN the code (the consume commits) — the transaction must not weaken the
- * single-use/brute-force property.
- *
- * Harness mirrors tests/integration/oauth/oauth-flow.test.ts.
- */
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
@@ -162,7 +148,6 @@ describe('AUTH-4 — auth-code exchange is one transaction', () => {
     const { verifier, challenge } = makePkce()
     const code = await authorizeForCode(client.client_id, challenge)
 
-    // Inject the fault: the post-issue audit insert throws inside the tx.
     await t.client.unsafe(
       `ALTER TABLE audit_event ADD CONSTRAINT test_block_audit CHECK (event_type <> 'oauth_token_issue') NOT VALID`,
     )
@@ -172,9 +157,7 @@ describe('AUTH-4 — auth-code exchange is one transaction', () => {
       expect(res.error).toBe('server_error')
       expect(statusOf(e)).toBe(500)
 
-      // Rolled back: the code is NOT consumed (retryable)...
       expect(await codeConsumedAt(code)).toBeNull()
-      // ...and no orphaned live token pair was minted for this client.
       const tokens = await t.db.execute<{ n: string }>(sql`
         SELECT COUNT(*)::text AS n FROM oauth_token WHERE client_id = ${client.client_id}::uuid
       `)
@@ -183,7 +166,6 @@ describe('AUTH-4 — auth-code exchange is one transaction', () => {
       await t.client.unsafe(`ALTER TABLE audit_event DROP CONSTRAINT IF EXISTS test_block_audit`)
     }
 
-    // Retry with the SAME code succeeds once the fault clears.
     const retry = ev({ body: exchangeBody(client, code, verifier) })
     const ok = await call<{ access_token: string; refresh_token: string }>(tokenHandler, retry)
     expect(ok.access_token).toBeTruthy()
@@ -202,8 +184,6 @@ describe('AUTH-4 — auth-code exchange is one transaction', () => {
     const res = await call<{ error: string }>(tokenHandler, e)
     expect(res.error).toBe('invalid_grant')
 
-    // The consume COMMITTED: the code is burned and cannot be replayed with the
-    // (now-guessed-right) verifier — single-use survives the transaction change.
     expect(await codeConsumedAt(code)).not.toBeNull()
   })
 })

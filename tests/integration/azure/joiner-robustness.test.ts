@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * Read-joiner robustness regressions (robustness review 2026-06-09):
- *   - ING-1: a late-arriving event (event-time older than watermark − 5 min)
- *     is dropped by a normal tick but recovered by a deep read, including one
- *     bounded to an instance-day window (telemetry-recovery's daily pass).
- *   - ING-6: one throwing session does not abort the tick — the remaining
- *     sessions still attribute, and JoinResult.errors counts the bad one.
- *   - ING-8: the unauthorized-spill counter/audit fires only for NEWLY-written
- *     rows — an overlap re-read that dedups to zero re-emits nothing.
- *   - ING-5: Copilot span cost carrier is deterministic, and a re-run over a
- *     half-written span never adds a second full-cost row.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
@@ -38,7 +26,6 @@ class StubReader {
   }
 }
 
-/** A reader that throws for the given instance ids and serves the rest. */
 class FaultyReader extends StubReader {
   constructor(map: Map<string, UsageRecord[]>, private readonly failFor: Set<string>) {
     super(map)
@@ -106,7 +93,6 @@ describe('ING-1 — deep rescan recovers late-arriving telemetry', () => {
 
   it('a normal tick drops an event older than watermark − lookback; the deep-rescan tick attributes it exactly once', async () => {
     await insertInstance(INST)
-    // Tick 1: two events establish the watermark at 09:10.
     const reader1 = new StubReader(
       new Map([[INST, [
         rec({ tokens: 100, tsEvent: '2026-05-24T09:05:00Z' }),
@@ -118,8 +104,6 @@ describe('ING-1 — deep rescan recovers late-arriving telemetry', () => {
     expect(r1.deepRescan).toBe(false)
     expect(r1.errors).toBe(0)
 
-    // A LATE event lands in the store with event-time 09:00 — older than
-    // watermark (09:10) − 5 min lookback (09:05). A normal tick never sees it.
     const all = [
       rec({ tokens: 100, tsEvent: '2026-05-24T09:05:00Z' }),
       rec({ tokens: 200, tsEvent: '2026-05-24T09:10:00Z', tokenType: 'output' }),
@@ -127,17 +111,15 @@ describe('ING-1 — deep rescan recovers late-arriving telemetry', () => {
     ]
     const reader2 = new StubReader(new Map([[INST, all]]))
     const r2 = await runReadJoiner(t.db, asReader(reader2), { sessionIds: [INST] })
-    expect(reader2.calls[0]!.sinceTsEvent).toBeInstanceOf(Date) // watermark applied
-    expect(r2.attributionRowsWritten).toBe(0) // the late event was dropped — the ING-1 bug
+    expect(reader2.calls[0]!.sinceTsEvent).toBeInstanceOf(Date)
+    expect(r2.attributionRowsWritten).toBe(0)
 
-    // Deep rescan: watermark ignored → full-window read → the late event lands.
     const reader3 = new StubReader(new Map([[INST, all]]))
     const r3 = await runReadJoiner(t.db, asReader(reader3), { sessionIds: [INST], deepRescan: true })
     expect(reader3.calls[0]!.sinceTsEvent).toBeUndefined()
     expect(r3.attributionRowsWritten).toBe(1)
     expect(r3.deepRescan).toBe(true)
 
-    // Idempotent: a second deep rescan changes nothing.
     const reader4 = new StubReader(new Map([[INST, all]]))
     const r4 = await runReadJoiner(t.db, asReader(reader4), { sessionIds: [INST], deepRescan: true })
     expect(r4.attributionRowsWritten).toBe(0)
@@ -165,7 +147,7 @@ describe('ING-1 — a deep read bounded to a day window', () => {
     const a = await runReadJoiner(t.db, asReader(r1), { sessionIds: [INST], deepRescan: true, window: sameDay })
     expect(r1.calls[0]!.window).toEqual(sameDay)
     expect(r1.calls[0]!.sinceTsEvent).toBeUndefined()
-    expect(a.attributionRowsWritten).toBe(0) // the late event is outside this day
+    expect(a.attributionRowsWritten).toBe(0)
 
     const dayBefore: EventWindow = { from: new Date('2026-05-24T00:00:00Z'), to: new Date('2026-05-25T00:00:00Z') }
     const r2 = new StubReader(new Map([[INST, all]]))
@@ -196,7 +178,6 @@ describe('ING-6 — per-session fault isolation', () => {
 
 describe('ING-8 — spill counter/audit gated on newly-written rows', () => {
   const INST = 'a8a8a8a8-0000-0000-0000-000000000001'
-  // Tagged to INT-PLT, which the teammate is NOT a member of → unauthorized spill.
   const events = [rec({ tokens: 400, tsEvent: '2026-05-24T09:14:00Z', projectCodeHash: 'h-int-plt' })]
 
   it('first pass spills + audits once; the overlap re-read (all dedup) re-emits nothing', async () => {
@@ -211,16 +192,15 @@ describe('ING-8 — spill counter/audit gated on newly-written rows', () => {
       WHERE event_type = 'attribution-spill-unauthorized' AND subject_id = ${INST}::uuid`
     expect(Number(audits1[0]!.count)).toBe(1)
 
-    // The watermark now equals the event's ts; the 5-min lookback re-reads it.
     const reader2 = new StubReader(new Map([[INST, events]]))
     const r2 = await runReadJoiner(t.db, asReader(reader2), { sessionIds: [INST] })
     expect(reader2.calls[0]!.sinceTsEvent).toBeInstanceOf(Date)
-    expect(r2.attributionRowsWritten).toBe(0) // all deduped
-    expect(r2.spansSpilledUnauthorized).toBe(0) // counter does NOT re-inflate
+    expect(r2.attributionRowsWritten).toBe(0)
+    expect(r2.spansSpilledUnauthorized).toBe(0)
     const audits2 = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count FROM audit_event
       WHERE event_type = 'attribution-spill-unauthorized' AND subject_id = ${INST}::uuid`
-    expect(Number(audits2[0]!.count)).toBe(1) // no duplicate audit row
+    expect(Number(audits2[0]!.count)).toBe(1)
   })
 
   it('unknown-project audit is gated the same way', async () => {
@@ -237,7 +217,6 @@ describe('ING-8 — spill counter/audit gated on newly-written rows', () => {
 })
 
 describe('ING-5 — deterministic Copilot cost carrier', () => {
-  // nano_aiu 9.11e9 → 9.11 credits → $0.0911 on exactly ONE row per span.
   const NANO = 9_110_000_000
   const copilotRec = (tokenType: string, tokens: number): UsageRecord => ({
     tokens,
@@ -252,7 +231,6 @@ describe('ING-5 — deterministic Copilot cost carrier', () => {
   it('cost lands on the priority carrier regardless of record order', async () => {
     const INST = 'a5a5a5a5-0000-0000-0000-000000000001'
     await insertInstance(INST, 'copilot-cli')
-    // Deliberately reversed order: cache-read first, input LAST.
     const reader = new StubReader(
       new Map([[INST, [copilotRec('cache-read', 50), copilotRec('output', 20), copilotRec('input', 10)]]]),
     )
@@ -263,7 +241,7 @@ describe('ING-5 — deterministic Copilot cost carrier', () => {
       FROM attribution_record WHERE instance_id = ${INST}::uuid ORDER BY token_type`
     const priced = rows.filter((r) => Number(r.cost_usd) > 0)
     expect(priced.length).toBe(1)
-    expect(priced[0]!.token_type).toBe('input') // the fixed-priority carrier
+    expect(priced[0]!.token_type).toBe('input')
     expect(Number(priced[0]!.cost_usd)).toBeCloseTo(0.0911, 4)
     expect(Number(priced[0]!.credit_qty)).toBeCloseTo(9.11, 4)
   })
@@ -271,8 +249,6 @@ describe('ING-5 — deterministic Copilot cost carrier', () => {
   it('re-running over a half-written span does not add a second full-cost row', async () => {
     const INST = 'a5a5a5a5-0000-0000-0000-000000000002'
     await insertInstance(INST, 'copilot-cli')
-    // Simulate a crashed prior tick that persisted ONLY the 'output' row — and
-    // (arrival-order pricing) put the full span cost on it.
     await t.client.unsafe(`
       INSERT INTO attribution_record
         (instance_id, claude_session_id, teammate_id, region_id, org_unit_id, tool, model,
@@ -283,12 +259,11 @@ describe('ING-5 — deterministic Copilot cost carrier', () => {
          'output', 20, 0.091100, 9.110000, 'tier-2', 'telemetry-only',
          '2026-05-24T09:20:00Z', 'req-span-1');
     `)
-    // The next tick re-reads the whole span (input/output/cache-read).
     const reader = new StubReader(
       new Map([[INST, [copilotRec('input', 10), copilotRec('output', 20), copilotRec('cache-read', 50)]]]),
     )
     const res = await runReadJoiner(t.db, asReader(reader), { sessionIds: [INST] })
-    expect(res.attributionRowsWritten).toBe(2) // input + cache-read; output dedups
+    expect(res.attributionRowsWritten).toBe(2)
 
     const rows = await t.client<{ cost_usd: string; credit_sum: string; count: string }[]>`
       SELECT COUNT(*)::text AS count,
@@ -296,7 +271,6 @@ describe('ING-5 — deterministic Copilot cost carrier', () => {
              COALESCE(SUM(credit_qty), 0)::text AS credit_sum
       FROM attribution_record WHERE instance_id = ${INST}::uuid`
     expect(Number(rows[0]!.count)).toBe(3)
-    // The span is priced exactly once — no second full-cost row (ING-5).
     expect(Number(rows[0]!.cost_usd)).toBeCloseTo(0.0911, 4)
     expect(Number(rows[0]!.credit_sum)).toBeCloseTo(9.11, 4)
   })

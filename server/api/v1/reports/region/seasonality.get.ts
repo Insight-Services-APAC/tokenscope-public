@@ -1,17 +1,3 @@
-/*
- * GET /api/v1/reports/region/seasonality?month|from&to&region&ou? — the real
- * day-of-week × ISO-week seasonality heatmap for the Region scope at either width
- * (§6 merge; the retired `/reports/{across-regions,regional}/seasonality`).
- *
- * Same lane (`v_complete_usage`) at both widths, grouped by ISO week × ISO dow over
- * the active window — a calendar month by default (`?month`) or a custom
- * `[from, to]` range. Actual usage, never a synthesized curve.
- *
- * The §B `chargeDow` (Anthropic chargeback by day-of-week, bill lane) rides
- * alongside the §A cells and is NEVER summed with them.
- *
- * Lane firewall (build-design §7(7)): no `attribution_record` / raw `actual_spend`.
- */
 import { defineEventHandler, getValidatedQuery } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../utils/auth'
@@ -47,7 +33,6 @@ export default defineEventHandler(async (event): Promise<Seasonality> => {
   const query = await getValidatedQuery(event, (d) => Query.parse(d))
   const win = resolveReportWindow(query)
 
-  // Authz tx first, compute tx only for a cache-miss leader (plan D5/r1-M2).
   const req = await withRequestRls(event, (tx) =>
     resolveRegionRequest(event, tx, { region: query.region, ou: query.ou }),
   )

@@ -1,9 +1,3 @@
-/*
- * Anthropic reconciliation health — unit tests for the admin health/validation
- * logic (server/anthropic/health.ts + org-health.ts). Pure + client-injectable,
- * so no network/DB. The load-bearing safety property: the API key never leaks
- * into the OrgHealth output.
- */
 import { describe, it, expect } from 'vitest'
 import {
   ADMIN_KEY_PREFIX,
@@ -40,7 +34,6 @@ describe('validateKeyFormat — prefix vs api_kind', () => {
 describe('classifyProbe — status -> safe reason', () => {
   it('maps each status to its classified reason', () => {
     expect(classifyProbe({ ok: true, status: 200, parsed: true })).toBeNull()
-    // 400 is a REQUEST error (e.g. the missing ending_at), distinct from connect-failed.
     expect(classifyProbe({ ok: false, status: 400, parsed: false })).toBe('400-bad-request')
     expect(classifyProbe({ ok: false, status: 401, parsed: false })).toBe('401-unauthorized')
     expect(classifyProbe({ ok: false, status: 403, parsed: false })).toBe('403-forbidden-scope')

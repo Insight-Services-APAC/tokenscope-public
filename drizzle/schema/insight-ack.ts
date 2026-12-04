@@ -1,9 +1,3 @@
-/*
- * insight_ack (mig 0046) — per-(teammate, finding, month) dismissal of an
- * "Observed in your usage" insight card. Month-scoped (PO decision, brief
- * §7): a dismissed insight stays hidden for the calendar month and may
- * resurface next month if the pattern persists. RLS: teammate-self.
- */
 import { sql } from 'drizzle-orm'
 import { pgTable, uuid, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core'
 import { teammate } from './identity'

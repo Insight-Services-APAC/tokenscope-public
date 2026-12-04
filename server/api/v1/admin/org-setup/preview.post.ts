@@ -1,9 +1,3 @@
-/*
- * POST /api/v1/admin/org-setup/preview — who would move if the proposed region
- * leaders and new Business Units were saved: every person decided under the live
- * config with the proposal applied (docs/design/org-setup/00-spec.md). Writes
- * nothing. Platform-admin only.
- */
 import { createError, defineEventHandler } from 'h3'
 import { z } from 'zod'
 import { requireRole } from '../../../../auth/rbac'
@@ -15,7 +9,6 @@ import { fetchRegionOptions } from '../../../../reporting/regional'
 import { loadOrgSetupPreview } from '../../../../reconciliation/org-setup-read'
 import type { OrgSetupPreviewResponse } from '../../../../../shared/org-setup/contract'
 
-/** Most leaders, and most new units, one preview takes. */
 const ORG_SETUP_PREVIEW_MAX = 500
 
 const Oid = z.string().trim().min(1).max(200)

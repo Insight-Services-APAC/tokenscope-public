@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * GET /instances/{id}/project-resolve — emit-authed "is this code_hash billable
- * for the bearer's teammate on this env?". Same gate as /bearer (emit scope +
- * ownership). No existence oracle: unknown AND not-a-member both → billable:false.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID, createHash } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -50,7 +45,6 @@ beforeAll(async () => {
     .returning()
   strangerId = stranger!.id
 
-  // A project the OWNER is a member of, and one they are NOT a member of.
   await t.client.unsafe(`
     INSERT INTO project (id, code, code_hash, display_name, type, region_id, cost_owning_unit_id)
       VALUES ('${randomUUID()}','${MEMBER_CODE}','${MEMBER_HASH}','TokenScope AppDev','billable','${regionId}','${ouId}'),
@@ -80,7 +74,6 @@ async function emitTokenFor(teammateId: string): Promise<string> {
 function evt(instanceId: string, token: string, codeHash: string | null) {
   const qs = codeHash === null ? '' : `?code_hash=${encodeURIComponent(codeHash)}`
   return {
-    // h3 getQuery() reads event.path — provide it (real Nitro sets it from the URL).
     path: `/x${qs}`,
     context: { params: { instanceId } },
     node: {
@@ -155,8 +148,6 @@ describe('GET /instances/{id}/project-resolve', () => {
       data?: unknown
     }
     expect(notOwned.statusCode).toBe(404)
-    // Byte-identical to an unknown instance — a 403 (or any body difference)
-    // here would re-open the ownership oracle S5 deliberately closed (de1c74d).
     expect(
       { statusCode: notOwned.statusCode, statusMessage: notOwned.statusMessage, data: notOwned.data },
     ).toEqual({ statusCode: unknown.statusCode, statusMessage: unknown.statusMessage, data: unknown.data })

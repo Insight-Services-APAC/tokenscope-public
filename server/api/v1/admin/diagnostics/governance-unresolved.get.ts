@@ -1,14 +1,3 @@
-/*
- * GET /api/v1/admin/diagnostics/governance-unresolved — the operator surface
- * for the governance-unresolved bucket (design §4.0 point 3 / §8.4): rows
- * whose provider_org_id / provider_enterprise_id could not be resolved.
- * Showback-visible always; NEVER chargeable while unresolved. Every bucket is
- * a state to resolve, never a permanent sink — remediation is "register/link
- * the org", recheck is the POST action below.
- *
- * RBAC: platform-admin ONLY (mirrors ab-decomposition.get.ts — estate-wide,
- * money-adjacent diagnostics).
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
@@ -34,9 +23,6 @@ export default defineEventHandler(async (event) => {
           tx.execute<{ n: string }>(sql`SELECT count(*)::text AS n FROM pending_placement WHERE placed_at IS NULL AND provider_org_id IS NULL`),
         ])
 
-      // The actual money-impact view: unresolved-governance actual_spend rows,
-      // grouped by source (the remediation clue — which org/enterprise string
-      // needs registering/linking), with the showback dollars they represent.
       const bySource = await tx.execute<UnresolvedSourceRow>(sql`
         SELECT source, count(*)::text AS cnt, COALESCE(SUM(cost_usd), 0)::text AS cost_usd
         FROM actual_spend

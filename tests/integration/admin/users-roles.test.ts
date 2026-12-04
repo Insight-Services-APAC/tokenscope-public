@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * Wave-VI admin endpoints — users list + role-change PATCH.
- *
- * Pattern follows tests/integration/auth/persona-override.test.ts:
- * direct handler invocation against a mocked h3 event, real DB via
- * testcontainers. We assert RBAC (200/403/404), the role-change verdict
- * matrix, the audit-row shape, and the fail-closed property when the
- * verdict refuses (no UPDATE applied).
- *
- * The tests intentionally use unique region UUIDs per case where
- * relevant so admin-count snapshots stay deterministic across the
- * suite.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -34,8 +21,6 @@ beforeAll(async () => {
   process.env.DATABASE_URL = t.url
   vi.resetModules()
 
-  // Two regions, with admins in each + a developer in region A + a
-  // platform-admin (no region home — sits in region A for convenience).
   const [regionA] = await t.db
     .insert(schema.region)
     .values({ code: 'wvi-a', displayName: 'Wave VI A' })
@@ -98,10 +83,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-// ── Event factory ─────────────────────────────────────────────────
-// Compact shape lifted from tests/integration/auth/persona-override.test.ts
-// but generalised: path + method + body + routerParams are all parameters
-// so the same factory drives both the list GET and the per-id PATCH.
 function makeEvent(opts: {
   method?: string
   path: string
@@ -116,7 +97,6 @@ function makeEvent(opts: {
     cookies,
     method,
     path: opts.path,
-    // h3's getRouterParam reads event.context.params.
     context: { params: opts.routerParams ?? {} },
     node: {
       req: {
@@ -205,7 +185,6 @@ function devSession(): Session {
   }
 }
 
-// ── GET /api/v1/admin/users ────────────────────────────────────────
 describe('GET /api/v1/admin/users', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/users/index.get'))
@@ -291,7 +270,6 @@ describe('GET /api/v1/admin/users', () => {
   })
 })
 
-// ── PATCH /api/v1/admin/users/:id ─────────────────────────────────
 describe('PATCH /api/v1/admin/users/:id — role change', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/users/[id].patch'))
@@ -299,7 +277,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
   }
 
   beforeEach(async () => {
-    // Reset roles so each test starts from the same matrix.
     await t.db.execute(sql`UPDATE teammate SET role = 'admin' WHERE id IN (${sql.raw(`'${adminAId}'::uuid`)}, ${sql.raw(`'${adminA2Id}'::uuid`)}, ${sql.raw(`'${adminBId}'::uuid`)})`)
     await t.db.execute(sql`UPDATE teammate SET role = 'developer' WHERE id = ${devAId}::uuid`)
     await t.db.execute(sql`UPDATE teammate SET role = 'platform-admin' WHERE id = ${finopsId}::uuid`)
@@ -337,13 +314,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
     expect(audit[0]!.payload.targetEmail).toBe('dev-a@wvi.test')
   })
 
-  /*
-   * RETIRED ROLES, AT THE ROUTE. `canModifyHolderOf` / `canAssignRole` are proven
-   * as functions elsewhere, but rule 10 applies: only a route test sees the RBAC
-   * gate, the 403 translation, the row and the audit together. A retired role is
-   * `text` in the column and absent from `SELECTABLE_ROLES`, so nothing the
-   * compiler checks would catch a regression here.
-   */
   it('region admin modifying a RETIRED-role holder → 403 + role unchanged + no audit', async () => {
     await t.db.execute(sql`UPDATE teammate SET role = 'global-finops' WHERE id = ${devAId}::uuid`)
     const handler = await loadHandler()
@@ -354,12 +324,8 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
       routerParams: { id: devAId },
       initialSession: adminASession(),
     })
-    // The 403 must name the ACTUAL denial. This branch also fires for org-wide
-    // GRANTS, and a message mentioning only platform-admin tells a region admin
-    // the wrong reason when the target holds a retired role.
     await expect(handler(ev as never)).rejects.toMatchObject({
       statusCode: 403,
-      // Named by its label since #489 (roles shown by label, not raw code).
       data: { detail: expect.stringContaining('Global finance (retired)') },
     })
 
@@ -370,8 +336,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
   })
 
   it('platform-admin demoting a RETIRED-role holder → 200 + row moves + audit written', async () => {
-    // The other direction: retirement must not STRAND its holders. Somebody has
-    // to be able to move them off, or the role is unassignable AND permanent.
     await t.db.execute(sql`UPDATE teammate SET role = 'global-finops' WHERE id = ${devAId}::uuid`)
     const handler = await loadHandler()
     const ev = makeEvent({
@@ -392,13 +356,7 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
   })
 
   it('ASSIGNING a retired role is refused even for platform-admin', async () => {
-    // Retirement is one-way. The role stays in the enum only so historical rows
-    // render a label; nothing may move a teammate back onto it.
     //
-    // 403, not 400: the value is still a member of ROLES, so it passes schema
-    // validation and is refused by canAssignRole. Retirement is an AUTHORIZATION
-    // rule here, not a vocabulary one — which is why dropping it from
-    // SELECTABLE_ROLES (a UI concern) could never have been the whole fix.
     const handler = await loadHandler()
     const ev = makeEvent({
       method: 'PATCH',
@@ -450,9 +408,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
   })
 
   it('demoting the last Region admin in region B → allowed (the role can no longer be granted, so its holders must be demotable)', async () => {
-    // Region B has only adminB. Before Region admin was retired this was 409
-    // last-admin-protected, with "promote a second admin first" as the way out;
-    // that way out is gone (canAssignRole refuses `admin`), so the guard went too.
     const handler = await loadHandler()
     const ev = makeEvent({
       method: 'PATCH',
@@ -469,7 +424,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
 
   it('demoting admin A while admin A2 is also admin → allowed (count > 1)', async () => {
     const handler = await loadHandler()
-    // Use finops as caller so the self-demote gate isn't triggered.
     const ev = makeEvent({
       method: 'PATCH',
       path: `/api/v1/admin/users/${adminAId}`,
@@ -561,7 +515,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
     await expect(handler(ev as never)).rejects.toBeDefined()
   })
 
-  // ── Privilege-escalation guard (adversarial R1 HIGH) ──────────────
   it('region admin promoting a developer → platform-admin → 403 role-grant + role unchanged', async () => {
     const handler = await loadHandler()
     const ev = makeEvent({
@@ -573,12 +526,10 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
     })
     await expect(handler(ev as never)).rejects.toMatchObject({ statusCode: 403 })
     const rows = await t.client<{ role: string }[]>`SELECT role FROM teammate WHERE id = ${devAId}`
-    expect(rows[0]!.role).toBe('developer') // unchanged
+    expect(rows[0]!.role).toBe('developer')
   })
 
   it('region admin cannot modify a teammate who already holds an org-wide role → 403', async () => {
-    // finops sits in region A for convenience, so region-scope passes; the
-    // block must come from canAssignRole on the TARGET's org-wide role.
     const handler = await loadHandler()
     const ev = makeEvent({
       method: 'PATCH',
@@ -589,7 +540,7 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
     })
     await expect(handler(ev as never)).rejects.toMatchObject({ statusCode: 403 })
     const rows = await t.client<{ role: string }[]>`SELECT role FROM teammate WHERE id = ${finopsId}`
-    expect(rows[0]!.role).toBe('platform-admin') // unchanged
+    expect(rows[0]!.role).toBe('platform-admin')
   })
 
   it('platform-admin (org-wide) CAN promote a developer → platform-admin', async () => {
@@ -606,7 +557,6 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
   })
 })
 
-// ── GET /api/v1/admin/audit ────────────────────────────────────────
 describe('GET /api/v1/admin/audit', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/audit/index.get'))
@@ -638,11 +588,6 @@ describe('GET /api/v1/admin/audit', () => {
   })
 
   it('admin sees their region`s audit footprint; platform-admin sees all', async () => {
-    // Generate two role-change events: one in region A (admin A2 demoting dev A)
-    // and one in region B (finops demoting admin B → manager — region B has
-    // only one admin so that would fail; promote dev → admin won't work either
-    // since there's no dev in B. We seed an audit row directly to keep the
-    // test focused on the region-scope filter, not on the mutation chain.)
     const patch = await loadPatchHandler()
     const ev = makeEvent({
       method: 'PATCH',
@@ -653,7 +598,6 @@ describe('GET /api/v1/admin/audit', () => {
     })
     await patch(ev as never)
 
-    // Manually insert a region-B audit row (actor in region B).
     await t.db.execute(sql`
       INSERT INTO audit_event (event_type, actor_teammate_id, actor_system, subject_kind, subject_id, payload)
       VALUES ('teammate-role-changed', ${adminBId}::uuid, 'admin-ui', 'teammate', ${adminBId}::uuid, '{"previousRole":"admin","newRole":"admin"}'::jsonb)
@@ -661,17 +605,15 @@ describe('GET /api/v1/admin/audit', () => {
 
     const handler = await loadHandler()
 
-    // Admin A sees only region-A actor/subject events.
     const evA = makeEvent({
       path: `/api/v1/admin/audit?limit=200`,
       initialSession: adminASession(),
     })
     const resultA = (await handler(evA as never)) as { events: { actorEmail: string | null; subjectId: string | null }[] }
     const aSubjects = resultA.events.map((e) => e.subjectId)
-    expect(aSubjects).toContain(devAId) // region-A subject visible
-    expect(aSubjects).not.toContain(adminBId) // region-B subject filtered out
+    expect(aSubjects).toContain(devAId)
+    expect(aSubjects).not.toContain(adminBId)
 
-    // platform-admin sees both.
     const evF = makeEvent({
       path: `/api/v1/admin/audit?limit=200`,
       initialSession: orgWideSession(),
@@ -692,7 +634,6 @@ describe('GET /api/v1/admin/audit', () => {
   })
 
   it('eventType filter narrows', async () => {
-    // Seed two distinct event types.
     await t.db.execute(sql`
       INSERT INTO audit_event (event_type, actor_teammate_id, actor_system, subject_kind, subject_id, payload)
       VALUES
@@ -746,22 +687,17 @@ describe('GET /api/v1/admin/audit', () => {
     expect(result.events[0]!.actorTeammateId).toBe(adminA2Id)
   })
 
-  // Nested so the enclosing beforeEach (roles reset, audit_event emptied) runs first.
   describe('GET /api/v1/admin/audit/facets', () => {
     async function loadFacets() {
       return (await import('../../../server/api/v1/admin/audit/facets.get'))
         .default as (event: unknown) => Promise<unknown>
     }
     interface Facets {
-      eventTypes: string[]
-      actors: { teammateId: string; email: string | null }[]
-      systems: string[]
+      actors: { teammateId: string; name: string | null; email: string | null }[]
       truncated: boolean
     }
 
     beforeEach(async () => {
-      // Region A: a teammate actor; region B: another; plus a system actor on
-      // each side, visible to a region admin only through a teammate subject.
       await t.db.execute(sql`
         INSERT INTO audit_event (event_type, actor_teammate_id, actor_system, subject_kind, subject_id, payload)
         VALUES
@@ -772,20 +708,17 @@ describe('GET /api/v1/admin/audit', () => {
       `)
     })
 
-    it('platform-admin is offered every event type, teammate actor and system actor', async () => {
+    it('platform-admin is offered the people who acted lately in either region, and no event or system lists', async () => {
       const res = (await (await loadFacets())(makeEvent({ path: '/api/v1/admin/audit/facets', initialSession: orgWideSession() }) as never)) as Facets
-      expect(res.eventTypes).toEqual(['region-a-only', 'region-b-only', 'sys-on-a', 'sys-on-b'])
+      expect(Object.keys(res).sort()).toEqual(['actors', 'truncated'])
       expect(res.actors.map((a) => a.teammateId).sort()).toEqual([adminAId, adminBId].sort())
       expect(res.actors.find((a) => a.teammateId === adminAId)?.email).toBe('admin-a@wvi.test')
-      expect(res.systems).toEqual(['b-only-sync', 'nightly-sync'])
       expect(res.truncated).toBe(false)
     })
 
-    it('a region admin is offered only options drawn from events they can read', async () => {
+    it('a region admin is offered only the people behind events they can read', async () => {
       const res = (await (await loadFacets())(makeEvent({ path: '/api/v1/admin/audit/facets', initialSession: adminASession() }) as never)) as Facets
-      expect(res.eventTypes).toEqual(['region-a-only', 'sys-on-a'])
       expect(res.actors.map((a) => a.teammateId)).toEqual([adminAId])
-      expect(res.systems).toEqual(['nightly-sync'])
     })
 
     it('developer caller → 403 forbidden', async () => {
@@ -796,7 +729,6 @@ describe('GET /api/v1/admin/audit', () => {
   })
 })
 
-// ── GET /api/v1/admin/settings ────────────────────────────────────
 describe('GET /api/v1/admin/settings', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/settings/index.get'))
@@ -812,8 +744,6 @@ describe('GET /api/v1/admin/settings', () => {
   it('admin → returns sectioned read-only config; NEVER includes secret material', async () => {
     process.env.NUXT_OIDC_AUTH_DEV_MODE = 'true'
     process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL = 'bootstrap@wvi.test'
-    // R1 F1: provider key is `entra`, not `microsoft`. Match the env
-    // var names set by infra/modules/container-app.bicep.
     process.env.NUXT_OIDC_PROVIDERS_ENTRA_TENANT_ID = 'tenant-abc'
     process.env.NUXT_OIDC_PROVIDERS_ENTRA_CLIENT_ID = 'client-abc'
     const handler = await loadHandler()
@@ -828,30 +758,19 @@ describe('GET /api/v1/admin/settings', () => {
       region: { id: string } | null
     }
     expect(result.auth.devMode).toBe(true)
-    // S8: the boolean, not the address. The operational question is whether a
-    // bootstrap admin is configured; the address itself is an account
-    // identifier this tier has no reason to read.
     expect(result.auth.bootstrapAdminConfigured).toBe(true)
     expect(result.entra.tenantId).toBe('tenant-abc')
     expect(result.region?.id).toBe(regionAId)
 
-    // Non-leak invariant — serialised shape must not carry any of the
-    // canonical secret keys.
     const serialised = JSON.stringify(result)
     for (const banned of ['clientSecret', 'CLIENT_SECRET', 'SESSION_SECRET', 'HMAC_SESSION_KEY', 'sessionSecret']) {
       expect(serialised).not.toContain(banned)
     }
-    // S8: nor the bootstrap address itself, in any field. Asserting the
-    // configured-boolean alone would still pass if the address leaked
-    // somewhere else in the payload.
     expect(serialised).not.toContain('bootstrap@wvi.test')
     expect(serialised).not.toContain('@')
   })
 
   it('admin → settings never carries connection detail from a probe error', async () => {
-    // S8 redacts probe errors to a reason enum. This asserts the payload
-    // carries no host/port/database substring from a postgres-js style error,
-    // which is what the raw driver message used to embed.
     process.env.NUXT_OIDC_AUTH_DEV_MODE = 'true'
     const handler = await loadHandler()
     const ev = makeEvent({
@@ -874,7 +793,6 @@ describe('GET /api/v1/admin/settings', () => {
   })
 })
 
-// ── GET /api/v1/admin/diagnostics ──────────────────────────────────
 describe('GET /api/v1/admin/diagnostics', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/diagnostics/index.get'))
@@ -899,7 +817,6 @@ describe('GET /api/v1/admin/diagnostics', () => {
     expect(result.postgres.latencyMs).toBeGreaterThanOrEqual(0)
     expect(result.redis.unavailable).toBe(true)
     expect(result.queues.unavailable).toBe(true)
-    // Worker-execution-health block is always present (empty when no runs).
     expect(Array.isArray(result.workers)).toBe(true)
     expect(Array.isArray(result.lastSync)).toBe(true)
     expect(typeof result.nodeEnv).toBe('string')

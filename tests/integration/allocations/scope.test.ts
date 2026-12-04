@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * Epic 12 allocator — org-scope authorization contract.
- *
- * Security regression for the manager privilege-escalation finding: a
- * `manager` must only see/act on allocations whose project's
- * cost_owning_unit is within their own org subtree; admin / global-finops
- * are unbounded. The velocity rollup must not widen past the caller's
- * subtree when an ancestor/root ouId is supplied.
- *
- * Asserts the APP-LEVEL predicate (server/auth/allocation-scope.ts) and
- * the velocity ouscope clamp — these are the live gate. RLS itself is
- * bypassed here because the test connects as the table owner (same as
- * the running app until Epic 10's non-owner role lands), which is exactly
- * why the app-level predicate must carry the boundary.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -32,9 +17,6 @@ let devAlphaId: string
 let devBetaId: string
 let allocAlphaId: string
 let allocBetaId: string
-// S3 part (c) — a second region, so the region-clamp fix to allocationScopePredicate
-// (previously `role IN ('admin','global-finops')` was FULLY unbounded across every
-// region) has something to actually clamp against.
 let regionBId: string
 let allocRegionBId: string
 
@@ -81,11 +63,6 @@ beforeAll(async () => {
     .returning()
   rootOuId = root!.id
 
-  // S3 part (a): alpha/beta are genuine, parented children of `root` — parent_id
-  // set (not just a path that LOOKS nested) — so a manager/developer whose own
-  // home is alpha/beta passes placedBelowRegionRootPredicate() and this fixture
-  // actually exercises the subtree clamp rather than accidentally passing
-  // vacuously the way an un-parented "child" would now fail closed.
   const [alpha, beta] = await t.db
     .insert(schema.orgUnit)
     .values([
@@ -119,12 +96,6 @@ beforeAll(async () => {
   allocAlphaId = await makeAllocation(projAlpha!.id, '10000.00')
   allocBetaId = await makeAllocation(projBeta!.id, '20000.00')
 
-  // S3 part (c) — a SECOND region (fixture pattern: tests/integration/admin/
-  // region-rbac.test.ts:20-45), so allocationScopePredicate's region clamp has
-  // something real to clamp against: before S3, `role IN ('admin','global-finops')`
-  // was unbounded across EVERY region, so a region-A admin could see/act on a
-  // region-B allocation. This unit is its own genuine (parentless) region root —
-  // no test places a manager/developer caller there, so it needs no parent_id.
   const [regionB] = await t.db.insert(schema.region).values({ code: 'emea-s', displayName: 'EMEA' }).returning()
   regionBId = regionB!.id
   const [ouB] = await t.db
@@ -137,7 +108,6 @@ beforeAll(async () => {
     .returning()
   allocRegionBId = await makeAllocation(projRegionB!.id, '5000.00')
 
-  // Velocity needs attribution rows in the current week for each dev.
   const [rc] = await t.db
     .select({ id: schema.rateCard.id, version: schema.rateCard.version })
     .from(schema.rateCard)
@@ -184,7 +154,6 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-/** Run the list-scope predicate as a given role/orgPath; return ids seen. */
 async function listAllocationIds(role: string, orgPath: string): Promise<string[]> {
   return withRlsContext(
     t.db as never,
@@ -237,7 +206,6 @@ describe('allocation detail/patch scope predicate', () => {
         return [...rows][0]
       },
     )
-    // No row → the handler throws 404 before any UPDATE/INSERT.
     expect(seen).toBeUndefined()
   })
 
@@ -261,11 +229,6 @@ describe('allocation detail/patch scope predicate', () => {
 })
 
 describe('allocation scope predicate — region clamp (S3 part c)', () => {
-  // Before S3, allocationScopePredicate short-circuited TRUE for role IN
-  // ('admin','global-finops') with NO region term at all — a region-A admin could
-  // list, count, AND act on a region-B allocation. The fix wraps the region clamp
-  // around the ownership check exactly like orgSubtreeScopePredicate; admin stays
-  // unbounded WITHIN their own region, never across regions.
   it("a region-A admin's list AND count exclude the region-B allocation", async () => {
     const ids = await listAllocationIds('admin', ALPHA_PATH)
     expect(ids).toContain(allocAlphaId)
@@ -281,8 +244,6 @@ describe('allocation scope predicate — region clamp (S3 part c)', () => {
         return Number([...rows][0]!.n)
       },
     )
-    // Exactly alpha + beta — never the region-B allocation (paging count parity
-    // with the list, allocations/index.get.ts:48/:55).
     expect(count).toBe(2)
   })
 
@@ -301,8 +262,6 @@ describe('allocation scope predicate — region clamp (S3 part c)', () => {
         return [...rows][0]
       },
     )
-    // No row → the WRITE handlers ([id].patch.ts, topups.post.ts) 404 before any
-    // UPDATE/INSERT — the exact "escalation via cross-region write" this fix closes.
     expect(seen).toBeUndefined()
   })
 
@@ -314,7 +273,6 @@ describe('allocation scope predicate — region clamp (S3 part c)', () => {
   })
 })
 
-/** Run the velocity ouscope clamp for a role/orgPath against a focus ouId. */
 async function velocityTeammateEmails(role: string, orgPath: string, ouId: string): Promise<string[]> {
   return withRlsContext(
     t.db as never,

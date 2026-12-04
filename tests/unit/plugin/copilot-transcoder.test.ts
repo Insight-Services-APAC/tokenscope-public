@@ -1,27 +1,3 @@
-/*
- * Copilot transcoder — two MANDATORY MERGE-BLOCKER tests.
- *
- * ⚠️  BLOCKER TEST 1 — DOUBLE-COUNT GUARD:
- *   A Copilot trace carries BOTH a parent `invoke_agent` span AND a child `chat`
- *   span with IDENTICAL token totals. transcodeChatSpans MUST emit ONLY the `chat`
- *   span. Counting both is a 2× silent overspend (locked decision §3.3, spec §4).
- *   This test is the ONLY machine-enforced guard against that regression.
- *
- * ⚠️  BLOCKER TEST 2 — RE-FORWARD IDEMPOTENCY:
- *   The file-forwarder may forward the same spans more than once (hook lifecycle
- *   guarantees at-least-once, NOT exactly-once). Transcoding + writing the SAME
- *   fixture spans twice MUST produce EXACTLY ONE record set because:
- *     ts_event = span endTime (stable)
- *     session.id = gen_ai.conversation.id (stable)
- *     request_id = spanId (stable)
- *   Together these reproduce the same dedup key, and the joiner's
- *   `ON CONFLICT DO NOTHING` on
- *   `UNIQUE (instance_id, COALESCE(claude_session_id,''), ts_event, token_type, model,
- *            COALESCE(source_run_id,''))` (migration 0017 + Slice 4 extension)
- *   makes the second write a no-op.
- *
- * Tests are pure (no network, no DB, no Azure).
- */
 import { describe, it, expect } from 'vitest'
 import {
   transcodeChatSpans,
@@ -31,11 +7,7 @@ import {
 } from '../../../plugin/scripts/otlp-logs.mjs'
 import { SIGNAL_WIRE_COLUMNS } from '../../../server/azure/reader'
 
-// ── fixture helpers ───────────────────────────────────────────────────────────
-
-/** A pair of file-exporter-shape spans (chat + invoke_agent) from fixture s1. */
 const FILE_EXPORTER_FIXTURE = [
-  // chat span (authoritative per-call token counts — MUST be included)
   {
     type: 'span',
     traceId: '759c21a2e61b5b74dbab70522c76e39d',
@@ -61,7 +33,6 @@ const FILE_EXPORTER_FIXTURE = [
       },
     },
   },
-  // invoke_agent span (session rollup — carries SAME token totals — MUST be EXCLUDED)
   {
     type: 'span',
     traceId: '759c21a2e61b5b74dbab70522c76e39d',
@@ -74,7 +45,7 @@ const FILE_EXPORTER_FIXTURE = [
       'gen_ai.operation.name': 'invoke_agent',
       'gen_ai.request.model': 'claude-sonnet-4.6',
       'gen_ai.conversation.id': 'e4dbfec0-ac93-4dd8-b953-ac8c13a8e2c7',
-      'gen_ai.usage.input_tokens': 24278,   // SAME totals as chat — double-count trap
+      'gen_ai.usage.input_tokens': 24278,
       'gen_ai.usage.output_tokens': 5,
       'gen_ai.usage.cache_creation_input_tokens': 24275,
       'github.copilot.nano_aiu': 9111525000,
@@ -89,9 +60,7 @@ const FILE_EXPORTER_FIXTURE = [
   },
 ]
 
-/** OTLP/HTTP wire-shape fixture from s2-wire-traces.json (chat + invoke_agent). */
 const WIRE_SHAPE_SPANS = [
-  // chat span — OTLP wire shape with [{key, value}] attributes
   {
     traceId: '32c644f027f5e6e6592e2ce210b0f6e4',
     spanId: '74744ebe38f16e43',
@@ -112,7 +81,6 @@ const WIRE_SHAPE_SPANS = [
       { key: 'tokenscope.instance_id', value: { stringValue: '11111111-2222-3333-4444-555555555555' } },
     ]},
   },
-  // invoke_agent span — MUST be excluded (same totals = double-count trap)
   {
     traceId: '32c644f027f5e6e6592e2ce210b0f6e4',
     spanId: '55fc618ff6b10149',
@@ -137,34 +105,26 @@ const WIRE_SHAPE_SPANS = [
 
 const TEST_INSTANCE_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 
-// ── BLOCKER TEST 1 — DOUBLE-COUNT GUARD ──────────────────────────────────────
-
 describe('transcodeChatSpans — double-count guard (MERGE BLOCKER)', () => {
   it('file-exporter shape: emits ONLY the chat span, NOT the invoke_agent parent', () => {
     const records = transcodeChatSpans(FILE_EXPORTER_FIXTURE, { instanceId: TEST_INSTANCE_ID })
 
-    // EXACTLY ONE record from this fixture (the chat span)
     expect(records).toHaveLength(1)
 
     const rec = records[0]
-    // Must carry the chat span's identity
-    expect(getAttr(rec.attributes, 'request_id')).toBe('6aa338d61c491603') // chat span id
+    expect(getAttr(rec.attributes, 'request_id')).toBe('6aa338d61c491603')
     expect(getAttr(rec.attributes, 'session.id')).toBe('e4dbfec0-ac93-4dd8-b953-ac8c13a8e2c7')
     expect(getAttr(rec.attributes, 'model')).toBe('claude-sonnet-4.6')
 
-    // Token counts from the chat span
     expect(getIntAttr(rec.attributes, 'input_tokens')).toBe(24278)
     expect(getIntAttr(rec.attributes, 'output_tokens')).toBe(5)
     expect(getIntAttr(rec.attributes, 'cache_creation_tokens')).toBe(24275)
 
-    // event.name must be api_request (the shape the joiner reads)
     expect(getAttr(rec.attributes, 'event.name')).toBe('api_request')
     expect(rec.body?.stringValue).toBe('api_request')
 
-    // AI credits carried for server-side pricing (NOT converted to USD here)
     const nanoAiu = getDoubleAttr(rec.attributes, 'github.copilot.nano_aiu')
     expect(nanoAiu).toBe(9111525000)
-    // Verify that nano_aiu → credits = 9.11 (/ 1e9); cost at server = 9.11 × $0.01 ≈ $0.0911
     expect(nanoAiu / 1e9 * 0.01).toBeCloseTo(0.0911, 3)
   })
 
@@ -174,7 +134,7 @@ describe('transcodeChatSpans — double-count guard (MERGE BLOCKER)', () => {
     expect(records).toHaveLength(1)
 
     const rec = records[0]
-    expect(getAttr(rec.attributes, 'request_id')).toBe('74744ebe38f16e43') // chat span id
+    expect(getAttr(rec.attributes, 'request_id')).toBe('74744ebe38f16e43')
     expect(getAttr(rec.attributes, 'session.id')).toBe('57252745-c54f-42e2-a75c-1bc95c08cb31')
     expect(getIntAttr(rec.attributes, 'input_tokens')).toBe(16924)
     expect(getIntAttr(rec.attributes, 'output_tokens')).toBe(5)
@@ -199,7 +159,7 @@ describe('transcodeChatSpans — double-count guard (MERGE BLOCKER)', () => {
         'gen_ai.conversation.id': 'conv1',
         'gen_ai.usage.input_tokens': 100,
         'gen_ai.usage.output_tokens': 20,
-        'gen_ai.usage.cache_creation_input_tokens': 80, // CLI FLAT (VERIFIED)
+        'gen_ai.usage.cache_creation_input_tokens': 80,
       },
     }
     const nestedKeySpan = {
@@ -210,7 +170,7 @@ describe('transcodeChatSpans — double-count guard (MERGE BLOCKER)', () => {
         'gen_ai.conversation.id': 'conv2',
         'gen_ai.usage.input_tokens': 100,
         'gen_ai.usage.output_tokens': 20,
-        'gen_ai.usage.cache_creation.input_tokens': 80, // VS Code nested
+        'gen_ai.usage.cache_creation.input_tokens': 80,
       },
     }
     const flatRecs = transcodeChatSpans([flatKeySpan], { instanceId: TEST_INSTANCE_ID })
@@ -224,16 +184,8 @@ describe('transcodeChatSpans — double-count guard (MERGE BLOCKER)', () => {
   })
 })
 
-// ── BLOCKER TEST 2 — RE-FORWARD IDEMPOTENCY ───────────────────────────────────
-
 describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => {
   it('transcoding + encoding the SAME fixture twice produces IDENTICAL protobuf bytes', () => {
-    // The dedup key is: (instance_id, COALESCE(claude_session_id,''), ts_event,
-    //   token_type, model, COALESCE(source_run_id,''))
-    // ts_event = span endTime (stable across re-forwards)
-    // session.id = gen_ai.conversation.id (stable)
-    // request_id / source_run_id = spanId (stable)
-    // → identical bytes → ON CONFLICT DO NOTHING → exactly one row
     const spans = FILE_EXPORTER_FIXTURE.filter((s) => s.attributes['gen_ai.operation.name'] === 'chat')
 
     const records1 = transcodeChatSpans(spans, { instanceId: TEST_INSTANCE_ID, projectCodeHash: 'abc' })
@@ -245,7 +197,6 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
     const proto1 = encodeExportLogsServiceRequest(payload1)
     const proto2 = encodeExportLogsServiceRequest(payload2)
 
-    // Byte-identical protobuf → identical dedup tuple → DB dedup = exactly one row
     expect(proto1).toEqual(proto2)
   })
 
@@ -253,7 +204,6 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
     const chatSpan = FILE_EXPORTER_FIXTURE[0]
     const records = transcodeChatSpans([chatSpan], { instanceId: TEST_INSTANCE_ID })
 
-    // endTime = [1780825137, 573805196] → nanos = 1780825137 * 1e9 + 573805196
     const expectedNs = BigInt(1780825137) * 1000000000n + BigInt(573805196)
     expect(BigInt(records[0].timeUnixNano)).toBe(expectedNs)
   })
@@ -265,22 +215,10 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
   })
 
   it('an absurdly long timestamp attribute falls back instead of becoming a timestamp', () => {
-    /*
-     * Two separate bounds, and this covers what each is for. The RAW length is
-     * checked before trim/Date.parse/regex touch the value, so the scans cannot
-     * be driven by an emitter-chosen string. The DIGIT cap is semantic: a real
-     * nanosecond instant is 19 digits, so a 50-digit value is not a timestamp
-     * and must not be written as a far-future one.
-     */
-    // '9'.repeat(25) is the case the digit cap ALONE lets through: 25 digits is
-    // under the 40-digit limit but far above 2^64-1, and timeUnixNano is encoded
-    // with writeBigUInt64LE, which THROWS there — losing the whole batch rather
-    // than one field.
     for (const bogus of ['9'.repeat(25), '9'.repeat(50), '9'.repeat(5000)]) {
       const chatSpan = { ...WIRE_SHAPE_SPANS[0], endTimeUnixNano: bogus }
       const records = transcodeChatSpans([chatSpan], { instanceId: TEST_INSTANCE_ID })
       expect(records[0].timeUnixNano).not.toBe(bogus)
-      // Fell back to "now", so it is a plausible recent instant, not 10^49 ns.
       expect(BigInt(records[0].timeUnixNano)).toBeLessThan(BigInt(Date.now() + 60_000) * 1000000n)
     }
   })
@@ -290,11 +228,9 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
     const records = transcodeChatSpans(FILE_EXPORTER_FIXTURE, { instanceId: ATTESTED })
     const payload = buildCopilotOtlpPayload(records, ATTESTED, null)
 
-    // Resource attrs must carry our attested ID, not the fixture's span value
     const resAttrs = payload.resourceLogs[0].resource.attributes
     const instId = resAttrs.find((a: { key: string }) => a.key === 'tokenscope.instance_id')
     expect(instId?.value?.stringValue).toBe(ATTESTED)
-    // The fixture spans carry '11111111-...' — must NOT appear in resource attrs
     expect(instId?.value?.stringValue).not.toBe('11111111-2222-3333-4444-555555555555')
   })
 
@@ -334,7 +270,6 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
 
   it('org stamp: omitted when githubOrg is null/absent (untagged-enterprise is acceptable)', () => {
     const records = transcodeChatSpans(FILE_EXPORTER_FIXTURE.slice(0, 1), { instanceId: TEST_INSTANCE_ID })
-    // No opts at all (back-compat) and explicit null both omit the org attrs.
     for (const payload of [
       buildCopilotOtlpPayload(records, TEST_INSTANCE_ID, null),
       buildCopilotOtlpPayload(records, TEST_INSTANCE_ID, null, { githubOrg: null }),
@@ -345,12 +280,6 @@ describe('transcodeChatSpans — re-forward idempotency (MERGE BLOCKER)', () => 
     }
   })
 })
-
-// ── L4 — M2 regression: string + garbage token counts (L3/L4 guard) ───────────
-// Ensures resolveTokenCount never throws — a throw propagates through
-// transcodeChatSpans and, since readNewSpans advances the file offset BEFORE
-// transcoding, the whole batch would be permanently lost (the M2 batch-loss bug).
-// Tests use adversarial token-count strings that were previously missing coverage.
 
 describe('resolveTokenCount — batch-loss prevention (L3/L4 regression)', () => {
   const makeSpan = (overrides: Record<string, unknown>) => ({
@@ -370,7 +299,6 @@ describe('resolveTokenCount — batch-loss prevention (L3/L4 regression)', () =>
 
   it('float-string token count ("24278.0") — transcodes without throwing, rounds to integer', () => {
     const span = makeSpan({ 'gen_ai.usage.input_tokens': '24278.0' })
-    // Must not throw — the key invariant: batch survives one bad attribute
     expect(() => transcodeChatSpans([span], { instanceId: TEST_INSTANCE_ID })).not.toThrow()
     const records = transcodeChatSpans([span], { instanceId: TEST_INSTANCE_ID })
     expect(records).toHaveLength(1)
@@ -382,7 +310,6 @@ describe('resolveTokenCount — batch-loss prevention (L3/L4 regression)', () =>
     expect(() => transcodeChatSpans([span], { instanceId: TEST_INSTANCE_ID })).not.toThrow()
     const records = transcodeChatSpans([span], { instanceId: TEST_INSTANCE_ID })
     expect(records).toHaveLength(1)
-    // Graceful degradation: bad count → 0 (not throw)
     expect(getIntAttr(records[0].attributes, 'input_tokens')).toBe(0)
   })
 
@@ -403,21 +330,12 @@ describe('resolveTokenCount — batch-loss prevention (L3/L4 regression)', () =>
   })
 
   it('integer-string token count ("16924") — still uses BigInt precision path', () => {
-    // Pure integer strings must continue to use the BigInt precision path
-    // (avoids Number() rounding above 2^53).
     const span = makeSpan({ 'gen_ai.usage.input_tokens': '16924' })
     const records = transcodeChatSpans([span], { instanceId: TEST_INSTANCE_ID })
     expect(records).toHaveLength(1)
     expect(getIntAttr(records[0].attributes, 'input_tokens')).toBe(16924)
   })
 })
-
-// ── R1/R2 — sibling numeric paths: nano_aiu (double) + timestamps ──────────────
-// The token-count guard above is one of THREE numeric emit paths. A garbage
-// nano_aiu was shipped as a NaN double (silent server-side cost loss); a garbage
-// timestamp threw in BigInt() (whole-batch loss, same class as the token bug). The
-// single numeric chokepoint (safeNonNegNumber + garbage-safe resolveTimeUnixNano)
-// closes both; these pin it so neither regresses.
 
 describe('nano_aiu — garbage drops the attr, never ships a NaN double (R2)', () => {
   const makeSpan = (nano: unknown) => ({
@@ -475,14 +393,6 @@ describe('resolveTimeUnixNano — garbage timestamp never throws (R1 batch-loss)
   })
 })
 
-// ── query_source — main-vs-aux lane (aux-overhead detector activation) ─────────
-// The reader parses `Attributes['query_source']` (reader.ts:~293 `_qsrc`) and the
-// aux-overhead detector (insights.ts:353) splits 'main' vs any other non-NULL
-// value (NULL excluded). Before this fix the Copilot transcoder never emitted the
-// attr → every Copilot record's query_source was NULL → the detector silently
-// never fired for Copilot users. The Copilot signal is `github.copilot.initiator`
-// on the `chat` span ('user' → main; otherwise → aux). Default 'main' when absent.
-
 describe('transcodeChatSpans — query_source (aux-overhead activation)', () => {
   const makeChatSpan = (overrides: Record<string, unknown>) => ({
     type: 'span',
@@ -499,8 +409,6 @@ describe('transcodeChatSpans — query_source (aux-overhead activation)', () => 
   })
 
   it("user-initiated chat → query_source 'main'", () => {
-    // Evidence: docs/background/copilot-otel-spike/s1-file-exporter.jsonl line 1
-    // carries "github.copilot.initiator":"user" on the chat span.
     const recs = transcodeChatSpans([makeChatSpan({ 'github.copilot.initiator': 'user' })], {
       instanceId: TEST_INSTANCE_ID,
     })
@@ -509,32 +417,23 @@ describe('transcodeChatSpans — query_source (aux-overhead activation)', () => 
   })
 
   it("auto-initiated chat → query_source 'auto' (the aux lane the detector counts)", () => {
-    // 'auto' is the Copilot analogue of Claude's aux lanes (e.g.
-    // side_question): a system/background call, not the user's
-    // conversation. The detector keys only on '== main' vs not.
     const recs = transcodeChatSpans([makeChatSpan({ 'github.copilot.initiator': 'auto' })], {
       instanceId: TEST_INSTANCE_ID,
     })
     expect(recs).toHaveLength(1)
     const qs = getAttr(recs[0].attributes, 'query_source')
     expect(qs).toBe('auto')
-    // Contract with the detector: a non-'main', non-null value counts as aux.
     expect(qs).not.toBe('main')
     expect(qs).not.toBeUndefined()
   })
 
   it("initiator absent → defaults to 'main' (tolerant; schema matches Claude)", () => {
-    // The wire attr MUST always be present so the joiner never stores NULL for a
-    // Copilot record solely because the signal was missing (the original bug was
-    // a MISSING field, distinct from a legitimately unknown lane).
     const recs = transcodeChatSpans([makeChatSpan({})], { instanceId: TEST_INSTANCE_ID })
     expect(recs).toHaveLength(1)
     expect(getAttr(recs[0].attributes, 'query_source')).toBe('main')
   })
 
   it('query_source is emitted on EVERY chat record (never silently absent)', () => {
-    // Regression guard for the latent bug: the attr must be present regardless of
-    // the initiator signal, so the reader's `_qsrc` is never NULL-by-omission.
     const recs = transcodeChatSpans(
       [
         makeChatSpan({ 'github.copilot.initiator': 'user', 'gen_ai.conversation.id': 'c1' }),
@@ -567,15 +466,6 @@ describe('transcodeChatSpans — query_source (aux-overhead activation)', () => 
     expect(getAttr(recs[0].attributes, 'query_source')).toBe('auto')
   })
 })
-
-// ── transcodeSignalSpans — behavioural usage signals (NON-billing lane) ────────
-// Copilot spans carry behavioural signals (tool/MCP surface, context saturation,
-// turn churn) that drive the MS token-efficiency nudges. transcodeSignalSpans
-// emits them as a SEPARATE event.name='usage_signal' stream with NO token attrs,
-// so the token reader never sees them and billing carries zero risk.
-// Source mapping is 1:1 (design: docs/design/copilot-usage-signals.md):
-//   chat → tool_count (gen_ai.tool.definitions len) + ctx_pct (usage_info event)
-//   invoke_agent → mcp_count (mcp_server_names len) + turn_count
 
 const TOOL_DEFS = (n: number) =>
   JSON.stringify(Array.from({ length: n }, (_, i) => ({ type: 'function', name: `t${i}` })))
@@ -626,9 +516,7 @@ describe('transcodeSignalSpans — chat-span signals (tool_count + ctx_pct)', ()
     expect(getAttr(rec.attributes, 'event.name')).toBe('usage_signal')
     expect(rec.body?.stringValue).toBe('usage_signal')
     expect(getIntAttr(rec.attributes, 'sig.tool_count')).toBe(38)
-    // 24273 / 200000 = 12.1% → round → 12
     expect(getIntAttr(rec.attributes, 'sig.ctx_pct')).toBe(12)
-    // dedup identity carried
     expect(getAttr(rec.attributes, 'request_id')).toBe('sig-chat-1')
     expect(getAttr(rec.attributes, 'session.id')).toBe('sig-conv')
   })
@@ -638,7 +526,6 @@ describe('transcodeSignalSpans — chat-span signals (tool_count + ctx_pct)', ()
     for (const key of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens']) {
       expect(recs[0].attributes.find((a) => a.key === key)).toBeUndefined()
     }
-    // and is not an api_request
     expect(getAttr(recs[0].attributes, 'event.name')).not.toBe('api_request')
   })
 
@@ -689,7 +576,6 @@ describe('transcodeSignalSpans — chat-span signals (tool_count + ctx_pct)', ()
       [makeSignalChatSpan({ 'gen_ai.tool.definitions': 'not-json' }, [])],
       { instanceId: TEST_INSTANCE_ID },
     )
-    // no tool_count and no ctx_pct → no signals → no record at all
     expect(recs).toHaveLength(0)
   })
 })
@@ -718,18 +604,12 @@ describe('transcodeSignalSpans — invoke_agent signals (mcp_count + turn_count)
       [makeSignalInvokeSpan({ 'github.copilot.turn_count': 'NaN' })],
       { instanceId: TEST_INSTANCE_ID },
     )
-    // mcp_count still present
     expect(getIntAttr(recs[0].attributes, 'sig.mcp_count')).toBe(4)
     expect(recs[0].attributes.find((a) => a.key === 'sig.turn_count')).toBeUndefined()
   })
 })
 
 describe('transcodeSignalSpans — wire-contract drift guard (emit ↔ parse)', () => {
-  // The transcoder hardcodes 'sig.*' keys; the reader maps them via SIGNAL_WIRE_COLUMNS.
-  // No shared constant crosses the .mjs/.ts boundary, so pin them here: every key the
-  // transcoder emits MUST be a value the reader knows how to parse, and every signal the
-  // reader expects MUST be emitted by at least one span type. A rename on either side
-  // fails THIS test instead of silently emptying the lane in production.
   it('every emitted sig.* key is a known SIGNAL_WIRE_COLUMNS value, and all are covered', () => {
     const emitted = new Set<string>()
     for (const rec of transcodeSignalSpans([makeSignalChatSpan(), makeSignalInvokeSpan()], {
@@ -738,9 +618,7 @@ describe('transcodeSignalSpans — wire-contract drift guard (emit ↔ parse)', 
       for (const a of rec.attributes) if (a.key.startsWith('sig.')) emitted.add(a.key)
     }
     const known = new Set(Object.values(SIGNAL_WIRE_COLUMNS))
-    // 1) no emitted key the reader can't parse
     for (const k of emitted) expect(known.has(k), `reader has no column for emitted key ${k}`).toBe(true)
-    // 2) every reader-known signal is emitted by the fixtures (full coverage)
     for (const k of known) expect(emitted.has(k), `no span emits reader-known key ${k}`).toBe(true)
   })
 })
@@ -750,10 +628,8 @@ describe('transcodeSignalSpans — stream separation + idempotency', () => {
     const spans = [makeSignalChatSpan(), makeSignalInvokeSpan()]
     const tokenRecs = transcodeChatSpans(spans, { instanceId: TEST_INSTANCE_ID })
     const signalRecs = transcodeSignalSpans(spans, { instanceId: TEST_INSTANCE_ID })
-    // token path: only the chat span (invoke_agent dropped — §3.3)
     expect(tokenRecs).toHaveLength(1)
     expect(getAttr(tokenRecs[0].attributes, 'event.name')).toBe('api_request')
-    // signal path: one record per source span (chat + invoke_agent)
     expect(signalRecs).toHaveLength(2)
     for (const r of signalRecs) expect(getAttr(r.attributes, 'event.name')).toBe('usage_signal')
   })
@@ -797,8 +673,6 @@ describe('transcodeSignalSpans — stream separation + idempotency', () => {
     expect(() => transcodeSignalSpans([makeSignalChatSpan()], {})).toThrow(/instanceId is required/)
   })
 })
-
-// ── attribute helpers ─────────────────────────────────────────────────────────
 
 type KVAttr = { key: string; value: { stringValue?: string; intValue?: string | number; doubleValue?: number } }
 

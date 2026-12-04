@@ -1,27 +1,10 @@
 // @vitest-environment node
-/*
- * POST /github/discover-orgs — read a GitHub enterprise's PAT seat roster and
- * auto-create the provider_org rows for its license-orgs (ADR-0010 onboarding: the
- * admin shouldn't hand-type/guess orgs the enterprise PAT can list). DB path against
- * testcontainers Postgres; the GitHub client is mocked (no live calls).
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession, type Session } from '../../helpers/auth'
 import discoverOrgs from '../../../server/api/v1/admin/reconciliation/github/discover-orgs.post'
 import * as schema from '../../../drizzle/schema'
 
-/*
- * Mutable provider surfaces + optional failure, shared with the hoisted mock.
- * withPatCalls / withAppCalls record every construction so S9's credential-branch fix can
- * be asserted on the CONSTRUCTED client kind, not merely a successful run
- * (Must-not-break).
- *
- * UF-19: the two modes read DIFFERENT surfaces — PAT the enterprise seat roster, App the
- * owned-org census — so the stub carries both, keeps them separate, and makes the
- * PAT-only `listSeats` THROW: an App-mode run reaching it is the defect this test exists
- * to catch, not something to be quietly satisfied by a shared fixture.
- */
 const stub = vi.hoisted(() => ({
   seats: [] as Array<{ assignee: { login: string }; organization: { login: string } | null }>,
   seatsPagesCapped: false,
@@ -31,8 +14,6 @@ const stub = vi.hoisted(() => ({
   withPatCalls: [] as unknown[][],
   withAppCalls: [] as unknown[][],
 }))
-// vitest hoists vi.mock above all imports, so the discoverOrgs import above still binds
-// to this stubbed client despite appearing first in source order.
 vi.mock('../../../server/reconciliation/adapters/github-client', () => {
   class GithubCopilotClient {
     async listSeats() {
@@ -46,9 +27,6 @@ vi.mock('../../../server/reconciliation/adapters/github-client', () => {
       if (stub.fail) throw stub.fail
       return { organizations: stub.census, pagesCapped: stub.censusPagesCapped, shortPageBreak: !stub.censusPagesCapped }
     }
-    // S9: the endpoint now branches credential.kind exactly like the five correct
-    // sibling call sites — the mock mirrors BOTH factory statics so the test can prove
-    // which one was actually invoked.
     static withPat(...args: unknown[]) {
       stub.withPatCalls.push(args)
       return new GithubCopilotClient()
@@ -60,9 +38,6 @@ vi.mock('../../../server/reconciliation/adapters/github-client', () => {
   }
   return { GithubCopilotClient }
 })
-// The App-mode branch constructs `new GithubAppAuth(appId, value)` — stub it too so the
-// real class's PEM-parsing constructor (which would reject a non-PEM stub value) never
-// runs; this test only needs to prove which STATIC was called, not exercise App auth.
 vi.mock('../../../server/reconciliation/adapters/github-app-auth', () => {
   class GithubAppAuth {
     constructor(
@@ -105,7 +80,6 @@ function ev(opts: { session: Session; body?: unknown }) {
 }
 const admin = (): Session => ({ teammateId: adminId, email: 'a@x.test', displayName: 'A', role: 'platform-admin', regionId, orgPath: 'd.svc' })
 const dev = (): Session => ({ teammateId: devId, email: 'd@x.test', displayName: 'D', role: 'developer', regionId, orgPath: 'd.svc' })
-// A region-scoped admin. The route re-links provider_org rows of every region, so it is platform-admin only.
 const regionAdmin = (): Session => ({ teammateId: '9a1e0000-0000-4000-8000-0000000000d3', email: 'ra@x.test', displayName: 'RA', role: 'admin', regionId, orgPath: 'd.svc' })
 
 async function orgRows() {
@@ -149,8 +123,8 @@ beforeEach(async () => {
 describe('github discover-orgs', () => {
   it('creates a provider_org per distinct license-org, linked to the enterprise + audited', async () => {
     stub.seats = [
-      { assignee: { login: 'u1' }, organization: { login: 'Acme-Eng' } }, // mixed case → lowercased
-      { assignee: { login: 'u2' }, organization: { login: 'acme-eng' } }, // dupe of the above
+      { assignee: { login: 'u1' }, organization: { login: 'Acme-Eng' } },
+      { assignee: { login: 'u2' }, organization: { login: 'acme-eng' } },
       { assignee: { login: 'u3' }, organization: { login: 'acme-demo' } },
     ]
     const res = (await discoverOrgs(ev({ session: admin(), body: { enterpriseId: entId } }))) as { discovered: number; created: number }
@@ -160,7 +134,6 @@ describe('github discover-orgs', () => {
     expect(rows.every((r) => r.provider_enterprise_id === entId)).toBe(true)
     const audits = await t.client<{ n: string }[]>`SELECT COUNT(*)::text AS n FROM audit_event WHERE event_type = 'provider-org-discovered'`
     expect(Number(audits[0]!.n)).toBe(2)
-    // PAT-mode enterprise (no github_app_id) — regression pin: withPat, never withApp.
     expect(stub.withPatCalls).toHaveLength(1)
     expect(stub.withAppCalls).toHaveLength(0)
   })
@@ -176,12 +149,6 @@ describe('github discover-orgs', () => {
     expect(res).toMatchObject({ discovered: 1, credentialKind: 'github-pat', capped: true })
   })
 
-  /*
-   * UF-19. An App-mode enterprise cannot read the enterprise SEAT endpoint (it presents a
-   * Bearer PAT header a withApp() client does not have), so discovery reads the owned-org
-   * CENSUS instead. Before the fix this route called listSeats() in both modes and an
-   * App-mode admin got a 401 — no orgs, no onboarding, no App mode.
-   */
   describe('App mode (github_app_id set)', () => {
     beforeEach(async () => {
       await t.client`UPDATE provider_enterprise SET github_app_id = '424242' WHERE id = ${entId}::uuid`
@@ -189,13 +156,11 @@ describe('github discover-orgs', () => {
     })
 
     it('discovers from installable_organizations (NOT the PAT seat roster) and constructs via withApp', async () => {
-      // The seat roster is deliberately NON-EMPTY and disjoint from the census: a run that
-      // still read seats would create 'seat-only-org' and miss the census orgs entirely.
       stub.seats = [{ assignee: { login: 'u1' }, organization: { login: 'seat-only-org' } }]
       stub.census = [
-        { id: 1, login: 'Acme-Eng' }, // mixed case → lowercased
-        { id: 2, login: 'acme-eng' }, // dupe of the above
-        { id: 3, login: 'acme-quiet' }, // owned but seatless — still onboardable
+        { id: 1, login: 'Acme-Eng' },
+        { id: 2, login: 'acme-eng' },
+        { id: 3, login: 'acme-quiet' },
       ]
 
       const res = (await discoverOrgs(ev({ session: admin(), body: { enterpriseId: entId } }))) as {
@@ -207,7 +172,6 @@ describe('github discover-orgs', () => {
       expect(res).toMatchObject({ discovered: 2, created: 2, credentialKind: 'github-app', capped: false })
       expect((await orgRows()).map((r) => r.external_org_id)).toEqual(['acme-eng', 'acme-quiet'])
 
-      // Asserted on the CONSTRUCTED client kind, not merely a successful run.
       expect(stub.withAppCalls).toHaveLength(1)
       expect(stub.withPatCalls).toHaveLength(0)
       const [enterpriseArg, appAuthArg] = stub.withAppCalls[0] as [string, { appId: string; value: string }]
@@ -231,8 +195,6 @@ describe('github discover-orgs', () => {
     })
 
     it('an App-opted enterprise whose key is unwired answers 422 { no-key }, not a 500', async () => {
-      // resolveEnterpriseCredential throws MissingGithubAppKeyError here (fail-loud by
-      // design). Uncaught it is a 500 on the onboarding screen an admin uses mid-cutover.
       delete process.env.NUXT_GITHUB_APP_KEY_DISC
       const e = ev({ session: admin(), body: { enterpriseId: entId } })
       const res = (await discoverOrgs(e)) as { reason: string; credentialKind: string }
@@ -250,7 +212,6 @@ describe('github discover-orgs', () => {
   })
 
   it('links an existing UNLINKED org without overwriting its region', async () => {
-    // Pre-existing org with a region set but no enterprise link.
     await t.client`
       INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, billing, region_id)
       VALUES ('github', 'acme-eng', 'Acme Eng', 'reconciled', 'tracked', ${regionId}::uuid)`
@@ -260,8 +221,8 @@ describe('github discover-orgs', () => {
     const [row] = await t.client<{ provider_enterprise_id: string; region_id: string }[]>`
       SELECT provider_enterprise_id::text AS provider_enterprise_id, region_id::text AS region_id
       FROM provider_org WHERE external_org_id = 'acme-eng'`
-    expect(row!.provider_enterprise_id).toBe(entId) // now linked
-    expect(row!.region_id).toBe(regionId) // region preserved, NOT overwritten
+    expect(row!.provider_enterprise_id).toBe(entId)
+    expect(row!.region_id).toBe(regionId)
   })
 
   it('returns 422 { reason: no-key } when the enterprise has no PAT', async () => {
@@ -283,7 +244,6 @@ describe('github discover-orgs', () => {
   })
 
   it('a region admin is rejected (403) and nothing is created or re-linked; platform-admin 200', async () => {
-    // An org in some region, linked to no enterprise — discover would re-link it estate-wide.
     await t.client`
       INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, billing, region_id)
       VALUES ('github', 'acme-eng', 'Acme Eng', 'reconciled', 'tracked', ${regionId}::uuid)`

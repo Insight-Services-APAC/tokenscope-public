@@ -1,21 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ActivityCard — the external-review fix pass. Three findings, one card:
- *
- *   - NO STALE-RESPONSE PROTECTION. Three things call `load` (the filter watcher,
- *     "Load more", the page's post-tag `refresh()`) and nothing sequenced their
- *     responses, so a slow request could land last and replace the list with rows
- *     that do not match the controls above them.
- *   - A NULL TOKEN COUNT RENDERED AS `0`. GitHub's AI-credit usage API reports
- *     credits, not tokens, so a Copilot provider-day has no token quantity at
- *     all — and a "0" beside a real cost asserts a measurement nobody made.
- *   - THE PAGE READ THE LIST TWICE. `/` ran its own `/me/activity?limit=1` probe
- *     for the onboarding CTA, beside the card rendering the same list; the card
- *     now publishes the answer and the probe is gone.
- *
- * Fixture idiom is `activity-card.test.ts`'s, kept separate so that file stays
- * about the §F4 contract and this one about the fixes.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { stubActivityCardEnv } from '../../helpers/activity-card-env'
@@ -95,28 +78,21 @@ function mountCard(rows: ActivityRow[], over: Partial<ActivityListResponse> = {}
 beforeEach(() => vi.unstubAllGlobals())
 
 describe('only the NEWEST request may write to the list', () => {
-  /*
-   * RED ON REVERT: delete the `seq !== requestSeq` guards in `load` and the
-   * stale page below wins, because it resolves last.
-   */
   it('a slow response from a SUPERSEDED filter cannot overwrite the current one', async () => {
     let releaseStale: (v: ActivityListResponse) => void = () => {}
     const stale = new Promise<ActivityListResponse>((r) => {
       releaseStale = r
     })
     const fetchMock = vi.fn()
-    // Mount → the first (default-filter) request, deliberately left in flight.
     fetchMock.mockReturnValueOnce(stale)
     vi.stubGlobal('$fetch', fetchMock)
     const wrapper = mountWith()
 
-    // The reader changes a filter before the first request has answered.
     fetchMock.mockResolvedValue(page([PROVIDER_DAY]))
     await wrapper.find('[data-testid="activity-filter-kind"]').setValue('provider-day')
     await flushPromises()
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
 
-    // NOW the obsolete request answers, carrying rows from the OLD filter.
     releaseStale(page([SESSION, PROVIDER_DAY]))
     await flushPromises()
 
@@ -124,16 +100,12 @@ describe('only the NEWEST request may write to the list', () => {
     expect(wrapper.find(`[data-testid="activity-row-${SESSION.id}"]`).exists()).toBe(false)
   })
 
-  /*
-   * RED ON REVERT: remove the guard in the `catch` and a superseded request's
-   * failure raises the error banner over a list that loaded perfectly well.
-   */
   it('a superseded request FAILING does not raise an error over a good list', async () => {
     let rejectStale: (e: unknown) => void = () => {}
     const stale = new Promise<ActivityListResponse>((_, rej) => {
       rejectStale = rej
     })
-    stale.catch(() => {}) // the component owns the real handling; keep node quiet
+    stale.catch(() => {})
     const fetchMock = vi.fn()
     fetchMock.mockReturnValueOnce(stale)
     vi.stubGlobal('$fetch', fetchMock)
@@ -152,14 +124,6 @@ describe('only the NEWEST request may write to the list', () => {
 })
 
 describe('a token count that was never measured is not a zero', () => {
-  /*
-   * RED ON REVERT: put `{{ fmtTokens(r.tokens) }}` back on the cell and the null
-   * renders as the formatter's output for null rather than "not reported".
-   *
-   * PAIRED CHANGE: the server currently coerces this NULL to 0
-   * (`server/reports/activity-list.ts`) and the sibling agent's change stops it.
-   * This renderer is correct before and after, so the two can land in any order.
-   */
   it('renders "not reported" when the wire sends no token quantity', async () => {
     const nullTokens = { ...PROVIDER_DAY, tokens: null } as unknown as ActivityRow
     const { wrapper } = mountCard([nullTokens])
@@ -178,14 +142,6 @@ describe('a token count that was never measured is not a zero', () => {
 })
 
 describe('the card publishes ONLY `refresh` — it answers no onboarding question', () => {
-  /*
-   * RED ON REVERT: re-expose `loaded`/`hasRows` and this goes red. They were
-   * published so `/` could decide its new-user CTA from this list; both are facts
-   * about the CURRENT page of the CURRENT filter (a filter matching nothing, or a
-   * failed refresh, reads as "never emitted"), and the list is a UNION of OTel
-   * sessions and API-reported provider days, so it cannot speak for the OTel lane
-   * the CTA asks about. The page reads `/me/home.has_ever_emitted` instead.
-   */
   it('exposes refresh, and neither `loaded` nor `hasRows`', async () => {
     const { wrapper } = mountCard([SESSION])
     await flushPromises()

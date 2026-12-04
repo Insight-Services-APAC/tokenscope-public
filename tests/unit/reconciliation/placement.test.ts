@@ -1,11 +1,3 @@
-/*
- * Cost-centre placement decision — unit tests (design §Round-2 corrections).
- *
- * Pins the correctness fixes the adversarial review demanded:
- *   - H3: exact normalised match; miss/ambiguity → UNPLACED, never a guess.
- *   - H-A: a match returns the matched node's REGION (so the caller sets
- *     region_id + org_unit_id together — the cross-region mis-charge fix).
- */
 import { describe, it, expect } from 'vitest'
 import { normalizeCostCentre, decidePlacement, type PlacementCandidate } from '../../../server/reconciliation/placement'
 
@@ -32,9 +24,8 @@ describe('decidePlacement', () => {
   })
 
   it('H-A: region comes from the matched node, never the caller default', () => {
-    // A user the JIT defaulted to APAC, whose CC maps to an NA node, must home to NA.
     const r = decidePlacement('cc-9001', ALL)
-    expect(r.regionId).toBe('rg-na') // not rg-apac
+    expect(r.regionId).toBe('rg-na')
     expect(r.orgUnitId).toBe('ou-na-cloud')
   })
 
@@ -55,7 +46,6 @@ describe('decidePlacement', () => {
   it('candidate with no cost_centre_code is never matched (and a null target is not a wildcard)', () => {
     const noCode: PlacementCandidate = { orgUnitId: 'ou-x', regionId: 'rg-x', costCentreCode: null }
     expect(decidePlacement('CC-4310', [noCode])).toMatchObject({ placed: false, reason: 'no-match' })
-    // a null/blank target must NOT match a null-coded candidate
     expect(decidePlacement(null, [noCode])).toMatchObject({ placed: false, reason: 'no-cost-centre' })
   })
 

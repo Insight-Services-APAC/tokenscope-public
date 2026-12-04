@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * The public-snapshot leak gate (tools/publish/leak-gate.sh) must mask allowed
- * phrases out of a line, not drop the whole line: a forbidden identifier that
- * shares a line with "Application Insights" is still a leak.
- *
- * Forbidden fixtures are assembled at runtime so this file never carries them.
- * tools/publish is internal-only, so the public snapshot skips this suite.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'

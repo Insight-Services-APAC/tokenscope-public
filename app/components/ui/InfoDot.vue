@@ -1,25 +1,7 @@
 <script setup lang="ts">
-/*
- * InfoDot — the (i) affordance the dashboard-prose ruling rides on (developer
- * pages build D12; owner 2026-08-04, prototype `info()` :210-212): "the
- * dashboard shows data; prose opens on demand". Every explanatory sentence a
- * card needs goes in this popover; the card body carries data.
- *
- * Behaviour, per the prototype (`:141-143`): a 15px (i) opening an anchored
- * popover on hover OR focus-within. Keyboard contract: the trigger is a real
- * <button> (reachable without a bespoke tabindex), Escape closes the popover
- * without moving focus, and `aria-expanded` tracks the open state. The
- * `label` prop is REQUIRED — an unlabelled icon-only button is a mystery
- * to assistive tech.
- *
- * Focus-out closes only when focus genuinely LEAVES the component, so a
- * link inside the popover prose can be tabbed to without the popover
- * snapping shut under the caret.
- */
 import { ref } from 'vue'
 
 defineProps<{
-  /** REQUIRED accessible name for the trigger (e.g. "About session economics"). */
   label: string
 }>()
 

@@ -1,8 +1,3 @@
-/*
- * closedNote (#630, #631): the sentence an item the worker closed shows in the
- * drawer and the Closed list. Periods are UTC provider periods, so the month
- * and week must read the same in any viewer zone.
- */
 import { describe, it, expect } from 'vitest'
 import { closedNote } from '../../../app/components/inbox/types'
 

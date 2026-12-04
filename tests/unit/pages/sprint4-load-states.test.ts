@@ -1,15 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Two pages that used to read a failure as an answer (#547, #548).
- *
- *   /allocations/{id}: not found only for a real 404 (which the route also
- *     answers for an id outside your scope), "no access" for a 403, the
- *     server's reason for another refusal, and an error with Retry when there
- *     was no answer. Before, all four read "Allocation not found".
- *   /usage/playbook: a status line while the 30-day check runs; on failure an
- *     error line whose Retry re-runs the check and NO "observed" badge; on
- *     success, the badges as before. The levers always show.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
@@ -48,12 +37,6 @@ function stubCommon() {
   vi.stubGlobal('useDebouncedSearch', () => ({ query: ref(''), results: ref([]), loading: ref(false), error: ref(null), run: vi.fn(), clear: vi.fn() }))
 }
 
-/** The first useFetch a page makes gets `answer`; the rest answer nothing. */
-/*
- * The first useFetch a page makes gets `answer`; the rest answer nothing.
- * Its refresh behaves like Nuxt's on a retry: pending goes true while the
- * PREVIOUS error is still set, so a test can see what the reader sees then.
- */
 function stubFetch(answer: { data?: unknown; error?: unknown; pending?: boolean }) {
   const refresh = vi.fn()
   let first = true
@@ -119,7 +102,6 @@ describe('/allocations/{id}: not found, refused and failed are different answers
     expect(w.text()).not.toContain('Budget not found')
     await w.find('[data-testid="alloc-retry"]').trigger('click')
     expect(refresh).toHaveBeenCalled()
-    // While the retry runs the page says it is loading, not the old failure.
     expect(w.text()).toContain('Loading budget')
     expect(w.find('[data-testid="alloc-failed"]').exists()).toBe(false)
   })
@@ -140,7 +122,6 @@ describe('/allocations/{id}: a Retry that succeeds loads the consumption too', (
       },
       siblings: [], devs: [], topups: [], per_dev_caps: [], audit: [],
     }
-    // First read: the allocation fails. Second: consumption, idle (no project id yet).
     const alloc = { data: ref<unknown>(null), error: ref<unknown>(SERVER_ERROR), pending: ref(false) }
     const consumptionExecute = vi.fn(async () => {})
     let call = 0
@@ -186,7 +167,6 @@ describe('/allocations/{id}: the spend card never shows $0.00 for an unknown fig
     siblings: [], devs: [], topups: [], per_dev_caps: [], audit: [],
   }
 
-  /** The allocation loads; the consumption read answers with `spend`. */
   function stubSpend(spend: { error?: unknown; pending?: boolean }) {
     const execute = vi.fn(async () => {})
     let call = 0
@@ -231,7 +211,6 @@ describe('/allocations/{id}: the spend card never shows $0.00 for an unknown fig
     expect(w.findComponent({ name: 'ConsumptionCard' }).exists()).toBe(false)
   })
 
-  // Nuxt keeps the previous error while Try again runs: the card shows the retry, not the old failure.
   it('a retry in flight reads as loading, even with the last error still set', async () => {
     stubCommon()
     vi.stubGlobal('$fetch', vi.fn(async () => ({})))
@@ -264,7 +243,7 @@ describe('/allocations/{id}: the spend card never shows $0.00 for an unknown fig
   })
 })
 
-describe('/usage/playbook: the 30-day check has three answers', () => {
+describe('/usage/playbook: the 28-day check has three answers', () => {
   const INSIGHTS = { insights: [{ related_levers: ['R1'] }] }
 
   it('while checking: one status line and no badge', async () => {
@@ -281,13 +260,12 @@ describe('/usage/playbook: the 30-day check has three answers', () => {
     stubCommon()
     const refresh = stubFetch({ data: INSIGHTS, error: SERVER_ERROR })
     const w = await mountPage(PlaybookPage)
-    expect(w.find('[data-testid="playbook-check-error"]').text()).toContain("We couldn't check your last 30 days")
+    expect(w.find('[data-testid="playbook-check-error"]').text()).toContain("We couldn't check your last 28 days")
     expect(w.find('[data-testid="playbook-check-error"]').attributes('role')).toBe('alert')
     expect(w.find('[data-testid^="observed-"]').exists()).toBe(false)
     expect(w.find('[data-testid="lever-R1"]').exists()).toBe(true)
     await w.find('[data-testid="playbook-check-retry"]').trigger('click')
     expect(refresh).toHaveBeenCalled()
-    // Nuxt keeps the old error during the retry: the reader sees the check running.
     expect(w.find('[data-testid="playbook-checking"]').exists()).toBe(true)
     expect(w.find('[data-testid="playbook-check-error"]').exists()).toBe(false)
   })
@@ -299,5 +277,51 @@ describe('/usage/playbook: the 30-day check has three answers', () => {
     expect(w.find('[data-testid="observed-R1"]').text()).toBe('observed in your usage')
     expect(w.find('[data-testid="playbook-checking"]').exists()).toBe(false)
     expect(w.find('[data-testid="playbook-check-error"]').exists()).toBe(false)
+  })
+})
+
+describe('/usage/playbook: levers in order of your own dollars', () => {
+  const ids = (w: Awaited<ReturnType<typeof mountPage>>) =>
+    w.findAll('[data-testid^="lever-"]').map((c) => c.attributes('data-testid')!.slice('lever-'.length))
+
+  it('levers with a figure come first, largest first, each with the same figure as its insight', async () => {
+    stubCommon()
+    stubFetch({ data: { insights: [
+      { related_levers: ['R6'], estimated_monthly_savings_usd: '12.00' },
+      { related_levers: ['R9'], estimated_monthly_savings_usd: '40.50' },
+      { related_levers: ['R7'], estimated_monthly_savings_usd: null },
+    ] } })
+    const w = await mountPage(PlaybookPage)
+    expect(ids(w)).toEqual(['R9', 'R6', 'R1', 'R2', 'R3', 'R4', 'R5', 'R7', 'R8'])
+    expect(w.get('[data-testid="worth-R9"]').text()).toBe('~$40.50/mo in your usage')
+    expect(w.get('[data-testid="worth-R6"]').text()).toBe('~$12.00/mo in your usage')
+    expect(w.find('[data-testid="worth-R7"]').exists()).toBe(false)
+    expect(w.find('[data-testid="observed-R7"]').exists()).toBe(true)
+  })
+
+  it('a lever named by two insights shows the larger figure, the one My usage shows, not a sum', async () => {
+    stubCommon()
+    stubFetch({ data: { insights: [
+      { related_levers: ['R2'], estimated_monthly_savings_usd: '30.00' },
+      { related_levers: ['R2', 'R6'], estimated_monthly_savings_usd: '20.00' },
+    ] } })
+    const w = await mountPage(PlaybookPage)
+    expect(w.get('[data-testid="worth-R2"]').text()).toBe('~$30.00/mo in your usage')
+    expect(w.get('[data-testid="worth-R6"]').text()).toBe('~$20.00/mo in your usage')
+  })
+
+  it('with no figures, or while checking, the playbook keeps its own order', async () => {
+    stubCommon()
+    stubFetch({ data: { insights: [] } })
+    expect(ids(await mountPage(PlaybookPage))).toEqual(['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9'])
+    stubCommon()
+    stubFetch({ data: { insights: [{ related_levers: ['R9'], estimated_monthly_savings_usd: '40.50' }] }, pending: true })
+    expect(ids(await mountPage(PlaybookPage))[0]).toBe('R1')
+  })
+
+  it('R9 covers subagents on a cheaper model', async () => {
+    stubCommon()
+    stubFetch({ data: { insights: [] } })
+    expect((await mountPage(PlaybookPage)).get('[data-testid="lever-R9"]').text()).toContain('Subagents on a cheaper model')
   })
 })

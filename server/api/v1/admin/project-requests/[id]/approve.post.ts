@@ -1,15 +1,4 @@
-/*
- * POST /api/v1/admin/project-requests/{id}/approve — an admin approves a
- * pending request, setting the final project code and optionally overriding any
- * proposed field (docs/design/project-requests/00-spec.md §3, A10, A11).
- *
- * The decision is a conditional update on status = 'pending', in the same
- * transaction as createProject: a second decision or a racing withdraw gets 409,
- * and a refused create (taken code, retired Business Unit) rolls the decision
- * back. A region admin must be in scope of the request's region AND of the final
- * region; createProject re-validates the final Business Unit against it.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { readValidated } from '../../../../../utils/validated-body'
 import { requireRole, requireRegionScope, requireRegionScopeOrNotFound } from '../../../../../auth/rbac'
@@ -24,13 +13,14 @@ import {
   loadProjectRequest,
   notifyRequestDecided,
 } from '../../../../../projects/project-requests'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'request id')
   const body = await readValidated(event, ApproveProjectRequestBody)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
   const notFound = createError({ statusCode: 404, statusMessage: 'Project request not found' })
 

@@ -1,19 +1,16 @@
 // @vitest-environment happy-dom
-/*
- * /admin/placement-check: default filter, manual-row confirmation, apply
- * results, the Why expand and the group-by-manager view. `$fetch` and
- * `useLazyFetch` are the only fakes; the page and its components run for real.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import PlacementCheckPage from '../../../app/pages/admin/placement-check.vue'
 import { isPlacementApplicable, buildPlacementApplyItems } from '../../../app/utils/placement-check-view'
+import { buildPlacementCheckPage, placementViewFromQuery } from '../../../server/reconciliation/placement-check-page'
 import type {
   PlacementCheckResponse,
   PlacementCheckRow,
   PlacementVerdict,
 } from '../../../shared/placement/placement-check'
+vi.mock('../../../app/composables/useAlertCounts', async (orig) => ({ ...(await orig<typeof import('../../../app/composables/useAlertCounts')>()), refreshPlacementBadge: vi.fn() }))
 
 const APAC = '9a1e0000-0000-4000-8000-0000000000a1'
 const EMEA = '9a1e0000-0000-4000-8000-0000000000e1'
@@ -60,22 +57,36 @@ function row(n: number, verdict: PlacementVerdict, over: Partial<PlacementCheckR
   }
 }
 
+const HEAD = {
+  cycle: { id: id(999), startedAt: '2026-10-21T00:00:00Z' },
+  remaining: 0,
+  failedThisCycle: 0,
+  evidenceAge: { oldest: '2026-10-20T00:00:00Z', newest: '2026-10-21T00:00:00Z' },
+}
+
+let everyone: PlacementCheckRow[] = []
+function serve(query: Record<string, unknown> = {}): PlacementCheckResponse {
+  const view = placementViewFromQuery(query as Parameters<typeof placementViewFromQuery>[0])
+  if (!view) throw Object.assign(new Error('bad cursor'), { statusCode: 400 })
+  return buildPlacementCheckPage(HEAD, everyone, view)
+}
 function response(rows: PlacementCheckRow[]): PlacementCheckResponse {
-  const counts = new Map<PlacementVerdict, { count: number; spend30d: number }>()
-  for (const r of rows) {
-    const c = counts.get(r.verdict) ?? { count: 0, spend30d: 0 }
-    c.count++
-    c.spend30d += r.spend30d
-    counts.set(r.verdict, c)
+  everyone = rows
+  return serve()
+}
+function lazyFetch(over: Partial<PlacementCheckResponse> = {}) {
+  return (_url: string, opts: { query?: { value: Record<string, unknown> } }) => {
+    const data = ref<PlacementCheckResponse>({ ...serve(opts.query?.value), ...over })
+    if (opts.query) watch(opts.query, (q) => (data.value = { ...serve(q), ...over }), { deep: true })
+    return { data, error: ref(null), refresh: refreshSpy }
   }
-  return {
-    cycle: { id: id(999), startedAt: '2026-10-21T00:00:00Z' },
-    remaining: 0,
-    failedThisCycle: 0,
-    evidenceAge: { oldest: '2026-10-20T00:00:00Z', newest: '2026-10-21T00:00:00Z' },
-    summary: [...counts].map(([verdict, c]) => ({ verdict, ...c })),
-    rows,
+}
+function fakeFetch(url: string, opts?: { method?: string; query?: Record<string, unknown> }) {
+  if (url === '/api/v1/admin/placement-check/freshness') {
+    return Promise.resolve({ startedAt: '2026-10-21T00:00:00Z', remaining: 0, now: '2026-10-21T01:00:00Z', stale: false, staleAfterHours: 48 })
   }
+  if (url === '/api/v1/admin/placement-check' && !opts?.method) return Promise.resolve(serve(opts?.query))
+  return fetchMock(url, opts)
 }
 
 let fixture: PlacementCheckResponse
@@ -97,11 +108,21 @@ async function mountPage(rows: PlacementCheckRow[], query: Record<string, string
   vi.stubGlobal('definePageMeta', () => {})
   vi.stubGlobal('useRoute', () => ({ params: {}, query }))
   vi.stubGlobal('useSession', () => ({ session: ref({ role: 'platform-admin' }) }))
-  vi.stubGlobal('useLazyFetch', () => ({ data: ref(fixture), error: ref(null), refresh: refreshSpy }))
-  vi.stubGlobal('$fetch', fetchMock)
+  vi.stubGlobal('useLazyFetch', lazyFetch())
+  vi.stubGlobal('refreshNuxtData', vi.fn(async () => {}))
+  vi.stubGlobal('useNuxtData', () => ({ data: ref(null) }))
+  vi.stubGlobal('$fetch', fakeFetch)
   const w = mount(PlacementCheckPage, { global: { stubs: STUBS } })
   await flushPromises()
   return w
+}
+
+async function loadEveryone(w: VueWrapper): Promise<void> {
+  for (let i = 0; i < 100 && w.find('[data-testid="placement-people-more"]').exists(); i++) {
+    await w.find('[data-testid="placement-people-more"]').trigger('click')
+    await flushPromises()
+  }
+  expect(w.find('[data-testid="placement-people-more"]').exists()).toBe(false)
 }
 
 beforeEach(() => {
@@ -140,7 +161,6 @@ describe('placement check page: default view', () => {
 
 describe('placement check page: filters from the query string', () => {
   const value = (w: VueWrapper, testid: string) => (w.find(`[data-testid="${testid}"]`).element as HTMLSelectElement).value
-  /** The text of the select's chosen option (happy-dom has no `:checked` selector). */
   const chosen = (w: VueWrapper, testid: string) =>
     w.findAll(`[data-testid="${testid}"] option`).find((o) => (o.element as HTMLOptionElement).selected)?.text() ?? null
 
@@ -214,14 +234,12 @@ describe('placement check page: filters from the query string', () => {
   })
 
   it('keeps a unit no row has, so a link to an unsaved unit shows nobody rather than other groups’ people', async () => {
-    // The Review step's preview names a unit by its draft key until it is saved.
     const all = [row(1, 'place'), row(2, 'place'), row(3, 'move-region')]
     let w = await mountPage(all, { verdict: 'place', current: APAC, derived: APAC, currentUnit: U_UNPLACED, derivedUnit: 'new:oid-a1' })
     expect(shownIds(w)).toEqual([])
     expect(value(w, 'placement-filter-derived-unit')).toBe('new:oid-a1')
     expect(chosen(w, 'placement-filter-derived-unit')).toBe('No Business Unit matches this filter')
     expect(w.text()).toContain('Nobody has the Business Unit this link names. Pick Any to widen the view.')
-    // The known filters still list their rows' units; picking one of them is the way out.
     await w.find('[data-testid="placement-filter-derived-unit"]').setValue(U_CORE)
     expect(shownIds(w)).toEqual([`placement-row-${id(2)}`, `placement-row-${id(1)}`])
     expect(w.findAll('[data-testid="placement-filter-derived-unit"] option').map((o) => o.text())).toEqual(['Any', 'APAC · Core', 'EMEA · Edge'])
@@ -244,8 +262,8 @@ describe('placement check page: retry failed', () => {
     let w = await mountPage([failedRow()])
     expect(w.find('[data-testid="placement-check-retry"]').exists()).toBe(false)
 
-    fixture = { ...response([failedRow()]), failedThisCycle: 1 }
-    vi.stubGlobal('useLazyFetch', () => ({ data: ref(fixture), error: ref(null), refresh: refreshSpy }))
+    response([failedRow()])
+    vi.stubGlobal('useLazyFetch', lazyFetch({ failedThisCycle: 1 }))
     w = mount(PlacementCheckPage, { global: { stubs: STUBS } })
     await flushPromises()
     expect(w.find('[data-testid="placement-check-retry"]').exists()).toBe(true)
@@ -308,6 +326,7 @@ describe('placement check page: apply', () => {
   it('sends a selection above the endpoint cap in batches and lists every outcome', async () => {
     const rows = Array.from({ length: 205 }, (_, i) => row(i + 1, 'move-unit'))
     const w = await mountPage(rows)
+    await loadEveryone(w)
     await w.find('[data-testid="placement-select-all"]').trigger('click')
     await w.find('[data-testid="placement-apply-open"]').trigger('click')
     fetchMock.mockImplementation(async (_url: string, opts: { body: { items: Array<{ teammateId: string }> } }) => ({
@@ -373,6 +392,7 @@ describe('placement check page: apply', () => {
   it('a later batch that failed without an answer does not claim the rest were not changed', async () => {
     const rows = Array.from({ length: 205 }, (_, i) => row(i + 1, 'move-unit'))
     const w = await mountPage(rows)
+    await loadEveryone(w)
     await w.find('[data-testid="placement-select-all"]').trigger('click')
     await w.find('[data-testid="placement-apply-open"]').trigger('click')
     fetchMock
@@ -441,8 +461,6 @@ describe('placement check page: why and managers', () => {
 })
 
 describe('placement check page: read directory', () => {
-  // The fake server: a pass (or one cut off by a 504) lowers `server.remaining`; the
-  // page only learns it by refreshing.
   const server = { remaining: 0, failed: 0 }
   const pass = (checked: number, remaining: number, errors = 0) => () => {
     server.remaining = remaining
@@ -509,7 +527,6 @@ describe('placement check page: read directory', () => {
       await flushPromises()
       expect(fetchMock).toHaveBeenCalledTimes(3)
       expect(w.find('[data-testid="placement-check-action-error"]').exists()).toBe(false)
-      // The 150 read by the pass the gateway cut off count too.
       expect(w.find('[data-testid="placement-check-last-pass"]').text()).toContain('Read 300 so far')
     } finally {
       vi.useRealTimers()
@@ -564,5 +581,137 @@ describe('placement check page: read directory', () => {
     await flushPromises()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(w.find('[data-testid="placement-check-stop"]').exists()).toBe(false)
+  })
+})
+
+describe('placement check page: a paged list (issue 671)', () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => row(i + 1, 'move-unit'))
+
+  it('shows the top 25 of everyone, and "Show 50 more" appends and moves focus to the first new row', async () => {
+    const w = await mountPage(many(60), {})
+    expect(w.findAll('[data-testid^="placement-row-"]')).toHaveLength(25)
+    expect(w.find('[data-testid="placement-people-count"]').text()).toBe('Top 25 of 60 people')
+    expect(w.find('[data-testid="placement-select-all"]').text()).toContain('(25)')
+
+    document.body.appendChild(w.element)
+    await w.find('[data-testid="placement-people-more"]').trigger('click')
+    await flushPromises()
+    expect(w.findAll('[data-testid^="placement-row-"]')).toHaveLength(60)
+    expect(w.find('[data-testid="placement-people-count"]').text()).toBe('Showing 60 of 60 people')
+    expect(document.activeElement?.getAttribute('data-row-index')).toBe('25')
+    expect(w.find('[data-testid="placement-people-more"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('"Select movable shown" and Apply take only the loaded rows', async () => {
+    const w = await mountPage(many(60))
+    await w.find('[data-testid="placement-select-all"]').trigger('click')
+    expect(w.find('[data-testid="placement-apply-open"]').text()).toBe('Apply to 25 selected')
+  })
+
+  it('"Find a person" asks the server and replaces the rows; a new search drops the selection', async () => {
+    vi.useFakeTimers()
+    try {
+      const rows = many(40)
+      rows[30] = row(31, 'move-unit', { name: 'Zed Findable' })
+      const w = await mountPage(rows)
+      await w.find(`[data-testid="placement-select-${id(40)}"]`).trigger('change')
+      expect(w.find('[data-testid="placement-apply-open"]').text()).toBe('Apply to 1 selected')
+      await w.find('[data-testid="placement-people-search"]').setValue('findable')
+      await vi.runAllTimersAsync()
+      await flushPromises()
+      expect(w.findAll('[data-testid^="placement-row-"]').map((r) => r.attributes('data-testid'))).toEqual([`placement-row-${id(31)}`])
+      expect(w.find('[data-testid="placement-people-count"]').text()).toBe('1 of 40 people match')
+      expect(w.find('[data-testid="placement-apply-open"]').text()).toBe('Apply to 0 selected')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('names at most ten people under a manager and counts the rest', async () => {
+    const rows = Array.from({ length: 14 }, (_, i) => row(i + 1, 'needs-owner'))
+    const w = await mountPage(rows)
+    await w.find('[data-testid="placement-view-managers"]').trigger('click')
+    const group = w.find('[data-testid="placement-manager-oid-mgr"]')
+    expect(group.findAll('li')).toHaveLength(11)
+    expect(w.find('[data-testid="placement-manager-more-oid-mgr"]').text()).toBe('and 4 more people')
+    expect(group.text()).toContain('14 people')
+  })
+})
+
+describe('placement check page: refreshes and pending lists (external review, 17 Nov 2026)', () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => row(i + 1, 'move-unit'))
+
+  it('a refresh of the same list (a directory pass) keeps the rows loaded and the search', async () => {
+    const data = ref<PlacementCheckResponse | null>(null)
+    response(many(90))
+    vi.stubGlobal('useLazyFetch', (_url: string, opts: { query: { value: Record<string, unknown> } }) => {
+      data.value = serve(opts.query.value)
+      return { data, error: ref(null), refresh: async () => (data.value = serve(opts.query.value)) }
+    })
+    vi.stubGlobal('definePageMeta', () => {})
+    vi.stubGlobal('useRoute', () => ({ params: {}, query: {} }))
+    vi.stubGlobal('useSession', () => ({ session: ref({ role: 'platform-admin' }) }))
+    vi.stubGlobal('$fetch', fakeFetch)
+    const w = mount(PlacementCheckPage, { global: { stubs: STUBS } })
+    await flushPromises()
+    await w.find('[data-testid="placement-people-more"]').trigger('click')
+    await flushPromises()
+    expect(w.findAll('[data-testid^="placement-row-"]')).toHaveLength(75)
+
+    data.value = serve({ verdict: 'not-ok' })
+    await flushPromises()
+    expect(w.findAll('[data-testid^="placement-row-"]')).toHaveLength(75)
+    expect(w.find('[data-testid="placement-people-reloaded"]').exists()).toBe(false)
+  })
+
+  it('nothing can be selected or applied while a search is waiting', async () => {
+    vi.useFakeTimers()
+    try {
+      const w = await mountPage(many(40))
+      await w.find(`[data-testid="placement-select-${id(40)}"]`).trigger('change')
+      await w.find('[data-testid="placement-people-search"]').setValue('p1')
+      expect(w.find('[data-testid="placement-select-all"]').text()).toContain('(0)')
+      expect(w.find('[data-testid="placement-apply-open"]').text()).toBe('Apply to 0 selected')
+      await vi.runAllTimersAsync()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('placement check page: managers beyond the 25 shown (PO, 17 Nov 2026)', () => {
+  it('counts the rest in one line, singular when one', async () => {
+    const rows = Array.from({ length: 26 }, (_, i) => {
+      const r = row(i + 1, 'needs-owner')
+      r.why = { ...r.why, chain: [r.why.chain[0]!, { oid: `mgr-${i}`, name: `Manager ${i}`, email: null }] }
+      return r
+    })
+    const w = await mountPage(rows)
+    await w.find('[data-testid="placement-view-managers"]').trigger('click')
+    expect(w.find('[data-testid="placement-managers-more"]').text().replace(/\s+/g, ' ')).toBe(
+      'And 1 more manager with 1 person. The People view lists everyone who needs an owner.',
+    )
+  })
+
+  it('plural forms: several managers and people beyond the list, one person beyond a group', async () => {
+    const withMgr = (n: number, mgr: string) => {
+      const r = row(n, 'needs-owner')
+      r.why = { ...r.why, chain: [r.why.chain[0]!, { oid: mgr, name: mgr, email: null }] }
+      return r
+    }
+    const rows = [
+      ...Array.from({ length: 11 }, (_, i) => withMgr(i + 1, 'big')),
+      ...Array.from({ length: 24 }, (_, i) => [withMgr(100 + 2 * i, `m2-${i}`), withMgr(101 + 2 * i, `m2-${i}`)]).flat(),
+      withMgr(300, 'm1-a'),
+      withMgr(301, 'm1-b'),
+      withMgr(302, 'm1-c'),
+    ]
+    const w = await mountPage(rows)
+    await w.find('[data-testid="placement-view-managers"]').trigger('click')
+    expect(w.find('[data-testid="placement-manager-more-big"]').text()).toBe('and 1 more person')
+    expect(w.find('[data-testid="placement-managers-more"]').text().replace(/\s+/g, ' ')).toBe(
+      'And 3 more managers with 3 people. The People view lists everyone who needs an owner.',
+    )
   })
 })

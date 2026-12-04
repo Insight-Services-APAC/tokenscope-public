@@ -1,84 +1,80 @@
-/*
- * The §A source-write inventory — ONE definition, two readers.
- *
- * A day is a candidate for recomputation when any table feeding
- * `v_complete_usage` was written for it more recently than that day's rollup
- * was built. Both the rollup worker (deciding what to recompute) and the read
- * gate (deciding whether the rollup may be trusted) need exactly that set, and
- * they need it to mean the same thing: the gate's safety rests on covering
- * every source the worker covers, so two hand-maintained copies of this list
- * is one §A source away from a gate that silently accepts stale money.
- *
- * So the arms live here and both callers parameterise them. Adding a source to
- * the lane means adding an arm HERE, and both readers get it.
- *
- * A note on what the timestamps can and cannot prove: these columns default to
- * now(), which PostgreSQL evaluates at TRANSACTION START, so a source
- * transaction that opens before a recompute and commits after it carries an
- * instant the recompute could not have seen. Both readers inherit that blind
- * spot equally. See docs/design/usage-rollup-lane.md for what would close it.
- */
 import { sql, type SQL } from 'drizzle-orm'
 
 export interface SourceWriteScope {
-  /** Only writes at or after this instant. */
   since: SQL
-  /** Restrict to one teammate; omitted = every teammate (the worker's view). */
   teammateId?: string
-  /** Inclusive day bounds, when the reader only cares about part of history. */
+  people?: SQL
   days?: { from: SQL; toInclusive: SQL }
+  inputsOfRestOfDay?: boolean
 }
 
-/**
- * The `writes` relation: one row per (day, latest write instant) per arm.
- *
- * Wrapped by callers in their own `cand`/aggregation, because the worker wants
- * every day estate-wide while the gate wants an existence check for one
- * teammate inside one window.
- */
 export function sourceWritesSql(scope: SourceWriteScope): SQL {
   const t = scope.teammateId
-  const mine = (col: SQL) => (t ? sql` AND ${col} = ${t}::uuid` : sql``)
+  const people = scope.people
+  if (t && people) throw new Error('sourceWritesSql: teammateId and people are exclusive')
+  const mine = (col: SQL) =>
+    t ? sql` AND ${col} = ${t}::uuid` : people ? sql` AND ${col} = ANY(${people})` : sql``
+  const who = (col: SQL) => (people ? sql`${col} AS teammate_id, ` : sql``)
+  const by = people ? sql`1, 2, 3` : sql`1, 2`
   const dayRange = (col: SQL) =>
     scope.days ? sql` AND ${col} >= ${scope.days.from} AND ${col} <= ${scope.days.toInclusive}` : sql``
   const lb = scope.since
+  // why(perf): bound ts_event itself too: an expression over it cannot use the (teammate_id, ts_event) index or prune the monthly partitions
+  const eventRange = scope.days
+    ? sql` AND ar.ts_event >= (${scope.days.from})::timestamp AT TIME ZONE 'UTC' AND ar.ts_event < ((${scope.days.toInclusive}) + 1)::timestamp AT TIME ZONE 'UTC'`
+    : sql``
   return sql`
-    SELECT (ar.ts_event AT TIME ZONE 'UTC')::date AS day, MAX(ar.ts_recorded) AS w
+    SELECT ${who(sql`ar.teammate_id`)}(ar.ts_event AT TIME ZONE 'UTC')::date AS day, ar.tool AS tool, MAX(ar.ts_recorded) AS w
       FROM attribution_record ar
-     WHERE ar.ts_recorded >= ${lb}${mine(sql`ar.teammate_id`)}${dayRange(sql`(ar.ts_event AT TIME ZONE 'UTC')::date`)}
-     GROUP BY 1
+     WHERE ar.ts_recorded >= ${lb}${mine(sql`ar.teammate_id`)}${dayRange(sql`(ar.ts_event AT TIME ZONE 'UTC')::date`)}${eventRange}
+     GROUP BY ${by}
     UNION ALL
-    SELECT a.date, MAX(a.pulled_at) FROM actual_spend a
+    SELECT ${who(sql`a.teammate_id`)}a.date, a.tool, MAX(a.pulled_at) FROM actual_spend a
      WHERE a.pulled_at >= ${lb}${mine(sql`a.teammate_id`)}${dayRange(sql`a.date`)}
-     GROUP BY 1
+     GROUP BY ${by}
     UNION ALL
-    SELECT f.date, MAX(f.pulled_at) FROM provider_usage_fact f
+    SELECT ${who(sql`f.teammate_id`)}f.date, f.tool, MAX(f.pulled_at) FROM provider_usage_fact f
      WHERE f.pulled_at >= ${lb}${mine(sql`f.teammate_id`)}${dayRange(sql`f.date`)}
-     GROUP BY 1
+     GROUP BY ${by}
     UNION ALL
-    SELECT r.period_date, MAX(r.computed_at) FROM reconciliation_record r
+    SELECT ${who(sql`r.teammate_id`)}r.period_date,
+           CASE WHEN r.category = 'copilot_coding_agent' THEN 'copilot-agent' ELSE 'copilot-cli' END,
+           MAX(r.computed_at)
+      FROM reconciliation_record r
      WHERE r.provider = 'github' AND r.scope = 'teammate'
        AND r.computed_at >= ${lb}${mine(sql`r.teammate_id`)}${dayRange(sql`r.period_date`)}
-     GROUP BY 1
+     GROUP BY ${by}
     UNION ALL
-    SELECT uu.day, MAX(GREATEST(uu.computed_at, COALESCE(uu.tagged_at, uu.computed_at)))
+    SELECT ${who(sql`pd.teammate_id`)}pd.day, 'm365-copilot'::text, MAX(pd.pulled_at) FROM m365_person_day pd
+     WHERE pd.pulled_at >= ${lb}${mine(sql`pd.teammate_id`)}${dayRange(sql`pd.day`)}
+     GROUP BY ${by}
+    UNION ALL
+    SELECT ${who(sql`ms.teammate_id`)}ms.day, 'm365-copilot'::text, MAX(ms.updated_at) FROM m365_session ms
+     WHERE ms.updated_at >= ${lb}${mine(sql`ms.teammate_id`)}${dayRange(sql`ms.day`)}
+     GROUP BY ${by}
+    UNION ALL
+    SELECT ${who(sql`df.teammate_id`)}df.day, 'm365-copilot'::text, MAX(df.fetched_at) FROM m365_detail_fetch df
+     WHERE df.fetched_at >= ${lb}${mine(sql`df.teammate_id`)}${dayRange(sql`df.day`)}
+     GROUP BY ${by}${
+       scope.inputsOfRestOfDay
+         ? sql``
+         : sql`
+    UNION ALL
+    SELECT ${who(sql`uu.teammate_id`)}uu.day, uu.tool, MAX(GREATEST(uu.computed_at, COALESCE(uu.tagged_at, uu.computed_at)))
       FROM unaccounted_usage uu
      WHERE GREATEST(uu.computed_at, COALESCE(uu.tagged_at, uu.computed_at)) >= ${lb}${mine(sql`uu.teammate_id`)}${dayRange(sql`uu.day`)}
-     GROUP BY 1
+     GROUP BY ${by}`
+     }
   `
 }
 
-/**
- * The arms this inventory covers, by table name.
- *
- * Exported so a test can assert the list and the SQL agree — the failure this
- * module exists to prevent is a source being added to the lane and to only one
- * of the two readers, which no type can catch.
- */
 export const SOURCE_WRITE_TABLES = [
   'attribution_record',
   'actual_spend',
   'provider_usage_fact',
   'reconciliation_record',
+  'm365_person_day',
+  'm365_session',
+  'm365_detail_fetch',
   'unaccounted_usage',
 ] as const

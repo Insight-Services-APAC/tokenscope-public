@@ -1,0 +1,633 @@
+{
+  "app/composables/useViewerZone.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "app/pages/oauth/authorize.vue": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "app/utils/return-path.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/argv-guard.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "copilot-plugin/scripts/claude-config-dir.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/copilot-emit.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "copilot-plugin/scripts/copilot-forwarder.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 7
+    }
+  },
+  "copilot-plugin/scripts/copilot-redeem.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/copilot-usage.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "copilot-plugin/scripts/device-id.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "copilot-plugin/scripts/device-store.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/enroll.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "copilot-plugin/scripts/is-main.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/landed-check.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "copilot-plugin/scripts/mcp-origin.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "copilot-plugin/scripts/otlp-logs.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/status.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "copilot-plugin/scripts/tokenscope-project.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "plugin/hooks/session-start.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 9
+    }
+  },
+  "plugin/scripts/api-base.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/argv-guard.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "plugin/scripts/backfill.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/claude-config-dir.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/claude-credentials.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 4
+    }
+  },
+  "plugin/scripts/claude-redeem.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/copilot-emit.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/copilot-forwarder.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 7
+    }
+  },
+  "plugin/scripts/copilot-redeem.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/copilot-usage.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/desktop-env.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/device-id.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "plugin/scripts/device-store.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/enroll.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/env-builder.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/is-main.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/landed-check.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/mcp-origin.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/otlp-logs.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/plugin-runtime.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 10
+    }
+  },
+  "plugin/scripts/project-check.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/session-activity.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/session-report.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/stale-install.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/status.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "plugin/scripts/statusline.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/tag-repo.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 3
+    }
+  },
+  "plugin/scripts/tokenscope-project.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "scripts/check-commit-lint.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "scripts/check-copilot-plugin-sync.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "scripts/check-external-review.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "scripts/check-no-upstream-backlinks.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 5
+    }
+  },
+  "scripts/classify-release.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "scripts/preflight.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/alerts/mail/route.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/api/v1/admin/diagnostics/otel-logs.get.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/api/v1/admin/diagnostics/telemetry-recovery.post.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/api/v1/me/cost-centres.get.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 3
+    }
+  },
+  "server/api/v1/me/inbox/bulk.post.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/api/v1/me/over-emission.get.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/api/v1/me/sessions/untagged.get.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/auth/demo-signin.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "server/auth/hmac.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/auth/oauth.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/auth/obo.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/auth/test-signin-token.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "server/azure/directory.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 4
+    }
+  },
+  "server/azure/m365-cost.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/azure/reader.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/db/preview-features.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/diagnostics/provider-wire-probe.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/governance/recompute.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/governance/rehome-spend.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/inbox/filters.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/m365/session-decisions.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reconciliation/github-coverage.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reconciliation/placement-check-page.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/reconciliation/placement-check-read.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reconciliation/placement-provenance.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reconciliation/placement-store.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/reconciliation/region-reresolve.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reporting/cost-centres.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/reporting/engine/people-page.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/reporting/engine/pooled-chargeback-axis.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reporting/project-depth.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/reporting/unit-people.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/usage/ab-decomposition.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 4
+    }
+  },
+  "server/usage/activity-list.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 3
+    },
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/usage/breakdowns.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/usage/complete-spend.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/usage/consumption.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/usage/counts-towards.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 3
+    }
+  },
+  "server/usage/freshness.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/usage/ladder.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/usage/me-usage-window.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/usage/over-emission-detection.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/usage/own-choice.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/usage/rollup-gate.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/usage/unhomed-causes.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    },
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/utils/auth.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/utils/device-names.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/utils/me-queries.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/utils/persona-override-cookie.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "server/utils/public-url.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/utils/stale-dismissals.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/utils/tag-session.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/utils/worklist-bulk.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/workers/aggregate-rollup.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/workers/analytics-poller.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "server/workers/azure-monitor-reader.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 7
+    }
+  },
+  "server/workers/governance-key-backfill.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 2
+    }
+  },
+  "server/workers/governance-recompute.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "server/workers/run-health.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "server/workers/run-worker-opts.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "server/workers/usage-rollup.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 1
+    }
+  },
+  "shared/alerts/mail-settings.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "shared/connect.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "shared/oauth-callback.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "shared/schemas/oauth.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "shared/usage/vendor.ts": {
+    "tokenscope/bounded-array-bind": {
+      "count": 3
+    }
+  },
+  "tests/integration/auth/session-issued-at-fallback.test.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "tests/integration/setup/cross-tool-guard.test.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "tests/unit/plugin/copilot-usage.test.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 2
+    }
+  },
+  "tests/unit/plugin/otel-helper-endpoint-provenance.test.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "tests/unit/plugin/version-sync.test.ts": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  },
+  "tools/perf-run/provider-stub/server.mjs": {
+    "tokenscope/catch-returns-default": {
+      "count": 1
+    }
+  }
+}

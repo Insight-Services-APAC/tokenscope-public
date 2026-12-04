@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Copilot on Windows, end to end (#408 S7): the usage extension's spool -> mint
- * -> POST path with the bearer minted by the REAL otel-headers-helper.ps1, run
- * through mintBearer's win32 branch (platform injected, `pwsh` standing in for
- * powershell.exe via the test-only function argument), against a local stub
- * TokenScope + OTLP server.
- *
- * The emitter runs in a CHILD node process: mintBearer spawns the helper
- * synchronously, which would block this process's event loop and with it the
- * stub server the helper has to reach.
- *
- * TOKENSCOPE_PWSH / TOKENSCOPE_SKIP_PWSH as in otel-helper-conformance.test.ts:
- * a missing pwsh FAILS, never skips silently.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -129,13 +115,11 @@ describe.skipIf(SKIP)('Copilot usage extension on win32: spool -> mint (.ps1 und
     expect(r.status).toBe(0)
     expect(JSON.parse(r.stdout)).toEqual({ sent: 1, kept: 0 })
 
-    // The helper ran (refresh -> /bearer), then the batch went out with ITS bearer.
     expect(reqs.map((q) => q.path)).toEqual([
       '/api/v1/oauth/token',
       `/api/v1/instances/${INSTANCE}/bearer`,
       '/v1/logs',
     ])
-    // ...and it was the PowerShell helper, not the .sh (whose curl would mint too).
     expect(String(reqs[0].headers['user-agent'])).toMatch(/PowerShell/)
     expect(String(reqs[1].headers['user-agent'])).toMatch(/PowerShell/)
     const post = reqs[2]
@@ -143,7 +127,6 @@ describe.skipIf(SKIP)('Copilot usage extension on win32: spool -> mint (.ps1 und
     expect(post.headers.authorization).toBe(BEARER)
     expect(post.headers['content-type']).toBe('application/x-protobuf')
     expect(post.body.includes(Buffer.from('gpt-5-mini'))).toBe(true)
-    // The .ps1 wrote ITS caches (same files as the .sh), and the spool drained.
     expect(existsSync(join(state, 'azure-bearer.copilot-cli.json'))).toBe(true)
     expect(existsSync(join(state, 'emit-failure.copilot-cli.json'))).toBe(false)
     expect(readdirSync(join(state, 'copilot-usage-spool')).filter((n) => !n.startsWith('.hb-'))).toEqual([])

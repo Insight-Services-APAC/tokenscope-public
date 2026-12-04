@@ -8,8 +8,8 @@
  *
  * WHAT THIS IS FOR. The model axis is built from OTel, which covers ~5% of the
  * estate, so 58% of Dev spend renders as "not split by model". Both providers
- * carry a model dimension on the wire for 100% of spend (verified, not inferred:
- * docs/design/provider-wire-captures/2026-08-02-provider-wire-shape.json). This
+ * carry a model dimension on the wire (Anthropic on spend, GitHub on requests
+ * only, its money at model NULL; docs/design/provider-wire-captures/). This
  * worker moves that dimension into a fact table at
  * (teammate · day · tool · model · cost_type · context_window) grain (the last
  * member since mig 0127), so the model report can
@@ -169,11 +169,14 @@ import { centsStringToUsd } from '../anthropic/enterprise-client'
 import { mapProductToTool } from '../../shared/usage/surface'
 import { advisoryXactLock } from '../db/advisory-lock'
 import { SOURCE_PREFIX } from './analytics-poller'
+import { announceRemovedProviderDays } from '../usage/removed-provider-days'
+import { recordSourceObserved } from '../usage/source-observation'
 import {
   accumulate,
   blankFact,
   nonNegInt,
   upsertProviderUsageFacts,
+  pruneUnassertedProviderFacts,
   type Db,
   type DerivedFacts,
   type FactRow,
@@ -231,7 +234,11 @@ export interface ProviderTransformResult {
    *  Anthropic arm, `reconciliation_record` rows on the GitHub one. */
   sourceRowsRead: number
   providerRowsConsidered: number
+  /** Facts asserted to provider_usage_fact. */
   factRowsUpserted: number
+  /** Of those, the facts that were new or different and so were written (issue
+   *  672: a fact already stored as asserted is not rewritten). */
+  factRowsChanged: number
   factRowsPruned: number
   /**
    * Payload rows with no bound teammate — CARRIED, not dropped. Structurally 0
@@ -544,6 +551,19 @@ async function discoverSources(db: Db, opts: { startingAt: string; endingAt: str
 
 /** Transform one source's window. Assumes it is already inside the transaction
  *  that holds this source's advisory lock. */
+/** Every UTC day from `start` to `end` inclusive ('YYYY-MM-DD'); empty when the range is inverted or unparseable. */
+export function everyDay(start: string, end: string): string[] {
+  const out: string[] = []
+  const d = new Date(`${start}T00:00:00.000Z`)
+  const last = new Date(`${end}T00:00:00.000Z`).getTime()
+  if (!Number.isFinite(d.getTime()) || !Number.isFinite(last)) return out
+  while (d.getTime() <= last) {
+    out.push(d.toISOString().slice(0, 10))
+    d.setUTCDate(d.getUTCDate() + 1)
+  }
+  return out
+}
+
 async function transformSource(
   db: Db,
   source: string,
@@ -552,6 +572,7 @@ async function transformSource(
   sourceRowsRead: number
   providerRowsConsidered: number
   factRowsUpserted: number
+  factRowsChanged: number
   factRowsPruned: number
   unresolvedActorRows: number
   pruneSkipped: boolean
@@ -560,22 +581,6 @@ async function transformSource(
 }> {
   const derive = armFor(source)
   if (!derive) throw new Error(unclaimedSourceMessage(source))
-  /*
-   * DB-clock marker for the prune, read INSIDE the transaction: rows this run
-   * touches get their statement's now() (>= this), rows it never re-asserts keep
-   * an older pulled_at. DB time, not Date.now() — app/DB clock skew must not
-   * widen or shrink the prune window.
-   *
-   * now() is the TRANSACTION timestamp, so it is stable for the whole run and
-   * every upsert's pulled_at equals this marker exactly. The prune therefore
-   * uses a strict `<`, which keeps this run's own rows.
-   */
-  const [clock] = await db.execute<{ run_started: string }>(
-    sql`SELECT now()::timestamptz AS run_started`,
-  )
-  if (!clock) throw new Error('provider-transform: could not read the DB clock for the prune marker')
-  const runStarted = clock.run_started
-
   const deriveStarted = Date.now()
   const derived = await derive(db, source, opts)
   const deriveMs = Date.now() - deriveStarted
@@ -602,6 +607,7 @@ async function transformSource(
       sourceRowsRead: derived.sourceRowsRead,
       providerRowsConsidered: derived.providerRowsConsidered,
       factRowsUpserted: 0,
+      factRowsChanged: 0,
       factRowsPruned: 0,
       unresolvedActorRows: derived.unresolvedActorRows,
       pruneSkipped: true,
@@ -617,45 +623,79 @@ async function transformSource(
    */
   const writeStarted = Date.now()
   const factRows = [...derived.facts.values()]
-  await upsertProviderUsageFacts(db, factRows)
+  // Returns the rows actually written: inserted or changed. An unchanged fact
+  // is not rewritten and keeps its pulled_at (issue 672, rule P4; provider-fact.ts).
+  const factRowsChanged = await upsertProviderUsageFacts(db, factRows)
   const factRowsUpserted = factRows.length
 
   /*
-   * GUARDED PRUNE — rows the provider revised away, mirroring
-   * analytics-poller.ts:626-651. Reached only after EVERY row in the window
-   * derived and wrote successfully: a throw above aborts the transaction, so a
-   * partial run can never delete rows it did not get the chance to re-assert.
+   * GUARDED PRUNE: rows the provider revised away. Reached only after EVERY
+   * row in the window derived and wrote successfully: a throw above aborts the
+   * transaction, so a partial run can never delete rows it did not get the
+   * chance to re-assert.
    *
-   * The delete ALSO enqueues the affected teammates for a usage-rollup
-   * recompute (docs/design/usage-rollup-lane.md R4): a pruned row leaves no
-   * write instant behind, so a day revised away to EMPTY — nothing
-   * re-asserted on it — is invisible to the rollup's source-write signal.
-   * Days that keep rows are already covered (the survivors carry
-   * pulled_at = runStarted). Actor-ref rows (teammate NULL) never enter the
-   * §A view and enqueue nothing.
+   * A row is pruned when this run did not assert its key, day by day against
+   * the facts just derived. (It used to be "its pulled_at predates this run",
+   * which stopped being true of an asserted row the day unchanged rows stopped
+   * being rewritten.)
+   *
+   * The delete also tells the two things downstream that a deleted row cannot
+   * tell them itself, since it leaves no write instant behind
+   * (docs/design/usage-rollup-lane.md R4):
+   *   - the usage rollup, as one rebuild request per tool naming the people
+   *     and the day span: a day revised away to EMPTY is invisible to its
+   *     source-write signal;
+   *   - the usage reconciliation, per person and day span: a rest-of-day row's
+   *     per-model children are derived from these facts, and a day older than
+   *     the scheduled 35-day pass would otherwise never be recomputed.
+   * Actor-ref rows (no teammate) never enter the usage view and tell nobody.
    */
-  const pruned = await db.execute<{ n: string }>(
-    sql`WITH deleted AS (
-           DELETE FROM provider_usage_fact
-           WHERE source = ${source}
-             AND date >= ${opts.startingAt}::date
-             AND date <= ${opts.endingAt}::date
-             AND pulled_at < ${runStarted}::timestamptz
-           RETURNING teammate_id
-         ), enqueued AS (
-           INSERT INTO usage_rollup_refresh (teammate_id, requested_at)
-           SELECT DISTINCT teammate_id, statement_timestamp() FROM deleted WHERE teammate_id IS NOT NULL
-           ON CONFLICT (teammate_id) DO UPDATE SET requested_at = GREATEST(usage_rollup_refresh.requested_at + interval '1 microsecond', statement_timestamp())
-           RETURNING 1
-         )
-         SELECT COUNT(*)::text AS n FROM deleted`,
+  const prunedRows = await pruneUnassertedProviderFacts(
+    db,
+    // EVERY day of the window, however long: the run derived and wrote the
+    // whole of it, so a day left out here would keep facts the provider
+    // revised away. (daysInclusive stops at 367 days, hence not that.)
+    { source, days: everyDay(opts.startingAt, opts.endingAt) },
+    factRows,
   )
+  await announceRemovedProviderDays(db, prunedRows)
+
+  /*
+   * LAST IN THE TRANSACTION, two stamps that must say "when this finished", not
+   * "when it began" (issue 672):
+   *
+   * 1. The facts this run wrote carry pulled_at = now(), which is the START of
+   *    this transaction. A usage-rollup run that rebuilt a slice while this
+   *    transaction was open could not see them, and stamped the slice as
+   *    current later than that start: the write would look already taken.
+   *    Before, the next transform restamped every fact and the rollup caught
+   *    up within the hour; with unchanged facts left alone nothing would. So
+   *    the facts written here are moved to the clock's own time now. Only rows
+   *    this transaction wrote carry pulled_at = now(). The clock is read ONCE
+   *    (a scalar subquery), so the rows of one run still share one instant.
+   * 2. That the source was derived, changed or not: the teammate report's
+   *    freshness gate reads it (server/usage/source-observation.ts). Only when
+   *    the source had facts, as only then did its rows use to be restamped.
+   */
+  // Bounded by the days this run wrote, so only their monthly partitions are
+  // visited (issue 675); rows this transaction wrote are exactly the facts
+  // above, so the bound selects the same rows. With no facts there is nothing
+  // to restamp.
+  if (factRows.length > 0) {
+    const days = factRows.map((f) => f.date).sort()
+    await db.execute(sql`
+      UPDATE provider_usage_fact SET pulled_at = (SELECT clock_timestamp())
+       WHERE source = ${source} AND pulled_at = now()
+         AND date >= ${days[0]}::date AND date <= ${days[days.length - 1]}::date`)
+  }
+  if (factRows.length > 0) await recordSourceObserved(db, 'transform', source)
 
   return {
     sourceRowsRead: derived.sourceRowsRead,
     providerRowsConsidered: derived.providerRowsConsidered,
     factRowsUpserted,
-    factRowsPruned: Number([...pruned][0]?.n ?? 0),
+    factRowsChanged,
+    factRowsPruned: prunedRows.length,
     unresolvedActorRows: derived.unresolvedActorRows,
     pruneSkipped: false,
     deriveMs,
@@ -672,6 +712,7 @@ export async function runProviderTransform(
     sourceRowsRead: 0,
     providerRowsConsidered: 0,
     factRowsUpserted: 0,
+    factRowsChanged: 0,
     factRowsPruned: 0,
     unresolvedActorRows: 0,
     prunesSkipped: 0,
@@ -713,6 +754,7 @@ export async function runProviderTransform(
     result.sourceRowsRead += perSource.sourceRowsRead
     result.providerRowsConsidered += perSource.providerRowsConsidered
     result.factRowsUpserted += perSource.factRowsUpserted
+    result.factRowsChanged += perSource.factRowsChanged
     result.factRowsPruned += perSource.factRowsPruned
     result.unresolvedActorRows += perSource.unresolvedActorRows
     if (perSource.pruneSkipped) result.prunesSkipped += 1

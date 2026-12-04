@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * Allocation write validation (API-6) + tstzrange parsing (FE-1 server half).
- *
- * The regression class: garbage tstzrange bounds passed the old
- * /^\[[^,]+,[^)]+\)$/ regex and surfaced as PG 22007 → 500; budget_usd had
- * no magnitude bound vs NUMERIC(14,2) → 22003 → 500. These schemas must
- * reject both shapes BEFORE Postgres.
- */
 import { describe, it, expect } from 'vitest'
 import {
   BudgetUsdSchema,
@@ -22,8 +14,8 @@ describe('BudgetUsdSchema', () => {
   })
 
   it('rejects more than NUMERIC(14,2) magnitude (12 integer digits)', () => {
-    expect(BudgetUsdSchema.safeParse('9999999999999').success).toBe(false) // 13 digits
-    expect(BudgetUsdSchema.safeParse('999999999999').success).toBe(true) // 12 digits
+    expect(BudgetUsdSchema.safeParse('9999999999999').success).toBe(false)
+    expect(BudgetUsdSchema.safeParse('999999999999').success).toBe(true)
   })
 
   it('rejects negatives, 3 decimals, and non-numeric strings', () => {
@@ -41,16 +33,9 @@ describe('EffectiveRangeSchema', () => {
     expect(
       EffectiveRangeSchema.safeParse('[2026-05-01 00:00:00+00,2026-06-01 00:00:00+00)').success,
     ).toBe(true)
-    // REGRESSION (sandbox budget-create failure): the UI builds the bound as
-    // `${date}T00:00:00+00` — V8's STRICT ISO parser rejects the bare `+00`
-    // on the `T` form (it accepts only `+00:00`), even though PG stores it
-    // fine. parseBound must normalise it so the validator isn't stricter than
-    // the DB. This exact string round-trips through the live `/allocations`
-    // POST and was surfacing as "Validation Error" on the budget step.
     expect(
       EffectiveRangeSchema.safeParse('[2026-05-01T00:00:00+00,2026-06-01T00:00:00+00)').success,
     ).toBe(true)
-    // Date-only bounds (no time) must NOT be corrupted by the offset normaliser.
     expect(EffectiveRangeSchema.safeParse('[2026-05-01,2026-06-01)').success).toBe(true)
   })
 

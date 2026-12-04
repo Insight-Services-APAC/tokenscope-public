@@ -1,7 +1,3 @@
-/*
- * Device names (#576): the rule for a name and how a device reads.
- * The same rule backs PATCH /me/instances/{id} and the rename field.
- */
 import { describe, it, expect } from 'vitest'
 import {
   DEVICE_NAME_MAX,
@@ -24,7 +20,6 @@ describe('DeviceRenameBody', () => {
   it('accepts 40 characters, counted as code points, and refuses 41', () => {
     expect(parse('a'.repeat(DEVICE_NAME_MAX)).success).toBe(true)
     expect(parse('a'.repeat(DEVICE_NAME_MAX + 1)).success).toBe(false)
-    // 40 emoji are 80 UTF-16 units but 40 characters, as Postgres counts them.
     expect(parse('💻'.repeat(DEVICE_NAME_MAX)).success).toBe(true)
   })
 

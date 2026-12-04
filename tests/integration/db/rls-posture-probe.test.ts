@@ -1,22 +1,3 @@
-/*
- * The RLS capability probe, measured against real Postgres from BOTH sides.
- *
- * A probe that reports "this connection can create roles" no matter who asks is
- * worthless — it would certify the very assumption it exists to replace. So
- * every verdict here is asserted twice: once as the owner/superuser (what
- * production connects as today) and once as a GENUINE NON-OWNER login role
- * created in the test, following the shape of rls-bootstrap-set.test.ts.
- *
- * The sharpest case is the one the design doc got wrong in four separate
- * sections: `ENABLE ROW LEVEL SECURITY` binds a NON-OWNER on its own, and
- * `FORCE` is what additionally binds the OWNER. `policiesApply` encodes that,
- * and the "ENABLE vs FORCE" suite below drives a real table through all four
- * (owner × forced) combinations rather than restating the rule.
- *
- * Nothing here writes to the app schema. The probe itself is read-only; the DDL
- * in these tests exists only to manufacture the roles and postures the probe is
- * asked to describe, and each case drops what it created.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import postgres from 'postgres'
@@ -32,7 +13,6 @@ import {
 import { RLS_BOOTSTRAP_TABLE_NAMES } from '../../../server/db/rls-bootstrap'
 
 let t: TestDb
-/** Per-run suffix: role names are CLUSTER-wide, and TEST_PG_URL shares one. */
 const sfx = randomUUID().replace(/-/g, '').slice(0, 10)
 const NON_OWNER = `probe_plain_${sfx}`
 const OWNER_ROLE = `probe_owner_${sfx}`
@@ -41,7 +21,6 @@ const GROUP_ROLE = `probe_group_${sfx}`
 const OWNED_TABLE = `probe_owned_${sfx}`
 const PASSWORD = 'probe-pw'
 
-/** Open a client as `role`, run the probe, close it. */
 async function probeAs(
   role: string,
   options?: Parameters<typeof probeRlsPosture>[1],
@@ -65,8 +44,6 @@ const bootstrapOpts = { bootstrapTables: RLS_BOOTSTRAP_TABLE_NAMES }
 
 beforeAll(async () => {
   t = await startTestDb()
-  // A plain non-owner login: no CREATEROLE, no grants, owns nothing. This is
-  // the role every "does it distinguish?" assertion is measured against.
   await t.client.unsafe(`CREATE USER ${NON_OWNER} WITH LOGIN PASSWORD '${PASSWORD}'`)
 }, 180_000)
 
@@ -84,26 +61,12 @@ describe('as the table OWNER + superuser — what production connects as today',
     expect(r.connection.bypass.owner).toBe(true)
     expect(r.capability.isSuperuser).toBe(true)
 
-    // The design doc's opening claim, measured rather than quoted: policies
-    // exist in quantity and none of them filter this connection.
     expect(r.summary.rlsEnabled).toBeGreaterThan(0)
     expect(r.summary.policies).toBeGreaterThan(0)
     expect(r.summary.policiesApply).toBe(0)
     expect(r.tables.every((tbl) => tbl.policiesApply === false)).toBe(true)
   })
 
-  /*
-   * THE PARTITIONED PARENT MUST BE IN THE REPORT.
-   *
-   * `attribution_record` is `relkind = 'p'`, and both of this probe's queries
-   * filtered `relkind = 'r'` — so the money ledger, RLS-enabled and carrying
-   * two policies, was absent from the table list, from `rlsEnabled`, from the
-   * policy count and from grant coverage. The probe said 22 tables while the
-   * estate has 23 and the design doc says 23; nothing compared them.
-   *
-   * It is measured against the catalog rather than asserted as a name, so the
-   * test cannot pass by agreeing with the same mistake twice.
-   */
   it('includes the PARTITIONED parent — the ledger is relkind=p, not r', async () => {
     const r = await probeRlsPosture(t.db, bootstrapOpts)
 
@@ -120,7 +83,6 @@ describe('as the table OWNER + superuser — what production connects as today',
     expect(ledger!.rlsEnabled).toBe(true)
     expect(ledger!.policyCount, 'and must count its policies').toBeGreaterThan(0)
 
-    // Every RLS-enabled relation in the catalog, of either kind, is reported.
     const [expected] = await t.client<{ n: number }[]>`
       SELECT count(*)::int AS n
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -141,8 +103,6 @@ describe('as the table OWNER + superuser — what production connects as today',
     expect(r.appRole.roleName).toBe(RLS_APP_ROLE)
     expect(r.appRole.exists).toBe(false)
     expect(r.appRole.canLogin).toBeNull()
-    // null, not a zeroed grants object: "not created" and "created with nothing
-    // granted" are different answers and must not render the same.
     expect(r.appRole.grants).toBeNull()
     expect(r.line).toContain(`app-role '${RLS_APP_ROLE}' absent`)
   })
@@ -154,8 +114,6 @@ describe('as the table OWNER + superuser — what production connects as today',
       .map((tbl) => tbl.table)
       .sort()
     expect(flagged).toEqual([...RLS_BOOTSTRAP_TABLE_NAMES].sort())
-    // Every bootstrap table ships with RLS ENABLEd, which is exactly why the
-    // runbook's step 0 is a DISABLE sweep — the probe must show that state.
     expect(r.summary.bootstrapStillEnabled.sort()).toEqual([...RLS_BOOTSTRAP_TABLE_NAMES].sort())
   })
 
@@ -177,9 +135,6 @@ describe('as a GENUINE NON-OWNER — the role the app is to switch to', () => {
 
   it('reports EVERY rls-enabled table as enforced — no FORCE required', async () => {
     const r = await probeAs(NON_OWNER, bootstrapOpts)
-    // The distinction the whole story turns on. Same database, same tables, same
-    // zero FORCEd tables as the owner case above — different connection, and
-    // suddenly every policy runs.
     expect(r.summary.rlsForced).toBe(0)
     expect(r.summary.rlsEnabled).toBeGreaterThan(0)
     expect(r.summary.policiesApply).toBe(r.summary.rlsEnabled)
@@ -215,9 +170,6 @@ describe('the can-provision verdict tracks the real privilege', () => {
   })
 
   it('sees CREATEROLE reachable only through SET ROLE — the azure_pg_admin shape', async () => {
-    // Role ATTRIBUTES are not inherited: membership of a CREATEROLE role confers
-    // it only after SET ROLE. A verdict read off `rolcreaterole` alone would say
-    // "no" here and send the org looking for a DBA it does not have.
     await t.client.unsafe(`
       CREATE ROLE ${GROUP_ROLE} NOLOGIN CREATEROLE;
       GRANT ${GROUP_ROLE} TO ${NON_OWNER};
@@ -236,29 +188,12 @@ describe('the can-provision verdict tracks the real privilege', () => {
     expect(after.capability.createRoleViaSetRole).not.toContain(GROUP_ROLE)
   })
 
-  /*
-   * `WITH SET FALSE` — PG 16's new grant option, and the case that made
-   * `pg_has_role(…, 'MEMBER')` the wrong predicate.
-   *
-   * A membership granted WITH SET FALSE still reports as MEMBER, so a probe
-   * asking that question says "provision-capable" while the server refuses the
-   * transition — on the exact instance (an Azure admin whose CREATEROLE comes
-   * from azure_pg_admin) this whole change is built for. The case below asserts
-   * BOTH halves in one place: the server really does refuse `SET ROLE`, and the
-   * probe really does say no. Without the second half the first is a test of
-   * Postgres; without the first the second could be green for the wrong reason.
-   *
-   * `'USAGE'` is not the answer either, and the third assertion pins why: it
-   * reports on INHERITANCE, and role ATTRIBUTES are never inherited — a member
-   * with INHERIT TRUE still cannot CREATE ROLE without SET ROLE.
-   */
   it('a WITH SET FALSE membership reports MEMBER but is NOT provision-capable', async () => {
     await t.client.unsafe(`
       CREATE ROLE ${GROUP_ROLE} NOLOGIN CREATEROLE;
       GRANT ${GROUP_ROLE} TO ${NON_OWNER} WITH SET FALSE;
     `)
     try {
-      // 1. The catalog still calls it a membership…
       const [flags] = await t.client<{ member: boolean; setpriv: boolean; setopt: boolean }[]>`
         SELECT pg_has_role(${NON_OWNER}::name, ${GROUP_ROLE}::name, 'MEMBER') AS member,
                pg_has_role(${NON_OWNER}::name, ${GROUP_ROLE}::name, 'SET')    AS setpriv,
@@ -271,7 +206,6 @@ describe('the can-provision verdict tracks the real privilege', () => {
       expect(flags!.setpriv).toBe(false)
       expect(flags!.setopt).toBe(false)
 
-      // 2. …and the server refuses the transition the probe would be promising.
       const url = new URL(t.url)
       url.username = NON_OWNER
       url.password = PASSWORD
@@ -282,7 +216,6 @@ describe('the can-provision verdict tracks the real privilege', () => {
         await client.end({ timeout: 5 })
       }
 
-      // 3. So the verdict must be NO.
       const r = await probeAs(NON_OWNER)
       expect(r.capability.createRoleViaSetRole).not.toContain(GROUP_ROLE)
       expect(r.capability.provisionBasis).toBe('none')
@@ -303,8 +236,6 @@ describe('the can-provision verdict tracks the real privilege', () => {
         SELECT pg_has_role(${NON_OWNER}::name, ${GROUP_ROLE}::name, 'USAGE') AS usage,
                pg_has_role(${NON_OWNER}::name, ${GROUP_ROLE}::name, 'SET')   AS setpriv
       `
-      // USAGE says yes, SET says no — a verdict built on USAGE would be wrong
-      // here, and wrong the other way for the plain NOINHERIT grant above.
       expect(flags!.usage).toBe(true)
       expect(flags!.setpriv).toBe(false)
 
@@ -332,14 +263,10 @@ describe('azure_pg_admin — the Azure-only role, degrading on plain Postgres', 
   it('does not error where the role does not exist, and reports UNKNOWN not false', async () => {
     const r = await probeRlsPosture(t.db, bootstrapOpts)
     expect(r.capability.azurePgAdmin.rolePresent).toBe(false)
-    // null is the honest answer: on a database with no such role there is no
-    // membership to have. Reporting `false` would read as "checked, and no".
     expect(r.capability.azurePgAdmin.isMember).toBeNull()
   })
 
   it('reports membership when the role DOES exist (the Flexible Server shape)', async () => {
-    // Simulate what the probe will meet on Azure. The name is fixed by Azure, so
-    // it is created only if absent and dropped only if this test created it.
     const [pre] = await t.client<{ present: boolean }[]>`
       SELECT to_regrole(${AZURE_PG_ADMIN_ROLE}) IS NOT NULL AS present
     `
@@ -384,7 +311,6 @@ describe('app-role detection — exists, can log in, and what it holds', () => {
       expect(r.appRole.grants!.canDelete).toBe(r.appRole.grants!.tablesTotal)
       expect(r.line).toContain(`app-role '${APP_ROLE}' present (LOGIN)`)
 
-      // …and the lane flips when the probe is RUN as that role.
       const asApp = await probeAs(APP_ROLE, { ...bootstrapOpts, appRole: APP_ROLE })
       expect(asApp.connection.lane).toBe('app-role')
       expect(asApp.summary.policiesApply).toBe(asApp.summary.rlsEnabled)
@@ -412,12 +338,6 @@ describe('app-role detection — exists, can log in, and what it holds', () => {
 })
 
 describe('ENABLE vs FORCE, driven through all four combinations', () => {
-  /*
-   * The distinction four sections of the design doc got wrong independently.
-   * A non-superuser OWNER is required to see it at all — the default
-   * testcontainers user is a superuser and bypasses RLS unconditionally, which
-   * would make every assertion below pass vacuously.
-   */
   beforeAll(async () => {
     await t.client.unsafe(`
       CREATE USER ${OWNER_ROLE} WITH LOGIN PASSWORD '${PASSWORD}';
@@ -470,7 +390,6 @@ describe('ENABLE vs FORCE, driven through all four combinations', () => {
     const owner = rowFor(await probeAs(OWNER_ROLE))
     expect(owner!.rlsForced).toBe(true)
     expect(owner!.policiesApply).toBe(true)
-    // …and the owner lane is still reported as the owner lane.
     const full = await probeAs(OWNER_ROLE)
     expect(full.connection.lane).toBe('owner')
     expect(full.connection.bypass.owner).toBe(true)
@@ -481,8 +400,6 @@ describe('ENABLE vs FORCE, driven through all four combinations', () => {
       ALTER TABLE ${OWNED_TABLE} ENABLE ROW LEVEL SECURITY;
       ALTER TABLE ${OWNED_TABLE} FORCE ROW LEVEL SECURITY;
     `)
-    // The trap the design doc names: run a harness as the default testcontainers
-    // user and every RLS assertion passes vacuously. The probe has to say so.
     const su = rowFor(await probeRlsPosture(t.db))
     expect(su!.rlsEnabled).toBe(true)
     expect(su!.rlsForced).toBe(true)
@@ -490,14 +407,6 @@ describe('ENABLE vs FORCE, driven through all four combinations', () => {
   })
 
   it('ENABLE + FORCE: SUPERUSER bypasses even when its BYPASSRLS attribute is OFF', async () => {
-    /*
-     * The two attributes are separable — `CREATE ROLE … SUPERUSER NOBYPASSRLS`
-     * is legal — and a superuser bypasses row security whatever `rolbypassrls`
-     * says. Without this case the superuser arm of the verdict is untestable:
-     * initdb's own superuser carries rolbypassrls too, so the BYPASSRLS arm
-     * alone would produce the same answer and the superuser arm could be
-     * deleted with the suite still green.
-     */
     const su = `probe_su_${sfx}`
     await t.client.unsafe(`
       ALTER TABLE ${OWNED_TABLE} ENABLE ROW LEVEL SECURITY;
@@ -526,9 +435,6 @@ describe('ENABLE vs FORCE, driven through all four combinations', () => {
       const r = await probeAs(NON_OWNER)
       expect(r.connection.bypass.bypassRls).toBe(true)
       expect(rowFor(r)!.policiesApply).toBe(false)
-      // …and it is not one table: BYPASSRLS silences the whole estate. Granting
-      // it to the app role would undo the switch while every other signal on
-      // this card still read "done".
       expect(r.summary.policiesApply).toBe(0)
     } finally {
       await t.client.unsafe(`ALTER ROLE ${NON_OWNER} NOBYPASSRLS`)
@@ -557,10 +463,7 @@ describe('the boot line', () => {
     expect(lines[0]).toContain('[preflight] rls:')
     expect(lines[0]).toContain('forced')
     expect(lines[0]).toContain(`app-role '${RLS_APP_ROLE}' absent`)
-    // The line is measured before migrations run, and says so — see the
-    // BOOT_LINE_SUFFIX rationale in scripts/preflight-rls.ts.
     expect(lines[0]).toContain('measured BEFORE migrations')
-    // Never a URL, never a credential.
     expect(lines[0]).not.toContain('postgres://')
     expect(lines[0]).not.toContain('postgresql://')
     expect(lines[0]).not.toContain(t.url)
@@ -574,21 +477,11 @@ describe('the boot line', () => {
   })
 
   it('is actually WIRED: running the entrypoint pre-flight prints it', async () => {
-    /*
-     * A tested module with no caller is not a feature (CLAUDE.md rule 16). The
-     * assertions above prove the function works; only running the file
-     * entrypoint.sh runs proves the line reaches a deploy log. So run it —
-     * `node node_modules/.bin/tsx scripts/preflight-run.ts`, exactly as the
-     * entrypoint does. Deleting the call from preflight-run.ts turns this red;
-     * nothing else in the suite would notice.
-     */
     const { execFile } = await import('node:child_process')
     const { promisify } = await import('node:util')
     const { resolve, dirname } = await import('node:path')
     const { existsSync } = await import('node:fs')
     const root = resolve(__dirname, '../../..')
-    // Walk up for node_modules/.bin/tsx: a git worktree has no node_modules of
-    // its own and resolves against the checkout it was branched from.
     let tsxBin = ''
     for (let dir = root; ; dir = dirname(dir)) {
       const candidate = resolve(dir, 'node_modules/.bin/tsx')

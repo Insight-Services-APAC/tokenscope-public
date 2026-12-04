@@ -1,26 +1,3 @@
-/*
- * GET /api/v1/allocations — the budget lines in the manager/admin scope,
- * grouped by project (#632).
- *
- * PAGED BY WHOLE PROJECTS. `limit` / `offset` count projects (a "group": one
- * scope_type + scope_id), and a page carries every budget line of its
- * projects, so the page that groups them never splits a project across two
- * pages (#632 risk 1). `total` is the number of projects in scope, a real
- * COUNT over the same scope (API-17); `total_lines` the number of lines.
- *
- * ORDER: project name (case-insensitive), then each project's lines newest
- * period first, then id, so the order is total and pages cannot repeat or skip
- * (H33).
- *
- * Each line carries its period parsed on the server (`effective_from`,
- * `effective_to`: ISO instants, null when unbounded) and `is_current`, decided
- * here: the browser never parses the range text (#632 trap 4).
- *
- * `budget_now` per project is THE budget in force, read by
- * `fetchProjectAllocations`, the reader the project page and the budget alert
- * use (#632 trap 5): one definition, not a sum the browser makes. It and
- * `is_current` read the same transaction's now(), so they agree.
- */
 import { defineEventHandler, getValidatedQuery } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -42,7 +19,6 @@ interface Row extends Record<string, unknown> {
   budget_usd: string
   effective: string
   allocation_kind: string
-  /* A per-developer cap is a carve-out of the pool, not part of the budget in force. */
   is_pool: boolean
   is_current: boolean
   project_code: string | null
@@ -53,8 +29,6 @@ export default defineEventHandler(async (event) => {
   await requireRole(event, 'manager', 'admin')
   const query = await getValidatedQuery(event, (data) => Query.parse(data))
 
-  // Rows, counts and budgets in ONE RLS transaction so they can't disagree
-  // mid-flight (the admin/audit list house pattern, R2 F1).
   const { rows, total, totalLines, budgetNow } = await withRequestRls(event, async (tx) => {
     const dataRows = await tx.execute<Row>(sql`
       WITH scoped AS (
@@ -116,7 +90,6 @@ export default defineEventHandler(async (event) => {
       ...r,
       effective_from: from,
       effective_to: to,
-      /* The budget in force for this line's project (same on every line of it); null for a non-project scope. */
       project_budget_now: r.scope_type === 'project' ? (budgetNow.get(r.scope_id) ?? 0) : null,
     }
   })

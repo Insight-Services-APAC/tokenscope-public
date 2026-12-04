@@ -1,8 +1,3 @@
-/*
- * Org setup storage (docs/design/org-setup/00-spec.md): the single settings row and
- * the state of the current directory read. Routes and the placement-check worker
- * share these.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
@@ -31,7 +26,7 @@ export async function loadOrgSetupSettings(db: Pick<Db, 'execute'>): Promise<Org
   }
 }
 
-export async function loadOrgSetupRead(db: Pick<Db, 'execute'>): Promise<OrgSetupRead> {
+export async function loadOrgSetupRead(db: Pick<Db, 'execute'>, now?: string): Promise<OrgSetupRead> {
   const cycle = await currentPlacementCycle(db)
   const [remaining, failed] = await Promise.all([
     countPlacementCheckRemaining(db, cycle?.id ?? null),
@@ -43,13 +38,23 @@ export async function loadOrgSetupRead(db: Pick<Db, 'execute'>): Promise<OrgSetu
     remaining,
     failed,
     complete: cycle != null && remaining === 0,
+    now: now ?? new Date().toISOString(),
   }
 }
 
-/** Start of the cadence window containing `now` (UTC): the 1st of the month, or the
- *  Monday of the ISO week. A cycle started before it is due for a re-read. */
 export function cadenceWindowStart(cadence: ReadCadence, now: Date): Date {
   if (cadence === 'month') return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
   const day = now.getUTCDay() === 0 ? 7 : now.getUTCDay()
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (day - 1)))
+}
+
+export async function loadOpenDecisionCount(
+  db: Pick<Db, 'execute'>,
+): Promise<{ count: number | null; topSet: boolean; countedAt: string | null }> {
+  const rows = await db.execute<{ n: number | null; top_set: boolean; at: string | null }>(sql`
+    SELECT open_decisions AS n, top_oid IS NOT NULL AS top_set,
+           to_char(open_decisions_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
+      FROM org_setup_setting WHERE id`)
+  const r = [...rows][0]
+  return { count: r?.n == null ? null : Number(r.n), topSet: r?.top_set === true, countedAt: r?.at ?? null }
 }

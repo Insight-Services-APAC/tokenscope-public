@@ -1,26 +1,11 @@
 <script setup lang="ts">
-/*
- * Optimisation playbook (brief §4.1.8) — the eight levers as long-form
- * education, separate from the dashboard (AEUF's token-optimization page
- * pattern: education is a linked resource, never a pop-up). Lever content
- * adapted from Insight-Services-APAC/agentic-engineering-usage-forecast
- * (AEUF R1–R6), rewritten for TokenScope's platform reality.
- *
- * Evidence badges: a lever shows "observed in your usage" when one of the
- * caller's CURRENT insights names it — evidence before advice.
- *
- * The check has three answers (#547): while it runs, one status line says so;
- * if it fails, an error line with Retry, and no badge at all (a failed check
- * is not "nothing observed"); when it lands, the badges. The levers always
- * show: they are education, not findings.
- */
 import { computed } from 'vue'
 import type { Finding } from '#shared/schemas/usage'
+import { fmtUsd } from '../../composables/useFormat'
 
 interface Lever {
   id: string
   title: string
-  /* #634: the tab label, its own field rather than a cut of the title. */
   short?: string
   group: string
   savings: string
@@ -130,6 +115,20 @@ const LEVERS: Lever[] = [
       'Offload well-scoped sub-tasks to a sub-agent rather than growing one long loop.',
     ],
   },
+  {
+    id: 'R9',
+    title: 'Subagents on a cheaper model',
+    short: 'Subagent models',
+    group: 'Tool mastery',
+    savings: 'subagent work is often most of an agentic session',
+    summary:
+      'A subagent that searches, reads files or summarises runs many turns on its own, and by default it inherits your session\'s model. Those tasks rarely need the frontier tier: on a workhorse or fast model they reach the same result for a fraction of the price.',
+    how: [
+      'Set a lighter model in each subagent\'s definition (the model field) for search, reading and summarising work.',
+      'Keep the frontier model for the subagents that design or debug.',
+      'After a week, open a session on My usage: its Subagents line shows what they cost.',
+    ],
+  },
 ]
 
 const { session, ensure } = useSession()
@@ -139,24 +138,37 @@ const { data, pending, error, refresh } = await useFetch<{ insights: Finding[] }
   '/api/v1/me/usage',
   { query: { window: 30 }, lazy: true },
 )
-// Pending wins: on Retry Nuxt keeps the old error until the new answer lands,
-// and the reader should see the check running, not the last failure.
 const checking = computed(() => pending.value)
 const checkFailed = computed(() => !pending.value && !!error.value)
 const observedLevers = computed(() => {
   const set = new Set<string>()
-  // Badges only from an answer that landed: never from a failed or unfinished check.
   if (checkFailed.value || checking.value) return set
   for (const f of data.value?.insights ?? []) for (const l of f.related_levers) set.add(l)
   return set
 })
+const leverWorth = computed(() => {
+  const worth = new Map<string, number>()
+  if (checkFailed.value || checking.value) return worth
+  for (const f of data.value?.insights ?? []) {
+    const usd = Number(f.estimated_monthly_savings_usd)
+    if (!f.estimated_monthly_savings_usd || !Number.isFinite(usd) || usd <= 0) continue
+    for (const l of f.related_levers) worth.set(l, Math.max(worth.get(l) ?? 0, usd))
+  }
+  return worth
+})
+// why(invariant): a lever shows the largest single insight figure that names it, so the number is one the person also sees on My usage; levers with a figure come first, largest first, and the rest keep the playbook's own order.
+const orderedLevers = computed(() =>
+  LEVERS.map((l, i) => ({ l, i, usd: leverWorth.value.get(l.id) ?? 0 }))
+    .sort((a, b) => b.usd - a.usd || a.i - b.i)
+    .map((x) => x.l),
+)
 </script>
 
 <template>
   <div v-if="session" class="max-w-[900px] mx-auto px-10 py-8 pb-20" data-testid="playbook">
     <UiPageHead
       title="Optimisation playbook"
-      sub="Eight levers that change what you get for each dollar. All optional: use the ones that fit how you work."
+      sub="Nine levers that change what you get for each dollar, the ones worth most in your own usage first. All optional: use the ones that fit how you work."
       :crumbs="['My usage', 'Playbook']"
     />
 
@@ -166,7 +178,7 @@ const observedLevers = computed(() => {
       role="status"
       data-testid="playbook-checking"
     >
-      Checking your last 30 days for these levers.
+      Checking your last 28 days for these levers.
     </p>
     <div
       v-if="checkFailed"
@@ -174,13 +186,13 @@ const observedLevers = computed(() => {
       class="mb-4 px-4 py-3 rounded-md bg-brand-hunger-sheer border border-brand-hunger/40 text-sm text-brand-heart flex items-center justify-between gap-4"
       data-testid="playbook-check-error"
     >
-      <span>We couldn't check your last 30 days, so no lever is marked as observed. The levers below still apply.</span>
+      <span>We couldn't check your last 28 days, so no lever is marked as observed. The levers below still apply.</span>
       <UiButton kind="secondary" size="sm" data-testid="playbook-check-retry" @click="refresh()">Retry</UiButton>
     </div>
 
     <nav class="mb-6 flex flex-wrap gap-2" aria-label="Levers">
       <a
-        v-for="l in LEVERS"
+        v-for="l in orderedLevers"
         :key="l.id"
         :href="`#${l.id}`"
         class="text-[11px] px-2 py-1 rounded border border-calm-2 text-carbon-2 hover:border-brand-harmony"
@@ -188,7 +200,7 @@ const observedLevers = computed(() => {
     </nav>
 
     <div class="space-y-5">
-      <UiCard v-for="l in LEVERS" :id="l.id" :key="l.id" :data-testid="`lever-${l.id}`" class="scroll-mt-20">
+      <UiCard v-for="l in orderedLevers" :id="l.id" :key="l.id" :data-testid="`lever-${l.id}`" class="scroll-mt-20">
         <div class="flex items-center gap-2 flex-wrap">
           <span class="text-[11px] font-bold uppercase tracking-[1.2px] text-brand-harmony">{{ l.id }}</span>
           <UiEyebrow>{{ l.group }}</UiEyebrow>
@@ -197,6 +209,11 @@ const observedLevers = computed(() => {
             kind="rag-amber"
             :data-testid="`observed-${l.id}`"
           >observed in your usage</UiBadge>
+          <UiBadge
+            v-if="leverWorth.has(l.id)"
+            kind="zeal"
+            :data-testid="`worth-${l.id}`"
+          >~{{ fmtUsd(leverWorth.get(l.id)!) }}/mo in your usage</UiBadge>
         </div>
         <h2 class="text-lg font-bold text-carbon mt-1">{{ l.title }}</h2>
         <p class="text-sm text-carbon-2 mt-2">{{ l.summary }}</p>
@@ -210,7 +227,7 @@ const observedLevers = computed(() => {
     </div>
 
     <p class="text-[11px] text-carbon-3 mt-6">
-      Levers R1–R6 adapted from an Insight study of agentic engineering usage; R7–R8 from GitHub
+      Levers R1–R6 adapted from an Insight study of agentic engineering usage; R7–R9 from GitHub
       and Anthropic token-efficiency guidance. Estimates on your dashboard are computed from
       your own usage and the live rate card, not these field ranges.
     </p>

@@ -1,21 +1,4 @@
 // @vitest-environment node
-/*
- * The two PowerShell HTTP calls -- otel-headers-helper.ps1 `Invoke-Http` and
- * claude-redeem.ps1 `Invoke-TsHttpPost` -- run against a local stub, each
- * function lifted out of its script with a SHORT deadline so a stalled body
- * costs seconds, not the real 10 s / 30 s (#418).
- *
- * What each call must do: give connect + headers + body ONE deadline (a server
- * that sends headers and then trickles the body is given up on, Status 0); never
- * follow a redirect; hand back the status and body of ANY response, 4xx/5xx and
- * chunked ones included (5.1's Invoke-WebRequest lost a chunked error body).
- * The end-to-end proof for the helper is the conformance suite's K18/K19, which
- * runs under real 5.1 on the Windows CI job.
- *
- * TOKENSCOPE_PWSH / TOKENSCOPE_SKIP_PWSH as in otel-helper-conformance.test.ts.
- * The file name predates its scope (error bodies are one case); the Windows CI
- * job lists it by name.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -30,12 +13,8 @@ const HELPER = process.env.OTEL_HELPER_PS1_PATH ?? join(ROOT, 'plugin/scripts/ot
 const REDEEM = join(ROOT, 'plugin/scripts/claude-redeem.ps1')
 const SKIP = process.env.TOKENSCOPE_SKIP_PWSH === '1'
 
-// The test deadline, and how long the slow body trickles: well past it, and
-// short enough that a function without a deadline still finishes in the test.
 const DEADLINE_MS = 1500
 const TRICKLE_MS = 8000
-// How far past the deadline a give-up may land on a slow runner; well under
-// TRICKLE_MS, where a missing deadline would finish.
 const SLACK_MS = 3500
 
 function fnText(file: string, name: string): string {
@@ -54,7 +33,6 @@ let closedPort = 0
 function route(req: http.IncomingMessage, res: http.ServerResponse) {
   const path = req.url ?? ''
   if (path === '/chunked-401') {
-    // No Content-Length: node sends it chunked.
     res.writeHead(401, { 'content-type': 'application/json' })
     res.write('{"statusMessage":')
     return res.end('"instance ended"}')
@@ -106,7 +84,6 @@ beforeAll(async () => {
   })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  // A port nothing listens on: bind, note it, close.
   const probe = http.createServer()
   await new Promise<void>((r) => probe.listen(0, '127.0.0.1', () => r()))
   closedPort = (probe.address() as AddressInfo).port
@@ -118,7 +95,6 @@ afterAll(async () => {
 
 interface Out { status: number; body: string; expires?: string; ms: number }
 
-// Async spawn: the stub server lives on this event loop.
 function runPs(lines: string[]): Promise<Out> {
   const pwsh = resolvePwsh()
   if (!pwsh) throw new Error('pwsh missing; set TOKENSCOPE_SKIP_PWSH=1 to skip')
@@ -146,7 +122,6 @@ function runPs(lines: string[]): Promise<Out> {
 
 const esc = (s: string) => s.replace(/'/g, "''")
 
-// Invoke-Http, with its response reported as one JSON line.
 const helperCall = (method: string, url: string, headers = '@{}', body = '$null') => runPs([
   `$HttpDeadlineMs = ${DEADLINE_MS}`,
   fnText(HELPER, 'Invoke-Http'),
@@ -157,7 +132,6 @@ const helperCall = (method: string, url: string, headers = '@{}', body = '$null'
   "[Console]::Out.Write((@{ status = $r.Status; body = $r.Body; expires = (Get-ResponseHeader $r.Headers 'X-TOKENSCOPE-BEARER-EXPIRES-AT'); ms = $ms } | ConvertTo-Json -Compress))",
 ])
 
-// Invoke-TsHttpPost, likewise.
 const redeemCall = (url: string) => runPs([
   `$RedeemDeadlineMs = ${DEADLINE_MS}`,
   fnText(REDEEM, 'Invoke-TsHttpPost'),

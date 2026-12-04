@@ -1,19 +1,4 @@
-/*
- * O1 Server-Timing — the plugin's substance, driven directly
- * (docs/design/performance-observability-baseline.md §O1; the Nitro plugin
- * itself is registration-only, per the oidc-session-store.ts precedent):
- * store binding is gated to /api/ and the NUXT_SERVER_TIMING=off escape hatch;
- * the beforeResponse write carries `db;dur` (1dp), `stmts;desc="<n>"` and
- * `app;dur` (dr-M3: handler time, not total); a late hook never throws
- * (headersSent guard, dr-H1); appends COMPOSE with a `cache;desc=…` marker the
- * handler already set; and `withReportCache` emits hit/miss/join from the path
- * it actually took (cache opt-in via TOKENSCOPE_REPORT_CACHE_TTL_MS —
- * report-cache.ts TTL contract).
- *
- * Driver-wrapper CONTRACT tests (dr-H2) need a real Postgres and live in
- * tests/integration/observability/request-timing.test.ts.
- */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { H3Event } from 'h3'
 import {
   requestTimingStorage,
@@ -22,10 +7,16 @@ import {
   writeServerTiming,
   appendServerTiming,
   timePhase,
+  noteTiming,
+  nextReadLabel,
+  recordReadTiming,
 } from '../../../server/observability/request-timing'
 import { withReportCache, resetReportCache } from '../../../server/reporting/report-cache'
 
-/** Recording fake event — headers land lowercase, like Node's OutgoingMessage lookup. */
+vi.mock('../../../server/db', () => ({
+  getDb: () => ({ execute: async () => [{ v: true }] }),
+}))
+
 function fakeEvent(path = '/api/v1/probe', sent = false) {
   const headers: Record<string, unknown> = {}
   const event = {
@@ -63,8 +54,6 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  // enterWith binds to the test's async context; disable() severs it so no
-  // store bleeds into the next test (run/enterWith re-enable the instance).
   requestTimingStorage.disable()
   delete process.env.NUXT_SERVER_TIMING
   delete process.env.TOKENSCOPE_REPORT_CACHE_TTL_MS
@@ -75,15 +64,12 @@ describe('wrapAppHandlerWithTiming — the root-handler wrap', () => {
     const { event } = fakeEvent('/api/v1/reports/region')
     let seen: unknown
     const wrapped = wrapAppHandlerWithTiming(async () => {
-      // The load-bearing property the old request-hook enterWith LACKED: the
-      // HANDLER's own continuation observes the store (proven missing live
-      // on the built artifact, 2026-08-20).
       await Promise.resolve()
       seen = requestTimingStorage.getStore()
     })
     await wrapped(event)
     expect(seen).toMatchObject({ dbMs: 0, stmts: 0 })
-    expect(requestTimingStorage.getStore()).toBeUndefined() // scoped, no bleed
+    expect(requestTimingStorage.getStore()).toBeUndefined()
   })
 
   it('does not bind for non-API paths (static assets excluded, §O1)', async () => {
@@ -189,6 +175,90 @@ describe('timePhase: named phases ride Server-Timing (#611)', () => {
   })
 })
 
+describe('noteTiming: which branch a request took (issue 751)', () => {
+  it('writes each label after the phases, as name;desc="label"', async () => {
+    const { event, headers } = fakeEvent()
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      await timePhase('home-gate', async () => {
+        noteTiming('gate-coverage', 'open')
+        noteTiming('gate-0', 'stale-tail')
+      })
+      writeServerTiming(event)
+    })
+    expect(timing(headers)).toMatch(
+      /, ph-home-gate;dur=\d+\.\d;desc="0", gate-coverage;desc="open", gate-0;desc="stale-tail"$/,
+    )
+  })
+
+  it('drops anything that is not a fixed word, so no data can reach the header', async () => {
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      noteTiming('gate-0', '2026-11-21 alice@example.com')
+      noteTiming('gate 0', 'open')
+      noteTiming('gate-1', 'open"; x')
+    })
+    expect(store.notes).toBeUndefined()
+  })
+
+  it('with no store it does nothing', () => {
+    expect(() => noteTiming('gate-0', 'open')).not.toThrow()
+  })
+})
+
+describe('read labels and timings: which read of a batch took the time (issue 762)', () => {
+  it('labels each read by its phase and its order there, other outside any phase', async () => {
+    const store = createRequestTimingStore()
+    const labels: Array<string | undefined> = []
+    await requestTimingStorage.run(store, async () => {
+      labels.push(nextReadLabel())
+      await timePhase('u-wave1', async () => {
+        labels.push(nextReadLabel(), nextReadLabel())
+        await Promise.resolve()
+        labels.push(nextReadLabel())
+      })
+      await Promise.all([
+        timePhase('u-claude', async () => {
+          await Promise.resolve()
+          labels.push(nextReadLabel())
+        }),
+        timePhase('u-daily', async () => {
+          labels.push(nextReadLabel())
+        }),
+      ])
+      labels.push(nextReadLabel())
+    })
+    expect(labels).toEqual(['other-1', 'u-wave1-1', 'u-wave1-2', 'u-wave1-3', 'u-daily-1', 'u-claude-1', 'other-2'])
+  })
+
+  it('writes each read last, as rd-<label>;dur=<ms>', async () => {
+    const { event, headers } = fakeEvent()
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      noteTiming('gate-coverage', 'open')
+      recordReadTiming('u-wave1-1', 12.34)
+      recordReadTiming('u-claude-2', 401)
+      writeServerTiming(event)
+    })
+    expect(timing(headers)).toMatch(/, gate-coverage;desc="open", rd-u-wave1-1;dur=12\.3, rd-u-claude-2;dur=401\.0$/)
+  })
+
+  it('drops a label that is not a fixed word and a time that is not a number', async () => {
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      recordReadTiming('u-wave1 1', 3)
+      recordReadTiming('u-wave1-1"; x', 3)
+      recordReadTiming('u-wave1-1', Number.NaN)
+    })
+    expect(store.reads).toBeUndefined()
+  })
+
+  it('with no store there is no label and nothing is recorded', () => {
+    expect(nextReadLabel()).toBeUndefined()
+    expect(() => recordReadTiming('u-wave1-1', 3)).not.toThrow()
+  })
+})
+
 describe('withReportCache — cache;desc rides Server-Timing (§O1)', () => {
   beforeEach(() => {
     process.env.TOKENSCOPE_REPORT_CACHE_TTL_MS = '60000'
@@ -239,7 +309,7 @@ describe('withReportCache — cache;desc rides Server-Timing (§O1)', () => {
     await withReportCache(cold.event, ['st-quiet'], compute)
     const warm = fakeEvent()
     const second = await withReportCache(warm.event, ['st-quiet'], compute)
-    expect(second).toBe(1) // still served from cache
+    expect(second).toBe(1)
     expect(timing(cold.headers)).toBeUndefined()
     expect(timing(warm.headers)).toBeUndefined()
   })

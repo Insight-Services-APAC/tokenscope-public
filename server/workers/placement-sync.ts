@@ -1,30 +1,16 @@
-/*
- * placement-sync — drains the owed-bill placement queue (the out-of-band half of
- * bill-driven placement; design docs/design/org-tree-and-bill-driven-placement.md).
- *
- * The money pollers ENQUEUE unknown-email bills into pending_placement (no Graph in
- * the money loop). This worker, on its own cadence, takes each distinct unplaced
- * identity and provisions+places the teammate (Entra-enriched) + replays its owed
- * bills into actual_spend — so a user who never logs in / emits still lands in their
- * cost-centre report. Graph faults are isolated here, never touching the poll.
- *
- * GRAPH FAILURE IS NOT ABSENCE. The directory lookups are the STRICT variants: a
- * throttle, 5xx or timeout throws before anything is written, so the identity is
- * skipped this run (counted in `errors`, its bills stay queued) — never provisioned
- * onto the global bucket as a "directory miss".
- *
- * DEADLINE. No new identity is started after PLACEMENT_SYNC_BUDGET_MS, and every
- * directory lookup carries the same deadline (the shared token mint has its own
- * fixed bound, ~21 s), so a throttle burst cannot hold the run
- * (and its single-flight lock) for hours. An identity not reached keeps its bills
- * unplaced, which is exactly what the selection below reads: the next run picks it
- * up, oldest-first, behind nothing newer.
- */
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
 import { makePlacementStore } from '../reconciliation/placement-store'
-import { provisionAndPlace, type PlacementDerivation } from '../reconciliation/placement-service'
+import {
+  decideBillHome,
+  provisionAndPlace,
+  type PlaceOutcome,
+  type PlacementDerivation,
+  type PlacementStore,
+} from '../reconciliation/placement-service'
+import { createBillTeammatesAndReplay, type NewBillPerson } from '../reconciliation/placement-bulk'
+import { rosterForRun, rosterReadProgress, rosterRefreshError, type DirectorySource, type RosterRefreshOutcome } from '../reconciliation/directory-roster'
 import { derivePlacement, makeChainCaches, type GetManager } from '../reconciliation/region-derivation'
 import {
   getUserManager,
@@ -37,29 +23,50 @@ import { describeError } from '../utils/redact-probe-error'
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** No new identity is started after this much of the run (the dispatch budget is
- *  200 s; Graph calls in flight are bounded by the same deadline). */
 export const PLACEMENT_SYNC_BUDGET_MS = 150_000
+
+const PER_PERSON_LIMIT = 500
+const ROSTER_LIMIT = 200_000
+export const BULK_PLACEMENT_CHUNK = 1_000
+
+export function storeForRun(store: PlacementStore): PlacementStore {
+  const once = <T>(load: () => Promise<T>): (() => Promise<T>) => {
+    let held: Promise<T> | null = null
+    return () => {
+      if (!held) {
+        held = load()
+        held.catch(() => {
+          held = null
+        })
+      }
+      return held
+    }
+  }
+  const candidates = once(() => store.loadCostOwningCandidates())
+  const globalNode = once(() => store.unplacedOrgUnitId())
+  const regionNodes = new Map<string, () => Promise<string>>()
+  return {
+    ...store,
+    loadCostOwningCandidates: candidates,
+    unplacedOrgUnitId: globalNode,
+    unplacedOrgUnitIdForRegion: (regionId: string) => {
+      let node = regionNodes.get(regionId)
+      if (!node) {
+        node = once(() => store.unplacedOrgUnitIdForRegion(regionId))
+        regionNodes.set(regionId, node)
+      }
+      return node()
+    },
+  }
+}
 
 export interface PlacementSyncResult {
   emailsConsidered: number
   provisioned: number
   placed: number
   errors: number
-  // Placement-derivation coverage — counted on actual placements (created or re-homed).
-  // viaUnit = a real practice (cost-owning unit, chargeable); viaAttribute (a directory
-  // rule) / viaManager / viaBillingRegion = a region holding node; fellToGlobal = the
-  // global bucket. `byAttribute` breaks viaAttribute down by which directory attribute
-  // matched — the "which signal is placing people" coverage. `conflicts` counts placements
-  // where a lower-precedence attribute matched a DIFFERENT TARGET — another region, or
-  // another cost centre — which is a rule misconfig to fix; it is counted on UNIT-rule
-  // placements too, because "two rules name two different cost centres for this person"
-  // is the divergence that decides where their spend charges.
-  // Watch the ratio before trusting the signal / running the one-shot backfill.
   viaCostCentre: number
   viaUnit: number
-  /** A curated attribute rule naming a cost-owning UNIT (mig 0112). A real
-   *  placement, like viaUnit, kept apart so a rule placing everybody is visible. */
   viaUnitRule: number
   viaAttribute: number
   byAttribute: Record<string, number>
@@ -67,32 +74,40 @@ export interface PlacementSyncResult {
   viaBillingRegion: number
   fellToGlobal: number
   conflicts: number
-  /** The run stopped starting new identities at PLACEMENT_SYNC_BUDGET_MS; the
-   *  rest stay queued for the next run. */
   deadlineHit: boolean
+  directory: DirectorySource | 'injected'
+  rosterRefresh: RosterRefreshOutcome['status'] | null
+  rosterRefreshError: string | null
+  rosterReadProgress: string | null
+  bulkCreated: number
+  bulkMs: { decide: number; create: number; replay: number }
 }
 
-/** Provision+place every distinct identity with un-replayed owed bills. Idempotent:
- *  re-running re-homes + re-replays (replay is a no-op once placed). */
 export async function runPlacementSync(
   db: Db,
   opts?: {
     lookupDirectory?: (email: string) => Promise<DirectoryUser | null>
-    /** Injected in tests; defaults to the real Graph manager hop. */
     getManager?: GetManager
     limit?: number
-    /** Test seams for the deadline. */
     budgetMs?: number
     now?: () => number
   },
 ): Promise<PlacementSyncResult> {
-  const limit = opts?.limit ?? 500
   const now = opts?.now ?? Date.now
   const deadline = now() + (opts?.budgetMs ?? PLACEMENT_SYNC_BUDGET_MS)
-  // Drain OLDEST-FIRST (by each identity's earliest un-replayed bill), matching the
-  // pending_placement_unplaced index on first_seen_at and the migration's stated
-  // "oldest-first" intent. Ordering alphabetically by email under a sustained backlog
-  // (> the LIMIT) would let late-alphabet identities starve indefinitely.
+  const graph: GraphCallOptions = { retries: WORKER_GRAPH_RETRIES, deadline }
+  const injected = opts?.lookupDirectory != null || opts?.getManager != null
+  const run = injected ? null : await rosterForRun(db, { refresh: true, call: graph })
+  const roster = run?.roster ?? null
+  if (run?.refresh?.status === 'failed') {
+    console.warn(
+      `[placement-sync] the directory roster could not be read again (${run.refresh.error}); using ${
+        roster ? `the one read ${roster.readAt.toISOString()}` : 'one directory call per person'
+      }`,
+    )
+  }
+  const limit = opts?.limit ?? (roster ? ROSTER_LIMIT : PER_PERSON_LIMIT)
+  // why(perf): drain oldest-first to match the pending_placement_unplaced index on first_seen_at; alphabetical order would starve late identities under backlog
   const rows = await db.execute<{ email: string }>(sql`
     SELECT lower(identity_email) AS email
     FROM pending_placement
@@ -101,20 +116,22 @@ export async function runPlacementSync(
     ORDER BY min(first_seen_at)
     LIMIT ${limit}`)
 
-  const store = makePlacementStore(db)
+  const store = roster ? storeForRun(makePlacementStore(db)) : makePlacementStore(db)
 
-  // Build the region-derivation closure ONCE per run (mig 0068): load the curated maps and
-  // create the manager/region caches a single time so they are SHARED across every user in
-  // this run (AEUF's cross-user walk optimisation — a per-user cache would be dead).
+  // why(perf): the curated maps and the manager/region caches are built once per run and shared across every person
   const rules = await store.loadDirectoryRegionRules()
   const leaderMap = await store.loadActiveRegionLeaders()
   const unitOwnerMap = await store.loadActiveUnitOwners()
   const caches = makeChainCaches()
-  // Worker transport: retries on throttle / 5xx / network, never past the run deadline.
-  const graph: GraphCallOptions = { retries: WORKER_GRAPH_RETRIES, deadline }
-  const getManager: GetManager = opts?.getManager ?? ((oid) => getUserManager(oid, graph))
+  const askManager: GetManager = (oid) => getUserManager(oid, graph)
+  const askDirectory = (email: string) => getDirectoryUserByMailOrUpnStrict(email, graph)
+  const getManager: GetManager =
+    opts?.getManager ?? (roster ? (oid) => (roster.has(oid) ? roster.getManager(oid) : askManager(oid)) : askManager)
   const lookupDirectory =
-    opts?.lookupDirectory ?? ((email: string) => getDirectoryUserByMailOrUpnStrict(email, graph))
+    opts?.lookupDirectory ??
+    (roster
+      ? async (email: string) => roster.byEmail(email) ?? (roster.hasEmail(email) ? null : await askDirectory(email))
+      : askDirectory)
   const derivePlacementForRun = (dir: DirectoryUser): Promise<PlacementDerivation> =>
     derivePlacement(dir, { rules, unitOwnerMap, leaderMap, getManager, caches })
 
@@ -133,48 +150,103 @@ export async function runPlacementSync(
     fellToGlobal: 0,
     conflicts: 0,
     deadlineHit: false,
+    directory: injected ? 'injected' : (run?.source ?? 'per-person'),
+    rosterRefresh: run?.refresh?.status ?? null,
+    rosterRefreshError: rosterRefreshError(run?.refresh),
+    rosterReadProgress: rosterReadProgress(run?.refresh),
+    bulkCreated: 0,
+    bulkMs: { decide: 0, create: 0, replay: 0 },
   }
-  for (const { email } of rows) {
+  const count = (
+    r: Pick<PlaceOutcome, 'created' | 'placed' | 'homed' | 'placedVia' | 'placedAttribute' | 'placedConflict'>,
+  ): void => {
+    if (r.created) result.provisioned += 1
+    if (r.placed) result.placed += 1
+    if (r.homed) {
+      if (r.placedVia === 'cost-centre') result.viaCostCentre += 1
+      else if (r.placedVia === 'unit') result.viaUnit += 1
+      else if (r.placedVia === 'unit-rule') {
+        result.viaUnitRule += 1
+        if (r.placedAttribute) result.byAttribute[r.placedAttribute] = (result.byAttribute[r.placedAttribute] ?? 0) + 1
+        if (r.placedConflict) result.conflicts += 1
+      } else if (r.placedVia === 'attribute') {
+        result.viaAttribute += 1
+        if (r.placedAttribute) result.byAttribute[r.placedAttribute] = (result.byAttribute[r.placedAttribute] ?? 0) + 1
+        if (r.placedConflict) result.conflicts += 1
+      } else if (r.placedVia === 'manager') result.viaManager += 1
+      else if (r.placedVia === 'billing-region') result.viaBillingRegion += 1
+      else result.fellToGlobal += 1
+    }
+  }
+
+  let onePerPerson: string[] = [...rows].map((r) => r.email)
+  if (roster && onePerPerson.length > 0) {
+    const emails = onePerPerson
+    const known = await db.execute<{ email: string }>(sql`
+      SELECT DISTINCT lower(t.email) AS email FROM teammate t
+       WHERE NOT t.provisional AND lower(t.email) = ANY(${sql.param(emails)}::text[])`)
+    const hasTeammate = new Set([...known].map((r) => r.email))
+    onePerPerson = emails.filter((e) => hasTeammate.has(e))
+    const fresh = emails.filter((e) => !hasTeammate.has(e))
+    for (let i = 0; i < fresh.length; i += BULK_PLACEMENT_CHUNK) {
+      if (now() >= deadline) {
+        result.deadlineHit = true
+        break
+      }
+      const chunk = fresh.slice(i, i + BULK_PLACEMENT_CHUNK)
+      const people: NewBillPerson[] = []
+      const decideStartedAt = performance.now()
+      for (const email of chunk) {
+        try {
+          const dir = roster.byEmail(email)
+          if (!dir && !roster.hasEmail(email)) {
+            onePerPerson.push(email)
+            continue
+          }
+          people.push({ email, dir, home: await decideBillHome(dir, { store, derivePlacement: derivePlacementForRun }) })
+        } catch {
+          onePerPerson.push(email)
+        }
+      }
+      result.bulkMs.decide += Math.round(performance.now() - decideStartedAt)
+      try {
+        const done = await createBillTeammatesAndReplay(db, people)
+        result.bulkMs.create += done.ms.create
+        result.bulkMs.replay += done.ms.replay
+        for (const person of people) {
+          if (!done.created.has(person.email)) continue
+          result.bulkCreated += 1
+          count({
+            created: true,
+            placed: person.home.placed,
+            homed: true,
+            placedVia: person.home.placedVia,
+            placedAttribute: person.home.placedAttribute,
+            placedConflict: person.home.placedConflict,
+          })
+        }
+        onePerPerson.push(...done.skipped)
+      } catch (err) {
+        console.warn(`[placement-sync] bulk placement of ${people.length} people failed; placing them one by one: ${describeError(err)}`)
+        onePerPerson.push(...people.map((person) => person.email))
+      }
+    }
+  }
+
+  for (const email of onePerPerson) {
     if (now() >= deadline) {
       result.deadlineHit = true
       break
     }
     try {
-      const r = await provisionAndPlace(email, {
-        store,
-        lookupDirectory,
-        derivePlacement: derivePlacementForRun,
-      })
-      if (r.created) result.provisioned += 1
-      if (r.placed) result.placed += 1
-      // Coverage: count how the home was determined, but only on an ACTUAL placement
-      // (created or re-homed) — a left-in-place teammate's `placedVia` is hypothetical.
-      if (r.homed) {
-        if (r.placedVia === 'cost-centre') result.viaCostCentre += 1
-        else if (r.placedVia === 'unit') result.viaUnit += 1
-        else if (r.placedVia === 'unit-rule') {
-          // Its OWN bucket, not viaUnit's: "which signal placed these people" is the
-          // question this breakdown answers, and a rule placing everybody (or
-          // nobody) is invisible folded into the chain walk's count. It was landing
-          // in `fellToGlobal` — the one bucket that means the opposite of what a
-          // unit-rule placement is.
-          result.viaUnitRule += 1
-          if (r.placedAttribute) result.byAttribute[r.placedAttribute] = (result.byAttribute[r.placedAttribute] ?? 0) + 1
-          // A divergent lower-precedence rule naming a DIFFERENT cost centre is the
-          // misconfiguration that decides whose P&L this spend lands on. Counting it
-          // only on region-rule placements left the finer, costlier case unreported.
-          if (r.placedConflict) result.conflicts += 1
-        } else if (r.placedVia === 'attribute') {
-          result.viaAttribute += 1
-          if (r.placedAttribute) result.byAttribute[r.placedAttribute] = (result.byAttribute[r.placedAttribute] ?? 0) + 1
-          if (r.placedConflict) result.conflicts += 1
-        } else if (r.placedVia === 'manager') result.viaManager += 1
-        else if (r.placedVia === 'billing-region') result.viaBillingRegion += 1
-        else result.fellToGlobal += 1
-      }
+      count(
+        await provisionAndPlace(email, {
+          store,
+          lookupDirectory,
+          derivePlacement: derivePlacementForRun,
+        }),
+      )
     } catch (err) {
-      // Isolate a single bad identity — retried next tick. A Graph throttle / outage
-      // throws from the lookup or the chain walk, before provisionAndPlace writes.
       result.errors += 1
       console.warn(`[placement-sync] ${email}: ${describeError(err)}`)
     }

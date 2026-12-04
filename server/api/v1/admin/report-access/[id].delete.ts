@@ -1,24 +1,17 @@
-/*
- * DELETE /api/v1/admin/report-access/{id} — revoke a report-access grant
- * (mig 0129, replaces the three-mode admin dial's write side, task #19).
- * Soft-revoke: the row keeps its history (revoked_at/revoked_by), like
- * cou_owner (mig 0048) — a re-grant later is a new row.
- *
- * ORG-WIDE ONLY (A4): requireRole(event, 'platform-admin').
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
+import { clientAddress } from '../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'report-access grant id')
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

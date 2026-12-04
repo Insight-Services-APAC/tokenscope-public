@@ -1,16 +1,4 @@
-/*
- * PUT /api/v1/me/personal-subscription { tool, subscriptionType, monthlyCostUsd }
- * — declare (or edit) a personal-subscription contract for one tool (ADR-0011
- * D3/D4, design §4.3). Self-service, teammate-scoped, audited. Upsert: an
- * existing ACTIVE declaration for the same tool is updated in place
- * (declaredAt is preserved — editing is not re-declaring); otherwise a new
- * declaration is created.
- *
- * NEVER auto-classifies: this endpoint is the ONLY way a declaration is
- * created — no worker/heuristic may insert one on a teammate's behalf. The
- * declaration is §A provenance only; provider-backed §B verdicts never read it.
- */
-import { defineEventHandler, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../auth/rbac'
@@ -24,6 +12,7 @@ import {
   resolvePersonalSubscriptionPrompts,
 } from '../../../governance/personal-subscription'
 import { CLAUDE_FAMILY_TOOLS } from '../../../../shared/usage/surface'
+import { clientAddress } from '../../../utils/client-address'
 
 const Body = z.object({
   tool: z.string().refine((t) => (CLAUDE_FAMILY_TOOLS as readonly string[]).includes(t), {
@@ -37,7 +26,7 @@ export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return withRequestRls(event, async (tx) => {

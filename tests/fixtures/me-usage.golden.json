@@ -238,7 +238,9 @@
       },
       "segments": [],
       "remainder": null,
-      "totalUsd": 0
+      "totalUsd": 0,
+      "detailFrom": null,
+      "detailNote": null
     },
     "session_economics": {
       "sessions": 4,
@@ -269,6 +271,7 @@
       ],
       "total_usd": "373.00"
     },
+    "trials": [],
     "where_it_went": {
       "total_usd": "373.00",
       "untagged_usd": "5.00",
@@ -297,7 +300,11 @@
           "is_member": false,
           "allocation_usd": "500.00"
         }
-      ]
+      ],
+      "totals_freshness": {
+        "as_of": "<stable>",
+        "state": "current"
+      }
     },
     "engagement": {
       "claude": {
@@ -309,7 +316,8 @@
             "tool": "claude-code",
             "usd": "368.00"
           }
-        ]
+        ],
+        "web_searches_note": null
       },
       "copilot": null
     },
@@ -586,7 +594,9 @@
       },
       "segments": [],
       "remainder": null,
-      "totalUsd": 0
+      "totalUsd": 0,
+      "detailFrom": null,
+      "detailNote": null
     },
     "session_economics": {
       "sessions": 4,
@@ -617,6 +627,7 @@
       ],
       "total_usd": "373.00"
     },
+    "trials": [],
     "where_it_went": {
       "total_usd": "373.00",
       "untagged_usd": "5.00",
@@ -645,7 +656,11 @@
           "is_member": false,
           "allocation_usd": "500.00"
         }
-      ]
+      ],
+      "totals_freshness": {
+        "as_of": "<stable>",
+        "state": "current"
+      }
     },
     "engagement": {
       "claude": {
@@ -657,7 +672,8 @@
             "tool": "claude-code",
             "usd": "368.00"
           }
-        ]
+        ],
+        "web_searches_note": null
       },
       "copilot": null
     },
@@ -989,7 +1005,9 @@
       },
       "segments": [],
       "remainder": null,
-      "totalUsd": 0
+      "totalUsd": 0,
+      "detailFrom": null,
+      "detailNote": null
     },
     "session_economics": {
       "sessions": 1,
@@ -1013,6 +1031,7 @@
       ],
       "total_usd": "13.00"
     },
+    "trials": [],
     "where_it_went": {
       "total_usd": "13.00",
       "untagged_usd": "0.00",
@@ -1032,7 +1051,11 @@
           "is_member": false,
           "allocation_usd": "500.00"
         }
-      ]
+      ],
+      "totals_freshness": {
+        "as_of": "<stable>",
+        "state": "current"
+      }
     },
     "engagement": {
       "claude": {
@@ -1044,7 +1067,8 @@
             "tool": "claude-code",
             "usd": "13.00"
           }
-        ]
+        ],
+        "web_searches_note": null
       },
       "copilot": null
     },
@@ -1334,7 +1358,9 @@
       },
       "segments": [],
       "remainder": null,
-      "totalUsd": 0
+      "totalUsd": 0,
+      "detailFrom": null,
+      "detailNote": null
     },
     "session_economics": {
       "sessions": 4,
@@ -1365,6 +1391,7 @@
       ],
       "total_usd": "373.00"
     },
+    "trials": [],
     "where_it_went": {
       "total_usd": "373.00",
       "untagged_usd": "5.00",
@@ -1391,7 +1418,11 @@
           "project_total_usd": "118.00",
           "is_member": false
         }
-      ]
+      ],
+      "totals_freshness": {
+        "as_of": "<stable>",
+        "state": "current"
+      }
     },
     "engagement": {
       "claude": {
@@ -1403,7 +1434,8 @@
             "tool": "claude-code",
             "usd": "368.00"
           }
-        ]
+        ],
+        "web_searches_note": null
       },
       "copilot": null
     },
@@ -1735,7 +1767,9 @@
       },
       "segments": [],
       "remainder": null,
-      "totalUsd": 0
+      "totalUsd": 0,
+      "detailFrom": null,
+      "detailNote": null
     },
     "session_economics": {
       "sessions": 1,
@@ -1759,6 +1793,7 @@
       ],
       "total_usd": "13.00"
     },
+    "trials": [],
     "where_it_went": {
       "total_usd": "13.00",
       "untagged_usd": "0.00",
@@ -1777,7 +1812,11 @@
           "project_total_usd": "13.00",
           "is_member": false
         }
-      ]
+      ],
+      "totals_freshness": {
+        "as_of": "<stable>",
+        "state": "current"
+      }
     },
     "engagement": {
       "claude": {
@@ -1789,7 +1828,8 @@
             "tool": "claude-code",
             "usd": "13.00"
           }
-        ]
+        ],
+        "web_searches_note": null
       },
       "copilot": null
     },

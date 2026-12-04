@@ -1,21 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * §F4 T21 — ActivityCard: rows of BOTH kinds, TWO drawers, the reused details
- * pane, and the grain rule.
- *
- * The card replaces RecentSessionsCard, which could only ever hold sessions.
- * What is pinned here is the behaviour the owner ruling turns on:
- *  - both kinds render in ONE table, each labelled with what it is;
- *  - a SESSION row opens the SESSION drawer and a PROVIDER-DAY row opens the
- *    PROVIDER-DAY drawer — two different intents, so the card can never route
- *    one kind into the other's pane, and it builds neither pane itself;
- *  - THE GRAIN RULE: a provider-day row renders a DATE and never a time. A
- *    synthesised 00:00 is the NULL-as-0 defect in a new costume;
- *  - the CSV link carries the ACTIVE filters (D20), and changing a filter
- *    restarts the list rather than appending across a stale cursor.
- *
- * Each assertion was checked against its mutation; they are noted inline.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { stubActivityCardEnv } from '../../helpers/activity-card-env'
@@ -43,7 +26,6 @@ const SESSION: ActivityRow = {
   ended_project_code: null,
 }
 
-/** Note what is NOT here: no ts_last, no instant of any kind. */
 const PROVIDER_DAY: ActivityRow = {
   kind: 'provider-day',
   id: '22222222-2222-4222-8222-222222222222',
@@ -55,7 +37,6 @@ const PROVIDER_DAY: ActivityRow = {
   activity: null,
   tokens: 4000,
   cost_usd: '7.00',
-  // TAGGED — the record the old surfaces lost the moment it was decided.
   attributed: true,
   cursor: 'cur-day',
   dismissed: false,
@@ -81,8 +62,6 @@ const STUBS = {
 const MOCKS = {
   fmtUsd: (n: number | string) => `$${Number(n).toFixed(2)}`,
   fmtTokens: (n: number) => String(n),
-  // A real formatter of a real instant. If a provider-day row ever reached it,
-  // this string would show up in that row's cell — which is the mutation.
   fmtTimeAgo: () => '2 hours ago',
 }
 
@@ -110,16 +89,10 @@ describe('ActivityCard — one list, two kinds', () => {
     expect(fetchMock.mock.calls[0]![0]).toBe('/api/v1/me/activity')
     expect(wrapper.find('[data-testid="activity-card"]').exists()).toBe(true)
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
-    // Each row says which kind it is — the reader never has to know which
-    // ingestion mechanism captured their work.
     expect(wrapper.find(`[data-testid="activity-kind-${SESSION.id}"]`).text()).toBe('session')
     expect(wrapper.find(`[data-testid="activity-kind-${PROVIDER_DAY.id}"]`).text()).toBe('provider day')
   })
 
-  /*
-   * MUTATION: make openDetail always emit 'open-session' — the second
-   * expectation goes red, and the card would route a day into the session pane.
-   */
   it('T21 — a session row opens the SESSION drawer, a provider-day row opens the PROVIDER-DAY drawer', async () => {
     const { wrapper } = mountCard([SESSION, PROVIDER_DAY])
     await flushPromises()
@@ -130,30 +103,21 @@ describe('ActivityCard — one list, two kinds', () => {
 
     await wrapper.find(`[data-testid="activity-open-${PROVIDER_DAY.id}"]`).trigger('click')
     expect(wrapper.emitted('open-provider-day')![0]).toEqual([PROVIDER_DAY.id])
-    // Still ONE session intent — the day did not leak into the session pane.
     expect(wrapper.emitted('open-session')!).toHaveLength(1)
 
-    // The Details affordance routes identically to the id affordance.
     await wrapper.find(`[data-testid="details-${PROVIDER_DAY.id}"]`).trigger('click')
     expect(wrapper.emitted('open-provider-day')!).toHaveLength(2)
   })
 
-  /*
-   * MUTATION: render `fmtTimeAgo(r.day)` (or a `${r.day}T00:00` literal) in the
-   * provider-day branch of the When cell — this goes red immediately.
-   */
   it('THE GRAIN RULE — a provider-day row renders a DATE and never a time', async () => {
     const { wrapper } = mountCard([SESSION, PROVIDER_DAY])
     await flushPromises()
 
-    // A session is an instant: rendered in the viewer's zone.
     expect(wrapper.find(`[data-testid="activity-when-${SESSION.id}"]`).text()).toBe('2 hours ago')
 
-    // A provider-recorded day is a bucket: the date, and nothing else ("28 Jun"
-    // in the server's year, #617).
     const dayCell = wrapper.find(`[data-testid="activity-when-${PROVIDER_DAY.id}"]`).text()
     expect(dayCell).toBe('28 Jun')
-    expect(dayCell).not.toContain(':') // no 00:00, no time of any kind
+    expect(dayCell).not.toContain(':')
     expect(dayCell).not.toContain('ago')
   })
 
@@ -218,9 +182,6 @@ describe('ActivityCard — one list, two kinds', () => {
 })
 
 describe('ActivityCard — filters and the CSV that respects them (D20)', () => {
-  /*
-   * MUTATION: build exportHref from a constant — the second assertion goes red.
-   */
   it('the CSV link carries the ACTIVE filters', async () => {
     const { wrapper } = mountCard([SESSION])
     await flushPromises()
@@ -233,10 +194,6 @@ describe('ActivityCard — filters and the CSV that respects them (D20)', () => 
     expect(vm.exportHref).toBe('/api/v1/me/activity/export?kind=provider-day&tagged=untagged')
   })
 
-  /*
-   * MUTATION: make the filter watcher append instead of restarting — the row
-   * count doubles and this goes red.
-   */
   it('a filter change RESTARTS the list; it never appends across a stale cursor', async () => {
     const { fetchMock, wrapper } = mountCard([SESSION, PROVIDER_DAY])
     await flushPromises()
@@ -293,11 +250,6 @@ describe('ActivityCard — filters and the CSV that respects them (D20)', () => 
 })
 
 
-/*
- * #578: Project and From/To days reach the list AND the CSV, live in the
- * address, refuse an impossible date with a field error, and Clear filters
- * returns to the default list.
- */
 describe('ActivityCard — project and day filters (#578)', () => {
   const lastQuery = (m: ReturnType<typeof vi.fn>) => m.mock.calls.at(-1)![1].query as Record<string, unknown>
 
@@ -309,10 +261,8 @@ describe('ActivityCard — project and day filters (#578)', () => {
     await wrapper.find('[data-testid="activity-filter-to"]').setValue('2026-10-31')
     await flushPromises()
     expect(lastQuery(fetchMock)).toMatchObject({ project: 'FALCON', from: '2026-10-01', to: '2026-10-31' })
-    // A filter change restarts the list: no cursor rides along.
     expect(lastQuery(fetchMock).cursor).toBeUndefined()
 
-    // The CSV is built from the same filters (D20).
     const vm = wrapper.vm as unknown as { exportHref: string }
     expect(vm.exportHref).toBe('/api/v1/me/activity/export?project=FALCON&from=2026-10-01&to=2026-10-31')
   })
@@ -330,7 +280,6 @@ describe('ActivityCard — project and day filters (#578)', () => {
       query: { activity_project: 'ACME-1', activity_from: '2026-07-01' },
     })
     await flushPromises()
-    // Read from the address on mount: the first request already carries them.
     expect(fetchMock.mock.calls[0]![1].query).toMatchObject({ project: 'ACME-1', from: '2026-07-01' })
     await wrapper.find('[data-testid="activity-filter-to"]').setValue('2026-07-31')
     await flushPromises()
@@ -347,7 +296,6 @@ describe('ActivityCard — project and day filters (#578)', () => {
     expect((wrapper.find('[data-testid="activity-filter-project"]').element as HTMLSelectElement).value).toBe('FALCON')
     expect((wrapper.find('[data-testid="activity-filter-to"]').element as HTMLInputElement).value).toBe('2026-10-31')
     expect(lastQuery(fetchMock)).toMatchObject({ project: 'FALCON', to: '2026-10-31' })
-    // Applying the address does not write it back again.
     expect(routeEnv.replace).not.toHaveBeenCalled()
   })
 
@@ -391,7 +339,6 @@ describe('ActivityCard — project and day filters (#578)', () => {
     const note = wrapper.find('[data-testid="activity-filter-summary"]').text()
     expect(note).toContain('touched FALCON')
     expect(note).toContain('can show another one')
-    // The CSV promise names its cap rather than claiming the same rows.
     expect(note).toContain('up to the newest 1,000 rows')
   })
 
@@ -402,11 +349,6 @@ describe('ActivityCard — project and day filters (#578)', () => {
   })
 })
 
-/*
- * #579: two empty states. Nothing ever recorded offers Connect; a filter
- * matching nothing says so and offers Clear filters, and never suggests
- * connecting. The old jargon is gone.
- */
 describe('ActivityCard — empty states (#579)', () => {
   it('with no filter, an empty list is "No activity yet" with Connect a tool', async () => {
     const { wrapper } = mountCard([])

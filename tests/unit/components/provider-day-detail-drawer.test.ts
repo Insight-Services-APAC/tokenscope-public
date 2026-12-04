@@ -1,22 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ProviderDayDetailDrawer — the drill-down for a provider-recorded day, over
- * GET /api/v1/me/unaccounted/{id}.
- *
- * Contract under test (load-bearing behaviour, not layout):
- *  - closed (recordId=null) renders nothing and never fetches;
- *  - opening fetches the right endpoint and renders the model mix, the token
- *    lanes and the cost-by-model table from the ProviderDayDetail payload;
- *  - the three null-model buckets are labelled DIFFERENTLY, so a transient gap
- *    cannot read as a permanent one;
- *  - the provider total appears only when it differs from the residual;
- *  - sections a provider-recorded day genuinely has no data for are ABSENT, and
- *    nothing on the panel explains their absence in prose;
- *  - a fetch error surfaces inline; Close emits `close`.
- *
- * Each assertion was verified to FAIL with its fix reverted; mutations are noted
- * inline.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ProviderDayDetailDrawer from '../../../app/components/provider-day/DetailDrawer.vue'
@@ -66,12 +48,25 @@ const AWAITING: ProviderDayDetail = {
   by_token_type: [],
 }
 
-/*
- * A model observed with TOKENS but no cost row yet. Reachable because
- * provider_usage_fact's measure check keeps cost rows and token rows disjoint,
- * so the token row can land first. Copilot review caught the endpoint coercing
- * this to '0.00'.
- */
+const RETIRED: ProviderDayDetail = {
+  ...OBSERVED,
+  project_id: 'p-1',
+  project_code: 'Q3-BRIEF',
+  project_display_name: 'Q3 Results Briefing',
+  activity: 'review',
+  dismissed: true,
+  unallocated_cost_usd: '20.00',
+  provider_cost_usd: null,
+  tokens: 0,
+  requests: 0,
+  web_search_requests: null,
+  source_count: 0,
+  detail_state: 'retired',
+  detail_note: 'Model and person detail is kept for 13 months. Totals by Business Unit go further back.',
+  by_model: [{ model: null, cost_usd: '20.00', tokens: 0, requests: null, null_model_reason: 'retired' }],
+  by_token_type: [],
+}
+
 const COST_NOT_YET_DERIVED: ProviderDayDetail = {
   ...OBSERVED,
   provider_cost_usd: null,
@@ -81,12 +76,6 @@ const COST_NOT_YET_DERIVED: ProviderDayDetail = {
   ],
 }
 
-/*
- * The endpoint's Copilot shape (provider-transform-github.ts): money and CLI
- * tokens at day grain in the bucket, MODEL rows carrying ONLY `requests` —
- * their tokens and cost are NULL because Copilot never measures either at
- * model grain. NULL, not 0: a zero would claim a measurement nobody made.
- */
 const DAY_GRAIN: ProviderDayDetail = {
   ...OBSERVED,
   tool: 'copilot-cli',
@@ -104,8 +93,6 @@ const DAY_GRAIN: ProviderDayDetail = {
   by_token_type: [],
 }
 
-// Auto-imported globals the drawer renders — stubbed to keep the test on the
-// drawer's own logic (they have their own tests).
 const global = {
   stubs: {
     Icon: true,
@@ -128,6 +115,19 @@ beforeEach(() => {
 })
 
 describe('ProviderDayDetailDrawer', () => {
+  it('a day older than the floor keeps its amount and shows the note where the model and token lanes were', async () => {
+    const { wrapper } = open(RETIRED)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="provider-day-unallocated"]').text()).toContain('20.00')
+    expect(wrapper.find('[data-testid="provider-day-detail-retired"]').text()).toContain('kept for 13 months')
+    expect(wrapper.text()).toContain('Q3-BRIEF')
+    expect(wrapper.text()).toContain('review')
+    expect(wrapper.text()).toContain('Dismissed')
+    expect(wrapper.find('[data-testid="provider-day-detail-models"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="provider-day-detail-lanes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="provider-day-detail-model-table"]').exists()).toBe(false)
+  })
+
   it('renders nothing and never fetches when closed', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('$fetch', fetchMock)
@@ -137,11 +137,6 @@ describe('ProviderDayDetailDrawer', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  /*
-   * MUTATION: point `load()` at /api/v1/me/sessions/... — the endpoint
-   * assertion goes red. Change the model table to render `cost_usd` from the
-   * wrong field and the per-model figures go red.
-   */
   it('fetches the day endpoint and renders the observed breakdown', async () => {
     const { fetchMock, wrapper } = open(OBSERVED)
     await flushPromises()
@@ -150,20 +145,16 @@ describe('ProviderDayDetailDrawer', () => {
     expect(wrapper.find('[data-testid="provider-day-detail-drawer"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('2026-07-15')
 
-    // The taggable amount — the number the worklist row showed.
     expect(wrapper.find('[data-testid="provider-day-unallocated"]').text()).toContain('$20.00')
-    // Requests, and the dimension only the API lane carries.
     expect(wrapper.find('[data-testid="provider-day-requests"]').text()).toContain('42')
     expect(wrapper.find('[data-testid="provider-day-web-searches"]').text()).toContain('6')
 
-    // Lanes, cache included — observed tokens, and no dollar figure on them.
     const lanes = wrapper.find('[data-testid="provider-day-detail-lanes"]')
     expect(lanes.exists()).toBe(true)
     expect(lanes.text()).toContain('Cache read')
     expect(lanes.text()).toContain('Cache write')
     expect(lanes.text()).not.toContain('$')
 
-    // Cost by model, with each model's own token count beside its own cost.
     const table = wrapper.find('[data-testid="provider-day-detail-model-table"]')
     expect(table.text()).toContain('$40.00')
     expect(table.text()).toContain('$10.00')
@@ -171,13 +162,6 @@ describe('ProviderDayDetailDrawer', () => {
     expect(table.text()).toContain('Sonnet')
   })
 
-  /*
-   * The residual and the provider total are different quantities and are shown
-   * as two figures only when they actually differ.
-   *
-   * MUTATION: drop the `!==` from `showProviderTotal` so it renders whenever
-   * non-null — the "not shown when equal" assertion goes red.
-   */
   it('shows the provider total only when it differs from the residual', async () => {
     const { wrapper } = open(OBSERVED)
     await flushPromises()
@@ -191,18 +175,11 @@ describe('ProviderDayDetailDrawer', () => {
     expect(w2.find('[data-testid="provider-day-unallocated"]').text()).toContain('$50.00')
   })
 
-  /*
-   * DECISION 3 — a transient gap must not read like a permanent one.
-   *
-   * MUTATION: map both reasons to the same string in NULL_MODEL_LABELS — the
-   * inequality assertion goes red.
-   */
   it('labels the transient bucket differently from the structural one', async () => {
     const { wrapper } = open(AWAITING)
     await flushPromises()
     const transientText = wrapper.find('[data-testid="provider-day-detail-model-table"]').text()
     expect(transientText).toContain('Awaiting provider detail')
-    // The whole residual is rendered — not null, not $0.
     expect(transientText).toContain('$42.50')
     expect(transientText).not.toContain('$0.00')
 
@@ -214,55 +191,26 @@ describe('ProviderDayDetailDrawer', () => {
     expect(structuralText).not.toContain('Awaiting provider detail')
   })
 
-  /*
-   * Copilot's day-grain money stays in its bucket; its model row carries
-   * activity and no money.
-   *
-   * THE DEV 2026-08-04 DEFECT, drawer side: a Copilot MODEL row's whole reason
-   * to exist is its `requests`, and its cost/tokens are null by nature — so the
-   * requests cell must render from its own value, never collapse into em-dash
-   * because the row's OTHER cells are unknown.
-   *
-   * MUTATION: gate the requests cell on the row's cost or tokens (or drop the
-   * cell's own render branch) — the '12' assertion goes red.
-   */
   it('keeps Copilot day-grain money out of its model row', async () => {
     const { wrapper } = open(DAY_GRAIN)
     await flushPromises()
     const table = wrapper.find('[data-testid="provider-day-detail-model-table"]')
     expect(table.text()).toContain('Reported at day grain')
     expect(table.text()).toContain('$9.00')
-    // The model row is present (modelDisplay humanises 'gpt-5' → 'GPT-5'),
-    // carrying its 12 interactions and no money.
     expect(table.text()).toContain('GPT-5')
     expect(table.text()).toContain('12')
-    // No money claim appears on the model row: Copilot reported its dollars at
-    // day grain, so the model's share is UNKNOWN — an em-dash, never "$0.00".
     expect(table.text()).not.toContain('$0.00')
 
-    // Cell-level, on the model row itself: requests render, unknown tokens and
-    // unknown cost are em-dashes. (Cells are model | tokens | requests | cost.)
     const cells = wrapper.find('[data-testid="provider-day-model-gpt-5"]').findAll('td')
     expect(cells[2]!.text()).toBe('12')
     expect(cells[1]!.text()).toBe('—')
     expect(cells[3]!.text()).toBe('—')
-    // And the bucket row, whose requests were never measured, keeps an em-dash
-    // in the requests cell rather than inventing a 0.
     const bucket = wrapper
       .find('[data-testid="provider-day-model-bucket:provider-reports-day-grain"]')
       .findAll('td')
     expect(bucket[2]!.text()).toBe('—')
   })
 
-  /*
-   * Unknown-stays-unknown, but ZERO IS A MEASUREMENT. A provider that reported
-   * `requests: 0` (or a token sum of 0) made a claim, and folding it into the
-   * same em-dash as "never measured" erases the distinction the nullable
-   * contract exists to carry.
-   *
-   * MUTATION: restore the `> 0` guards on the tokens/requests cells in
-   * DetailDrawer.vue — the '0' assertions below render em-dashes and go red.
-   */
   it('renders a measured zero as 0, and only a genuinely absent value as em-dash', async () => {
     const payload: ProviderDayDetail = {
       ...OBSERVED,
@@ -284,11 +232,6 @@ describe('ProviderDayDetailDrawer', () => {
     expect(absent[3]!.text()).toBe('—')
   })
 
-  /*
-   * Multi-org disclosure: one taggable record can stand against two orgs' rows.
-   *
-   * MUTATION: delete the `source_count > 1` chip — this goes red.
-   */
   it('discloses a multi-org teammate-day, and stays silent on a single-org one', async () => {
     const { wrapper } = open(OBSERVED)
     await flushPromises()
@@ -300,16 +243,6 @@ describe('ProviderDayDetailDrawer', () => {
     expect(w2.find('[data-testid="provider-day-source-count"]').exists()).toBe(false)
   })
 
-  /*
-   * ABSENT BY NATURE, AND NOT EXPLAINED. A provider-recorded day has no session,
-   * no duration and no conversation-vs-harness split, and cache SAVINGS cannot be
-   * produced without a ratio across disjoint rows. The panel omits those sections
-   * rather than printing a paragraph about them — this codebase's standing defect
-   * is cards that editorialise about what they cannot show.
-   *
-   * MUTATION: add a "no session id is available for a provider-recorded day"
-   * explainer to the template — every assertion below goes red.
-   */
   it('omits the sections it has no data for, without explaining them', async () => {
     const { wrapper } = open(OBSERVED)
     await flushPromises()
@@ -321,7 +254,6 @@ describe('ProviderDayDetailDrawer', () => {
     expect(text).not.toContain('Conversation vs harness')
     expect(text).not.toContain('Cache economics')
     expect(text).not.toContain('Caching saved')
-    // No prose about absence, in any of its usual shapes.
     expect(text).not.toMatch(/not available|isn’t available|is not available|no session id|unavailable for/i)
   })
 
@@ -336,32 +268,43 @@ describe('ProviderDayDetailDrawer', () => {
     expect(wrapper.emitted('close')).toBeTruthy()
   })
 
-  /*
-   * Copilot review (PR #231): the endpoint coerced an underived per-model cost
-   * to '0.00', asserting a measurement nobody made — beside a provider total
-   * that was correctly blank. Two answers to one question on one card.
-   *
-   * MUTATION: restore `usd(g.cost_usd ?? 0)` in provider-day-detail.ts, or drop
-   * the `v-if="m.cost != null"` guard in the table — this goes red both ways.
-   */
   it('shows an underived per-model cost as unknown, never as $0.00', async () => {
     const { wrapper } = open(COST_NOT_YET_DERIVED)
     await flushPromises()
 
     const table = wrapper.find('[data-testid="provider-day-detail-model-table"]')
     expect(table.exists()).toBe(true)
-    // The model with a cost row still reports it.
     expect(table.text()).toContain('$40.00')
-    // The one without does NOT read as zero dollars.
     expect(table.text()).not.toContain('$0.00')
-    // Its observed dimensions still show — tokens and requests ARE measured
-    // even when its dollars are not yet derived.
     expect(table.text()).toContain('90.0K')
 
-    // And it is not drawn as a slice: an unknown has no share of a total. The
-    // donut is fed a prop, not per-slice DOM, so the prop IS the contract.
     const donut = wrapper.findComponent('[data-testid="stub-donut"]')
     expect(donut.props('slices')).toHaveLength(1)
     expect((donut.props('slices') as { label: string }[])[0]!.label).toContain('Opus 4')
+  })
+})
+
+describe('ProviderDayDetailDrawer: counts towards (issue 676)', () => {
+  it('without the field there is no such section', async () => {
+    const { wrapper } = open(OBSERVED)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="provider-day-counts-towards"]').exists()).toBe(false)
+  })
+
+  it("says the person's default placed it", async () => {
+    const { wrapper } = open({
+      ...OBSERVED,
+      counts_towards: {
+        parts: [
+          { basis: 'own-default', project_id: 'p-9', project_code: 'Q3-BRIEF', project_display_name: 'Q3 Results Briefing', project_ended: false, pct: 100 },
+        ],
+        frozen_project: null,
+      },
+    })
+    await flushPromises()
+    const section = wrapper.find('[data-testid="provider-day-counts-towards"]')
+    expect(section.text()).toContain('Q3 Results Briefing')
+    expect(section.text()).toContain('your default')
+    expect(section.find('[data-testid="counts-towards-frozen"]').exists()).toBe(false)
   })
 })

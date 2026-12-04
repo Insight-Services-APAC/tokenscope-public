@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * runWentSilent — RE-ANCHORED on the bearer-auth-failed signal (ADR-0005 d4).
- *
- * The detector now alerts on a LIVE instance whose emit credential is being
- * rejected at /bearer (an open `bearer-auth-failed` instance_attestation_health
- * row) — the real disaster — not on telemetry absence (which is indistinguishable
- * from idle). Covers: flag-on-failure, lifecycle exclusions, per-episode dedup
- * (resolve doesn't re-arm), and auto-resolve on recovery.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -35,7 +26,7 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-async function createTeammate(prefix: string, revokedAt?: Date): Promise<string> {
+async function createTeammate(prefix: string, revokedAt?: Date, opts: { signedIn?: boolean } = {}): Promise<string> {
   const [tm] = await t.db
     .insert(schema.teammate)
     .values({
@@ -44,6 +35,7 @@ async function createTeammate(prefix: string, revokedAt?: Date): Promise<string>
       regionId,
       orgUnitId: buId,
       revokedAt: revokedAt ?? null,
+      ...(opts.signedIn === false ? { signedInAt: null } : {}),
     })
     .returning({ id: schema.teammate.id })
   return tm!.id
@@ -83,6 +75,13 @@ function hoursAgo(h: number): Date {
   return new Date(NOW.getTime() - h * 60 * 60 * 1000)
 }
 
+async function openConditionsForInstance(instanceId: string): Promise<number> {
+  const rows = await t.client<{ c: string }[]>`
+    SELECT COUNT(*)::text AS c FROM alert_condition
+     WHERE kind = 'went-silent' AND starts_with(subject_key, ${`instance:${instanceId}`}) AND cleared_at IS NULL`
+  return Number(rows[0]!.c)
+}
+
 async function itemsForInstance(instanceId: string, openOnly = false): Promise<number> {
   const rows = await t.client<{ c: string }[]>`
     SELECT COUNT(*)::text AS c FROM inbox_item
@@ -111,16 +110,30 @@ describe('runWentSilent — bearer-auth-failed', () => {
     expect(rows[0]!.severity).toBe('attention')
     expect(rows[0]!.body.reason).toBe('bearer-auth-failed')
     expect(rows[0]!.body.hint).toContain('tokenscope-setup')
+    const [subj] = await t.client<{ subject: string }[]>`
+      SELECT subject FROM inbox_item WHERE related_entity_id = ${instanceId}::uuid AND category = 'went-silent'`
+    expect(subj!.subject).toBe('Your device (WS-PROJ) cannot send usage: its sign-in was rejected')
+    expect(await openConditionsForInstance(instanceId)).toBe(1)
+  })
+
+  it('a device owner who never signed in gets no inbox item, but the condition is still recorded', async () => {
+    const teammateId = await createTeammate('neversigned', undefined, { signedIn: false })
+    const instanceId = await createInstance(teammateId)
+    await failBearer(instanceId, hoursAgo(2))
+
+    await runWentSilent(t.db, { now: NOW })
+    expect(await openConditionsForInstance(instanceId)).toBe(1)
+    expect(await itemsForInstance(instanceId)).toBe(0)
   })
 
   it('does NOT alert when the credential is healthy (no open bearer-auth-failed row)', async () => {
     const teammateId = await createTeammate('healthy')
     const instanceId = await createInstance(teammateId)
-    // A RESOLVED failure (credential recovered) must not alert.
     await failBearer(instanceId, hoursAgo(5), hoursAgo(4))
 
     await runWentSilent(t.db, { now: NOW })
     expect(await itemsForInstance(instanceId)).toBe(0)
+    expect(await openConditionsForInstance(instanceId)).toBe(0)
   })
 
   it('does NOT alert an ENDED instance, or one whose teammate was E2-revoked', async () => {
@@ -135,6 +148,8 @@ describe('runWentSilent — bearer-auth-failed', () => {
     await runWentSilent(t.db, { now: NOW })
     expect(await itemsForInstance(ended)).toBe(0)
     expect(await itemsForInstance(revInstance)).toBe(0)
+    expect(await openConditionsForInstance(ended)).toBe(0)
+    expect(await openConditionsForInstance(revInstance)).toBe(0)
   })
 
   it('per-episode dedup: resolving does NOT re-arm while the credential is still failing', async () => {
@@ -149,20 +164,24 @@ describe('runWentSilent — bearer-auth-failed', () => {
     const second = await runWentSilent(t.db, { now: NOW })
     expect(second.alertsDispatched).toBe(0)
     expect(second.skippedExisting).toBeGreaterThanOrEqual(1)
-    expect(await itemsForInstance(instanceId)).toBe(1) // still just the resolved one
+    expect(await itemsForInstance(instanceId)).toBe(1)
+    expect(await itemsForInstance(instanceId, true)).toBe(0)
+    expect(await openConditionsForInstance(instanceId)).toBe(1)
   })
 
-  it('auto-resolves an open alert when the credential recovers (incl. a stale telemetry-absence alert)', async () => {
+  it('auto-resolves the open alert when the credential recovers', async () => {
     const teammateId = await createTeammate('recovered')
     const instanceId = await createInstance(teammateId)
-    // An OPEN went-silent alert exists, but the instance has NO open bearer
-    // failure (recovered, or a leftover from the retired heuristic).
-    await t.db.insert(schema.inboxItem).values({
-      recipientTeammateId: teammateId, category: 'went-silent', severity: 'attention',
-      subject: 'stale', body: {}, relatedEntityKind: 'instance', relatedEntityId: instanceId,
-    })
+    await failBearer(instanceId, hoursAgo(3))
+    await runWentSilent(t.db, { now: NOW })
+    expect(await itemsForInstance(instanceId, true)).toBe(1)
+
+    await t.client`
+      UPDATE instance_attestation_health SET resolved_at = ${hoursAgo(1).toISOString()}::timestamptz
+       WHERE instance_id = ${instanceId}::uuid AND status = 'bearer-auth-failed'`
     const res = await runWentSilent(t.db, { now: NOW })
     expect(res.autoResolved).toBeGreaterThanOrEqual(1)
+    expect(await openConditionsForInstance(instanceId)).toBe(0)
     expect(await itemsForInstance(instanceId, true)).toBe(0)
   })
 })

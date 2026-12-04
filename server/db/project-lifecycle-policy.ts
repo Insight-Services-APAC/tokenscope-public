@@ -1,19 +1,3 @@
-/*
- * Project-lifecycle policy resolver — D9 of docs/design/project-lifecycle.md.
- *
- * `grace_hours` (D2 spill buffer) and `warn_days` (D3 ending-soon window) are
- * platform-settable + region-overridable config held in `project_lifecycle_policy`.
- * Precedence: a region row overrides the single platform row; if neither exists
- * the hard-coded {2, 7} guard applies (the migration seeds the platform row, so
- * this only bites a corrupt/empty table — defence in depth).
- *
- * Two entry points:
- *  - resolveProjectLifecyclePolicy(db, regionId) — one lookup, for endpoints.
- *  - loadLifecyclePolicyResolver(db) — snapshot ALL rows once, return a pure
- *    (regionId) => policy fn, for hot paths that resolve per project/region many
- *    times in one pass (the joiner reads grace on every event; the ending-soon
- *    worker reads warn_days per project) — zero per-event queries.
- */
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 
@@ -22,7 +6,6 @@ export interface LifecyclePolicy {
   warnDays: number
 }
 
-/** Hard fallback if even the platform seed row is missing (migration seeds {2,7}). */
 export const DEFAULT_LIFECYCLE_POLICY: LifecyclePolicy = { graceHours: 2, warnDays: 7 }
 
 type AnyDb = PostgresJsDatabase<Record<string, unknown>>
@@ -38,17 +21,12 @@ function toPolicy(r: Pick<PolicyRow, 'grace_hours' | 'warn_days'>): LifecyclePol
   return { graceHours: Number(r.grace_hours), warnDays: Number(r.warn_days) }
 }
 
-/** WHERE fragment selecting exactly one scope's row (the platform row, or a region's). */
 function scopeMatch(scopeType: 'platform' | 'region', scopeId: string | null): SQL {
   return scopeType === 'platform'
     ? sql`scope_type = 'platform'`
     : sql`scope_type = 'region' AND scope_id = ${scopeId}::uuid`
 }
 
-/**
- * Resolve the effective policy for a project's region with a single query:
- * the region row if present, else the platform row, else {2,7}.
- */
 export async function resolveProjectLifecyclePolicy(
   db: AnyDb,
   regionId: string | null,
@@ -65,10 +43,6 @@ export async function resolveProjectLifecyclePolicy(
   return row ? toPolicy(row) : DEFAULT_LIFECYCLE_POLICY
 }
 
-/**
- * Snapshot the whole (small) policy table once and return a pure resolver.
- * Use in batch passes (joiner, workers) to avoid a query per project/region.
- */
 export async function loadLifecyclePolicyResolver(
   db: AnyDb,
 ): Promise<(regionId: string | null) => LifecyclePolicy> {
@@ -85,7 +59,6 @@ export async function loadLifecyclePolicyResolver(
   return (regionId) => (regionId ? byRegion.get(regionId) ?? platform : platform)
 }
 
-/** Read a single scope's row (null if absent). For the admin settings reads. */
 export async function getLifecyclePolicyRow(
   db: AnyDb,
   scope: { scopeType: 'platform'; scopeId?: null } | { scopeType: 'region'; scopeId: string },
@@ -99,21 +72,6 @@ export async function getLifecyclePolicyRow(
   return row ? toPolicy(row) : null
 }
 
-/**
- * Upsert the platform or a region scope's policy (one row per scope).
- *
- * Atomic upsert (API-9 — the previous UPDATE-then-INSERT raced itself into
- * the partial unique index and surfaced 23505 → 500):
- *   - region   → single `INSERT … ON CONFLICT (scope_id) WHERE
- *     scope_type='region' DO UPDATE` against
- *     project_lifecycle_policy_region_unique.
- *   - platform → its singleton index is on the EXPRESSION ((TRUE)), which
- *     ON CONFLICT arbiter inference cannot reliably target, so: targetless
- *     `ON CONFLICT DO NOTHING` (covers ALL unique indexes) + an
- *     unconditional UPDATE. Race-safe: whichever concurrent INSERT wins the
- *     singleton, every caller's UPDATE then applies its own values
- *     (last-writer-wins, never a 23505).
- */
 export async function upsertLifecyclePolicy(
   db: AnyDb,
   opts: {
@@ -149,7 +107,6 @@ export async function upsertLifecyclePolicy(
   `)
 }
 
-/** Clear a region override → that region reverts to the platform default. */
 export async function clearRegionLifecyclePolicy(db: AnyDb, regionId: string): Promise<boolean> {
   const del = await db.execute(sql`
     DELETE FROM project_lifecycle_policy

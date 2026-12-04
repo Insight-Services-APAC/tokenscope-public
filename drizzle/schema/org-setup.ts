@@ -1,10 +1,5 @@
-/*
- * org_setup_setting, org_setup_dismissal, placement_principal_check (mig 0161). The
- * CHECKs, the seeded row and the RLS policies live in the migration; do not
- * `drizzle-kit generate` against this model.
- */
 import { sql } from 'drizzle-orm'
-import { pgTable, uuid, text, timestamp, boolean, unique } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, text, timestamp, boolean, integer, unique } from 'drizzle-orm/pg-core'
 import { teammate } from './identity'
 import { placementCheckCycle } from './placement-check'
 
@@ -14,6 +9,8 @@ export const orgSetupSetting = pgTable('org_setup_setting', {
   topName: text('top_name'),
   topEmail: text('top_email'),
   readCadence: text('read_cadence').notNull().default('month'),
+  openDecisions: integer('open_decisions'),
+  openDecisionsAt: timestamp('open_decisions_at', { withTimezone: true }),
   updatedBy: uuid('updated_by').references(() => teammate.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 })

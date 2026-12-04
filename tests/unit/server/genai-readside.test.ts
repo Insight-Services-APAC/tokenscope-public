@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Native Copilot GenAI read-side (flag-gated, dormant until SPK-COPILOT-OTEL).
- * Locks the token-unit mapping contract and the KQL projection so the mapping
- * can't drift, and proves the reused parseLogAnalyticsRows contract against the
- * GenAI-derived column set. The LIVE-LAW landing shape (table + attribute
- * columns) is SPIKE-CONFIRM and NOT covered here — only the mapping logic is.
- */
 import { describe, it, expect, afterEach } from 'vitest'
 import {
   GENAI_TOKEN_UNIT_MAP,
@@ -65,8 +58,7 @@ describe('buildSessionUsageKqlGenAI', () => {
 
   it('is structurally sane (balanced quotes + brackets, has the mv-expand + project stages)', () => {
     const kql = buildSessionUsageKqlGenAI(SID)
-    // Substring checks are shallow; catch gross generation breakage too.
-    expect((kql.match(/'/g) ?? []).length % 2).toBe(0) // balanced single-quotes
+    expect((kql.match(/'/g) ?? []).length % 2).toBe(0)
     expect((kql.match(/\[/g) ?? []).length).toBe((kql.match(/\]/g) ?? []).length)
     expect(kql).toContain('mv-expand')
     expect(kql).toContain('| project')
@@ -78,8 +70,6 @@ describe('buildSessionUsageKqlGenAI', () => {
 })
 
 describe('reused parser over GenAI-derived rows (column contract)', () => {
-  // What the GenAI KQL emits post-mv-expand: identical columns to the Claude
-  // query, with GenAI-absent fields empty (no nano_aiu, org, cost).
   const COLS = [
     'TokenscopeSessionId', 'Model', 'TokenType', 'Tokens', 'TsEvent', 'SourceRunId',
     'OrganizationId', 'ProjectCodeHash', 'ClaudeSessionId', 'Backfill', 'NanoAiu', 'QuerySource', 'LawCostUsd',
@@ -87,14 +77,12 @@ describe('reused parser over GenAI-derived rows (column contract)', () => {
   const ts = new Date('2026-07-10T00:00:00Z')
   const row = (type: string, tokens: number) =>
     ['sid', 'gpt-4o', type, tokens, ts, 'resp_1', '', 'projhash', 'conv-9', '', todoubleEmpty(), '', todoubleEmpty()]
-  // GenAI projects todouble('') → the SDK returns null for an empty real column.
   function todoubleEmpty() { return null }
 
   it('maps GenAI token rows to UsageRecords with model + conversation id, and NO nano_aiu', () => {
     const out = parseLogAnalyticsRows(COLS, [row('input', 1200), row('output', 340), row('cache-read', 5000)])
     expect(out).toHaveLength(3)
     expect(out[0]).toMatchObject({ tokens: 1200, tokenType: 'input', model: 'gpt-4o', claudeSessionId: 'conv-9', projectCodeHash: 'projhash' })
-    // Native GenAI carries no AI credits — cost stays §B, never invented here.
     expect(out.every((r) => r.nanoAiu === undefined)).toBe(true)
     expect(out.every((r) => r.organizationId === undefined)).toBe(true)
   })

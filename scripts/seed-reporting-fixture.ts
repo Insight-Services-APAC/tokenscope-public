@@ -1,114 +1,3 @@
-/*
- * seed-reporting-fixture — a LOCAL-ONLY synthetic estate, big enough that every
- * /reporting card renders something a designer can judge.
- *
- * ── WHY ─────────────────────────────────────────────────────────────────────
- *
- * `npm run db:seed` produces 4 `actual_spend` rows, 9 teammates in ONE region,
- * 8 projects and 6 attribution records. The reporting surfaces are being rebuilt
- * against `docs/design/reporting-consolidation/prototype.html`, which is drawn at
- * ~207 people, ~20 projects and 4 regions. A KPI row reading "avg $6,427.50
- * across 2 users" cannot tell anyone whether the design is right — the parity
- * loop (`scripts/parity-shots.sh`) is comparing a page against an empty state.
- *
- * This writes the estate the prototype assumes. It is a DESIGN fixture: the
- * shapes are real, the money is invented.
- *
- * ── THE ONE RULE: IT MUST NEVER REACH A DEPLOYED ENVIRONMENT ─────────────────
- *
- * This writes tens of thousands of synthetic spend rows across four months and
- * DELETES every spend row in that range first. On Dev or production that is data
- * loss plus a fabricated ledger. It is guarded by TWO independent gates and
- * NEITHER has an override (see `assertLocalOnly`) — `scripts/seed-demo-homepage.ts`
- * offers `SEED_FORCE=1` because it touches one persona's handful of rows; the
- * blast radius here does not earn an escape hatch. Someone who genuinely needs it
- * elsewhere can edit this file, which is the right amount of friction.
- *
- * ── IT OWNS A DATE RANGE, NOT JUST ITS OWN ROWS ─────────────────────────────
- *
- * Re-runnable, and the clean slate is a RANGE: every spend row dated
- * `[rangeStart, endOfCurrentMonth)` is deleted before anything is written,
- * whoever wrote it. That is deliberate and it is the only honest option — the
- * base seed writes a $12,710 spike dated in the FUTURE (2026-08-04 against a
- * 2026-08-03 clock), which lands inside the current REPORT MONTH and dominates
- * every figure on the page. A fixture that left it there would be measuring the
- * base seed. Structural rows (org units, teammates, projects, allocations) are
- * marked `source = 'reporting-fixture'` and only those are removed.
- *
- * Consequence worth stating: this REPLACES what `scripts/seed-demo-homepage.ts`
- * writes for Priya. Run that one after this one if you want her homepage back.
- *
- * ── WHAT IT PRODUCES, AND WHY EACH PIECE EXISTS ─────────────────────────────
- *
- * TWO LANES, SEEDED SEPARATELY AND NEVER COPIED FROM EACH OTHER
- * (`docs/design/provider-billing-attribution-model.md`):
- *
- *   §A attributed usage (`v_complete_usage`), all three arms:
- *     arm 1 `attribution_record`  — the ~32 OTel emitters, project-tagged, per model
- *     arm 2 `unaccounted_usage`   — the API−OTel gap, one row per (teammate, day,
- *                                   tool), wholly tagged or wholly untagged
- *     arm 3 `v_teammate_usage_daily` — the ingest-only surfaces (Claude Chat /
- *                                   Office / Copilot agent), untaggable by
- *                                   construction (mig 0101)
- *
- *   §B billed (`v_finance_*`):
- *     Anthropic — `actual_spend`, one row per (teammate, day, tool), carrying the
- *                 provider's own `raw_payload` so the normalised layer is DERIVED
- *     Copilot   — `copilot_pool_bill`, per (month, provider org), pooled per cost
- *                 centre, with license / overage / unclassified net lines
- *
- * The two lanes are related the way the real system relates them — §A is §B
- * decomposed across arms and tags, PLUS self-billed spend that has no invoice
- * behind it, MINUS nothing — but neither is computed from the other by a ratio.
- * The apportionment factor `f = min(1, T_otel/T_api)` that
- * `target-state-data-architecture.md` §5 deleted appears nowhere here.
- *
- * THE NORMALISED LAYER IS DERIVED, NOT FAKED. `provider_usage_fact` is written by
- * calling the REAL worker (`runProviderTransform`) over the seeded provider
- * payloads — `actual_spend.raw_payload` for `provider='anthropic'`,
- * `reconciliation_record.raw` for `provider='github'`. So the fixture exercises
- * the actual path, the measure-exclusivity and github-money-grain CHECKs are
- * genuinely satisfied, and the Behavioural-exposure card reads rows that arrived
- * the way production's will.
- *
- * DELIBERATE STRUCTURE, so the cards have something to show:
- *   - concentration     — per-person weight is 1/rank, which puts the top 10% on
- *                         ~62% of spend (the prototype publishes 63%)
- *   - a weekday cycle   — Sat/Sun at ~20% of a weekday, so the 7-day trailing
- *                         mean the trend cards overlay has a cycle to cancel
- *   - a growth ramp     — ~+40% across the window, so the trend has a direction
- *   - budget coverage   — all four segments carry mass, and they FOOT because
- *                         they are FILTER aggregates over one scan
- *   - budget RAG        — every cost centre's allocation is derived from its own
- *                         generated burn and a chosen utilisation, so under /
- *                         near / over / none all appear
- *   - unplaced people   — 12 teammates under a non-cost-owning holding node, so
- *                         the "Unassigned" region card and the NULL-cost-centre
- *                         finance bucket both exist
- *   - exempt + self-billed — one whole cost centre is `chargeback_exempt`, and 14
- *                         people run on personal subscriptions with no
- *                         `actual_spend` at all. Those are the two named reasons
- *                         Finance's usage-vs-bill gap exists.
- *
- * WHAT IT DOES NOT PRODUCE, and cannot: spend with NO teammate. All three arms of
- * `v_complete_usage` read `teammate_id NOT NULL` sources, so the prototype's
- * "not matched to a person" coverage segment has no row shape behind it at this
- * commit. The shipped fourth segment is `untaggableUsd` (arm 3), which this
- * fixture does populate. See the report accompanying this change.
- *
- * ── RUN ─────────────────────────────────────────────────────────────────────
- *
- *   npm run db:seed                              # once — this builds ON TOP of it
- *   npx tsx --env-file=.env scripts/seed-reporting-fixture.ts
- *
- * or, with DATABASE_URL already exported:  npm run db:seed:reporting-fixture
- *
- * It prints its own reconciliation checks and EXITS NON-ZERO if any fail, so a
- * fixture that does not foot is a failed run rather than a puzzling screenshot.
- *
- * Deterministic: one PRNG seed, so two runs on the same day produce the same
- * estate and a screenshot diff means a code change.
- */
 import { createHash, randomUUID } from 'node:crypto'
 import type postgres from 'postgres'
 import { createWorkerDb } from '../server/db/worker-db'
@@ -117,44 +6,22 @@ import { costCentreBudgetState } from '../shared/reports/types'
 import { runProviderTransform } from '../server/workers/provider-transform'
 import { reconcileUnaccountedUsage } from '../server/usage/unaccounted-reconciliation'
 
-// ── identity of everything this script owns ─────────────────────────────────
-
-/** Stamped into `source` on every STRUCTURAL row, so the wipe is exact. */
 const MARK = 'reporting-fixture'
-/**
- * `actual_spend.source` cannot be the marker: `armFor` routes on it, and only
- * `anthropic-analytics-api[:<org>]` reaches the Anthropic transform arm. The
- * suffix keeps the row identifiable without leaving the claimed namespace.
- */
 const ANTHROPIC_SOURCE = 'anthropic-analytics-api:reporting-fixture'
 const GH_ENTERPRISE_REF = 'reporting-fixture-enterprise'
 const GH_SOURCE = `copilot-consumption:${GH_ENTERPRISE_REF}`
 
-/** Days of daily history. 60+ is a hard floor: the per-developer card returns
- *  `deltas: null` under 60 points, and the trend cards need a shape. */
 const DAYS_BACK = 75
 
-/** Company-wide attributed usage per day at the MIDPOINT of the window, USD.
- *  ~207 people × ~$425/month lands near the prototype's implied full month. */
 const DAILY_TARGET_USD = 2_900
-/** Multiplier at the window's start and end — the growth the trend cards show. */
 const RAMP_START = 0.78
 const RAMP_END = 1.3
 
-/** Sun..Sat. The cycle the 7-day trailing mean exists to cancel. */
 const WEEKDAY_FACTOR = [0.16, 1.05, 1.12, 1.15, 1.1, 0.94, 0.24]
 
-/** GitHub's flat AI-credit rate, mirroring `adapters/github.ts`. */
 const AIC_USD_RATE = 0.04
-/** Copilot Enterprise per-seat list, used for the pooled licence line. */
 const COPILOT_SEAT_USD = 39
 
-/*
- * Blended $/Mtok per model. Real prices, so tokens are DERIVED from money at a
- * rate that makes the Behavioural-exposure card's two bars tell the truth:
- * frontier takes most of the money for a small share of the volume BECAUSE it
- * costs 25× what economy does, not because a share was typed in.
- */
 const MODELS = [
   { name: 'claude-fable-5', usdPerMtok: 30, tier: 'frontier' },
   { name: 'claude-opus-5', usdPerMtok: 22.5, tier: 'frontier' },
@@ -167,29 +34,13 @@ const FRONTIER = MODELS.filter((m) => m.tier === 'frontier')
 const MID = MODELS.filter((m) => m.tier === 'mid')
 const ECONOMY = MODELS.filter((m) => m.tier === 'economy')
 
-/** Copilot's model axis. Carries INTERACTIONS only — mig 0120 forbids a GitHub
- *  row holding both a model and money, because the credits sit at day grain. */
 const COPILOT_MODELS = ['gpt-5', 'gpt-5-mini', 'gpt-4o', 'claude-sonnet-4-5']
 
-/*
- * ── the deterministic drift day (S1, 07-model-axis-subtraction-build.md D3) ──
- *
- * One persona, one day, handcrafted so ONE model's OTel EXCEEDS its API figure
- * (`otel_m > api_m` — client-computed OTel cost drifting above provider cents)
- * while the day TOTAL still has a positive residual. This is the shape the
- * writer's floor + descending cap exists for: fable floors to 0, and
- * Σ floored (16 + 5 = 21) exceeds R (28 − 10 = 18), so the cap truncates the
- * LAST-ranked cell (haiku 5 → 2) rather than rescaling anything. The
- * `report()` self-check asserts the resulting children byte-for-byte, so a
- * cap-ordering regression fails the fixture run, not just the test suite.
- */
 const DRIFT_SPLIT = [
-  { model: 'claude-fable-5', apiUsd: 2, otelUsd: 5 }, // the drift: OTel > API → floors to 0
-  { model: 'claude-sonnet-5', apiUsd: 20, otelUsd: 4 }, // floored 16 — allocated whole
-  { model: 'claude-haiku-4-5', apiUsd: 6, otelUsd: 1 }, // floored 5 — truncated to the remaining 2
+  { model: 'claude-fable-5', apiUsd: 2, otelUsd: 5 },
+  { model: 'claude-sonnet-5', apiUsd: 20, otelUsd: 4 },
+  { model: 'claude-haiku-4-5', apiUsd: 6, otelUsd: 1 },
 ] as const
-
-// ── deterministic PRNG ──────────────────────────────────────────────────────
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0
@@ -206,25 +57,6 @@ const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!
 const between = (lo: number, hi: number): number => lo + rnd() * (hi - lo)
 const round2 = (n: number): number => Math.round(n * 100) / 100
 
-// ── the two safety gates ────────────────────────────────────────────────────
-
-/**
- * Refuse anywhere that is not a developer's own machine. Both gates are
- * fail-CLOSED and neither can be overridden.
- *
- * GATE 1 — `currentServerDeployEnv() === 'local'`. `classifyDeployEnv` returns
- * 'local' only when `NUXT_DEPLOY_ENV` is empty AND `NODE_ENV !== 'production'`;
- * every deployed container sets `NUXT_DEPLOY_ENV`, and an unrecognised or
- * dropped value classifies to 'unknown', not to 'local'. This is the same
- * boundary `dev-login.post.ts` trusts to gate minting an admin session, so it is
- * the project's established one. It is STRICTER than `isDemoCapableEnv`, which
- * also admits 'sandbox' — sandbox is deployed, and this fixture is not for it.
- *
- * GATE 2 — the DATABASE_URL host must not be a fully-qualified name. Managed
- * Postgres is always an FQDN (`*.postgres.database.azure.com`,
- * `*.rds.amazonaws.com`); a loopback address or a compose service name never is.
- * An INDEPENDENT signal, so a mis-set env var alone cannot open the door.
- */
 function assertLocalOnly(url: string): void {
   const env = currentServerDeployEnv()
   if (env !== 'local') {
@@ -248,14 +80,6 @@ function assertLocalOnly(url: string): void {
     return
   }
   const bare = host.replace(/^\[|\]$/g, '')
-  /*
-   * An IPv6 host has no dot, so `[2001:db8::1]` passed this check and would have
-   * deleted a four-month range on a remote database; and `127.0.0.2` is loopback
-   * yet was refused. The whole 127/8 block is loopback; a host with a dot OR a
-   * colon is addressable somewhere; what is left is a bare compose name.
-   * (Found in coverage-estate.ts by external review — fixed in both, because
-   * this file is where the guard was copied FROM.)
-   */
   const loopback = bare === 'localhost' || /^127\./.test(bare) || bare === '::1'
   if (!loopback && (bare.includes('.') || bare.includes(':'))) {
     console.error(
@@ -268,19 +92,8 @@ function assertLocalOnly(url: string): void {
   }
 }
 
-// ── bulk insert ─────────────────────────────────────────────────────────────
-
 type Sql = postgres.Sql<Record<string, unknown>>
 
-/**
- * Multi-row INSERT with EXPLICIT per-column casts.
- *
- * postgres.js' `sql(rows, ...cols)` helper infers parameter types from the
- * JavaScript values, which silently mis-types `date`, `uuid` and `jsonb` columns
- * on a heterogeneous fixture. Naming the cast per column removes the inference
- * from the loop entirely. Chunked so the parameter count stays well under
- * Postgres' 65535 limit.
- */
 async function bulkInsert(
   sql: Sql,
   table: string,
@@ -309,8 +122,6 @@ async function bulkInsert(
   return rows.length
 }
 
-// ── dates ───────────────────────────────────────────────────────────────────
-
 const dayKey = (d: Date): string => d.toISOString().slice(0, 10)
 function addDays(d: Date, n: number): Date {
   const out = new Date(d)
@@ -319,20 +130,12 @@ function addDays(d: Date, n: number): Date {
 }
 const monthKey = (iso: string): string => iso.slice(0, 7)
 
-// ── the estate's shape ──────────────────────────────────────────────────────
-
 interface CostCentreSpec {
   regionCode: string
   code: string
   name: string
   headcount: number
-  /**
-   * Target burn ÷ allocation for the CURRENT month, which is exactly what the
-   * cost-centre card renders (`costCentreBudgetState`: ok < 0.8 ≤ warn < 1.0 ≤
-   * over). `null` = no allocation at all, so the card reads "No budget set".
-   */
   ccTarget: number | null
-  /** Every `actual_spend` row for this centre's people is `chargeback_exempt`. */
   exempt?: boolean
 }
 
@@ -351,11 +154,7 @@ const COST_CENTRES: CostCentreSpec[] = [
   { regionCode: 'emea', code: 'emea-cloud', name: 'EMEA · Cloud Platform', headcount: 11, ccTarget: 0.35, exempt: true },
 ]
 
-/** People with no resolvable cost-owning ancestor — the "Unassigned" region card
- *  and the NULL-cost-centre finance bucket in one cohort. */
 const UNPLACED_HEADCOUNT = 12
-/** Fixture people dropped into the base seed's DEMO practices, so that region is
- *  not left as nine teammates against APAC's eighty-four. */
 const DEMO_HEADCOUNT = 6
 
 interface ProjectSpec {
@@ -363,8 +162,6 @@ interface ProjectSpec {
   name: string
   cc: string
   type: 'billable' | 'pursuit' | 'internal'
-  /** Burn ÷ budget for this project alone, before the per-centre normalisation
-   *  described in `deriveAllocations`. `null` = deliberately unbudgeted. */
   projTarget: number | null
 }
 
@@ -411,30 +208,18 @@ interface Person {
   id: string
   email: string
   name: string
-  /**
-   * The dimension STAMPED ON SPEND ROWS. `null` for the unplaced cohort — that
-   * is what "we never resolved a placement at ingest" looks like in the ledger,
-   * and it is the column every region rollup groups on.
-   */
   regionId: string | null
-  /** `teammate.region_id` is NOT NULL, so the directory always names one, even
-   *  for someone whose spend is unresolved. Never used as a reporting dimension. */
   homeRegionId: string
   orgUnitId: string
   couId: string | null
-  /** NULL dimensions on every spend row — the "Unassigned"/unplaced cohort. */
   unplaced: boolean
   rank: number
-  /** Share of the company's daily spend, normalised over the population. */
   share: number
   activeP: number
   emitter: boolean
-  /** Personal subscription: real §A work, no `actual_spend` behind it. */
   selfBilled: boolean
   exempt: boolean
-  /** Fraction of a day's claude-code money OTel actually saw (emitters only). */
   otelShare: number
-  /** Probability an untagged provider-recorded day gets tagged to a project. */
   taggingRate: number
   tierMix: Record<TierKey, number>
   projectIds: string[]
@@ -442,11 +227,8 @@ interface Person {
   usesOffice: boolean
   usesCopilot: boolean
   usesCopilotAgent: boolean
-  /** Which Copilot provider org their seat sits in (index into the org list). */
   ghOrg: number
 }
-
-// ── main ────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
   const url = process.env.DATABASE_URL
@@ -457,16 +239,10 @@ async function main(): Promise<void> {
   }
   assertLocalOnly(url)
 
-  // Worker lane: this fixture drives runProviderTransform +
-  // reconcileUnaccountedUsage — real worker code writing money rows — so its
-  // handle carries the lane's estate-wide RLS identity and UTC pin
-  // (server/db/worker-db.ts). It also had no UTC pin before, which matters
-  // here: every row it seeds is keyed by a UTC day.
+  // why(rls): the worker-lane handle carries the estate-wide RLS identity and the UTC pin that runProviderTransform and reconcileUnaccountedUsage need
   const { client: sql, db } = await createWorkerDb(url, { max: 1, idle_timeout: 10 })
   const t0 = Date.now()
 
-  // The window. `rangeEnd` runs to the end of the CURRENT month so the wipe
-  // catches future-dated rows that still land inside the current report month.
   const today = new Date(`${dayKey(new Date())}T00:00:00.000Z`)
   const rangeStart = addDays(today, -DAYS_BACK)
   const currentMonth = dayKey(today).slice(0, 7)
@@ -482,10 +258,8 @@ async function main(): Promise<void> {
       `months ${months.join(', ')}); wipe range ends ${dayKey(rangeEndExclusive)}`,
   )
 
-  // ────────────────────────────────────────────────────────────── clean slate
   await wipe(sql, dayKey(rangeStart), dayKey(rangeEndExclusive))
 
-  // ───────────────────────────────────────────────────────────────────── org
   const regions = new Map<string, string>()
   for (const r of await sql<{ id: string; code: string }[]>`SELECT id::text, code FROM region`) {
     regions.set(r.code, r.id)
@@ -501,9 +275,6 @@ async function main(): Promise<void> {
     regionParents.set(r.code, { id: r.id, path: r.path })
   }
 
-  // Cost centres, one org_unit each under its region's default BU. They are
-  // cost-owning, so `v_org_unit_cost_owner` resolves a member to the CENTRE
-  // rather than to the region root above it (nearest ancestor wins).
   const ccUnits = new Map<string, { id: string; regionId: string; name: string }>()
   const ouRows: unknown[][] = []
   for (const cc of COST_CENTRES) {
@@ -517,13 +288,6 @@ async function main(): Promise<void> {
       cc.code, cc.name, 'practice', true, MARK,
     ])
   }
-  /*
-   * The holding node is TOP-LEVEL on purpose. `v_org_unit_cost_owner` LEFT JOINs
-   * every cost-owning ANCESTOR — parenting this under a region's default BU
-   * (which is cost-owning) would home its members to that BU and there would be
-   * no NULL bucket anywhere. `unit_type='holding'` also satisfies mig 0110's
-   * CHECK that a holding node is never cost-owning.
-   */
   const unplacedId = randomUUID()
   ouRows.push([
     unplacedId, regions.get('apac')!, null, 'fx_unplaced',
@@ -536,7 +300,6 @@ async function main(): Promise<void> {
     ouRows,
   )
 
-  // The base seed's DEMO practices, so the fixture population reaches them too.
   const demoUnits = await sql<{ id: string; code: string; region_id: string }[]>`
     SELECT ou.id::text, ou.code, ou.region_id::text AS region_id
       FROM org_unit ou JOIN region rg ON rg.id = ou.region_id
@@ -545,7 +308,6 @@ async function main(): Promise<void> {
     ccUnits.set(`demo-${u.code}`, { id: u.id, regionId: u.region_id, name: `DEMO · ${u.code}` })
   }
 
-  // ─────────────────────────────────────────────────────── provider identities
   const [ghEnterprise] = await sql<{ id: string }[]>`
     INSERT INTO provider_enterprise (provider, external_id, display_name, reconciliation_mode,
                                      billing, included_allowance_usd, flat_seat_price_usd)
@@ -553,18 +315,11 @@ async function main(): Promise<void> {
     RETURNING id::text`
   const ghEnterpriseId = ghEnterprise!.id
 
-  /*
-   * Five mapped GitHub orgs plus ONE unmapped. The unmapped org is the point:
-   * Copilot chargeback homes through the org→cost-centre map, never through
-   * Entra placement, so an org nobody has mapped becomes a VISIBLE unallocated
-   * row on the Finance table rather than being spread across the mapped ones.
-   */
   const GH_ORG_CCS = ['apac-cto', 'apac-aiad', 'na-fieldeng', 'emea-cto', 'na-modernwork', null]
   const ghOrgs: { id: string; ccCode: string | null; couId: string | null; regionId: string | null }[] = []
   for (const [i, ccCode] of GH_ORG_CCS.entries()) {
     const cc = ccCode ? ccUnits.get(ccCode)! : null
     const [row] = await sql<{ id: string }[]>`
-      -- api_kind is NULL for every non-Anthropic provider (provider_org_api_kind_chk).
       INSERT INTO provider_org (provider, external_org_id, display_name, reconciliation_mode, billing,
                                 provider_enterprise_id, region_id, cost_owning_unit_id)
       VALUES ('github', ${`fx-org-${i}`}, ${ccCode ? `Fixture · ${ccCode}` : 'Fixture · unmapped org'},
@@ -574,7 +329,6 @@ async function main(): Promise<void> {
     ghOrgs.push({ id: row!.id, ccCode, couId: cc?.id ?? null, regionId: cc?.regionId ?? null })
   }
 
-  // ─────────────────────────────────────────────────────────────── population
   const people = buildPopulation(regions, ccUnits, unplacedId)
   const existing = await sql<{ id: string; email: string; display_name: string | null; region_id: string; org_unit_id: string }[]>`
     SELECT id::text, email, display_name, region_id::text AS region_id, org_unit_id::text AS org_unit_id
@@ -583,9 +337,6 @@ async function main(): Promise<void> {
     SELECT org_unit_id::text, cost_owning_unit_id::text FROM v_org_unit_cost_owner`
   const couByOu = new Map(couOf.map((r) => [r.org_unit_id, r.cost_owning_unit_id]))
 
-  // Existing seed personas join the population at scattered ranks — Priya, Mara
-  // and Owen are the personas the parity walk signs in as, so they must carry
-  // spend, and they must not all be at the top of the concentration curve.
   const EXISTING_RANKS = [3, 11, 24, 41, 63, 88, 121, 152, 181]
   const merged: Person[] = [...people]
   for (const [i, e] of existing.entries()) {
@@ -603,28 +354,14 @@ async function main(): Promise<void> {
       }),
     )
   }
-  // Re-rank the merged population 1..N so the 1/rank weight is over everyone.
   merged.sort((a, b) => a.rank - b.rank)
   merged.forEach((p, i) => { p.rank = i + 1 })
-  /*
-   * w_r = 1/(r + 0.15) — very close to a pure 1/rank, whose partial sums are
-   * harmonic: H(21)/H(207) ≈ 0.62, H(10)/H(207) ≈ 0.50, H(2)/H(207) ≈ 0.25. The
-   * prototype publishes 26% / 48% / 63% for the top 1% / 5% / 10%, so the curve
-   * is chosen to land there rather than tuned until it did.
-   *
-   * The realised split comes out a little flatter, because the Chat, Office and
-   * Copilot lanes below are only weakly rank-weighted — casual surfaces really
-   * are spread more evenly than Claude Code is. That is left alone: the
-   * Concentration card needs the spend to be genuinely unequal, not to hit three
-   * decimal places.
-   */
   const rawW = merged.map((p) => 1 / (p.rank + 0.15))
   const sumW = rawW.reduce((a, b) => a + b, 0)
   merged.forEach((p, i) => { p.share = rawW[i]! / sumW })
 
   await writeFixtureTeammates(sql, people)
 
-  // ──────────────────────────────────────────────────────────────── projects
   const projectIds = new Map<string, { id: string; couId: string; regionId: string }>()
   const projRows: unknown[][] = []
   for (const p of PROJECTS) {
@@ -644,8 +381,6 @@ async function main(): Promise<void> {
     projRows,
   )
 
-  // Everyone's project list comes from their OWN cost centre, so a project's
-  // tagged spend and its cost centre's burn are about the same people.
   const projByCc = new Map<string, string[]>()
   for (const p of PROJECTS) {
     const arr = projByCc.get(p.cc) ?? []
@@ -673,7 +408,6 @@ async function main(): Promise<void> {
     assignRows,
   )
 
-  // Cost-centre owners, so the Cost centre scope has someone behind each card.
   const ownerRows: unknown[][] = []
   for (const [ccCode, unit] of ccUnits) {
     const member = merged.find((p) => p.couId === unit.id && !p.unplaced)
@@ -683,15 +417,6 @@ async function main(): Promise<void> {
   }
   await bulkInsert(sql, 'cou_owner', ['id', 'org_unit_id', 'teammate_id'], ['uuid', 'uuid', 'uuid'], ownerRows)
 
-  // Report-access grants (mig 0129): roles no longer confer elevated report
-  // access on their own, so the fixture's finance/across surfaces need real
-  // grant rows or the visual walk opens on a baseline 403. NEW fixture
-  // teammates (writeFixtureTeammates, below) are always plain 'developer' —
-  // this only ever touches EXISTING org-wide-role personas already in the base
-  // seed (Mara/platform-admin today; another org-wide demo row if one is ever
-  // added). ON CONFLICT against the partial active-grant index keeps this
-  // re-runnable, the same discipline the rate-card/governance-setting
-  // re-inserts above use for rows this script does not own the deletion of.
   const orgWideExisting = await sql<{ id: string }[]>`
     SELECT id::text AS id FROM teammate
     WHERE role = 'platform-admin' AND source <> ${MARK}`
@@ -704,7 +429,6 @@ async function main(): Promise<void> {
     }
   }
 
-  // ────────────────────────────────────────────────────────────────── spend
   const gen = generateSpend(merged, days, projectIds, ghOrgs, ghEnterpriseId)
   console.warn(
     `[fixture] generated: ${gen.attribution.length} attribution, ${gen.unaccounted.length} unaccounted, ` +
@@ -753,7 +477,6 @@ async function main(): Promise<void> {
     gen.recon,
   )
 
-  // ─────────────────────────────────────────────────────────────── budgets
   const allocRows = deriveAllocations(gen, projectIds, ccUnits, months, currentMonth)
   const [audit] = await sql<{ id: string }[]>`
     INSERT INTO audit_event (event_type, actor_system, subject_kind, payload)
@@ -769,7 +492,6 @@ async function main(): Promise<void> {
     ]),
   )
 
-  // ──────────────────────────────────────────────── Copilot pooled bill (§B)
   const poolRows = buildCopilotPoolBill(gen, ghOrgs, ghEnterpriseId, months)
   await bulkInsert(
     sql, 'copilot_pool_bill',
@@ -781,7 +503,6 @@ async function main(): Promise<void> {
     poolRows,
   )
 
-  // ───────────────────────────── the normalised layer, through the REAL worker
   const startingAt = dayKey(rangeStart)
   const endingAt = dayKey(today)
   for (const source of [ANTHROPIC_SOURCE, GH_SOURCE]) {
@@ -792,14 +513,6 @@ async function main(): Promise<void> {
     )
   }
 
-  // ── the model-residual children, through the REAL writer (mig 0123) ────────
-  // Scoped to the drift persona ON PURPOSE: the rest of the estate seeds its
-  // arm-2 rows directly (with fixture-only shapes like NULL-dimension rows the
-  // real writer would restamp), so a whole-estate recompute would rewrite the
-  // estate this script just constructed. One persona is enough for S1 — the
-  // children are derived by the shipping code path, the drift day exercises
-  // the floor + descending cap, and the report() checks below are non-vacuous.
-  // Whole-estate children arrive with S2, whose views read them.
   if (gen.drift) {
     const rec = await reconcileUnaccountedUsage(db, {
       startDate: startingAt,
@@ -817,43 +530,8 @@ async function main(): Promise<void> {
   await sql.end()
 }
 
-// ── clean slate ─────────────────────────────────────────────────────────────
-
-/**
- * Delete the fixture's own structural rows, and EVERY spend row in the owned
- * date range whoever wrote it (see the module header for why the range, not the
- * marker, is the unit of ownership on the spend tables).
- *
- * Order is FK order. `audit_event` is deliberately absent: mig 0001's
- * `audit_event_no_update` trigger blocks DELETE as well as UPDATE, so the one
- * row each run inserts is left behind by design rather than by omission.
- */
 async function wipe(sql: Sql, from: string, toExclusive: string): Promise<void> {
   await sql`DELETE FROM provider_usage_fact WHERE source IN (${ANTHROPIC_SOURCE}, ${GH_SOURCE})`
-  /*
-   * RANGE **OR** ENTITY, on every dated spend table — and both halves are
-   * load-bearing.
-   *
-   * The range is the module header's rule: this fixture owns every spend row in
-   * its window whoever wrote it, because the coverage estate writes through the
-   * real ingest path and carries no marker.
-   *
-   * But THE WINDOW SLIDES. `from` is `today - 75`, so a run today owns a window
-   * four days to the right of a run four days ago, and that earlier run's rows
-   * in the uncovered sliver survive — then block the structural deletes below on
-   * an FK. Reproduced 2026-08-10 against an estate last seeded 2026-08-06: 231
-   * attribution rows across 05-23…05-26 held `instance_attestation` (via
-   * `attribution_record_session_id_fkey`, which keeps its pre-migration name —
-   * the column is `instance_id`), and unaccounted rows held `project`.
-   *
-   * Range-ownership cannot express "whatever an EARLIER me wrote". Entity
-   * ownership can: a row hanging off a fixture teammate, project or instance is
-   * fixture-owned at ANY date. Neither test subsumes the other, so both run.
-   * The instance predicate needs two arms of its own — the fixture mints
-   * instances under `principal_oid = MARK`, while the coverage estate mints
-   * them FOR fixture teammates through the emit path, carrying the teammate's
-   * own oid.
-   */
   await sql`DELETE FROM attribution_record
              WHERE (ts_event >= ${from}::date AND ts_event < ${toExclusive}::date)
                 OR teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
@@ -866,18 +544,6 @@ async function wipe(sql: Sql, from: string, toExclusive: string): Promise<void> 
                 OR source = ${MARK}
                 OR teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
                 OR project_id IN (SELECT id FROM project WHERE source = ${MARK})`
-  /*
-   * These three carry the fixture's own MARKER, which is a STRICTLY better
-   * ownership test than the teammate/project one above and the reason the check
-   * suite caught what the FKs did not: the sliver left behind on 2026-08-10 held
-   * 25 `actual_spend` rows for teammates the fixture does NOT own (the base
-   * seed's), so no entity predicate reached them — but every one carried
-   * `ANTHROPIC_SOURCE`. They survived, `provider_usage_fact` was rebuilt from
-   * the read the transform actually made, and conservation came out $506.37
-   * apart. A silent $506 is exactly what an unfaithful fixture looks like.
-   *
-   * `actual_spend` is teammate-grained — no project column to test.
-   */
   await sql`DELETE FROM actual_spend
              WHERE (date >= ${from}::date AND date < ${toExclusive}::date)
                 OR source = ${ANTHROPIC_SOURCE}
@@ -887,17 +553,8 @@ async function wipe(sql: Sql, from: string, toExclusive: string): Promise<void> 
                 OR enterprise_ref = ${GH_ENTERPRISE_REF}
                 OR teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
                 OR project_id IN (SELECT id FROM project WHERE source = ${MARK})`
-  /*
-   * MONTH FLOOR, not `from`. `copilot_pool_bill.month` is dated to the 1st, so a
-   * range starting mid-month leaves that month's row behind — and the next run
-   * then fails on the provider_org FK rather than quietly double-counting, which
-   * is how this was found. Every other spend table here is day-grained.
-   */
   await sql`DELETE FROM copilot_pool_bill
              WHERE month >= date_trunc('month', ${from}::date)::date AND month < ${toExclusive}::date`
-  // The cold aggregates are derived from the ledger this fixture just replaced,
-  // so a stale row would be an aggregate of deleted spend. `v_effective_spend`
-  // reads them, and the archiving flag is off locally, so they rebuild empty.
   await sql`DELETE FROM spend_session_daily
              WHERE (period_start >= ${from}::date AND period_start < ${toExclusive}::date)
                 OR teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
@@ -907,19 +564,10 @@ async function wipe(sql: Sql, from: string, toExclusive: string): Promise<void> 
                 OR teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
                 OR project_id IN (SELECT id FROM project WHERE source = ${MARK})`
 
-  // Orphaned instances: every attribution row that referenced them is gone.
   await sql`DELETE FROM instance_attestation_health
              WHERE instance_id IN (SELECT instance_id FROM instance_attestation WHERE principal_oid = ${MARK})`
   await sql`DELETE FROM instance_attestation WHERE principal_oid = ${MARK}`
 
-  /*
-   * Allocations follow the same RANGE-ownership rule as the spend they qualify,
-   * not the marker. The base seed writes a $12,500 current-month budget against
-   * a demo project that carries ~$19 of spend; left in place it is 80% of the
-   * cost-centre scope's "total allocation" rollup and drags "utilised overall"
-   * to a meaningless figure. A budget covering a period whose spend this fixture
-   * replaced is not a budget for anything that still exists.
-   */
   await sql`DELETE FROM allocation
              WHERE effective && tstzrange(${from}::timestamptz, ${toExclusive}::timestamptz, '[)')`
   await sql`DELETE FROM session_assignment WHERE source = ${MARK}`
@@ -929,27 +577,14 @@ async function wipe(sql: Sql, from: string, toExclusive: string): Promise<void> 
   await sql`DELETE FROM cou_owner WHERE teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})
                OR org_unit_id IN (SELECT id FROM org_unit WHERE source = ${MARK})`
   await sql`DELETE FROM teammate_identity_map WHERE teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})`
-  /*
-   * Instances attest to a teammate with a plain FK and NO cascade, so any
-   * enrolment bound to a fixture teammate blocks the delete outright
-   * (`session_attestation_teammate_id_fkey`, hit on the 2026-08-06 reseed).
-   *
-   * The seed itself mints none — these arrive when something EMITS as a fixture
-   * teammate, which the coverage estate's fake-LAW path does. The wipe has to
-   * clear them because it owns the teammate row they hang off; scoped through
-   * that same `source = MARK` subquery, so a real enrolment is never in range.
-   */
   await sql`DELETE FROM instance_attestation
              WHERE teammate_id IN (SELECT id FROM teammate WHERE source = ${MARK})`
   await sql`DELETE FROM teammate WHERE source = ${MARK}`
-  // provider_org.cost_owning_unit_id FKs an org_unit with NO cascade, so the
-  // provider identities go BEFORE the units they are mapped to.
+  // why(invariant): provider identities are deleted before the units they map to; provider_org.cost_owning_unit_id FKs org_unit with no cascade
   await sql`DELETE FROM provider_org WHERE external_org_id LIKE 'fx-org-%' AND provider = 'github'`
   await sql`DELETE FROM provider_enterprise WHERE external_id = ${GH_ENTERPRISE_REF}`
   await sql`DELETE FROM org_unit WHERE source = ${MARK}`
 }
-
-// ── population ──────────────────────────────────────────────────────────────
 
 function makePerson(base: {
   id: string
@@ -962,20 +597,7 @@ function makePerson(base: {
   unplaced: boolean
   rank: number
 }): Person {
-  /*
-   * Behaviour is a function of RANK, not random: heavy users are heavy because
-   * they work most days on frontier models, which is also why they are heavy.
-   * A random assignment would decouple the concentration curve from the model
-   * mix and the two cards would tell unrelated stories.
-   */
   const heavy = Math.exp(-base.rank / 55)
-  /*
-   * Money shares, not token shares. Weighted by who actually spends, this lands
-   * near the prototype's Behavioural-exposure bands (frontier 67.5% / mid 20% /
-   * economy 8.6% of billed spend). The TOKEN shares invert on their own, because
-   * tokens are derived from money at each model's real $/Mtok — that inversion
-   * is the whole point of the card's two bars and must not be typed in.
-   */
   const frontier = 0.3 + 0.38 * heavy + between(-0.05, 0.05)
   const economy = 0.28 - 0.16 * heavy + between(-0.04, 0.04)
   const mid = Math.max(0.05, 1 - frontier - economy)
@@ -987,14 +609,6 @@ function makePerson(base: {
     selfBilled: false,
     exempt: false,
     otelShare: between(0.55, 0.92),
-    /*
-     * How often a provider-recorded day gets tagged from the worklist. Wide, so
-     * the "needs tagging" story has both diligent people and people who have
-     * never opened it, and centred high enough that the budget-coverage card
-     * lands near the prototype's 58% budgeted rather than on today's real-estate
-     * figure (under 5%) — this is a DESIGN fixture, and a card drawn at 5%
-     * coverage tells a reviewer nothing about the layout.
-     */
     taggingRate: between(0.5, 0.96),
     tierMix: { frontier, mid, economy },
     projectIds: [],
@@ -1057,33 +671,16 @@ function buildPopulation(
       add(unit.id, unit.id, unit.regionId, unit.regionId, false, false)
     }
   }
-  // The unplaced cohort: `teammate.region_id` is NOT NULL so the directory must
-  // name one, but their SPEND rows carry NULL dimensions — which is what "we
-  // never resolved a placement at ingest" actually looks like in the data.
   const unplacedHome = regions.get('apac')!
   for (let i = 0; i < UNPLACED_HEADCOUNT; i += 1) add(unplacedId, null, null, unplacedHome, true, false)
 
-  // Rank by a heavy-tailed draw, then let rank drive everything else.
   const scored = out.map((p) => ({ p, s: Math.pow(rnd(), 2.6) }))
   scored.sort((a, b) => b.s - a.s)
   scored.forEach((x, i) => { x.p.rank = i + 1 })
 
-  /*
-   * ~32 OTel emitters out of 207 — the prototype's "28 of 207 enrolled". Mostly
-   * the heavy end (early adopters are the heavy users) with a scattered tail, so
-   * the tagged share is not perfectly rank-ordered.
-   *
-   * `!p.unplaced` is STRUCTURAL, not a preference: arm 1 (`attribution_record`)
-   * and `instance_attestation` both declare `region_id` / `org_unit_id` NOT
-   * NULL, so an unplaced person cannot have an OTel row to begin with. Their
-   * usage reaches §A through arms 2 and 3, whose dimension columns are nullable
-   * — which is precisely why the "Unassigned" bucket is reachable there and
-   * nowhere else.
-   */
   for (const p of out) {
     p.emitter = !p.unplaced && (p.rank <= 24 || (p.rank <= 130 && p.rank % 13 === 0))
   }
-  // Personal subscriptions: real work on the §A lane with no invoice behind it.
   for (const p of out) p.selfBilled = p.rank % 14 === 5 && p.rank > 20
   return out
 }
@@ -1095,15 +692,11 @@ async function writeFixtureTeammates(sql: Sql, people: Person[]): Promise<void> 
     ['uuid', 'text', 'text', 'text', 'uuid', 'uuid', 'text', 'boolean', 'text', 'timestamptz'],
     people.map((p) => [
       p.id, `fixture-oid-${p.id}`, p.email, p.name,
-      // The DIRECTORY region, which is never null. The unplaced cohort's NULLs
-      // live on the SPEND rows — the dimension reporting actually groups on.
       p.homeRegionId,
       p.orgUnitId, 'developer', true, MARK, new Date(Date.now() - 400 * 86400_000).toISOString(),
     ]),
   )
 }
-
-// ── spend generation ────────────────────────────────────────────────────────
 
 interface Generated {
   instances: unknown[][]
@@ -1111,18 +704,10 @@ interface Generated {
   unaccounted: unknown[][]
   actualSpend: unknown[][]
   recon: unknown[][]
-  /** project → month → attributed §A spend carrying that project's tag. */
   projectMonth: Map<string, Map<string, number>>
-  /** cost centre unit id → month → burn AS THE COST-CENTRE CARD MEASURES IT
-   *  (`v_complete_usage.cost_owning_unit_id`, so arm 2 is structurally absent). */
   ccMonth: Map<string, Map<string, number>>
-  /** GitHub org index → month → gross AI-credit consumption, USD. */
   ghOrgMonth: Map<number, Map<string, number>>
-  /** GitHub org index → seats (distinct Copilot users). */
   ghOrgSeats: Map<number, Set<string>>
-  /** The handcrafted DRIFT_SPLIT day: whose claude-code lane seeds otel_m > api_m
-   *  for one model. `main` runs the REAL reconciliation writer for exactly this
-   *  teammate, so `unaccounted_usage_model` children are derived, not faked. */
   drift: { teammateId: string; day: string } | null
 }
 
@@ -1138,28 +723,13 @@ function generateSpend(
     projectMonth: new Map(), ccMonth: new Map(), ghOrgMonth: new Map(), ghOrgSeats: new Map(),
     drift: null,
   }
-  /*
-   * project id -> its cost-owning unit. THE §A HOMING RULE, and the reason this
-   * map exists at all: `cost_owning_unit_id` is the cost centre of the PROJECT a
-   * row was tagged to, never the spender's own centre. Both production writers
-   * derive it that way and leave it NULL when there is no project
-   * (complete-spend.ts:201-205), so an untagged row that still homes somewhere is
-   * a row production cannot write — and a fixture full of them hides every
-   * defect that only appears when usage is untagged.
-   */
   const projectCouOf = new Map<string, string>()
   for (const { id, couId } of projectIds.values()) projectCouOf.set(id, couId)
 
-  // The drift persona: deterministic — the heaviest placed, provider-billed
-  // emitter (people is rank-sorted). Placed + provider-billed matters: the real
-  // writer restamps region/org dims from the teammate row and orphans keys with
-  // no API backing, so this choice leaves the rest of the estate untouched.
   const driftPersona = people.find((p) => p.emitter && !p.selfBilled && !p.unplaced && p.couId !== null) ?? null
   const driftDayIso = days.length >= 9 ? dayKey(days[days.length - 8]!) : null
   if (driftPersona && driftDayIso) g.drift = { teammateId: driftPersona.id, day: driftDayIso }
 
-  // One enrolment per emitter — an instance is a DEVICE, not a session, so it is
-  // long-lived and every day's records hang off the same one.
   const instanceOf = new Map<string, string>()
   for (const p of people) {
     if (!p.emitter) continue
@@ -1190,11 +760,6 @@ function generateSpend(
     const companyDay = DAILY_TARGET_USD * ramp * wd
 
     for (const p of people) {
-      // ── the drift day replaces this persona's whole day with DRIFT_SPLIT ──
-      // Handcrafted operands, no randomness: the claude-code lanes carry
-      // exactly the API/OTel per-model figures the header constant documents,
-      // so the writer's floor + cap outcome is byte-predictable and the
-      // report() self-check can assert it.
       if (g.drift && p.id === g.drift.teammateId && iso === g.drift.day) {
         const iid = instanceOf.get(p.id)!
         const session = randomUUID()
@@ -1202,13 +767,7 @@ function generateSpend(
           const spec = MODELS.find((m) => m.name === d.model)!
           g.attribution.push([
             randomUUID(), iid, p.id, null,
-            // SCHEMA-FAITHFUL: project_id is NULL here, so cost_owning_unit_id
-            // MUST be NULL too. `cost_owning_unit_id` on the §A lane means "the
-            // cost centre of the PROJECT this was tagged to" — both writers
-            // derive it from the project and leave it NULL when there is none
-            // (complete-spend.ts:201-205). Homing it on the PERSON, as this
-            // fixture did, produces a row production cannot write, and makes the
-            // empty cost-centre page structurally unreachable locally.
+            // why(invariant): cost_owning_unit_id is NULL when project_id is NULL; it follows the tagged project, never the person
             p.regionId, p.orgUnitId, null,
             'claude-code', d.model, 'output',
             Math.max(1, Math.round((d.otelUsd / spec.usdPerMtok) * 1_000_000)),
@@ -1224,9 +783,6 @@ function generateSpend(
         ))
         const apiUsd = DRIFT_SPLIT.reduce((a, d) => a + d.apiUsd, 0)
         const otelUsd = DRIFT_SPLIT.reduce((a, d) => a + d.otelUsd, 0)
-        // The parent fill row, seeded at the value the writer will recompute
-        // (API 28 − OTel 10 = 18; tokens from the same per-model rates both
-        // lanes use). Untagged, so the drift day rides the normal worklist.
         const tok = (usd: number, rate: number): number => Math.max(1, Math.round((usd / rate) * 1_000_000))
         const gapTokens = DRIFT_SPLIT.reduce((a, d) => {
           const rate = MODELS.find((m) => m.name === d.model)!.usdPerMtok
@@ -1236,34 +792,21 @@ function generateSpend(
           randomUUID(), p.id, p.regionId, p.orgUnitId, iso, 'claude-code',
           (apiUsd - otelUsd).toFixed(6), Math.max(0, gapTokens), null, null, MARK,
         ])
-        /*
-         * NO ccMonth bump. These rows are written with cost_owning_unit_id
-         * NULL — they carry no project, so they reach no cost centre. Bumping
-         * the PERSON's centre here would size that centre's budgets against
-         * burn it never receives.
-         */
         continue
       }
 
-      // Everyone's activity is gated on the same weekday shape, so the cycle is
-      // in the HEADCOUNT as well as the amounts — which is what makes the
-      // "active developers" line seasonal too.
       if (rnd() > p.activeP * (0.35 + 0.65 * wd)) continue
 
-      // Expected daily ÷ activity probability, so thinning the days does not
-      // thin the totals: the person's share of the company day is preserved.
       const codeUsd = round2(
         (companyDay * p.share) / Math.max(0.05, p.activeP) * between(0.55, 1.65),
       )
       if (codeUsd < 0.5) continue
 
-      // ── the model split. Money first, tokens derived at the model's own rate.
       const split = splitByTier(codeUsd, p.tierMix)
       const rid = p.unplaced ? null : p.regionId
       const oid = p.unplaced ? null : p.orgUnitId
       const cid = p.unplaced ? null : p.couId
 
-      // ── §A arm 1: what OTel saw (emitters only) ──────────────────────────
       let otelUsd = 0
       if (p.emitter) {
         otelUsd = round2(codeUsd * p.otelShare)
@@ -1277,11 +820,6 @@ function generateSpend(
           const spec = MODELS.find((m) => m.name === model)!
           g.attribution.push([
             randomUUID(), iid, p.id, projectId,
-            // arm 1's dims are NOT NULL in the schema; the unplaced cohort has
-            // no OTel at all (see `buildPopulation`), so this is always real.
-            // cost_owning_unit_id follows the PROJECT (never the person), and is
-            // NULL when the row carries no project — the writers' rule, so the
-            // fixture can only contain rows production could have written.
             p.regionId, p.orgUnitId, projectId ? (projectCouOf.get(projectId) ?? null) : null,
             'claude-code', model, 'output',
             Math.max(1, Math.round((usd / spec.usdPerMtok) * 1_000_000)),
@@ -1292,24 +830,10 @@ function generateSpend(
           ])
           if (projectId) bump(g.projectMonth, projectId, mk, usd)
         }
-        /*
-         * ccMonth follows the SAME key these rows were WRITTEN with — the
-         * PROJECT's cost centre, and nothing when the day is untagged.
-         *
-         * `deriveAllocations` sizes every centre's budgets from this map, while
-         * the product (and the fixture's own RAG self-check) aggregate
-         * `v_complete_usage.cost_owning_unit_id`. Bumping the PERSON's centre
-         * here left the two on different bases the moment the write basis moved
-         * to the project: budgets were derived from burn a centre no longer
-         * receives, so the intended `ccTarget` ratios could not be hit and NO
-         * centre reached `over`. The generator's bookkeeping has to key on what
-         * it writes, or the plan it derives is a plan for different data.
-         */
         const arm1Cou = projectId ? (projectCouOf.get(projectId) ?? null) : null
         if (arm1Cou) bump(g.ccMonth, arm1Cou, mk, otelUsd)
       }
 
-      // ── §A arm 2: the API−OTel gap, one row, one tagging decision ────────
       const gapUsd = round2(codeUsd - otelUsd)
       if (gapUsd > 0.01) {
         const tagged = p.projectIds.length > 0 && rnd() < p.taggingRate
@@ -1325,23 +849,12 @@ function generateSpend(
         if (projectId) bump(g.projectMonth, projectId, mk, gapUsd)
       }
 
-      // ── §B: the Anthropic bill for the same day ──────────────────────────
-      // Self-billed people are ABSENT here: personal subscription, no invoice.
       if (!p.selfBilled) {
         g.actualSpend.push(
           anthropicSpendRow(p, iso, 'claude-code', 'claude_code', split, rid, oid, cid),
         )
       }
 
-      // ── §A arm 3 + §B: the ingest-only Claude surfaces ───────────────────
-      // The 2026-08-02 wire capture (docs/design/provider-wire-captures/
-      // 2026-08-02-provider-wire-shape.json) proves the cost report carries
-      // `model` on EVERY row — 255/255, on every product including
-      // `product: 'chat'` — and the usage report likewise (85/85). So these
-      // lanes seed WITH a model, exactly like claude-code: the earlier
-      // `model: null` shape was the fixture's invention, not the wire's. They
-      // remain untaggable by construction (mig 0101) — a model dimension does
-      // not make an ingest-only lane a worklist item.
       if (p.usesChat && rnd() < 0.55) {
         const chatUsd = round2(codeUsd * between(0.08, 0.42) + between(0.4, 3))
         g.actualSpend.push(
@@ -1357,7 +870,6 @@ function generateSpend(
         if (p.couId) bump(g.ccMonth, p.couId, mk, offUsd)
       }
 
-      // ── Copilot ───────────────────────────────────────────────────────────
       if (p.usesCopilot && rnd() < 0.62) {
         const credits = Math.round(between(4, 120) * (0.4 + 1.6 * Math.exp(-p.rank / 70)))
         const usd = round2(credits * AIC_USD_RATE)
@@ -1368,8 +880,6 @@ function generateSpend(
           g.ghOrgSeats.set(p.ghOrg, seats)
           bumpNum(g.ghOrgMonth, p.ghOrg, mk, usd)
 
-          // The §B ledger row, plus the model + CLI-token dimensions the
-          // App-mode NDJSON record carries. The transform reads exactly this.
           const otelCli = p.emitter ? round2(usd * between(0.3, 0.7)) : 0
           g.recon.push([
             randomUUID(), p.id, 'github', GH_ENTERPRISE_REF, iso, 'copilot_interactive', 'teammate',
@@ -1377,8 +887,6 @@ function generateSpend(
             (usd - otelCli).toFixed(6), 'indicative', 'copilot-pre-billing', 'untagged', 'applied',
             JSON.stringify(copilotRecord(p, iso, credits)), org.id, ghEnterpriseId,
           ])
-          // §A: Copilot CLI is NOT in the ingest-only set, so its usage lane is
-          // the reconciliation gap — exactly as it is for claude-code.
           const gap = round2(usd - otelCli)
           if (gap > 0.01) {
             g.unaccounted.push([
@@ -1401,8 +909,6 @@ function generateSpend(
             'indicative', 'copilot-pre-billing', 'ingest_only', 'applied',
             JSON.stringify(copilotRecord(p, iso, credits)), org.id, ghEnterpriseId,
           ])
-          // arm 3: copilot-agent IS ingest-only, so it reaches §A through
-          // v_teammate_usage_daily and can never be tagged.
           if (p.couId) bump(g.ccMonth, p.couId, mk, usd)
         }
       }
@@ -1411,7 +917,6 @@ function generateSpend(
   return g
 }
 
-/** Money split across models by the person's tier mix. Deterministic per call. */
 function splitByTier(usd: number, mix: Record<TierKey, number>): Map<string, number> {
   const total = mix.frontier + mix.mid + mix.economy
   const out = new Map<string, number>()
@@ -1419,24 +924,12 @@ function splitByTier(usd: number, mix: Record<TierKey, number>): Map<string, num
     if (v < 0.005) return
     out.set(model, round2((out.get(model) ?? 0) + v))
   }
-  // One frontier and one economy/mid model per day: a developer does not spread
-  // a day's work across five models, and every extra model is another row
-  // through the transform's per-row upsert.
   put(pick(FRONTIER).name, (usd * mix.frontier) / total)
   put(pick(MID).name, (usd * mix.mid) / total)
   put(pick(ECONOMY).name, (usd * mix.economy) / total)
   return out
 }
 
-/**
- * One `actual_spend` row carrying the provider's OWN payload shape, so
- * `runProviderTransform` can derive the normalised layer from it.
- *
- * `{day, usage[], cost[]}` is verbatim what `analytics-poller.ts:591` writes.
- * `amount` is a CENTS string (`centsStringToUsd`), and the cost rows sum to
- * `cost_usd` — that equality IS the conservation the Anthropic arm claims, so a
- * fixture that broke it would make the worker's own invariant untestable here.
- */
 function anthropicSpendRow(
   p: Person,
   iso: string,
@@ -1454,27 +947,6 @@ function anthropicSpendRow(
   let totalUsd = 0
   for (const [model, usd] of split) {
     totalUsd += usd
-    /*
-     * THE CONTEXT-WINDOW BAND RIDES BOTH REPORTS, because the poller asks both
-     * for it: `usageGroupBy = ['product','model','context_window']` and
-     * `costGroupBy = [...,'context_window']` (analytics-poller.ts:492-493, the
-     * canon's "add it to both reports or neither" — W0a D3).
-     *
-     * Seeding NULL here was the fixture asserting a stale premise — that the
-     * dimension "is not in the current group_by, so production has never
-     * received one". It IS in group_by. The consequence was that the context
-     * card read 100% unbanded on EVERY persona, and the walk reported it as a
-     * defect five times over: a product bug manufactured entirely by the seed.
-     *
-     * The band is the PROVIDER's vocabulary ('0-200k' / '200k+' today, theirs
-     * to extend) and the transform takes it verbatim (provider-transform.ts:
-     * 289-299), so the string is written exactly as the wire spells it.
-     *
-     * Long-context work skews to the frontier tier, which is why the split is
-     * conditioned on the model rather than flat: an economy model answering a
-     * 200k+ prompt is the rare shape, not the median one. `rnd()` is the
-     * module's seeded generator, so the estate is reproducible.
-     */
     const frontier = MODELS.find((m) => m.name === model)?.tier === 'frontier'
     const contextWindow = rnd() < (frontier ? 0.34 : 0.09) ? '200k+' : '0-200k'
     cost.push({
@@ -1486,10 +958,6 @@ function anthropicSpendRow(
       cost_type: 'tokens',
       currency: 'USD',
     })
-    // Every product's rows carry a model AND a usage (token) row — the
-    // 2026-08-02 wire capture observed both reports' `model` at 100% across
-    // every product seen (chat | claude_code | research). The old
-    // `model: null` chat/office shape is retired with it.
     const spec = MODELS.find((m) => m.name === model)!
     const tok = Math.max(1, Math.round((usd / spec.usdPerMtok) * 1_000_000))
     const out = Math.round(tok * 0.34)
@@ -1499,9 +967,6 @@ function anthropicSpendRow(
     usage.push({
       product,
       model,
-      // The SAME band as the cost row above: one grain member, not two. A usage
-      // row banded differently from its cost row would split the fact grain and
-      // make the join the canon warns about strictly harder.
       context_window: contextWindow,
       actor: { email: p.email, deleted: false },
       uncached_input_tokens: uncached,
@@ -1521,7 +986,6 @@ function anthropicSpendRow(
   ]
 }
 
-/** The App-mode NDJSON record the GitHub arm reads out of `reconciliation_record.raw`. */
 function copilotRecord(p: Person, iso: string, credits: number): unknown {
   const models = COPILOT_MODELS.filter(() => rnd() < 0.55)
   if (models.length === 0) models.push(COPILOT_MODELS[0]!)
@@ -1550,30 +1014,6 @@ function copilotRecord(p: Person, iso: string, credits: number): unknown {
   }
 }
 
-// ── budgets ─────────────────────────────────────────────────────────────────
-
-/**
- * Allocations DERIVED from the burn that was actually generated.
- *
- * The budget is a PLAN figure, so deriving it from measured burn and a chosen
- * utilisation is legitimate — no money figure here comes from a ratio, and no
- * spend row was scaled to reach a target. What it buys is that both
- * against-budget surfaces show all their states on real data:
- *
- *   - the COST-CENTRE card renders `burn(window) / Σ allocation(now())`, where
- *     burn is `v_complete_usage.cost_owning_unit_id` — so arm 2 is structurally
- *     absent from it. `k` normalises each centre's project allocations so the
- *     card lands exactly on `ccTarget`.
- *   - the PROJECT column renders `project usd / that project's budget`, over the
- *     tagged §A spend, which is a DIFFERENT population. After `k` those ratios
- *     are `projTarget / k` — the spread survives any positive scale, so both
- *     surfaces show under / near / over without either one being fudged.
- *
- * One allocation per (project, month), effective for exactly that month, so the
- * current month's row satisfies `effective @> now()` (what the cost-centre cards
- * read) and every month's row overlaps its own window (what budget coverage
- * reads).
- */
 function deriveAllocations(
   gen: Generated,
   projectIds: Map<string, { id: string; couId: string; regionId: string }>,
@@ -1589,13 +1029,11 @@ function deriveAllocations(
   const budgeted = new Set<string>()
 
   for (const cc of COST_CENTRES) {
-    if (cc.ccTarget === null) continue // "No budget set" — the fourth RAG state.
+    if (cc.ccTarget === null) continue
     const unit = ccUnits.get(cc.code)!
     const specs = PROJECTS.filter((p) => p.cc === cc.code && p.projTarget !== null)
     if (specs.length === 0) continue
 
-    // `k` is fixed on the CURRENT month and applied to every month, so switching
-    // months moves the burn, not the plan's shape.
     const rawNow = specs.reduce((a, s) => {
       const pid = projectIds.get(s.code)!.id
       const burn = gen.projectMonth.get(pid)?.get(currentMonth) ?? 0
@@ -1610,33 +1048,12 @@ function deriveAllocations(
         const pid = projectIds.get(s.code)!.id
         const burn = gen.projectMonth.get(pid)?.get(mk) ?? 0
         const budget = (burn / s.projTarget!) * k
-        // A $0 allocation is NOT a budget (`usage-coverage.ts`), so a project
-        // with no burn in a month gets a floor rather than a zero — otherwise
-        // its spend would move into the tagged-no-budget bucket for that month
-        // and the coverage story would flicker month to month.
         out.push({ projectId: pid, month: mk, nextMonth: nextMonthOf(mk), budgetUsd: Math.max(50, round2(budget)) })
         budgeted.add(s.code)
       }
     }
   }
 
-  /*
-   * Projects whose cost centre is DISCOVERED rather than DECLARED. The DEMO
-   * units are read out of the database (see `ccUnits`), so they never appear in
-   * COST_CENTRES — and the loop above iterates COST_CENTRES. `FX-MGA` declares
-   * `projTarget: 0.9`, i.e. it is SPECIFIED to carry a budget, and got none: the
-   * one project that asks for a budget was the one the loop structurally could
-   * not reach.
-   *
-   * It is also the only spend-bearing project of the demo DEVELOPER persona, so
-   * the first page a reviewer signs in to rendered "Budgeted · 0 budgets ·
-   * $0.00" while carrying the whole month's money in a sub-line. The other five
-   * unbudgeted projects declare `projTarget: null` and are meant to be exactly
-   * that — the "no budget set" state has to come from somewhere.
-   *
-   * No `k` scaling here: `k` exists only to make a DECLARED `ccTarget` come out
-   * right, and these centres declare none. The project's own target IS the plan.
-   */
   for (const s of PROJECTS) {
     if (s.projTarget === null || budgeted.has(s.code)) continue
     const ref = projectIds.get(s.code)
@@ -1654,20 +1071,6 @@ function deriveAllocations(
   return out
 }
 
-// ── Copilot pooled bill ─────────────────────────────────────────────────────
-
-/**
- * The pooled §B bill, per (month, GitHub org) — a READ of a bill, in fixture
- * form: `license_net_usd`, `overage_net_usd` and `unclassified_net_usd` are the
- * three net lines the worker reads, and `v_finance_bill_totals_month` sums
- * exactly those three. Nothing is recomputed from `seats × rate` downstream, so
- * Σ chargeback = Σ bill holds by construction.
- *
- * `copilot_overage_allocation` is deliberately left EMPTY: seeding one would
- * switch `v_finance_copilot_pool_chargeback` to its allocation arm for that
- * (enterprise, month) and drop the pool-bill overage, and the fixture would then
- * reconcile only if the allocation happened to sum to the same figure.
- */
 function buildCopilotPoolBill(
   gen: Generated,
   ghOrgs: { id: string; couId: string | null; regionId: string | null }[],
@@ -1683,8 +1086,6 @@ function buildCopilotPoolBill(
       const license = round2(seats * COPILOT_SEAT_USD)
       const included = round2(seats * 20)
       const overage = round2(Math.max(0, gross - included))
-      // Lines the reader saw, alerted on and deliberately never charges. Small,
-      // present, and never inside a chargeable figure (GITHUB_CHARGEABLE_LANES).
       const unclassified = round2(gross * 0.021)
       rows.push([
         randomUUID(), `${mk}-01`, ghEnterpriseId, org.id, org.couId, seats,
@@ -1697,15 +1098,6 @@ function buildCopilotPoolBill(
   return rows
 }
 
-// ── verification ────────────────────────────────────────────────────────────
-
-/**
- * Prove the fixture reconciles, on the DB, before anybody looks at a screenshot.
- *
- * These are the identities the cards assert on their face. A fixture that
- * satisfies them is one where a mismatch on screen is a product defect; a
- * fixture that does not is one where we would debug the page and find the data.
- */
 async function report(
   sql: Sql,
   from: string,
@@ -1736,7 +1128,6 @@ async function report(
   const checks: { name: string; ok: boolean; detail: string }[] = []
   const near = (a: number, b: number, eps = 0.02): boolean => Math.abs(a - b) <= eps
 
-  // 1 — budget coverage: the four parts partition the headline.
   for (const [label, start, end] of [
     ['current month', monthStart, `${nextMonth(currentMonth)}-01`],
     ['previous month', `${prevMonth}-01`, `${nextMonth(prevMonth!)}-01`],
@@ -1752,7 +1143,7 @@ async function report(
              COALESCE(SUM(u.cost_usd) FILTER (WHERE u.project_id IS NOT NULL AND bp.project_id IS NULL),0)::text AS t,
              COALESCE(SUM(u.cost_usd) FILTER (WHERE u.project_id IS NULL AND u.usage_provenance <> 'provider-usage'),0)::text AS u,
              COALESCE(SUM(u.cost_usd) FILTER (WHERE u.project_id IS NULL AND u.usage_provenance = 'provider-usage'),0)::text AS x
-        FROM v_complete_usage u LEFT JOIN bp ON bp.project_id = u.project_id
+        FROM v_resolved_usage u LEFT JOIN bp ON bp.project_id = u.project_id
        WHERE u.ts_event >= ${start}::timestamptz AND u.ts_event < ${end}::timestamptz`
     const total = Number(c!.total)
     const parts = Number(c!.b) + Number(c!.t) + Number(c!.u) + Number(c!.x)
@@ -1765,22 +1156,20 @@ async function report(
     })
   }
 
-  // 2 — region rows sum back to the attributed headline.
   const [reg] = await sql<{ total: string; rows: string; n: string }[]>`
     SELECT COALESCE(SUM(cost_usd),0)::text AS total,
            (SELECT COALESCE(SUM(s),0)::text FROM (
-              SELECT SUM(cost_usd) AS s FROM v_complete_usage
+              SELECT SUM(cost_usd) AS s FROM v_resolved_usage
                WHERE ts_event >= ${monthStart}::timestamptz GROUP BY region_id) q) AS rows,
-           (SELECT count(DISTINCT COALESCE(region_id::text,'null'))::text FROM v_complete_usage
+           (SELECT count(DISTINCT COALESCE(region_id::text,'null'))::text FROM v_resolved_usage
              WHERE ts_event >= ${monthStart}::timestamptz) AS n
-      FROM v_complete_usage WHERE ts_event >= ${monthStart}::timestamptz`
+      FROM v_resolved_usage WHERE ts_event >= ${monthStart}::timestamptz`
   checks.push({
     name: 'region rows sum to attributed usage',
     ok: near(Number(reg!.total), Number(reg!.rows)),
     detail: `$${Number(reg!.total).toFixed(2)} across ${reg!.n} region buckets (incl. NULL = Unassigned)`,
   })
 
-  // 3 — Σ chargeback = Σ bill, the identity the Finance hero renders red on.
   for (const mk of months) {
     const [f] = await sql<{ cb: string; bill: string }[]>`
       SELECT (SELECT COALESCE(SUM(charge_usd),0) FROM v_finance_chargeback_month
@@ -1794,7 +1183,6 @@ async function report(
     })
   }
 
-  // 4 — the normalised layer conserves against the ledger it derives from.
   const [cons] = await sql<{ fact: string; spend: string }[]>`
     SELECT (SELECT COALESCE(SUM(cost_usd),0) FROM provider_usage_fact
              WHERE provider = 'anthropic' AND source = ${ANTHROPIC_SOURCE})::text AS fact,
@@ -1805,7 +1193,6 @@ async function report(
     detail: `facts $${Number(cons!.fact).toFixed(2)} vs actual_spend $${Number(cons!.spend).toFixed(2)}`,
   })
 
-  // 5 — the tier bands are non-trivial, and both providers reached the lane.
   const bands = await sql<{ provider: string; models: string; spend: string; tokens: string; reqs: string }[]>`
     SELECT provider, count(DISTINCT model)::text AS models,
            COALESCE(SUM(cost_usd),0)::text AS spend,
@@ -1813,21 +1200,6 @@ async function report(
            COALESCE(SUM(requests),0)::text AS reqs
       FROM provider_usage_fact GROUP BY provider ORDER BY provider`
   checks.push({
-    /*
-     * ⚠ THIS CHECK IS VACUOUS AND THE DEFECT BEHIND IT IS REAL. Reported by
-     * external review 2026-08-07 and CONFIRMED by experiment: it groups EVERY
-     * provider_usage_fact row in the database, so base-seed Anthropic and GitHub
-     * rows satisfy it whatever this fixture wrote.
-     *
-     * Adding `WHERE source = ${MARK}` makes it FAIL on a clean database — which
-     * is the proof: this fixture does not write both providers' facts under its
-     * own marker, and the unscoped check has been hiding that. The scoping is
-     * left OUT deliberately, because turning it on makes the seed exit 1 and
-     * breaks the loop for everyone until the underlying gap is closed.
-     *
-     * Fixing it means making the fixture write what the check claims, then
-     * scoping the check. Both, in one change — not the scoping alone.
-     */
     name: 'provider_usage_fact carries both providers',
     ok: bands.length === 2,
     detail: bands
@@ -1835,9 +1207,8 @@ async function report(
       .join(' | '),
   })
 
-  // 6 — concentration is genuinely skewed.
   const conc = await sql<{ cost: string }[]>`
-    SELECT COALESCE(SUM(cost_usd),0)::text AS cost FROM v_complete_usage
+    SELECT COALESCE(SUM(cost_usd),0)::text AS cost FROM v_resolved_usage
      WHERE ts_event >= ${`${prevMonth}-01`}::timestamptz AND ts_event < ${`${nextMonth(prevMonth!)}-01`}::timestamptz
      GROUP BY teammate_id HAVING COALESCE(SUM(cost_usd),0) > 0 ORDER BY SUM(cost_usd) DESC`
   const vals = conc.map((r) => Number(r.cost))
@@ -1851,10 +1222,9 @@ async function report(
       `top 5% ${(topShare(0.05) * 100).toFixed(0)}% · top 10% ${(topShare(0.1) * 100).toFixed(0)}%`,
   })
 
-  // 7 — the cost-centre RAG states.
   const rag = await sql<{ name: string; burn: string; alloc: string }[]>`
     SELECT ou.display_name AS name,
-           COALESCE((SELECT SUM(u.cost_usd) FROM v_complete_usage u
+           COALESCE((SELECT SUM(u.cost_usd) FROM v_resolved_usage u
                       WHERE u.cost_owning_unit_id = ou.id
                         AND u.ts_event >= ${monthStart}::timestamptz),0)::text AS burn,
            COALESCE((SELECT SUM(a.budget_usd) FROM project p
@@ -1862,10 +1232,6 @@ async function report(
                         AND a.allocation_kind IN ('baseline','top-up') AND a.effective @> now()
                       WHERE p.cost_owning_unit_id = ou.id),0)::text AS alloc
       FROM org_unit ou WHERE ou.source = ${MARK} AND ou.is_cost_owning_unit ORDER BY 1`
-  // Classified by the SHIPPED function, not by re-typing 0.8 and 1.0 here. If
-  // the product moves a threshold this check moves with it, which is the whole
-  // value of the check — a fixture asserting its own copy of the bands would
-  // keep passing while the card started rendering something else.
   const states = rag.map((r) => {
     const a = Number(r.alloc)
     return costCentreBudgetState(a > 0 ? Number(r.burn) / a : null)
@@ -1877,21 +1243,15 @@ async function report(
       `${states.filter((s) => s === 'ok').length} ok · ${states.filter((s) => s === 'none').length} none`,
   })
 
-  // 8 — 60+ days of daily data, so the trend cards and the per-developer deltas
-  //     have a window rather than a stub.
   const [dayspan] = await sql<{ n: string }[]>`
     SELECT count(DISTINCT (ts_event AT TIME ZONE 'UTC')::date)::text AS n
-      FROM v_complete_usage WHERE ts_event >= ${from}::timestamptz`
+      FROM v_resolved_usage WHERE ts_event >= ${from}::timestamptz`
   checks.push({
     name: '60+ days of daily data',
     ok: Number(dayspan!.n) >= 60,
     detail: `${dayspan!.n} distinct days with usage`,
   })
 
-  // 9 — mig 0123 conservation: every parent WITH children foots EXACTLY —
-  //     money at 6dp, tokens integer (design tests 1-2, as fixture
-  //     self-checks). Non-vacuous by construction: main() ran the real writer
-  //     for the drift persona, so zero parents-with-children is itself a FAIL.
   const [fam] = await sql<{ parents: string; broken: string }[]>`
     SELECT count(*)::text AS parents,
            count(*) FILTER (WHERE child_usd <> cost_usd OR child_tok <> tokens)::text AS broken
@@ -1908,10 +1268,6 @@ async function report(
     detail: `${fam!.parents} parents carry children · ${fam!.broken} do not foot`,
   })
 
-  // 10 — the drift day capped DETERMINISTICALLY (design D3): expectation is
-  //      re-derived here from DRIFT_SPLIT by the documented rule (floor, then
-  //      descending cap, ties by model name), so a writer that reorders or
-  //      rescales fails the fixture run on its face.
   if (drift) {
     let remaining = DRIFT_SPLIT.reduce((a, d) => a + d.apiUsd - d.otelUsd, 0)
     const expected = DRIFT_SPLIT

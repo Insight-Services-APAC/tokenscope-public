@@ -1,22 +1,4 @@
 <script setup lang="ts">
-/*
- * RegionalSpendTrend — the day-grain spend trend for one region (ChartTrend).
- *
- * Two provider series (Claude Code = brand-hunger MAGENTA, GitHub Copilot =
- * brand-vision blue — the fix for the old StackedBars painting Claude harmony
- * purple) over the selected window. For the in-progress month the builder appends
- * a run-rate tail; the `forecastFrom` boundary makes ChartTrend render it DASHED +
- * muted under the "projected" band. A local Lines ⇄ Stacked toggle flips the
- * series between plain lines and stacked areas (the stacked total reads as the
- * region spend curve). Axis + tooltip use a compact $ format so the scale stays
- * legible.
- *
- * In LINE mode the daily series is drawn faint under a bold 7-DAY TRAILING MEAN
- * (prototype fix 5): spend is a working-week signal, so the raw line is a
- * sawtooth and the eye reads the weekend dips rather than the direction. The
- * chart owns the key line naming the two strokes (it is the only thing that
- * knows whether one was drawn); stacked mode leaves the daily line alone.
- */
 import { computed, ref } from 'vue'
 import UiCard from '../../ui/Card.vue'
 import ChartTrend from '../charts/ChartTrend.client.vue'
@@ -28,22 +10,16 @@ import type { TrendSeries } from './build-regional-trend'
 
 const props = defineProps<{
   series: TrendSeries[]
-  /** First projected day; when set the tail renders dashed (in-progress month). */
   forecastFrom?: string
-  /** Inclusive window label, e.g. "2026-07-01 → 2026-07-31". */
   windowLabel?: string
 }>()
 
 const stacked = ref(false)
 
-// Peak-day chip (iter-2 I4): computed FROM THE CHART'S OWN rendered day series
-// (the exact `series` ChartTrend stacks, projected tail excluded — r2-3), so
-// the chip and the chart can never disagree. Daily stays TRUE linear scale.
 const peakDay = computed(() =>
   computePeakDay(props.series, { excludeFrom: props.forecastFrom }),
 )
 
-/** Compact $ for axis/tooltip — region sums can run to thousands. */
 function compactUsd(v: number): string {
   const a = Math.abs(v)
   if (a >= 1_000_000) return `$${(v / 1_000_000).toFixed(1)}M`
@@ -89,7 +65,6 @@ function compactUsd(v: number): string {
       </div>
     </div>
 
-    <!-- Peak-day chip (iter-2 I4): bound to the chart's OWN day series. -->
     <p
       v-if="peakDay"
       class="mb-2 text-[11px] text-carbon-2"
@@ -98,14 +73,16 @@ function compactUsd(v: number): string {
       Peak day: <b>{{ shortDay(peakDay.day) }}</b> · {{ fmtUsd(peakDay.totalUsd) }}
     </p>
 
-    <ChartTrend
-      :series="series"
-      :forecast-from="forecastFrom"
-      :stacked="stacked"
-      :value-format="compactUsd"
-      :height="300"
-      :trailing-mean-days="TRAILING_MEAN_DAYS"
-    />
+    <ClientOnly>
+      <ChartTrend
+        :series="series"
+        :forecast-from="forecastFrom"
+        :stacked="stacked"
+        :value-format="compactUsd"
+        :height="300"
+        :trailing-mean-days="TRAILING_MEAN_DAYS"
+      />
+    </ClientOnly>
 
     <p
       v-if="forecastFrom"
@@ -114,7 +91,6 @@ function compactUsd(v: number): string {
     >
       dashed = run-rate projection to month-end
     </p>
-    <!-- I5 cross-link: this usage card's §B sibling is the chargeback trend. -->
     <LaneSwitchLink label="See the chargeback trend" />
   </UiCard>
 </template>

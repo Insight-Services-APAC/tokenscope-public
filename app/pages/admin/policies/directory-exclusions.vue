@@ -1,18 +1,12 @@
 <script setup lang="ts">
-/*
- * Admin → Policies → Directory exclusions. UPN patterns that hide privileged /
- * service accounts from people-pickers so they can't be assigned as owners or
- * members. Editable only org-wide (the section + server enforce). Split out of
- * /admin/settings.
- */
 import { useAdminAccess } from '../../../composables/useAdminAccess'
+import PlacementIntro from '../../../components/admin/PlacementIntro.vue'
 import type { DirectoryExclusionRow } from '../../../components/admin/DirectoryExclusionsSection.vue'
 
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
-const { isAdmin, isOrgWide } = useAdminAccess()
+const { isAdmin, isOrgWide, isPlatform } = useAdminAccess()
 
-// Lazy, client-only, null default: docs/design/admin-nav-responsiveness.md D1/D2.
 const {
   data: exclusions,
   error: exclusionsError,
@@ -22,15 +16,26 @@ const {
   default: () => null,
   immediate: isAdmin.value,
 })
+
+const {
+  data: jobFunction,
+  error: jobFunctionError,
+  refresh: refreshJobFunction,
+} = useLazyFetch<{ jobFunctionField: string } | null>('/api/v1/admin/reporting-lines/setting', {
+  server: false,
+  default: () => null,
+  immediate: isPlatform.value,
+})
 </script>
 
 <template>
   <div class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-policy-directory-exclusions" data-admin-page="/admin/policies/directory-exclusions">
     <UiPageHead
-      eyebrow="Policies"
-      title="Directory exclusions"
-      sub="Hide privileged / service accounts from people-pickers so they can't be assigned as owners or members."
+      eyebrow="Organisation"
+      title="Directory"
+      sub="Who to leave out of the lists you pick people from, so privileged and service accounts cannot be made owners or members, and which directory field names a job function."
     />
+    <PlacementIntro />
     <UiFetchErrorBanner v-if="exclusionsError" :error="exclusionsError" label="directory exclusions" @retry="refreshExclusions" />
     <AdminPageSkeleton v-else-if="exclusions == null" :rows="4" />
     <AdminDirectoryExclusionsSection
@@ -39,5 +44,14 @@ const {
       :org-wide="isOrgWide"
       @changed="refreshExclusions()"
     />
+    <template v-if="isPlatform">
+      <UiFetchErrorBanner v-if="jobFunctionError" class="mt-6" :error="jobFunctionError" label="the job function setting" @retry="refreshJobFunction" />
+      <AdminJobFunctionFieldSection
+        v-else-if="jobFunction"
+        class="mt-6"
+        :field="jobFunction.jobFunctionField"
+        @saved="refreshJobFunction()"
+      />
+    </template>
   </div>
 </template>

@@ -1,23 +1,7 @@
 <script setup lang="ts">
-/*
- * UiPeriodSwitch — segmented control for time-range selection.
- *
- * Default options match design-notes §Cross-screen patterns:
- *   MTD / 7d / 30d / prior month.
- *
- * Controlled via v-model:value. Pass a custom `options` array to
- * override (Finance uses Apr/May/Q1/Custom; Manager uses the default).
- */
-
 export interface PeriodOption {
   key: string
   label: string
-  /**
-   * When set, the option renders disabled with this text as the tooltip.
-   * Per the MVP-Lite UX-polish lesson — every deferred-capability button
-   * gets `disabled + title=` referencing the epic that ships it, rather
-   * than silently no-op-ing on click.
-   */
   disabledReason?: string
 }
 
@@ -27,7 +11,6 @@ const props = withDefaults(
     options?: PeriodOption[]
   }>(),
   {
-    // Defaults match design-notes §Cross-screen patterns: MTD / 7d / 30d / prior.
     options: () => [
       { key: 'mtd', label: 'MTD' },
       { key: '7d', label: 'Last 7 days' },
@@ -49,7 +32,7 @@ function select(opt: PeriodOption) {
 
 <template>
   <div
-    class="inline-flex p-0.5 bg-calm-2 rounded-lg gap-0.5"
+    class="inline-flex flex-wrap max-w-full p-0.5 bg-calm-2 rounded-lg gap-0.5"
     role="tablist"
   >
     <button

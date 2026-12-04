@@ -1,32 +1,10 @@
 // @vitest-environment happy-dom
-/*
- * ScopeHero — the Region scope's whole-company headline + KPI row, against the
- * owner-signed prototype (docs/design/reporting-consolidation/prototype.html,
- * band 1 of the `across` view and its numbered `note('fix N', …)` entries).
- *
- * The fixture reproduces the prototype's OWN numbers on purpose, so the expected
- * strings in this file can be read straight off the design:
- *
- *   July 2026 · $39,702.37 · attributed usage · the whole company · month to date · day 14 of 31
- *   ATTRIBUTED USAGE  $39,702.37  every provider, tagged or not   ↑ 31% vs last month
- *   CHARGEABLE        $9,420.18   reaches a cost centre           ↓ 4%  vs last month
- *   ACTIVE PEOPLE     207         spent on any provider           ↑ 24  vs last month
- *                                 29 of 207 …
- *   MEDIAN PER PERSON $138.10     half of 207 are below this      ↓ 6%  vs last month
- *                                 26% top 1% · 48% top 5% · 63% top 10%
- *
- * What each block guards, and the mutation that turns it red, is stated on the
- * describe — a test that cannot fail certifies nothing.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ScopeHero from '../../../app/components/reporting/ScopeHero.vue'
 import type { AcrossReport } from '../../../app/components/reporting/across-report-types'
-// Asserted through the CONSTANT: these tests are about the CLAIM, and pinning
-// the noun made a vocabulary change read as a behaviour regression.
 import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
 
-// ClientOnly + VChart are Nuxt globals the reporting charts mount inside.
 const global = {
   stubs: { ClientOnly: { template: '<div><slot /></div>' }, VChart: true },
 }
@@ -35,15 +13,12 @@ const meta = {
   month: '2026-07',
   monthFloor: '2026-01',
   asOfDate: '2026-07-14',
-  // The request clock's last SETTLED day — `today − 1`. The 14-day fixture runs
-  // to 2026-07-14, so its last point IS today and the sparks may say so.
   settledThrough: '2026-07-13',
   providerStates: [],
   coverage: { applicable: true, denominator: 207, connected: 29, nonConnected: 178, stale: false },
   scope: 'region' as const,
 }
 
-/** Fourteen days of §A daily metrics — the SAME window the headline was summed over. */
 const dailyMetrics = Array.from({ length: 14 }, (_, i) => ({
   day: `2026-07-${String(i + 1).padStart(2, '0')}`,
   genuineUsd: 2835.88,
@@ -123,11 +98,6 @@ const mountHero = (over: Partial<AcrossReport> = {}, lane: 'usage' | 'chargeback
 
 const tile = (w: ReturnType<typeof mountHero>, id: string) => w.find(`[data-testid="scope-kpi-${id}"]`)
 
-/*
- * MUTATION: restore the run-rate headline (swap `heroUsd` for
- * `forecast.projectedUsd` and the context for "On track for") — the first two
- * assertions go red. Deleting the `paceLabel` segment reddens the third.
- */
 describe('ScopeHero — the headline is the figure, not the projection', () => {
   it('reads period · figure · what it is of · how far through', () => {
     const w = mountHero()
@@ -142,7 +112,6 @@ describe('ScopeHero — the headline is the figure, not the projection', () => {
     const w = mountHero()
     const line = w.find('[data-testid="scope-hero-line"]').text()
     expect(line).not.toContain('On track for')
-    // The projection is real (forecast.projectedUsd = 87,912.53) and deliberately absent here.
     expect(line).not.toContain('87,912')
   })
 
@@ -172,15 +141,8 @@ describe('ScopeHero — the headline is the figure, not the projection', () => {
   })
 })
 
-/*
- * MUTATION: re-add a `<ScopeKpiTile label="Tokens" …>` / `label="Avg usage / user"`
- * / `data-testid="scope-kpi-mom"` tile to the row — the matching assertion here
- * goes red. fix 2 / fix 2b.
- */
 describe('ScopeHero — four tiles: no Tokens, no avg-per-user, no standalone MoM', () => {
   it('renders exactly the four the prototype names, in order', () => {
-    // The row's own children, in DOM order — a per-tile `find` would pass on a row
-    // that had them shuffled, or that carried a fifth.
     const row = mountHero().find('[data-testid="scope-kpi-row"]')
     const labels = row.element.children
     expect([...labels].map((el) => el.querySelector('span')?.textContent?.trim())).toEqual([
@@ -205,20 +167,12 @@ describe('ScopeHero — four tiles: no Tokens, no avg-per-user, no standalone Mo
   it('the sublines are ONE line each — no second caption under the money tiles', () => {
     const w = mountHero()
     expect(tile(w, 'genuine').text()).toContain('every provider, tagged or not')
-    // The old two-caption stack ("≈ $X will be charged" + "not an invoice") is gone:
-    // a chargeable estimate under the attributed figure was the §B lane leaking
-    // into a §A tile that already sits beside the real chargeable one.
     expect(tile(w, 'genuine').text()).not.toContain('will be charged')
     expect(tile(w, 'genuine').text()).not.toContain('not an invoice')
     expect(tile(w, 'chargeable').text()).toContain(`reaches a ${BU_LABEL_LOWER}`)
   })
 })
 
-/*
- * MUTATION: drop the `delta-label`/`delta-basis` bindings from any one tile — that
- * tile's assertion goes red. Swap `peopleDelta` to a percentage — the "no %" guard
- * goes red. fix 2 / fix 2c.
- */
 describe('ScopeHero — every tile carries its OWN delta', () => {
   it('money tiles carry a PERCENTAGE delta with a direction arrow', () => {
     const w = mountHero()
@@ -270,10 +224,6 @@ describe('ScopeHero — every tile carries its OWN delta', () => {
   })
 })
 
-/*
- * MUTATION: label the tile "Active users / distinct teammates" again, or point the
- * emitting line at a different denominator — the assertions here go red. fix 2a.
- */
 describe('ScopeHero — Active people counts everyone who SPENT', () => {
   it('says what it counted, and splits out who is emitting', () => {
     const t = tile(mountHero(), 'active')
@@ -292,11 +242,6 @@ describe('ScopeHero — Active people counts everyone who SPENT', () => {
   })
 })
 
-/*
- * MUTATION: remove the `note`/`note-separated` bindings from the median tile (the
- * percentiles vanish), or drop the `showMedian` cohort gate (the small-n tile
- * appears) — the matching assertion goes red. fix 6.
- */
 describe('ScopeHero — Concentration folded into Median per person', () => {
   it('carries the median, its denominator, its delta and the three percentiles', () => {
     const t = tile(mountHero(), 'median')
@@ -314,7 +259,6 @@ describe('ScopeHero — Concentration folded into Median per person', () => {
   it('is SUPPRESSED below five people — a median of four names an individual', () => {
     const w = mountHero({ kpis: { ...makeReport().kpis, activeUsers: 4 } })
     expect(tile(w, 'median').exists()).toBe(false)
-    // The other three still render — the row degrades, it does not disappear.
     expect(tile(w, 'genuine').exists()).toBe(true)
     expect(tile(w, 'active').exists()).toBe(true)
   })
@@ -326,26 +270,15 @@ describe('ScopeHero — Concentration folded into Median per person', () => {
   })
 })
 
-/*
- * MUTATION: put any floor back on ScopeKpiTile's spark (the retired
- * `SPARK_MIN_DAYS`, at 7 or at the prototype's old 3) — the day-1 and six-day
- * cases stop drawing a line and these go red. F2/D7, owner 2026-08-05: a
- * month's first days are not an error state.
- */
 describe('ScopeHero — the spark spans the whole month, always (T7)', () => {
   it('draws over a full window, and the frame is the MONTH, not the data', () => {
     const w = mountHero()
     const t = tile(w, 'genuine')
     expect(t.find('[data-testid="month-spark-line"]').exists()).toBe(true)
-    // 14 elapsed days of a 31-day month -> 17 days still to come, as dots.
     expect(t.findAll('[data-testid="month-spark-dot"]')).toHaveLength(17)
     expect(t.text()).not.toContain('not enough days yet')
   })
 
-  /*
-   * DAY 1 — the case the old floors could never draw and the parity gate never
-   * captured, because it only ever shot mid-month. One point and thirty dots.
-   */
   it('draws on DAY 1: one point, and the rest of the month as dots', () => {
     const w = mountHero({
       dailyMetrics: dailyMetrics.slice(0, 1),
@@ -369,36 +302,19 @@ describe('ScopeHero — the spark spans the whole month, always (T7)', () => {
     expect(w.text()).not.toContain('not enough days yet')
   })
 
-  /*
-   * The last drawn point is TODAY and today is still filling, so it is hollow —
-   * the one partial mark lines, sparks and stacked bars share (F1/D5).
-   */
   it('leaves the last point hollow, because today is still filling', () => {
     const end = tile(mountHero(), 'genuine').find('[data-testid="month-spark-endpoint"]')
     expect(end.exists()).toBe(true)
     expect(end.attributes('fill')).toBe('var(--paper)')
   })
 
-  /*
-   * THE FRAME CANNOT ANSWER "IS THE LAST POINT TODAY" (external review r2).
-   *
-   * RED ON REVERT: restore MonthSpark's `props.partial ?? span > n` inference (or
-   * drop `:spark-partial` from these tiles) and the first case below draws the
-   * still-accruing mark on 2026-07-13 — a SETTLED day — because the month still
-   * has days to come. That is the false-partial defect the endpoint fix was
-   * written to remove, relocated into the frame.
-   */
   it('a series stopping at the SETTLED edge draws a solid endpoint, days left in the month or not', () => {
     const w = mountHero({
-      // The normal §A shape most of the UTC day: the axis stops at
-      // `settledThrough` because today carries no rows yet.
       dailyMetrics: dailyMetrics.slice(0, 13),
       chargeDaily: chargeDaily.slice(0, 13),
     })
     const t = tile(w, 'genuine')
-    // 13 of 31 days drawn — the frame plainly has days to come …
     expect(t.findAll('[data-testid="month-spark-dot"]')).toHaveLength(18)
-    // … and the endpoint is still SOLID, because 2026-07-13 is finished.
     const end = t.find('[data-testid="month-spark-endpoint"]')
     expect(end.attributes('data-partial')).toBe('false')
     expect(end.attributes('fill')).not.toBe('var(--paper)')
@@ -416,17 +332,6 @@ describe('ScopeHero — the spark spans the whole month, always (T7)', () => {
   })
 })
 
-/*
- * THE REGION WIDTH GETS THE SAME ROW — the whole point of the component being
- * shared. This mounts a SINGLE-REGION payload (the shape
- * `/api/v1/reports/region?region=<uuid>` returns) rather than the whole-company
- * one every block above uses.
- *
- * MUTATION: give ScopeRegionalView its own hero again — or drop `perPerson` /
- * `momDeltaPct` from the regional branch of the route — and these go red. The
- * defect they pin is real and shipped: the region width carried a standalone MoM
- * tile, a Tokens tile and an avg-per-user tile, with no median at all.
- */
 describe('ScopeHero — the SINGLE-REGION payload gets the identical row', () => {
   const regionalReport = {
     meta: { month: '2026-08', settledThrough: '2026-08-03' },
@@ -480,7 +385,6 @@ describe('ScopeHero — the SINGLE-REGION payload gets the identical row', () =>
     )
     const line = w.find('[data-testid="scope-hero-line"]').text()
     expect(line).not.toContain('On track for')
-    // forecast.projectedUsd = 19,257.50 — real, and deliberately not the headline.
     expect(line).not.toContain('19,257')
   })
 

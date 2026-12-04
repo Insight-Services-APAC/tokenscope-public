@@ -1,32 +1,4 @@
 // @vitest-environment node
-/*
- * worker-execution-health — the signal the freshness panel CANNOT give.
- *
- * Motivation: the diagnostics freshness panel measures DATA recency
- * (max ts_recorded) and reported "flowing" green while the joiner cron
- * was FAILING every run with a 504 (a partially-completing worker still
- * advances ts_recorded). worker_run records each dispatch's OUTCOME so a
- * failing worker becomes visible.
- *
- * Covers:
- *   (a) a successful dispatch records status='success' + duration_ms.
- *   (b) a worker that throws records status='failure' + error AND the
- *       endpoint still RE-THROWS (the worker's own error is not swallowed).
- *   (c) a bookkeeping-insert failure does NOT break the worker (the run
- *       still completes and returns its result).
- *   (d) the diagnostics `workers` block reports a worker with trailing
- *       failures as 'failing' with the right consecutiveFailures, and a
- *       healthy one as 'ok'.
- *   (d6) a FAILED workers read reports `reads.workers.available: false` with a
- *       classified reason instead of an empty list that reads as "no runs yet".
- *   (d3-d5) MEDIUM-1: a killed/wedged worker (a 'running' row that never
- *       transitioned) is surfaced as 'failing' (red), not masked as 'stale'
- *       (amber): a running row over a failure pile counts the trailing
- *       failures; a stale lone running (old started_at) is failing; a fresh
- *       running (just started) is in-progress, not failing.
- *
- * Real testcontainers Postgres per AGENTS.md (never mock Drizzle).
- */
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -75,10 +47,6 @@ async function latestRun(workerName: string) {
   return rows[0]
 }
 
-// A faithful replica of the dispatch wrapper in
-// server/api/v1/internal/run-worker/[name].post.ts — the bookkeeping
-// contract under test (record start, transition on success/failure,
-// re-throw the worker's error, never let bookkeeping break the worker).
 async function dispatchWithBookkeeping(
   db: typeof t.db,
   name: string,
@@ -145,8 +113,6 @@ describe('worker_run bookkeeping (record start + outcome)', () => {
   })
 
   it('(c) a bookkeeping-insert failure does NOT break the worker', async () => {
-    // A DB whose insert always rejects — recordWorkerRunStart must swallow
-    // and return null, and the worker must still run + return its result.
     const brokenDb = {
       insert: () => {
         throw new Error('bookkeeping table is on fire')
@@ -163,7 +129,6 @@ describe('worker_run bookkeeping (record start + outcome)', () => {
     })
     expect(ran).toBe(true)
     expect(result).toEqual({ value: 42 })
-    // No row was written (insert failed) — but the worker still succeeded.
     const run = await latestRun('wrh-broken')
     expect(run).toBeUndefined()
   })
@@ -176,14 +141,12 @@ describe('worker_run bookkeeping (record start + outcome)', () => {
     } as unknown as typeof t.db
     const id = await recordWorkerRunStart(brokenDb, 'wrh-x')
     expect(id).toBeNull()
-    // Outcome with a null runId is a safe no-op.
     await expect(
       recordWorkerRunOutcome(brokenDb, null, { status: 'success', durationMs: 1 }),
     ).resolves.toBeUndefined()
   })
 })
 
-// ── Diagnostics `workers` block ────────────────────────────────────
 function makeEvent(initialSession: Session) {
   const cookies = new Map<string, string>()
   const headers: Record<string, string> = { host: 'localhost:3450' }
@@ -251,8 +214,6 @@ interface DiagResp {
   }[]
   lastSync: unknown[]
   postgres: { reachable: boolean }
-  // Per-read availability — `workers: []` from a failed query and `workers: []`
-  // from an empty table are otherwise identical on the wire.
   reads: {
     lastSync: { available: boolean; error?: string; errorCorrelationId?: string }
     pipeline: { available: boolean; error?: string; errorCorrelationId?: string }
@@ -283,9 +244,7 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   }
 
   it('(d) reports a worker with trailing failures as failing, a healthy one as ok', async () => {
-    // diag-healthy: one success → ok, consecutiveFailures 0.
     await insertRun('diag-healthy', 'success', '2026-06-05T10:00:00Z')
-    // diag-failing: an old success, then THREE newer failures → failing, 3.
     await insertRun('diag-failing', 'success', '2026-06-05T08:00:00Z')
     await insertRun('diag-failing', 'failure', '2026-06-05T09:00:00Z')
     await insertRun('diag-failing', 'failure', '2026-06-05T10:00:00Z')
@@ -309,7 +268,6 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   })
 
   it('(d2) failures after a recent success count only the trailing streak', async () => {
-    // newest-first: failure, failure, SUCCESS, failure → trailing streak = 2.
     await insertRun('diag-streak', 'failure', '2026-06-05T07:00:00Z')
     await insertRun('diag-streak', 'success', '2026-06-05T08:00:00Z')
     await insertRun('diag-streak', 'failure', '2026-06-05T09:00:00Z')
@@ -323,9 +281,20 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
     expect(streak!.consecutiveFailures).toBe(2)
   })
 
+  it('(d2b) a failure and a success with the same start time: the later id (the failure) decides, as in the latest-run pick', async () => {
+    const at = '2026-06-05T11:00:00Z'
+    await t.client`
+      INSERT INTO worker_run (id, worker_name, status, started_at, finished_at, duration_ms) VALUES
+        ('9a1e0000-0000-4000-8000-000000000001', 'diag-tie', 'success', ${at}::timestamptz, ${at}::timestamptz, 10),
+        ('9a1e0000-0000-4000-8000-000000000002', 'diag-tie', 'failure', ${at}::timestamptz, ${at}::timestamptz, 10)`
+    const handler = await loadHandler()
+    const tie = (await handler(makeEvent(orgWideSession()))).workers.find((w) => w.worker === 'diag-tie')
+    expect(tie!.status).toBe('failure')
+    expect(tie!.consecutiveFailures).toBe(1)
+    expect(tie!.rag).toBe('failing')
+  })
+
   it('(d6) skipped (admin-disabled) resets the streak like success, and reads disabled — not failing, not ok', async () => {
-    // Streak-reset rule must match ops-alert.ts (ar-M12): 'skipped' ends the
-    // streak, so failures older than the newest skipped row do not count.
     await insertRun('diag-disabled', 'failure', '2026-06-05T07:00:00Z')
     await insertRun('diag-disabled', 'failure', '2026-06-05T08:00:00Z')
     await insertRun('diag-disabled', 'failure', '2026-06-05T09:00:00Z')
@@ -342,11 +311,6 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   })
 
   it('(d3) MEDIUM-1: a running row over ≥1 failure is failing with the trailing failure count', async () => {
-    // A worker killed mid-run: its run is stuck 'running' on top of a failure
-    // pile. The streak terminator is SUCCESS-only, so the trailing failures
-    // beneath the (non-success) running row are still counted. Old timestamps
-    // ⇒ the running row is also stale ⇒ failing either way; consecutiveFailures
-    // must reflect the 2 failures beneath it.
     await insertRun('diag-killed', 'failure', '2026-06-05T08:00:00Z')
     await insertRun('diag-killed', 'failure', '2026-06-05T09:00:00Z')
     await insertRun('diag-killed', 'running', '2026-06-05T10:00:00Z')
@@ -361,9 +325,6 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   })
 
   it('(d4) MEDIUM-1: a STALE running (old started_at, no failures beneath) is failing — wedged/killed', async () => {
-    // A lone running row that never transitioned, started well over the
-    // staleness threshold ago. No failures beneath ⇒ the staleness rule (not
-    // the streak) is what flags it red.
     await insertRun('diag-wedged', 'running', '2020-01-01T00:00:00Z')
 
     const handler = await loadHandler()
@@ -376,9 +337,7 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   })
 
   it('(d5) MEDIUM-1: a FRESH running (just started, no failures beneath) is NOT failing — in-progress', async () => {
-    // A run that started just now is genuinely in-flight, not wedged. Use a
-    // real recent timestamp so it sits inside the staleness threshold.
-    const justNow = new Date(Date.now() - 30_000).toISOString() // 30s ago
+    const justNow = new Date(Date.now() - 30_000).toISOString()
     await insertRun('diag-inflight', 'running', justNow, null)
 
     const handler = await loadHandler()
@@ -394,23 +353,13 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
   it('a healthy request declares every read available', async () => {
     const handler = await loadHandler()
     const result = await handler(makeEvent(orgWideSession()))
-    expect(Object.keys(result.reads).sort()).toEqual(['lastSync', 'pipeline', 'workers'])
+    expect(Object.keys(result.reads).sort()).toEqual(['directoryRead', 'lastSync', 'pipeline', 'workers'])
     expect(result.reads.workers).toEqual({ available: true })
     expect(result.reads.lastSync).toEqual({ available: true })
     expect(result.reads.pipeline).toEqual({ available: true })
   })
 
-  // LAST in this describe: it renames worker_run for the length of one request.
   it('A FAILED WORKERS READ REPORTS UNAVAILABLE, NOT "no worker runs yet"', async () => {
-    /*
-     * The workers block catches and keeps its EMPTY initialiser, which the card
-     * renders as "No worker runs recorded yet. Runs appear once the scheduler
-     * dispatches a worker." — a success-shaped nothing that reads as a quiet
-     * fleet while the query is what actually failed. Hide worker_run for one
-     * request: the array is still empty (consumers unbroken) but
-     * `reads.workers` says the emptiness is a failure, and the siblings that
-     * did answer stay available.
-     */
     await t.client.unsafe('ALTER TABLE worker_run RENAME TO worker_run_hidden_by_test')
     try {
       const handler = await loadHandler()
@@ -421,9 +370,7 @@ describe('GET /api/v1/admin/diagnostics — workers block', () => {
       expect(result.reads.workers.errorCorrelationId).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
       )
-      // The redacted reason carries no fragment of the driver's message.
       expect(JSON.stringify(result.reads.workers)).not.toContain('worker_run')
-      // Its own transaction: the neighbours answered and say so.
       expect(result.reads.lastSync).toEqual({ available: true })
       expect(result.reads.pipeline).toEqual({ available: true })
       expect(result.postgres.reachable).toBe(true)

@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/diagnostics/rls-posture — the operator's door onto the RLS
- * capability measurement.
- *
- * A module test is not a route test (CLAUDE.md rule 10): the probe's own suite
- * (tests/integration/db/rls-posture-probe.test.ts) proves what it MEASURES, and
- * cannot see the boundary. This file covers the boundary — the RBAC gate, the
- * fact that the route wires the bootstrap constant through rather than dropping
- * it, and that nothing credential-shaped rides out in the payload.
- *
- * RBAC matters more than usual here: the response names database roles, the
- * table owner, and exactly which security controls are NOT in force. That is a
- * map of where the boundary is thin, which is why the gate is platform-admin
- * only — the same bar as network.get.ts and otel-logs.get.ts.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -23,18 +8,6 @@ import { RLS_APP_ROLE, RLS_BOOTSTRAP_TABLE_NAMES } from '../../../server/db/rls-
 import type { RlsPostureReport } from '../../../scripts/preflight-rls'
 import handler from '../../../server/api/v1/admin/diagnostics/rls-posture.get'
 
-/*
- * NEEDS A PRISTINE CLUSTER — skipped under TEST_PG_URL, run on CI.
- *
- * The payload cases assert `appRole.exists === false` and an "app-role
- * 'tokenscope_app' absent" summary line: the posture of a cluster where nothing
- * has provisioned the app role yet. Roles are CLUSTER-global, so on a shared
- * TEST_PG_URL server (the devcontainer's local Postgres) one earlier run of
- * provision-app-role.test.ts — or of the app itself — leaves `tokenscope_app`
- * in place for every run after it, and the route truthfully reports it
- * present. The per-file throwaway database cannot isolate a role. CI's
- * testcontainers job keeps full coverage of this file.
- */
 const ON_SHARED_CLUSTER = Boolean(process.env.TEST_PG_URL)
 
 let t: TestDb
@@ -44,7 +17,6 @@ let devId: string
 let adminId: string
 let platformId: string
 
-/** Minimal h3-shaped event with an injected session (no OIDC, no cookies). */
 function ev(session: Session) {
   const path = '/api/v1/admin/diagnostics/rls-posture'
   const e = {
@@ -164,23 +136,19 @@ describe.skipIf(ON_SHARED_CLUSTER)('GET /admin/diagnostics/rls-posture — paylo
   it('answers all four questions the runbook currently guesses at', async () => {
     const res = (await handler(ev(platform()))) as RlsPostureReport
 
-    // 1. can this connection provision the role?
     expect(typeof res.capability.canProvisionRole).toBe('boolean')
     expect(res.capability.provisionBasis).toBeTruthy()
     expect(res.capability.azurePgAdmin.rolePresent).toBe(false)
     expect(res.capability.azurePgAdmin.isMember).toBeNull()
 
-    // 2. does the app role exist yet?
     expect(res.appRole.roleName).toBe(RLS_APP_ROLE)
     expect(res.appRole.exists).toBe(false)
 
-    // 3. the live posture, per table
     expect(res.summary.rlsEnabled).toBeGreaterThan(0)
     expect(res.summary.policies).toBeGreaterThan(0)
     expect(res.tables.length).toBe(res.summary.tablesReported)
     expect(res.tables.every((tbl) => typeof tbl.rlsForced === 'boolean')).toBe(true)
 
-    // 4. which connection is in use
     expect(res.connection.lane).toBe('owner')
     expect(res.summary.policiesApply).toBe(0)
   })
@@ -207,7 +175,6 @@ describe.skipIf(ON_SHARED_CLUSTER)('GET /admin/diagnostics/rls-posture — paylo
     expect(body).not.toContain('postgres://')
     expect(body).not.toContain('postgresql://')
     expect(body).not.toContain('password')
-    // the test container's own credentials, in whatever form
     expect(body).not.toContain(t.url)
     expect(body.toLowerCase()).not.toContain('secret')
   })
@@ -215,7 +182,6 @@ describe.skipIf(ON_SHARED_CLUSTER)('GET /admin/diagnostics/rls-posture — paylo
   it('is READ-ONLY: two calls in a row report identical posture', async () => {
     const a = (await handler(ev(platform()))) as RlsPostureReport
     const b = (await handler(ev(platform()))) as RlsPostureReport
-    // measuredAt is the only field allowed to move.
     expect({ ...b, measuredAt: a.measuredAt }).toEqual(a)
   })
 })

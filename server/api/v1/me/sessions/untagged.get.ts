@@ -1,29 +1,21 @@
-/*
- * GET /api/v1/me/sessions/untagged — the caller's UNALLOCATED conversations
- * (no project budget). Source of truth is attribution_record: since the joiner
- * itemises all spend (mig 0021), unallocated spend is rows with project_id IS
- * NULL — no live-reader round-trip, one consistent ledger.
- *
- * Each row carries its activity (NULL = genuinely untagged → "needs tagging";
- * set = tagged-only → "spill"); the dashboard splits on it. Keyed per Claude
- * CONVERSATION (claude_session_id; subagents share the parent's), falling back to
- * the instance id for legacy rows. A conversation leaves this list once it has a
- * project (its rows get a project_id) — see docs/design/quota-model.md.
- *
- * DISMISSED items (mig 0094) are split out into `dismissed` rather than dropped:
- * the developer decided to leave them unallocated, so they owe no further work,
- * but the decision is reversible and must stay visible to be reversed. Their
- * spend is untouched and still counts in the unallocated total — see
- * docs/design/needs-tagging-worklist.md.
- */
 import { defineEventHandler } from 'h3'
 import { sql, type SQL } from 'drizzle-orm'
 import { requireAuth } from '../../../../auth/rbac'
+import { batchedReads } from '../../../../db/batched-reads'
 import { withRequestRls } from '../../../../db/request-rls'
+import { timePhase } from '../../../../observability/request-timing'
 import { breakdownFields, fetchBreakdownCells, groupCells } from '../../../../usage/breakdowns'
 import { conversationKeyExpr } from '../../../../db/conversation-key'
+import { resolveSessionHistoryGate, untaggedHistoryRowsSql } from '../../../../usage/session-rows'
+import { requestClock } from '../../../../utils/request-clock'
+import { frozenRemainderSql, unplacedMoneyShareSql } from '../../../../usage/ladder'
 import { WORKLIST_LIST_LIMIT } from '#shared/schemas/worklist'
 import { ownDeviceNames } from '../../../../utils/device-names'
+import { previewSwitches } from '../../../../db/preview-features'
+import { M365_TOOL, m365RowVisibleSql, hasAmountSql } from '../../../../m365/people'
+import { m365SessionCostSql, m365SessionUsableSql } from '../../../../m365/sessions'
+import { m365UnpricedMonthSql } from '../../../../usage/m365-lane'
+import { m365IncompleteNote } from '../../../../../shared/usage/microsoft-surface'
 
 interface Row extends Record<string, unknown> {
   session_id: string
@@ -42,70 +34,118 @@ interface UnaccountedRow extends Record<string, unknown> {
   tool: string
   cost_usd: string
   tokens: string
+  unpriced_month: string | null
 }
 
-/** Per-kind read cap, shared with the client so it can say when it is at the cap. */
+interface M365SessionRow extends Record<string, unknown> {
+  id: string
+  day: string
+  credits: string
+  cost_usd: string
+  unpriced_month: string | null
+  first_at: string | null
+  last_at: string | null
+}
+
 const LIST_LIMIT = WORKLIST_LIST_LIMIT
 
-/**
- * The caller's unallocated conversations, either the ACTIVE queue or the
- * DISMISSED set — one query shape so the two can never drift apart on the
- * quarantine filter or the conversation key. The dismissal probe runs on the
- * grouped result (one index probe per conversation, not per ledger row) and
- * matches on the same COALESCE key the list is grouped by, so a dismissal
- * recorded against a legacy instance-keyed conversation is honoured too.
- */
-function conversationsQuery(teammateId: string, opts: { dismissed: boolean }): SQL {
+const ANSWERED_NOT_WAITING_SR = sql`AND sr.project_basis IS DISTINCT FROM 'person-none'`
+const ANSWERED_NOT_WAITING_UU = sql`AND uu.project_basis IS DISTINCT FROM 'person-none'`
+
+function conversationsQuery(teammateId: string, rowsSql: SQL, opts: { dismissed: boolean }): SQL {
   return sql`
     SELECT g.session_id, g.instance_id, g.activity, g.tool, g.first_event, g.last_event,
            g.tokens, g.cost_usd
       FROM (
         SELECT
-          ${conversationKeyExpr('ar')} AS session_id,
-          MAX(ar.instance_id::text) AS instance_id,
-          MAX(ar.activity) AS activity,
-          MAX(ar.tool) AS tool,
-          MIN(ar.ts_event)::text AS first_event,
-          MAX(ar.ts_event)::text AS last_event,
-          MAX(ar.ts_event) AS last_event_ts,
-          SUM(ar.tokens)::text AS tokens,
-          SUM(ar.cost_usd)::text AS cost_usd
-        FROM attribution_record ar
-        WHERE ar.teammate_id = ${teammateId}::uuid
-          AND ar.project_id IS NULL
+          sr.conv AS session_id,
+          MAX(sr.instance_id) AS instance_id,
+          MAX(sr.activity) AS activity,
+          MAX(sr.tool) AS tool,
+          MIN(sr.first_event)::text AS first_event,
+          MAX(sr.last_event)::text AS last_event,
+          MAX(sr.last_event) AS last_event_ts,
+          SUM(floor(sr.tokens * un.share))::bigint::text AS tokens,
+          SUM(sr.cost_usd * un.share)::text AS cost_usd
+        FROM (${rowsSql}) sr
+        CROSS JOIN LATERAL (
+          SELECT ${unplacedMoneyShareSql(sql`sr.teammate_id`, sql`sr.tool`, sql`sr.day`, sql`sr.project_basis`)} AS share
+        ) un
+        WHERE un.share > 0
+          AND NOT ${frozenRemainderSql(sql`sr.teammate_id`, sql`sr.tool`, sql`sr.day`, sql`un.share`)}
+          ${opts.dismissed ? sql`` : ANSWERED_NOT_WAITING_SR}
           AND NOT EXISTS (
             SELECT 1 FROM session_quarantine sq
-            WHERE sq.teammate_id = ar.teammate_id AND sq.conversation_id = ${conversationKeyExpr('ar')}
+            WHERE sq.teammate_id = ${teammateId}::uuid AND sq.conversation_id = sr.conv
               AND sq.resolved_at IS NULL AND sq.reason = 'api-uncorroborated')
-        GROUP BY ${conversationKeyExpr('ar')}
+        GROUP BY sr.conv
       ) g
      WHERE ${opts.dismissed ? sql`EXISTS` : sql`NOT EXISTS`} (
        SELECT 1 FROM session_assignment sa
         WHERE sa.teammate_id = ${teammateId}::uuid
           AND sa.claude_session_id = g.session_id
           AND sa.dismissed_at IS NOT NULL)
-     -- session_id is the UNIQUE tiebreaker. Ordering by a non-unique column
-     -- under a LIMIT orders tied last_event_ts values arbitrarily, so WHICH
-     -- sessions appear at all varies per request and one can stay permanently
-     -- invisible on a queue people act on.
      ORDER BY g.last_event_ts DESC, g.session_id DESC
      LIMIT ${LIST_LIMIT}
   `
 }
 
-/** §A per-day reconciled records, ACTIVE queue or DISMISSED set. */
 function unaccountedQuery(teammateId: string, opts: { dismissed: boolean }): SQL {
   return sql`
-    SELECT id::text AS id, day::text AS day, tool, cost_usd::text AS cost_usd, tokens::text AS tokens
-    FROM unaccounted_usage
-    WHERE teammate_id = ${teammateId}::uuid AND project_id IS NULL AND cost_usd > 0
-      AND dismissed_at IS ${opts.dismissed ? sql`NOT NULL` : sql`NULL`}
-    -- id is the UNIQUE tiebreaker: day is not unique, and under a LIMIT that
-    -- makes the visible set non-deterministic (see the note above).
-    ORDER BY day DESC, id DESC
+    SELECT uu.id::text AS id, uu.day::text AS day, uu.tool,
+           (uu.cost_usd * un.share)::text AS cost_usd,
+           floor(uu.tokens * un.share)::bigint::text AS tokens,
+           ${m365UnpricedMonthSql(sql`uu.day`, sql`uu.credits`)} AS unpriced_month
+    FROM unaccounted_usage uu
+    CROSS JOIN LATERAL (
+      SELECT ${unplacedMoneyShareSql(sql`uu.teammate_id`, sql`uu.tool`, sql`uu.day`, sql`uu.project_basis`)} AS share
+    ) un
+    WHERE uu.teammate_id = ${teammateId}::uuid AND uu.project_id IS NULL AND ${hasAmountSql(sql`uu`)}
+      AND ${m365RowVisibleSql(sql`uu.tool`)}
+      AND uu.dismissed_at IS ${opts.dismissed ? sql`NOT NULL` : sql`NULL`}
+      ${opts.dismissed ? sql`` : ANSWERED_NOT_WAITING_UU}
+      AND un.share > 0
+      AND NOT ${frozenRemainderSql(sql`uu.teammate_id`, sql`uu.tool`, sql`uu.day`, sql`un.share`)}
+    ORDER BY uu.day DESC, uu.id DESC
     LIMIT ${LIST_LIMIT}
   `
 }
+
+function m365SessionsQuery(teammateId: string, opts: { dismissed: boolean }): SQL {
+  const s = sql`s`
+  return sql`
+    SELECT s.id::text AS id, s.day::text AS day,
+           (s.credits * un.share)::text AS credits,
+           (${m365SessionCostSql(s)} * un.share)::text AS cost_usd,
+           ${m365UnpricedMonthSql(sql`s.day`, sql`s.credits`)} AS unpriced_month,
+           to_char(s.first_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS first_at,
+           to_char(s.last_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_at
+    FROM m365_session s
+    CROSS JOIN LATERAL (
+      SELECT ${unplacedMoneyShareSql(sql`s.teammate_id`, sql`${M365_TOOL}::text`, sql`s.day`, sql`s.project_basis`)} AS share
+    ) un
+    WHERE s.teammate_id = ${teammateId}::uuid AND s.project_id IS NULL
+      AND ${m365SessionUsableSql(s)}
+      AND s.dismissed_at IS ${opts.dismissed ? sql`NOT NULL` : sql`NULL`}
+      ${opts.dismissed ? sql`` : sql`AND s.project_basis IS DISTINCT FROM 'person-none'`}
+      AND un.share > 0
+      AND NOT ${frozenRemainderSql(sql`s.teammate_id`, sql`${M365_TOOL}::text`, sql`s.day`, sql`un.share`)}
+    ORDER BY s.day DESC, s.id DESC
+    LIMIT ${LIST_LIMIT}
+  `
+}
+
+const toM365Session = (r: M365SessionRow) => ({
+  id: r.id,
+  day: r.day,
+  tool: M365_TOOL,
+  credits: Number(r.credits).toFixed(4),
+  cost_usd: Number(r.cost_usd).toFixed(4),
+  ...incompleteOf(r),
+  first_at: r.first_at,
+  last_at: r.last_at,
+  assign_url: `/api/v1/me/m365/sessions/${r.id}/assign`,
+})
 
 const toSession = (r: Row, names: Map<string, string>, spans: Map<string, { first: string; last: string }>) => ({
   session_id: r.session_id,
@@ -127,61 +167,86 @@ const toUnaccounted = (u: UnaccountedRow) => ({
   tool: u.tool,
   cost_usd: Number(u.cost_usd).toFixed(4),
   tokens: Number(u.tokens),
+  ...incompleteOf(u),
 })
+
+function incompleteOf(r: { unpriced_month: string | null }): { dollars_incomplete?: string } {
+  const note = m365IncompleteNote(r.unpriced_month ? [r.unpriced_month] : [])
+  return note ? { dollars_incomplete: note } : {}
+}
 
 export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
 
-  const { rows, cellsByConv, unaccounted, dismissedRows, dismissedUnaccounted, names, spans } = await withRequestRls(
+  const { rows, cellsByConv, unaccounted, dismissedRows, dismissedUnaccounted, names, spans, m365 } = await withRequestRls(
     event,
-    async (tx) => {
-      // Concurrent issuance on ONE tx connection: postgres-js pipelines and
-      // answers in order — no per-query await gaps for the four independent
-      // lists (docs/design/request-floor-performance.md F5). The breakdown fetch
-      // below stays after: it consumes the active conversations' ids.
-      const [convRows, unaccountedRows, dismissedConvRows, dismissedUnaccountedRows] =
-        await Promise.all([
-          tx.execute<Row>(conversationsQuery(session.teammateId, { dismissed: false })),
-          tx.execute<UnaccountedRow>(unaccountedQuery(session.teammateId, { dismissed: false })),
-          tx.execute<Row>(conversationsQuery(session.teammateId, { dismissed: true })),
-          tx.execute<UnaccountedRow>(unaccountedQuery(session.teammateId, { dismissed: true })),
+    async (rtx) => {
+      const tx = batchedReads(rtx)
+      const switchesP = previewSwitches(tx)
+      const nowIso = new Date(requestClock(event).now).toISOString()
+      const historyRowsP = (async () => {
+        const h = await resolveSessionHistoryGate(tx, nowIso, session.teammateId, 'untagged')
+        return untaggedHistoryRowsSql({
+          teammateId: session.teammateId,
+          window: h?.window ?? { startIso: nowIso, endIso: nowIso },
+          gate: h?.gate ?? null,
+          olderTrusted: h?.olderTrusted ?? false,
+        })
+      })()
+      historyRowsP.catch(() => {})
+      const none = Promise.resolve([] as never[])
+      const m365P = (async () => {
+        const m365On = (await switchesP)['m365-copilot']
+        const [active, dismissed] = await Promise.all([
+          m365On ? tx.execute<M365SessionRow>(m365SessionsQuery(session.teammateId, { dismissed: false })) : none,
+          m365On ? tx.execute<M365SessionRow>(m365SessionsQuery(session.teammateId, { dismissed: true })) : none,
         ])
-      // NOTE: the breakdown spans the conversation's FULL ledger (attributed +
-      // unallocated rows), while tokens/cost above are the unallocated slice
-      // only — the worklist sums what needs tagging; the chip describes the
-      // conversation. Read-model per design §0.5.2. Dismissed rows render muted
-      // (no model chip), so they don't pay for a breakdown fetch.
-      const cells = await fetchBreakdownCells(
-        tx,
-        session.teammateId,
-        [...convRows].map((r) => r.session_id),
-      )
-      // The caller's own device names (#576), one read for both session lists.
-      const names = await ownDeviceNames(tx, session.teammateId, [
-        ...[...convRows].map((r) => r.instance_id),
-        ...[...dismissedConvRows].map((r) => r.instance_id),
+        return { m365On, active, dismissed }
+      })()
+      m365P.catch(() => {})
+      const [[convRows, unaccountedRows, dismissedConvRows, dismissedUnaccountedRows]] = await Promise.all([
+        timePhase('ut-lists', () => Promise.all([
+          (async () => tx.execute<Row>(conversationsQuery(session.teammateId, await historyRowsP, { dismissed: false })))(),
+          tx.execute<UnaccountedRow>(unaccountedQuery(session.teammateId, { dismissed: false })),
+          (async () => tx.execute<Row>(conversationsQuery(session.teammateId, await historyRowsP, { dismissed: true })))(),
+          tx.execute<UnaccountedRow>(unaccountedQuery(session.teammateId, { dismissed: true })),
+        ])),
+        switchesP,
       ])
-      /*
-       * #577: when each listed conversation ran, across its WHOLE ledger (tagged
-       * rows too). One grouped read over the listed keys only, matched on the
-       * same COALESCE key the lists group by.
-       */
       const keys = [...new Set([...[...convRows], ...[...dismissedConvRows]].map((r) => r.session_id))]
       const inList = sql.join(keys.map((k) => sql`${k}`), sql`, `)
-      const spanRows = keys.length
-        ? await tx.execute<{ k: string; first: string; last: string } & Record<string, unknown>>(sql`
-            SELECT ${conversationKeyExpr('ar')} AS k,
-                   MIN(ar.ts_event)::text AS first, MAX(ar.ts_event)::text AS last
-              FROM attribution_record ar
-             WHERE ar.teammate_id = ${session.teammateId}::uuid
-               -- The two arms of the COALESCE key, so the claude_session_id arm
-               -- is index-servable (as fetchBreakdownCells does); the legacy
-               -- instance arm matches pre-0016 rows only.
-               AND (ar.claude_session_id IN (${inList})
-                    OR (ar.claude_session_id IS NULL AND ar.instance_id::text IN (${inList})))
-             GROUP BY ${conversationKeyExpr('ar')}
-          `)
-        : []
+      const [{ m365On, active: m365Rows, dismissed: m365Dismissed }, cells, names, spanRows] = await Promise.all([
+        m365P,
+        timePhase('ut-cells', () =>
+          fetchBreakdownCells(
+            tx,
+            session.teammateId,
+            [...convRows].map((r) => r.session_id),
+          ),
+        ),
+        timePhase('ut-names', () =>
+          ownDeviceNames(tx, session.teammateId, [
+            ...[...convRows].map((r) => r.instance_id),
+            ...[...dismissedConvRows].map((r) => r.instance_id),
+          ]),
+        ),
+        timePhase('ut-spans', async () =>
+          keys.length
+            ? [
+                ...(await tx.execute<{ k: string; first: string; last: string } & Record<string, unknown>>(sql`
+                  SELECT ${conversationKeyExpr('ar')} AS k,
+                         MIN(ar.ts_event)::text AS first, MAX(ar.ts_event)::text AS last
+                    FROM attribution_record ar
+                   WHERE ar.teammate_id = ${session.teammateId}::uuid
+                     -- why(perf): two index-servable arms of the conversation key; the instance arm matches legacy rows only.
+                     AND (ar.claude_session_id IN (${inList})
+                          OR (ar.claude_session_id IS NULL AND ar.instance_id::text IN (${inList})))
+                   GROUP BY ${conversationKeyExpr('ar')}
+                `)),
+              ]
+            : [],
+        ),
+      ])
       const spans = new Map([...spanRows].map((r) => [r.k, { first: r.first, last: r.last }]))
       return {
         names,
@@ -191,6 +256,7 @@ export default defineEventHandler(async (event) => {
         unaccounted: unaccountedRows,
         dismissedRows: dismissedConvRows,
         dismissedUnaccounted: dismissedUnaccountedRows,
+        m365: m365On ? { active: [...m365Rows], dismissed: [...m365Dismissed] } : null,
       }
     },
   )
@@ -198,16 +264,14 @@ export default defineEventHandler(async (event) => {
   return {
     sessions: [...rows].map((r) => ({
       ...toSession(r, names, spans),
-      // models was hardcoded [] pre-0045; now real (cost-share desc, §3.3).
       ...breakdownFields(cellsByConv.get(r.session_id) ?? []),
     })),
-    // §A — per-day reconciled records (provider API truth OTel missed), taggable via
-    // /me/unaccounted/{id}/assign. One per (day, tool); NOT sessions (no session id).
     unaccounted: [...unaccounted].map(toUnaccounted),
-    // Decided-and-left-unallocated. Out of the queue, still restorable, spend unchanged.
+    ...(m365 ? { m365_sessions: m365.active.map(toM365Session) } : {}),
     dismissed: {
       sessions: [...dismissedRows].map((r) => toSession(r, names, spans)),
       unaccounted: [...dismissedUnaccounted].map(toUnaccounted),
+      ...(m365 ? { m365_sessions: m365.dismissed.map(toM365Session) } : {}),
     },
   }
 })

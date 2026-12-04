@@ -1,26 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * T10 (developer pages build D13, fix 12): the developer pages replace their
- * plain-text "Loading…" with ReportSkeleton — the SAME pending signal the
- * reporting scopes use, and the one parity-shots' settle() keys on:
- * skeleton gone + rendered money ⇒ the body is real.
- *
- * Each page is pinned both ways:
- *   - PENDING  → `report-skeleton` present, no "Loading…" prose;
- *   - DATA     → `report-skeleton` absent AND the settle() predicate holds
- *                (/\$\d/ somewhere in the body).
- *
- * The fourth developer page (`/reporting/teammate/[id]`) does not exist until
- * W4 (D31); it mounts ReportSkeleton on creation.
- *
- * Mounting idiom: my-projects-list.test.ts / project-lane-disclosure.test.ts /
- * consumption-one-scalar.test.ts (stub Nuxt auto-import globals, pass-through
- * UI-kit stubs, wrap in <Suspense>).
- *
- * MUTATIONS these pin: revert any page's skeleton swap back to the Loading…
- * div → that page's pending test goes red; render the skeleton outside the
- * pending branch → the data test goes red (settle() would never fire).
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref, computed, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
@@ -30,7 +8,6 @@ import ProjectsPage from '../../../app/pages/projects/index.vue'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
 
 const SKELETON = '[data-testid="report-skeleton"]'
-/** parity-shots settle(): no skeleton AND some rendered money on the page. */
 const MONEY_RE = /\$\d/
 
 const passThrough = (tag: string) => ({
@@ -38,6 +15,7 @@ const passThrough = (tag: string) => ({
 })
 
 const STUBS = {
+  ProjectAssignmentsCard: true,
   UiPageHead: passThrough('page-head'),
   UiCard: passThrough('card'),
   UiEyebrow: passThrough('eyebrow'),
@@ -47,12 +25,8 @@ const STUBS = {
   UiPbar: true,
   NuxtLink: passThrough('link'),
   UsageWindowToggle: true,
-  // W3 (projects pages): window presets + chart primitives, stub-level only —
-  // the shared panels mount real.
   DateRangeControl: { template: '<div data-testid="date-range-control" />' },
   ChartRankedBar: true,
-  // Renders its label (e.g. "$60.00 of $200.00 MTD") — the money the settle()
-  // predicate looks for on the card list rides this component's label prop.
   ChartsUtilBar: { props: ['used', 'total', 'label'], template: '<div>{{ label }}</div>' },
   ChartsStackedBars: true,
   ChartsTrendArea: true,
@@ -81,8 +55,6 @@ function stubGlobals(fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) 
     month: ref<string | null>(null),
     from: ref<string | null>(null),
     to: ref<string | null>(null),
-    // The drill FRAME key (W4 D16/D30) — the project page reads it to echo the
-    // entry scope on its reports-depth arm.
     src: ref<string | null>(null),
     patch: vi.fn(),
   }))
@@ -96,12 +68,10 @@ function stubGlobals(fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) 
   vi.stubGlobal('useRefreshOnVisible', () => {})
   stubServerClock()
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
-  // ActivityCard's own lazy read of your projects (#578).
-  vi.stubGlobal('useLazyFetch', () => ({ data: ref({ projects: [] }), pending: ref(false), error: ref(null), refresh: vi.fn() }))
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref({ projects: [] }), pending: ref(false), error: ref(null), status: ref('success'), refresh: vi.fn() }))
   vi.stubGlobal('useFetch', (_url: string, _opts?: { query?: { value?: Record<string, unknown> } }) => {
-    // Touch the reactive query the /usage page passes, like the real useFetch.
     void computed(() => _opts?.query?.value ?? {}).value
-    return { data: fetchState.data, pending: fetchState.pending, error: ref(null), refresh: vi.fn() }
+    return { data: fetchState.data, pending: fetchState.pending, error: ref(null), status: computed(() => (fetchState.pending.value ? 'pending' : 'success')), refresh: vi.fn() }
   })
 }
 
@@ -123,8 +93,6 @@ function expectSettled(w: VueWrapper) {
 
 afterEach(() => vi.unstubAllGlobals())
 
-// ── /projects (list) ─────────────────────────────────────────────────────────
-
 const projectCard = {
   id: 'p1',
   code: 'ACME-1',
@@ -139,7 +107,6 @@ const projectCard = {
   utilisation: 0.3,
   projected_exhaustion_date: null,
   velocity: { current_week_usd: '20.00', trailing_mean_usd: '15.00', delta_pct: 0.33, is_flagged: false },
-  // W3 D25/D26 legs.
   mine_mtd_usd: '20.00',
   spark: [],
 }
@@ -159,8 +126,6 @@ describe('/projects — ReportSkeleton replaces Loading… (D13)', () => {
     expectSettled(w)
   })
 })
-
-// ── /projects/[code] (member depth) ──────────────────────────────────────────
 
 const projectPayload = {
   project: { id: 'p1', code: 'ACME-1', display_name: 'Acme Platform', type: 'billable', wbs_code: null, end_date: null, ended: false },
@@ -192,11 +157,12 @@ const projectPayload = {
   lane_coverage: {
     otel_usd: '120.00',
     reconciled_usd: '45.00',
-    provisional_withheld_usd: '0.00',
+    assigned_usd: '0.00',
+    assigned_people: 0,
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], member_count: 2, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2, concentration_top2_share: null },
   untagged_pressure: { conversations: 0, cost_usd: '0.00', tokens: 0 },
   page_freshness: { aggregate_minutes_ago: 14 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
@@ -215,8 +181,6 @@ describe('/projects/[code] — ReportSkeleton replaces Loading… (D13)', () => 
     expectSettled(w)
   })
 })
-
-// ── /usage (self depth) ──────────────────────────────────────────────────────
 
 const runRate = (mtd: string) => ({
   projected_month_end_usd: (Number(mtd) * 2).toFixed(2),

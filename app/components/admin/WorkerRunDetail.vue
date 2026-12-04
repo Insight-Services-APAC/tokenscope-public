@@ -1,25 +1,12 @@
 <script setup lang="ts">
-/*
- * AdminWorkerRunDetail — one worker run's recorded evidence.
- *
- * Why: docs/design/alert-diagnosability.md D5.
- *
- * The contract this component keeps:
- *   - `result.conditions` is the ops-alert shape and gets a real table
- *     (condition · severity · reason · count). `reason` and `correlationId` are
- *     ADDED by D1, so a run recorded before it carries neither: both are
- *     optional and render as an em-dash rather than as an assertion.
- *   - Every OTHER worker's `result` is an arbitrary object. It is rendered, not
- *     interpreted: scalars as a key/value grid, anything nested as formatted
- *     JSON. Guessing at a shape here prints `[object Object]` at an operator
- *     mid-incident.
- *   - A severity outside the known vocabulary still renders (neutral badge).
- *     This component displays a record; it does not validate one.
- */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { buildRunRecord, zeroLine } from '#shared/workers/run-record'
 import { fmtDurationMs, fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { blankIfEmpty } from '#shared/admin/names'
 
-/** The GET /api/v1/admin/worker-runs/{id} response. */
+const { timeZone: viewerZone } = useViewerZone()
+
 export interface WorkerRunDetailData {
   id: string
   worker: string
@@ -33,12 +20,6 @@ export interface WorkerRunDetailData {
   warnings: string[]
 }
 
-/**
- * One entry of ops-alert's `result.conditions`. `reason` (a closed union, never
- * free text) and `correlationId` arrive with alert-diagnosability D1; `count` is
- * set only by the conditions that carry one. All three are optional here so a
- * run recorded before D1 renders without them.
- */
 export interface RunConditionEntry {
   severity: string
   count?: number
@@ -48,12 +29,9 @@ export interface RunConditionEntry {
 
 const props = defineProps<{ run: WorkerRunDetailData }>()
 
-const EM_DASH = '—'
+const NONE_WORD = 'None'
 
 function isConditionEntry(v: unknown): v is RunConditionEntry {
-  // EVERY field is checked, not just severity: an unchecked one renders as
-  // `[object Object]` or a coerced number instead of taking the JSON fallback,
-  // which is a misleading answer where the fallback would be an honest one.
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false
   const e = v as Record<string, unknown>
   if (typeof e.severity !== 'string') return false
@@ -62,12 +40,7 @@ function isConditionEntry(v: unknown): v is RunConditionEntry {
   if (e.count !== undefined && typeof e.count !== 'number') return false
   return true
 }
-function isScalar(v: unknown): boolean {
-  return v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
-}
-function display(v: unknown): string {
-  return v === null ? EM_DASH : String(v)
-}
+
 function toJson(v: unknown): string {
   try {
     return JSON.stringify(v, null, 2) ?? String(v)
@@ -76,17 +49,11 @@ function toJson(v: unknown): string {
   }
 }
 
-/** The result only when it is a plain object; anything else falls to raw JSON. */
 const resultObject = computed<Record<string, unknown> | null>(() => {
   const r = props.run.result
   return r !== null && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, unknown>) : null
 })
 
-/*
- * null = there is no conditions map to show (absent, or present but not the
- * shape we claim to understand — then it stays in `otherEntries` and renders as
- * JSON). An EMPTY array is a different fact: ops-alert ran and raised nothing.
- */
 const conditionRows = computed<{ key: string, entry: RunConditionEntry }[] | null>(() => {
   const c = resultObject.value?.conditions
   if (c === null || c === undefined || typeof c !== 'object' || Array.isArray(c)) return null
@@ -95,14 +62,15 @@ const conditionRows = computed<{ key: string, entry: RunConditionEntry }[] | nul
   return entries.map(([key, v]) => ({ key, entry: v as RunConditionEntry }))
 })
 
-/** Everything except the conditions map rendered above. */
-const otherEntries = computed<[string, unknown][]>(() =>
-  Object.entries(resultObject.value ?? {}).filter(
-    ([k]) => !(k === 'conditions' && conditionRows.value !== null),
-  ),
+const showKeys = ref(false)
+
+const record = computed(() =>
+  buildRunRecord(resultObject.value ?? {}, new Set(conditionRows.value !== null ? ['conditions'] : [])),
 )
-const scalarEntries = computed(() => otherEntries.value.filter(([, v]) => isScalar(v)))
-const complexEntries = computed(() => otherEntries.value.filter(([, v]) => !isScalar(v)))
+const zerosText = computed(() => zeroLine(record.value.zeros))
+const hasRecord = computed(
+  () => record.value.sections.length > 0 || record.value.zeros.length > 0 || record.value.complex.length > 0,
+)
 
 type BadgeKind = 'rag-green' | 'rag-red' | 'rag-amber' | 'neutral'
 function severityKind(s: string): BadgeKind {
@@ -111,25 +79,19 @@ function severityKind(s: string): BadgeKind {
   return 'neutral'
 }
 
-/*
- * The exact millisecond count is the number the incident turned on (5 293 ms
- * against a 5 000 ms budget), so it is shown verbatim beside the human form
- * wherever the human form has rounded it away.
- */
 const durationLabel = computed(() => {
   const ms = props.run.durationMs
-  if (ms === null) return EM_DASH
-  return ms >= 1000 ? `${fmtDurationMs(ms)} (${ms.toLocaleString()} ms)` : fmtDurationMs(ms)
+  if (ms === null) return NONE_WORD
+  return ms >= 1000 ? `${fmtDurationMs(ms)} (${ms.toLocaleString('en-US')} ms)` : fmtDurationMs(ms)
 })
 
-/** An instant, not a day bucket — rendered in the viewer's zone (CLAUDE.md, the clock). */
 function fmtStamp(iso: string | null): string {
-  return fmtInstant(iso)
+  return blankIfEmpty(fmtInstant(iso, viewerZone.value))
 }
 
 const hasResult = computed(
   () => conditionRows.value !== null
-    || otherEntries.value.length > 0
+    || hasRecord.value
     || (props.run.result !== null && resultObject.value === null),
 )
 </script>
@@ -168,7 +130,6 @@ const hasResult = computed(
       data-testid="worker-run-error"
     >{{ run.error }}</div>
 
-    <!-- ops-alert: the diagnosis the alert was raised on. -->
     <div v-if="conditionRows && conditionRows.length" class="mb-3 overflow-x-auto">
       <div class="text-[11px] uppercase font-bold text-carbon-3 mb-1">Conditions observed</div>
       <table class="w-full text-xs border-collapse" data-testid="worker-run-conditions">
@@ -187,11 +148,9 @@ const hasResult = computed(
               <td class="py-1 pr-4 align-top">
                 <UiBadge :kind="severityKind(c.entry.severity)">{{ c.entry.severity }}</UiBadge>
               </td>
-              <td class="font-mono text-carbon-2 py-1 pr-4 align-top">{{ c.entry.reason ?? EM_DASH }}</td>
-              <td class="font-mono text-carbon-2 py-1 text-right align-top">{{ c.entry.count ?? EM_DASH }}</td>
+              <td class="font-mono text-carbon-2 py-1 pr-4 align-top">{{ c.entry.reason ?? NONE_WORD }}</td>
+              <td class="font-mono text-carbon-2 py-1 text-right align-top">{{ c.entry.count ?? NONE_WORD }}</td>
             </tr>
-            <!-- The correlation id is what an operator pastes into the provider's
-                 own console, so it stays whole and selects in one click. -->
             <tr v-if="c.entry.correlationId" :data-testid="`worker-run-correlation-${c.key}`">
               <td colspan="4" class="pb-1 pl-1 text-[11px] text-carbon-3">
                 correlation id
@@ -210,26 +169,46 @@ const hasResult = computed(
       No conditions raised on this run.
     </p>
 
-    <!-- Any other worker's result: shown as recorded, never interpreted. -->
-    <div
-      v-if="scalarEntries.length"
-      class="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-1"
-      data-testid="worker-run-result-scalars"
-    >
-      <div
-        v-for="[k, v] in scalarEntries"
-        :key="k"
-        class="flex items-center justify-between gap-2 border-b border-calm-2 py-1"
+    <div v-if="hasRecord" class="mb-2 flex justify-end">
+      <button
+        type="button"
+        class="text-[11px] font-bold text-brand-vision-ink hover:underline cursor-pointer"
+        :aria-pressed="showKeys"
+        data-testid="worker-run-show-keys"
+        @click="showKeys = !showKeys"
       >
-        <span class="text-carbon-2 font-mono text-xs">{{ k }}</span>
-        <span class="text-carbon font-mono text-xs font-bold">{{ display(v) }}</span>
+        {{ showKeys ? 'Hide field names' : 'Show field names' }}
+      </button>
+    </div>
+    <div v-if="record.sections.length" class="space-y-3" data-testid="worker-run-result-scalars">
+      <section v-for="sec in record.sections" :key="sec.group" :data-testid="`worker-run-group-${sec.group}`">
+        <div class="text-[11px] uppercase font-bold text-carbon-3 mb-1">{{ sec.group }}</div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
+          <div
+            v-for="row in sec.rows"
+            :key="row.key + row.label"
+            class="flex items-center justify-between gap-2 border-b border-calm-2 py-1"
+          >
+            <span class="text-carbon-2 text-xs">
+              {{ row.label }}
+              <span v-if="showKeys && row.label !== row.key" class="ml-1 font-mono text-[10px] text-carbon-3">{{ row.key }}</span>
+            </span>
+            <span class="text-carbon text-xs font-bold tabular-nums text-right">{{ row.value }}</span>
+          </div>
+        </div>
+      </section>
+    </div>
+    <p v-if="zerosText" class="mt-2 text-xs text-carbon-3" data-testid="worker-run-zeros">
+      {{ zerosText }}
+      <span v-if="showKeys" class="font-mono text-[10px]">({{ record.zeros.map((z) => z.key).join(', ') }})</span>
+    </p>
+    <div v-for="c in record.complex" :key="c.key + c.label" class="mt-2" data-testid="worker-run-result-json">
+      <div class="text-[11px] uppercase font-bold text-carbon-3 mb-1">
+        {{ c.label }}
+        <span v-if="showKeys && c.label !== c.key" class="ml-1 font-mono normal-case text-[10px]">{{ c.key }}</span>
       </div>
+      <pre class="overflow-x-auto rounded-md bg-calm-1 text-[11px] leading-relaxed font-mono px-3 py-2 text-carbon-2">{{ c.json }}</pre>
     </div>
-    <div v-for="[k, v] in complexEntries" :key="k" class="mt-2" data-testid="worker-run-result-json">
-      <div class="text-[11px] uppercase font-bold text-carbon-3 mb-1">{{ k }}</div>
-      <pre class="overflow-x-auto rounded-md bg-calm-1 text-[11px] leading-relaxed font-mono px-3 py-2 text-carbon-2">{{ toJson(v) }}</pre>
-    </div>
-    <!-- A result that is not an object at all (a bare array or string) still renders. -->
     <pre
       v-if="run.result !== null && resultObject === null"
       class="overflow-x-auto rounded-md bg-calm-1 text-[11px] leading-relaxed font-mono px-3 py-2 text-carbon-2"

@@ -1,17 +1,8 @@
 <script setup lang="ts">
-/*
- * Admin -> Reconciliation. Observability AND onboarding for the billing-
- * reconciliation engine. Three tabs:
- *   Runs      — worker-execution history + per-run drill-down (scopes, warnings, result).
- *   Records   — the deltas the engine produced (proposed), summary KPIs + filters.
- *   Providers — the MANAGED onboarding surface that replaces the brittle seed.ts
- *               templates: two CRUD tables (provider_enterprise + provider_org)
- *               across anthropic AND github, with the anthropic discover flow,
- *               key presence, and the LIVE per-org health badge.
- * See docs/design/reconciliation-admin.md.
- */
 
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
+import M365TenantCard from '../../components/m365/TenantCard.vue'
+import M365PeopleSettingsCard from '../../components/m365/PeopleSettingsCard.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch, onBeforeUnmount, type Ref } from 'vue'
 import { consola } from 'consola'
@@ -29,33 +20,31 @@ import { apiErrorDetail } from '../../composables/useApiError'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { UI_TRIGGERABLE_WORKER_NAMES, UI_MONEY_WORKER_NAMES } from '#shared/workers/ui-triggerable'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
+import { blankIfEmpty } from '#shared/admin/names'
+import { coverageBannerWords, providerName, reconciliationModeWords, runStatusWords } from '#shared/admin/provider-words'
+import { workerLabel } from '#shared/workers/worker-labels'
+import { useAlertCounts } from '../../composables/useAlertCounts'
+
+const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
-// No `await ensure()`: the `admin` middleware guarantees the session before
-// the page instantiates (docs/design/admin-nav-responsiveness.md D1).
 const { session } = useSession()
 const isAdmin = computed(() => {
   const r = session.value?.role
   return r === 'admin' || r === 'platform-admin'
 })
-// The "Run now" worker trigger is platform-admin only (matches the
-// endpoint) — every safelisted worker is global, so a region-scoped admin can't run
-// them. Hide the control for them rather than show a button that 403s.
 const canRunWorkers = computed(() => {
   const r = session.value?.role
   return r === 'platform-admin'
 })
-// Estate-wide provider config (enterprises, unmapped orgs) and run detail are
-// platform-admin only server-side; hide those controls from region admins.
 const isPlatformAdmin = computed(() => session.value?.role === 'platform-admin')
 
-// URL-synced tab (?tab=runs|records|providers) so a tab is deep-linkable and
-// reload-safe — and so the "Providers" sidebar entry can land directly on the
-// provider-onboarding view. Writable computed: reads/writes stay `tab === t` /
-// `tab = t` at every call site.
 const tabRoute = useRoute()
 const tabRouter = useRouter()
 const TAB_KEYS = ['runs', 'records', 'providers'] as const
+const TAB_WORDS: Record<(typeof TAB_KEYS)[number], string> = { runs: 'Runs', records: 'Records', providers: 'Providers' }
 const tab = computed<(typeof TAB_KEYS)[number]>({
   get() {
     const t = String(tabRoute.query.tab ?? 'runs')
@@ -65,9 +54,6 @@ const tab = computed<(typeof TAB_KEYS)[number]>({
     tabRouter.push({ query: { ...tabRoute.query, tab: v } })
   },
 })
-// Correct an unknown ?tab=xyz in the URL once (replace, no history entry) so a
-// stale/shared/typo'd value can't linger in the address bar while the UI shows
-// the 'runs' fallback — a reloadable desync.
 watch(
   () => tabRoute.query.tab,
   (t) => {
@@ -78,39 +64,38 @@ watch(
   { immediate: true },
 )
 
-// ---- formatting helpers ----
 function fmtTs(v: string | null): string {
-  return fmtInstant(v)
+  return blankIfEmpty(fmtInstant(v, viewerZone.value))
 }
 function fmtDur(ms: number | null): string {
-  if (ms == null) return '—'
+  if (ms == null) return ''
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
 }
-// Signed money cells delegate to the shared guarded formatter (SYS-5) —
-// fmtUsd renders negatives as -$x.xx with thousands separators.
 function usd(v: string | number | null): string {
   return fmtUsd(v ?? 0)
 }
 type BadgeKind = 'rag-green' | 'rag-red' | 'rag-amber' | 'neutral'
 function statusBadge(s: string): { kind: BadgeKind; label: string } {
-  if (s === 'success' || s === 'applied') return { kind: 'rag-green', label: s }
-  if (s === 'failure' || s === 'rejected') return { kind: 'rag-red', label: s }
-  if (s === 'running' || s === 'proposed') return { kind: 'rag-amber', label: s }
-  return { kind: 'neutral', label: s }
+  const label = runStatusWords(s)
+  if (s === 'success' || s === 'applied') return { kind: 'rag-green', label }
+  if (s === 'failure' || s === 'rejected') return { kind: 'rag-red', label }
+  if (s === 'running' || s === 'proposed') return { kind: 'rag-amber', label }
+  return { kind: 'neutral', label }
 }
 function dispoBadge(d: string): { kind: BadgeKind; label: string } {
-  if (d === 'untagged') return { kind: 'rag-amber', label: 'untagged' }
-  if (d === 'walk_back') return { kind: 'rag-green', label: 'walk-back' }
-  if (d === 'no_install') return { kind: 'rag-red', label: 'no-install' }
+  if (d === 'untagged') return { kind: 'rag-amber', label: 'Untagged' }
+  if (d === 'walk_back') return { kind: 'rag-green', label: 'Walk-back' }
+  if (d === 'no_install') return { kind: 'rag-red', label: 'No install' }
+  if (d === 'ingest_only') return { kind: 'neutral', label: 'Ingest only' }
   return { kind: 'neutral', label: d }
 }
 function classBadge(c: string): { kind: BadgeKind; label: string } {
-  if (c === 'billed') return { kind: 'rag-green', label: 'billed' }
-  if (c === 'estimated') return { kind: 'neutral', label: 'estimated' }
+  if (c === 'billed') return { kind: 'rag-green', label: 'Billed' }
+  if (c === 'estimated') return { kind: 'neutral', label: 'Estimated' }
+  if (c === 'indicative') return { kind: 'neutral', label: 'Indicative' }
   return { kind: 'neutral', label: c }
 }
 
-// ================= RUNS =================
 const runWorker = ref('')
 const runStatus = ref('')
 const runsUrl = computed(() => {
@@ -130,12 +115,7 @@ interface RunRow {
   hasError: boolean
   warnings: string[]
 }
-// Every read on this page is DECLARED, never awaited (admin-nav-responsiveness
-// D1): lazy, client-only, `null` until it lands. The page renders skeleton /
-// error / empty / data keyed on the ABSENCE of data, never on `pending` (D2),
-// so a filter refetch keeps loaded rows on screen. Getter URLs keep Nuxt's
-// URL-derived key, which is what makes a filter change refetch.
-const { data: runs, error: runsError, refresh: refreshRuns, pending: runsPending } = useLazyFetch<{ runs: RunRow[]; total: number } | null>(() => runsUrl.value, {
+const { data: runs, error: runsError, refresh: refreshRuns, pending: runsLoading } = useLazyFetch<{ runs: RunRow[]; total: number } | null>(() => runsUrl.value, {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
@@ -162,34 +142,29 @@ async function openRun(id: string) {
   runDetailPending.value = true
   try {
     const detail = await $fetch<RunDetail>(`/api/v1/admin/worker-runs/${id}`)
-    if (openRunId.value !== reqId) return // a newer selection superseded this fetch
+    if (openRunId.value !== reqId) return
     selectedRun.value = detail
   } catch {
-    if (openRunId.value !== reqId) return // ignore a stale failure
+    if (openRunId.value !== reqId) return
     runDetailError.value = 'Failed to load run detail (it may have been cleaned up).'
   } finally {
     if (openRunId.value === reqId) runDetailPending.value = false
   }
 }
-const resultEntries = computed(() =>
-  selectedRun.value?.result && typeof selectedRun.value.result === 'object'
-    ? Object.entries(selectedRun.value.result)
-    : [],
+const workerTitle = (name: string): string => workerLabel(name)?.title ?? name
+const { countOf: alertCountOf, status: alertCountStatus } = useAlertCounts()
+const nothingNeedsAttention = computed(
+  () => alertCountStatus.value === 'success' && alertCountOf('admin-reconciliation') + alertCountOf('admin-providers') === 0,
 )
 
-// ---- on-demand worker trigger ("Run now") ----
-// The picker + the server safelist both derive from #shared/workers/ui-triggerable
-// (single source of truth), so they can't drift. The endpoint is the real gate.
 const TRIGGERABLE_WORKERS = UI_TRIGGERABLE_WORKER_NAMES
 const triggerWorker = ref<string>('identity-sync')
 const triggering = ref(false)
 async function runWorkerNow() {
   if (triggering.value || !triggerWorker.value) return
   const name = triggerWorker.value
-  // Money-settling workers write the reconciliation ledger — double-confirm so a
-  // fat-finger isn't a single click. (Re-running is idempotent, but confirm intent.)
   if (UI_MONEY_WORKER_NAMES.has(name)
-    && !window.confirm(`Run "${name}" now? It writes the reconciliation ledger. A run already in progress is a no-op.`)) {
+    && !window.confirm(`Run "${workerTitle(name)}" now? It writes the reconciliation ledger. A run already in progress is a no-op.`)) {
     return
   }
   triggering.value = true
@@ -198,34 +173,24 @@ async function runWorkerNow() {
       `/api/v1/admin/workers/${name}/run`,
       { method: 'POST' },
     )
-    flashToast('ok', `${out.worker} completed in ${fmtDur(out.duration_ms)} — see the run below`)
+    flashToast('ok', `${workerTitle(out.worker)} completed in ${fmtDur(out.duration_ms)} — see the run below`)
   } catch (e: unknown) {
     const err = e as { statusCode?: number; data?: { detail?: string }; message?: string }
     if (err?.statusCode === 409) {
-      // Benign: a run (cron or a prior click) is already in flight — not a failure.
-      flashToast('ok', `${name} is already running — see the runs list`)
+      flashToast('ok', `${workerTitle(name)} is already running — see the runs list`)
     } else if (err?.statusCode === 504 || err?.statusCode == null) {
-      // A long worker can exceed the ~120s gateway ceiling (504), or the fetch aborts
-      // with NO status — either way the worker KEEPS running server-side. Don't cry
-      // failure; point to the runs list, which shows its true (running →
-      // success/failure) state (the finally always refreshes it).
-      flashToast('ok', `${name} is taking a while — it keeps running server-side; watch the runs list`)
+      flashToast('ok', `${workerTitle(name)} is taking a while — it keeps running server-side; watch the runs list`)
     } else if (err?.statusCode === 502) {
-      // 502 can mean the instance died mid-dispatch (not just slow) — the run row may
-      // be left 'running' until the next dispatch's stale-reap. Softer than "failed".
-      flashToast('err', `${name} may still be running — check the runs list`)
+      flashToast('err', `${workerTitle(name)} may still be running — check the runs list`)
     } else {
-      flashToast('err', err?.data?.detail || err?.message || `Failed to run ${name}`)
+      flashToast('err', err?.data?.detail || err?.message || `Failed to run ${workerTitle(name)}`)
     }
   } finally {
-    // Refresh regardless: the run row exists (running/success/failure) even when the
-    // request 409'd or timed out, so the list reflects the true state either way.
     await refreshRuns().catch(() => {})
     triggering.value = false
   }
 }
 
-// ================= RECORDS =================
 const recStatus = ref('proposed')
 const recDisposition = ref('')
 const recProvider = ref('')
@@ -275,7 +240,7 @@ interface RecordsResp {
   regionScoped: boolean
   scopeNote: string | null
 }
-const { data: recs, error: recsError, refresh: refreshRecs, pending: recsPending } = useLazyFetch<RecordsResp | null>(
+const { data: recs, error: recsError, refresh: refreshRecs, pending: recsLoading } = useLazyFetch<RecordsResp | null>(
   () => recsUrl.value,
   { server: false, default: () => null, immediate: isAdmin.value },
 )
@@ -288,17 +253,6 @@ function toggleRecord(id: string) {
   openRecordId.value = openRecordId.value === id ? null : id
 }
 
-// ================= PROVIDERS (onboarding) =================
-// The managed onboarding surface: two CRUD tables across anthropic + github.
-//   Enterprises (provider_enterprise) — the credential-custody unit.
-//   Orgs        (provider_org)        — joined to its enterprise. The live anthropic
-//                                       health verdict is NOT on the list row: it is
-//                                       read once from anthropic/health (per org,
-//                                       keyed by externalOrgId) and joined onto the
-//                                       row here, with its own loading/error state
-//                                       (admin-nav-responsiveness D5). The key is
-//                                       NEVER carried; only a presence flag + a safe
-//                                       verdict.
 interface OrgHealth {
   externalOrgId: string
   color: 'green' | 'amber' | 'red'
@@ -332,29 +286,24 @@ interface EnterpriseRow {
   credentialSecretName: string | null
   flatSeatPriceUsd: number | null
   includedAllowanceUsd: number | null
-  // ADR-0011 D10 — configurable per-enterprise pooled-overage allocation policy.
   overageAllocationPolicy: string
-  // GitHub App credential opt-in (mig 0078). Non-null = App mode intended; the API
-  // derives credentialKind + checks the App private key for keyPresent.
   githubAppId: string | null
   credentialKind: 'github-pat' | 'github-app'
   keyPresent: boolean
   orgCount: number
 }
-const { data: orgsData, error: orgsError, refresh: refreshOrgs, pending: orgsPending } = useLazyFetch<{ orgs: OrgRow[]; total: number } | null>(() => '/api/v1/admin/reconciliation/orgs', {
+const { data: orgsData, error: orgsError, refresh: refreshOrgs, pending: orgsLoading } = useLazyFetch<{ orgs: OrgRow[]; total: number } | null>(() => '/api/v1/admin/reconciliation/orgs', {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
 })
-const { data: entData, error: entError, refresh: refreshEnterprises, pending: entPending } = useLazyFetch<{ enterprises: EnterpriseRow[]; total: number } | null>(() => '/api/v1/admin/reconciliation/enterprises', {
+const { data: entData, error: entError, refresh: refreshEnterprises, pending: entLoading } = useLazyFetch<{ enterprises: EnterpriseRow[]; total: number } | null>(() => '/api/v1/admin/reconciliation/enterprises', {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
 })
+const refreshBusy = useBusyAfterMount(computed(() => runsLoading.value || recsLoading.value || orgsLoading.value || entLoading.value))
 
-// ---- GitHub org coverage (Workstream D) — persisted-only, no live network call ----
-// One GET powers BOTH the cross-enterprise banner and the per-enterprise/per-org
-// columns below. denominator null = no honest "N of M" claim; never render "0 of 0".
 interface CoverageOrgObservation {
   org: string
   state: 'mislinked' | 'coverage-unknown' | 'stale' | 'not-installed' | 'suspended' | 'not-onboarded' | 'connected'
@@ -376,12 +325,9 @@ interface EnterpriseCoverage {
 }
 const { data: coverageData, error: coverageError, refresh: refreshCoverage } = useLazyFetch<{ coverage: EnterpriseCoverage[] } | null>(
   () => '/api/v1/admin/reconciliation/github/coverage',
-  // Platform-admin only server-side (provider-enterprise data is estate config).
   { server: false, default: () => null, immediate: isPlatformAdmin.value },
 )
 const coverageByEnterprise = computed(() => new Map(coverageData.value?.coverage.map((c) => [c.enterpriseId, c]) ?? []))
-/** This org's coverage observation, found by external_org_id across every enterprise's
- *  coverage set (an org's own row doesn't say which enterprise "found" it). */
 function orgCoverage(o: OrgRow): CoverageOrgObservation | null {
   for (const c of coverageData.value?.coverage ?? []) {
     const hit = c.orgs.find((x) => x.org === o.externalOrgId.toLowerCase())
@@ -407,9 +353,6 @@ const COVERAGE_STATE_BADGE: Record<CoverageOrgObservation['state'], BadgeKind> =
   'not-onboarded': 'rag-amber',
   connected: 'rag-green',
 }
-/** A one-line, key-safe remediation hint per non-connected state (requirement 4: every
- *  non-connected state has a clear remediation path via EXISTING flows — never a new
- *  mutation route). Points at the Edit / Discover / Verify actions already on this page. */
 const COVERAGE_REMEDIATION_HINT: Record<CoverageOrgObservation['state'], string> = {
   mislinked: 'This org is linked to a DIFFERENT enterprise below — open Edit on its Orgs row and fix the Enterprise field.',
   'coverage-unknown': 'Cannot classify — grant the App "Enterprise organization installations: read", or Recheck once GitHub is reachable again.',
@@ -419,26 +362,23 @@ const COVERAGE_REMEDIATION_HINT: Record<CoverageOrgObservation['state'], string>
   'not-onboarded': 'Open Edit on its Orgs row (or "+ Add org" if it has none yet) and set its Business Unit.',
   connected: '',
 }
-// Cross-enterprise banner summary — computed client-side from the SAME payload so it
-// can never disagree with the per-enterprise rows. A denominator-less enterprise
-// contributes ONLY to the unknown count, never a false "0 of 0".
 const coverageBanner = computed(() => {
   const list = coverageData.value?.coverage ?? []
-  let nonConnected = 0
-  let unknownEnterprises = 0
-  const stateCounts: Partial<Record<CoverageOrgObservation['state'], number>> = {}
-  for (const c of list) {
-    if (!c.census.available || c.census.stale) unknownEnterprises += 1
-    for (const o of c.orgs) {
-      if (o.state !== 'connected') {
-        nonConnected += 1
-        stateCounts[o.state] = (stateCounts[o.state] ?? 0) + 1
-      }
-    }
-  }
-  return { nonConnected, unknownEnterprises, stateCounts, hasAnyGithubEnterprise: list.length > 0 }
+  const unknownEnterprises = list.filter((c) => !c.census.available || c.census.stale).length
+  return { unknownEnterprises, hasAnyGithubEnterprise: list.length > 0, words: coverageBannerWords(list) }
 })
 const recheckingCoverage = ref<Set<string>>(new Set())
+async function recheckUnknownCoverage() {
+  const targets = (entData.value?.enterprises ?? []).filter((e) => {
+    if (e.provider !== 'github') return false
+    const c = coverageByEnterprise.value.get(e.id)
+    return !c || !c.census.available || c.census.stale
+  })
+  for (const e of targets) await recheckCoverage(e)
+}
+function closeMenu(ev: Event) {
+  ;(ev.currentTarget as HTMLElement | null)?.closest('details')?.removeAttribute('open')
+}
 async function recheckCoverage(e: EnterpriseRow) {
   if (!isPlatformAdmin.value) return
   const next = new Set(recheckingCoverage.value)
@@ -461,13 +401,9 @@ async function recheckCoverage(e: EnterpriseRow) {
   }
 }
 
-// Regions for the GitHub org→region home picker (ADR-0010 D4).
 interface RegionsRaw {
   regions: { id: string; code: string; display_name?: string; displayName?: string }[]
 }
-// It keeps its `error`: collapsed into `[]` the org dialog's region picker holds
-// only "— unmapped —" and reads as "there is nowhere to map this org" — the
-// false empty D2 forbids (docs/design/admin-nav-responsiveness.md).
 const { data: regionsData, error: regionsError, refresh: refreshRegions } = useLazyFetch<RegionsRaw | null>(
   () => '/api/v1/admin/regions',
   { server: false, default: () => null, immediate: isAdmin.value },
@@ -476,33 +412,21 @@ const regionOptions = computed(() =>
   (regionsData.value?.regions ?? []).map((x) => ({ id: x.id, code: x.code, displayName: x.displayName ?? x.display_name ?? x.code })),
 )
 
-// The ONE source of the per-org anthropic health verdict (key format + live
-// probe) and of the endpoint-configured flag (live probes are amber until
-// NUXT_ANTHROPIC_API_ENDPOINT is set). It probes every org over HTTPS, so it
-// is its own read with its own loading/error state, joined onto the Orgs rows
-// by externalOrgId — the orgs list never waits on it (D5).
 const {
   data: anthHealth,
   error: anthHealthError,
   refresh: refreshAnthHealth,
 } = useLazyFetch<{ orgs: OrgHealth[]; total: number; endpointConfigured: boolean } | null>(
   () => '/api/v1/admin/reconciliation/anthropic/health',
-  // Platform-admin only server-side (it lists and probes every region's orgs).
   { server: false, default: () => null, immediate: isPlatformAdmin.value },
 )
 const anthHealthByOrg = computed(
   () => new Map((anthHealth.value?.orgs ?? []).map((h) => [h.externalOrgId, h])),
 )
-/** This anthropic org's verdict from the health read. null for github rows,
- *  and until the read lands — the template tells those apart via anthHealth. */
 function orgHealth(o: OrgRow): OrgHealth | null {
   return o.provider === 'anthropic' ? (anthHealthByOrg.value.get(o.externalOrgId) ?? null) : null
 }
 
-// Workstream B: whether the governance cutover is activated (ADR-0011 D11) —
-// platform-admin-only endpoint, so gated the same way as canRunWorkers below
-// (a region admin simply sees the pre-activation org-level billing field,
-// which is harmless — they are not the audience for the cutover anyway).
 const { data: cutoverData } = useLazyFetch<{ status: string } | null>(() => '/api/v1/admin/governance-cutover', {
   server: false,
   default: () => null,
@@ -515,7 +439,6 @@ const colorBadge: Record<'green' | 'amber' | 'red', BadgeKind> = {
   amber: 'rag-amber',
   red: 'rag-red',
 }
-// Human label for the safe classified reason (never the raw provider text/key).
 function reasonLabel(reason: string | null): string {
   if (!reason) return 'healthy'
   const map: Record<string, string> = {
@@ -533,7 +456,6 @@ function reasonLabel(reason: string | null): string {
   return map[reason] ?? reason
 }
 
-// Enterprise options the org dialog's github picker reads from.
 const enterpriseOptions = computed<EnterpriseOption[]>(() =>
   (entData.value?.enterprises ?? []).map((e) => ({
     id: e.id,
@@ -552,9 +474,6 @@ function refreshProviders() {
   }
 }
 
-// First paint (D2): the active tab's primary read has neither landed nor
-// failed → the page-level skeleton. Everything else on the page keys its own
-// skeleton / error / empty / data on its own read the same way.
 const showPageSkeleton = computed(() => {
   const t = tab.value
   const data = t === 'runs' ? runs.value : t === 'records' ? recs.value : orgsData.value
@@ -562,10 +481,8 @@ const showPageSkeleton = computed(() => {
   return !error && data == null
 })
 
-// ---- toast (mirrors grants.vue / rate-cards.vue) ----
 const { toast, flashToast, dismissToast } = useResultToast()
 
-// ---- enterprise dialog (create + edit) ----
 const entDialogOpen = ref(false)
 const entEditTarget = ref<EnterpriseEditTarget | null>(null)
 function openCreateEnterprise() {
@@ -594,7 +511,6 @@ function onEnterpriseSaved() {
   refreshProviders()
 }
 
-// ---- org dialog (create + edit) ----
 const orgDialogOpen = ref(false)
 const orgEditTarget = ref<OrgEditTarget | null>(null)
 function openCreateOrg() {
@@ -622,7 +538,6 @@ function onOrgSaved() {
   refreshProviders()
 }
 
-// ---- deletes (confirm-on-destroy) ----
 const deleting = ref<Set<string>>(new Set())
 function markDeleting(id: string, busy: boolean) {
   const next = new Set(deleting.value)
@@ -631,16 +546,7 @@ function markDeleting(id: string, busy: boolean) {
   deleting.value = next
 }
 
-// ---- GitHub org discovery (ADR-0010 onboarding) ----
 const discoveringOrgs = ref<Set<string>>(new Set())
-/*
- * Discovery copy is PER CREDENTIAL KIND (UF-19). The two modes read different surfaces —
- * a PAT reads the enterprise SEAT roster, a GitHub App reads the enterprise's OWNED-ORG
- * census — so the same reason bucket has a different remediation and the success line
- * describes a different set. The route returns `credentialKind` on BOTH the success and
- * the 422 body so this never has to guess (it used to name "the PAT" unconditionally,
- * which is the wrong instruction for every App-mode enterprise).
- */
 type DiscoverCredentialKind = 'github-app' | 'github-pat'
 const DISCOVER_REASON: Record<DiscoverCredentialKind, Record<string, string>> = {
   'github-pat': {
@@ -660,16 +566,12 @@ const DISCOVER_REASON: Record<DiscoverCredentialKind, Record<string, string>> = 
     'connect-failed': 'Could not reach GitHub.',
   },
 }
-/** What the Discover button will actually read, per credential kind — the tooltip used to
- *  promise a PAT seat pull on every enterprise, including App-mode ones it cannot do it for. */
 function discoverTitle(kind: DiscoverCredentialKind): string {
   return kind === 'github-app'
     ? "Reads this enterprise's GitHub App credential and adds every org the enterprise OWNS — no need to type them. Includes orgs with no Copilot seats yet (the App can't see an org's seats until it is installed there)."
     : "Reads this enterprise's PAT and adds every org that HAS COPILOT SEATS — no need to type them. Orgs with no Copilot seats aren't pulled (they carry no Copilot cost)."
 }
 function discoverReason(kind: DiscoverCredentialKind | undefined, reason: string): string {
-  // Default to the PAT wording only when the route told us nothing — every current
-  // response carries the kind.
   return DISCOVER_REASON[kind ?? 'github-pat'][reason] ?? `Discovery failed: ${reason}.`
 }
 async function discoverOrgs(e: EnterpriseRow) {
@@ -686,19 +588,14 @@ async function discoverOrgs(e: EnterpriseRow) {
       credentialKind?: DiscoverCredentialKind
       capped?: boolean
     }>('/api/v1/admin/reconciliation/github/discover-orgs', { method: 'POST', body: { enterpriseId: e.id } })
-    // The endpoint returns 422 { reason } as a 2xx-shaped body only on success; a real
-    // 422 throws below. Guard defensively in case the body carries a reason on 200.
     if (res.reason) {
       flashToast('err', discoverReason(res.credentialKind, res.reason))
     } else {
       const found = res.discovered ?? 0
       const added = (res.created ?? 0) + (res.linked ?? 0)
       const orgWord = found === 1 ? 'org' : 'orgs'
-      // What was actually enumerated, per mode — never "orgs with Copilot seats" for an
-      // App-mode enterprise, whose source is the owned-org census (seatless orgs included).
       const appMode = res.credentialKind === 'github-app'
       const subject = appMode ? `${orgWord} owned by this enterprise` : `${orgWord} with Copilot seats`
-      // A capped source is a PREFIX — say so rather than let "found N" read as the total.
       const cappedNote = res.capped ? ' The list was truncated, so this is not the full estate.' : ''
       flashToast(
         'ok',
@@ -726,7 +623,7 @@ async function discoverOrgs(e: EnterpriseRow) {
   }
 }
 async function deleteEnterprise(e: EnterpriseRow) {
-  if (e.orgCount > 0) return // guarded in the template; the API would 409
+  if (e.orgCount > 0) return
   if (!confirm(`Delete enterprise "${e.displayName}" (${e.provider}/${e.externalId})? This cannot be undone.`)) return
   markDeleting(e.id, true)
   try {
@@ -755,17 +652,10 @@ async function deleteOrg(o: OrgRow) {
   }
 }
 
-// ---- GitHub enterprise VERIFY (live reconciliation health probe) ----
-// Clicking Verify GETs the classified, key-safe health probe for ONE github enterprise and
-// shows exactly WHERE its pipeline breaks (egress / auth / metrics-empty / no-teammate-match)
-// — the worker logs are NSP-locked, so this is the only live signal an admin has.
 type GithubVerdict =
   | 'healthy' | 'no-teammate-match' | 'metrics-empty' | 'upstream-transient' | 'probe-error'
   | 'no-license-orgs' | 'auth-failed' | 'egress-blocked' | 'not-installed' | 'key-malformed' | 'no-credential'
 interface GithubStage { ok: boolean; reason?: string; count?: number; rosterMatched?: number; selfClaimed?: number; recordCount?: number; matchedRecords?: number; skipped?: boolean; hint?: string }
-// Coverage stage (Workstream D) — a cheap, persisted-only read attached to every
-// Verify outcome. denominator null = no honest "N of M" claim can be made (never
-// render "0 of 0"); nonConnected is the run-warning/banner trigger count.
 interface CoverageStage {
   available: boolean
   capped: boolean
@@ -803,7 +693,6 @@ const VERDICT_LABEL: Record<GithubVerdict, string> = {
   'key-malformed': 'Key malformed',
   'no-credential': 'No credential',
 }
-// Safe classified stage-reason → human label (never the raw provider text/key/token).
 const STAGE_REASON_LABEL: Record<string, string> = {
   'no-credential': 'no credential wired',
   'key-malformed': 'App key malformed (PEM won’t decode)',
@@ -820,8 +709,6 @@ const STAGE_REASON_LABEL: Record<string, string> = {
 function stageReason(reason: string | undefined): string {
   return reason ? (STAGE_REASON_LABEL[reason] ?? reason) : ''
 }
-// Safe classified stage-hint → fixed remediation text (server returns only the enum; the
-// actionable string lives client-side, never derived from an upstream body — key-safety).
 const STAGE_HINT_LABEL: Record<string, string> = {
   'org-admin-read-denied':
     "App install on this org may be missing “organization_administration: read” — grant it on the GitHub App and re-approve the org installation.",
@@ -853,7 +740,6 @@ function closeVerify() {
   verifyResult.value = null
   verifyEntName.value = ''
 }
-// Dialog a11y (mirrors the admin dialogs): Escape-to-close, Tab focus-trap, focus-restore.
 const verifyDialogEl = ref<HTMLElement | null>(null)
 useModalA11y({
   isOpen: () => verifyResult.value !== null,
@@ -861,12 +747,6 @@ useModalA11y({
   onClose: closeVerify,
 })
 
-// ---- UNRESOLVED Copilot users (identity-tail layer 3) ----
-// The unmatched github logins the live provider roster reports with Copilot spend/seats but
-// which the identity map doesn't bind to a teammate. An admin maps each to an existing teammate
-// (POST /map writes the enterprise lane) so the reconciler then attributes their spend. The list
-// is LIVE (an unmapped login is skipped before reconciliation_record is written, so it's not
-// persisted) — hence a per-enterprise on-demand button, like Verify.
 interface UnresolvedLogin { login: string; licenseOrg: string | null; credits: number | null; lastSeenDay: string | null; profileName: string | null; profileEmail: string | null; selfClaimedBy: string | null }
 interface UnresolvedResult {
   enterpriseId: string
@@ -879,21 +759,14 @@ const loadingUnresolved = ref<Set<string>>(new Set())
 const unresolvedResult = ref<UnresolvedResult | null>(null)
 const unresolvedEntName = ref<string>('')
 const unresolvedEntId = ref<string>('')
-// Per-login map state: the search box, results, and the busy login.
 interface TeammateHit { id: string; email: string; displayName: string | null; regionCode: string | null; orgUnitCode: string | null }
-/* A directory (Entra) candidate who is NOT yet a teammate. Kept in a SEPARATE list from
- * TeammateHit, never merged, because assigning one PROVISIONS a person — a different act
- * from binding to someone who already exists, and the operator has to be able to see which
- * one they are about to do. */
 interface DirectoryHit { oid: string; email: string; displayName: string | null; department: string | null; jobTitle: string | null }
-const mapSearchFor = ref<string | null>(null) // which login's picker is open
+const mapSearchFor = ref<string | null>(null)
 const mapQuery = ref('')
 const mapResults = ref<TeammateHit[]>([])
 const mapDirectory = ref<DirectoryHit[]>([])
 const mapDirectoryError = ref<string | null>(null)
 const mapSearching = ref(false)
-/* A SET, not a scalar: two maps can be in flight at once, and a scalar let the first to finish
- * clear the second's busy flag, re-enabling a button whose request had not returned. */
 const mapBusyLogins = ref<Set<string>>(new Set())
 const isMapBusy = (login: string) => mapBusyLogins.value.has(login)
 
@@ -919,6 +792,18 @@ async function loadUnresolved(e: EnterpriseRow) {
     loadingUnresolved.value = done
   }
 }
+watch(
+  () => [entData.value, tabRoute.query.unresolved] as const,
+  function openUnresolvedFromFinanceLink([loaded, wanted]) {
+    if (typeof wanted !== 'string' || !isPlatformAdmin.value || !loaded) return
+    const rest = { ...tabRoute.query }
+    delete rest.unresolved
+    void tabRouter.replace({ query: rest })
+    const target = loaded.enterprises.find((e) => e.id === wanted)
+    if (target) void loadUnresolved(target)
+  },
+  { immediate: true },
+)
 function resetMapPicker() {
   cancelPendingSearch()
   mapSearchFor.value = null
@@ -930,51 +815,26 @@ function resetMapPicker() {
 }
 function openMapPicker(login: string) {
   if (mapSearchFor.value === login) { resetMapPicker(); return }
-  // Full invalidation, not just a timer clear: switching pickers with a request in flight must
-  // not inherit the previous login's spinner (which would leave the new picker disabled until
-  // an unrelated Graph call returns) or its results.
   cancelPendingSearch()
   mapSearchFor.value = login
   mapResults.value = []
   mapDirectory.value = []
   mapDirectoryError.value = null
-  /*
-   * Pre-seed from the github profile email and search immediately. This is the whole point of
-   * carrying the hint: without it the admin leaves for github.com to find out who the login
-   * belongs to, comes back, and types what they read. Pre-filling is safe precisely because the
-   * search is a READ — the self-asserted email chooses what to LOOK UP, never what to bind, and
-   * the admin still picks from the results.
-   */
-  // Email FIRST but name as the fallback: a GitHub profile commonly carries a name with no
-  // public email, and seeding '' there would leave the admin retyping the very name we are
-  // already showing them, which is the legwork this hint exists to remove.
   const hint = unresolvedResult.value?.logins.find((l) => l.login === login)
   const seed = hint?.profileEmail || hint?.profileName || ''
   mapQuery.value = seed
   if (seed) void searchTeammates()
 }
-/* Monotonic search token. Searches are fired on input and on picker-open, so responses can land
- * out of order or after the admin has moved to a DIFFERENT login. Applying a stale response
- * would repopulate the picker with candidates for the login they just left, and the next click
- * would bind the CURRENT login to that stale person. Only the newest search may write. */
 let mapSearchSeq = 0
 let mapSearchTimer: ReturnType<typeof setTimeout> | null = null
 
-/* The ONE place in-flight search state is invalidated. Every transition that makes an
- * outstanding response irrelevant (typing, switching login, closing, unmounting) goes through
- * here, so there is no transition that drops the spinner but keeps the token, or vice versa. */
 function cancelPendingSearch() {
   if (mapSearchTimer) { clearTimeout(mapSearchTimer); mapSearchTimer = null }
   mapSearchSeq++
   mapSearching.value = false
 }
 
-/* Debounced entry point for keystrokes. The picker now searches Entra as well as the local
- * table, so a per-keystroke call is a live Graph request per character. */
 function onMapQueryInput() {
-  // Invalidate FIRST. Clearing the lists alone left a window: a response from the previous
-  // query could land during the debounce delay, repopulate the candidates the admin had just
-  // typed over, and be clicked. The token has to move on the keystroke, not on the fetch.
   cancelPendingSearch()
   mapResults.value = []
   mapDirectory.value = []
@@ -1010,13 +870,7 @@ async function searchTeammates() {
 async function mapLogin(login: UnresolvedLogin, teammate: TeammateHit) {
   await postMap(login, { teammateId: teammate.id }, teammate.displayName ?? teammate.email)
 }
-/* Assigning a DIRECTORY hit resolves the person server-side, then binds, in ONE call — so the
- * resolve can never be left without its bind by a half-finished click sequence. The server may
- * provision a new teammate, adopt a `bill:` placeholder, or reuse an existing row; the response
- * says which, and the caller must not assume "new person" from this path. */
 async function mapLoginToDirectory(login: UnresolvedLogin, hit: DirectoryHit) {
-  // The OID, never the email: the server re-resolves it against Entra, so what gets written is
-  // directory-attested rather than whatever this page happened to be displaying.
   await postMap(login, { directoryOid: hit.oid }, hit.displayName ?? hit.email)
 }
 async function postMap(
@@ -1036,7 +890,6 @@ async function postMap(
         ...target,
       },
     })
-    // Drop the now-resolved login from the live list (no refetch needed — it maps 1:1).
     unresolvedResult.value = {
       ...unresolvedResult.value,
       logins: unresolvedResult.value.logins.filter((l) => l.login !== login.login),
@@ -1065,16 +918,10 @@ useModalA11y({
   onClose: closeUnresolved,
 })
 
-// Variant cell: anthropic shows the api_kind label; github shows "—".
 function orgVariant(o: OrgRow): string {
-  return o.provider === 'anthropic' ? (o.apiKindLabel ?? '—') : '—'
+  return o.provider === 'anthropic' ? (o.apiKindLabel ?? '') : ''
 }
 
-// ---- backfill (on-demand historical pull) ----
-// A reconciled scope (anthropic org / github enterprise) can be backfilled so §A
-// surfaces older unaccounted-usage days. The requests list polls while any is
-// in-flight (pending|running); the page-level Refresh button doesn't touch it
-// (it's its own panel below the provider tables).
 interface BackfillRequest {
   id: string
   provider: string
@@ -1091,7 +938,6 @@ interface BackfillRequest {
 }
 const { data: backfills, error: backfillsError, refresh: refreshBackfills } = useLazyFetch<{ requests: BackfillRequest[] } | null>(
   () => '/api/v1/admin/reconciliation/backfill',
-  // Platform-admin only server-side (backfill targets span every region).
   { server: false, default: () => null, immediate: isPlatformAdmin.value },
 )
 const hasInflightBackfill = computed(() =>
@@ -1101,10 +947,9 @@ function backfillStatusBadge(s: string): { kind: BadgeKind; label: string } {
   if (s === 'succeeded') return { kind: 'rag-green', label: 'succeeded' }
   if (s === 'failed') return { kind: 'rag-red', label: 'failed' }
   if (s === 'running') return { kind: 'rag-amber', label: 'running' }
-  return { kind: 'neutral', label: 'pending' } // pending
+  return { kind: 'neutral', label: 'pending' }
 }
 
-// Poll every ~5s while a request is in-flight; stop once none are.
 let backfillPoll: ReturnType<typeof setInterval> | null = null
 function stopBackfillPoll() {
   if (backfillPoll) {
@@ -1156,9 +1001,9 @@ function onBackfillSaved() {
     data-admin-page="/admin/reconciliation"
   >
     <UiPageHead
-      eyebrow="Administration"
-      title="Reconciliation"
-      sub="What the billing-reconciliation engine ran and the deltas it produced, plus the provider orgs, enterprises and backfills it reads from."
+      eyebrow="Data"
+      title="Providers & reconciliation"
+      sub="Where TokenScope reads your bills from, what each read did, and where the bill and the usage seen on devices differ."
     >
       <template #actions>
         <UiButton
@@ -1182,7 +1027,7 @@ function onBackfillSaved() {
         <UiButton
           kind="secondary"
           size="sm"
-          :disabled="runsPending || recsPending || orgsPending || entPending"
+          :disabled="refreshBusy"
           data-testid="admin-recon-refresh"
           @click="tab === 'runs' ? refreshRuns() : tab === 'records' ? refreshRecs() : refreshProviders()"
         >
@@ -1193,59 +1038,52 @@ function onBackfillSaved() {
 
     <AdminResultToast :toast="toast" testid="admin-recon-toast" @dismiss="dismissToast" />
 
-    <!-- Tabs -->
+    <AlertsAlertList menu="admin-providers" hide-when-empty />
+    <AlertsAlertList menu="admin-reconciliation" hide-when-empty />
+    <p v-if="nothingNeedsAttention" class="mb-4 text-sm font-semibold text-rag-green" data-testid="admin-recon-nothing">Nothing here needs attention.</p>
+
     <div class="flex gap-1 border-b border-calm-2 mb-5">
       <button
         v-for="t in (['runs', 'records', 'providers'] as const)"
         :key="t"
-        class="px-4 py-2 text-sm font-bold capitalize border-b-2 -mb-px transition-colors"
+        class="px-4 py-2 text-sm font-bold border-b-2 -mb-px transition-colors"
         :class="tab === t ? 'border-brand-vision text-carbon' : 'border-transparent text-carbon-3 hover:text-carbon-2'"
         :data-testid="`admin-recon-tab-${t}`"
         @click="tab = t"
       >
-        {{ t }}
+        {{ TAB_WORDS[t] }}
       </button>
     </div>
 
-    <!-- First paint: the active tab's primary read is absent and not failed →
-         skeleton (D2). A refetch never re-enters this branch. -->
     <AdminPageSkeleton v-if="showPageSkeleton" :tiles="4" :rows="8" />
     <template v-else>
-    <!-- ======================= RUNS ======================= -->
     <div v-show="tab === 'runs'" data-testid="admin-recon-runs">
-      <!-- on-demand trigger: force a reconciliation-family worker to run now
-           (e.g. bind freshly-onboarded Copilot seats without waiting for cron).
-           platform-admin only — the workers are global. -->
       <div v-if="canRunWorkers" class="flex flex-wrap items-center gap-2 mb-4 p-3 rounded-md border border-calm-2">
         <span class="text-[11px] uppercase font-bold text-carbon-3">Run now</span>
         <select v-model="triggerWorker" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-trigger-worker">
-          <option v-for="w in TRIGGERABLE_WORKERS" :key="w" :value="w">{{ w }}</option>
+          <option v-for="w in TRIGGERABLE_WORKERS" :key="w" :value="w">{{ workerTitle(w) }}</option>
         </select>
         <button
-          class="text-sm font-bold rounded-md px-3 py-1.5 bg-brand-vision text-white disabled:opacity-50"
+          class="text-sm font-bold rounded-md px-3 py-1.5 bg-brand-harmony text-white disabled:opacity-50"
           :disabled="triggering"
           data-testid="admin-recon-trigger-run"
           @click="runWorkerNow()"
         >
           {{ triggering ? 'Running…' : 'Run now' }}
         </button>
-        <span class="text-xs text-carbon-3">Forces an on-demand run. Idempotent; a run already in progress is a no-op.</span>
+        <span class="text-xs text-carbon-3">Starts the selected worker now. If it is already running, nothing new starts.</span>
       </div>
 
       <div class="flex flex-wrap gap-3 mb-4">
         <select v-model="runWorker" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-run-worker">
           <option value="">All workers</option>
-          <option value="reconciliation-sync">reconciliation-sync</option>
-          <option value="identity-sync">identity-sync</option>
-          <option value="reconciliation">reconciliation</option>
-          <option value="reconciliation-gap">reconciliation-gap</option>
-          <option value="connector-health">connector-health</option>
+          <option v-for="w in ['reconciliation-sync', 'identity-sync', 'reconciliation', 'reconciliation-gap', 'connector-health']" :key="w" :value="w">{{ workerTitle(w) }}</option>
         </select>
         <select v-model="runStatus" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-run-status">
           <option value="">Any status</option>
-          <option value="success">success</option>
-          <option value="failure">failure</option>
-          <option value="running">running</option>
+          <option value="success">Succeeded</option>
+          <option value="failure">Failed</option>
+          <option value="running">Running</option>
         </select>
       </div>
 
@@ -1256,32 +1094,18 @@ function onBackfillSaved() {
             <button class="w-full flex items-center justify-between py-3 gap-4 text-left" :disabled="!isPlatformAdmin" @click="openRun(r.id)">
               <div class="flex items-center gap-3 min-w-0">
                 <UiBadge :kind="statusBadge(r.status).kind">{{ statusBadge(r.status).label }}</UiBadge>
-                <span class="font-mono text-sm text-carbon truncate">{{ r.worker }}</span>
+                <span class="text-sm text-carbon truncate" :title="r.worker">{{ workerTitle(r.worker) }}</span>
                 <UiBadge v-if="r.warnings.length" kind="rag-amber">{{ r.warnings.length }} warning{{ r.warnings.length === 1 ? '' : 's' }}</UiBadge>
               </div>
               <div class="text-right text-xs text-carbon-3 shrink-0">
                 {{ fmtTs(r.startedAt) }} · {{ fmtDur(r.durationMs) }} · {{ r.rowsAffected ?? 0 }} rows
               </div>
             </button>
-            <!-- drill-down -->
             <div v-if="openRunId === r.id" class="pb-4 pl-1 text-sm" :data-testid="`admin-recon-run-detail-${r.id}`">
               <div v-if="runDetailPending" class="text-carbon-3 italic">Loading…</div>
               <div v-else-if="runDetailError" class="text-brand-hunger text-xs">{{ runDetailError }}</div>
               <template v-else-if="selectedRun">
-                <div v-if="selectedRun.warnings.length" class="mb-3">
-                  <div class="text-[11px] uppercase font-bold text-carbon-3 mb-1">Warnings</div>
-                  <ul class="list-disc list-inside text-brand-hunger">
-                    <li v-for="(w, i) in selectedRun.warnings" :key="i">{{ w }}</li>
-                  </ul>
-                </div>
-                <div v-if="selectedRun.error" class="mb-3 font-mono text-xs text-brand-hunger break-all">{{ selectedRun.error }}</div>
-                <div v-if="resultEntries.length" class="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-1">
-                  <div v-for="[k, v] in resultEntries" :key="k" class="flex items-center justify-between gap-2 border-b border-calm-2 py-1">
-                    <span class="text-carbon-2 font-mono text-xs">{{ k }}</span>
-                    <span class="text-carbon font-mono text-xs font-bold">{{ v }}</span>
-                  </div>
-                </div>
-                <p v-else class="text-carbon-3 italic text-xs">No per-run result recorded (legacy run).</p>
+                <AdminWorkerRunDetail :run="selectedRun" />
               </template>
             </div>
           </li>
@@ -1290,12 +1114,10 @@ function onBackfillSaved() {
       </UiCard>
     </div>
 
-    <!-- ======================= RECORDS ======================= -->
     <div v-show="tab === 'records'" data-testid="admin-recon-records">
       <UiFetchErrorBanner :error="recsError" label="reconciliation records" @retry="refreshRecs()" />
       <p v-if="recs?.scopeNote" class="text-xs text-carbon-3 mb-3 italic">{{ recs.scopeNote }}</p>
 
-      <!-- KPI summary -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-5">
         <UiCard accent="vision">
           <UiEyebrow>{{ statusLabel }}</UiEyebrow>
@@ -1336,8 +1158,8 @@ function onBackfillSaved() {
         </select>
         <select v-model="recProvider" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-rec-provider">
           <option value="">All providers</option>
-          <option value="anthropic">anthropic</option>
-          <option value="github">github</option>
+          <option value="anthropic">Anthropic</option>
+          <option value="github">GitHub</option>
         </select>
       </div>
 
@@ -1364,7 +1186,7 @@ function onBackfillSaved() {
                   @click="toggleRecord(r.id)"
                 >
                   <td class="py-2 pr-3 font-mono text-xs">{{ r.periodDate }}</td>
-                  <td class="py-2 pr-3 truncate max-w-[200px]">{{ r.teammateEmail ?? (r.scope === 'org' ? 'org-grain' : '—') }}</td>
+                  <td class="py-2 pr-3 truncate max-w-[200px]">{{ r.teammateEmail ?? (r.scope === 'org' ? 'org-grain' : '') }}</td>
                   <td class="py-2 pr-3 font-mono text-xs">{{ r.category }}</td>
                   <td class="py-2 pr-3"><UiBadge :kind="dispoBadge(r.disposition).kind">{{ dispoBadge(r.disposition).label }}</UiBadge></td>
                   <td class="py-2 pr-3"><UiBadge :kind="classBadge(r.spendClass).kind">{{ classBadge(r.spendClass).label }}</UiBadge></td>
@@ -1375,10 +1197,10 @@ function onBackfillSaved() {
                 <tr v-if="openRecordId === r.id" :data-testid="`admin-recon-rec-detail-${r.id}`">
                   <td colspan="8" class="bg-calm-2/40 px-3 py-3">
                     <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-2 text-xs">
-                      <div><span class="text-carbon-3">Provider</span><div class="font-mono">{{ r.provider }} / {{ r.enterpriseRef }}</div></div>
+                      <div><span class="text-carbon-3">Provider</span><div class="font-mono">{{ providerName(r.provider) }} / {{ r.enterpriseRef }}</div></div>
                       <div v-if="r.licenseOrg"><span class="text-carbon-3">License org</span><div class="font-mono">{{ r.licenseOrg }}</div></div>
-                      <div><span class="text-carbon-3">Business Unit</span><div class="font-mono">{{ r.costOwningUnit ?? '—' }}</div></div>
-                      <div><span class="text-carbon-3">Region</span><div class="font-mono">{{ r.regionCode ?? '—' }}</div></div>
+                      <div><span class="text-carbon-3">Business Unit</span><div class="font-mono">{{ r.costOwningUnit ?? '' }}</div></div>
+                      <div><span class="text-carbon-3">Region</span><div class="font-mono">{{ r.regionCode ?? '' }}</div></div>
                       <div><span class="text-carbon-3">Reconcile math</span><div class="font-mono">{{ usd(r.actualUsd) }} actual − {{ usd(r.otelAttributedUsd) }} OTel = {{ usd(r.deltaUsd) }}</div></div>
                       <div v-if="r.actualQty"><span class="text-carbon-3">Native qty</span><div class="font-mono">{{ Number(r.actualQty) }} {{ r.actualUnitType }}</div></div>
                       <div v-if="r.lagState"><span class="text-carbon-3">Lag state</span><div class="font-mono">{{ r.lagState }}</div></div>
@@ -1406,68 +1228,59 @@ function onBackfillSaved() {
       </UiCard>
     </div>
 
-    <!-- ======================= PROVIDERS (onboarding) ======================= -->
     <div v-show="tab === 'providers'" data-testid="admin-recon-providers">
-      <p class="text-xs text-carbon-3 mb-4 italic">
-        The managed onboarding surface — registers the providers the reconciliation engine reconciles
-        against (anthropic AND github), replacing the seed templates. The anthropic health badge runs a
-        live read-only probe with the wired key; the key itself is never shown — only presence + a safe verdict.
-        <span v-if="anthHealth && !anthHealth.endpointConfigured" class="text-brand-hunger not-italic font-bold">
-          NUXT_ANTHROPIC_API_ENDPOINT is not configured — live probes are amber until it is set.
+      <p class="text-sm text-carbon-2 mb-4" data-testid="admin-recon-providers-intro">
+        Where TokenScope reads your bills from: your Anthropic organisation and your GitHub enterprise. Keys are
+        stored, never shown; the health check reads with them and reports what it found.
+        <span
+          v-if="anthHealth && !anthHealth.endpointConfigured"
+          class="text-brand-hunger font-bold"
+          title="Whoever installed TokenScope sets the Anthropic address (NUXT_ANTHROPIC_API_ENDPOINT) in the deployment settings."
+        >
+          Live Anthropic health checks are paused: the Anthropic address has not been set for this installation.
         </span>
       </p>
 
+      <M365TenantCard v-if="isPlatformAdmin" />
+      <M365PeopleSettingsCard v-if="isPlatformAdmin" />
+
       <UiFetchErrorBanner v-if="isPlatformAdmin" :error="coverageError" label="GitHub org coverage" @retry="refreshCoverage()" />
-      <!-- ---------- COVERAGE BANNER (Workstream D) ---------- -->
-      <!-- Persisted-only (no live network call on page load) — an org whose coverage was
-           never observed contributes to neither count, so a fresh/never-swept enterprise
-           never renders "0 of 0 — complete" (R1-M5). -->
       <div
-        v-if="isPlatformAdmin && coverageBanner.hasAnyGithubEnterprise && (coverageBanner.nonConnected > 0 || coverageBanner.unknownEnterprises > 0)"
-        class="mb-4 rounded-md border px-4 py-3 text-sm"
-        :class="coverageBanner.nonConnected > 0 ? 'border-brand-hunger bg-brand-hunger/5' : 'border-calm-2 bg-calm-2/40'"
+        v-if="isPlatformAdmin && coverageBanner.hasAnyGithubEnterprise && coverageBanner.unknownEnterprises > 0"
+        class="mb-4 rounded-md border border-calm-2 bg-calm-2/40 px-4 py-3 text-sm"
         data-testid="admin-recon-coverage-banner"
       >
-        <div class="font-bold text-carbon">
-          <span v-if="coverageBanner.nonConnected > 0" data-testid="admin-recon-coverage-banner-nonconnected">
-            {{ coverageBanner.nonConnected }} GitHub org{{ coverageBanner.nonConnected === 1 ? '' : 's' }} need{{ coverageBanner.nonConnected === 1 ? 's' : '' }} attention
-          </span>
-          <span v-else>GitHub org coverage</span>
-          <span v-if="coverageBanner.unknownEnterprises > 0" class="font-normal text-carbon-2">
-            — {{ coverageBanner.unknownEnterprises }} enterprise{{ coverageBanner.unknownEnterprises === 1 ? '' : 's' }} with unknown/stale coverage (no completeness claim possible until rechecked)
-          </span>
-        </div>
-        <div v-if="Object.keys(coverageBanner.stateCounts).length" class="mt-1.5 flex flex-wrap gap-1.5">
-          <UiBadge
-            v-for="(count, state) in coverageBanner.stateCounts"
-            :key="state"
-            :kind="COVERAGE_STATE_BADGE[state as CoverageOrgObservation['state']]"
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-carbon-2">
+            <span class="font-bold text-carbon">{{ coverageBanner.words?.title }}.</span>
+            {{ coverageBanner.words?.detail }}
+          </p>
+          <UiButton
+            kind="secondary"
+            size="sm"
+            :disabled="recheckingCoverage.size > 0"
+            data-testid="admin-recon-coverage-recheck-all"
+            @click="recheckUnknownCoverage()"
           >
-            {{ count }} {{ COVERAGE_STATE_LABEL[state as CoverageOrgObservation['state']] }}
-          </UiBadge>
+            {{ recheckingCoverage.size > 0 ? 'Checking…' : 'Recheck now' }}
+          </UiButton>
         </div>
-        <p class="mt-1.5 text-xs text-carbon-3">See the Coverage column below for per-enterprise detail and a Recheck action; each org row's remediation uses the existing Edit / Discover / Delete actions.</p>
       </div>
 
-      <!-- Region admins get only picker fields from this read (the org form's
-           Enterprise select), so the table itself is platform-admin only. -->
       <template v-if="isPlatformAdmin">
-      <!-- ---------- ENTERPRISES ---------- -->
       <div class="flex items-baseline justify-between mb-2">
-        <h2 class="text-sm font-bold text-carbon">Enterprises</h2>
-        <span class="text-[11px] text-carbon-3">credential-custody unit · github holds the billing PAT here</span>
+        <h2 id="enterprises" class="text-sm font-bold text-carbon scroll-mt-20">Enterprises</h2>
+        <span class="text-[11px] text-carbon-3">Each one holds the key TokenScope reads that provider's bill with</span>
       </div>
       <UiFetchErrorBanner :error="entError" label="provider enterprises" @retry="refreshEnterprises()" />
       <UiCard class="mb-6">
         <AdminPageSkeleton v-if="!entError && entData == null" :rows="3" :toolbar="false" />
-        <div v-else-if="entData?.enterprises.length" class="overflow-x-auto">
+        <div v-else-if="entData?.enterprises.length">
           <table class="w-full text-sm">
             <thead>
               <tr class="text-[11px] uppercase tracking-wide text-carbon-3 text-left border-b border-calm-2">
                 <th scope="col" class="py-2 pr-3 font-bold">Provider</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Name</th>
-                <th scope="col" class="py-2 pr-3 font-bold">External id</th>
-                <th scope="col" class="py-2 pr-3 font-bold">Credential</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Mode</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Key</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Orgs</th>
@@ -1482,27 +1295,26 @@ function onBackfillSaved() {
                 class="border-b border-calm-2 hover:bg-calm-2/40"
                 :data-testid="`admin-recon-ent-${e.id}`"
               >
-                <td class="py-2 pr-3"><UiBadge kind="neutral">{{ e.provider }}</UiBadge></td>
-                <td class="py-2 pr-3 font-bold text-carbon">{{ e.displayName }}</td>
-                <td class="py-2 pr-3 font-mono text-xs truncate max-w-[180px]">{{ e.externalId }}</td>
-                <td class="py-2 pr-3 font-mono text-xs">
-                  {{ e.credentialSecretName ?? '—' }}
-                  <!-- App-mode auth indicator (mig 0078). github-app = GitHub App
-                       installation tokens; otherwise the classic PAT path. -->
-                  <UiBadge
-                    v-if="e.credentialKind === 'github-app'"
-                    kind="harmony"
-                    class="ml-1"
-                    title="Authenticates via a GitHub App (installation tokens), not a classic PAT."
-                  >App</UiBadge>
+                <td class="py-2 pr-3"><UiBadge kind="neutral">{{ providerName(e.provider) }}</UiBadge></td>
+                <td class="py-2 pr-3 min-w-0">
+                  <div class="font-bold text-carbon">{{ e.displayName }}</div>
+                  <div class="font-mono text-[11px] text-carbon-3 truncate max-w-[260px]" :title="`${e.externalId}${e.credentialSecretName ? ` · ${e.credentialSecretName}` : ''}`">
+                    {{ e.externalId }}<template v-if="e.credentialSecretName"> · {{ e.credentialSecretName }}</template>
+                    <UiBadge
+                      v-if="e.credentialKind === 'github-app'"
+                      kind="harmony"
+                      class="ml-1"
+                      title="Authenticates via a GitHub App (installation tokens), not a classic PAT."
+                    >App</UiBadge>
+                  </div>
                 </td>
-                <td class="py-2 pr-3 font-mono text-xs">{{ e.reconciliationMode }}</td>
+                <td class="py-2 pr-3 text-xs">{{ reconciliationModeWords(e.reconciliationMode) }}</td>
                 <td class="py-2 pr-3">
                   <UiBadge :kind="e.keyPresent ? 'rag-green' : 'rag-red'">{{ e.keyPresent ? '✓' : '✗' }}</UiBadge>
                 </td>
                 <td class="py-2 pr-3 font-mono text-xs">{{ e.orgCount }}</td>
                 <td v-if="isPlatformAdmin" class="py-2 pr-3" :data-testid="`admin-recon-ent-coverage-${e.id}`">
-                  <span v-if="e.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only (org installations are a GitHub App concept).">n/a</span>
+                  <span v-if="e.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only (org installations are a GitHub App concept).">Not applicable</span>
                   <template v-else>
                     <div class="flex items-center gap-1.5">
                       <UiBadge
@@ -1527,77 +1339,77 @@ function onBackfillSaved() {
                     </div>
                   </template>
                 </td>
-                <td class="py-2 pr-3 text-right whitespace-nowrap">
-                  <UiButton
-                    v-if="isPlatformAdmin"
-                    kind="ghost"
-                    size="sm"
-                    :data-testid="`admin-recon-ent-edit-${e.id}`"
-                    @click="openEditEnterprise(e)"
-                  >
-                    Edit
-                  </UiButton>
-                  <UiButton
-                    v-if="e.provider === 'github' && isPlatformAdmin"
-                    kind="ghost"
-                    size="sm"
-                    :disabled="discoveringOrgs.has(e.id)"
-                    :title="discoverTitle(e.credentialKind)"
-                    :data-testid="`admin-recon-ent-discover-${e.id}`"
-                    @click="discoverOrgs(e)"
-                  >
-                    {{ discoveringOrgs.has(e.id) ? 'Discovering…' : 'Discover Copilot orgs' }}
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin && e.provider === 'github'"
-                    kind="ghost"
-                    size="sm"
-                    :disabled="verifying.has(e.id)"
-                    title="Run a LIVE, key-safe health probe: shows exactly where this enterprise's reconciliation pipeline breaks (egress / auth / metrics-empty / no-teammate-match). Worker logs are inaccessible — this is the live signal."
-                    :data-testid="`admin-recon-ent-verify-${e.id}`"
-                    @click="verifyEnterprise(e)"
-                  >
-                    {{ verifying.has(e.id) ? 'Verifying…' : 'Verify' }}
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin && e.provider === 'github' && e.reconciliationMode === 'reconciled'"
-                    kind="ghost"
-                    size="sm"
-                    :disabled="loadingUnresolved.has(e.id)"
-                    title="List the github Copilot logins with spend/seats that AREN'T bound to a teammate yet, and map each to an existing teammate so their spend attributes."
-                    :data-testid="`admin-recon-ent-unresolved-${e.id}`"
-                    @click="loadUnresolved(e)"
-                  >
-                    {{ loadingUnresolved.has(e.id) ? 'Loading…' : 'Unresolved users' }}
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin && e.provider === 'github' && e.reconciliationMode === 'reconciled'"
-                    kind="ghost"
-                    size="sm"
-                    :data-testid="`backfill-btn-${e.id}`"
-                    title="Pull this enterprise's historical provider usage from a chosen date."
-                    @click="openBackfillEnterprise(e)"
-                  >
-                    Backfill
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin && e.orgCount === 0"
-                    kind="ghost"
-                    size="sm"
-                    :disabled="deleting.has(e.id)"
-                    :data-testid="`admin-recon-ent-delete-${e.id}`"
-                    @click="deleteEnterprise(e)"
-                  >
-                    {{ deleting.has(e.id) ? '…' : 'Delete' }}
-                  </UiButton>
-                  <span
-                    v-else-if="isPlatformAdmin"
-                    class="text-[11px] text-carbon-3 italic cursor-help ml-1"
-                    title="This enterprise has linked orgs. Re-link or delete them first (the API would 409)."
-                    :data-testid="`admin-recon-ent-delete-blocked-${e.id}`"
-                  >
-                    linked
-                  </span>
+                <td class="py-2 text-right whitespace-nowrap">
+                  <details class="relative inline-block text-left" :data-testid="`admin-recon-ent-menu-${e.id}`">
+                    <summary
+                      class="list-none cursor-pointer select-none rounded-md border border-calm-2 bg-white px-3 py-1 text-xs font-semibold text-carbon hover:bg-calm-2/40"
+                      :aria-label="`Actions for ${e.displayName}`"
+                    >Actions ▾</summary>
+                    <div class="absolute right-0 z-20 mt-1 w-56 rounded-md border border-calm-2 bg-white py-1 shadow-lg flex flex-col text-sm" role="menu">
+                      <button
+                        v-if="isPlatformAdmin"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40 disabled:opacity-50"
+                        :data-testid="`admin-recon-ent-edit-${e.id}`"
+                        @click="closeMenu($event); openEditEnterprise(e)"
+                      >Edit</button>
+                      <button
+                        v-if="e.provider === 'github' && isPlatformAdmin"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40 disabled:opacity-50"
+                        :disabled="discoveringOrgs.has(e.id)"
+                        :title="discoverTitle(e.credentialKind)"
+                        :data-testid="`admin-recon-ent-discover-${e.id}`"
+                        @click="closeMenu($event); discoverOrgs(e)"
+                      >{{ discoveringOrgs.has(e.id) ? 'Discovering…' : 'Discover Copilot orgs' }}</button>
+                      <button
+                        v-if="isPlatformAdmin && e.provider === 'github'"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40 disabled:opacity-50"
+                        :disabled="verifying.has(e.id)"
+                        title="Run a live health check that shows where this enterprise's reading breaks (no connection, key refused, no data, no matching people). The key is never shown."
+                        :data-testid="`admin-recon-ent-verify-${e.id}`"
+                        @click="closeMenu($event); verifyEnterprise(e)"
+                      >{{ verifying.has(e.id) ? 'Verifying…' : 'Verify' }}</button>
+                      <button
+                        v-if="isPlatformAdmin && e.provider === 'github' && e.reconciliationMode === 'reconciled'"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40 disabled:opacity-50"
+                        :disabled="loadingUnresolved.has(e.id)"
+                        title="List the GitHub Copilot logins with spend or seats that are not matched to a teammate yet, and match each to one so their spend is attributed."
+                        :data-testid="`admin-recon-ent-unresolved-${e.id}`"
+                        @click="closeMenu($event); loadUnresolved(e)"
+                      >{{ loadingUnresolved.has(e.id) ? 'Loading…' : 'Unresolved users' }}</button>
+                      <button
+                        v-if="isPlatformAdmin && e.provider === 'github' && e.reconciliationMode === 'reconciled'"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40"
+                        :data-testid="`backfill-btn-${e.id}`"
+                        title="Pull this enterprise's historical provider usage from a chosen date."
+                        @click="closeMenu($event); openBackfillEnterprise(e)"
+                      >Backfill</button>
+                      <button
+                        v-if="isPlatformAdmin && e.orgCount === 0"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left text-brand-hunger hover:bg-calm-2/40 disabled:opacity-50"
+                        :disabled="deleting.has(e.id)"
+                        :data-testid="`admin-recon-ent-delete-${e.id}`"
+                        @click="closeMenu($event); deleteEnterprise(e)"
+                      >{{ deleting.has(e.id) ? '…' : 'Delete' }}</button>
+                      <span
+                        v-else-if="isPlatformAdmin"
+                        class="px-3 py-1.5 text-[11px] text-carbon-3 italic cursor-help"
+                        title="This enterprise has linked orgs. Re-link or delete them first (the API would 409)."
+                        :data-testid="`admin-recon-ent-delete-blocked-${e.id}`"
+                      >Cannot delete while orgs are linked</span>
+                    </div>
+                  </details>
                 </td>
               </tr>
             </tbody>
@@ -1613,24 +1425,21 @@ function onBackfillSaved() {
       </UiCard>
       </template>
 
-      <!-- ---------- ORGS ---------- -->
       <div class="flex items-baseline justify-between mb-2">
         <h2 class="text-sm font-bold text-carbon">Orgs</h2>
-        <span class="text-[11px] text-carbon-3">what events attribute to · anthropic carries the live health badge</span>
+        <span class="text-[11px] text-carbon-3">The organisations your usage is counted against. Anthropic ones show a live health check.</span>
       </div>
       <UiFetchErrorBanner :error="orgsError" label="provider orgs" @retry="refreshOrgs()" />
       <UiFetchErrorBanner :error="anthHealthError" label="Anthropic org health" @retry="refreshAnthHealth()" />
       <UiCard>
         <AdminPageSkeleton v-if="!orgsError && orgsData == null" :rows="3" :toolbar="false" />
-        <div v-else-if="orgsData?.orgs.length" class="overflow-x-auto">
+        <div v-else-if="orgsData?.orgs.length">
           <table class="w-full text-sm">
             <thead>
               <tr class="text-[11px] uppercase tracking-wide text-carbon-3 text-left border-b border-calm-2">
                 <th scope="col" class="py-2 pr-3 font-bold">Provider</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Name</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Variant</th>
-                <th scope="col" class="py-2 pr-3 font-bold">Enterprise</th>
-                <th scope="col" class="py-2 pr-3 font-bold">Credential</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Region</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Mode</th>
                 <th scope="col" class="py-2 pr-3 font-bold">Key</th>
@@ -1646,31 +1455,25 @@ function onBackfillSaved() {
                 class="border-b border-calm-2 hover:bg-calm-2/40"
                 :data-testid="`admin-recon-org-${o.id}`"
               >
-                <td class="py-2 pr-3"><UiBadge kind="neutral">{{ o.provider }}</UiBadge></td>
+                <td class="py-2 pr-3"><UiBadge kind="neutral">{{ providerName(o.provider) }}</UiBadge></td>
                 <td class="py-2 pr-3">
                   <div class="font-bold text-carbon">{{ o.displayName }}</div>
-                  <div class="font-mono text-[11px] text-carbon-3 truncate max-w-[200px]">{{ o.externalOrgId }}</div>
+                  <div class="font-mono text-[11px] text-carbon-3 truncate max-w-[260px]" :title="o.externalOrgId">{{ o.externalOrgId }}</div>
+                  <div v-if="o.enterprise" class="text-[11px] text-carbon-3 truncate max-w-[260px]">in {{ o.enterprise.displayName }} (the enterprise's key is used)</div>
+                  <div v-else-if="o.credentialSecretName" class="font-mono text-[11px] text-carbon-3 truncate max-w-[260px]">{{ o.credentialSecretName }}</div>
                 </td>
                 <td class="py-2 pr-3">
                   <UiBadge v-if="o.provider === 'anthropic'" :kind="o.apiKind === 'enterprise-analytics' ? 'rag-green' : 'neutral'">
                     {{ orgVariant(o) }}
                   </UiBadge>
-                  <span v-else class="text-carbon-3 italic text-xs" title="Anthropic only — Copilot has a single billing API, so there's no variant.">n/a</span>
-                </td>
-                <td class="py-2 pr-3 text-xs">
-                  <span v-if="o.enterprise">{{ o.enterprise.displayName }}</span>
-                  <span v-else class="text-carbon-3">—</span>
-                </td>
-                <td class="py-2 pr-3 font-mono text-xs">
-                  <span v-if="o.provider === 'github'" class="text-carbon-3 italic" title="GitHub uses ONE billing PAT on the enterprise (it reads every org) — see the Key column. There's no org-level credential.">via enterprise</span>
-                  <span v-else>{{ o.credentialSecretName ?? '—' }}</span>
+                  <span v-else class="text-carbon-3 italic text-xs" title="Anthropic only — Copilot has a single billing API, so there's no variant.">Not applicable</span>
                 </td>
                 <td class="py-2 pr-3">
                   <span v-if="o.regionCode" class="text-xs font-mono">{{ o.regionCode }}</span>
                   <span v-else-if="o.provider === 'github'" class="text-carbon-3 italic text-xs" title="No region yet — open Edit to set this org's region home (where its Copilot cost belongs).">set in Edit</span>
-                  <span v-else class="text-carbon-3 italic text-xs" title="Region home is a GitHub/Copilot concept (the per-org billing region). Anthropic attributes by teammate, not org.">n/a</span>
+                  <span v-else class="text-carbon-3 italic text-xs" title="Region home is a GitHub/Copilot concept (the per-org billing region). Anthropic attributes by teammate, not org.">Not applicable</span>
                 </td>
-                <td class="py-2 pr-3 font-mono text-xs">{{ o.reconciliationMode }}</td>
+                <td class="py-2 pr-3 text-xs">{{ reconciliationModeWords(o.reconciliationMode) }}</td>
                 <td class="py-2 pr-3">
                   <UiBadge :kind="o.keyPresent ? 'rag-green' : 'rag-red'">{{ o.keyPresent ? '✓' : '✗' }}</UiBadge>
                   <span v-if="orgHealth(o)?.keyFormatOk === false" class="ml-1">
@@ -1679,8 +1482,6 @@ function onBackfillSaved() {
                 </td>
                 <td class="py-2 pr-3">
                   <span v-if="o.provider === 'github'" class="text-carbon-3 italic text-xs" title="GitHub reconciles via the enterprise PAT — health is at the enterprise, not per-org. The Key column shows the PAT is wired.">via enterprise</span>
-                  <!-- anthropic: the verdict is joined from the health read by
-                       externalOrgId, so it has its own loading and error state. -->
                   <UiBadge
                     v-else-if="orgHealth(o)"
                     :kind="colorBadge[orgHealth(o)!.color]"
@@ -1697,10 +1498,9 @@ function onBackfillSaved() {
                     :data-testid="`admin-recon-org-health-loading-${o.id}`"
                   ><span class="sr-only">Checking health…</span></span>
                   <span v-else-if="anthHealthError" class="text-brand-hunger italic text-xs" title="The health read failed — Retry above.">unavailable</span>
-                  <span v-else class="text-carbon-3 italic text-xs">—</span>
                 </td>
                 <td v-if="isPlatformAdmin" class="py-2 pr-3" :data-testid="`admin-recon-org-coverage-${o.id}`">
-                  <span v-if="o.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only.">n/a</span>
+                  <span v-if="o.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only.">Not applicable</span>
                   <template v-else-if="orgCoverage(o)">
                     <UiBadge :kind="COVERAGE_STATE_BADGE[orgCoverage(o)!.state]" :title="COVERAGE_REMEDIATION_HINT[orgCoverage(o)!.state]">
                       {{ COVERAGE_STATE_LABEL[orgCoverage(o)!.state] }}
@@ -1711,36 +1511,41 @@ function onBackfillSaved() {
                   </template>
                   <span v-else class="text-carbon-3 italic text-xs" title="Not yet observed by a coverage sweep/recheck.">not yet observed</span>
                 </td>
-                <td class="py-2 pr-3 text-right whitespace-nowrap">
-                  <UiButton
-                    v-if="isPlatformAdmin || o.regionId"
-                    kind="ghost"
-                    size="sm"
-                    :data-testid="`admin-recon-org-edit-${o.id}`"
-                    @click="openEditOrg(o)"
-                  >
-                    Edit
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin && o.provider === 'anthropic' && o.reconciliationMode === 'reconciled'"
-                    kind="ghost"
-                    size="sm"
-                    :data-testid="`backfill-btn-${o.id}`"
-                    title="Pull this org's historical provider usage from a chosen date."
-                    @click="openBackfillOrg(o)"
-                  >
-                    Backfill
-                  </UiButton>
-                  <UiButton
-                    v-if="isPlatformAdmin || o.regionId"
-                    kind="ghost"
-                    size="sm"
-                    :disabled="deleting.has(o.id)"
-                    :data-testid="`admin-recon-org-delete-${o.id}`"
-                    @click="deleteOrg(o)"
-                  >
-                    {{ deleting.has(o.id) ? '…' : 'Delete' }}
-                  </UiButton>
+                <td class="py-2 text-right whitespace-nowrap">
+                  <details class="relative inline-block text-left" :data-testid="`admin-recon-org-menu-${o.id}`">
+                    <summary
+                      class="list-none cursor-pointer select-none rounded-md border border-calm-2 bg-white px-3 py-1 text-xs font-semibold text-carbon hover:bg-calm-2/40"
+                      :aria-label="`Actions for ${o.displayName}`"
+                    >Actions ▾</summary>
+                    <div class="absolute right-0 z-20 mt-1 w-44 rounded-md border border-calm-2 bg-white py-1 shadow-lg flex flex-col text-sm" role="menu">
+                      <button
+                        v-if="isPlatformAdmin || o.regionId"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40"
+                        :data-testid="`admin-recon-org-edit-${o.id}`"
+                        @click="closeMenu($event); openEditOrg(o)"
+                      >Edit</button>
+                      <button
+                        v-if="isPlatformAdmin && o.provider === 'anthropic' && o.reconciliationMode === 'reconciled'"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40"
+                        :data-testid="`backfill-btn-${o.id}`"
+                        title="Pull this org's historical provider usage from a chosen date."
+                        @click="closeMenu($event); openBackfillOrg(o)"
+                      >Backfill</button>
+                      <button
+                        v-if="isPlatformAdmin || o.regionId"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left text-brand-hunger hover:bg-calm-2/40 disabled:opacity-50"
+                        :disabled="deleting.has(o.id)"
+                        :data-testid="`admin-recon-org-delete-${o.id}`"
+                        @click="closeMenu($event); deleteOrg(o)"
+                      >{{ deleting.has(o.id) ? '…' : 'Delete' }}</button>
+                    </div>
+                  </details>
                 </td>
               </tr>
             </tbody>
@@ -1757,7 +1562,6 @@ function onBackfillSaved() {
         </div>
       </UiCard>
 
-      <!-- ---------- RECENT BACKFILLS (platform-admin only, like its read) ---------- -->
       <template v-if="isPlatformAdmin">
         <div class="flex items-baseline justify-between mb-2 mt-6">
           <h2 class="text-sm font-bold text-carbon">Recent backfills</h2>
@@ -1800,7 +1604,6 @@ function onBackfillSaved() {
     </div>
     </template>
 
-    <!-- Onboarding dialogs -->
     <ProviderEnterpriseDialog
       :open="entDialogOpen"
       :target="entEditTarget"
@@ -1827,9 +1630,6 @@ function onBackfillSaved() {
       @saved="onBackfillSaved"
     />
 
-    <!-- GitHub enterprise VERIFY result — a key-safe classified health probe. Shows the
-         verdict badge + one line per pipeline stage so the admin can see exactly WHERE the
-         reconciliation pipeline breaks without any (NSP-locked) worker-log access. -->
     <div
       v-if="verifyResult"
       class="fixed inset-0 z-50 flex items-center justify-center bg-carbon/40 p-4"
@@ -1857,7 +1657,6 @@ function onBackfillSaved() {
         </div>
 
         <ul class="space-y-2 text-sm" data-testid="admin-recon-verify-stages">
-          <!-- credential -->
           <li class="flex items-start gap-2">
             <UiBadge :kind="verifyResult.stages.credential.ok ? 'rag-green' : 'rag-red'">
               {{ verifyResult.stages.credential.ok ? '✓' : '✗' }}
@@ -1869,7 +1668,6 @@ function onBackfillSaved() {
               </span>
             </div>
           </li>
-          <!-- appAuth (App mode only) -->
           <li v-if="verifyResult.stages.appAuth" class="flex items-start gap-2">
             <UiBadge :kind="verifyResult.stages.appAuth.ok ? 'rag-green' : 'rag-red'">
               {{ verifyResult.stages.appAuth.ok ? '✓' : '✗' }}
@@ -1881,7 +1679,6 @@ function onBackfillSaved() {
               </span>
             </div>
           </li>
-          <!-- licenses / seats -->
           <li class="flex items-start gap-2">
             <UiBadge :kind="verifyResult.stages.licenses.ok ? 'rag-green' : 'rag-red'">
               {{ verifyResult.stages.licenses.ok ? '✓' : '✗' }}
@@ -1894,7 +1691,6 @@ function onBackfillSaved() {
                   {{ verifyResult.stages.licenses.selfClaimed }} claimed by the teammate only (not counted until an admin binds them)</template>
               </span>
               <span v-else class="text-brand-hunger">— {{ stageReason(verifyResult.stages.licenses.reason) }}</span>
-              <!-- actionable, key-safe remediation hint (App-mode externalIdentities org-admin-read denial) -->
               <p
                 v-if="verifyResult.stages.licenses.hint"
                 class="mt-1 rounded-md bg-brand-harmony-sheer border-l-2 border-brand-harmony px-2 py-1 text-[11px] text-carbon-2"
@@ -1904,14 +1700,12 @@ function onBackfillSaved() {
               </p>
             </div>
           </li>
-          <!-- metrics -->
           <li class="flex items-start gap-2">
             <UiBadge :kind="verifyResult.stages.metrics.skipped ? 'rag-amber' : verifyResult.stages.metrics.ok ? (verifyResult.stages.metrics.matchedRecords ? 'rag-green' : 'rag-amber') : 'rag-red'">
               {{ verifyResult.stages.metrics.skipped ? '!' : verifyResult.stages.metrics.ok ? (verifyResult.stages.metrics.matchedRecords ? '✓' : '!') : '✗' }}
             </UiBadge>
             <div>
               <span class="font-bold text-carbon">{{ verifyResult.credentialKind === 'github-app' ? 'users-1-day' : 'ai_credit/usage' }}</span>
-              <!-- skipped: never render fabricated counts — say WHY the read wasn't attempted -->
               <span v-if="verifyResult.stages.metrics.skipped" class="text-carbon-2">
                 — skipped · {{ verifyResult.stages.metrics.reason ? stageReason(verifyResult.stages.metrics.reason) : 'no roster-matched login to probe' }}
               </span>
@@ -1923,9 +1717,6 @@ function onBackfillSaved() {
               <span v-else class="text-brand-hunger">— {{ stageReason(verifyResult.stages.metrics.reason) }}</span>
             </div>
           </li>
-          <!-- coverage (Workstream D) — a cheap, persisted-only read; NOT re-probed by
-               Verify itself (see the field doc in github-health.ts). Recheck below runs
-               the live probe on demand. -->
           <li class="flex items-start gap-2" data-testid="admin-recon-verify-coverage">
             <UiBadge :kind="verifyResult.coverage.available && !verifyResult.coverage.stale ? (verifyResult.coverage.nonConnected > 0 ? 'rag-amber' : 'rag-green') : 'neutral'">
               {{ verifyResult.coverage.available && !verifyResult.coverage.stale ? (verifyResult.coverage.nonConnected > 0 ? '!' : '✓') : '?' }}
@@ -1950,9 +1741,6 @@ function onBackfillSaved() {
       </div>
     </div>
 
-    <!-- UNRESOLVED Copilot users — the live github logins with spend/seats not yet bound to a
-         teammate. Each row has a teammate picker → Map (POST writes the enterprise lane), then
-         the reconciler attributes their spend. Key-safe: no secrets in the payload. -->
     <div
       v-if="unresolvedResult"
       class="fixed inset-0 z-50 flex items-center justify-center bg-carbon/40 p-4"
@@ -1996,9 +1784,6 @@ function onBackfillSaved() {
                 <div v-if="l.selfClaimedBy" class="text-[11px] text-carbon-2 truncate" :data-testid="`admin-recon-unresolved-claimed-${l.login}`">
                   Claimed by {{ l.selfClaimedBy }}, unverified: its overage share stays Unallocated until mapped
                 </div>
-                <!-- Self-asserted github profile text. Labelled as such because it looks
-                     authoritative and is not: it informs the admin's choice, it never makes
-                     one. See getUserProfile in github-client.ts. -->
                 <div v-if="l.profileName || l.profileEmail" class="text-[11px] text-carbon-2 truncate">
                   <span v-if="l.profileName">{{ l.profileName }}</span>
                   <span v-if="l.profileEmail"><span v-if="l.profileName"> · </span>{{ l.profileEmail }}</span>
@@ -2021,7 +1806,6 @@ function onBackfillSaved() {
               </UiButton>
             </div>
 
-            <!-- Teammate picker (opens inline under the login being mapped). -->
             <div v-if="mapSearchFor === l.login" class="mt-2 pl-1">
               <input
                 v-model="mapQuery"
@@ -2050,13 +1834,6 @@ function onBackfillSaved() {
                   </UiButton>
                 </li>
               </ul>
-              <!-- Shown ALONGSIDE any teammate matches, not only when there are none: the
-                   teammate search is a substring match, so one unrelated hit would otherwise
-                   hide the directory result the admin is actually looking for. Anyone already
-                   returned above is filtered out server-side, but that is a de-duplication
-                   courtesy over one page of results, not a guarantee, which is why the label
-                   says what the action DOES rather than asserting the person is not already a
-                   teammate. -->
               <p v-if="mapDirectory.length" class="text-[12px] text-carbon-3 mt-2">
                 Found in the directory (adding one assigns the login to them):
               </p>
@@ -2079,9 +1856,6 @@ function onBackfillSaved() {
                   </UiButton>
                 </li>
               </ul>
-              <!-- Shown on ANY directory failure, even when teammates matched: a silent
-                   omission would read as "this person is not in the directory", which is the one
-                   outcome that misleads. -->
               <p
                 v-if="mapDirectoryError"
                 class="text-[12px] text-brand-hunger mt-2"

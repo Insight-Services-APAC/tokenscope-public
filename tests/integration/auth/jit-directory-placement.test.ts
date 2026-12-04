@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * Spec P9: a first sign-in with no bill row to adopt is homed where the directory
- * places them, under a 3 s budget that covers the Graph token mint; any directory
- * failure falls back to the default region, a database failure still throws.
- */
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -15,9 +10,9 @@ import { manualPlacementSql } from '../../../server/reconciliation/placement-man
 import { DeadlinePassedError } from '../../../server/utils/resilient-fetch'
 
 let t: TestDb
-let regionAId: string // 'a-region': the default
+let regionAId: string
 let regionBId: string
-let unitB1Id: string // cost-owning, in b-region, owned by OWNER_OID
+let unitB1Id: string
 let seq = 0
 
 const OWNER_OID = '9a1e0000-0000-4000-8000-0000000000a1'
@@ -40,7 +35,6 @@ const dirUser = (oid: string, over: Partial<DirectoryUser> = {}): DirectoryUser 
   ...over,
 })
 
-/** A directory of `users` whose managers are `managers` (oid → manager oid). */
 function directory(users: DirectoryUser[], managers: Record<string, string> = {}): JitDirectory & { calls: string[] } {
   const calls: string[] = []
   return {
@@ -152,9 +146,72 @@ describe('JIT creation places from the directory', () => {
     const oid = nextOid()
     process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL = `${oid}@x.test`
     const d = directory([dirUser(oid)], { [oid]: OWNER_OID })
-    const r = await resolveOrCreateTeammate(t.db, { oid, email: `${oid}@x.test` }, { directory: d })
+    const r = await resolveOrCreateTeammate(t.db, { oid, email: `${oid}@x.test` }, { directory: d }, async () => dirUser(oid))
     expect(r.role).toBe('platform-admin')
     expect(r.regionId).toBe(regionBId)
+  })
+
+  it('a token email matching the bootstrap address is not elevated when the directory maps it to another oid', async () => {
+    const oid = nextOid()
+    const realAdminOid = nextOid()
+    process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL = `${oid}@x.test`
+    const r = await resolveOrCreateTeammate(t.db, { oid, email: `${oid}@x.test` }, { directory: directory([]) }, async () => dirUser(realAdminOid))
+    expect(r.role).toBe('developer')
+  })
+
+  it('a token email matching the bootstrap address is not elevated when the directory has no such user (absence, not outage)', async () => {
+    const oid = nextOid()
+    process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL = `${oid}@x.test`
+    const r = await resolveOrCreateTeammate(t.db, { oid, email: `${oid}@x.test` }, { directory: directory([]) }, async () => null)
+    expect(r.role).toBe('developer')
+  })
+
+  it('a directory outage on the bootstrap sign-in refuses with 503 and creates no row; the next sign-in makes the admin', async () => {
+    const oid = nextOid()
+    process.env.NUXT_BOOTSTRAP_ADMIN_EMAIL = `${oid}@x.test`
+    const claims = { oid, email: `${oid}@x.test` }
+    await expect(
+      resolveOrCreateTeammate(t.db, claims, { directory: directory([]) }, async () => { throw new Error('graph down') }),
+    ).rejects.toMatchObject({ statusCode: 503 })
+    const [n] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM teammate WHERE entra_oid = ${oid}`
+    expect(n!.n).toBe('0')
+    const r = await resolveOrCreateTeammate(t.db, claims, { directory: directory([dirUser(oid)]) }, async () => dirUser(oid))
+    expect(r.role).toBe('platform-admin')
+  })
+
+  it('a directory outage while adopting a bill row refuses with 503 and leaves the placeholder', async () => {
+    const oid = nextOid()
+    const email = `outage-${oid}@x.test`
+    await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, source, provisional)
+      VALUES ('bill:' || gen_random_uuid(), ${email}, 'Bill', ${regionBId}::uuid, ${unitB1Id}::uuid, 'bill', false)`
+    await expect(
+      resolveOrCreateTeammate(t.db, { oid, email }, { directory: directory([]) }, async () => { throw new Error('graph down') }),
+    ).rejects.toMatchObject({ statusCode: 503 })
+    const [row] = await t.client<{ entra_oid: string }[]>`SELECT entra_oid FROM teammate WHERE lower(email) = ${email}`
+    expect(row!.entra_oid).toMatch(/^bill:/)
+  })
+
+  it('a bill row is not adopted when the directory maps the claimed email to another oid', async () => {
+    const oid = nextOid()
+    const email = `victim-${oid}@x.test`
+    await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, source, provisional)
+      VALUES ('bill:' || gen_random_uuid(), ${email}, 'Bill', ${regionBId}::uuid, ${unitB1Id}::uuid, 'bill', false)`
+    await expect(
+      resolveOrCreateTeammate(t.db, { oid, email }, { directory: directory([]) }, async () => dirUser(nextOid(), { email })),
+    ).rejects.toThrow(/already owned by another identity/)
+    const [row] = await t.client<{ entra_oid: string }[]>`SELECT entra_oid FROM teammate WHERE lower(email) = ${email}`
+    expect(row!.entra_oid).toMatch(/^bill:/)
+  })
+
+  it('a bill row is adopted when the directory confirms the mail for the signing-in oid', async () => {
+    const oid = nextOid()
+    const email = `confirmed-${oid}@x.test`
+    await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, source, provisional)
+      VALUES ('bill:' || gen_random_uuid(), ${email}, 'Bill', ${regionBId}::uuid, ${unitB1Id}::uuid, 'bill', false)`
+    const r = await resolveOrCreateTeammate(t.db, { oid, email }, { directory: directory([]) }, async () => dirUser(oid, { email }))
+    expect(r.created).toBe(false)
+    const [row] = await t.client<{ entra_oid: string }[]>`SELECT entra_oid FROM teammate WHERE lower(email) = ${email}`
+    expect(row!.entra_oid).toBe(oid)
   })
 
   it('a person placed at sign-in is neither a re-enrichment candidate nor "placed by hand"', async () => {
@@ -212,14 +269,12 @@ describe('JIT creation falls back to the default region', () => {
     expect(Date.now() - started).toBeLessThan(2_000)
     expect(seen).toHaveLength(1)
     expect(seen[0]!.signal!.aborted).toBe(true)
-    // The budget starts after the config loads, so bound the deadline by when the call returned.
     expect(seen[0]!.deadline).toBeGreaterThanOrEqual(started + 300)
     expect(seen[0]!.deadline).toBeLessThanOrEqual(Date.now())
     await expectDefault(r.teammateId, 'timeout')
   })
 
   it('a call that fails with its own timeout at the deadline, before the budget timer, is still a timeout', async () => {
-    // Busy-waits to the deadline so the rejection settles before the budget timer can fire.
     const failAtDeadline = (make: () => Error): JitDirectory => ({
       getUser: async (_oid, call) => {
         while (Date.now() < call.deadline!) { /* spin */ }
@@ -313,7 +368,7 @@ describe('what P9 leaves alone', () => {
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, source, provisional)
       VALUES ('bill:' || gen_random_uuid(), ${email}, 'Bill', ${regionBId}::uuid, ${unitB1Id}::uuid, 'bill', false)`
     const d = directory([dirUser(oid, { department: 'B Dept' })])
-    const r = await resolveOrCreateTeammate(t.db, { oid, email }, { directory: d })
+    const r = await resolveOrCreateTeammate(t.db, { oid, email }, { directory: d }, async () => dirUser(oid, { email }))
     expect(r.created).toBe(false)
     expect(d.calls).toEqual([])
     const home = await homeOf(r.teammateId)

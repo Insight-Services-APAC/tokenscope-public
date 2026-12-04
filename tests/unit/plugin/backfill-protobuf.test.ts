@@ -1,16 +1,3 @@
-/*
- * /tokenscope:backfill — OTLP/protobuf wire-format unit tests (durable emission
- * auth). Proves the hand-rolled encoder produces a valid ExportLogsServiceRequest
- * that decodes back IDENTICALLY to what the joiner (server/azure/reader.ts) reads
- * out of the OTelLogs table: resource attrs as strings, token counts as int64,
- * cost as double, body/event.name as strings, time_unix_nano as fixed64.
- *
- * We use a tiny INLINE protobuf decoder (not @opentelemetry/*, which the plugin
- * must never depend on) so the round-trip is self-contained and the test fails
- * loudly if a field number / wire type drifts from the OTLP schema subset.
- *
- * Pure: no network, no live OTLP endpoint.
- */
 import { describe, it, expect } from 'vitest'
 import {
   recordFromTranscriptLine,
@@ -18,7 +5,6 @@ import {
   encodeExportLogsServiceRequest,
 } from '../../../plugin/scripts/backfill.mjs'
 
-// ── tiny inline protobuf decoder (wireType 0/1/2 only) ──────────────────────
 type Field = { wireType: number; value: bigint | Buffer }
 
 function readVarint(buf: Buffer, pos: number): { value: bigint; pos: number } {
@@ -34,7 +20,6 @@ function readVarint(buf: Buffer, pos: number): { value: bigint; pos: number } {
   return { value: result, pos: p }
 }
 
-/** Decode a message into a map of fieldNumber → Field[] (repeated-aware). */
 function decodeMessage(buf: Buffer): Map<number, Field[]> {
   const out = new Map<number, Field[]>()
   let pos = 0
@@ -70,7 +55,6 @@ function decodeMessage(buf: Buffer): Map<number, Field[]> {
 const asBuf = (f: Field) => f.value as Buffer
 const str = (b: Buffer) => b.toString('utf8')
 
-/** Decode an AnyValue → { kind, value }. */
 function decodeAnyValue(buf: Buffer): { kind: string; value: unknown } {
   const m = decodeMessage(buf)
   if (m.has(1)) return { kind: 'string', value: str(asBuf(m.get(1)![0])) }
@@ -80,7 +64,6 @@ function decodeAnyValue(buf: Buffer): { kind: string; value: unknown } {
   throw new Error('AnyValue had no recognised oneof field')
 }
 
-/** Decode a KeyValue → [key, AnyValue]. */
 function decodeKeyValue(buf: Buffer): { key: string; value: { kind: string; value: unknown } } {
   const m = decodeMessage(buf)
   return { key: str(asBuf(m.get(1)![0])), value: decodeAnyValue(asBuf(m.get(2)![0])) }
@@ -126,52 +109,43 @@ describe('encodeExportLogsServiceRequest — wire-format round trip', () => {
   it('produces a valid ExportLogsServiceRequest (field 1 = resource_logs)', () => {
     expect(Buffer.isBuffer(bytes)).toBe(true)
     const top = decodeMessage(bytes)
-    expect(top.has(1)).toBe(true) // resource_logs
-    expect(top.get(1)!.length).toBe(1) // one ResourceLogs
-    // No stray top-level fields.
+    expect(top.has(1)).toBe(true)
+    expect(top.get(1)!.length).toBe(1)
     expect([...top.keys()]).toEqual([1])
   })
 
   it('round-trips the resource attribute tokenscope.instance_id (+ backfill provenance)', () => {
     const top = decodeMessage(bytes)
     const resourceLogs = decodeMessage(asBuf(top.get(1)![0]))
-    const resource = decodeMessage(asBuf(resourceLogs.get(1)![0])) // Resource resource = 1
-    const attrs = decodeAttrs(resource.get(1)) // repeated KeyValue attributes = 1
+    const resource = decodeMessage(asBuf(resourceLogs.get(1)![0]))
+    const attrs = decodeAttrs(resource.get(1))
     expect(attrs['tokenscope.instance_id']).toEqual({ kind: 'string', value: 'inst-1' })
     expect(attrs['project.code_hash']).toEqual({ kind: 'string', value: 'h1' })
-    // Provenance stamp — non-reconciled / advisory.
     expect(attrs['tokenscope.backfill']).toEqual({ kind: 'string', value: 'true' })
   })
 
   it('round-trips the log record time_unix_nano (fixed64), int token attr, double cost, and body', () => {
     const top = decodeMessage(bytes)
     const resourceLogs = decodeMessage(asBuf(top.get(1)![0]))
-    const scopeLogs = decodeMessage(asBuf(resourceLogs.get(2)![0])) // ScopeLogs scope_logs = 2
-    const logRecord = decodeMessage(asBuf(scopeLogs.get(2)![0])) // LogRecord log_records = 2
+    const scopeLogs = decodeMessage(asBuf(resourceLogs.get(2)![0]))
+    const logRecord = decodeMessage(asBuf(scopeLogs.get(2)![0]))
 
-    // time_unix_nano (fixed64, field 1) = original timestamp in unix nanos.
     const timeField = logRecord.get(1)![0]
     expect(timeField.wireType).toBe(1)
     const nanos = (timeField.value as Buffer).readBigUInt64LE(0)
     expect(nanos).toBe(BigInt(new Date(TS).getTime()) * 1_000_000n)
 
-    // body (AnyValue, field 5) = 'api_request' string.
     const body = decodeAnyValue(asBuf(logRecord.get(5)![0]))
     expect(body).toEqual({ kind: 'string', value: 'api_request' })
 
-    // log-record attributes (field 6).
     const attrs = decodeAttrs(logRecord.get(6))
-    // event.name string — the joiner's primary api_request selector.
     expect(attrs['event.name']).toEqual({ kind: 'string', value: 'api_request' })
-    // output_tokens encoded as int64 (joiner reads tolong(...)).
     expect(attrs['output_tokens']).toEqual({ kind: 'int', value: 22n })
     expect(attrs['input_tokens']).toEqual({ kind: 'int', value: 11n })
     expect(attrs['cache_read_tokens']).toEqual({ kind: 'int', value: 33n })
     expect(attrs['cache_creation_tokens']).toEqual({ kind: 'int', value: 44n })
-    // cost_usd encoded as double (joiner reads todouble(...)).
     expect(attrs['cost_usd'].kind).toBe('double')
     expect(attrs['cost_usd'].value).toBeCloseTo(0.0123, 9)
-    // model / request_id / session.id are strings.
     expect(attrs['model']).toEqual({ kind: 'string', value: 'claude-opus-4-8' })
     expect(attrs['request_id']).toEqual({ kind: 'string', value: 'req_42' })
     expect(attrs['session.id']).toEqual({ kind: 'string', value: 'sess-xyz' })
@@ -181,8 +155,7 @@ describe('encodeExportLogsServiceRequest — wire-format round trip', () => {
     const top = decodeMessage(bytes)
     const resourceLogs = decodeMessage(asBuf(top.get(1)![0]))
     const scopeLogs = decodeMessage(asBuf(resourceLogs.get(2)![0]))
-    // ScopeLogs { InstrumentationScope scope = 1; ... }; InstrumentationScope { string name = 1; }
-    expect(scopeLogs.has(1)).toBe(true) // was silently dropped pre-fix
+    expect(scopeLogs.has(1)).toBe(true)
     const scope = decodeMessage(asBuf(scopeLogs.get(1)![0]))
     expect(str(asBuf(scope.get(1)![0]))).toBe('com.anthropic.claude_code')
   })
@@ -199,6 +172,6 @@ describe('encodeExportLogsServiceRequest — wire-format round trip', () => {
     const top = decodeMessage(multi)
     const resourceLogs = decodeMessage(asBuf(top.get(1)![0]))
     const scopeLogs = decodeMessage(asBuf(resourceLogs.get(2)![0]))
-    expect(scopeLogs.get(2)!.length).toBe(2) // two LogRecords
+    expect(scopeLogs.get(2)!.length).toBe(2)
   })
 })

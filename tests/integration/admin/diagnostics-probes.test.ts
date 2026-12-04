@@ -1,23 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/diagnostics/probes — the network-bound half of the
- * diagnostics snapshot (docs/design/admin-nav-responsiveness.md D4).
- *
- * The handler reads no table, so this is a handler test without a database:
- * the role gate resolves through injectTestSession. What it pins:
- *   (a) the response carries exactly `services` + `telemetryRead`;
- *   (b) an UNCONFIGURED reader (getTelemetryReader throws) is an errored
- *       telemetryRead, never a throw — and the raw configuration error (which
- *       names an env var) does not leak past the classifier;
- *   (c) a probe that hangs past the 5 s budget resolves as timed out within
- *       ~5.5 s, in the same errored shape;
- *   (d) the reader is asked for a 5 s bound of its own (the argument exists so
- *       the SDK aborts the query server-side too);
- *   (e) a developer is refused.
- *
- * (c) is the test that goes red if the bound is lifted: its own timeout is 8 s,
- * so a 60 s race fails here instead of hanging the file for a minute.
- */
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
@@ -25,8 +6,6 @@ import type { ReaderHealth, TelemetryReader } from '../../../server/azure/reader
 import type { ServiceProbe } from '../../../scripts/preflight'
 import { snapshotEnv } from '../../helpers/env-snapshot'
 
-// Per-test doubles. `null` = fall through to the real implementation, which for
-// the reader means the factory's own "not configured" throw (test b).
 const doubles = vi.hoisted(() => ({
   reader: null as null | (() => TelemetryReader),
   probeServices: null as null | (() => Promise<ServiceProbe[]>),
@@ -109,7 +88,6 @@ async function loadHandler() {
     .default as (event: unknown) => Promise<ProbesResp>
 }
 
-/** A reader whose healthCheck never settles — the wedged-endpoint case. */
 const hangingReader = (): TelemetryReader =>
   ({
     healthCheck: () => new Promise<ReaderHealth>(() => {}),
@@ -119,12 +97,9 @@ const restoreEnv = snapshotEnv()
 
 beforeAll(() => {
   process.env.NUXT_SESSION_SECRET = 'diagnostics-probes-padded-to-32-chars!!'
-  // Unconfigured reader on both branches: the factory must throw, not build.
   delete process.env.NUXT_TELEMETRY_READER
   delete process.env.NUXT_AZURE_MONITOR_ENDPOINT
   delete process.env.NUXT_LOG_ANALYTICS_WORKSPACE_ID
-  // A resolvable service so the timeout path has a row to mark. Credentials in
-  // the URL exist to prove they never reach the response.
   process.env.DATABASE_URL = 'postgres://probe-user:hunter2-secret@db.internal:5432/tokenscope'
   delete process.env.REDIS_URL
   delete process.env.AZURE_KEYVAULT_URL
@@ -145,7 +120,6 @@ describe('GET /api/v1/admin/diagnostics/probes', () => {
   })
 
   it('(a)+(b) answers with exactly services + telemetryRead; an unconfigured reader is an errored read, not a throw', async () => {
-    // TCP probes answer instantly so this test measures the reader path only.
     doubles.probeServices = async () => []
     const handler = await loadHandler()
     const res = await handler(makeEvent(adminSession()))
@@ -155,8 +129,6 @@ describe('GET /api/v1/admin/diagnostics/probes', () => {
     expect(res.telemetryRead).toMatchObject({ ok: false, kind: 'unknown', latencyMs: null })
     expect(typeof res.telemetryRead.error).toBe('string')
     expect(typeof (res.telemetryRead as { correlationId?: unknown }).correlationId).toBe('string')
-    // The factory's throw names the env var it wants; that message is for the
-    // server log (under the correlation id), never the response.
     expect(JSON.stringify(res)).not.toMatch(/NUXT_AZURE_MONITOR_ENDPOINT|not set/)
   })
 
@@ -172,13 +144,9 @@ describe('GET /api/v1/admin/diagnostics/probes', () => {
     expect(elapsed).toBeGreaterThanOrEqual(4900)
     expect(elapsed).toBeLessThan(5500)
 
-    // The reader's overrun is classified like any other unreachable probe.
     expect(res.telemetryRead).toMatchObject({ ok: false, kind: 'unknown', latencyMs: null, error: 'driver-unreachable' })
     expect(typeof (res.telemetryRead as { correlationId?: unknown }).correlationId).toBe('string')
 
-    // The services list keeps its per-service shape: the resolved endpoint reads
-    // unreachable/timeout, the unset ones stay skipped, and the connection
-    // string's credentials are nowhere in it.
     const pg = res.services.find((s) => s.name === 'postgres')
     expect(pg).toMatchObject({ status: 'unreachable', errorClass: 'timeout', error: 'ETIMEDOUT', target: 'db.internal:5432', latencyMs: null })
     expect(res.services.find((s) => s.name === 'redis')).toMatchObject({ status: 'skipped', target: null })

@@ -1,10 +1,3 @@
-/*
- * writeTokenscopeFile — the one-step `/tokenscope:project <code>` path writes a
- * committable .tokenscope AND tags. These tests pin: (a) a fresh write is
- * parseable and minimal, (b) re-writing with a new code preserves existing
- * project.name + top-level optional fields, (c) the emitted file round-trips
- * through parseTokenscope (the reader expects optional fields at top level).
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -43,20 +36,14 @@ describe('writeTokenscopeFile', () => {
     const p = join(dir, '.tokenscope')
     writeFileSync(p, 'project:\n  code: X\npractice: Data\n')
     writeTokenscopeFile(dir, 'Y')
-    // No nested `optional:` block — the reader only reads top-level optional keys.
     expect(readFileSync(p, 'utf8')).not.toContain('optional:')
     expect(parseTokenscope(p).optional.practice).toBe('Data')
   })
 
   it('rejects a project code that would not round-trip (#, ", newline, edge whitespace)', () => {
-    // A `#` is stripped as a comment, `"` collides with value quoting, newlines
-    // split lines, and leading/trailing whitespace is trimmed by the reader —
-    // any of these make a later no-arg read derive a different code_hash and
-    // split the spend.
     for (const bad of ['Foo # bar', 'Foo"bar', 'Foo\nbar', '  Lead', 'Trail  ', '']) {
       expect(() => writeTokenscopeFile(dir, bad)).toThrow()
     }
-    // A clean code (letters, digits, -, _, internal spaces, colons) still writes.
     expect(() => writeTokenscopeFile(dir, 'TokenScope-MVP')).not.toThrow()
   })
 

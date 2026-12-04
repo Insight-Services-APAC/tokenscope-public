@@ -1,38 +1,13 @@
 // @vitest-environment node
-/*
- * TokenScope MCP server — integration coverage.
- *
- * Two layers (mirroring how the MCP surface is actually reached):
- *
- *   1. Tool data correctness + per-tool scope, exercised through the real MCP
- *      protocol: an in-memory Client/Server pair (the SDK's InMemoryTransport)
- *      drives list_my_projects / list_activity_types / my_usage. We inject the
- *      authenticated `BearerTeammate` the same way the HTTP endpoint does —
- *      packed into req.auth.extra.teammate, here via a per-message authInfo on
- *      the client transport. This proves the tools return the RIGHT teammate's
- *      data and scope-gate correctly.
- *
- *   2. HTTP auth gating at the endpoint, exercised through the OAuth flow + the
- *      h3 event harness from oauth-flow.test.ts: no/invalid bearer → 401 with a
- *      WWW-Authenticate resource_metadata pointer (RFC 9728); a token missing
- *      `tokenscope.read` → 403 insufficient_scope.
- *
- * Real DB via testcontainers (AGENTS.md: never mock Drizzle). The DB harness is
- * modelled on tests/integration/oauth/oauth-flow.test.ts.
- */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js'
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import type { Session } from '../../../server/utils/auth'
 import type { BearerTeammate } from '../../../server/auth/oauth-bearer'
 import { requireOAuthBearer } from '../../../server/auth/oauth-bearer'
-import { createMcpServer } from '../../../server/utils/mcp'
+import { callRoute, connectDirect, type McpRpcClient } from '../../helpers/mcp-rpc'
 
 import registerHandler from '../../../server/api/v1/oauth/register.post'
 import authorizePostHandler from '../../../server/api/v1/oauth/authorize.post'
@@ -98,8 +73,6 @@ beforeAll(async () => {
     .returning()
   otherTeammateId = other!.id
 
-  // A project the MCP user is assigned to (attributable). codeHash/type are NOT
-  // NULL-able; values are arbitrary for the read-path test.
   const [p] = await t.db
     .insert(schema.project)
     .values({
@@ -114,13 +87,10 @@ beforeAll(async () => {
     .returning()
   projectId = p!.id
 
-  // Active assignment (effective covers now) — this is the membership the tools read.
   await t.db.execute(sql`
     INSERT INTO project_assignment (project_id, teammate_id, effective)
     VALUES (${projectId}::uuid, ${teammateId}::uuid, tstzrange(now() - interval '1 day', NULL, '[)'))
   `)
-  // A baseline allocation for the project pool (shared_pool: teammate_id NULL).
-  // allocation.audit_event_id is a NOT NULL FK → seed an audit_event first.
   const [auditEv] = await t.db
     .insert(schema.auditEvent)
     .values({ eventType: 'allocation_seed', payload: {} })
@@ -131,7 +101,6 @@ beforeAll(async () => {
             tstzrange(date_trunc('month', now()), date_trunc('month', now()) + interval '1 month', '[)'),
             'baseline', ${auditEv!.id}::uuid)
   `)
-  // A region-scoped activity type + a global one.
   await t.db
     .insert(schema.activityType)
     .values([
@@ -143,8 +112,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
-
-// ── helpers ─────────────────────────────────────────────────────────────────
 
 type AnyHandler = (e: unknown) => Promise<unknown>
 
@@ -158,49 +125,15 @@ function bearerTeammate(opts: {
     displayName: 'MCP User',
     role: 'developer',
     regionId,
-    // The RLS org-path GUC. requireOAuthBearer resolves this from its
-    // token→teammate→org_unit join; the in-memory harness has to state it, and
-    // it MUST match the org_unit this test's teammate is actually placed in
-    // (`mc.svc`) — server/utils/mcp.ts's rlsContextFor fails closed on an empty
-    // path, so a wrong value here silently narrows every tool's scope.
     orgPath: 'mc.svc',
     scope: opts.scope ?? 'tokenscope.read tokenscope.emit',
-    // Hand-built for the in-memory tool harness — not a real
-    // requireOAuthBearer resolution (see connectClientForToken below for
-    // that), so there's no real oauth_token row to report a binding/client
-    // from.
     instanceId: null,
     clientId: null,
   }
 }
 
-/**
- * Spin up an in-memory MCP Client wired to the TokenScope server, with the given
- * teammate packed into authInfo on every outbound message — the same authInfo
- * the HTTP endpoint sets on req.auth. Returns the connected client.
- */
-async function connectClient(teammate: BearerTeammate): Promise<Client> {
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
-
-  // Inject authInfo on every client→server message (the in-memory transport
-  // forwards options.authInfo to the server's onmessage extra, which the SDK
-  // surfaces to tools as extra.authInfo). Mirrors req.auth.extra.teammate.
-  const authInfo: AuthInfo = {
-    token: '',
-    clientId: 'tokenscope',
-    scopes: teammate.scope.split(' ').filter(Boolean),
-    extra: { teammate },
-  }
-  const originalSend = clientTransport.send.bind(clientTransport)
-  clientTransport.send = (message: JSONRPCMessage, options?: Record<string, unknown>) =>
-    originalSend(message, { ...(options ?? {}), authInfo })
-
-  const server = createMcpServer(t.db as never)
-  await server.connect(serverTransport)
-
-  const client = new Client({ name: 'test-client', version: '1.0.0' })
-  await client.connect(clientTransport)
-  return client
+async function connectClient(teammate: BearerTeammate): Promise<McpRpcClient> {
+  return connectDirect(t.db as never, teammate)
 }
 
 function parseToolJson(result: unknown): unknown {
@@ -209,11 +142,6 @@ function parseToolJson(result: unknown): unknown {
   return JSON.parse(text)
 }
 
-/**
- * Seed an UNALLOCATED conversation owned by `teammateId` (as the joiner
- * would). Hoisted to module scope (was local to the tag_session describe
- * block) so the client_id-audit coverage below can reach it too.
- */
 async function seedOwnedSession(conv: string) {
   const inst = randomUUID()
   await t.client.unsafe(`
@@ -230,8 +158,6 @@ async function seedOwnedSession(conv: string) {
   })
 }
 
-// ── Layer 1: tools (in-memory protocol) ──────────────────────────────────────
-
 describe('MCP tools (authed, in-memory protocol)', () => {
   it('exposes the read tools + the tag_session write tool + provision_emit', async () => {
     const client = await connectClient(bearerTeammate({ teammateId }))
@@ -241,6 +167,7 @@ describe('MCP tools (authed, in-memory protocol)', () => {
       'list_my_projects',
       'my_usage',
       'provision_emit',
+      'request_project',
       'resolve_repo_project',
       'tag_session',
     ])
@@ -273,15 +200,12 @@ describe('MCP tools (authed, in-memory protocol)', () => {
     const res = await client.callTool({ name: 'list_activity_types', arguments: {} })
     const body = parseToolJson(res) as { activity_types: Array<{ label: string }> }
     const labels = body.activity_types.map((a) => a.label)
-    // All-lowercase vocabulary entries are title-cased for display.
     expect(labels).toContain('Coding')
     expect(labels).toContain('Mcp-Region-Task')
     await client.close()
   })
 
   it('list_activity_types surfaces the caller OWN used tags first (their casing), deduping standards', async () => {
-    // The teammate has used 'Research' (collides with the seeded standard 'research')
-    // twice and 'WorkIQ' once — across distinct sessions.
     await t.db.insert(schema.sessionAssignment).values([
       { claudeSessionId: 'at-sess-1', teammateId, projectId: null, activity: 'Research' },
       { claudeSessionId: 'at-sess-2', teammateId, projectId: null, activity: 'Research' },
@@ -293,14 +217,10 @@ describe('MCP tools (authed, in-memory protocol)', () => {
       activity_types: Array<{ label: string; is_mine: boolean; is_standard: boolean }>
     }
     const labels = body.activity_types.map((a) => a.label)
-    // Mine come first, most-used first, in MY casing.
     expect(labels.slice(0, 2)).toEqual(['Research', 'WorkIQ'])
     expect(body.activity_types[0]).toMatchObject({ label: 'Research', is_mine: true })
-    // 'WorkIQ' keeps its intentional casing (not title-cased to 'Workiq').
     expect(labels).toContain('WorkIQ')
-    // The seeded standard 'research' is deduped against my 'Research' — appears once.
     expect(labels.filter((l) => l.toLowerCase() === 'research')).toEqual(['Research'])
-    // A standard I have NOT used is title-cased + flagged not-mine.
     const doc = body.activity_types.find((a) => a.label === 'Documentation')
     expect(doc).toMatchObject({ is_mine: false, is_standard: true })
     await client.close()
@@ -321,6 +241,27 @@ describe('MCP tools (authed, in-memory protocol)', () => {
     expect(Number(body.buckets[0]!.allocation_total_usd)).toBe(250)
     expect(Number(body.total_allocation_usd)).toBe(250)
     await client.close()
+  })
+
+  it('my_usage also returns the caller\'s own insights and trials, as My usage does', async () => {
+    await t.db.execute(sql`
+      INSERT INTO insight_trial (teammate_id, finding_id, started_on)
+      VALUES (${teammateId}::uuid, 'turn-churn', '2026-01-01')
+      ON CONFLICT DO NOTHING
+    `)
+    const me = await connectClient(bearerTeammate({ teammateId }))
+    const mine = parseToolJson(await me.callTool({ name: 'my_usage', arguments: {} })) as {
+      insights: unknown[]
+      trials: Array<{ finding_id: string; started_on: string; ready: boolean }>
+    }
+    expect(Array.isArray(mine.insights)).toBe(true)
+    expect(mine.trials).toEqual([expect.objectContaining({ finding_id: 'turn-churn', started_on: '2026-01-01', ready: true })])
+    await me.close()
+    const other = await connectClient(bearerTeammate({ teammateId: otherTeammateId }))
+    const theirs = parseToolJson(await other.callTool({ name: 'my_usage', arguments: {} })) as { trials: unknown[] }
+    expect(theirs.trials).toEqual([])
+    await other.close()
+    await t.db.execute(sql`DELETE FROM insight_trial WHERE teammate_id = ${teammateId}::uuid`)
   })
 
   it('a token missing tokenscope.read is rejected by the tool (insufficient_scope)', async () => {
@@ -368,8 +309,6 @@ describe('MCP tools (authed, in-memory protocol)', () => {
   })
 
   it('resolve_repo_project returns resolved:false for a non-member code (no existence oracle)', async () => {
-    // The caller is NOT assigned to this project → must look identical to an
-    // unknown code: resolved:false, no project leaked.
     await t.db.insert(schema.project).values({
       code: 'MCP-OUTSIDER',
       codeHash: createHash('sha256').update('MCP-OUTSIDER').digest('hex'),
@@ -424,11 +363,10 @@ describe('MCP tools (authed, in-memory protocol)', () => {
 describe('MCP prompts (skills)', () => {
   const PROMPT_NAMES = ['tokenscope-setup', 'tag', 'project', 'usage']
 
-  it('lists the four TokenScope skill prompts', async () => {
+  it('lists the four TokenScope skill prompts and the how-we-attribute prompt', async () => {
     const client = await connectClient(bearerTeammate({ teammateId }))
     const { prompts } = await client.listPrompts()
-    expect(prompts.map((p) => p.name).sort()).toEqual([...PROMPT_NAMES].sort())
-    // Every prompt carries a human-readable description.
+    expect(prompts.map((p) => p.name).sort()).toEqual([...PROMPT_NAMES, 'how-we-attribute'].sort())
     for (const p of prompts) expect(p.description && p.description.length).toBeGreaterThan(0)
     await client.close()
   })
@@ -436,15 +374,12 @@ describe('MCP prompts (skills)', () => {
   it('each prompt returns non-empty instruction text', async () => {
     const client = await connectClient(bearerTeammate({ teammateId }))
     for (const name of PROMPT_NAMES) {
-      // Pass an empty arguments object — prompts that declare an argsSchema
-      // require `arguments` to be present even when every field is optional.
       const res = await client.getPrompt({ name, arguments: {} })
       const msg = res.messages[0]!
       expect(msg.role).toBe('user')
       const content = msg.content as { type: string; text: string }
       expect(content.type).toBe('text')
       expect(content.text.length).toBeGreaterThan(200)
-      // The instruction text names the TokenScope tools the skill drives.
       expect(content.text).toMatch(/tokenscope|my_usage|list_my_projects|tag_session/i)
     }
     await client.close()
@@ -459,7 +394,6 @@ describe('MCP prompts (skills)', () => {
       arguments: { session_id: 'sess-xyz-123' },
     })
     const argText = (withArg.messages[0]!.content as { text: string }).text
-    // The base instructions are unchanged; the arg is appended at the end.
     expect(argText.startsWith(baseText)).toBe(true)
     expect(argText.endsWith('Session id provided: sess-xyz-123')).toBe(true)
     await client.close()
@@ -472,7 +406,6 @@ describe('MCP tag_session (write tool)', () => {
   const isErr = (res: unknown) => (res as { isError?: boolean }).isError === true
 
   it('tags an owned session with a budget + activity (with tokenscope.tag)', async () => {
-    // Claude session ids are UUIDs (audit_event.subject_id is a uuid column).
     const CONV = '1a111111-1111-4111-8111-111111111111'
     await seedOwnedSession(CONV)
     const client = await connectClient(bearerTeammate({ teammateId, scope: TAG_SCOPE }))
@@ -489,8 +422,6 @@ describe('MCP tag_session (write tool)', () => {
   })
 
   it('tags a session whose id is NOT a uuid without aborting (audit subject_id guard)', async () => {
-    // audit_event.subject_id is uuid; a non-uuid conversation id must NOT abort
-    // the whole tag transaction (it's preserved in the audit payload instead).
     const CONV = 'claude-sess-not-a-uuid-xyz'
     await seedOwnedSession(CONV)
     const client = await connectClient(bearerTeammate({ teammateId, scope: TAG_SCOPE }))
@@ -532,46 +463,15 @@ describe('MCP tag_session (write tool)', () => {
   })
 })
 
-// ── client_id: the REAL registered OAuth client, not the 'tokenscope' literal ─
 //
-// mcp/[...].ts used to hardcode AuthInfo.clientId to the literal 'tokenscope'
-// regardless of which registered client actually authenticated the request,
-// so no audit row could ever name the driving client. requireOAuthBearer now
-// selects oauth_token.client_id and mcp/[...].ts threads it through; these
-// tests drive TWO DISTINCT registered clients (via the real
-// register→authorize→token flow, `mintAccessToken`) for the SAME teammate —
-// the production shape (one dev, several devices/clients) — and confirm the
-// audit trail can tell them apart.
 
-/** A minimal h3-event carrying only an Authorization header — enough for requireOAuthBearer, which never touches the response on its success path. */
 function bearerEvFor(token: string) {
   return { node: { req: { headers: { authorization: `Bearer ${token}` } } } }
 }
 
-/**
- * Resolve `token` through the REAL requireOAuthBearer (so `.clientId` is the
- * genuine oauth_token.client_id, not a hand-built literal — see the
- * "TEST-CORPUS TRAP" note in bearer-oauth.test.ts for why this matters), then
- * wire an in-memory MCP client exactly the way the HTTP endpoint does: pack
- * the resolved BearerTeammate into authInfo.extra.teammate.
- */
-async function connectClientForToken(token: string): Promise<{ client: Client; teammate: BearerTeammate }> {
+async function connectClientForToken(token: string): Promise<{ client: McpRpcClient; teammate: BearerTeammate }> {
   const teammate = await requireOAuthBearer(bearerEvFor(token) as never, undefined, t.db as never)
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
-  const authInfo: AuthInfo = {
-    token,
-    clientId: teammate.clientId ?? 'tokenscope',
-    scopes: teammate.scope.split(' ').filter(Boolean),
-    extra: { teammate },
-  }
-  const originalSend = clientTransport.send.bind(clientTransport)
-  clientTransport.send = (message: JSONRPCMessage, options?: Record<string, unknown>) =>
-    originalSend(message, { ...(options ?? {}), authInfo })
-  const server = createMcpServer(t.db as never)
-  await server.connect(serverTransport)
-  const client = new Client({ name: 'test-client', version: '1.0.0' })
-  await client.connect(clientTransport)
-  return { client, teammate }
+  return { client: await connectDirect(t.db as never, teammate), teammate }
 }
 
 describe('client_id flows to the audit trail (fix 3 — was hardcoded to the literal "tokenscope")', () => {
@@ -580,8 +480,6 @@ describe('client_id flows to the audit trail (fix 3 — was hardcoded to the lit
     const tokenY = await mintAccessToken('tokenscope.read tokenscope.tag')
     const { client: clientX, teammate: teammateX } = await connectClientForToken(tokenX)
     const { client: clientY, teammate: teammateY } = await connectClientForToken(tokenY)
-    // Sanity: register.post mints a genuinely fresh client_id per call — if
-    // this ever fails the rest of the test proves nothing.
     expect(teammateX.clientId).not.toBe(teammateY.clientId)
 
     await clientX.callTool({ name: 'provision_emit', arguments: {} })
@@ -624,8 +522,6 @@ describe('client_id flows to the audit trail (fix 3 — was hardcoded to the lit
   })
 })
 
-// ── Layer 2: HTTP endpoint auth gating (OAuth flow + h3 harness) ──────────────
-
 type AnyHeaders = Record<string, string>
 
 function ev(opts: {
@@ -634,7 +530,6 @@ function ev(opts: {
   body?: unknown
   headers?: AnyHeaders
   session?: Session
-  /** Header names to remove from the default set (e.g. 'origin', to simulate a non-browser MCP client that sends none). Applied AFTER opts.headers is merged in. */
   dropHeaders?: string[]
 }) {
   const headers: AnyHeaders = {
@@ -659,18 +554,6 @@ function ev(opts: {
         get headers() {
           return { ...headers, 'content-type': 'application/json' }
         },
-        // @hono/node-server's Node→WebRequest header conversion
-        // (newHeadersFromIncoming) reads req.rawHeaders — the real Node
-        // http.IncomingMessage flat [key, value, ...] array — NOT req.headers.
-        // The MCP endpoint's DNS-rebinding protection (fix 5) is the first
-        // thing in this file to make the transport actually call
-        // webRequest.headers.get(...), which triggers that lazy conversion;
-        // without this, EVERY request reaching the transport 500s inside
-        // hono (silently — @hono/node-server swallows it and writes 500
-        // directly, never surfacing as a thrown error our own try/catch
-        // could see), and a status-only assertion like `not.toBe(401)` /
-        // `not.toBe(403)` passes VACUOUSLY on that 500. Real Node request
-        // objects always have rawHeaders; only this hand-built stub didn't.
         get rawHeaders() {
           return Object.entries({ ...headers, 'content-type': 'application/json' }).flat()
         },
@@ -692,8 +575,6 @@ function ev(opts: {
         appendHeader(n: string, v: string | string[]) {
           this._headers[n.toLowerCase()] = v
         },
-        // The MCP Streamable HTTP transport writes through @hono/node-server,
-        // which needs writeHead + a writable-stream-ish surface on the response.
         writeHead(status: number, headers?: Record<string, string | string[]>) {
           this.statusCode = status
           if (headers) for (const [k, v] of Object.entries(headers)) this.setHeader(k, v)
@@ -813,8 +694,6 @@ describe('MCP endpoint auth gating', () => {
   })
 
   it('valid token missing tokenscope.read → 403 insufficient_scope', async () => {
-    // An emit-ONLY credential (emit isn't grantable via the interactive flow — R1
-    // F1 — so mint it the legit way) must be rejected by the read-scoped MCP.
     const cred = await issueEmitCredential(t.db as never, teammateId)
     const refreshed = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
     const token = refreshed.access_token
@@ -826,14 +705,8 @@ describe('MCP endpoint auth gating', () => {
 
   it('valid tokenscope.read token reaches the transport (no auth error)', async () => {
     const token = await mintAccessToken('tokenscope.read')
-    // A well-formed JSON-RPC initialize request — the transport should handle it
-    // and respond (status stays 200; no 401/403 thrown).
-    const e = ev({
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/json, text/event-stream',
-      },
+    const res = await callRoute(mcpHandler, {
+      headers: { authorization: `Bearer ${token}` },
       body: {
         jsonrpc: '2.0',
         id: 1,
@@ -845,32 +718,10 @@ describe('MCP endpoint auth gating', () => {
         },
       },
     })
-    await call(mcpHandler, e)
-    const status = (e as { node: { res: { statusCode: number } } }).node.res.statusCode
-    // 200, precisely — not just "not 401/403": a 500 (e.g. the transport
-    // throwing internally) would vacuously satisfy the weaker assertion.
-    expect(status).toBe(200)
+    expect(res.status).toBe(200)
   })
 })
 
-/*
- * DNS-rebinding protection (fix 5): enableDnsRebindingProtection + allowedHosts
- * /allowedOrigins are derived from getPublicRequestURL, never the raw Host
- * header alone — behind Front Door, FD REWRITES Host to the internal
- * *.azurecontainerapps.io CA FQDN before forwarding, so a naive allowlist
- * built on the public hostname would 403 every deployed request. These tests
- * exercise mcpHandler directly (bypassing require-front-door middleware,
- * which only runs in Nitro's real dispatch pipeline) — they cover the
- * allowedHosts/allowedOrigins DERIVATION and the SDK's own header check, not
- * the middleware's X-Azure-FDID gate (covered separately by
- * tests/integration/middleware/require-front-door.test.ts).
- *
- * The SDK's validateRequestHeaders does NOT throw on rejection — it writes a
- * 403 JSON-RPC error response directly (see webStandardStreamableHttp.js),
- * so these assertions read e.node.res.statusCode after an AWAITED, non-
- * rejecting call — same pattern as "reaches the transport" above, not
- * `.rejects`.
- */
 describe('MCP endpoint DNS-rebinding protection (fix 5)', () => {
   function initializeBody() {
     return {
@@ -883,60 +734,38 @@ describe('MCP endpoint DNS-rebinding protection (fix 5)', () => {
 
   it('no Origin header → allowed (Origin is checked only when present; MCP clients are typically not browsers)', async () => {
     const token = await mintAccessToken('tokenscope.read')
-    const e = ev({
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' },
+    const res = await callRoute(mcpHandler, {
+      headers: { authorization: `Bearer ${token}` },
       dropHeaders: ['origin'],
       body: initializeBody(),
     })
-    await call(mcpHandler, e)
-    const status = (e as { node: { res: { statusCode: number } } }).node.res.statusCode
-    // 200, precisely — a 500 (the transport erroring internally, e.g. on a
-    // malformed header conversion) would vacuously satisfy `not.toBe(403)`.
-    expect(status).toBe(200)
+    expect(res.status).toBe(200)
   })
 
   it('a foreign Origin → rejected (403)', async () => {
     const token = await mintAccessToken('tokenscope.read')
-    const e = ev({
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/json, text/event-stream',
-        origin: 'http://evil.example',
-      },
+    const res = await callRoute(mcpHandler, {
+      headers: { authorization: `Bearer ${token}`, origin: 'http://evil.example' },
       body: initializeBody(),
     })
-    await call(mcpHandler, e)
-    const status = (e as { node: { res: { statusCode: number } } }).node.res.statusCode
-    expect(status).toBe(403)
+    expect(res.status).toBe(403)
   })
 
   it('internal-CA-FQDN Host + public X-Forwarded-Host + AZURE_FRONT_DOOR_ID present → allowed', async () => {
-    // Behind Front Door, the ACTUAL incoming Host is the internal, firewalled
-    // CA FQDN; the PUBLIC hostname only ever arrives via X-Forwarded-Host.
-    // getPublicRequestURL trusts the LAST X-Forwarded-Host hop under this
-    // exact gate (AZURE_FRONT_DOOR_ID set) — post-S7 semantics.
     const ORIG_FD = process.env.AZURE_FRONT_DOOR_ID
     process.env.AZURE_FRONT_DOOR_ID = 'test-fdid-mcp-dns-rebinding'
     try {
       const token = await mintAccessToken('tokenscope.read')
-      const e = ev({
-        method: 'POST',
+      const res = await callRoute(mcpHandler, {
         headers: {
           authorization: `Bearer ${token}`,
-          accept: 'application/json, text/event-stream',
           host: 'internal-ca.internal.azurecontainerapps.io',
           'x-forwarded-host': 'tokenscope.example.com',
         },
         dropHeaders: ['origin'],
         body: initializeBody(),
       })
-      await call(mcpHandler, e)
-      const status = (e as { node: { res: { statusCode: number } } }).node.res.statusCode
-      // 200, precisely — see the other two cases' comment on why "not
-      // 401/403" alone is a vacuous assertion here.
-      expect(status).toBe(200)
+      expect(res.status).toBe(200)
     } finally {
       if (ORIG_FD === undefined) delete process.env.AZURE_FRONT_DOOR_ID
       else process.env.AZURE_FRONT_DOOR_ID = ORIG_FD
@@ -944,26 +773,6 @@ describe('MCP endpoint DNS-rebinding protection (fix 5)', () => {
   })
 })
 
-/*
- * Host allowlist across DEPLOYMENT TOPOLOGIES.
- *
- * WHY A MATRIX. The first cut of this control, and the tests above that
- * "covered" it, shared one premise: that Azure Front Door is the only thing
- * that rewrites the Host header. Dev is fronted by IT's zone WAF with NO Front
- * Door (infra/parameters/dev.bicepparam: enableFrontDoor=false,
- * appPublicOrigin='https://tokenscope.example.com'), the Container App has
- * internal-only ingress, and the WAF proxies to the CA's own FQDN — so every
- * MCP request arrived as `Host: ca-tokenscope-example.<suffix>` and was
- * rejected with `Invalid Host header`. MCP was dead on dev for every client.
- *
- * A test per topology, not a test per code path, is the point: the code path
- * was covered. The topology was not. Adding a fourth way to deploy this app
- * should make it obvious that a row is missing here.
- *
- * The CA FQDN constants below are the real shapes verified inside the running
- * dev container (printenv, 2026-07-28) — app-level FQDN has no revision
- * segment, CONTAINER_APP_HOSTNAME does.
- */
 describe('MCP Host allowlist across deployment topologies', () => {
   const CA_NAME = 'ca-tokenscope-example'
   const CA_SUFFIX = 'example-env-0000.westus3.azurecontainerapps.io'
@@ -979,12 +788,8 @@ describe('MCP Host allowlist across deployment topologies', () => {
     'CONTAINER_APP_HOSTNAME',
   ] as const
 
-  /** Run `fn` with the topology env applied and every key restored afterwards. */
   async function withTopology(env: Partial<Record<string, string>>, fn: () => Promise<void>) {
     const saved = new Map(TOPOLOGY_KEYS.map((k) => [k, process.env[k]]))
-    // Reflect.deleteProperty, not `delete process.env[k]`: the dynamic-key form
-    // is banned by @typescript-eslint/no-dynamic-delete. Same idiom as ev()'s
-    // dropHeaders above.
     for (const k of TOPOLOGY_KEYS) Reflect.deleteProperty(process.env, k)
     for (const [k, v] of Object.entries(env)) if (v !== undefined) process.env[k] = v
     try {
@@ -997,26 +802,9 @@ describe('MCP Host allowlist across deployment topologies', () => {
     }
   }
 
-  /*
-   * POST an `initialize` with the given Host and return the response status.
-   *
-   * The token is minted by the CALLER, before the topology env is applied:
-   * mintAccessToken drives the real OAuth flow, which runs assertSameOrigin
-   * against the pinned APP_PUBLIC_ORIGIN and would 403 on the harness's
-   * localhost Origin. That is correct CSRF behaviour, not something to work
-   * around inside the handler under test.
-   */
   async function statusForHost(token: string, host: string, extra: AnyHeaders = {}) {
-    const e = ev({
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/json, text/event-stream',
-        host,
-        ...extra,
-      },
-      // Real MCP clients (Claude Code, Copilot CLI) are not browsers and send
-      // no Origin; the Origin arm is exercised by the describe above.
+    const res = await callRoute(mcpHandler, {
+      headers: { authorization: `Bearer ${token}`, host, ...extra },
       dropHeaders: ['origin'],
       body: {
         jsonrpc: '2.0',
@@ -1025,11 +813,9 @@ describe('MCP Host allowlist across deployment topologies', () => {
         params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'c', version: '1.0.0' } },
       },
     })
-    await call(mcpHandler, e)
-    return (e as { node: { res: { statusCode: number } } }).node.res.statusCode
+    return res.status
   }
 
-  /** Topology 1 — local dev: no proxy, no platform, Host is our own. */
   it('local: the request Host is the public host → allowed', async () => {
     const token = await mintAccessToken('tokenscope.read')
     await withTopology({}, async () => {
@@ -1037,11 +823,6 @@ describe('MCP Host allowlist across deployment topologies', () => {
     })
   })
 
-  /*
-   * Topology 2 — DEV AS DEPLOYED: pinned public origin, NO Front Door, Host
-   * rewritten by IT's WAF to the CA's app-level FQDN. This is the exact
-   * request that was 403ing in production-dev; it is the regression pin.
-   */
   const devTopology = {
     APP_PUBLIC_ORIGIN: `https://${PUBLIC_HOST}`,
     CONTAINER_APP_NAME: CA_NAME,
@@ -1057,9 +838,6 @@ describe('MCP Host allowlist across deployment topologies', () => {
   })
 
   it('proxy-fronted: Host is the REVISION-pinned CA FQDN → allowed', async () => {
-    // Distinct from the app-level FQDN by the `--0000080` segment. Covering
-    // only CONTAINER_APP_HOSTNAME would have missed the case above, and vice
-    // versa — both are real ingress addresses.
     const token = await mintAccessToken('tokenscope.read')
     await withTopology(devTopology, async () => {
       expect(await statusForHost(token, CA_REVISION_FQDN)).toBe(200)
@@ -1074,19 +852,12 @@ describe('MCP Host allowlist across deployment topologies', () => {
   })
 
   it('proxy-fronted: Host differing from a self-host only by CASE → allowed', async () => {
-    // The SDK compares raw strings case-sensitively; hostnames are
-    // case-insensitive, so casing alone must not decide this.
     const token = await mintAccessToken('tokenscope.read')
     await withTopology(devTopology, async () => {
       expect(await statusForHost(token, CA_APP_FQDN.toUpperCase())).toBe(200)
     })
   })
 
-  /*
-   * The control is still a control. Without this row, every assertion above is
-   * equally satisfied by DELETING the allowlist, and widening it would be
-   * indistinguishable from silently removing the protection.
-   */
   it('proxy-fronted: an UNRELATED Host → still rejected (403)', async () => {
     const token = await mintAccessToken('tokenscope.read')
     await withTopology(devTopology, async () => {
@@ -1094,17 +865,6 @@ describe('MCP Host allowlist across deployment topologies', () => {
     })
   })
 
-  /*
-   * HONEST LIMIT, pinned so nobody mistakes this control for more than it is.
-   *
-   * With no pinned origin and no Front Door, getPublicRequestURL falls back to
-   * the request's OWN Host — so the allowlist is derived from the very header
-   * it checks and cannot reject anything. That was equally true before the
-   * widening; it is a property of deriving self-identity from the request.
-   * The Host check only constrains anything once the app knows its own public
-   * identity independently (APP_PUBLIC_ORIGIN, or the Front Door gate), which
-   * is the case on every deployed environment.
-   */
   it('local: the Host check is self-satisfying by construction (documents the gap)', async () => {
     const token = await mintAccessToken('tokenscope.read')
     await withTopology({}, async () => {
@@ -1112,29 +872,15 @@ describe('MCP Host allowlist across deployment topologies', () => {
     })
   })
 
-  /*
-   * ORDERING CONTRACT — the Host check runs BEFORE authentication.
-   *
-   * These two pin the contract that scripts/verify-mcp-endpoint.sh depends on.
-   * CI cannot reach dev (deploy.yml's health check exits UNVERIFIED — the
-   * runner resolves neither the internal CA FQDN nor the WAF host), so the only
-   * post-deploy probe available is an unauthenticated one, and it can only
-   * distinguish "reachable" from "Host rejected" if the Host verdict is
-   * decided before the bearer check. Move the check back behind auth and both
-   * of these fail — which is the point: the probe would silently start passing
-   * against a broken deployment.
-   */
   it('no credential + a BAD Host → 403 Invalid Host header, decided before auth', async () => {
     await withTopology(devTopology, async () => {
-      const e = ev({
-        method: 'POST',
-        headers: { accept: 'application/json, text/event-stream', host: 'attacker.example' },
+      const res = await callRoute(mcpHandler, {
+        headers: { host: 'attacker.example' },
         dropHeaders: ['origin'],
         body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       })
-      const body = await call<{ error?: { code: number; message: string } }>(mcpHandler, e)
-      expect((e as { node: { res: { statusCode: number } } }).node.res.statusCode).toBe(403)
-      // Byte-compatible with the SDK's own createJsonErrorResponse(403, -32000).
+      const body = res.json as { error?: { code: number; message: string } }
+      expect(res.status).toBe(403)
       expect(body.error?.code).toBe(-32000)
       expect(body.error?.message).toMatch(/Invalid Host header/)
     })
@@ -1149,13 +895,10 @@ describe('MCP Host allowlist across deployment topologies', () => {
         body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       })
       await expect(call(mcpHandler, e)).rejects.toMatchObject({ statusCode: 401 })
-      // The pointer is what makes a client start OAuth; a bare 401 is
-      // indistinguishable from a broken endpoint, so assert the header itself.
       expect(String(headerOf(e, 'www-authenticate'))).toMatch(/resource_metadata="https?:\/\/.+"/)
     })
   })
 
-  /* Topology 3 — Front Door: Host is the backend, public host in X-Forwarded-Host. */
   it('Front Door: raw Host trusted under the X-Azure-FDID gate → allowed', async () => {
     const token = await mintAccessToken('tokenscope.read')
     await withTopology(
@@ -1168,5 +911,104 @@ describe('MCP Host allowlist across deployment topologies', () => {
         ).toBe(200)
       },
     )
+  })
+})
+
+//
+describe('list_my_projects with an assignment (issue 676)', () => {
+  const TAG_SCOPE = 'tokenscope.read tokenscope.tag'
+  const savedOffer = process.env.NUXT_PREVIEW_FEATURES
+  let assignedId = ''
+  type Listing = { projects: Array<{ id: string; code: string }>; assigned_projects?: unknown; assigned_projects_note?: string }
+
+  async function listing(who: string): Promise<Listing> {
+    const client = await connectClient(bearerTeammate({ teammateId: who }))
+    const res = await client.callTool({ name: 'list_my_projects', arguments: {} })
+    await client.close()
+    return parseToolJson(res) as Listing
+  }
+
+  beforeAll(async () => {
+    process.env.NUXT_PREVIEW_FEATURES = 'ai-budget'
+    await t.client`
+      INSERT INTO preview_feature_setting (key, m365_copilot, ai_budget) VALUES ('policy', false, true)
+      ON CONFLICT (key) DO UPDATE SET ai_budget = true, updated_at = now()`
+    const [p] = await t.db
+      .insert(schema.project)
+      .values({
+        code: 'MCP-ASSIGNED', codeHash: createHash('sha256').update('MCP-ASSIGNED').digest('hex'),
+        displayName: 'MCP Assigned', type: 'internal', regionId, costOwningUnitId: ouId, allocationMode: 'shared_pool',
+      })
+      .returning()
+    assignedId = p!.id
+    await t.client.begin(async (tx) => {
+      const [a] = await tx<{ id: string }[]>`
+        INSERT INTO usage_assignment (status, created_by, from_day, to_day)
+        VALUES ('active', ${otherTeammateId}::uuid, (now() AT TIME ZONE 'UTC')::date - 5, NULL)
+        RETURNING id::text AS id`
+      await tx`INSERT INTO usage_assignment_share (assignment_id, project_id, pct) VALUES (${a!.id}::uuid, ${assignedId}::uuid, 100)`
+      await tx`INSERT INTO usage_assignment_target (assignment_id, teammate_id) VALUES (${a!.id}::uuid, ${teammateId}::uuid)`
+      await tx`SELECT usage_assignment_sync_claims(${a!.id}::uuid)`
+      await tx`SELECT usage_assignment_sync_members(${a!.id}::uuid)`
+      await tx`SELECT usage_assignment_resolve(${a!.id}::uuid, 'test')`
+    })
+  }, 60_000)
+
+  afterAll(async () => {
+    await t.client`UPDATE preview_feature_setting SET ai_budget = false, updated_at = now() WHERE key = 'policy'`
+    if (savedOffer === undefined) delete process.env.NUXT_PREVIEW_FEATURES
+    else process.env.NUXT_PREVIEW_FEATURES = savedOffer
+  })
+
+  it('lists the assigned budget in a list of its own; the memberships are as they were', async () => {
+    const body = await listing(teammateId)
+    expect(body.assigned_projects).toEqual([
+      { id: assignedId, code: 'MCP-ASSIGNED', display_name: 'MCP Assigned', type: 'internal' },
+    ])
+    expect(body.assigned_projects_note).toMatch(/not a member/)
+    expect(body.assigned_projects_note).toMatch(/only on the days and tools/)
+    expect(body.projects.map((p) => p.id)).not.toContain(assignedId)
+    expect(body.projects.map((p) => p.code)).toContain('MCP-ALPHA')
+  })
+
+  it('a person no assignment covers gets the answer they always got: no second list', async () => {
+    const body = await listing(otherTeammateId)
+    expect(Object.keys(body)).toEqual(['projects'])
+  })
+
+  it('the id it lists is one tag_session accepts for a session on a covered day', async () => {
+    const CONV = '3a333333-3333-4333-8333-333333333333'
+    await seedOwnedSession(CONV)
+    const client = await connectClient(bearerTeammate({ teammateId, scope: TAG_SCOPE }))
+    const res = await client.callTool({ name: 'tag_session', arguments: { session_id: CONV, project_id: assignedId } })
+    expect(parseToolJson(res)).toMatchObject({ assigned: true, project_id: assignedId })
+    await client.close()
+  })
+
+  it('a repository still cannot be bound to it: resolve_repo_project stays membership only', async () => {
+    const client = await connectClient(bearerTeammate({ teammateId }))
+    const res = await client.callTool({ name: 'resolve_repo_project', arguments: { code: 'MCP-ASSIGNED' } })
+    const body = parseToolJson(res) as { resolved: boolean; project?: unknown }
+    expect(body.resolved).toBe(false)
+    expect(body.project).toBeUndefined()
+    await client.close()
+  })
+
+  it('preview off: the answer is exactly the membership list, as before', async () => {
+    const on = await listing(teammateId)
+    await t.client`UPDATE preview_feature_setting SET ai_budget = false, updated_at = now() WHERE key = 'policy'`
+    try {
+      const off = await listing(teammateId)
+      expect(Object.keys(off)).toEqual(['projects'])
+      expect(off.projects).toEqual(on.projects)
+    } finally {
+      await t.client`UPDATE preview_feature_setting SET ai_budget = true, updated_at = now() WHERE key = 'policy'`
+    }
+  })
+
+  it('an ended budget is not offered', async () => {
+    await t.client`UPDATE project SET end_date = now() - interval '1 hour' WHERE id = ${assignedId}::uuid`
+    const body = await listing(teammateId)
+    expect(Object.keys(body)).toEqual(['projects'])
   })
 })

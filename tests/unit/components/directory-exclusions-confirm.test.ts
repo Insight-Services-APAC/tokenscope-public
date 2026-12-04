@@ -1,8 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Removing a directory exclusion asks first (#543): Remove opens a dialog
- * naming the pattern; Cancel sends nothing; Confirm sends the DELETE.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import DirectoryExclusionsSection from '../../../app/components/admin/DirectoryExclusionsSection.vue'

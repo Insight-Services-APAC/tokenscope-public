@@ -1,13 +1,8 @@
-/*
- * org-setup-view: the structural helpers behind /admin/org-setup. None of them
- * decides placement; they pick rows, diff leader choices and order unit creation.
- */
 import { describe, it, expect, vi } from 'vitest'
 import {
   decisionData,
   defaultUnitName,
   groupLink,
-  homeCardState,
   isDraftUnitKey,
   leaderDiff,
   managersWithReports,
@@ -36,7 +31,6 @@ import {
   group,
   node,
   side,
-  tree,
   treeNodes,
   uuid,
 } from '../helpers/org-setup-fixture'
@@ -52,7 +46,7 @@ describe('regions step rows', () => {
   })
 
   it('says most are there already at 80% in the picked region, not below', () => {
-    expect(mostAlreadyThere(byOid('oid-a'), APAC)).toBe(true) // 35 of 40
+    expect(mostAlreadyThere(byOid('oid-a'), APAC)).toBe(true)
     expect(mostAlreadyThere(byOid('oid-a'), EMEA)).toBe(false)
     expect(mostAlreadyThere(node('x', null, 10, { regionCounts: { [APAC]: 7 } }), APAC)).toBe(false)
     expect(mostAlreadyThere(byOid('oid-a'), null)).toBe(false)
@@ -107,16 +101,13 @@ describe('business units step', () => {
     const oids = unitRows(treeNodes(), APAC, {}).map((r) => r.node.oid)
     expect(oids).not.toContain('oid-a1a1')
     expect(oids).not.toContain('oid-a2a1')
-    // Fay Far has no reports but owns Far, so the row still says so.
     expect(oids).toContain('oid-a3')
-    // A leader nobody reports to has nothing to decide either.
     expect(unitRows(treeNodes(), EMEA, {}).map((r) => r.node.oid)).toEqual([])
   })
 
   it('follows unsaved leader picks and leaves out a branch led for another region', () => {
     const rows = unitRows(treeNodes(), APAC, { 'oid-a1': EMEA })
     expect(rows.map((r) => r.node.oid)).not.toContain('oid-a1')
-    // Gus Emea leads EMEA but nobody reports to him, so only the picked branch shows.
     expect(unitRows(treeNodes(), EMEA, { 'oid-a1': EMEA }).map((r) => r.node.oid)).toEqual(['oid-a1', 'oid-a1a'])
   })
 
@@ -137,7 +128,6 @@ describe('business units step', () => {
     expect(unitParent(treeNodes(), 'oid-a1a', APAC, drafts)).toEqual({ kind: 'new', ownerOid: 'oid-a1', name: 'Cloud & Data' })
     expect(unitParent(treeNodes(), 'oid-a2a', APAC, drafts)).toEqual({ kind: 'existing', orgUnitId: U_CORE, name: 'Core' })
     expect(unitParent(treeNodes(), 'oid-a1', APAC, drafts)).toBeNull()
-    // Dan Core owns Core in APAC, so it is not a parent for an EMEA unit.
     expect(unitParent(treeNodes(), 'oid-a2a', EMEA, {})).toBeNull()
   })
 
@@ -188,7 +178,6 @@ describe('business units step', () => {
 
 describe('review and overview', () => {
   const toCore = group('place', 1, side(APAC, 'APAC', U_UNPLACED, 'Unplaced'), side(APAC, 'APAC', U_CORE, 'Core'))
-  /** Applicable, but in no displayed group: Unplaced → Edge. */
   const elsewhere = (n: number) =>
     checkRow(n, 'place', { derived: { regionId: APAC, regionName: 'APAC', orgUnitId: U_EDGE, orgUnitName: 'Edge', onHolding: false, step: 'chain-unit' } })
 
@@ -196,7 +185,6 @@ describe('review and overview', () => {
     const rows = [checkRow(1, 'place'), checkRow(2, 'manual'), checkRow(3, 'needs-owner'), checkRow(4, 'manual'), elsewhere(5)]
     expect(rowsToApply(rows, [toCore], new Set()).map((r) => r.teammateId)).toEqual([uuid(1)])
     expect(rowsToApply(rows, [toCore], new Set([uuid(4)])).map((r) => r.teammateId)).toEqual([uuid(1), uuid(4)])
-    // No groups shown: nothing but the ticked hand-placed people, however applicable the rest are.
     expect(rowsToApply(rows, [], new Set([uuid(4)])).map((r) => r.teammateId)).toEqual([uuid(4)])
   })
 
@@ -218,7 +206,6 @@ describe('review and overview', () => {
     const toEdge = group('place', 2, side(APAC, 'APAC', U_UNPLACED, 'Unplaced'), side(APAC, 'APAC', U_EDGE, 'Edge'))
     expect(groupLink(toCore)).toBe(`/admin/placement-check?verdict=place&current=${APAC}&derived=${APAC}&currentUnit=${U_UNPLACED}&derivedUnit=${U_CORE}`)
     expect(groupLink(toEdge)).toBe(`/admin/placement-check?verdict=place&current=${APAC}&derived=${APAC}&currentUnit=${U_UNPLACED}&derivedUnit=${U_EDGE}`)
-    // No unit on a side is `none`, which the page tells apart from a key left out.
     expect(groupLink(group('move-region', 3, side(APAC, 'APAC', U_CORE, 'Core'), side(EMEA, 'EMEA', null, null)))).toBe(
       `/admin/placement-check?verdict=move-region&current=${APAC}&derived=${EMEA}&currentUnit=${U_CORE}&derivedUnit=none`,
     )
@@ -247,18 +234,5 @@ describe('review and overview', () => {
       regionId: null,
     })
     expect(decisionData(d({}))).toMatchObject({ ownerTeammateId: null, leaderId: null })
-  })
-
-  it('home card: set up before a top person, then only while something is to decide', () => {
-    const t = tree()
-    expect(homeCardState(null, null)).toBeNull()
-    expect(homeCardState({ ...t.settings, top: null }, null)).toEqual({ kind: 'setup' })
-    expect(homeCardState(t.settings, { read: t.read, decisions: [] })).toBeNull()
-    const d = (title: string) => ({ kind: 'not-read' as const, subjectKey: title, title, detail: '', data: {} })
-    expect(homeCardState(t.settings, { read: t.read, decisions: [d('a'), d('b'), d('c'), d('d')] })).toEqual({
-      kind: 'decide',
-      count: 4,
-      titles: ['a', 'b', 'c'],
-    })
   })
 })

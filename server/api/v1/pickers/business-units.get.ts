@@ -1,9 +1,3 @@
-/*
- * GET /api/v1/pickers/business-units — every active cost-owning unit (Business
- * Unit), across regions, for the project request and create forms (A13). Any
- * signed-in teammate: unit names are not sensitive (docs/security-model.md).
- * `my_unit_id` is the caller's own Business Unit, the request form's default.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'

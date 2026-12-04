@@ -1,11 +1,4 @@
 <script setup lang="ts">
-/*
- * UiPageHead — sub-header on each page (eyebrow + H1 + sub + crumbs + actions).
- *
- * Crumbs are passed as an array of strings; the renderer inserts the `›`
- * separator. Actions slot is the right-hand button cluster.
- */
-
 defineProps<{
   eyebrow?: string
   title: string

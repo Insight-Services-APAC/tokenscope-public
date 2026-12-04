@@ -1,32 +1,15 @@
 // @vitest-environment node
-/*
- * usage-rollup — the day-grain §A rollup behind the region reports
- * (docs/design/usage-rollup-lane.md R3/R4/R8; mig 0136).
- *
- * The load-bearing assertion is FOOTING: per-day and in total,
- * Σ(usage_rollup_daily) ≡ Σ(v_complete_usage) for cost AND tokens, with
- * record conservation — over an estate that exercises every arm (OTel arm 1
- * incl. a quarantine exclusion, arm-2 children + remainder, arm-3 fan-out +
- * remainder). The worker aggregates THE VIEW, so this is the proof the copy
- * step drops nothing and invents nothing.
- *
- * Also pinned: idempotency (second run changes nothing), the RESUMABLE
- * backfill (a chunk-capped run reports backfillComplete=false and a later
- * run finishes the job — the dispatch-budget contract), the refresh
- * queue (a quarantine flip has NO timestamp a trailing window can see; the
- * queued teammate's history is recomputed and the request row drained), and
- * — since 0138 put identity_state in the grain (usage-rollup-lane.md R5b) —
- * the per-identity_state footing split plus the provisional → confirmed
- * restate through the real confirm-instance flow.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import {
   runUsageRollup,
+  consumeRefreshRequest,
   REFRESH_DAYS,
   NARROW_REFRESH_DAYS,
+  rollupLookbackSinceSql,
 } from '../../../server/workers/usage-rollup'
+import { sql } from 'drizzle-orm'
 
 let t: TestDb
 let regionId = ''
@@ -40,77 +23,64 @@ const footing = async () => {
     { v_n: number; v_usd: string; v_tok: string; r_n: number; r_usd: string; r_tok: string }[]
   >`
     SELECT
-      (SELECT COUNT(*)::int FROM v_complete_usage) AS v_n,
-      (SELECT COALESCE(SUM(cost_usd), 0)::text FROM v_complete_usage) AS v_usd,
-      (SELECT COALESCE(SUM(tokens), 0)::text FROM v_complete_usage) AS v_tok,
+      (SELECT COUNT(*) FILTER (WHERE share_rank = 1)::int FROM v_resolved_usage) AS v_n,
+      (SELECT COALESCE(SUM(cost_usd), 0)::text FROM v_resolved_usage) AS v_usd,
+      (SELECT COALESCE(SUM(tokens), 0)::text FROM v_resolved_usage) AS v_tok,
       (SELECT COALESCE(SUM(record_count), 0)::int FROM usage_rollup_daily) AS r_n,
       (SELECT COALESCE(SUM(cost_usd), 0)::text FROM usage_rollup_daily) AS r_usd,
       (SELECT COALESCE(SUM(tokens), 0)::text FROM usage_rollup_daily) AS r_tok`
   return row!
 }
 
-/**
- * The STRONG identity: per-(day, every grain dim) EXCEPT ALL in both
- * directions between a fresh aggregate of the view and the stored cells. A
- * swapped region/project/model between two cells keeps estate totals equal —
- * only this catches it.
- */
 const dimIdentityDiff = async (): Promise<number> => {
-  // identity_state through NULLIF('' -> NULL) on the fresh-aggregate side —
-  // the exact cellsSelect shape: the grain arbiter buckets NULL and '' into
-  // one key, so the rollup's DEFINED content collapses them to one cell.
   const [row] = await t.client<{ n: number }[]>`
     SELECT COUNT(*)::int AS n FROM (
       (SELECT (u.ts_event AT TIME ZONE 'UTC')::date AS day,
               u.teammate_id, u.region_id, u.org_unit_id, u.cost_owning_unit_id, u.project_id,
-              u.tool, u.model, u.usage_provenance, u.model_gap_reason, u.activity,
+              u.tool, u.model, u.usage_provenance, u.model_gap_reason, NULLIF(u.activity, '') AS activity,
               NULLIF(u.identity_state, '') AS identity_state,
+              u.basis, u.assignment_id,
               COALESCE(SUM(u.cost_usd), 0)::numeric(14, 6) AS cost_usd,
               COALESCE(SUM(u.tokens), 0)::bigint AS tokens,
-              COUNT(*)::int AS record_count
-       FROM v_complete_usage u
-       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+              (COUNT(*) FILTER (WHERE u.share_rank = 1))::int AS record_count
+       FROM v_resolved_usage u
+       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
        EXCEPT ALL
        SELECT day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
               tool, model, usage_provenance, model_gap_reason, activity, identity_state,
+              basis, assignment_id,
               cost_usd, tokens, record_count
        FROM usage_rollup_daily)
       UNION ALL
       (SELECT day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
               tool, model, usage_provenance, model_gap_reason, activity, identity_state,
+              basis, assignment_id,
               cost_usd, tokens, record_count
        FROM usage_rollup_daily
        EXCEPT ALL
        SELECT (u.ts_event AT TIME ZONE 'UTC')::date,
               u.teammate_id, u.region_id, u.org_unit_id, u.cost_owning_unit_id, u.project_id,
-              u.tool, u.model, u.usage_provenance, u.model_gap_reason, u.activity,
+              u.tool, u.model, u.usage_provenance, u.model_gap_reason, NULLIF(u.activity, ''),
               NULLIF(u.identity_state, ''),
+              u.basis, u.assignment_id,
               COALESCE(SUM(u.cost_usd), 0)::numeric(14, 6),
               COALESCE(SUM(u.tokens), 0)::bigint,
-              COUNT(*)::int
-       FROM v_complete_usage u
-       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+              (COUNT(*) FILTER (WHERE u.share_rank = 1))::int
+       FROM v_resolved_usage u
+       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
     ) d`
   return row!.n
 }
 
-/**
- * R5b: the per-day footing, SPLIT per identity_state value — EXCEPT ALL in
- * both directions at (day, identity_state) grain. Estate totals cannot catch a
- * worker that collapses states into one cell (Σ is unchanged); only the split
- * does. Set-op row comparison treats NULLs as equal, so the NULL arm-1 state
- * is a real bucket here, not a wildcard.
- */
 const identityStateFootingDiff = async (): Promise<number> => {
-  // Same NULLIF('' -> NULL) normalisation as cellsSelect on the view side.
   const [row] = await t.client<{ n: number }[]>`
     SELECT COUNT(*)::int AS n FROM (
       (SELECT (u.ts_event AT TIME ZONE 'UTC')::date AS day,
               NULLIF(u.identity_state, '') AS identity_state,
               COALESCE(SUM(u.cost_usd), 0)::numeric(14, 6) AS cost_usd,
               COALESCE(SUM(u.tokens), 0)::bigint AS tokens,
-              COUNT(*)::int AS record_count
-       FROM v_complete_usage u GROUP BY 1, 2
+              (COUNT(*) FILTER (WHERE u.share_rank = 1))::int AS record_count
+       FROM v_resolved_usage u GROUP BY 1, 2
        EXCEPT ALL
        SELECT day, identity_state,
               SUM(cost_usd)::numeric(14, 6), SUM(tokens)::bigint, SUM(record_count)::int
@@ -123,13 +93,12 @@ const identityStateFootingDiff = async (): Promise<number> => {
        SELECT (u.ts_event AT TIME ZONE 'UTC')::date, NULLIF(u.identity_state, ''),
               COALESCE(SUM(u.cost_usd), 0)::numeric(14, 6),
               COALESCE(SUM(u.tokens), 0)::bigint,
-              COUNT(*)::int
-       FROM v_complete_usage u GROUP BY 1, 2)
+              (COUNT(*) FILTER (WHERE u.share_rank = 1))::int
+       FROM v_resolved_usage u GROUP BY 1, 2)
     ) d`
   return row!.n
 }
 
-/** Loop the resumable backfill to completion, the way successive ticks would. */
 const runToComplete = async (opts?: Parameters<typeof runUsageRollup>[1]) => {
   for (let i = 0; i < 20; i++) {
     const r = await runUsageRollup(t.db, opts)
@@ -157,7 +126,6 @@ beforeAll(async () => {
   tmA = await mkTeammate('a@url.test')
   tmB = await mkTeammate('b@url.test')
 
-  // Arm 3 (ingest-only surface day + facts): fan-out + remainder.
   await c`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source,
       region_id, org_unit_id, cost_owning_unit_id, dimension_source)
     VALUES (${tmA}::uuid, '2026-09-06'::date, 'claude-ai', 1000, 1000, 17, 'anthropic-analytics-api',
@@ -169,7 +137,6 @@ beforeAll(async () => {
             '2026-09-06'::date, 'claude-ai', 'claude-haiku-4-6', 'tokens', 10,
             ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid)`
 
-  // Arm 2 (fill day): children + shortfall remainder.
   await c`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source)
     VALUES (${tmA}::uuid, ${regionId}::uuid, ${unitId}::uuid, '2026-09-07'::date, 'claude-code', 9, 18000, 'api-reconciled')`
   const [{ id: fillId }] = await c<{ id: string }[]>`
@@ -177,7 +144,6 @@ beforeAll(async () => {
   await c`INSERT INTO unaccounted_usage_model (unaccounted_usage_id, model, cost_usd, tokens)
     VALUES (${fillId}::uuid, 'claude-sonnet-4-6', 6, 12000)`
 
-  // Arm 1 (OTel) for tmB across two days + one conversation to quarantine later.
   instB = randomUUID()
   await c`INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, cost_owning_unit_id, project_code_hash, raw_project_code)
     VALUES (${instB}::uuid, 'oid-b@url.test', ${tmB}::uuid, 'claude-code', ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid, 'h', 'P')`
@@ -198,14 +164,20 @@ beforeAll(async () => {
               ${identity})`
   }
   await arm1('2026-09-06', 10, 'conv-url-keep', 40, 80000)
-  await arm1('2026-09-06', 11, 'conv-url-keep', 5, 10000) // same conversation, second span — MUST collapse
+  await arm1('2026-09-06', 11, 'conv-url-keep', 5, 10000)
   await arm1('2026-09-08', 10, 'conv-url-flip', 12, 24000)
-  // identity_state is GRAIN since 0138: one (day, teammate, tool, model) key
-  // carrying two states must land as TWO cells, and the estate must exercise
-  // every live value (NULL above, plus these) so the per-state footing split
-  // cannot pass vacuously.
   await arm1('2026-09-05', 9, 'conv-url-prov', 7, 14000, 'provisional')
   await arm1('2026-09-05', 10, 'conv-url-conf', 8, 16000, 'confirmed')
+
+  for (const [hour, activity] of [[10, ''], [11, null]] as const) {
+    await c`INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+         tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, activity)
+      VALUES (${instB}::uuid, ${tmB}::uuid, ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid,
+              'claude-code', 'claude-sonnet-4-6', 'input', 1000, 1.5, 'tier-1', 'estimated',
+              (${'2026-09-04'}::date::timestamp AT TIME ZONE 'UTC') + make_interval(hours => ${hour}),
+              ${'conv-url-blank-' + hour}, ${activity})`
+  }
 }, 180_000)
 
 afterAll(async () => {
@@ -220,48 +192,46 @@ describe('usage-rollup', () => {
     expect(f.r_usd).toBe(f.v_usd)
     expect(f.r_tok).toBe(f.v_tok)
     expect(f.r_n).toBe(f.v_n)
-    // The strong form: per-(day, dims) identity, both directions.
+    const [base] = await t.client<{ n: number; usd: string; tok: string }[]>`
+      SELECT COUNT(*)::int AS n, COALESCE(SUM(cost_usd), 0)::text AS usd, COALESCE(SUM(tokens), 0)::text AS tok
+        FROM v_complete_usage WHERE identity_state IS DISTINCT FROM 'provisional'`
+    expect(f.r_usd).toBe(base!.usd)
+    expect(f.r_tok).toBe(base!.tok)
+    expect(f.r_n).toBe(base!.n)
     expect(await dimIdentityDiff()).toBe(0)
-    // Completion is self-recorded (independent of run-health bookkeeping).
     const [kv] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM kv_store
       WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
     expect(kv!.n).toBe(1)
-    // Arm-1 spans collapse: the two conv-url-keep records land in ONE cell.
     const [cell] = await t.client<{ record_count: number; cost_usd: string }[]>`
       SELECT record_count, cost_usd::text FROM usage_rollup_daily
       WHERE teammate_id = ${tmB}::uuid AND day = '2026-09-06'::date AND usage_provenance = 'otel-emitted'`
     expect(cell!.record_count).toBe(2)
     expect(Number(cell!.cost_usd)).toBe(45)
-    // Every arm is present.
+    const blank = await t.client<{ activity: string | null; record_count: number; cost_usd: string }[]>`
+      SELECT activity, record_count, cost_usd::text FROM usage_rollup_daily
+      WHERE teammate_id = ${tmB}::uuid AND day = '2026-09-04'::date AND usage_provenance = 'otel-emitted'`
+    expect(blank).toHaveLength(1)
+    expect(blank[0]!.activity).toBeNull()
+    expect(blank[0]!.record_count).toBe(2)
+    expect(Number(blank[0]!.cost_usd)).toBe(3)
     const provs = await t.client<{ p: string }[]>`
       SELECT DISTINCT usage_provenance AS p FROM usage_rollup_daily ORDER BY 1`
     expect(provs.map((r2) => r2.p)).toEqual(['api-reconciled', 'otel-emitted', 'provider-usage'])
-    // The identity_state fan-out (0138): the 2026-09-05 key is ONE cell per
-    // state — a former single cell is now two rows, which is why every rollup
-    // reader must re-aggregate rather than assume (day, dims) uniqueness.
     const fan = await t.client<{ identity_state: string | null; cost_usd: string }[]>`
       SELECT identity_state, cost_usd::text FROM usage_rollup_daily
       WHERE teammate_id = ${tmB}::uuid AND day = '2026-09-05'::date
         AND usage_provenance = 'otel-emitted'
       ORDER BY identity_state`
-    expect(fan.map((r2) => r2.identity_state)).toEqual(['confirmed', 'provisional'])
-    // The per-identity_state footing split (R5b), non-vacuous: all three live
-    // values are in the estate — NULL (unstamped arm 1), 'provisional', and
-    // 'confirmed' (stamped arm 1 + every arm-2/3 row, which the view projects
-    // as the literal 'confirmed', NOT NULL — mig 0135).
+    expect(fan.map((r2) => r2.identity_state)).toEqual(['confirmed'])
+    expect(Number(fan[0]!.cost_usd)).toBe(8)
     const states = await t.client<{ s: string | null }[]>`
       SELECT DISTINCT identity_state AS s FROM usage_rollup_daily ORDER BY 1`
-    expect(states.map((r2) => r2.s)).toEqual(['confirmed', 'provisional', null])
+    expect(states.map((r2) => r2.s)).toEqual(['confirmed', null])
     expect(await identityStateFootingDiff()).toBe(0)
   })
 
   it('a chunk-capped backfill RESUMES: incomplete first, complete later, identity holds', async () => {
-    // Seed 12 MORE distinct arm-1 days (16 total in the estate) so a
-    // 1-chunk (10-day) capped run genuinely leaves a remainder. Their
-    // ts_recorded is now(), so the source-write signal would cover them —
-    // the remainder verdict must come from the MISSING-day probe alone,
-    // which is exactly what the assertions below pin.
     for (let d = 1; d <= 12; d++) {
       const day = `2026-08-${String(d).padStart(2, '0')}`
       await t.client`INSERT INTO attribution_record
@@ -275,20 +245,16 @@ describe('usage-rollup', () => {
     await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
     await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup'`
 
-    // Disable the source-write signal (retagLookbackDays: 0) so the run sees
-    // ONLY the capped missing-day set — the resume contract under test.
     const first = await runUsageRollup(t.db, { maxChunksPerRun: 1, retagLookbackDays: 0 })
     expect(first.mode).toBe('backfill')
-    expect(first.backfillComplete).toBe(false) // a remainder exists
+    expect(first.backfillComplete).toBe(false)
     const second = await runUsageRollup(t.db, { maxChunksPerRun: 1, retagLookbackDays: 0 })
-    expect(second.mode).toBe('backfill') // the incomplete first run did not flip the probe
+    expect(second.mode).toBe('backfill')
     expect(second.backfillComplete).toBe(true)
     expect(await dimIdentityDiff()).toBe(0)
   })
 
   it('idempotent: an incremental run after backfill changes nothing', async () => {
-    // The completing backfill run self-recorded the kv marker, so this run
-    // is incremental with no further setup.
     const before = await footing()
     const r = await runUsageRollup(t.db)
     expect(r.mode).toBe('incremental')
@@ -298,7 +264,6 @@ describe('usage-rollup', () => {
   })
 
   it('the source-write signal ADVANCES: a day recomputed after its write drops out', async () => {
-    // An old day far outside the trailing window — only the signal can reach it.
     await t.client`INSERT INTO attribution_record
         (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
          tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
@@ -309,33 +274,42 @@ describe('usage-rollup', () => {
     expect(r.mode).toBe('incremental')
     const [cell] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM usage_rollup_daily WHERE day = '2026-06-01'::date`
-    expect(cell!.n).toBe(1) // the signal reached the out-of-window day
+    expect(cell!.n).toBe(1)
 
-    // Mark the day as recomputed comfortably AFTER its last source write (the
-    // worker's one-minute race margin): it must DROP OUT of the signal — this
-    // is what lets capped runs advance through a large restamp instead of
-    // re-taking the same oldest slice forever.
-    await t.client`UPDATE usage_rollup_daily
-      SET refresh_at = now() + interval '2 minutes' WHERE day = '2026-06-01'::date`
+    const [state] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM usage_rollup_slice
+       WHERE day = '2026-06-01'::date AND tool = 'claude-code'`
+    expect(state!.n).toBe(1)
+
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() + interval '2 minutes', sessions_at = now() + interval '2 minutes'
+      WHERE day = '2026-06-01'::date`
     await runUsageRollup(t.db)
     const [after] = await t.client<{ fresh: boolean }[]>`
-      SELECT bool_and(refresh_at > now() + interval '1 minute') AS fresh
-      FROM usage_rollup_daily WHERE day = '2026-06-01'::date`
-    expect(after!.fresh).toBe(true) // untouched — the day left the signal
+      SELECT bool_and(rebuilt_at > now() + interval '1 minute') AS fresh
+      FROM usage_rollup_slice WHERE day = '2026-06-01'::date`
+    expect(after!.fresh).toBe(true)
 
-    // And the counter-proof: stale refresh_at (before the write) keeps the day
-    // a candidate, and the run refreshes it.
-    await t.client`UPDATE usage_rollup_daily
-      SET refresh_at = now() - interval '1 hour' WHERE day = '2026-06-01'::date`
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() + interval '2 minutes', sessions_at = now() - interval '1 hour'
+      WHERE day = '2026-06-01'::date`
+    await runUsageRollup(t.db)
+    const [retaken] = await t.client<{ ok: boolean }[]>`
+      SELECT bool_and(sessions_at > now() - interval '5 minutes' AND sessions_at = rebuilt_at) AS ok
+      FROM usage_rollup_slice WHERE day = '2026-06-01'::date`
+    expect(retaken!.ok).toBe(true)
+
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() - interval '1 hour', sessions_at = now() - interval '1 hour'
+      WHERE day = '2026-06-01'::date`
     await runUsageRollup(t.db)
     const [again] = await t.client<{ recomputed: boolean }[]>`
-      SELECT bool_and(refresh_at > now() - interval '5 minutes') AS recomputed
-      FROM usage_rollup_daily WHERE day = '2026-06-01'::date`
+      SELECT bool_and(rebuilt_at > now() - interval '5 minutes') AS recomputed
+      FROM usage_rollup_slice WHERE day = '2026-06-01'::date`
     expect(again!.recomputed).toBe(true)
   })
 
   it('quarantine flip: queued teammate is recomputed, excluded rows leave, request drains', async () => {
-    // The flip — retroactive, no timestamp any trailing window can see.
     await t.client`INSERT INTO session_quarantine
         (conversation_id, instance_id, teammate_id, region_id, org_unit_id,
          session_ts_start, session_ts_end, instance_ts_start, cost_usd, tokens, reason)
@@ -348,12 +322,10 @@ describe('usage-rollup', () => {
     const r = await runUsageRollup(t.db)
     expect(r.refreshedTeammates).toBe(1)
 
-    // The flipped conversation's day is gone from the rollup…
     const [gone] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM usage_rollup_daily
       WHERE teammate_id = ${tmB}::uuid AND day = '2026-09-08'::date`
     expect(gone!.n).toBe(0)
-    // …the kept day survives, footing still holds, and the queue is drained.
     const f = await footing()
     expect(f.r_usd).toBe(f.v_usd)
     expect(f.r_n).toBe(f.v_n)
@@ -363,34 +335,10 @@ describe('usage-rollup', () => {
   })
 
   it('a request from a SLOW writer is not consumed by a drain that never did its work', async () => {
-    /*
-     * The durability the read gate depends on, and the way it was broken.
-     *
-     * The drain deleted every request at-or-before the stamp it read, and
-     * enqueues stamped now() -- which PostgreSQL evaluates at TRANSACTION
-     * START. A writer whose transaction opened before the queue was captured
-     * therefore stamped its request with an instant from before the capture,
-     * and the upsert overwrote unconditionally, so the stamp could move
-     * BACKWARD. The drain then deleted a request whose work it had never done,
-     * and the rollup stayed wrong until the next daily wide sweep.
-     *
-     * Reproduced with a real long transaction rather than a simulated one,
-     * because the whole defect lives in the difference between transaction
-     * time and statement time.
-     *
-     * Two cases below. The first is the wall-clock one: transaction-start
-     * now() stamps an instant from before the capture. The second is the one
-     * that survives switching to statement_timestamp() -- a statement that
-     * BEGAN before the capture leaves GREATEST() returning the captured value
-     * unchanged, so the stamp has to advance strictly, not merely be current.
-     */
     let captured = ''
     await t.client.begin(async (tx) => {
-      // The slow writer's transaction opens HERE: its now() is pinned to this
-      // instant for everything it does below.
       await tx`SELECT 1`
 
-      // Meanwhile, on another connection, a request lands and a run captures it.
       await t.client`INSERT INTO usage_rollup_refresh (teammate_id, requested_at)
         VALUES (${tmB}::uuid, statement_timestamp())`
       const [row] = await t.client<{ at: string }[]>`
@@ -398,9 +346,6 @@ describe('usage-rollup', () => {
          WHERE teammate_id = ${tmB}::uuid`
       captured = row!.at
 
-      // The slow writer now enqueues its own invalidation — the production
-      // idiom, whose stamp must land AFTER the capture despite this
-      // transaction having started before it.
       await tx`INSERT INTO usage_rollup_refresh (teammate_id, requested_at)
         VALUES (${tmB}::uuid, statement_timestamp())
         ON CONFLICT (teammate_id) DO UPDATE
@@ -416,29 +361,35 @@ describe('usage-rollup', () => {
       'the slow writer stamped its request at or before the capture — the drain will eat it',
     ).toBe(true)
 
-    // The drain, deleting exactly what the run captured.
-    await t.client`DELETE FROM usage_rollup_refresh
-       WHERE teammate_id = ${tmB}::uuid AND requested_at = ${captured}::timestamptz`
+    await consumeRefreshRequest(t.db, { teammate_id: tmB, requested_at: captured })
     const [left] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM usage_rollup_refresh WHERE teammate_id = ${tmB}::uuid`
     expect(left!.n, 'the slow writer\'s invalidation was consumed by a drain that never did its work').toBe(1)
 
     await t.client`DELETE FROM usage_rollup_refresh WHERE teammate_id = ${tmB}::uuid`
   })
+
+  it('keeps cache-read tokens apart inside the token total, and foots them against the view (issue 1032)', async () => {
+    for (const [type, tokens, usd] of [['input', 400, 1], ['output', 100, 2], ['cache-read', 9000, 0.5]] as const) {
+      await t.client`INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+           tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+        VALUES (${instB}::uuid, ${tmB}::uuid, ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid,
+                'claude-code', 'claude-sonnet-4-6', ${type}, ${tokens}, ${usd}, 'tier-1', 'estimated',
+                '2026-06-02T10:00:00Z'::timestamptz, 'conv-1032-cache')`
+    }
+    await runUsageRollup(t.db)
+    const [cell] = await t.client<{ tokens: string; cache: string }[]>`
+      SELECT SUM(tokens)::text AS tokens, SUM(cache_read_tokens)::text AS cache FROM usage_rollup_daily
+       WHERE teammate_id = ${tmB}::uuid AND day = '2026-06-02'::date`
+    expect([cell!.tokens, cell!.cache]).toEqual(['9500', '9000'])
+    const [foot] = await t.client<{ v: string; r: string }[]>`
+      SELECT (SELECT COALESCE(SUM(tokens), 0)::text FROM v_resolved_usage WHERE token_type = 'cache-read') AS v,
+             (SELECT COALESCE(SUM(cache_read_tokens), 0)::text FROM usage_rollup_daily) AS r`
+    expect(foot!.r).toBe(foot!.v)
+  })
 })
 
-/*
- * O5 (performance-observability-baseline.md): steady state narrows to
- * NARROW_REFRESH_DAYS, with ONE wide (REFRESH_DAYS) pass per UTC day gated on
- * the worker-owned 'wide-through' kv marker. dr-H5 pins the two crash-safety
- * halves: the marker is written only after every wide chunk committed, and an
- * EMPTY table forces backfill regardless of any completion marker.
- *
- * These tests run in file order and inherit the footed estate + the
- * 'backfill-complete' marker from the suite above. The gate is driven through
- * opts (wideHourUtc / forceWide), never by mocking Date — the worker reads its
- * own SQL clock.
- */
 describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () => {
   const wideThroughCount = async (): Promise<number> => {
     const [row] = await t.client<{ n: number }[]>`
@@ -448,44 +399,51 @@ describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () =
   }
 
   it('narrow: an incremental run with the gate closed recomputes only the 3-day window', async () => {
-    // wideHourUtc: 24 is unreachable (EXTRACT(HOUR ...) tops at 23), so the
-    // gate stays closed no matter when this runs. Signals isolated via
-    // retagLookbackDays: 0 (the established pattern in this file).
     const r = await runUsageRollup(t.db, { wideHourUtc: 24, retagLookbackDays: 0 })
     expect(r.mode).toBe('incremental')
     expect(r.wide).toBe(false)
-    expect(r.daysRecomputed).toBe(NARROW_REFRESH_DAYS + 1) // today + 2 prior, nothing else
+    expect(r.daysRecomputed).toBe(NARROW_REFRESH_DAYS + 1)
   })
 
-  it('wide pass: marker absent + hour reached → 41-day window, marker stamped; second run narrow', async () => {
+  it('wide pass: marker absent + hour reached → the REFRESH_DAYS window, marker stamped; second run narrow', async () => {
     await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-through'`
     const wideRun = await runUsageRollup(t.db, { wideHourUtc: 0, retagLookbackDays: 0 })
     expect(wideRun.mode).toBe('incremental')
     expect(wideRun.wide).toBe(true)
-    expect(wideRun.daysRecomputed).toBe(REFRESH_DAYS + 1) // the full wide window
+    expect(wideRun.daysRecomputed).toBe(REFRESH_DAYS + 1)
 
-    // The marker records the SQL clock's UTC day the wide pass covered.
     const [kv] = await t.client<{ current: boolean }[]>`
       SELECT (value = ((now() AT TIME ZONE 'UTC')::date)::text) AS current
       FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-through'`
     expect(kv).toBeTruthy()
     expect(kv!.current).toBe(true)
+    const [width] = await t.client<{ value: string }[]>`
+      SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-days'`
+    expect(width?.value).toBe(String(REFRESH_DAYS))
 
-    // Same UTC day, gate open again — the marker is current, so NOT wide.
     const second = await runUsageRollup(t.db, { wideHourUtc: 0, retagLookbackDays: 0 })
     expect(second.wide).toBe(false)
     expect(second.daysRecomputed).toBe(NARROW_REFRESH_DAYS + 1)
 
-    // The wide recompute is an identity over already-footed days.
     expect(await dimIdentityDiff()).toBe(0)
   })
 
+  it('a sweep marker from before the width changed: the next run goes wide at any hour (issue 751)', async () => {
+    await t.client`INSERT INTO kv_store (mount, key, value)
+      VALUES ('usage-rollup', 'wide-through', ((now() AT TIME ZONE 'UTC')::date)::text)
+      ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
+    await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-days'`
+    const run = await runUsageRollup(t.db, { wideHourUtc: 24, retagLookbackDays: 0 })
+    expect(run.wide).toBe(true)
+    expect(run.daysRecomputed).toBe(REFRESH_DAYS + 1)
+    const [width] = await t.client<{ value: string }[]>`
+      SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-days'`
+    expect(width?.value).toBe(String(REFRESH_DAYS))
+    const next = await runUsageRollup(t.db, { wideHourUtc: 24, retagLookbackDays: 0 })
+    expect(next.wide).toBe(false)
+  })
+
   it('mid-wide crash: a throwing chunk leaves the marker UNWRITTEN; the re-run writes it (dr-H5)', async () => {
-    // A data day inside the wide window but OUTSIDE the narrow one, so only a
-    // wide pass re-INSERTs it — the poisoned insert below is what "a chunk
-    // crashed mid-wide" looks like from the marker's point of view.
-    // ONE anchor day for insert and trigger alike — two now() reads straddling
-    // UTC midnight would poison a different day than the one inserted.
     const [{ anchor: crashAnchor }] = await t.client<{ anchor: string }[]>`
       SELECT ((now() AT TIME ZONE 'UTC')::date - 5)::text AS anchor`
     await t.client`INSERT INTO attribution_record
@@ -506,22 +464,18 @@ describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () =
       FOR EACH ROW EXECUTE FUNCTION url_poison()`
     await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-through'`
     try {
-      // Drizzle wraps the PG error ('Failed query: …'); the raw RAISE is the cause.
       const crashed = await runUsageRollup(t.db, { forceWide: true, retagLookbackDays: 0 }).then(
         () => null,
         (e: unknown) => e,
       )
       expect(crashed).toBeTruthy()
       expect(String((crashed as { cause?: unknown }).cause ?? crashed)).toContain('poisoned chunk')
-      // The crashed wide run must NOT have sealed the day: absent marker means
-      // the next gated run re-runs wide.
       expect(await wideThroughCount()).toBe(0)
     } finally {
       await t.client`DROP TRIGGER url_poison_trg ON usage_rollup_daily`
       await t.client`DROP FUNCTION url_poison()`
     }
 
-    // Healed: the re-run completes every wide chunk and only NOW writes it.
     const retry = await runUsageRollup(t.db, { forceWide: true, retagLookbackDays: 0 })
     expect(retry.wide).toBe(true)
     expect(await wideThroughCount()).toBe(1)
@@ -529,27 +483,21 @@ describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () =
   })
 
   it('empty-table probe: TRUNCATE forces backfill despite BOTH markers, clears them, rebuilds (dr-H5)', async () => {
-    // Both markers present and claiming completion…
     const [pre] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM kv_store
       WHERE mount = 'usage-rollup' AND key IN ('backfill-complete', 'wide-through')`
     expect(pre!.n).toBe(2)
-    // …yet the table is empty (the truncate/restore scenario, and the
-    // documented reset runbook).
     await t.client`TRUNCATE usage_rollup_daily`
 
-    // Capped so this run cannot COMPLETE the backfill (which would re-record
-    // 'backfill-complete'): the probe's verdict + cleanup observable alone.
     const first = await runUsageRollup(t.db, { maxChunksPerRun: 1, retagLookbackDays: 0 })
     expect(first.mode).toBe('backfill')
     expect(first.backfillComplete).toBe(false)
-    expect(first.wide).toBe(false) // the wide gate never applies to backfill
+    expect(first.wide).toBe(false)
     const [cleared] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM kv_store
-      WHERE mount = 'usage-rollup' AND key IN ('backfill-complete', 'wide-through')`
+      WHERE mount = 'usage-rollup' AND key IN ('backfill-complete', 'wide-through', 'wide-days')`
     expect(cleared!.n).toBe(0)
 
-    // Resumed to completion, the table rebuilds and foots against the view.
     const done = await runToComplete({ maxChunksPerRun: 1, retagLookbackDays: 0 })
     expect(done.mode).toBe('backfill')
     expect(await dimIdentityDiff()).toBe(0)
@@ -560,34 +508,13 @@ describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () =
   })
 })
 
-/*
- * R5b transition requirement (usage-rollup-lane.md R5b.1, design-check HIGH):
- * a provisional → confirmed identity flip on history OLDER than every trailing
- * window must re-present the affected days, or the provisional cell survives
- * beside the confirmed one indefinitely. The wiring under test is
- * confirm-instance.ts step 2b: the SAME UPDATE that flips
- * attribution_record.identity_state bumps ts_recorded = now(), which the
- * worker's source-write signal keys on (dr-H4) — no refresh-queue row is
- * involved. Exercised through the REAL confirm flow, never a hand-rolled
- * UPDATE, so dropping the ts_recorded bump from the merge fails HERE.
- */
 describe('usage-rollup — identity-state restate (R5b)', () => {
-  it('confirming an old-day enrolment: the provisional cell leaves; exactly one cell remains, the confirmed one', async () => {
+  it('confirming an old-day enrolment: no cell before (provisional never counts); exactly one after, the confirmed one', async () => {
     const { confirmProvisionalInstance } = await import('../../../server/auth/confirm-instance')
 
-    // The pre-confirm state the enroll path produces: a provisional SHADOW
-    // teammate owning one provisional instance claiming tmA's email, with
-    // attributed history 60 days back — outside REFRESH_DAYS (40), so only
-    // the source-write signal can reach the day.
     const shadowOid = `provisional:${randomUUID()}`
-    // ONE anchor day for every insert and assertion — repeated now() reads
-    // straddling UTC midnight would query a different day than was inserted.
-    // Cells are read for THIS test's own OTel cell only (teammates AND
-    // provenance): the anchor moves with the clock and lands on days other
-    // fixtures in this file seed for tmA (2026-09-06 and 2026-09-07, API and
-    // analytics rows), which made the count 3 when CI ran on 5 Nov.
     const [{ anchor }] = await t.client<{ anchor: string }[]>`
-      SELECT ((now() AT TIME ZONE 'UTC')::date - 60)::text AS anchor`
+      SELECT ((now() AT TIME ZONE 'UTC')::date - 70)::text AS anchor`
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, provisional)
       VALUES (${shadowOid}, 'a@url.test', 'shadow of a', ${regionId}::uuid, ${unitId}::uuid, true)`
     const [{ id: shadowId }] = await t.client<{ id: string }[]>`
@@ -606,23 +533,13 @@ describe('usage-rollup — identity-state restate (R5b)', () => {
               (${anchor}::date::timestamp AT TIME ZONE 'UTC') + interval '9 hours',
               'conv-url-restate', 'provisional')`
 
-    // The insert's own ts_recorded (now) puts the 60-day-old day on the
-    // signal: the provisional cell materialises under the SHADOW teammate.
     await runUsageRollup(t.db)
     const before = await t.client<{ identity_state: string | null; teammate_id: string }[]>`
       SELECT identity_state, teammate_id::text AS teammate_id FROM usage_rollup_daily
       WHERE day = ${anchor}::date AND teammate_id IN (${shadowId}::uuid, ${tmA}::uuid)
         AND usage_provenance = 'otel-emitted'`
-    expect(before.length).toBe(1)
-    expect(before[0]!.identity_state).toBe('provisional')
-    expect(before[0]!.teammate_id).toBe(shadowId)
+    expect(before.length).toBe(0)
 
-    // Age the fixture's own write instant OUT of the signal lookback, then
-    // prove the day is unreachable: without this, the insert's ts_recorded
-    // (minutes old) would carry the restate all by itself and the confirm's
-    // ts_recorded bump — the wiring under test — could be deleted without
-    // this test noticing (proven: the un-aged version stayed green with the
-    // bump removed).
     await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '30 days'
       WHERE claude_session_id = 'conv-url-restate'`
     await runUsageRollup(t.db)
@@ -630,20 +547,14 @@ describe('usage-rollup — identity-state restate (R5b)', () => {
       SELECT identity_state FROM usage_rollup_daily
       WHERE day = ${anchor}::date AND teammate_id IN (${shadowId}::uuid, ${tmA}::uuid)
         AND usage_provenance = 'otel-emitted'`
-    expect(unreachable.length).toBe(1)
-    expect(unreachable[0]!.identity_state).toBe('provisional') // out of every window + signal
+    expect(unreachable.length).toBe(0)
 
-    // The REAL merge: flips identity_state, re-points the teammate AND bumps
-    // ts_recorded in one UPDATE (confirm-instance.ts step 2b) — now the ONLY
-    // path that can put the day back on the signal.
     await confirmProvisionalInstance(t.db as never, {
       realTeammateId: tmA,
       realTeammateEmail: 'a@url.test',
       instanceId,
     })
 
-    // The bump re-presents the day: exactly ONE cell for that grain — the
-    // confirmed one, under the real teammate — and the provisional cell GONE.
     await runUsageRollup(t.db)
     const after = await t.client<{ identity_state: string | null; teammate_id: string }[]>`
       SELECT identity_state, teammate_id::text AS teammate_id FROM usage_rollup_daily
@@ -652,43 +563,20 @@ describe('usage-rollup — identity-state restate (R5b)', () => {
     expect(after.length).toBe(1)
     expect(after[0]!.identity_state).toBe('confirmed')
     expect(after[0]!.teammate_id).toBe(tmA)
-    // The whole estate still foots per (day, dims, identity_state).
     expect(await dimIdentityDiff()).toBe(0)
     expect(await identityStateFootingDiff()).toBe(0)
   })
 })
 
-/*
- * R5b.4 residual, pinned: a retroactive mutation spanning MORE days than the
- * per-run chunk cap (maxChunksPerRun * CHUNK_DAYS) converges across successive
- * ticks, not within one cadence — run N recomputes the oldest capped slice and
- * leaves a remainder, run N+1 clears it, and the final state foots against the
- * view. The cap and the one-minute freshness margin are both DELIBERATE (the
- * cap bounds a run inside the dispatch budget; the margin guards same-minute
- * write misses) — what this test proves is the ADVANCE property that makes a
- * capped run converge: a recomputed day drops OUT of the signal, so the next
- * run takes the remainder instead of re-taking the same slice.
- *
- * Production ticks are 15 minutes apart, so by the first post-confirm tick the
- * margin is already history. Successive in-test runs are milliseconds apart,
- * which would add the margin's extra re-take pass; the test compresses real
- * elapsed time by aging the confirm's WRITE INSTANT two minutes — never by
- * weakening the margin — so the runs exercise the cap remainder, the thing
- * under test.
- */
 describe('usage-rollup — a mass identity confirmation exceeding the per-run cap converges across runs (R5b.4)', () => {
-  it('confirm spanning 12 days at cap 10: run 1 leaves a 2-day provisional remainder, run 2 clears it', async () => {
+  it('confirm spanning 12 days at cap 10: run 1 leaves a 2-day remainder with no cell yet, run 2 fills it', async () => {
     const { confirmProvisionalInstance } = await import('../../../server/auth/confirm-instance')
 
-    // A real teammate + a shadow claiming their email, with attributed history
-    // on 12 DISTINCT days ~200 days back — the oldest days in the estate, so
-    // the oldest-first cap deterministically takes them before anything else.
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id)
       VALUES ('oid-c@url.test', 'c@url.test', 'c@url.test', ${regionId}::uuid, ${unitId}::uuid)`
     const [{ id: tmC }] = await t.client<{ id: string }[]>`
       SELECT id::text AS id FROM teammate WHERE email = 'c@url.test'`
     const shadowOid = `provisional:${randomUUID()}`
-    // ONE anchor for the 12-day span — see the restate test's midnight note.
     const [{ span0 }] = await t.client<{ span0: string }[]>`
       SELECT ((now() AT TIME ZONE 'UTC')::date - 200)::text AS span0`
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, provisional)
@@ -718,78 +606,479 @@ describe('usage-rollup — a mass identity confirmation exceeding the per-run ca
           AND day <= ${span0}::date + 11
         ORDER BY day`
 
-    // Materialise the provisional cells (the inserts' own ts_recorded carries
-    // the 12 days onto the signal; default cap 80 covers them in one run)…
     await runUsageRollup(t.db)
     const before = await spanCells()
-    expect(before.length).toBe(12)
-    expect(new Set(before.map((r) => r.identity_state))).toEqual(new Set(['provisional']))
-    // …then age the seed writes out of the 2-day signal lookback, so from here
-    // the ONLY thing that can re-present these days is the confirm's bump.
+    expect(before.length).toBe(0)
     await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '30 days'
       WHERE instance_id = ${instanceId}::uuid`
 
-    // The REAL merge bumps ts_recorded = now() on all 12 days in one UPDATE.
     await confirmProvisionalInstance(t.db as never, {
       realTeammateId: tmC,
       realTeammateEmail: 'c@url.test',
       instanceId,
     })
-    // Compress elapsed time, preserving the REAL ordering refresh_at < write
-    // < run: the write instant moves 2 minutes into the past (still far
-    // inside the lookback), standing in for the >= 15 min that separates a
-    // confirm from the tick after next in production, and the cells' own
-    // refresh_at moves BEHIND it — in production those stamps pre-date the
-    // confirm by construction; in-test the materialisation ran milliseconds
-    // before it, which the margin would otherwise read as already-recomputed.
     await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '2 minutes'
       WHERE instance_id = ${instanceId}::uuid`
-    await t.client`UPDATE usage_rollup_daily SET refresh_at = now() - interval '10 minutes'
+    await t.client`UPDATE usage_rollup_daily
+      SET refresh_at = now() - interval '10 minutes', sessions_at = now() - interval '10 minutes'
+      WHERE day >= ${span0}::date
+        AND day <= ${span0}::date + 11`
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() - interval '10 minutes', sessions_at = now() - interval '10 minutes'
       WHERE day >= ${span0}::date
         AND day <= ${span0}::date + 11`
 
-    // Run 1 at cap 10 (maxChunksPerRun 1 × CHUNK_DAYS 10): the oldest 10 of
-    // the 12 affected days restate; 2 remain provisional — the remainder the
-    // one-cadence claim does NOT cover (usage-rollup-lane.md R5b.4).
     const run1 = await runUsageRollup(t.db, { maxChunksPerRun: 1 })
     expect(run1.mode).toBe('incremental')
     const mid = await spanCells()
-    expect(mid.length).toBe(12)
-    expect(mid.filter((r) => r.identity_state === 'confirmed').length).toBe(10)
-    expect(mid.filter((r) => r.identity_state === 'provisional').length).toBe(2)
-    // The remainder is the two NEWEST days — the cap takes oldest first.
-    expect(mid.slice(0, 10).every((r) => r.identity_state === 'confirmed')).toBe(true)
+    expect(mid.length).toBe(10)
+    expect(mid.every((r) => r.identity_state === 'confirmed')).toBe(true)
+    const [{ day10 }] = await t.client<{ day10: string }[]>`SELECT (${span0}::date + 9)::text AS day10`
+    expect(mid[mid.length - 1]!.day).toBe(day10)
+    const deferred = async () =>
+      (await t.client`SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'slices-deferred'`).length
+    expect(await deferred()).toBe(1)
+    expect(run1.slicesDeferred).toBe(true)
 
-    // Run 2: the recomputed days dropped OUT of the signal (refresh_at is now
-    // past write + 1 min), so the capped slice takes the remainder — converged.
     const run2 = await runUsageRollup(t.db, { maxChunksPerRun: 1 })
     expect(run2.mode).toBe('incremental')
     const after = await spanCells()
     expect(after.length).toBe(12)
     expect(after.every((r) => r.identity_state === 'confirmed')).toBe(true)
     expect(after.every((r) => r.teammate_id === tmC)).toBe(true)
-    // Footing-equal end state: the whole estate agrees with the view again.
+    for (let pass = 0; pass < 20 && (await deferred()) > 0; pass++) {
+      await runUsageRollup(t.db, { wideHourUtc: 24 })
+    }
+    expect(await deferred()).toBe(0)
     expect(await dimIdentityDiff()).toBe(0)
     expect(await identityStateFootingDiff()).toBe(0)
   })
 })
 
-/*
- * FIX B (0138 arbiter agreement): the grain index maps NULL and '' identity
- * states onto ONE COALESCE bucket, and attribution_record carries no CHECK on
- * the column — so the aggregation boundary (cellsSelect, the 0138 reseed) must
- * collapse them via NULLIF before the upsert. Without it, two same-statement
- * cells hit one arbiter key: index creation aborts on the reseed, and a worker
- * upsert raises a cardinality violation (or lets the second cell overwrite the
- * first).
- *
- * This estate seeds a real '' row, so it runs LAST: every earlier test's
- * expectations predate the value existing.
- */
+describe('usage-rollup — rebuilds the slice that changed, and only what changed (issue 672)', () => {
+  const sessionRow = async (day: string, tool: string, usd: number, conv: string): Promise<void> => {
+    await t.client`INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+         tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+      VALUES (${instB}::uuid, ${tmB}::uuid, ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid,
+              ${tool}, 'claude-sonnet-4-6', 'input', 100, ${usd}, 'tier-1', 'estimated',
+              (${day}::date::timestamp AT TIME ZONE 'UTC') + interval '9 hours', ${conv})`
+  }
+  const versions = async (where = 'TRUE'): Promise<string[]> => {
+    const rows = await t.client.unsafe<{ v: string }[]>(
+      `SELECT ctid::text || ':' || xmin::text AS v FROM usage_rollup_daily WHERE ${where} ORDER BY 1`,
+    )
+    return rows.map((r) => r.v)
+  }
+  const cellUsd = async (day: string, tool: string, teammate = tmB): Promise<number | null> => {
+    const [row] = await t.client<{ usd: string | null }[]>`
+      SELECT SUM(cost_usd)::text AS usd FROM usage_rollup_daily
+       WHERE day = ${day}::date AND tool = ${tool} AND teammate_id = ${teammate}::uuid`
+    return row?.usd == null ? null : Number(row.usd)
+  }
+  const sliceStamp = async (day: string, tool: string): Promise<string | null> => {
+    const [row] = await t.client<{ at: string }[]>`
+      SELECT rebuilt_at::text AS at FROM usage_rollup_slice WHERE day = ${day}::date AND tool = ${tool}`
+    return row?.at ?? null
+  }
+  const settle = async (day: string): Promise<void> => {
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() + interval '2 minutes', sessions_at = now() + interval '2 minutes'
+      WHERE day = ${day}::date`
+  }
+  const pendingRebuilds = async (): Promise<number> => {
+    const [row] = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM usage_rollup_rebuild`
+    return row!.n
+  }
+
+  it('a second run with nothing new changes NO row of the rollup', async () => {
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    const before = await versions()
+    expect(before.length).toBeGreaterThan(0)
+    const r = await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(r.cellsChanged).toBe(0)
+    expect(await versions()).toEqual(before)
+    const windowOnly = await runUsageRollup(t.db, { wideHourUtc: 24, retagLookbackDays: 0 })
+    expect(windowOnly.daysRecomputed).toBe(NARROW_REFRESH_DAYS + 1)
+    expect(windowOnly.slicesRecomputed).toBe(0)
+    expect(windowOnly.cellsChanged).toBe(0)
+    expect(await versions()).toEqual(before)
+  })
+
+  it('the wide pass re-reads its whole window and rewrites nothing that is already right', async () => {
+    await runUsageRollup(t.db, { forceWide: true, retagLookbackDays: 0 })
+    const before = await versions()
+    const r = await runUsageRollup(t.db, { forceWide: true, retagLookbackDays: 0 })
+    expect(r.daysRecomputed).toBe(REFRESH_DAYS + 1)
+    expect(r.cellsChanged).toBe(0)
+    expect(await versions()).toEqual(before)
+  })
+
+  it('a write to ONE tool rebuilds that tool\'s rows of the day and leaves the other tool\'s alone', async () => {
+    const day = '2026-05-10'
+    await sessionRow(day, 'claude-code', 3, 'conv-672-code')
+    await sessionRow(day, 'copilot-cli', 4, 'conv-672-copilot')
+    const first = await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(first.slicesRecomputed).toBeGreaterThanOrEqual(2)
+    expect(await cellUsd(day, 'claude-code')).toBe(3)
+    expect(await cellUsd(day, 'copilot-cli')).toBe(4)
+    expect(await sliceStamp(day, 'claude-code')).not.toBeNull()
+    expect(await sliceStamp(day, 'copilot-cli')).not.toBeNull()
+    expect(await sliceStamp(day, '')).toBeNull()
+
+    await settle(day)
+    const copilotBefore = await versions(`day = '${day}' AND tool = 'copilot-cli'`)
+    const copilotStamp = await sliceStamp(day, 'copilot-cli')
+    const codeStamp = await sliceStamp(day, 'claude-code')
+    await t.client`UPDATE attribution_record SET cost_usd = 5, ts_recorded = now() + interval '5 minutes'
+      WHERE claude_session_id = 'conv-672-code'`
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+
+    expect(await cellUsd(day, 'claude-code')).toBe(5)
+    expect(await sliceStamp(day, 'claude-code')).not.toBe(codeStamp)
+    expect(await versions(`day = '${day}' AND tool = 'copilot-cli'`)).toEqual(copilotBefore)
+    expect(await sliceStamp(day, 'copilot-cli')).toBe(copilotStamp)
+
+    await t.client`UPDATE attribution_record SET ts_recorded = now() WHERE claude_session_id = 'conv-672-code'`
+  })
+
+  it('a rebuild of ONE person does not make the day look current for everyone else', async () => {
+    const day = '2026-05-11'
+    await sessionRow(day, 'claude-code', 2, 'conv-672-other')
+    await t.client`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source,
+        region_id, org_unit_id, cost_owning_unit_id, dimension_source)
+      VALUES (${tmA}::uuid, ${day}::date, 'claude-ai', 10, 10, 7, 'anthropic-analytics-api',
+        ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid, 'ingest-snapshot')`
+    await t.client`INSERT INTO provider_usage_fact
+        (source, provider, teammate_id, actor_ref, date, tool, model, cost_type, cost_usd,
+         region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('anthropic-analytics-api', 'anthropic', ${tmA}::uuid, 'a@url.test',
+              ${day}::date, 'claude-ai', 'claude-haiku-4-6', 'tokens', 7,
+              ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid)`
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(day, 'claude-code')).toBe(2)
+    expect(await cellUsd(day, 'claude-ai', tmA)).toBe(7)
+
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() - interval '1 hour', sessions_at = now() - interval '1 hour'
+      WHERE day = ${day}::date`
+    await t.client`UPDATE attribution_record SET cost_usd = 6, ts_recorded = now() - interval '5 minutes'
+      WHERE claude_session_id = 'conv-672-other'`
+    await t.client`UPDATE usage_rollup_daily
+      SET refresh_at = now() + interval '10 minutes', sessions_at = now() + interval '10 minutes'
+      WHERE day = ${day}::date AND teammate_id = ${tmA}::uuid`
+
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(day, 'claude-code')).toBe(6)
+  })
+
+  it('a slice rebuilt to EMPTY loses its rows and is known to be current', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const day = '2026-05-12'
+    await sessionRow(day, 'claude-code', 9, 'conv-672-gone')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(day, 'claude-code')).toBe(9)
+
+    await t.client`DELETE FROM attribution_record WHERE claude_session_id = 'conv-672-gone'`
+    await requestRollupRebuild(t.db, {
+      dedupeKey: 'test-672:gone',
+      people: null,
+      firstDay: day,
+      lastDay: day,
+      tool: 'claude-code',
+      reason: 'test: a source row was deleted',
+    })
+    const r = await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(r.rebuildsDrained).toBeGreaterThanOrEqual(1)
+    expect(await cellUsd(day, 'claude-code')).toBeNull()
+    expect(await pendingRebuilds()).toBe(0)
+    const [fresh] = await t.client<{ ok: boolean }[]>`
+      SELECT rebuilt_at > now() - interval '5 minutes' AS ok FROM usage_rollup_slice
+       WHERE day = ${day}::date AND tool = 'claude-code'`
+    expect(fresh?.ok).toBe(true)
+  })
+
+  it('a slice that loses one of its rows keeps the others, unwritten (the grouped delete, issue 709)', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const day = '2026-05-18'
+    await sessionRow(day, 'claude-code', 5, 'conv-709-keep')
+    await sessionRow(day, 'copilot-cli', 7, 'conv-709-gone')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(day, 'claude-code')).toBe(5)
+    expect(await cellUsd(day, 'copilot-cli')).toBe(7)
+    const kept = await versions(`day = '${day}' AND tool = 'claude-code'`)
+    expect(kept.length).toBeGreaterThan(0)
+    const [nulls] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM usage_rollup_daily
+       WHERE day = ${day}::date AND tool = 'claude-code' AND project_id IS NULL`
+    expect(nulls!.n).toBe(kept.length)
+
+    await t.client`DELETE FROM attribution_record WHERE claude_session_id = 'conv-709-gone'`
+    await requestRollupRebuild(t.db, {
+      dedupeKey: 'test-709:one-gone',
+      people: null,
+      firstDay: day,
+      lastDay: day,
+      tool: null,
+      reason: 'test: one source row was deleted',
+    })
+    const r = await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(r.rebuildsDrained).toBeGreaterThanOrEqual(1)
+    expect(await cellUsd(day, 'copilot-cli')).toBeNull()
+    expect(await cellUsd(day, 'claude-code')).toBe(5)
+    expect(await versions(`day = '${day}' AND tool = 'claude-code'`)).toEqual(kept)
+  })
+
+  it('a request naming a few people rebuilds THEIR rows over ITS range, and nothing else', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const inRange = '2026-05-13'
+    const outOfRange = '2026-05-14'
+    await sessionRow(inRange, 'claude-code', 11, 'conv-672-in')
+    await sessionRow(outOfRange, 'claude-code', 12, 'conv-672-out')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    await settle(inRange)
+    await settle(outOfRange)
+    await t.client`UPDATE usage_rollup_daily SET cost_usd = 999
+      WHERE teammate_id = ${tmB}::uuid AND day IN (${inRange}::date, ${outOfRange}::date)`
+
+    await requestRollupRebuild(t.db, {
+      dedupeKey: 'test-672:few',
+      people: [tmB],
+      firstDay: inRange,
+      lastDay: inRange,
+      tool: 'claude-code',
+      reason: 'test',
+    })
+    const r = await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(r.rebuildsDrained).toBe(1)
+    expect(await cellUsd(inRange, 'claude-code')).toBe(11)
+    expect(await cellUsd(outOfRange, 'claude-code')).toBe(999)
+    const [state] = await t.client<{ future: boolean }[]>`
+      SELECT rebuilt_at > now() + interval '1 minute' AS future FROM usage_rollup_slice
+       WHERE day = ${inRange}::date AND tool = 'claude-code'`
+    expect(state?.future).toBe(true)
+
+    await requestRollupRebuild(t.db, {
+      dedupeKey: 'test-672:few',
+      people: [tmB],
+      firstDay: outOfRange,
+      lastDay: outOfRange,
+      tool: null,
+      reason: 'test',
+    })
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(outOfRange, 'claude-code')).toBe(12)
+    expect(await pendingRebuilds()).toBe(0)
+  })
+
+  it('asking again under the same key widens the pending request and raises its generation', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const key = 'test-672:merge'
+    const read = async () => {
+      const [row] = await t.client<
+        { people: string[] | null; first_day: string; last_day: string; tool: string | null; generation: string }[]
+      >`
+        SELECT people::text[] AS people, first_day::text AS first_day, last_day::text AS last_day, tool,
+               generation::text AS generation
+          FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+      return row!
+    }
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: [tmA], firstDay: '2026-04-10', lastDay: '2026-04-12', tool: 'claude-code', reason: 'one' })
+    expect(await read()).toEqual({ people: [tmA], first_day: '2026-04-10', last_day: '2026-04-12', tool: 'claude-code', generation: '1' })
+
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: [tmB, tmA], firstDay: '2026-04-08', lastDay: '2026-04-11', tool: 'copilot-cli', reason: 'two' })
+    const merged = await read()
+    expect([...merged.people!].sort()).toEqual([tmA, tmB].sort())
+    expect(merged).toMatchObject({ first_day: '2026-04-08', last_day: '2026-04-12', tool: null, generation: '2' })
+
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-04-09', lastDay: '2026-04-09', tool: null, reason: 'three' })
+    expect(await read()).toMatchObject({ people: null, first_day: '2026-04-08', last_day: '2026-04-12', generation: '3' })
+
+    await requestRollupRebuild(t.db, { dedupeKey: 'test-672:nobody', people: [], firstDay: '2026-04-09', lastDay: '2026-04-09', tool: null, reason: 'none' })
+    const [nobody] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM usage_rollup_rebuild WHERE dedupe_key = 'test-672:nobody'`
+    expect(nobody!.n).toBe(0)
+
+    await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+  })
+
+  it('a request for everyone that outlasts one run resumes where it stopped, and is cleared at the end', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const key = 'test-672:everyone'
+    await sessionRow('2026-04-03', 'claude-code', 21, 'conv-672-early')
+    await sessionRow('2026-04-24', 'claude-code', 22, 'conv-672-late')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    await settle('2026-04-03')
+    await settle('2026-04-24')
+    await t.client`UPDATE usage_rollup_daily SET cost_usd = 999
+      WHERE teammate_id = ${tmB}::uuid AND day IN ('2026-04-03'::date, '2026-04-24'::date)`
+
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-04-01', lastDay: '2026-04-25', tool: null, reason: 'test' })
+    const firstDay = async (): Promise<string | null> => {
+      const [row] = await t.client<{ d: string }[]>`
+        SELECT first_day::text AS d FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+      return row?.d ?? null
+    }
+    const capped = { wideHourUtc: 24, maxChunksPerRun: 2, retagLookbackDays: 0 }
+    const run1 = await runUsageRollup(t.db, capped)
+    expect(run1.rebuildsDrained).toBe(0)
+    expect(await firstDay()).toBe('2026-04-11')
+    expect(await cellUsd('2026-04-03', 'claude-code')).toBe(21)
+    expect(await cellUsd('2026-04-24', 'claude-code')).toBe(999)
+
+    await runUsageRollup(t.db, capped)
+    expect(await firstDay()).toBe('2026-04-21')
+
+    const run3 = await runUsageRollup(t.db, capped)
+    expect(run3.rebuildsDrained).toBe(1)
+    expect(await firstDay()).toBeNull()
+    expect(await cellUsd('2026-04-24', 'claude-code')).toBe(22)
+    const [stamped] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM usage_rollup_slice
+       WHERE tool = '' AND day >= '2026-04-01'::date AND day <= '2026-04-25'::date
+         AND rebuilt_at > now() - interval '5 minutes'`
+    expect(stamped!.n).toBe(25)
+  })
+
+  it('a request made WHILE a long rebuild runs sends it back to that request\'s first day, not to the start', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const key = 'test-672:rewind'
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-03-01', lastDay: '2026-03-25', tool: null, reason: 'test' })
+    const firstDay = async (): Promise<string | null> => {
+      const [row] = await t.client<{ d: string }[]>`
+        SELECT first_day::text AS d FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+      return row?.d ?? null
+    }
+    const capped = { wideHourUtc: 24, maxChunksPerRun: 2, retagLookbackDays: 0 }
+
+    await t.client.unsafe(`CREATE FUNCTION url_ask_again() RETURNS trigger AS $$
+      BEGIN
+        UPDATE usage_rollup_rebuild SET rewind_day = '2026-03-05' WHERE dedupe_key = '${key}';
+        RETURN NULL;
+      END $$ LANGUAGE plpgsql`)
+    await t.client`CREATE TRIGGER url_ask_again_trg AFTER INSERT OR UPDATE ON usage_rollup_slice
+      FOR EACH STATEMENT EXECUTE FUNCTION url_ask_again()`
+    try {
+      await runUsageRollup(t.db, capped)
+    } finally {
+      await t.client`DROP TRIGGER url_ask_again_trg ON usage_rollup_slice`
+      await t.client`DROP FUNCTION url_ask_again()`
+    }
+    expect(await firstDay()).toBe('2026-03-05')
+
+    await runUsageRollup(t.db, capped)
+    expect(await firstDay()).toBe('2026-03-15')
+    await runUsageRollup(t.db, capped)
+    const last = await runUsageRollup(t.db, capped)
+    expect(last.rebuildsDrained).toBe(1)
+    expect(await firstDay()).toBeNull()
+  })
+
+  it('requestRollupRebuild notes the earliest day asked for since the request was picked up', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const key = 'test-672:rewind-field'
+    const rewind = async (): Promise<string | null> => {
+      const [row] = await t.client<{ d: string | null }[]>`
+        SELECT rewind_day::text AS d FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+      return row?.d ?? null
+    }
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-03-10', lastDay: '2026-03-20', tool: null, reason: 'one' })
+    expect(await rewind()).toBeNull()
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-03-14', lastDay: '2026-03-15', tool: null, reason: 'two' })
+    expect(await rewind()).toBe('2026-03-14')
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-03-12', lastDay: '2026-03-12', tool: null, reason: 'three' })
+    expect(await rewind()).toBe('2026-03-12')
+    await requestRollupRebuild(t.db, { dedupeKey: key, people: null, firstDay: '2026-03-18', lastDay: '2026-03-18', tool: null, reason: 'four' })
+    expect(await rewind()).toBe('2026-03-12')
+    await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${key}`
+  })
+
+  it('a day with several tools written is rebuilt whole', async () => {
+    const day = '2026-03-28'
+    await sessionRow(day, 'claude-code', 1, 'conv-672-three-a')
+    await sessionRow(day, 'copilot-cli', 2, 'conv-672-three-b')
+    await sessionRow(day, 'another-tool', 3, 'conv-672-three-c')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await sliceStamp(day, '')).not.toBeNull()
+    expect(await sliceStamp(day, 'claude-code')).toBeNull()
+    expect(await cellUsd(day, 'claude-code')).toBe(1)
+    expect(await cellUsd(day, 'copilot-cli')).toBe(2)
+    expect(await cellUsd(day, 'another-tool')).toBe(3)
+  })
+
+  it('a waiting rebuild request is served even when signalled slices fill the run', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    for (let d = 1; d <= 25; d++) {
+      await sessionRow(`2025-11-${String(d).padStart(2, '0')}`, 'claude-code', 1, `conv-672-fill-${d}`)
+    }
+    const day = '2026-05-16'
+    await sessionRow(day, 'claude-code', 4, 'conv-672-reserved')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    await settle(day)
+    await t.client`UPDATE usage_rollup_daily SET cost_usd = 999
+      WHERE teammate_id = ${tmB}::uuid AND day = ${day}::date AND tool = 'claude-code'`
+    await requestRollupRebuild(t.db, {
+      dedupeKey: 'test-672:reserved',
+      people: [tmB],
+      firstDay: day,
+      lastDay: day,
+      tool: 'claude-code',
+      reason: 'test',
+    })
+    const r = await runUsageRollup(t.db, { wideHourUtc: 24, maxChunksPerRun: 2 })
+    expect(r.slicesRecomputed + r.daysRecomputed).toBeLessThanOrEqual(10)
+    expect(r.rebuildsDrained).toBe(1)
+    expect(await cellUsd(day, 'claude-code')).toBe(4)
+  })
+
+  it('leaves the rollup equal to the view', async () => {
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() - interval '1 hour', sessions_at = now() - interval '1 hour'
+      WHERE rebuilt_at > now() OR sessions_at > now()`
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await dimIdentityDiff()).toBe(0)
+  })
+
+  it('a write that capped runs left untaken is still rebuilt days later (issue 795)', async () => {
+    const { requestRollupRebuild } = await import('../../../server/usage/rollup-rebuild')
+    const day = '2026-05-12'
+    await sessionRow(day, 'claude-code', 2, 'conv-795-first')
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    expect(await cellUsd(day, 'claude-code')).toBe(2)
+
+    await sessionRow(day, 'claude-code', 7, 'conv-795-late')
+    await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '10 days'
+      WHERE claude_session_id = 'conv-795-first'`
+    await t.client`UPDATE attribution_record SET ts_recorded = now() - interval '4 days'
+      WHERE claude_session_id = 'conv-795-late'`
+    await t.client`UPDATE usage_rollup_slice
+      SET rebuilt_at = now() - interval '5 days', sessions_at = now() - interval '5 days'
+      WHERE day = ${day}::date`
+    const addRun = (ago: string, deferred: boolean) =>
+      t.client`INSERT INTO worker_run (worker_name, started_at, finished_at, status, result)
+        VALUES ('usage-rollup', now() - ${ago}::interval, now() - ${ago}::interval, 'success',
+                ${JSON.stringify({ slicesDeferred: deferred })}::jsonb)`
+    await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+    try {
+      await addRun('6 days', false)
+      await addRun('3 days', true)
+      await addRun('1 day', true)
+      await runUsageRollup(t.db, { wideHourUtc: 24 })
+      expect(await cellUsd(day, 'claude-code')).toBe(9)
+    } finally {
+      await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id IN ('conv-795-first', 'conv-795-late')`
+      await requestRollupRebuild(t.db, {
+        dedupeKey: 'test-795:cleanup', people: null, firstDay: day, lastDay: day,
+        tool: 'claude-code', reason: 'test: clean up',
+      })
+      await runUsageRollup(t.db, { wideHourUtc: 24 })
+    }
+  })
+})
+
 describe('usage-rollup — NULL and empty-string identity_state collapse to ONE cell (0138 arbiter agreement)', () => {
   it('two source rows identical in all dims except NULL vs empty-string land as a single NULL-state cell', async () => {
-    // Same instance, teammate, day and every grain dim — only identity_state
-    // differs (NULL vs ''), which the arbiter cannot tell apart.
     const day = '2026-03-15'
     for (const [conv, identity] of [
       ['conv-url-nullif-a', null],
@@ -803,38 +1092,21 @@ describe('usage-rollup — NULL and empty-string identity_state collapse to ONE 
                 (${day}::date::timestamp AT TIME ZONE 'UTC') + interval '9 hours', ${conv}, ${identity})`
     }
 
-    // The inserts' ts_recorded puts the day on the signal; the run recomputes it.
     await runUsageRollup(t.db)
     const cells = await t.client<
       { identity_state: string | null; record_count: number; cost_usd: string }[]
     >`
       SELECT identity_state, record_count, cost_usd::text
       FROM usage_rollup_daily WHERE day = ${day}::date AND teammate_id = ${tmB}::uuid`
-    // Scoped to tmB: the fixed day can fall inside another test's now()-relative
-    // span (the provisional-shadow span sits at today-200..today-189).
-    expect(cells.length).toBe(1) // ONE cell, not an error and not two
-    expect(cells[0]!.identity_state).toBeNull() // '' normalised to NULL
+    expect(cells.length).toBe(1)
+    expect(cells[0]!.identity_state).toBeNull()
     expect(cells[0]!.record_count).toBe(2)
     expect(Number(cells[0]!.cost_usd)).toBe(12)
-    // The NULLIF-normalised footing still holds across the whole estate.
     expect(await dimIdentityDiff()).toBe(0)
     expect(await identityStateFootingDiff()).toBe(0)
   })
 
   it('a stamp fixed BEFORE the capture still advances past it', async () => {
-    /*
-     * The case a "use statement time" fix does not reach on its own.
-     *
-     * statement_timestamp() is fixed when the enqueue statement STARTS. A
-     * statement that began before the queue was captured, then blocked and
-     * committed after the recompute, carries an instant older than the capture
-     * — and GREATEST(existing, that) returns the captured value UNCHANGED. The
-     * drain's equality delete then matches, and consumes work the recompute
-     * never saw.
-     *
-     * Simulated by handing the upsert a deliberately stale instant, which is
-     * exactly what such a statement supplies.
-     */
     await t.client`INSERT INTO usage_rollup_refresh (teammate_id, requested_at)
       VALUES (${tmB}::uuid, statement_timestamp())`
     const [captured] = await t.client<{ at: string }[]>`
@@ -854,11 +1126,107 @@ describe('usage-rollup — NULL and empty-string identity_state collapse to ONE 
       'a re-request with a stale statement time left the stamp at the captured value',
     ).toBe(true)
 
-    await t.client`DELETE FROM usage_rollup_refresh
-       WHERE teammate_id = ${tmB}::uuid AND requested_at = ${captured!.at}::timestamptz`
+    await consumeRefreshRequest(t.db, { teammate_id: tmB, requested_at: captured!.at })
     const [left] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM usage_rollup_refresh WHERE teammate_id = ${tmB}::uuid`
     expect(left!.n, 'the drain consumed a request whose work it never did').toBe(1)
     await t.client`DELETE FROM usage_rollup_refresh WHERE teammate_id = ${tmB}::uuid`
+  })
+})
+
+describe('usage-rollup: a split counts each source record once (issue 676)', () => {
+  const totals = async () => {
+    const [row] = await t.client<{ usd: string; records: number; cells: number; projects: number }[]>`
+      SELECT COALESCE(SUM(cost_usd), 0)::text AS usd, COALESCE(SUM(record_count), 0)::int AS records,
+             COUNT(*)::int AS cells, COUNT(DISTINCT project_id)::int AS projects
+        FROM usage_rollup_daily WHERE teammate_id = ${tmA}::uuid`
+    return row!
+  }
+
+  it('a 60/40 assignment adds cells for the second project and keeps the money and the record count', async () => {
+    const c = t.client
+    await runUsageRollup(t.db, { wideHourUtc: 24 })
+    const before = await totals()
+    expect(before.records).toBeGreaterThan(0)
+
+    const project = async (code: string): Promise<string> => {
+      const [r] = await c<{ id: string }[]>`
+        INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+        VALUES (${code}, ${'h-' + code}, ${code}, 'internal', ${regionId}::uuid, ${unitId}::uuid)
+        RETURNING id::text AS id`
+      return r!.id
+    }
+    const big = await project('URL-SPLIT-60')
+    const small = await project('URL-SPLIT-40')
+    await c`
+      INSERT INTO preview_feature_setting (key, m365_copilot, ai_budget) VALUES ('policy', false, true)
+      ON CONFLICT (key) DO UPDATE SET ai_budget = true`
+    await c.begin(async (tx) => {
+      const [a] = await tx<{ id: string }[]>`
+        INSERT INTO usage_assignment (status, created_by, from_day)
+        VALUES ('active', ${tmB}::uuid, '2026-09-01'::date) RETURNING id::text AS id`
+      await tx`INSERT INTO usage_assignment_share (assignment_id, project_id, pct)
+        VALUES (${a!.id}::uuid, ${big}::uuid, 60), (${a!.id}::uuid, ${small}::uuid, 40)`
+      await tx`INSERT INTO usage_assignment_target (assignment_id, teammate_id) VALUES (${a!.id}::uuid, ${tmA}::uuid)`
+      await tx`SELECT usage_assignment_sync_claims(${a!.id}::uuid)`
+      await tx`SELECT usage_assignment_sync_members(${a!.id}::uuid)`
+      await tx`SELECT usage_assignment_resolve(${a!.id}::uuid, 'test')`
+    })
+    for (let i = 0; i < 20; i++) {
+      await runUsageRollup(t.db, { wideHourUtc: 24 })
+      const [left] = await c<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM usage_rollup_rebuild`
+      if (left!.n === 0) break
+    }
+
+    const after = await totals()
+    const [split] = await c<{ big: string; small: string }[]>`
+      SELECT COALESCE(SUM(cost_usd) FILTER (WHERE project_id = ${big}::uuid), 0)::text AS big,
+             COALESCE(SUM(cost_usd) FILTER (WHERE project_id = ${small}::uuid), 0)::text AS small
+        FROM usage_rollup_daily WHERE teammate_id = ${tmA}::uuid`
+    expect(Number(split!.small)).toBeGreaterThan(0)
+    expect(Number(split!.big)).toBeGreaterThan(Number(split!.small))
+    expect(after.projects).toBeGreaterThanOrEqual(2)
+    expect(after.cells).toBeGreaterThan(before.cells)
+    expect(Number(after.usd)).toBeCloseTo(Number(before.usd), 6)
+    expect(after.records).toBe(before.records)
+    const f = await footing()
+    expect(f.r_n).toBe(f.v_n)
+    expect(f.r_usd).toBe(f.v_usd)
+    expect(await dimIdentityDiff()).toBe(0)
+    expect(await identityStateFootingDiff()).toBe(0)
+  })
+})
+
+describe('usage-rollup — a capped run does not move the scan start (issue 795)', () => {
+  const sinceDaysAgo = async (): Promise<number> => {
+    const [row] = [...(await t.db.execute<{ days: string }>(sql`
+      SELECT (EXTRACT(EPOCH FROM (now() - ${rollupLookbackSinceSql()})) / 86400.0)::text AS days`))]
+    return Number(row!.days)
+  }
+  const addRun = (ago: string, result: Record<string, unknown>) =>
+    t.client`INSERT INTO worker_run (worker_name, started_at, finished_at, status, result)
+      VALUES ('usage-rollup', now() - ${ago}::interval, now() - ${ago}::interval, 'success', ${JSON.stringify(result)}::jsonb)`
+
+  it('scans back to the last run that took every slice, however many capped runs came after it', async () => {
+    await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+    try {
+      expect(await sinceDaysAgo()).toBeCloseTo(2, 3)
+
+      await addRun('4 days', { slicesDeferred: true })
+      expect(await sinceDaysAgo()).toBeCloseTo(5, 3)
+
+      await addRun('5 days', { slicesDeferred: false })
+      for (const ago of ['3 days', '1 day', '10 minutes']) await addRun(ago, { slicesDeferred: true })
+      expect(await sinceDaysAgo()).toBeCloseTo(6, 3)
+
+      await addRun('2 hours', {})
+      expect(await sinceDaysAgo()).toBeGreaterThan(2 - 0.001)
+      expect(await sinceDaysAgo()).toBeLessThan(2 + 0.001)
+
+      await addRun('1 minute', { slicesDeferred: false })
+      expect(await sinceDaysAgo()).toBeCloseTo(2, 3)
+    } finally {
+      await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+    }
   })
 })

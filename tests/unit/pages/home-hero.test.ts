@@ -1,42 +1,18 @@
 // @vitest-environment happy-dom
-/*
- * The dashboard hero (app/pages/index.vue).
- *
- * WHAT IS PINNED HERE
- *
- *   the band       — the month, its TOTAL (a figure that appeared nowhere on
- *                    this page before), and the day of the month;
- *   the identities — month = project spend + unallocated, and project spend =
- *                    on-budget + no-budget. The hero splits the month across
- *                    two cards and a sub-line, so a reader can only trust it if
- *                    the parts foot;
- *   one lens       — the hero is made entirely of §A constructs (budgets,
- *                    allocations, the soft cap), so there is no lens control on
- *                    this page and exactly one money scalar in the card;
- *   the projection — where the budgeted month lands IS the health signal here,
- *                    which is why there is no pill beside it;
- *   the two-segment unallocated bar — tagged spend is a DECISION, not a gap, so
- *                    it is never painted as one;
- *   the chargeable line — the payer is the COST CENTRE, and there are THREE
- *                    reasons a dollar does or does not reach it.
- *
- * The figures below are the settled prototype's mid-month fixture, so the
- * numbers a reviewer sees here are the numbers that were signed off.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { defineComponent, ref } from 'vue'
+import { defineComponent, isRef, ref, type Ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import HomePage from '../../../app/pages/index.vue'
 import LensDisclosure from '../../../app/components/me/LensDisclosure.vue'
-// Real, not stubbed: the freshness copy is the assertion in the last block.
 import UiFreshness from '../../../app/components/ui/Freshness.vue'
 import { stubServerClock } from '../../helpers/server-clock'
+
+vi.mock('../../../app/composables/useActivityFirstPage', () => ({ useActivityFirstPage: () => ({}) }))
 
 const COST_CENTRE = 'APAC · CTO'
 const CHARGEABLE = '5.12'
 const PROVIDER_REPORTED = '1449.70'
 
-/** Day 14 of 31 — the settled mid-month fixture. */
 const DAY = 14
 const DAYS_IN_MONTH = 31
 
@@ -67,10 +43,6 @@ const bucket = (
   ...extra,
 })
 
-/*
- * 362.03 + 358.46 + 101.71 + 0.00 = 822.20 (`total_cost_usd`), against 3,000.00
- * of allocation. Unallocated 106.88 + 38.07 = 144.95. Month = 967.15.
- */
 const BUCKETS = [
   bucket('apac-internal-projects', 'APAC Internal Projects', '362.03', '1000.00'),
   bucket('tokenscope-public', 'TokenScope Support', '358.46', '1000.00', { is_active_now: true }),
@@ -156,7 +128,6 @@ const baseFixture = () => ({
     },
   },
   disclosure: structuredClone(disclosure),
-  // The OTel-lane onboarding fact (r2). An established emitter by default.
   has_ever_emitted: true,
 })
 
@@ -192,8 +163,6 @@ const STUBS = {
   SessionDetailDrawer: true,
   ActivityDetailDrawer: true,
   ProviderDayDetailDrawer: true,
-  // §F4: Activity owns its own keyset fetch; its behaviour is pinned in
-  // tests/unit/components/activity-card.test.ts. Here only the MOUNT matters.
   ActivityCard: { template: '<div data-testid="activity-card-stub" />' },
   HomeToolStatusStrip: { template: '<div data-testid="tool-status-stub" />' },
   ConnectClientDialog: true,
@@ -211,7 +180,6 @@ const FORMAT_MOCKS = {
   apiErrorDetail: (_e: unknown, fallback: string) => fallback,
 }
 
-/** Whatever the page passed as `query` to the home endpoint (expected: nothing). */
 let sentQuery: unknown
 
 async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<string, unknown> = {}) {
@@ -224,13 +192,14 @@ async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<stri
   vi.stubGlobal('useRefreshOnVisible', () => {})
   stubServerClock('2026-11-11T10:00:00Z')
   const fixture = baseFixture() as unknown as Deep
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
   patch(fixture)
   sentQuery = undefined
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: unknown; default?: () => unknown }) => {
     const isHome = url.startsWith('/api/v1/me/home')
     if (isHome) sentQuery = opts?.query
     return {
-      data: ref(isHome ? fixture : url in reads ? reads[url] : (opts?.default?.() ?? {})),
+      data: isHome ? ref(fixture) : isRef(reads[url]) ? reads[url] : ref(url in reads ? reads[url] : (opts?.default?.() ?? {})),
       refresh: vi.fn(),
       pending: ref(false),
       error: ref(null),
@@ -245,7 +214,6 @@ async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<stri
   return w
 }
 
-/** `width: 73.7%` → 73.7. */
 function widthOf(style: string | undefined): number {
   const m = /width:\s*([\d.]+)%/.exec(style ?? '')
   return m ? Number(m[1]) : Number.NaN
@@ -264,11 +232,6 @@ describe('dashboard — the band header', () => {
   })
 
   it('the total IS project spend plus unallocated — the identity, not a third number', async () => {
-    /*
-     * The hero prints the month across two cards, and neither of them is the
-     * month. The band is the only place the whole figure appears, so it has to
-     * be exactly the sum of the parts drawn beneath it.
-     */
     const f = baseFixture()
     const expected = Number(f.total_cost_usd) + Number(f.unallocated.total_cost_usd)
     expect(expected).toBeCloseTo(967.15, 2)
@@ -277,8 +240,6 @@ describe('dashboard — the band header', () => {
   })
 
   it('moves with the parts — more unallocated moves the band', async () => {
-    // Guard the guard: without this the assertion above would pass against a
-    // band hard-coded to the fixture's own literal.
     const w = await mountPage((f) => {
       const u = f.unallocated as Deep
       u.total_cost_usd = '244.95'
@@ -299,13 +260,6 @@ describe('dashboard — the budgeted card', () => {
   })
 
   it('names spend on projects with no budget separately, and it foots', async () => {
-    /*
-     * A project with no allocation contributes nothing to the bar's
-     * denominator, so folding its spend into the figure above the bar would
-     * inflate "% of allocated" with money that has no budget behind it. It is
-     * named on its own line instead — and the two still sum to project spend,
-     * which is what the band adds unallocated to.
-     */
     const w = await mountPage((f) => {
       ;(f.buckets as unknown[]).push(bucket('skunkworks', 'Skunkworks', '23.10', '0.00'))
       f.total_cost_usd = '845.30'
@@ -316,37 +270,22 @@ describe('dashboard — the budgeted card', () => {
     )
     expect(822.2 + 23.1).toBeCloseTo(845.3, 2)
     expect(w.find('[data-testid="month-band-total"]').text()).toBe('$990.25')
-    // The eyebrow counts BUDGETS, so the unbudgeted project is not one.
     expect(w.text()).toContain('Budgeted · 4 budgets')
   })
 
   it('with NO budget anywhere, the figure is project spend — not a forced $0.00', async () => {
-    /*
-     * `budgetedSpend` sums buckets with an allocation, so with none it is
-     * ARITHMETICALLY FORCED to $0.00 — the eyebrow already said "0 budgets" and
-     * the 40px figure below restated it, carrying no information, while the
-     * month's actual money sat in an 11px "plus ..." sub-line beneath it. On the
-     * demo developer that was 65% of the month.
-     *
-     * Reverting either half of the fix turns this red.
-     */
     const w = await mountPage((f) => {
       f.buckets = [
         bucket('mga', 'Migration Assist', '23.41', '0.00'),
       ] as unknown as typeof f.buckets
       f.total_cost_usd = '23.41'
-      // `totals.allocations` reads this, NOT the buckets — zero budgets means
-      // zero allocation, which is the state the card mis-rendered.
       f.total_allocation_usd = '0.00'
     })
-    // The card names what it is actually showing.
     expect(w.text()).toContain('On projects · 0 budgets')
     expect(w.text()).not.toContain('Budgeted · 0 budgets')
-    // The figure is the money, not the tautology.
     const figure = w.find('[data-testid="hero-primary-figure"]')
     expect(figure.text()).toContain('$23.41')
     expect(figure.text()).toContain('no budget allocated')
-    // ...and it is not ALSO repeated underneath as a "plus".
     expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
   })
 
@@ -363,9 +302,6 @@ describe('dashboard — the budgeted card', () => {
   })
 
   it('projects the month end from the figure above it', async () => {
-    // 822.20 / 14 x 31 = 1,820.59 — a run rate on the BUDGETED figure, not on
-    // the payload's whole-month one, which would land a bigger number under a
-    // bar drawn from a smaller one.
     const w = await mountPage()
     expect(w.find('[data-testid="hero-projection"]').text()).toBe('≈$1,820.59 by month end')
   })
@@ -378,12 +314,6 @@ describe('dashboard — the budgeted card', () => {
   })
 
   it('drops the aggregate token count', async () => {
-    /*
-     * A Fable 5 token and an Opus 5 token differ by orders of magnitude in
-     * price, so one summed number measures nothing and invites a per-token
-     * mental model that is wrong. The fixture still carries 564,240,000 — the
-     * assertion is that the hero does not print it.
-     */
     const w = await mountPage()
     const hero = w.find('[data-testid="hero-figures"]')
     expect(hero.text()).not.toContain('564240000')
@@ -401,19 +331,11 @@ describe('dashboard — the unallocated card', () => {
     const w = await mountPage()
     const tagged = widthOf(w.find('[data-testid="unallocated-bar-tagged"]').attributes('style'))
     const untagged = widthOf(w.find('[data-testid="unallocated-bar-untagged"]').attributes('style'))
-    // 106.88 and 38.07 of a 144.95 total (past the 100.00 cap, so the total is
-    // the scale).
     expect(tagged).toBeCloseTo((106.88 / 144.95) * 100, 1)
     expect(untagged).toBeCloseTo((38.07 / 144.95) * 100, 1)
   })
 
   it('is NEVER solid amber when every unallocated dollar is decided', async () => {
-    /*
-     * The defect: a single bar coloured by percent-of-cap painted the whole
-     * thing red and labelled the card "Over" while every dollar in it was
-     * tagged. Tagged spend is an ANSWER, not a gap (D5) — the alarm colour
-     * belongs to the untagged part only.
-     */
     const w = await mountPage((f) => {
       const u = f.unallocated as Deep
       u.tagged_cost_usd = '144.95'
@@ -433,7 +355,6 @@ describe('dashboard — the unallocated card', () => {
     const over = await mountPage()
     const tick = over.find('[data-testid="unallocated-soft-cap-tick"]')
     expect(tick.exists()).toBe(true)
-    // 100.00 of a 144.95 total.
     expect(tick.attributes('style')).toContain('left: 68.9')
 
     const under = await mountPage((f) => {
@@ -479,15 +400,6 @@ describe('dashboard — the unallocated card', () => {
   })
 
   it('a ZERO soft cap is not an allowance you are inside, nor a cap you are above', async () => {
-    /*
-     * Two wrong answers, one after the other. The original guard was
-     * `softCap > 0 && spend > softCap`, so no configured allowance reported
-     * "Within your allowance" — inside a thing that does not exist. Dropping
-     * the guard made `overSoftCap` true against a zero cap, so the same account
-     * then read "Above the cap" when there was no cap, and the branch added for
-     * this case became unreachable because it sat BELOW it in the template.
-     * The state is computed once now, so ordering cannot decide the verdict.
-     */
     const w = await mountPage((f) => {
       const u = f.unallocated as Deep
       u.total_cost_usd = '10.00'
@@ -503,12 +415,6 @@ describe('dashboard — the unallocated card', () => {
   })
 
   it('still names the dismissed and no-session parts, so the four foot to the total', async () => {
-    /*
-     * `total_cost_usd` is tagged + untagged + dismissed + untaggable
-     * (server/utils/me-queries.ts). The bar draws the first two; the other two
-     * are money inside the printed total, so they stay named — otherwise four
-     * parts' worth of money renders under two labels.
-     */
     const w = await mountPage((f) => {
       const u = f.unallocated as Deep
       u.total_cost_usd = '154.77'
@@ -521,18 +427,14 @@ describe('dashboard — the unallocated card', () => {
     const chip = w.find('[data-testid="hero-untaggable"]')
     expect(chip.text()).toContain('no session')
     expect(chip.text()).toContain('9.30')
-    // Labelled by WHAT IT IS, not by what the system cannot do to it.
     expect(chip.text().toLowerCase()).not.toContain('taggable')
-    // ...and the tooltip must not imply the spend escapes the cap.
-    expect(chip.attributes('title')).toContain('soft cap')
+    expect(chip.attributes('title')).toContain('base allowance')
     expect(106.88 + 38.07 + 0.52 + 9.3).toBeCloseTo(154.77, 2)
   })
 })
 
 describe('dashboard — one lens, and no lens control', () => {
   it('never asks the endpoint for a lane', async () => {
-    // Every construct in the hero measures attributed usage, so there is no
-    // second lane for it to be drawn in — and nothing to ask the server for.
     await mountPage()
     expect(sentQuery).toBeUndefined()
   })
@@ -554,21 +456,12 @@ describe('dashboard — one lens, and no lens control', () => {
   })
 })
 
-/*
- * RENDERING ONLY. Every test here injects `billing_states` as a prop, so it
- * proves the component draws what it is handed — never that the server derives
- * it. An external reviewer mutated the exempt predicate to `AND FALSE` and all
- * 33 tests here stayed green while the integration test went red. The derivation
- * is covered in tests/integration/me/lens-headline.test.ts, and that is where it
- * belongs; the name now says which question this file answers.
- */
 describe('dashboard — RENDERING what reaches the cost centre (given states)', () => {
   it('names the amount and the COST CENTRE, human and region-qualified', async () => {
     const w = await mountPage()
     expect(w.find('[data-testid="chargeable-line"]').text()).toBe(
       '$5.12 of this month reaches APAC · CTO',
     )
-    // The slug is an identifier you search or copy, never prose.
     expect(w.find('[data-testid="lens-disclosure-line"]').text()).not.toContain('apac-cto')
   })
 
@@ -586,9 +479,6 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
   })
 
   it('falls back to the unqualified subject when no cost centre resolves', async () => {
-    // `v_org_unit_cost_owner` is deliberately total via a LEFT JOIN, so a
-    // placement with no cost-owning ancestor is a real state. It must not print
-    // "reaches null".
     const w = await mountPage((f) => {
       ;(f.disclosure as Deep).cost_centre = null
     })
@@ -598,12 +488,6 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
   })
 
   it('says nothing false when there is NO cost centre AND nothing chargeable', async () => {
-    /*
-     * The sibling of the case above, and it was left half-fixed: the chargeable
-     * branch got a null guard and the zero branch did not, so it rendered
-     * "None of this month reaches " with nothing after it. Walking one path and
-     * not the other is the recurring shape on this project.
-     */
     const w = await mountPage((f) => {
       const d = f.disclosure as Deep
       d.cost_centre = null
@@ -623,53 +507,21 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
   })
 
   it('gives THREE genuinely different reasons, not one collapsed "nothing"', async () => {
-    /*
-     * "Nothing chargeable" collapses "no bill exists" and "a bill exists but is
-     * not charged to you" into one claim, and only the first is a zero. Each
-     * reason has to survive on its own.
-     */
     const w = await mountPage()
     await w.find('[data-testid="chargeable-info-toggle"]').trigger('click')
     const pop = w.find('[data-testid="chargeable-breakdown"]').text()
 
-    /*
-     * 1. DECLARED PERSONAL. This row states the WINDOW, and nothing else.
-     *
-     * It is the third version of this sentence, and each predecessor was
-     * rejected for claiming something the query does not compute. Both are
-     * pinned as absences below so a fourth version cannot reintroduce one:
-     *
-     *   "so no Insight invoice exists" — a claim about the PROVIDER BILL. Mig
-     *   0105:16-19: a declaration never changes an `actual_spend` chargeback
-     *   verdict, so the same tool can appear here AND as `charged` in one
-     *   month. This branch's own fixture puts `claude-code` in both states.
-     *
-     *   "This covers what you pay for yourself" — a claim about WHO FUNDED it.
-     *   A declaration records that a plan exists; it cannot partition a tool's
-     *   usage into personally-funded and enterprise-funded, and the query does
-     *   not try to. It sums §A rows for the tool inside the interval.
-     *
-     * What survives is what `getMyDeclaredPersonal` actually returns.
-     */
     expect(pop).toContain('$953.60')
     expect(pop).toContain('usage recorded while your declared Claude Max 20 was active')
     expect(pop).not.toContain('no Insight invoice exists')
     expect(pop).not.toContain('what you pay for yourself')
 
-    // 2. NFR — real usage, no money, and a property of the AGREEMENT.
     expect(pop).toContain('$8.43')
-    /*
-     * NOT "on an NFR agreement". The predicate is `chargeback_exempt AND
-     * governance_verdict_source = 'governance:tracked'`, and `tracked` is where
-     * a provider org SITS BY DEFAULT before anyone classifies it commercially.
-     * NFR is one reason an org is tracked-only; this row cannot tell which.
-     */
     expect(pop).toContain('not charged on')
     expect(pop).not.toContain('NFR agreement')
     expect(pop).toContain('real usage, no money')
     expect(pop).toContain('a property of the agreement, not of Copilot')
 
-    // 3. CHARGED — invoiced, and charged to the cost centre.
     expect(pop).toContain('$5.12')
     expect(pop).toContain('invoiced by Anthropic and charged to APAC · CTO')
   })
@@ -689,7 +541,6 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
   })
 
   it('renders the sentence with no (i) when there is nothing to itemise', async () => {
-    // No promise of a breakdown the payload cannot fill.
     const w = await mountPage((f) => {
       ;(f.disclosure as Deep).billing_states = []
     })
@@ -700,26 +551,14 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
 
 describe('dashboard — the per-project pill', () => {
   it('reads the pace, not the raw percent', async () => {
-    /*
-     * On day 14 of 31: 362.03/1000 projects to 80%, 358.46/1000 to 79%,
-     * 101.71/500 to 45% — all healthy; the $0.00 of $500 project has not
-     * started. Raw percent called all four "Healthy", including the last.
-     */
     const w = await mountPage()
     expect(w.find('[data-testid="pace-apac-internal-projects"]').text()).toBe('Healthy')
     expect(w.find('[data-testid="pace-apac-q2-presales"]').text()).toBe('Not started')
     expect(w.find('[data-testid="pace-apac-q2-presales"]').attributes('data-kind')).toBe('neutral')
-    // No row here is on pace to exceed, so no row carries the projection line —
-    // the "on pace for ~$X" figure belongs to the pace-over pill alone.
     expect(w.find('[data-testid^="pace-projection-"]').exists()).toBe(false)
   })
 
   it('does NOT project on day 1 — the pill takes the hero\'s day floor', async () => {
-    /*
-     * $126.61 of $1,000 on day 1 projects to ~$3,925 and would read "Over".
-     * The hero refuses to project before day 3; a pill shouting Over beside a
-     * hero saying "too early to project" is one page holding two positions.
-     */
     const w = await mountPage((f) => {
       f.buckets = [bucket('tokenscope-public', 'TokenScope Support', '126.61', '1000.00')]
       f.total_cost_usd = '126.61'
@@ -731,16 +570,6 @@ describe('dashboard — the per-project pill', () => {
   })
 
   it("turns 'On pace to exceed' on a pace that will not last the month, once there are days behind it", async () => {
-    /*
-     * Guard the guard: the SAME ratio at day 3 does project, so the test above
-     * pins the FLOOR rather than the pill simply never speaking.
-     *
-     * This fixture ($379.83 of $1,000 on day 3 — the day-1 fixture's $126.61/
-     * day pace, past the floor) is a FORECAST: the spend itself is still well
-     * under the allocation, it merely projects to ~3.9x. Pre-D8 the pill said
-     * "Over" (red) here — the same word as money already past the budget.
-     * Under the split the forecast says what it is, in amber.
-     */
     const w = await mountPage((f) => {
       f.buckets = [bucket('tokenscope-public', 'TokenScope Support', '379.83', '1000.00')]
       f.total_cost_usd = '379.83'
@@ -749,21 +578,12 @@ describe('dashboard — the per-project pill', () => {
     })
     expect(w.find('[data-testid="pace-tokenscope-public"]').text()).toBe('On pace to exceed')
     expect(w.find('[data-testid="pace-tokenscope-public"]').attributes('data-kind')).toBe('rag-amber')
-    // The pill carries its number: this bucket's own landing, on the page's
-    // month-end date (fixture month 2026-07, 31 days) — 379.83 / 3 x 31.
     expect(w.find('[data-testid="pace-projection-tokenscope-public"]').text()).toBe(
-      'on pace for ~$3,924.91 by July 31',
+      'on pace for ~$3,924.91 by 31 July',
     )
   })
 
   it("prints the row's OWN landing under the pill, not the portfolio's", async () => {
-    /*
-     * r1-M4 / design test 23: the projection under a pace-over pill is PER
-     * BUCKET. Two projects on day 3 — 379.83 → ~$3,924.91 and 200.00 →
-     * ~$2,066.67 by July 31. The portfolio (579.83) lands at ~$5,991.58: if
-     * either row printed that, the line would be reusing the hero's
-     * monthEndProjection, which is every project's combined total.
-     */
     const w = await mountPage((f) => {
       f.buckets = [
         bucket('tokenscope-public', 'TokenScope Support', '379.83', '1000.00'),
@@ -775,8 +595,8 @@ describe('dashboard — the per-project pill', () => {
     })
     const a = w.find('[data-testid="pace-projection-tokenscope-public"]').text()
     const b = w.find('[data-testid="pace-projection-apac-internal-projects"]').text()
-    expect(a).toBe('on pace for ~$3,924.91 by July 31')
-    expect(b).toBe('on pace for ~$2,066.67 by July 31')
+    expect(a).toBe('on pace for ~$3,924.91 by 31 July')
+    expect(b).toBe('on pace for ~$2,066.67 by 31 July')
     for (const line of [a, b]) expect(line).not.toContain('$5,991.58')
   })
 
@@ -794,9 +614,31 @@ describe('dashboard — the parts this change did not touch', () => {
   it('keeps the freshness line, without the ingestion caveat', async () => {
     const w = await mountPage()
     expect(w.text()).toContain('Updated 1 min ago')
-    // Our mechanism, not the reader's problem — explain a lag where the data IS
-    // stale, not beside a figure that is one minute old.
     expect(w.text()).not.toContain('Anthropic actuals lag')
+  })
+
+  it('hides the freshness line for a person who never sent device usage (issue 892)', async () => {
+    const w = await mountPage((f) => {
+      f.has_ever_emitted = false
+      f.freshness_minutes_ago = null
+    })
+    expect(w.find('[data-testid="freshness"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('freshness unknown')
+  })
+
+  it('keeps the freshness line when the emission signal is unanswered (issue 892)', async () => {
+    const w = await mountPage((f) => {
+      delete f.has_ever_emitted
+    })
+    expect(w.find('[data-testid="freshness"]').exists()).toBe(true)
+  })
+
+  it('keeps a stale line for a person who sent usage and then stopped (issue 892)', async () => {
+    const w = await mountPage((f) => {
+      f.freshness_minutes_ago = 32 * 60
+    })
+    expect(w.find('[data-testid="freshness"]').attributes('data-tier')).toBe('stale')
+    expect(w.text()).toContain('Updated 32 h ago')
   })
 
   it('does not hedge the primary figure', async () => {
@@ -808,8 +650,6 @@ describe('dashboard — the parts this change did not touch', () => {
     expect(w.text()).toContain('token spend')
   })
 
-  // #580: the three always-on Connect buttons became the tools status strip
-  // (tests/unit/components/tool-status-strip.test.ts covers its states).
   it('shows the tools status strip, the tagged card and the Activity table', async () => {
     const w = await mountPage()
     expect(w.find('[data-testid="tool-status-stub"]').exists()).toBe(true)
@@ -819,23 +659,6 @@ describe('dashboard — the parts this change did not touch', () => {
   })
 })
 
-/*
- * ── THE ONBOARDING CTA — "has this person ever EMITTED?" (external review r2 +
- * owner ruling) ─────────────────────────────────────────────────────────────
- *
- * Two earlier answers were wrong in the same way: they were about RECORDS, not
- * about EMISSION. The last one derived emptiness from the Activity card's
- * `hasRows` — the current page of the current filter — which shows a brand-new-
- * developer CTA to an established one the moment a filter matches nothing or a
- * refresh fails, and which counts API-reported provider days as evidence of
- * emitting. The signal is now one server fact on `attribution_record` (the OTel
- * lane; its only writer is the Azure-Monitor reader), all-time and unfiltered.
- *
- * RED ON REVERT: restore `noAttributed && !activityCard.hasRows` and the
- * Copilot-only case goes red (spend on record ⇒ classified as onboarded); make
- * the signal anything that defaults to false/absent-is-empty and the unanswered
- * case goes red.
- */
 describe('dashboard — the onboarding CTA is an OTel-emission question', () => {
   it('an established emitter never sees it', async () => {
     const w = await mountPage()
@@ -853,12 +676,6 @@ describe('dashboard — the onboarding CTA is an OTel-emission question', () => 
   })
 
   it('SPEND ON RECORD IS NOT EMISSION: a Copilot-only teammate still sees it', async () => {
-    /*
-     * The API lane reports this person's days, so every record-shaped signal on
-     * the page — the month total, the buckets, the Activity list F4 made a union
-     * — says "established". They have emitted nothing. That is the rollout gap
-     * the product measures, and it must not read as coverage.
-     */
     const w = await mountPage((f) => {
       f.has_ever_emitted = false
     })
@@ -866,22 +683,12 @@ describe('dashboard — the onboarding CTA is an OTel-emission question', () => 
     expect(w.find('[data-testid="onboarding-cta"]').exists()).toBe(true)
   })
 
-  /*
-   * THE CTA NAMES WHICH OF THE TWO STATES IT IS IN (owner ruling 2026-08-06).
-   * Classification alone was not enough: a Copilot-only teammate correctly got
-   * the CTA and was then told "No usage yet", which is false to someone whose
-   * spend we are already reporting — it reads as the product being broken
-   * rather than as an invitation to enrol.
-   * REVERT: collapse the two headlines back to one and the provider-only case
-   * asserts a falsehood, which is what these two pin.
-   */
   it('a Copilot-only teammate is told what we CAN see, not that there is nothing', async () => {
     const w = await mountPage((f) => {
       f.has_ever_emitted = false
     })
     expect(w.find('[data-testid="onboarding-headline-provider-only"]').exists()).toBe(true)
     expect(w.find('[data-testid="onboarding-headline-new"]').exists()).toBe(false)
-    // The falsehood must be absent, not merely outweighed by other copy.
     expect(w.find('[data-testid="onboarding-cta"]').text()).not.toContain('No usage yet')
   })
 
@@ -897,8 +704,6 @@ describe('dashboard — the onboarding CTA is an OTel-emission question', () => 
   })
 
   it('an UNANSWERED signal is not emptiness — a failed fetch shows no CTA', async () => {
-    // The awaited payload's default leaves the field unset; zero everything else
-    // so only the missing fact can decide.
     const w = await mountPage((f) => {
       delete f.has_ever_emitted
       f.total_cost_usd = '0.00'
@@ -917,5 +722,100 @@ describe('over-emission flags (#617)', () => {
     expect(text).toContain('10 Nov: your tools reported $12.00 and the provider bill is $9.00, so $3.00 is uncorroborated.')
     expect(text).not.toContain('2026-11-10')
     expect(text).not.toContain('—')
+  })
+})
+
+describe('dashboard: the part that cannot be changed (issue 676)', () => {
+  it('is named with its amount when the server sends it', async () => {
+    const w = await mountPage((f) => {
+      const u = f.unallocated as Deep
+      u.frozen_cost_usd = '4.20'
+      u.frozen_count = 1
+    })
+    const chip = w.find('[data-testid="hero-frozen"]')
+    expect(chip.text()).toContain("can't be changed")
+    expect(chip.text()).toContain('4.20')
+    expect(chip.attributes('title')).toContain('budget that has ended')
+  })
+
+  it('is absent when the server sends nothing (the preview off, or none)', async () => {
+    const w = await mountPage()
+    expect(w.find('[data-testid="hero-frozen"]').exists()).toBe(false)
+  })
+})
+
+describe('dashboard: a project the reader is only assigned to (issue 676)', () => {
+  const withAssigned = (f: Deep) => {
+    ;(f.buckets as unknown[]).push(
+      bucket('q3-results', 'Q3 Results Briefing', '300.00', '0.00', { source: 'contributed', assigned_only: true }),
+    )
+    f.total_cost_usd = '1122.20'
+    f.assigned_cost_usd = '300.00'
+  }
+
+  it('says "assigned" where the budget would be: no budget figure, no "no budget", no pill', async () => {
+    const w = await mountPage(withAssigned)
+    const row = w.find('[data-testid="usage-bucket-q3-results"]')
+    expect(row.text()).toContain('$300.00')
+    expect(w.find('[data-testid="bucket-assigned-q3-results"]').text()).toBe('assigned')
+    expect(row.text()).not.toContain('no budget')
+    expect(row.text()).not.toContain('/ $')
+    expect(w.find('[data-testid="pace-q3-results"]').exists()).toBe(false)
+    expect(row.find('[data-testid="contributed-badge"]').exists()).toBe(false)
+  })
+
+  it('is its own line under the budgeted figure, and the three parts foot to project spend', async () => {
+    const w = await mountPage(withAssigned)
+    expect(w.find('[data-testid="hero-primary-figure"]').text()).toContain('$822.20')
+    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
+    expect(w.find('[data-testid="hero-assigned-spend"]').text()).toBe('plus $300.00 on assigned projects')
+    expect(w.text()).toContain('Budgeted · 4 budgets')
+    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$1,267.15')
+  })
+
+  it('is absent when no bucket is one', async () => {
+    const w = await mountPage()
+    expect(w.find('[data-testid="hero-assigned-spend"]').exists()).toBe(false)
+  })
+})
+
+describe("Home: last month's review, placed by the server's first view", () => {
+  const RECAP_STUBS = {
+    HomeRecapCard: { props: ['recap'], template: '<div data-testid="recap-card-stub" />' },
+    HomeRecapLine: { emits: ['expand'], template: '<button data-testid="recap-line-stub" @click="$emit(`expand`)" />' },
+  }
+  const shown = (firstView: boolean) => ({
+    show: true, month: '2026-10', previous_month: '2026-09', first_view: firstView, total_usd: '10.00',
+    previous_total_usd: null, change_pct: null, thin: true, habits: [], tone: 'first', sentence: 'You spent $10 on AI tools.', experiments: [],
+  })
+  async function mountWithRecap(recap: Ref<unknown>) {
+    const posts: Array<[string, unknown]> = []
+    vi.stubGlobal('$fetch', vi.fn(async (url: string, opts?: { body?: unknown }) => { posts.push([url, opts?.body]); return {} }))
+    Object.assign(STUBS, RECAP_STUBS)
+    const w = await mountPage(() => {}, { '/api/v1/me/recap': recap })
+    return { w, posts }
+  }
+  const before = (html: string, a: string, b: string) => html.indexOf(a) >= 0 && html.indexOf(a) < html.indexOf(b)
+
+  it('a first visit shows the full review above the figures, records seen once, and stays open after a refresh', async () => {
+    const recap = ref<unknown>(shown(true))
+    const { w, posts } = await mountWithRecap(recap)
+    expect(w.find('[data-testid="recap-line-stub"]').exists()).toBe(false)
+    expect(before(w.html(), 'recap-card-stub', 'hero-summary')).toBe(true)
+    expect(posts).toEqual([['/api/v1/me/recap/seen', { month: '2026-10' }]])
+    recap.value = shown(false)
+    await flushPromises()
+    expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(true)
+    expect(w.find('[data-testid="recap-line-stub"]').exists()).toBe(false)
+    expect(posts).toHaveLength(1)
+  })
+
+  it('a later visit shows one line below the figures, and Show the review opens it there', async () => {
+    const { w, posts } = await mountWithRecap(ref<unknown>(shown(false)))
+    expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(false)
+    expect(before(w.html(), 'hero-summary', 'recap-line-stub')).toBe(true)
+    expect(posts).toEqual([])
+    await w.get('[data-testid="recap-line-stub"]').trigger('click')
+    expect(before(w.html(), 'hero-summary', 'recap-card-stub')).toBe(true)
   })
 })

@@ -323,6 +323,51 @@ Degradation pages the operator; it never waits to be looked at.
   degradation banner ("recent spend may be missing"), and the freshness dot
   never shows green for an age it cannot vouch for — worker and UI share one
   decision function (`server/usage/attribution-stall.ts`).
+- **What the stall condition sees and does not see** (the same for the admin
+  inbox alert "TokenScope has stopped reading the usage devices send"). It
+  fires when the reader writes nothing for several runs while rows arrive at
+  the source, unless the reader can show that those rows were stored and none
+  of them is, or might be, token usage waiting to be read: hook, tool and
+  prompt events alone do not raise it. It still fires when usage is waiting,
+  when storage holds clearly fewer rows than the source received, when the
+  pipeline recorded a dropped row, and when the check itself cannot be read.
+  It does **not** see usage rows lost between the source and storage with no
+  drop or error recorded while the stored and received totals stay within a
+  tenth of each other, nor a usage row that carries neither the usage event
+  name nor a token count. Usage that never arrives is found later, by the
+  checks that compare with the providers' own reports. On Admin, Diagnostics,
+  a quiet run reads `source no-usage-waiting (N received)`.
+
+## Preview features
+
+Where a deployment offers previews, an Admin finds them under Settings,
+Preview features. Each is off until switched on, and turning one off hides it
+again everywhere and closes its open inbox items; what it stored is kept.
+
+- **Microsoft 365 Copilot credits** (`m365-copilot`): Microsoft usage and
+  credits beside the other tools.
+- **Count everyone and One AI budget** (`ai-budget`): one switch for two
+  things. Count everyone (Assignments) lets managers place people's usage on a
+  project's budget and counts people who have never signed in; tell your people
+  and check your notice duties before turning it on. One AI budget is the AI
+  budget tab in Reporting, budgets per company, tool and Business Unit, the tool
+  cards in My usage, and budget alerts (see [Reporting](Reporting.md)).
+
+The two switches combine freely. `ai-budget` alone: everything except Microsoft
+figures. `m365-copilot` alone: Microsoft features as before, no AI budget. Both:
+Microsoft also appears in budgets, tools, Business Units (indicative) and My
+usage. Detection thresholds (Policies) are separate and are not changed by
+either switch; the AI budget forecast and alert rules are fixed, so there is
+nothing to tune there.
+
+## Optional: agent run cost
+
+Off unless `NUXT_AGENT_COST_EXPORT_CONTAINER_URL` is set. It reads a daily Azure Cost Management
+export from a blob container, under the app's managed identity (Storage Blob Data Reader,
+granted by the template when `deployRbac` and `agentCostExportContainerId` are set).
+Setup: [DEPLOY-AZURE.md](../DEPLOY-AZURE.md#optional-agent-run-cost). Settings:
+[CONFIGURATION.md](../CONFIGURATION.md#optional-agent-run-cost-foundry). What it shows:
+[Agent Run Cost](Agent-Run-Cost.md).
 
 ## Operator pointers
 

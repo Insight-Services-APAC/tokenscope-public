@@ -1,8 +1,3 @@
-/*
- * desktop-env.mjs: the Claude Desktop-only step that puts this device's resource
- * attributes in the user's login environment (anthropics/claude-code#67657).
- * Every side effect is injected, so this runs on any OS and touches nothing.
- */
 import { describe, it, expect } from 'vitest'
 import {
   DESKTOP_ENV_VAR,
@@ -24,7 +19,6 @@ import {
   sessionDesktopAttrs,
 } from '../../../plugin/scripts/desktop-env.mjs'
 
-// Windows (#430): skipped on win32 because this file expects the macOS LaunchAgent path under /Users.
 const POSIX_ONLY = process.platform === 'win32'
 
 const IID = '273f7fb3-7001-40a7-9096-3592d14a2328'
@@ -46,7 +40,6 @@ function recorder() {
 describe.skipIf(POSIX_ONLY)('isDesktopSession: only the Claude app runs this', () => {
   it('is true for the app’s entrypoint and false for everything else, the CLI included', () => {
     expect(isDesktopSession({ CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })).toBe(true)
-    // Exact only: a near miss is reported by setup, never acted on.
     expect(isDesktopSession({ CLAUDE_CODE_ENTRYPOINT: 'claude-desktop-win' })).toBe(false)
     expect(isNearDesktopSession({ CLAUDE_CODE_ENTRYPOINT: 'claude-desktop-win' })).toBe(true)
     expect(isNearDesktopSession({ CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })).toBe(false)
@@ -124,8 +117,6 @@ describe.skipIf(POSIX_ONLY)('applyDesktopEnv', () => {
     expect(r.calls.filter((c) => c.kind === 'exec')).toEqual([])
     const written = r.calls.find((c) => c.kind === 'write')!
     expect(written.args[0]).toBe(file)
-    // It appends to whatever the login already has, so nothing of the user's
-    // is replaced, and holds only this device's labels.
     expect(String(written.args[1])).toContain(
       `OTEL_RESOURCE_ATTRIBUTES=\${OTEL_RESOURCE_ATTRIBUTES:+\${OTEL_RESOURCE_ATTRIBUTES},}${VALUE}\n`,
     )
@@ -226,10 +217,7 @@ describe.skipIf(POSIX_ONLY)('readDesktopEnv and desktopEnvVerdict (status)', () 
     expect(desktopEnvVerdict(VALUE, IID, 'service.name=claude-code-desktop,process.owner=u')).toBe('next-login')
     expect(desktopEnvVerdict(VALUE, IID, '')).toBe('next-login')
     expect(desktopEnvVerdict(null, IID, 'service.name=claude-code-desktop')).toBe('missing')
-    // The session carrying the device is enough, whatever the file says now.
     expect(desktopEnvVerdict(null, IID, VALUE)).toBe('ok')
-    // An older device label kept alongside (a user manager that outlived the
-    // logout): not ok, and not "run setup again" either.
     const old = 'tokenscope.instance_id=9a1e0000-0000-4000-8000-000000000001,tool=claude-code'
     expect(desktopEnvVerdict(VALUE, IID, `service.name=x,${old},${VALUE}`)).toBe('duplicate')
     expect(desktopEnvVerdict(VALUE, IID, `service.name=x,${old}`)).toBe('next-login')
@@ -283,7 +271,6 @@ describe.skipIf(POSIX_ONLY)('sessionDesktopAttrs (Linux): the session’s own cl
     const v = sessionDesktopAttrs({ platform: 'linux', pid: 300, readProc: t.readProc })
     expect(v).toBe(`service.name=claude-code-desktop,${VALUE}`)
     expect(v).not.toContain('rt_SECRET')
-    // It stops at the first claude: the app's own process is never read.
     expect(t.read).not.toContain('50/status')
   })
 
@@ -351,7 +338,6 @@ describe.skipIf(POSIX_ONLY)('setup (claude-redeem.mjs): the Desktop step never r
     )
     expect(seen).toEqual([IID])
     expect(lines.join('\n')).toContain('Quit the Claude app completely')
-    // Linux: the file takes effect at the next login, so it says to log out, and names the file.
     const linux = desktopSetupStep(
       IID,
       { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' },
@@ -362,17 +348,14 @@ describe.skipIf(POSIX_ONLY)('setup (claude-redeem.mjs): the Desktop step never r
     expect(linux).toContain('(/home/u/.config/environment.d/90-tokenscope.conf)')
     expect(linux).toContain('Next: Log out of your computer and back in, then open the Claude app.')
     expect(linux).not.toContain('Quit the Claude app')
-    // A near-miss entrypoint is reported, never acted on.
     expect(desktopSetupStep(IID, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop-x' }, () => ({ applied: true }), () => true)[0]).toMatch(
       /^\[tokenscope\] WARN: CLAUDE_CODE_ENTRYPOINT is "claude-desktop-x"/,
     )
-    // A project that supplied the entrypoint gets nothing, even in the app.
     expect(desktopSetupStep(IID, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, () => ({ applied: true }), () => false)).toEqual([])
     expect(
       desktopSetupStep(IID, { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, () => ({ applied: false, reason: 'failed: x' }), () => true),
     ).toEqual([
       '[tokenscope] WARN: Desktop sessions will not be attributed: could not set your login environment (failed: x).',
-      // Its own next step, so setup does not add "restart Claude Code" after it.
       '[tokenscope]   Next: quit the Claude app completely and open it again: usage is sent, but is not linked to you until that is fixed and setup is run again.',
     ])
   })
@@ -385,7 +368,6 @@ describe.skipIf(POSIX_ONLY)('windowsSystem32Path (emit-helper-spawn.mjs)', () =>
     expect(windowsSystem32Path('setx.exe', { exists: has(['C:\\Windows\\System32\\setx.exe']) })).toBe(
       'C:\\Windows\\System32\\setx.exe',
     )
-    // A Windows on another drive, or a SystemRoot a repo planted: null, nothing runs.
     expect(windowsSystem32Path('setx.exe', { exists: has(['D:\\Windows\\System32\\setx.exe']) })).toBeNull()
   })
 })

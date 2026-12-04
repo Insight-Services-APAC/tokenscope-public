@@ -1,33 +1,18 @@
 <script setup lang="ts">
-/*
- * AppHeader — persistent chrome.
- *
- * Role-aware nav per the prototype's NAV map (docs/archive/ux-pilot/tokenscope-pilot-design/project/src/chrome.jsx):
- * each persona sees a different set of links. Cookie-session-driven
- * (useSession). Dark toggle is a no-op placeholder per
- * docs/archive/build-plans/mvp-lite-epic.md §Out-of-scope.
- */
 
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { consola } from 'consola'
 import { withReportingEntry } from '#shared/nav/reporting-entry'
 import { isNavLinkActive } from '#shared/nav/active-link'
 import { roleLabel } from '#shared/auth/roles'
+import { alertMenusForNavLink, countOnlyKeysForNavLink, navLinkTarget } from '#shared/alerts/menus'
+import { earlyFetchOption } from '../../utils/early-fetch'
 
 const { session, devLogin, logout, stopImpersonating } = useSession()
 const router = useRouter()
 
-// Persona-SWITCH controls render ONLY on a demo-capable env ({local, sandbox});
-// off pilot-prod they never appear (cosmetic — the server gate is authoritative).
-// "Acting as" / "Stop acting" stay on isImpersonating so a user is never trapped.
 const { demoCapable } = useDemoFeatures()
 
-// Wave-V — when the session carries an impersonatorEmail, the user is
-// an admin currently "wearing" a demo persona. The header chrome
-// reflects this: the persona's avatar/role chip stays on top (so the
-// admin sees the world the persona sees), with "Acting as <admin>"
-// below as a permanent reminder. The menu's "Sign out" item is
-// replaced by "Stop acting", which POSTs to /stop-impersonating.
 const isImpersonating = computed(() => Boolean(session.value?.impersonatorEmail))
 const impersonatorEmail = computed(() => session.value?.impersonatorEmail ?? '')
 
@@ -45,7 +30,6 @@ const DEV_PERSONAS = [
   { key: 'manager', label: 'Manager', sub: 'Anil Verma' },
   { key: 'admin', label: 'Admin', sub: 'Lena Park' },
   { key: 'finance', label: 'Finance', sub: 'Mara Holloway' },
-  // J3 (mig 0048): keep in sync with login.vue's grid + DEMO_PERSONAS.
   { key: 'cc-owner', label: 'Business Unit owner', sub: 'Owen Cole' },
 ] as const
 
@@ -68,10 +52,6 @@ async function switchPersona(persona: string) {
 
 async function signOut() {
   menuOpen.value = false
-  // logout() POSTs to /api/v1/auth/logout (sidecar clear + audit) then
-  // navigates the browser to /auth/entra/logout (OIDC provider logout).
-  // The OIDC endpoint redirects to /login after clearing the cookie,
-  // so no router.push here — it would race the full-page nav.
   await logout()
 }
 
@@ -92,12 +72,6 @@ function handleKeydown(ev: KeyboardEvent) {
   }
 }
 
-// Narrow screens (below md, 768px): the nav links collapse behind a Menu
-// button into a panel under the bar, so the header reflows at 320px wide
-// (WCAG 1.4.10) instead of pushing the bell and user menu off screen. It is a
-// disclosure (aria-expanded + aria-controls), not a modal: the page stays
-// usable, Escape closes it and returns focus to the button, and following a
-// link closes it.
 const navOpen = ref(false)
 const navToggleRef = ref<HTMLButtonElement | null>(null)
 
@@ -121,68 +95,39 @@ const userInitials = computed(() => {
   return ((parts[0]?.[0] ?? '?') + (parts[1]?.[0] ?? '')).toUpperCase()
 })
 
-// The unread-bell count: UNREAD items only (#574, PO 2026-11-10). It used to
-// count open (unread+read+acknowledged), so "Mark all read" could not move it;
-// the inbox page's Open filter is the worklist, the bell is what is new. A
-// stable `key` lets the surfaces that mutate inbox items (the /inbox page, the
-// homepage drawer) refresh THIS fetch via refreshNuxtData('inbox-open-count')
-// so the badge updates the moment an item is resolved/dismissed — without it the
-// count was stale until a hard reload. Also re-synced on navigation as a backstop.
-// LAZY + client-only, deliberately. A plain `useFetch` here is awaited by
-// suspense, so this badge held up first paint of EVERY page for a number that
-// is decoration until it arrives — the pattern docs/design/
-// admin-nav-responsiveness.md outlawed for admin pages and never applied to the
-// global chrome. `default` keeps the badge at 0 until the count lands.
 const { data: inbox, refresh: refreshInboxCount } = useLazyFetch<{
   items: unknown[]
   total: number
 }>('/api/v1/me/inbox?ack_state=unread&limit=1', {
   key: 'inbox-open-count',
   server: false,
+  $fetch: earlyFetchOption,
   default: () => ({ items: [], total: 0 }),
   watch: [session],
 })
 const unreadCount = computed(() => inbox.value?.total ?? 0)
 const route = useRoute()
+
+const { countOf, refresh: refreshAlertCountsHere } = useAlertCounts()
+function linkCount(to: string): number {
+  return [...alertMenusForNavLink(to), ...countOnlyKeysForNavLink(to)].reduce((a, m) => a + countOf(m), 0)
+}
+const linkTo = (to: string): string => navLinkTarget(to, linkCount(to))
+
 watch(() => route.fullPath, () => {
   refreshInboxCount()
+  refreshAlertCountsHere()
   navOpen.value = false
 })
 
-// The current section by PATH (shared/nav/active-link.ts): router active-class
-// cannot see that /admin/users belongs to the Admin tab.
 const isActive = (to: string) => isNavLinkActive(route.path, to)
 
-// Developer-first ordering; Admin always last. Inbox lives in the bell, not the
-// nav. `disabled` marks signposted-but-unbuilt items per the
-// "disabled-with-tooltip > silent placeholder" lesson (none currently —
-// My projects / My usage shipped in the consumption sprint).
-//
-// ONE WORD, ONE MEANING. The nav used to read "My usage · My projects · My
-// consumption": two English synonyms naming two different pages, so nothing in
-// the nav said which held budgets and which held the model mix. The dashboard is
-// now "Home"; "My usage" names the usage-detail page (`/usage`), and the word
-// "consumption" is not a nav label at all.
 const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: boolean }>> = {
   developer: [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
     { to: '/usage', label: 'My usage' },
   ],
-  // Team / Practices / Finance collapsed into the consolidated Reporting entry
-  // (spliced in navLinks below) at the reporting cutover.
-  /*
-   * EVERY ROLE HAS PERSONAL SPEND. Manager, admin and the org-wide role used to get
-   * "Home" (plus Reporting/Admin) and nothing else — no "My usage", no "My
-   * projects" — while `platform-admin` got both. That was never an access
-   * boundary: the pages RENDER for these roles today (a Global-finance capture
-   * of /usage returns a full page), so the effect was simply that a manager
-   * could not reach their own untagged days without typing the URL.
-   *
-   * A manager incurs spend, has days needing a decision, and has a budget to
-   * learn from — which is the product's whole premise. Reporting answers "how is
-   * my org doing"; it has never answered "what did I spend".
-   */
   manager: [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
@@ -194,7 +139,6 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
     { to: '/usage', label: 'My usage' },
     { to: '/admin', label: 'Admin' },
   ],
-  // Cross-region super-admin sees everything.
   'platform-admin': [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
@@ -203,34 +147,10 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
   ],
 }
 
-// Reporting visibility is decided SERVER-SIDE and arrives on the session
-// (server/auth/nav-visibility.ts). CC ownership is still a RELATIONSHIP, not a
-// role (J3, mig 0048) and report-access grants are a third input — but the
-// chrome no longer fetches those inputs and OR-s them itself. It used to, over
-// two blocking round-trips, and the browser could disagree with the server
-// about who may see what.
-
-/*
- * The consolidated Reporting area (/reporting) is the SINGLE reporting surface — it
- * replaced the former Team / Practices / Finance / Business-Unit pages at the reporting
- * cutover (legacy pages deleted; no redirects — internal links now point at the scopes).
- *
- * Three things open it, and only ONE of them is a role: a reporting role, an
- * active cou_owner row (a RELATIONSHIP, not a role — J3, mig 0048), or a
- * report-access grant (mig 0129 — a granted developer is in neither of the
- * other two, and without this arm an admin could grant access the nav never
- * showed). All three are combined server-side in
- * server/auth/nav-visibility.ts and arrive as `session.reporting`; the role
- * list itself now lives in shared/auth/roles.ts so client and server cannot
- * drift. No feature flag: at pilot scale we ship directly and git-revert.
- */
 const navLinks = computed(() => {
   const r = session.value?.role ?? 'developer'
   const base = NAV_BY_ROLE[r] ?? NAV_BY_ROLE.developer ?? []
 
-  // Splicing and the link target live in shared/nav/reporting-entry.ts so they
-  // are testable without mounting the chrome — a server test cannot see the
-  // client inverting the verdict or dropping the owner deep-link.
   return withReportingEntry(base, session.value?.reporting)
 })
 </script>
@@ -240,7 +160,6 @@ const navLinks = computed(() => {
     class="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-brand-harmony/10 print:hidden"
   >
     <div class="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center gap-2 sm:gap-4 lg:gap-8">
-      <!-- Logo lockup -->
       <NuxtLink to="/" class="flex items-center gap-3 group shrink-0">
         <div
           class="w-8 h-8 rounded-lg flex items-center justify-center text-white font-extrabold text-sm tracking-tight shadow-[inset_0_-2px_8px_rgba(0,0,0,0.15)]"
@@ -260,8 +179,6 @@ const navLinks = computed(() => {
         </div>
       </NuxtLink>
 
-      <!-- Nav links (md and up). The active section is decided by path
-           (isActive), and marked with aria-current for screen readers. -->
       <nav class="hidden md:flex gap-1 flex-1 min-w-0" aria-label="Main">
         <template v-for="link in navLinks" :key="link.to">
           <span
@@ -274,19 +191,18 @@ const navLinks = computed(() => {
           </span>
           <NuxtLink
             v-else
-            :to="link.to"
+            :to="linkTo(link.to)"
             class="px-3.5 py-2 rounded-lg text-sm font-semibold tracking-tight whitespace-nowrap hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
             :class="isActive(link.to) ? 'bg-brand-harmony-sheer text-brand-harmony' : 'text-carbon-2'"
             :aria-current="isActive(link.to) ? 'page' : undefined"
             active-class=""
             exact-active-class=""
           >
-            {{ link.label }}
+            {{ link.label }}<AlertsCountBadge :n="linkCount(link.to)" :testid="`nav-count-${link.to}`" />
           </NuxtLink>
         </template>
       </nav>
 
-      <!-- Below md the links live behind this button (panel at the end of the header). -->
       <div class="flex-1 md:hidden" />
       <button
         ref="navToggleRef"
@@ -304,10 +220,6 @@ const navLinks = computed(() => {
         </svg>
       </button>
 
-      <!-- Icon buttons. Search is deferred until a real cross-resource
-           search lands: hidden rather than dead. The disabled theme toggle
-           was removed (#542; REMAINING E: dark mode only if asked). Inbox
-           bell links to /inbox with unread badge. -->
       <NuxtLink
         to="/inbox"
         title="Open inbox"
@@ -319,9 +231,6 @@ const navLinks = computed(() => {
           <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
           <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
         </svg>
-        <!-- #588: the badge starts just right of the bell's centre line and sits
-             above it, so the icon stays visible at two and three digits; past
-             99 it reads "99+" (the link's name keeps the real count). -->
         <span
           v-if="unreadCount > 0"
           class="absolute top-0 left-[calc(50%+4px)] min-w-[16px] h-4 px-1 rounded-lg bg-brand-hunger text-white text-[10px] leading-none font-bold inline-flex items-center justify-center border-2 border-white whitespace-nowrap"
@@ -332,12 +241,6 @@ const navLinks = computed(() => {
         </span>
       </NuxtLink>
 
-      <!--
-        Role badge + persona menu. Clicking opens a dropdown to switch
-        persona (dev-mode only flow today) or sign out. The button
-        targets the same shape as the prior static badge — a logged-in
-        user sees no visual diff at rest.
-      -->
       <div ref="menuRef" class="relative shrink-0">
         <button
           type="button"
@@ -387,8 +290,6 @@ const navLinks = computed(() => {
           data-testid="user-menu"
           class="absolute right-0 mt-2 w-64 max-w-[calc(100vw-2rem)] bg-white border border-calm rounded-lg shadow-lg z-50 py-2"
         >
-          <!-- Persona switcher — demo-capable envs only (local/sandbox). Never
-               renders on dev/staging/prod; the server refuses regardless. -->
           <template v-if="demoCapable">
             <div class="px-3 py-1.5 text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3">
               Switch persona
@@ -478,7 +379,7 @@ const navLinks = computed(() => {
         </span>
         <NuxtLink
           v-else
-          :to="link.to"
+          :to="linkTo(link.to)"
           class="px-3 py-2.5 rounded-lg text-sm font-semibold hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
           :class="isActive(link.to) ? 'bg-brand-harmony-sheer text-brand-harmony' : 'text-carbon-2'"
           :aria-current="isActive(link.to) ? 'page' : undefined"
@@ -486,7 +387,7 @@ const navLinks = computed(() => {
           exact-active-class=""
           @click="navOpen = false"
         >
-          {{ link.label }}
+          {{ link.label }}<AlertsCountBadge :n="linkCount(link.to)" />
         </NuxtLink>
       </template>
     </nav>

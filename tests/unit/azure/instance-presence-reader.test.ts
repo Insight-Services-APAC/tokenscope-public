@@ -1,21 +1,6 @@
 // @vitest-environment node
-/*
- * LogAnalyticsReader.instancePresence — the ingest half of the client-vs-server
- * discriminator, against a mocked Azure SDK.
- *
- * The property that matters here is not "it returns a number". It is that a
- * query which did NOT run must THROW rather than return zeroes. A failed query
- * and an empty workspace produce identical counts and opposite diagnoses, so a
- * fail-soft here would quietly convert our own outage into a confident verdict
- * that the user's device is broken. Nothing downstream can recover that
- * distinction once it is lost, which is why it is pinned at the source.
- *
- * The window is the other one: the query duration must cover the whole window
- * the KQL asks for. If our own clamp narrowed it, "absent from ingest" would be
- * an artefact of the clamp — the same silent-narrowing that made a recoverable
- * backlog look unrecoverable during the dead-zone incident.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { LocalCollectorReader, LogAnalyticsReader, type UsageRecord } from '../../../server/azure/reader'
 
 const queryWorkspace = vi.fn(async () => ({
   status: 'Success',
@@ -41,13 +26,8 @@ vi.mock('@azure/monitor-query', () => ({
 }))
 vi.mock('@azure/identity', () => ({ DefaultAzureCredential: vi.fn() }))
 
-/* eslint-disable import/first */
-import { LocalCollectorReader, LogAnalyticsReader, type UsageRecord } from '../../../server/azure/reader'
-/* eslint-enable import/first */
-
 const ID = '11111111-1111-4111-8111-111111111111'
 
-/** The `duration` of the last query the reader sent. */
 function lastDuration(): string {
   const calls = queryWorkspace.mock.calls as unknown as Array<[string, string, { duration: string }]>
   return calls[calls.length - 1]![2].duration
@@ -87,8 +67,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 
   it('sends a query duration covering the WHOLE requested window', async () => {
-    // If the outer duration were narrower than the KQL window, an absence would
-    // be produced by our clamp rather than observed on the device.
     const reader = new LogAnalyticsReader('ws', {})
     await reader.instancePresence(ID, 168)
     expect(lastDuration()).toBe('PT168H')
@@ -96,8 +74,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 
   it('ignores the reader\'s configured lookbackDays — the caller\'s window wins', async () => {
-    // instancePresence is a probe, not a joiner read: it must answer the question
-    // that was ASKED, not the one the scheduled tick happens to be configured for.
     const reader = new LogAnalyticsReader('ws', { lookbackDays: 7 })
     await reader.instancePresence(ID, 720)
     expect(lastDuration()).toBe('PT720H')
@@ -110,9 +86,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 
   it('THROWS on a non-success status — never degrades to zeroes', async () => {
-    // The single most important behaviour in this file. Returning
-    // {records: 0} here would make a broken query indistinguishable from a
-    // device that exported nothing, and the verdict would blame the device.
     queryWorkspace.mockResolvedValue({ status: 'PartialFailure', tables: [] } as never)
     const reader = new LogAnalyticsReader('ws', {})
     await expect(reader.instancePresence(ID, 24)).rejects.toThrow(/did not succeed/)
@@ -125,8 +98,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 
   it('reads a genuine empty workspace as zeroes (a row of zeroes IS an answer)', async () => {
-    // The complement of the two throws above: KQL scalar aggregation returns one
-    // row even for empty input, and THAT is the honest "nothing arrived".
     queryWorkspace.mockResolvedValue({
       status: 'Success',
       tables: [
@@ -162,10 +133,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 
   it('falls back when descriptors EXIST but carry no usable names — a zero here is a verdict', async () => {
-    // The dangerous near-miss: four descriptors with undefined names pass a
-    // length check, every column lookup misses, and the probe reports zeroes —
-    // which renders as a confident 'absent-from-ingest' blaming the device for a
-    // deserialisation quirk on our side. Falling back on USABILITY, not length.
     queryWorkspace.mockResolvedValue({
       status: 'Success',
       tables: [
@@ -188,17 +155,6 @@ describe('LogAnalyticsReader.instancePresence', () => {
   })
 })
 
-/*
- * LocalCollectorReader.instancePresence — the dev/local implementation.
- *
- * It exists so local and test runs exercise the SAME code path as production
- * rather than a stub, and its only real logic is the WINDOW: the local store
- * returns an instance's full history, so the window has to be applied here. Get
- * that wrong and a local operator reads an "absent from ingest" that is purely an
- * artefact of the filter. The HTTP fetch is bypassed by shadowing
- * getSessionUsage on the instance — this is a test of the windowing, not of the
- * store protocol (which the route integration test covers end to end).
- */
 function localReaderReturning(usage: UsageRecord[]): LocalCollectorReader {
   const reader = new LocalCollectorReader('http://unused.invalid')
   Object.defineProperty(reader, 'getSessionUsage', { value: async () => usage })
@@ -221,8 +177,6 @@ describe('LocalCollectorReader.instancePresence', () => {
   })
 
   it('widening the window brings the older records back', async () => {
-    // The mirror of the test above: proves the boundary is the WINDOW and not an
-    // unrelated filter that happens to drop rows.
     const reader = localReaderReturning([usageAt(1), usageAt(5), usageAt(200)])
     expect((await reader.instancePresence(ID, 336)).records).toBe(3)
   })
@@ -244,8 +198,6 @@ describe('LocalCollectorReader.instancePresence', () => {
   })
 
   it('drops a record with an unparseable timestamp rather than counting it', async () => {
-    // A record we cannot place in time cannot answer "was it in the window",
-    // and counting it would inflate the evidence behind a verdict.
     const reader = localReaderReturning([usageAt(1), { ...usageAt(1), tsEvent: 'not-a-date' }])
     expect((await reader.instancePresence(ID, 24)).records).toBe(1)
   })

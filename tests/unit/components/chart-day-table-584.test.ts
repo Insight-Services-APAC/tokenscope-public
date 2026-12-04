@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #584: the daily spend charts offer their numbers as a table.
- *
- * The table must list the SAME days as the chart (the settled run, then the
- * still-filling day when the chart admitted it), carry the same totals, label
- * the partial day in words, print days as the UTC dates they are, and the switch
- * must be real buttons with aria-pressed. Without `offerTable` nothing changes.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ChartsStackedBars from '../../../app/components/charts/StackedBars.vue'
@@ -20,7 +12,6 @@ const stackedRows = [
   { day: '2026-11-07', key: 'sonnet', value: 1.5 },
   { day: '2026-11-09', key: 'opus', value: 4 },
   { day: TODAY, key: 'sonnet', value: 0.25 },
-  // A key that never has a positive value in the window is not a column.
   { day: '2026-11-08', key: 'haiku', value: 0 },
 ]
 
@@ -62,7 +53,6 @@ describe('ChartsStackedBars: Chart / Table (#584)', () => {
     const partial = w.get(`[data-testid="chart-day-row-${TODAY}"]`)
     expect(partial.text()).toContain('still filling')
     expect(w.findAll('[data-testid="chart-day-partial"]')).toHaveLength(1)
-    // #610: a day reads like the chart's axis, "7 Nov", not the ISO date.
     expect(w.findAll('tbody th').map((h) => h.text())).toEqual(['7 Nov', '8 Nov', '9 Nov', '10 Nov (still filling)'])
   })
 
@@ -84,7 +74,6 @@ describe('ChartsStackedBars: Chart / Table (#584)', () => {
     expect(w.findAll('thead th').every((h) => h.attributes('scope') === 'col')).toBe(true)
     const cells = (day: string) => w.get(`[data-testid="chart-day-row-${day}"]`).findAll('td').map((c) => c.text())
     expect(cells('2026-11-07')).toEqual(['$2.00', '$1.50', '$3.50'])
-    // A settled day with no rows is a measured zero, as on the chart.
     expect(cells('2026-11-08')).toEqual(['$0.00', '$0.00', '$0.00'])
     expect(cells(TODAY)).toEqual(['$0.00', '$0.25', '$0.25'])
   })

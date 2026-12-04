@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * Every /api response defaults to `Cache-Control: no-store`, from a route rule
- * in nuxt.config.ts. Nitro matches route rules with radix3 + defu and applies
- * their headers in a handler registered BEFORE the router, so a handler that
- * sets its own policy (report-cache's `private, max-age`, the plugin files'
- * `immutable`) overrides the default. The app below reproduces that order with
- * the real config.
- */
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 import { createApp, createRouter, eventHandler, setHeader, setHeaders, toNodeListener } from 'h3'
 import { createRouter as createRadixRouter, toRouteMatcher } from 'radix3'

@@ -1,33 +1,4 @@
 // @vitest-environment node
-/*
- * `is_active` on the AUTHENTICATION path (audit round 2, finding #1).
- *
- * THE DEFECT: isRevoked() (server/utils/auth.ts) checked ONLY teammate.revoked_at.
- * The privileged-identity-cleanup worker's sole identity mutation is
- * `UPDATE teammate SET is_active = FALSE` (server/workers/privileged-identity-cleanup.ts)
- * — it never touches revoked_at — and resolveOrCreateTeammate's fast path
- * (server/auth/jit-teammate.ts) returns an existing row without consulting
- * is_active either. So a "cleaned" privileged/service account kept its live
- * cookie session AND could keep signing in indefinitely: the retirement worker
- * was cosmetic for access. The ASSIGNMENT side already gated on the same column
- * (ensure-real-identity.ts, provision-directory-teammate.ts); no AUTHENTICATION
- * path did.
- *
- * The two axes are deliberately different shapes, and both are asserted here:
- *   - revoked_at is a SESSION ANCHOR — overloaded (ADR-0005 §E2), so it only
- *     invalidates sessions minted BEFORE it. Re-signing-in works. Unchanged.
- *   - is_active=false is DEACTIVATION — a durable state. It denies every
- *     session, existing or new, with no timestamp comparison.
- *
- * THE REGRESSION THIS FILE EXISTS TO RULE OUT (§"retired provisional shadow"):
- * confirm-instance.ts:320-328 also sets is_active=false — on the provisional
- * SHADOW teammate it retires after a confirm-on-auth merge. If such a row could
- * hold a live session or a live emit credential at the moment it is retired,
- * consulting is_active in isRevoked() would break emission for confirming users.
- * The tests below establish, against a real DB and the real merge code, that it
- * cannot: the emit credential is re-bound to the real teammate BEFORE the
- * shadow is retired, and the shadow is only retired once it owns no instances.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
@@ -38,18 +9,14 @@ let t: TestDb
 let regionId: string
 let orgUnitId: string
 
-/** The account the cleanup worker retires. Active at seed; each test sets state. */
 let subjectId: string
 const SUBJECT_OID = 'oid-deact-subject'
 const SUBJECT_EMAIL = 'svc-admin@example.com'
 
-/** An ordinary active teammate — the "nothing changed for a normal user" control. */
 let controlId: string
 const CONTROL_OID = 'oid-deact-control'
 const CONTROL_EMAIL = 'ordinary.dev@example.com'
 
-/** A DEMO_PERSONAS teammate — reaches the SECOND isRevoked() call site
- *  (resolveFromOverrideOnly, the dev-mode/persona path). */
 let priyaId: string
 const PRIYA_EMAIL = 'demo-priya.iyer@example.com'
 const LENA_OID = 'oid-deact-lena'
@@ -112,11 +79,8 @@ beforeEach(async () => {
   delete process.env.NUXT_OIDC_AUTH_DEV_MODE
   delete process.env.NUXT_ALLOW_PERSONA_OVERRIDE
   delete process.env.NUXT_DEPLOY_ENV
-  // Reset the subject to fully active between cases.
   await t.client`UPDATE teammate SET is_active = TRUE, revoked_at = NULL WHERE id = ${subjectId}::uuid`
 })
-
-// ── harness ──────────────────────────────────────────────────────────────────
 
 function bareEvent() {
   const cookies = new Map<string, string>()
@@ -163,14 +127,6 @@ function bareEvent() {
   }
 }
 
-/**
- * Run `fn` with nuxt-oidc-auth's session reader mocked to return an OIDC
- * session — the ONLY way to reach resolveSession's "Normal path" and therefore
- * isRevoked(). `loggedInAtSec` is the session's mint time: the point of the
- * "existing session" case is that it is set BEFORE the deactivation.
- * (injectTestSession, which every other integration test uses, pre-populates
- * tryAuth's per-event cache and never reaches resolveSession at all.)
- */
 async function withOidc<T>(
   claims: { oid: string; email: string; name?: string },
   loggedInAtSec: number,
@@ -194,8 +150,6 @@ async function withOidc<T>(
 
 const nowSec = () => Math.floor(Date.now() / 1000)
 
-// ── The defect ───────────────────────────────────────────────────────────────
-
 describe('is_active is consulted on the authentication path', () => {
   it('CONTROL: an ordinary ACTIVE teammate still resolves a session', async () => {
     const session = await withOidc(
@@ -207,13 +161,11 @@ describe('is_active is consulted on the authentication path', () => {
   })
 
   it('a deactivated teammate is refused a NEW sign-in (is_active=FALSE, revoked_at NULL)', async () => {
-    // EXACTLY the cleanup worker's mutation — is_active only, revoked_at untouched.
     await t.client`UPDATE teammate SET is_active = FALSE WHERE id = ${subjectId}::uuid`
     const [row] = await t.client<{ revoked_at: string | null }[]>`
       SELECT revoked_at::text AS revoked_at FROM teammate WHERE id = ${subjectId}::uuid`
-    expect(row!.revoked_at).toBeNull() // the worker really does not set it
+    expect(row!.revoked_at).toBeNull()
 
-    // A brand-new sign-in, minted right now — nothing for revoked_at to beat.
     const session = await withOidc(
       { oid: SUBJECT_OID, email: SUBJECT_EMAIL, name: 'Service Admin' },
       nowSec(),
@@ -223,9 +175,6 @@ describe('is_active is consulted on the authentication path', () => {
   })
 
   it("a deactivated teammate's EXISTING session stops resolving (minted long before deactivation)", async () => {
-    // The live-cookie case: the session was minted an hour ago, the worker
-    // deactivates now, and revoked_at is still NULL — so the revoked_at >
-    // issuedAt comparison can never fire. Only is_active closes this.
     const issuedAnHourAgo = nowSec() - 3600
     await t.client`UPDATE teammate SET is_active = FALSE WHERE id = ${subjectId}::uuid`
 
@@ -256,9 +205,6 @@ describe('is_active is consulted on the authentication path', () => {
   })
 
   it('revoked_at keeps its EXISTING semantics: it invalidates only sessions minted before it', async () => {
-    // Guards against "fixed is_active by making revoked_at absolute". A benign
-    // role/region change bumps revoked_at (ADR-0005 §E2); the user must still be
-    // able to sign in again immediately.
     await t.client`UPDATE teammate SET revoked_at = now() WHERE id = ${subjectId}::uuid`
 
     const stale = await withOidc(
@@ -266,18 +212,17 @@ describe('is_active is consulted on the authentication path', () => {
       nowSec() - 3600,
       async ({ tryAuth }) => tryAuth(bareEvent() as never),
     )
-    expect(stale).toBeNull() // minted before the bump → refused, as before
+    expect(stale).toBeNull()
 
     const fresh = await withOidc(
       { oid: SUBJECT_OID, email: SUBJECT_EMAIL },
       nowSec() + 60,
       async ({ tryAuth }) => tryAuth(bareEvent() as never),
     )
-    expect(fresh?.teammateId).toBe(subjectId) // minted after → still valid
+    expect(fresh?.teammateId).toBe(subjectId)
   })
 
   it('the dev-mode / persona-override call site is gated too (resolveFromOverrideOnly)', async () => {
-    // The SECOND isRevoked() call site. Demo-capable env + dev mode + override.
     process.env.NUXT_OIDC_AUTH_DEV_MODE = 'true'
     process.env.NUXT_ALLOW_PERSONA_OVERRIDE = 'true'
 
@@ -297,7 +242,7 @@ describe('is_active is consulted on the authentication path', () => {
       return tryAuth(ev as never)
     }
 
-    expect((await personaSession())?.teammateId).toBe(priyaId) // control
+    expect((await personaSession())?.teammateId).toBe(priyaId)
 
     await t.client`UPDATE teammate SET is_active = FALSE WHERE id = ${priyaId}::uuid`
     try {
@@ -327,8 +272,6 @@ describe('is_active is consulted on the authentication path', () => {
       return tryAuth(ev as never)
     }
 
-    // The TARGET stays active throughout; only the admin behind the override is
-    // retired. Without the impersonator leg this still resolves as priya.
     await t.client`UPDATE teammate SET is_active = FALSE WHERE id = ${lenaId}::uuid`
     try {
       expect(await personaSession()).toBeNull()
@@ -338,15 +281,7 @@ describe('is_active is consulted on the authentication path', () => {
   })
 })
 
-// ── The in-process verdict (request-floor-performance.md F2) ─────────────────
 //
-// The NORMAL (non-override) session path no longer re-reads the teammate row:
-// resolveOrCreateTeammate's fused query carries revoked_at/is_active and
-// revocationDenies() judges them in-process. The tryAuth cases above pin the
-// route-level behaviour (they run the real resolveSession normal path); this
-// block pins the verdict function's four branches directly, because the
-// row-missing branch is unreachable through tryAuth (the resolver always
-// returns a row or throws).
 
 describe('revocationDenies — semantics identical to isRevoked()', () => {
   const nowIso = () => new Date().toISOString()
@@ -387,15 +322,7 @@ describe('revocationDenies — semantics identical to isRevoked()', () => {
   })
 })
 
-// ── The mandatory regression check: retired provisional shadows ──────────────
-
 describe('a retired provisional shadow teammate keeps doing what it legitimately does', () => {
-  /**
-   * Build the pre-confirm state the enroll path produces — a provisional SHADOW
-   * teammate (entra_oid 'provisional:<uuid>') owning one provisional instance,
-   * with a live instance-bound emit credential — then run the REAL merge
-   * (confirmProvisionalInstance) and inspect what the shadow is left holding.
-   */
   async function enrolProvisional(claimedEmail: string) {
     const shadowOid = `provisional:${randomUUID()}`
     const [shadow] = await t.db
@@ -434,8 +361,6 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
 
     const { shadowId, instanceId } = await enrolProvisional(SUBJECT_EMAIL)
 
-    // Mint the durable emit credential exactly as the enroll path does: bound to
-    // the instance, owned (for now) by the SHADOW.
     await issueInstanceEmitCredential(
       t.db as never,
       shadowId,
@@ -445,7 +370,7 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
     const before = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM oauth_token
        WHERE teammate_id = ${shadowId}::uuid AND scope = 'tokenscope.emit' AND revoked_at IS NULL`
-    expect(Number(before[0]!.c)).toBe(1) // the shadow really does hold one pre-merge
+    expect(Number(before[0]!.c)).toBe(1)
 
     await confirmProvisionalInstance(t.db as never, {
       realTeammateId: subjectId,
@@ -453,16 +378,13 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
       instanceId,
     })
 
-    // THE EVIDENCE. At the moment is_active=false is stamped on the shadow:
     const shadowRow = await t.client<{ is_active: boolean; revoked_at: string | null }[]>`
       SELECT is_active, revoked_at::text AS revoked_at FROM teammate WHERE id = ${shadowId}::uuid`
-    expect(shadowRow[0]!.is_active).toBe(false) // retired, as documented
-    // ...it holds ZERO live emit credentials — step 2 of the merge re-bound them.
+    expect(shadowRow[0]!.is_active).toBe(false)
     const stranded = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM oauth_token
        WHERE teammate_id = ${shadowId}::uuid AND scope = 'tokenscope.emit' AND revoked_at IS NULL`
     expect(Number(stranded[0]!.c)).toBe(0)
-    // ...and the credential now answers to the real, ACTIVE teammate.
     const rebound = await t.client<{ teammate_id: string }[]>`
       SELECT teammate_id::text AS teammate_id FROM oauth_token
        WHERE instance_id = ${instanceId}::uuid AND scope = 'tokenscope.emit' AND revoked_at IS NULL`
@@ -471,15 +393,6 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
   })
 
   it('emission for the confirming user still authenticates after the merge', async () => {
-    // The direct answer to "does consulting is_active break emission for
-    // confirming users". requireOAuthBearer now consults is_active too
-    // (server/auth/oauth-bearer.ts — the OAuth half of this same finding), so
-    // this is a live regression guard rather than a formality: it passes only
-    // because the credential belongs to the real, ACTIVE teammate post-merge.
-    // The shadow's retirement cannot reach it — confirm-instance.ts re-points
-    // the credential (step 2) before retiring the shadow (step 4), in ONE
-    // transaction, so there is no window in which a live emit credential is
-    // owned by an is_active=false row.
     vi.resetModules()
     const { ensureEmitClient } = await import('../../../server/auth/emit-credential')
     const { issueTokens } = await import('../../../server/auth/oauth')
@@ -489,8 +402,6 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
 
     const { shadowId, instanceId } = await enrolProvisional(CONTROL_EMAIL)
 
-    // Mint on the shadow and bind to the instance (what the enroll path does),
-    // keeping the ACCESS token so the bearer path can actually be exercised.
     const clientId = await ensureEmitClient(t.db as never)
     const tokens = await issueTokens(t.db as never, {
       teammateId: shadowId,
@@ -509,10 +420,8 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
 
     const shadowRow = await t.client<{ is_active: boolean }[]>`
       SELECT is_active FROM teammate WHERE id = ${shadowId}::uuid`
-    expect(shadowRow[0]!.is_active).toBe(false) // shadow retired...
+    expect(shadowRow[0]!.is_active).toBe(false)
 
-    // ...and the SAME access token the device already holds still works, now
-    // resolving to the real teammate.
     const ev = bareEvent() as unknown as {
       node: { req: { headers: Record<string, string> } }
     }
@@ -536,19 +445,8 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
   })
 
   it('what actually keeps a shadow out of a platform session is the reserved oid NAMESPACE — not a provisional check, which does not exist', async () => {
-    // Pinning the REAL mechanism, because the plausible-sounding version is
-    // false and this test was written asserting it before being corrected.
     //
-    // TRUE: a shadow's entra_oid is minted `provisional:<uuid>`
-    // (server/auth/enroll-provision.ts), a reserved namespace no Entra id-token
-    // `oid` claim can carry — Entra only ever issues GUIDs. That, plus
-    // ensure-real-identity.ts refusing (422) to promote a `provisional:` row to
-    // a real oid, is the entire protection.
     //
-    // FALSE, and asserted here so nobody "simplifies" the reasoning back to it:
-    // loadTeammateByOid (server/auth/jit-teammate.ts) does NOT filter on
-    // `provisional`. If such an oid were ever presented, a LIVE shadow WOULD
-    // resolve a session. The namespace is load-bearing, on its own.
     const { shadowId, shadowOid } = await enrolProvisional('nobody-else@example.com')
     expect(shadowOid.startsWith('provisional:')).toBe(true)
 
@@ -557,12 +455,8 @@ describe('a retired provisional shadow teammate keeps doing what it legitimately
       nowSec(),
       async ({ tryAuth }) => tryAuth(bareEvent() as never),
     )
-    expect(live?.teammateId).toBe(shadowId) // ← the code as it actually is
+    expect(live?.teammateId).toBe(shadowId)
 
-    // And the part this change adds: once the shadow is RETIRED exactly as
-    // confirm-instance.ts:320-328 leaves it, that same lookup is refused. The
-    // fix strictly SHRINKS what a shadow row can do; it takes nothing away that
-    // the merge had not already ended.
     await t.client`
       UPDATE teammate SET revoked_at = now(), ended_at = now(), is_active = false
        WHERE id = ${shadowId}::uuid AND provisional = true`

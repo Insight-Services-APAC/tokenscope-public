@@ -1,45 +1,23 @@
 <script setup lang="ts">
-/*
- * Admin → Instances (ADR-0005 decision 3 — "admin: region-wide" spot +
- * block). Region-scoped table of enrolled devices with per-device spend,
- * anomaly flags (revoked / silent), and an admin revoke per row.
- *
- * Revoke uses the EXISTING admin primitive — DELETE /api/v1/instances/{id}
- * (admin + region-scoped, sets ts_actual_end). We do NOT add a new admin
- * revoke endpoint.
- *
- * Region scope: region-scoped admins stay in their home region; org-wide
- * role (platform-admin) gets a region-view picker, mirroring
- * admin/users.vue. The server re-checks requireRegionScope on both the read
- * and the revoke, so the picker is a convenience, not the gate.
- *
- * Search, filters and paging run ON THE SERVER (#582): the page used to take
- * the server default of 100 devices with no way to reach the rest of a region
- * of ~1,500 developers. Search is by teammate name or email; filters are
- * status (the five device states, the same rule as the row's badge) and
- * tool. limit=50 offset=N, and any filter change restarts at page 1, the
- * Admin → Teammates pattern.
- *
- * RBAC: client-side guard via useSession() — server middleware still
- * 401/403s a non-admin's API calls; the page just hides itself.
- */
 
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch } from 'vue'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
-// The product name (Claude Code, GitHub Copilot CLI), never the raw tool code (#582, PO).
 import { deviceToolName } from '#shared/schemas/device-name'
+import { blankIfEmpty, deviceFriendlyName, regionName } from '#shared/admin/names'
 import { INSTANCE_STATES, INSTANCE_STATE_BADGE, INSTANCE_STATE_LABEL, type InstanceState } from '#shared/schemas/device-name'
 import { ADMIN_LIST_SEARCH_MAX } from '#shared/schemas/admin-list-search'
 import { fmtInstant, fmtUsd } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface InstanceRow extends Record<string, unknown> {
   instance_id: string
   tool: string
-  /** The owner's name for the device (#576): shown read-only; only the owner sets it. */
   display_name: string | null
   project: string | null
   ts_start: string
@@ -51,6 +29,7 @@ interface InstanceRow extends Record<string, unknown> {
   teammate_id: string
   teammate_email: string
   teammate_display_name: string | null
+  client_platform?: string | null
 }
 
 const { session } = useSession()
@@ -65,10 +44,6 @@ const isOrgWide = computed(() => {
 })
 const regionId = computed(() => session.value?.regionId ?? '')
 
-// Both reads are declared lazily and never awaited: navigation is never gated
-// on data (docs/design/admin-nav-responsiveness.md D1/D2).
-// The region picker's read keeps its `error`: a failed read collapsed into `[]`
-// renders as "no other regions" — the false empty D2 forbids.
 const {
   data: regionsData,
   error: regionsError,
@@ -77,13 +52,20 @@ const {
   '/api/v1/admin/regions',
   { server: false, default: () => null },
 )
+const route = useRoute()
+const routeRegion = typeof route.query.region === 'string' && /^[0-9a-f-]{36}$/i.test(route.query.region) ? route.query.region : ''
 const viewRegionId = ref('')
-watch(regionId, (r) => { if (!viewRegionId.value && r) viewRegionId.value = r }, { immediate: true })
+watch(regionId, (r) => { if (!viewRegionId.value && r) viewRegionId.value = (isOrgWide.value && routeRegion) || r }, { immediate: true })
 
 const scopeRegion = computed(() =>
   isOrgWide.value ? (viewRegionId.value || regionId.value) : regionId.value,
 )
-const query = ref('')
+const qOf = (v: unknown) => (typeof v === 'string' ? v.slice(0, ADMIN_LIST_SEARCH_MAX) : '')
+const query = ref(qOf(route.query.q))
+watch(() => route.query.q, (q) => { if (typeof q === 'string') query.value = qOf(q) })
+watch(() => route.query.region, (r) => {
+  if (isOrgWide.value && typeof r === 'string' && /^[0-9a-f-]{36}$/i.test(r)) viewRegionId.value = r
+})
 const statusFilter = ref<'' | InstanceState>('')
 const toolFilter = ref('')
 const offset = ref(0)
@@ -91,7 +73,6 @@ const LIMIT = 50
 watch([query, statusFilter, toolFilter, scopeRegion], () => {
   offset.value = 0
 })
-// A tool is a per-region fact; a tool picked in one region may not exist in the next.
 watch(scopeRegion, () => {
   toolFilter.value = ''
 })
@@ -114,7 +95,6 @@ function prevPage() {
   offset.value = Math.max(0, offset.value - LIMIT)
 }
 
-// Explicit key because the getter can be '' (D1); the watch carries the refetch.
 const { data, error, refresh } = useLazyFetch<{
   instances: InstanceRow[]
   region: string
@@ -133,9 +113,6 @@ const { data, error, refresh } = useLazyFetch<{
 )
 const skeleton = computed(() => !error.value && data.value == null)
 
-// A page can empty under the reader: ending, deleting or revoking the last row on
-// the final page shrinks the total behind them. Step back to the last page that
-// exists rather than strand them on an empty one with no pager to leave by.
 watch(
   () => data.value?.total,
   (total) => {
@@ -178,14 +155,14 @@ function asRow(row: Record<string, unknown>): InstanceRow {
   return row as unknown as InstanceRow
 }
 function fmtTs(v: string | null): string {
-  return fmtInstant(v)
+  return blankIfEmpty(fmtInstant(v, viewerZone.value))
 }
 </script>
 
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-instances" data-admin-page="/admin/instances">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="People"
       title="Devices"
       sub="Enrolled devices in this region. Spot a device that's wrong or cannot send, and revoke it."
     />
@@ -239,7 +216,7 @@ function fmtTs(v: string | null): string {
             data-testid="admin-instances-region-view"
             :title="regionsError ? 'The region list could not be loaded.' : 'Browse devices in another region'"
           >
-            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ r.display_name }}</option>
+            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ regionName(r) }}</option>
           </select>
           <UiAuxFetchError
             :error="regionsError"
@@ -259,17 +236,18 @@ function fmtTs(v: string | null): string {
             <div class="text-[11px] text-carbon-3">{{ asRow(row).teammate_email }}</div>
           </td>
           <td class="px-5 py-3 text-sm">
-            <code class="text-[11px] bg-calm/40 px-1 rounded text-carbon">{{ asRow(row).instance_id.slice(0, 8) }}</code>
-            <span v-if="asRow(row).project" class="text-[11px] text-carbon-3 ml-1">· {{ asRow(row).project }}</span>
             <div
-              v-if="asRow(row).display_name"
-              class="text-[11px] text-carbon-2 mt-0.5"
-              title="Named by its owner on My account"
+              class="text-carbon font-medium"
               :data-testid="`admin-instances-name-${asRow(row).instance_id}`"
-            >{{ asRow(row).display_name }}</div>
+              :title="asRow(row).display_name ? 'Named by its owner on My account' : undefined"
+            >{{ deviceFriendlyName(asRow(row)) }}</div>
+            <div class="text-[11px] text-carbon-3 mt-0.5">
+              <code class="bg-calm/40 px-1 rounded">{{ asRow(row).instance_id.slice(0, 8) }}</code>
+              <span v-if="asRow(row).project" class="ml-1">· {{ asRow(row).project }}</span>
+            </div>
           </td>
           <td class="px-5 py-3 text-sm text-carbon-2">{{ deviceToolName(asRow(row).tool) }}</td>
-          <td class="px-5 py-3 text-sm text-carbon font-mono">{{ fmtUsd(asRow(row).spend_usd_mtd) }}</td>
+          <td class="px-5 py-3 text-sm text-carbon font-mono">{{ blankIfEmpty(fmtUsd(asRow(row).spend_usd_mtd)) }}</td>
           <td class="px-5 py-3 text-sm text-carbon-3">{{ fmtTs(asRow(row).last_emission) }}</td>
           <td class="px-5 py-3 text-sm">
             <UiBadge :kind="INSTANCE_STATE_BADGE[asRow(row).state]">{{ INSTANCE_STATE_LABEL[asRow(row).state] }}</UiBadge>
@@ -287,7 +265,6 @@ function fmtTs(v: string | null): string {
               <span v-if="revoking.has(asRow(row).instance_id)">…</span>
               <span v-else>Revoke</span>
             </UiButton>
-            <span v-else class="text-[11px] text-carbon-3">—</span>
           </td>
         </tr>
       </template>

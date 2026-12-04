@@ -1,23 +1,9 @@
 // @vitest-environment node
-/*
- * GitHub coverage admin routes (Workstream D, design §6):
- *   GET  /api/v1/admin/reconciliation/github/coverage[?enterpriseId=]
- *   POST /api/v1/admin/reconciliation/github/coverage-recheck
- *
- * Real testcontainers DB; the GitHub client + App-auth modules are MOCKED (no live
- * calls) — mirrors github-discover-orgs.test.ts's convention exactly.
- *
- * Covers: RBAC (developer → 403), CSRF (cross-origin POST → 403), Zod (bad
- * enterpriseId → 400), 404 (unknown / non-github enterprise), audit rows, and the
- * live recompute actually persisting + returning a coverage result end-to-end.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession, type Session } from '../../helpers/auth'
 import * as schema from '../../../drizzle/schema'
-// vitest hoists vi.mock above all imports, so these handler imports still bind the
-// mocked modules below — matches github-discover-orgs.test.ts's convention exactly.
 import coverageGet from '../../../server/api/v1/admin/reconciliation/github/coverage.get'
 import coverageRecheck from '../../../server/api/v1/admin/reconciliation/github/coverage-recheck.post'
 
@@ -133,10 +119,6 @@ beforeEach(async () => {
 })
 
 describe('route source files are not accidentally git-ignored', () => {
-  // Regression pin: this repo's .gitignore excludes `coverage/` (the test-coverage-
-  // report convention). A route living under a literal `github/coverage/` SUBDIRECTORY
-  // would silently match that pattern and never be tracked by git (and never linted) —
-  // exactly why coverage-recheck.post.ts is a FLAT file, not github/coverage/recheck.post.ts.
   it('every Workstream D route file is tracked by git (none sit under a colliding coverage/ directory)', () => {
     const files = [
       'server/api/v1/admin/reconciliation/github/coverage.get.ts',
@@ -144,7 +126,6 @@ describe('route source files are not accidentally git-ignored', () => {
     ]
     for (const f of files) {
       const result = spawnSync('git', ['check-ignore', '--quiet', f], { cwd: process.cwd() })
-      // git check-ignore exits 1 when the path is NOT ignored (the desired outcome).
       expect(result.status, `${f} is git-ignored (likely a coverage/ directory collision)`).toBe(1)
     }
   })
@@ -226,7 +207,6 @@ describe('POST /admin/reconciliation/github/coverage-recheck', () => {
     expect(res.result.summary.denominator).toBe(1)
     expect(res.result.summary.states['not-installed']).toBe(1)
 
-    // Persisted — a subsequent GET sees it without re-probing.
     const getRes = (await coverageGet(ev({ session: admin(), method: 'GET', query: { enterpriseId: entId } }))) as {
       coverage: { census: { available: boolean }; orgs: Array<{ org: string; state: string }> }
     }
@@ -266,10 +246,10 @@ describe('POST /admin/reconciliation/github/coverage-recheck', () => {
 
     const [{ openBefore }] = await t.client<{ openBefore: string }[]>`
       SELECT count(*)::text AS "openBefore"
-      FROM inbox_item
-      WHERE category = 'github-coverage-gap'
-        AND related_entity_id = ${entId}::uuid
-        AND ack_state = 'unread'
+      FROM alert_condition
+      WHERE kind = 'github-coverage-gap'
+        AND subject_key = ${`github-coverage:${entId}:org:recover-org`}
+        AND cleared_at IS NULL
     `
     expect(Number(openBefore)).toBe(1)
 
@@ -280,11 +260,15 @@ describe('POST /admin/reconciliation/github/coverage-recheck', () => {
 
     const [{ resolvedAfter }] = await t.client<{ resolvedAfter: string }[]>`
       SELECT count(*)::text AS "resolvedAfter"
-      FROM inbox_item
-      WHERE category = 'github-coverage-gap'
-        AND related_entity_id = ${entId}::uuid
-        AND ack_state = 'resolved'
+      FROM alert_condition
+      WHERE kind = 'github-coverage-gap'
+        AND subject_key = ${`github-coverage:${entId}:org:recover-org`}
+        AND cleared_at IS NOT NULL
     `
     expect(Number(resolvedAfter)).toBe(1)
+    const [{ stillOpen }] = await t.client<{ stillOpen: string }[]>`
+      SELECT count(*)::text AS "stillOpen" FROM alert_condition
+       WHERE kind = 'github-coverage-gap' AND subject_key LIKE ${`github-coverage:${entId}:%`} AND cleared_at IS NULL`
+    expect(Number(stillOpen)).toBe(0)
   })
 })

@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * Copilot §B chargeback LANE SPLIT (copilot-surface-lanes design D2/D5, mig 0085) —
- * real-Postgres invariants over the deployed views + the real reporting functions:
- *
- *   (1) C2 lanes-vs-columns identity: v_finance_copilot_pool_chargeback emits one row
- *       per lane per (cou, month) — copilot-license ← license_net, copilot-usage ←
- *       overage_net, copilot-unclassified ← unclassified_net — and Σ(license+usage
- *       lanes) == the pre-split single-lane total (the old view formula).
- *   (2) pg_get_viewdef SHAPE (r1-F7, mechanical §A/§B enforcement): no user/teammate
- *       column anywhere in v_finance_copilot_pool_chargeback, and 'copilot-cli'
- *       appears in the chargeback views ONLY inside §A-exclusion predicates.
- *   (3) Per-§B-site NON-ZERO-charge regression (r1-F4 — the empty-aggregate failure
- *       mode is silent): a fixture CoU with license 200 + usage 100 (+ unclassified
- *       55) shows a NON-ZERO Copilot charge post-split in the finance, across-regions,
- *       regional and cost-centres outputs.
- *   (4) copilot-unclassified is VISIBLE everywhere but NEVER in a chargeableUsd —
- *       even in chargeback mode (design D2, r1-F10).
- *   (5) Workstream C (ADR-0011 D10, migration 0107): the persisted overage allocation
- *       REPLACES the org-homed copilot-usage figure for an (enterprise, month) once
- *       computed — never both (no double charge), same total either way; license and
- *       unclassified are untouched.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { sql, type SQL } from 'drizzle-orm'
@@ -58,9 +36,6 @@ const NOW = new Date('2026-06-10T12:00:00.000Z')
 const WIN = { startIso: '2026-05-01T00:00:00.000Z', endIso: '2026-06-01T00:00:00.000Z' }
 const MONTH = '2026-05-01'
 
-/* Fixture: anthropic 50 (claude-code actual_spend) + a pooled Copilot bill with
- * license 200, overage 100, unclassified 55 — all homed to ccA. Expected:
- * copilot display 355, copilot CHARGEABLE 300, chargeable-with-anthropic 350. */
 beforeAll(async () => {
   t = await startTestDb()
   tx = t.db as unknown as Tx
@@ -79,8 +54,6 @@ beforeAll(async () => {
   await t.client`
     INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source)
     VALUES (${tm!.id}::uuid, '2026-05-10'::date, 'claude-code', 100, 100, 50, 'anthropic-analytics-api')`
-  // A dab of §A usage so the region has an Across region CARD (cards drive off
-  // v_complete_usage; the charge columns join onto them).
   await t.client`
     INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
     VALUES (gen_random_uuid(), 'p', ${tm!.id}::uuid, 'claude-code', ${regionId}::uuid, ${ccA}::uuid, 'h', 'P')`
@@ -104,9 +77,6 @@ beforeAll(async () => {
       (month, provider_enterprise_id, provider_org_id, cost_owning_unit_id, seats,
        license_net_usd, overage_net_usd, unclassified_net_usd, included_allowance_usd, usage_gross_usd)
     VALUES (${MONTH}::date, ${ent!.id}::uuid, ${po!.id}::uuid, ${ccA}::uuid, 5, 200, 100, 55, 400, 350)`
-  // The §A side of the region-card fetchers reads usage_rollup_daily (design
-  // R5) — materialise the seeded lane before any fetcher runs. Group (3)'s
-  // nested seeds are §B-only, so one build here covers the file.
   await buildUsageRollup(t.db)
 }, 180_000)
 
@@ -114,8 +84,6 @@ afterAll(async () => {
   await stopTestDb(t)
 })
 
-/** Whole-scope RegionalScope stub — we assert the query math, not the RBAC clamp
- * (which resolveRegionalScope's own suite covers). */
 function wholeScope(): RegionalScope {
   const truthy = (): SQL => sql`TRUE`
   return {
@@ -129,7 +97,6 @@ function wholeScope(): RegionalScope {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 describe('(1) C2 — lanes vs columns identity on the deployed view', () => {
   it('one row per §B lane per (cou, month), each equal to its column', async () => {
     const rows = await t.client<{ tool: string; charge: string; cou: string | null }[]>`
@@ -144,7 +111,6 @@ describe('(1) C2 — lanes vs columns identity on the deployed view', () => {
   })
 
   it('Σ(license + usage lanes) == the pre-split single-lane total (old view formula)', async () => {
-    // The 0081 view emitted COALESCE(license,0) + COALESCE(overage,0) as ONE row.
     const [{ old_total }] = await t.client<{ old_total: string }[]>`
       SELECT SUM(COALESCE(license_net_usd, 0) + COALESCE(overage_net_usd, 0))::text AS old_total
       FROM copilot_pool_bill WHERE month = ${MONTH}::date`
@@ -152,7 +118,6 @@ describe('(1) C2 — lanes vs columns identity on the deployed view', () => {
       SELECT COALESCE(SUM(charge_usd), 0)::text AS lanes FROM v_finance_copilot_pool_chargeback
       WHERE period_month = ${MONTH}::date AND tool IN ('copilot-license', 'copilot-usage')`
     expect(Number(lanes)).toBeCloseTo(Number(old_total), 6)
-    // …and Σ all three == columns incl. unclassified (whole-truth footing).
     const [{ all3 }] = await t.client<{ all3: string }[]>`
       SELECT COALESCE(SUM(charge_usd), 0)::text AS all3 FROM v_finance_copilot_pool_chargeback
       WHERE period_month = ${MONTH}::date`
@@ -161,13 +126,12 @@ describe('(1) C2 — lanes vs columns identity on the deployed view', () => {
 
   it('Σ=bill still reconciles with unclassified in BOTH operands', async () => {
     const check = await fetchFinanceBillCheck(tx, WIN)
-    expect(check.billUsd).toBeCloseTo(405, 6) // 50 anthropic + 355 github (incl. 55 unclassified)
+    expect(check.billUsd).toBeCloseTo(405, 6)
     expect(check.chargebackUsd).toBeCloseTo(405, 6)
     expect(check.matched).toBe(true)
   })
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
 describe("(2) pg_get_viewdef shape — §A/§B mechanically enforced (r1-F7)", () => {
   const viewdef = async (view: string): Promise<string> => {
     const [row] = await t.client<{ def: string }[]>`
@@ -179,7 +143,7 @@ describe("(2) pg_get_viewdef shape — §A/§B mechanically enforced (r1-F7)", (
     const def = await viewdef('v_finance_copilot_pool_chargeback')
     expect(def).not.toMatch(/teammate/i)
     expect(def).not.toMatch(/\buser_/i)
-    expect(def).not.toMatch(/actual_spend|attribution_record/i) // pooled bill table only
+    expect(def).not.toMatch(/actual_spend|attribution_record/i)
   })
 
   const CHARGEBACK_VIEWS = [
@@ -200,10 +164,6 @@ describe("(2) pg_get_viewdef shape — §A/§B mechanically enforced (r1-F7)", (
         while (idx !== -1) {
           occurrences += 1
           const before = def.slice(0, idx)
-          // Every occurrence must be an EXCLUSION: either the right-hand side of a
-          // `<>`, or a member of a `NOT IN (...)` list (which pg_get_viewdef renders
-          // as `<> ALL (ARRAY[...])`) — never an emission (`AS tool`) or an
-          // inclusion filter.
           const isExclusion = /<>\s*$/.test(before) || /<>\s*ALL\s*\(\s*ARRAY\s*\[[^\]]*$/.test(before)
           expect(
             isExclusion,
@@ -212,8 +172,6 @@ describe("(2) pg_get_viewdef shape — §A/§B mechanically enforced (r1-F7)", (
           idx = def.indexOf(token, idx + token.length)
         }
       }
-      // Non-vacuous: the unified firewall (mig 0085) puts BOTH §A tool literals in the
-      // exclusion lists, so each must actually appear somewhere across the views.
       expect(occurrences, `'${literal}' must appear in at least one firewall predicate`).toBeGreaterThan(0)
     },
   )
@@ -224,7 +182,6 @@ describe("(2) pg_get_viewdef shape — §A/§B mechanically enforced (r1-F7)", (
   })
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
 describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
   it('finance: fetchFinanceCous shows the three lanes; chargeable NEVER includes unclassified', async () => {
     const off = await fetchFinanceCous(tx, WIN, { copilotChargeback: false })
@@ -232,16 +189,13 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
     const rowOff = off.find((c) => c.couId === ccA)!
     const rowOn = on.find((c) => c.couId === ccA)!
 
-    // Display figure = Σ all three lanes (whole-truth), NON-ZERO post-split.
     expect(rowOff.copilotUsd).toBeCloseTo(355, 6)
     expect(rowOff.copilotPending).toBe(true)
-    expect(rowOff.chargeableUsd).toBeCloseTo(50, 6) // anthropic only while pending
+    expect(rowOff.chargeableUsd).toBeCloseTo(50, 6)
 
-    // Chargeback mode folds license+usage ONLY — 55 unclassified never charges (D2).
     expect(rowOn.copilotPending).toBe(false)
-    expect(rowOn.chargeableUsd).toBeCloseTo(350, 6) // 50 + 200 + 100, NOT 405
+    expect(rowOn.chargeableUsd).toBeCloseTo(350, 6)
 
-    // The per-surface lanes carry all three, labelled, in registry order.
     const laneIds = rowOn.lanes.map((l) => l.lane)
     expect(laneIds).toContain('copilot-license')
     expect(laneIds).toContain('copilot-usage')
@@ -272,7 +226,7 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
     expect(pool.utilisation.unclassifiedNetUsd).toBeCloseTo(55, 6)
     const [line] = pool.lines
     expect(line!.unclassifiedUsd).toBeCloseTo(55, 6)
-    expect(line!.netUsd).toBeCloseTo(300, 6) // chargeable net EXCLUDES unclassified
+    expect(line!.netUsd).toBeCloseTo(300, 6)
   })
 
   it('finance: the ledger CSV emits one github row per lane, `lane` APPENDED as the LAST column; unclassified is ALWAYS pending', async () => {
@@ -285,21 +239,18 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
       githubState: 'settling',
       check,
     })
-    // Additive-only column convention (r1 finding 4): the pre-split columns keep their
-    // positions for index-based consumers; the new `lane` column sits at the END.
     expect(csv.split('\n')[1]).toBe(
-      'cost_centre,region,provider,month,charge_usd,chargeback_pending,settling_state,lane',
+      'cost_centre,region,provider,month,charge_usd,chargeback_pending,settling_state,lane,finance_code',
     )
-    expect(csv).toContain('Lane BU,cl,anthropic,2026-05,50.00,false,settling,')
-    expect(csv).toContain('Lane BU,cl,github,2026-05,200.00,false,settling,copilot-license')
-    expect(csv).toContain('Lane BU,cl,github,2026-05,100.00,false,settling,copilot-usage')
-    // Even in chargeback mode the unclassified lane row is pending=true (never x-charge).
-    expect(csv).toContain('Lane BU,cl,github,2026-05,55.00,true,settling,copilot-unclassified')
+    expect(csv).toContain('Lane BU,cl,anthropic,2026-05,50.00,false,settling,,')
+    expect(csv).toContain('Lane BU,cl,github,2026-05,200.00,false,settling,copilot-license,')
+    expect(csv).toContain('Lane BU,cl,github,2026-05,100.00,false,settling,copilot-usage,')
+    expect(csv).toContain('Lane BU,cl,github,2026-05,55.00,true,settling,copilot-unclassified,')
   })
 
   it('across-regions: KPIs + region cards + chargeback-by-region fold license+usage, never unclassified', async () => {
     const kpis = await fetchAcrossKpis(tx, WIN, { copilotChargeback: true, momMonthRange: null, now: NOW })
-    expect(kpis.copilotChargeableUsd).toBeCloseTo(300, 6) // NON-ZERO post-split; no 55
+    expect(kpis.copilotChargeableUsd).toBeCloseTo(300, 6)
     expect(kpis.chargeableUsd).toBeCloseTo(350, 6)
 
     const cards = await fetchAcrossRegionCards(tx, WIN, { copilotChargeback: true })
@@ -333,11 +284,10 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
       { copilotChargeback: true },
     )
     expect(copilotChargebackPartialMonth).toBe(false)
-    expect(cards[0]!.chargeUsd).toBeCloseTo(350, 6) // 50 anthropic + 300 chargeable copilot
+    expect(cards[0]!.chargeUsd).toBeCloseTo(350, 6)
   })
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
 describe('(5) Workstream C — persisted allocation replaces the org-homed copilot-usage lane, never both (no double charge)', () => {
   const ENT2 = 'lane-ent-alloc'
   const MONTH2 = '2026-07-01'
@@ -356,8 +306,6 @@ describe('(5) Workstream C — persisted allocation replaces the org-homed copil
     const [po] = await t.client<{ id: string }[]>`
       INSERT INTO provider_org (provider, external_org_id, display_name, provider_enterprise_id, cost_owning_unit_id)
       VALUES ('github', 'lane-org-alloc', 'Lane Org Alloc', ${ent2Id}::uuid, ${ccA}::uuid) RETURNING id::text AS id`
-    // The bill homes this org's overage to ccA — the org-homed baseline every OTHER
-    // test in this file exercises.
     await t.client`
       INSERT INTO copilot_pool_bill
         (month, provider_enterprise_id, provider_org_id, cost_owning_unit_id, seats,
@@ -387,10 +335,8 @@ describe('(5) Workstream C — persisted allocation replaces the org-homed copil
       VALUES (${ent2Id}::uuid, ${MONTH2}::date, ${ccB}::uuid, 'consumption-share', 1, 100, 100)`
 
     const byCou = await copilotUsageByCou()
-    // The org-homed ccA figure is GONE (superseded), not summed alongside the allocation.
     expect(byCou[ccA] ?? 0).toBe(0)
     expect(byCou[ccB]).toBe(100)
-    // SAME TOTAL either way — allocation redistributes, never creates or drops money.
     expect(Object.values(byCou).reduce((a, b) => a + b, 0)).toBe(100)
   })
 

@@ -1,12 +1,9 @@
 // @vitest-environment node
-/*
- * #592: the five device states, decided in one place. The rows here cover the
- * edges a person would notice: a device connected a minute ago is not "not in
- * use", and a fault outranks everything but revocation.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import {
+  instanceMetricColumns,
   instanceProjectionWindow,
   projectInstanceRow,
   type InstanceMetricRow,
@@ -31,6 +28,19 @@ function row(over: Partial<InstanceMetricRow>): InstanceMetricRow {
   }
 }
 const stateOf = (over: Partial<InstanceMetricRow>) => projectInstanceRow(row(over), window).state
+
+describe('spend formatting', () => {
+  it('formats a month\'s spend to the cent, and keeps "no spend asked" as null', () => {
+    expect(projectInstanceRow(row({ spend_usd_mtd: '12.345' }), window).spend_usd_mtd).toBe('12.35')
+    expect(projectInstanceRow(row({ spend_usd_mtd: null }), window).spend_usd_mtd).toBeNull()
+  })
+
+  it('a caller that shows no spend gets no month sum in its SQL', () => {
+    const text = (frag: ReturnType<typeof instanceMetricColumns>) => new PgDialect().sqlToQuery(frag).sql
+    expect(text(instanceMetricColumns(window))).toContain('SUM(ar.cost_usd)')
+    expect(text(instanceMetricColumns(window, { spend: false }))).not.toContain('SUM(ar.cost_usd)')
+  })
+})
 
 describe('device state (#592)', () => {
   it('usage in the last 24 hours is sending', () => {

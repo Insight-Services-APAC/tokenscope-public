@@ -1,8 +1,3 @@
-/*
- * The unmatched-spend list names each source in words (#545), keeping the
- * account id an admin needs to register or link, and agrees with the server's
- * own reading of the same key (server/reconciliation/source-org-ref.ts).
- */
 import { describe, it, expect } from 'vitest'
 import { unmatchedSourceLabel } from '../../../shared/governance/unmatched-source'
 import { parseActualSpendSourceOrgRef } from '../../../server/reconciliation/source-org-ref'

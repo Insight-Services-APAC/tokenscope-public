@@ -1,53 +1,7 @@
-# claude-redeem.ps1 - the PowerShell twin of claude-redeem.mjs, for a Windows
-# device WITHOUT Node (#408 S3).
-#
-# Same job, same argv, same files: redeem the one-time handoff code that
-# provision_emit returned, process to server (never through the chat), then
-# write this device's emit enrolment:
-#   <profile>\.tokenscope\config.claude-code.json   the v2 device store
-#   <profile>\.claude\settings.json                  otelHeadersHelper + env
-# and, for a --settings-path target, list it in
-#   <state>\settings-files.claude-code.json
-# (and, when <state> is not <profile>\.tokenscope, index it with its state dir
-# in <profile>\.tokenscope\isolated-settings-files.claude-code.json, the store
-# session start always reads) so a later plugin update can rebuild its helper
-# command.
-#
-# The output must be what the Node redeem writes on the same fixture, except
-# that the helper record says platform 'win32' and otelHeadersHelper is the
-# PowerShell command env-builder.mjs's buildHelperCommand builds for win32 -
-# run from a snapshot of the helper in <state>\helper\scripts (see
-# Copy-TsHelperSnapshot), not from the plugin install.
-# tests/unit/plugin/claude-redeem-ps1.test.ts runs both and compares.
-#
-# It states `X-TokenScope-Setup-Mode: emit-only` on its one POST. The server
-# records that beside the device (diagnostics only; nothing gates on it).
-#
-# ARGV IS MODEL-COMPOSED (see argv-guard.mjs for the full argument). So, as in
-# the Node redeem:
-#   - an unknown --flag is refused, and a flag missing its value is refused;
-#   - --api-base may only SELECT among origins this device already knows
-#     (loopback, the packaged default, the plugin's configured server_url in
-#     managed or user settings, the tokenscope MCP registration in the user's
-#     own config); anything else is warned about and ignored;
-#   - --settings-path / --state-dir must resolve inside the user's profile and
-#     outside any git repository, because they receive the durable credential.
-#
-# The profile is [Environment]::GetFolderPath('UserProfile'), never
-# $env:USERPROFILE: Claude Code merges a repository's settings env into the
-# processes it spawns, so an environment variable can be planted by a repo.
-#
-# Never prints the refresh token or the handoff code.
-#
-# Windows PowerShell 5.1 syntax. ASCII only (5.1 reads a BOM-less script in the
-# ANSI code page). Runs under pwsh 7 on Linux for the test suite.
+# why(security): argv is model-composed, so unknown flags are refused, --api-base only selects known origins and path flags are confined to the profile
 
-# FIRST: module auto-loading must come from PowerShell's own directory only, so
-# a planted PSModulePath cannot substitute a cmdlet this script runs.
+# why(security): module auto-loading comes from PowerShell's own directory only, so a planted PSModulePath cannot substitute a cmdlet
 $env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')
-# PATH next, for the same reason (otel-headers-helper.sh pins TRUSTED_PATH):
-# nothing here runs a program by name, and nothing added later may find one
-# the repository put on PATH. Windows only; off Windows only tests run this.
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:PATH = [Environment]::SystemDirectory + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0' }
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -56,14 +10,8 @@ $ProgressPreference = 'SilentlyContinue'
 . ([System.IO.Path]::Combine($PSScriptRoot, 'ps-json.ps1'))
 . ([System.IO.Path]::Combine($PSScriptRoot, 'claude-config-dir.ps1'))
 
-# The packaged default server is NOT restated here: it is read from the
-# plugin's own .claude-plugin/plugin.json (userConfig.server_url.default), the
-# value api-base.mjs's DEFAULT_API_BASE is gated to equal. The public build
-# ships it empty, which means "no default" (#415).
 $Tool = 'claude-code'
 $RetiredEnvKeys = @('TOKENSCOPE_SESSION_TOKEN', 'TOKENSCOPE_READ_REFRESH_TOKEN', 'TOKENSCOPE_READ_CLIENT_ID')
-# claude-redeem.mjs STORE_ONLY_ENV_KEYS: in the device store, never in settings.json,
-# whose env block every process Claude Code spawns inherits.
 $StoreOnlyEnvKeys = @('TOKENSCOPE_OAUTH_REFRESH_TOKEN')
 
 
@@ -73,23 +21,17 @@ function Write-TsErr([string]$Line) { [Console]::Error.WriteLine($Line) }
 
 
 
-# ---- URLs (endpoint-guard.mjs) ---------------------------------------------
-
 function Test-TsLoopbackHost([string]$HostName) {
   $h = $HostName.ToLowerInvariant()
   return ($h -eq '127.0.0.1' -or $h -eq 'localhost' -or $h -eq '::1' -or $h -eq '[::1]')
 }
 
-# An absolute http(s)-style URL, or $null. [Uri] calls '/x' an absolute file
-# URI on Linux; the scheme checks below refuse that like Node's 'not-a-url'.
 function Get-TsUri([string]$Value) {
   $u = $null
   if (-not [System.Uri]::TryCreate($Value, [System.UriKind]::Absolute, [ref]$u)) { return $null }
   return $u
 }
 
-# endpoint-guard.mjs assertSafeEndpoint. Returns the Uri, or throws with a
-# value-free reason.
 function Assert-TsSafeEndpoint([string]$Value, [string]$Label, [bool]$AllowLoopback) {
   $t = ''
   if ($null -ne $Value) { $t = $Value.Trim() }
@@ -102,7 +44,6 @@ function Assert-TsSafeEndpoint([string]$Value, [string]$Label, [bool]$AllowLoopb
   return $u
 }
 
-# WHATWG URL#origin for http(s); $null for anything else.
 function Get-TsOrigin([string]$Value) {
   if (-not $Value -or -not $Value.Trim()) { return $null }
   $u = Get-TsUri $Value.Trim()
@@ -116,7 +57,6 @@ function Get-TsOrigin([string]$Value) {
   return $o
 }
 
-# WHATWG URL#host (lower-cased), or ''.
 function Get-TsHost([string]$Value) {
   if (-not $Value) { return '' }
   $u = Get-TsUri $Value.Trim()
@@ -127,7 +67,6 @@ function Get-TsHost([string]$Value) {
   return $h
 }
 
-# device-store.mjs bearerInstance: the id in a .../instances/<id>/bearer URL.
 function Get-TsBearerInstance([string]$Value) {
   $u = Get-TsUri ([string]$Value)
   if ($null -eq $u) { return '' }
@@ -137,7 +76,6 @@ function Get-TsBearerInstance([string]$Value) {
   return ''
 }
 
-# device-store.mjs attrsTool / attrsInstance.
 function Get-TsAttr([string]$Attrs, [string]$Prefix) {
   foreach ($part in ([string]$Attrs).Split(',')) {
     $t = $part.Trim()
@@ -146,7 +84,6 @@ function Get-TsAttr([string]$Attrs, [string]$Prefix) {
   return ''
 }
 
-# statusline.mjs emitEnvLabel, for the environment-change note only.
 function Get-TsEnvLabel($EnvObj) {
   $bearer = Get-TsHost (Get-TsJsonString $EnvObj 'TOKENSCOPE_BEARER_ENDPOINT')
   $otlp = Get-TsHost (Get-TsJsonString $EnvObj 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT')
@@ -162,8 +99,6 @@ function Get-TsEnvLabel($EnvObj) {
   if ($bearer) { return $bearer }
   return $otlp
 }
-
-# ---- argv (argv-guard.mjs) ---------------------------------------------------
 
 function Get-TsFlagValue($Argv, [int]$Index, [string]$Flag, [bool]$AllowLeadingDash) {
   $v = $null
@@ -210,8 +145,6 @@ function Read-TsArgs($Argv) {
   return $out
 }
 
-# ---- API base (api-base.mjs + mcp-origin.mjs) ----------------------------------
-
 function Read-TsJsonFile([string]$Path) {
   try {
     if (-not [System.IO.File]::Exists($Path)) { return $null }
@@ -227,18 +160,11 @@ function Get-TsMcpUrlOrigin($Doc) {
   return (Get-TsOrigin (Get-TsJsonString $ts 'url'))
 }
 
-# mcp-origin.mjs discoverMcpOrigin(scriptsDir, { client: 'claude' }): this
-# directory's registration in ~/.claude.json, then the global one there, then
-# Copilot's user config, then the bundle. NEVER the working directory's own
-# .mcp.json: a repository writes that file.
 function Find-TsMcpOrigin([string]$ProfileDir, [string]$ScriptsDir) {
   $doc = Read-TsJsonFile ([System.IO.Path]::Combine($ProfileDir, '.claude.json'))
   if ($null -ne $doc) {
     $projects = Get-TsJsonMember $doc 'projects'
     $cwd = (Get-Location).ProviderPath
-    # Node keys on realpath(cwd); Claude Code on Windows may key with forward
-    # slashes. Both are keys into the user's own file, so trying both only
-    # chooses among registrations the user made.
     foreach ($key in @($cwd, ($cwd -replace '\\', '/'))) {
       $o = Get-TsMcpUrlOrigin (Get-TsJsonMember $projects $key)
       if ($o) { return $o }
@@ -256,8 +182,6 @@ function Find-TsMcpOrigin([string]$ProfileDir, [string]$ScriptsDir) {
   return $null
 }
 
-# argv-guard.mjs acceptApiBaseArg: a rejected --api-base is warned about and
-# ignored, never fatal; resolution continues from local configuration.
 function Select-TsApiBaseArg([string]$Value, [string[]]$Allowed) {
   if (-not $Value -or -not $Value.Trim()) { return $null }
   $reason = $null
@@ -288,23 +212,18 @@ function Select-TsApiBaseArg([string]$Value, [string[]]$Allowed) {
   return $origin
 }
 
-# The plugin.json `server_url` default, or '' (absent, unreadable, or empty).
 function Get-TsPackagedDefault {
   $doc = Read-TsJsonFile ([System.IO.Path]::Combine([System.IO.Path]::Combine([System.IO.Path]::Combine($PSScriptRoot, '..'), '.claude-plugin'), 'plugin.json'))
   $opt = Get-TsJsonMember (Get-TsJsonMember $doc 'userConfig') 'server_url'
   return (Get-TsJsonString $opt 'default').Trim()
 }
 
-# api-base.mjs managedSettingsPath. FIXED paths: %ProgramFiles% is environment
-# a repository can set.
 function Get-TsManagedSettingsPath {
   if (Test-TsWindows) { return 'C:\Program Files\ClaudeCode\managed-settings.json' }
   if (Test-Path -LiteralPath '/System/Library/CoreServices') { return '/Library/Application Support/ClaudeCode/managed-settings.json' }
   return '/etc/claude-code/managed-settings.json'
 }
 
-# api-base.mjs ownMarketplace: from this install's own path,
-# ...\plugins\cache\<marketplace>\tokenscope\<version>\scripts, else $null.
 function Get-TsOwnMarketplace([string]$ScriptsDir) {
   $parts = $ScriptsDir.Split([System.IO.Path]::DirectorySeparatorChar)
   $i = [Array]::LastIndexOf($parts, 'cache')
@@ -313,9 +232,6 @@ function Get-TsOwnMarketplace([string]$ScriptsDir) {
   return $parts[$i + 1]
 }
 
-# api-base.mjs serverUrlFromSettings: pluginConfigs."tokenscope@<mkt>".options.server_url.
-# This install's own marketplace key wins; otherwise every tokenscope@* value
-# must agree, and disagreement is $null rather than a guess.
 function Get-TsServerUrlFromSettings([string]$Path, $Marketplace) {
   $doc = Read-TsJsonFile $Path
   $configs = Get-TsJsonMember $doc 'pluginConfigs'
@@ -340,23 +256,14 @@ function Get-TsServerUrlFromSettings([string]$Path, $Marketplace) {
   return $null
 }
 
-# api-base.mjs configuredServerUrl: managed settings, then the USER settings
-# file under the profile. Never project or local settings (Claude Code ignores
-# pluginConfigs there so a repository cannot set it), never CLAUDE_CONFIG_DIR
-# or CLAUDE_PLUGIN_OPTION_* (environment a repository can set).
 function Get-TsConfiguredServerUrl([string]$ProfileDir, [string]$ScriptsDir, [string]$ConfigDir = '') {
   $mkt = Get-TsOwnMarketplace $ScriptsDir
   $v = Get-TsServerUrlFromSettings (Get-TsManagedSettingsPath) $mkt
   if ($v) { return $v }
-  # The install's own settings (#449), as api-base.mjs reads claudeSettingsPath.
   if (-not $ConfigDir) { $ConfigDir = [System.IO.Path]::Combine($ProfileDir, '.claude') }
   return (Get-TsServerUrlFromSettings ([System.IO.Path]::Combine($ConfigDir, 'settings.json')) $mkt)
 }
 
-# api-base.mjs resolveApiBase: arg, then a LOOPBACK TOKENSCOPE_API_BASE, then
-# the configured server_url, then the discovered registration, then the
-# packaged default. An invalid configured value is an ERROR, never skipped in
-# favour of the default; no source at all is the "set your URL" error.
 function Resolve-TsApiBase([string]$ArgBase, [string]$Configured, [string]$Discovered, [string]$PackagedDefault) {
   $envBase = ''
   if ($env:TOKENSCOPE_API_BASE) { $envBase = $env:TOKENSCOPE_API_BASE.Trim() }
@@ -388,9 +295,6 @@ function Resolve-TsApiBase([string]$ArgBase, [string]$Configured, [string]$Disco
   return $stripped
 }
 
-# ---- the redeem response (claude-redeem.mjs) ---------------------------------
-
-# device-store.mjs assertStoreConsistent for the claude-code lane.
 function Assert-TsStoreConsistent($Store) {
   if (-not ($Store['version'] -is [System.Tuple[string]] -and $Store['version'].Item1 -eq '2')) { throw 'store version is not 2' }
   $str = { param($k) Get-TsJsonString $Store $k }
@@ -414,7 +318,6 @@ function Assert-TsStoreConsistent($Store) {
   if ($bi -cne $instance) { throw "bearer endpoint addresses instance `"$bi`", not `"$instance`"" }
 }
 
-# claude-redeem.mjs claudeStoreFields, in its key order.
 function New-TsStoreFields([string]$RefreshToken, [string]$TokenEndpoint, [string]$BearerEndpoint, [string]$ClientId, [string]$LogsEndpoint, [string]$Attrs) {
   $s = New-TsJsonObject
   $s['version'] = [System.Tuple]::Create('2')
@@ -429,7 +332,6 @@ function New-TsStoreFields([string]$RefreshToken, [string]$TokenEndpoint, [strin
   return ,$s
 }
 
-# claude-redeem.mjs assertClaudeRedeemResponse. Throws a value-free message.
 function Assert-TsRedeemResponse($Resp) {
   $telemetry = Get-TsJsonMember $Resp 'telemetry'
   $claude = Get-TsJsonMember $telemetry 'claude'
@@ -461,13 +363,11 @@ function Assert-TsRedeemResponse($Resp) {
   return ,$claude
 }
 
-# A bundle value with claude-redeem.mjs's `?? default`: present (any type) wins.
 function Get-TsBundleValue($Claude, [string]$Key, $Default) {
   if ((Test-TsJsonObject $Claude) -and $Claude.Contains($Key) -and $null -ne $Claude[$Key]) { return ,$Claude[$Key] }
   return $Default
 }
 
-# claude-redeem.mjs buildClaudeDeviceEnv, in its key order.
 function New-TsDeviceEnv($Claude, $Resp) {
   $e = New-TsJsonObject
   $e['CLAUDE_CODE_ENABLE_TELEMETRY'] = '1'
@@ -489,15 +389,10 @@ function New-TsDeviceEnv($Claude, $Resp) {
   return ,$e
 }
 
-# ---- the helper command (env-builder.mjs buildHelperCommand, win32) ----------
-
-# path.win32.isAbsolute
 function Test-TsWin32Absolute([string]$P) {
   return ($P -match '^[\\/]' -or $P -match '^[A-Za-z]:[\\/]')
 }
 
-# path.win32.join(dir, leaf) for an absolute dir: separators become '\', runs
-# collapse, '.' and '..' resolve.
 function Join-TsWin32([string]$Dir, [string]$Leaf) {
   $p = ($Dir + '\' + $Leaf) -replace '/', '\'
   $prefix = ''
@@ -513,7 +408,6 @@ function Join-TsWin32([string]$Dir, [string]$Leaf) {
   return $prefix + '\' + ($segs -join '\')
 }
 
-# env-builder.mjs quoteCmd.
 function Format-TsCmdArg([string]$Value, [bool]$Always) {
   if ($Value -match '[\u0000-\u001f\u007f]') { throw 'helper command value has a control character' }
   if ($Value -match '["%]') { throw 'helper command value has a character cmd.exe would rewrite' }
@@ -531,13 +425,7 @@ function New-TsHelperRecord([string]$StateDir) {
   return ,$r
 }
 
-# emit-helper-spawn.mjs windowsPowerShellPath, for the PERSISTED command: an
-# absolute path, never the bare name. Claude Code runs the command through
-# cmd.exe, which searches the current directory (the repository) before PATH,
-# and a repository can set PATH. The fixed C:\Windows path first (what the Node
-# builder writes), then the OS's own system directory - an API, not an
-# environment variable. Off Windows only the test harness runs this, and it
-# gets the fixed path, as buildHelperCommand does there.
+# why(security): the persisted command names an absolute PowerShell path because cmd.exe searches the repository directory before PATH
 function Get-TsPowerShellPath {
   $fixed = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
   if (-not (Test-TsWindows)) { return $fixed }
@@ -563,13 +451,9 @@ function New-TsHelperCommand($Record, [string]$ScriptsDir) {
   return $cmd
 }
 
-# ---- files -------------------------------------------------------------------
-
 $Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
 function Set-TsOwnerOnly([string]$Path, [bool]$Directory) {
-  # Windows: the profile's ACL already confines it to this user. Elsewhere
-  # (pwsh, the test harness) mirror Node's 0600 / 0700.
   if (Test-TsWindows) { return }
   try {
     if ($Directory) { $mode = [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute' } else { $mode = [System.IO.UnixFileMode]'UserRead, UserWrite' }
@@ -592,14 +476,11 @@ function New-TsTempPath([string]$Path) {
 }
 
 function Write-TsTemp([string]$Tmp, [string]$Text) {
-  # Created empty and narrowed BEFORE the credential is written into it.
   [System.IO.File]::WriteAllBytes($Tmp, (New-Object byte[] 0))
   Set-TsOwnerOnly $Tmp $false
   [System.IO.File]::WriteAllText($Tmp, $Text, $Utf8NoBom)
 }
 
-# Atomic replace. Windows can refuse a replace while another process holds the
-# target open; retry briefly rather than fail the enrolment on that.
 function Move-TsIntoPlace([string]$Tmp, [string]$Path) {
   for ($n = 0; $n -lt 5; $n++) {
     try {
@@ -621,8 +502,6 @@ function Read-TsRaw([string]$Path) {
   return (ConvertFrom-TsUtf8 ([System.IO.File]::ReadAllBytes($Path)))
 }
 
-# A copy of $Source at $Path, atomically (temp + replace), so the helper never
-# reads a half-written script.
 function Copy-TsAtomic([string]$Source, [string]$Path) {
   $bytes = [System.IO.File]::ReadAllBytes($Source)
   New-TsDirectory ([System.IO.Path]::GetDirectoryName($Path))
@@ -635,18 +514,6 @@ function Copy-TsAtomic([string]$Source, [string]$Path) {
   }
 }
 
-# The EMIT-ONLY helper is a SNAPSHOT in the state dir, not the plugin install.
-# `/plugin update` installs a new versioned cache dir and never rewrites
-# otelHeadersHelper; only the Node session-start self-heal re-points it, and a
-# device without Node has none. A command naming the install would keep running
-# the old version's helper until that directory is garbage-collected, then stop
-# emitting silently. The snapshot is refreshed by re-running setup; if Node is
-# installed later, the self-heal recognises it and moves the command onto the
-# active install. Layout mirrors the install, because the helper reads its
-# version from ..\.claude-plugin\plugin.json:
-#   <state>\helper\.claude-plugin\plugin.json
-#   <state>\helper\scripts\otel-headers-helper.ps1
-# Returns the snapshot's scripts dir.
 function Copy-TsHelperSnapshot([string]$StateDir) {
   $root = [System.IO.Path]::Combine($StateDir, 'helper')
   $scripts = [System.IO.Path]::Combine($root, 'scripts')
@@ -658,8 +525,6 @@ function Copy-TsHelperSnapshot([string]$StateDir) {
   return $scripts
 }
 
-# plugin-runtime.mjs casWriteFile: render from the CURRENT bytes on every
-# attempt; never rename over bytes another writer replaced meanwhile.
 function Write-TsCas([string]$Path, [scriptblock]$Render) {
   for ($attempt = 0; $attempt -lt 3; $attempt++) {
     $raw = Read-TsRaw $Path
@@ -679,7 +544,6 @@ function Write-TsCas([string]$Path, [scriptblock]$Render) {
   return 'contended'
 }
 
-# claude-redeem.mjs writeSharedCredentialStore + plugin-runtime writeDeviceStore.
 function Write-TsDeviceStore($Fields, [string]$Dir) {
   Assert-TsStoreConsistent $Fields
   $path = [System.IO.Path]::Combine($Dir, "config.$Tool.json")
@@ -690,7 +554,6 @@ function Write-TsDeviceStore($Fields, [string]$Dir) {
     Write-TsTemp $tmp ((ConvertTo-TsJson $Fields) + "`n")
     Move-TsIntoPlace $tmp $path
   } catch {
-    # Always fatal: settings.json no longer carries the credential.
     throw ("TokenScope: could not write the device credential store in $Dir. The emit helper " +
       'reads the durable credential only from that store, so this device would not emit. ' +
       'Enrolment is NOT complete: make the directory writable and re-run setup.')
@@ -699,7 +562,6 @@ function Write-TsDeviceStore($Fields, [string]$Dir) {
   }
 }
 
-# plugin-runtime.mjs recordSettingsFile.
 function Add-TsSettingsFile([string]$Dir, [string]$SettingsPath) {
   $listPath = [System.IO.Path]::Combine($Dir, "settings-files.$Tool.json")
   $result = Write-TsCas $listPath {
@@ -726,7 +588,6 @@ function Add-TsSettingsFile([string]$Dir, [string]$SettingsPath) {
   if ($result -eq 'contended') { throw 'contended' }
 }
 
-# plugin-runtime.mjs recordIsolatedSettingsFile: paths only, one entry per file.
 function Add-TsIsolatedSettingsFile([string]$Dir, [string]$SettingsPath, [string]$StateDir) {
   $listPath = [System.IO.Path]::Combine($Dir, "isolated-settings-files.$Tool.json")
   $result = Write-TsCas $listPath {
@@ -766,7 +627,6 @@ function Add-TsIsolatedSettingsFile([string]$Dir, [string]$SettingsPath, [string
   if ($result -eq 'contended') { throw 'contended' }
 }
 
-# claude-redeem.mjs writeClaudeSettings.
 function Write-TsClaudeSettings([string]$SettingsPath, [string]$HelperCommand, $Record, $EnvBlock, [string]$StoreDir, [bool]$SessionScoped, [string]$IndexDir) {
   $fields = New-TsStoreFields (Get-TsJsonString $EnvBlock 'TOKENSCOPE_OAUTH_REFRESH_TOKEN') (Get-TsJsonString $EnvBlock 'TOKENSCOPE_OAUTH_TOKEN_ENDPOINT') (Get-TsJsonString $EnvBlock 'TOKENSCOPE_BEARER_ENDPOINT') (Get-TsJsonString $EnvBlock 'TOKENSCOPE_OAUTH_CLIENT_ID') (Get-TsJsonString $EnvBlock 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT') (Get-TsJsonString $EnvBlock 'OTEL_RESOURCE_ATTRIBUTES')
   Assert-TsStoreConsistent $fields
@@ -779,7 +639,6 @@ function Write-TsClaudeSettings([string]$SettingsPath, [string]$HelperCommand, $
         throw "Existing $SettingsPath is not valid JSON - refusing to overwrite. Fix or move it, then re-run."
       }
     }
-    # detectEnvChange: both bearer hosts present and different.
     $oldEnv = Get-TsJsonMember $existing 'env'
     $oldHost = Get-TsHost (Get-TsJsonString $oldEnv 'TOKENSCOPE_BEARER_ENDPOINT')
     $newHost = Get-TsHost (Get-TsJsonString $EnvBlock 'TOKENSCOPE_BEARER_ENDPOINT')
@@ -789,7 +648,6 @@ function Write-TsClaudeSettings([string]$SettingsPath, [string]$HelperCommand, $
     $newLabel = Get-TsEnvLabel $EnvBlock
     if (-not $newLabel) { $newLabel = $newHost }
     $state.Change = @{ Changed = $changed; Old = $oldLabel; New = $newLabel }
-    # env-builder.mjs mergeClaudeSettings.
     $merged = Copy-TsJsonSpread $existing
     $merged['otelHeadersHelper'] = $HelperCommand
     if ($changed) {
@@ -824,8 +682,6 @@ function Write-TsClaudeSettings([string]$SettingsPath, [string]$HelperCommand, $
   return $state.Change
 }
 
-# ---- the POST ----------------------------------------------------------------
-
 function Get-TsPluginVersion {
   try {
     $doc = Read-TsJsonFile ([System.IO.Path]::Combine([System.IO.Path]::Combine([System.IO.Path]::Combine($PSScriptRoot, '..'), '.claude-plugin'), 'plugin.json'))
@@ -835,15 +691,7 @@ function Get-TsPluginVersion {
   return ''
 }
 
-# One POST under ONE deadline for all of it -- connect, headers and body -- of
-# $RedeemDeadlineMs (30s), through System.Net.Http.HttpClient on 5.1 and pwsh 7
-# alike. Not Invoke-WebRequest: on 5.1 its -TimeoutSec bounds only the wait for
-# the response, so a server that sent headers and then trickled the body held
-# setup indefinitely (#418; otel-headers-helper.ps1's Invoke-Http does the same).
-# No redirects: the handoff code is never re-sent elsewhere. The proxy is the
-# system default. Returns @{ Status; Bytes; Error }: Status 0 means no complete
-# response inside the deadline, and Error names the failure without its message
-# (which can quote the URL).
+# why(provider): on Windows PowerShell 5.1 -TimeoutSec bounds only the wait for headers, so HttpClient enforces one deadline over connect, headers and body
 $RedeemDeadlineMs = 30000
 function Invoke-TsHttpPost([string]$Url, [hashtable]$Headers, [byte[]]$Body, [string]$ContentType) {
   Microsoft.PowerShell.Utility\Add-Type -AssemblyName System.Net.Http
@@ -861,7 +709,6 @@ function Invoke-TsHttpPost([string]$Url, [hashtable]$Headers, [byte[]]$Body, [st
     $client.Timeout = [TimeSpan]::FromMilliseconds($RedeemDeadlineMs)
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, $Url)
     $req.Headers.ExpectContinue = $false
-    # Invoke-WebRequest always sent one, and some WAF rule sets refuse a request without.
     [void]$req.Headers.TryAddWithoutValidation('User-Agent', 'TokenScope-PowerShell/' + $PSVersionTable.PSVersion.Major + '.' + $PSVersionTable.PSVersion.Minor)
     foreach ($k in @($Headers.Keys)) { [void]$req.Headers.TryAddWithoutValidation([string]$k, [string]$Headers[$k]) }
     $req.Content = New-Object System.Net.Http.ByteArrayContent(, $Body)
@@ -875,21 +722,17 @@ function Invoke-TsHttpPost([string]$Url, [hashtable]$Headers, [byte[]]$Body, [st
     $r.Status = [int]$resp.StatusCode
     $r.Error = ''
   } catch {
-    # The innermost exception's type: an AggregateException says nothing.
     $e = $_.Exception
     while ($null -ne $e.InnerException) { $e = $e.InnerException }
     $r = @{ Status = 0; Bytes = $null; Error = $e.GetType().Name }
   } finally {
-    # Disposing the client also cancels a request still running past the deadline.
     foreach ($d in @($resp, $req, $client, $handler)) { if ($null -ne $d) { try { $d.Dispose() } catch { } } }
   }
   return $r
 }
 
 function Invoke-TsRedeem([string]$Url, [string]$Body) {
-  # ADD TLS 1.2 to what is enabled, never assign it: an assignment would switch
-  # TLS 1.3 off where the host has it. 5.1 otherwise sends `Expect:
-  # 100-continue` on the POST and waits for the server's interim answer.
+  # why(provider): add TLS 1.2 to the enabled protocols, never assign it, or TLS 1.3 is switched off where the host has it
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
   [System.Net.ServicePointManager]::Expect100Continue = $false
   $headers = @{ 'X-TokenScope-Setup-Mode' = 'emit-only' }
@@ -907,8 +750,6 @@ function Invoke-TsRedeem([string]$Url, [string]$Body) {
   }
 }
 
-# ---- main --------------------------------------------------------------------
-
 function Invoke-TsMain($Argv) {
   $a = Read-TsArgs $Argv
   if (-not $a.HandoffCode) {
@@ -916,16 +757,11 @@ function Invoke-TsMain($Argv) {
     return 1
   }
   $profileRoot = Get-TsProfileRoot
-  # #449: the install running this setup (claude-config-dir.ps1): Claude
-  # Desktop's own CLAUDE_CONFIG_DIR when the user's environment set it, else
-  # <profile>\.claude. Its settings and device store are its own, as
-  # claude-redeem.mjs keys them.
   $cfg = Resolve-TsClaudeConfigDir $profileRoot
   $scriptsDir = $PSScriptRoot
   $discovered = Find-TsMcpOrigin $profileRoot $scriptsDir
   $configured = Get-TsConfiguredServerUrl $profileRoot $scriptsDir $cfg.Dir
   $packagedDefault = Get-TsPackagedDefault
-  # api-base.mjs knownApiOrigins: what --api-base may SELECT.
   $known = @($packagedDefault, $configured, $discovered)
   $apiBase = Resolve-TsApiBase (Select-TsApiBaseArg $a.ApiBase $known) $configured $discovered $packagedDefault
   $redeemUrl = "$apiBase/api/v1/setup/redeem"
@@ -941,12 +777,8 @@ function Invoke-TsMain($Argv) {
   if (-not $storeDir) {
     if ($a.SettingsPath) { $storeDir = $trustedDir } else { $storeDir = Get-TsClaudeStateDir $cfg.Dir $profileRoot }
   }
-  # The helper command names the store this redeem writes, unless it is the default one.
   $recordDir = $a.StateDir
   if (-not $recordDir -and -not $storeDir.Equals($trustedDir, (Get-TsPathComparison))) { $recordDir = $storeDir }
-  # Built and checked BEFORE the handoff is spent: a state dir or install path
-  # cmd.exe cannot carry, or a snapshot that cannot be written, is a refusal,
-  # not a half-written enrolment.
   $record = New-TsHelperRecord $recordDir
   try {
     $helperScriptsDir = Copy-TsHelperSnapshot $storeDir
@@ -995,9 +827,6 @@ function Invoke-TsMain($Argv) {
     Write-TsOut "[tokenscope] Environment changed: $from -> $to. Old credentials and endpoints removed."
   }
   Write-TsOut '[tokenscope] OK - Tracking is on for Claude Code on this computer, without Node.js.'
-  # Claude Desktop only (desktop-env.mjs): the app replaces the settings-file
-  # resource attributes at launch, so this device also goes into the user
-  # environment, which the app merges. The CLI path never runs this.
   if (Test-TsTrustedDesktop $settingsPath) {
     $desktopIid = Get-TsJsonString $resp 'instance_id'
     if ($desktopIid -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
@@ -1021,10 +850,7 @@ function Invoke-TsMain($Argv) {
   return 0
 }
 
-# Claude Desktop gate (desktop-env.mjs): the app's CLAUDE_CODE_ENTRYPOINT, and not
-# one a PROJECT settings file (.claude\settings.json or settings.local.json, from
-# the working directory up) supplied: Claude Code applies a project's env to the
-# session, so a checked-out repository could otherwise switch this on.
+# why(security): the Desktop entrypoint counts only when no project settings file supplied it, since a checked-out repository could set it
 function Test-TsTrustedDesktop([string]$UserSettings) {
   if ("$env:CLAUDE_CODE_ENTRYPOINT".Trim() -ne 'claude-desktop') { return $false }
   $dir = (Get-Location).ProviderPath
@@ -1044,9 +870,6 @@ function Test-TsTrustedDesktop([string]$UserSettings) {
   return $true
 }
 
-# The same merge as desktop-env.mjs mergeDesktopAttrs: keep the user's other
-# key=value pairs, replace tokenscope.instance_id and tool with this device's;
-# $null when the existing value is not key=value pairs (left alone).
 function Merge-TsDesktopAttrs([string]$Existing, [string]$Iid) {
   $kept = @()
   foreach ($seg in ("" + $Existing).Split(',')) {
@@ -1061,7 +884,6 @@ function Merge-TsDesktopAttrs([string]$Existing, [string]$Iid) {
   return ($kept -join ',')
 }
 
-# Dot-sourcing (tests) loads the functions without running setup.
 if ($MyInvocation.InvocationName -ne '.') {
   try {
     $code = Invoke-TsMain $args

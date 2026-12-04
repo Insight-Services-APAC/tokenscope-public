@@ -1,14 +1,3 @@
-/*
- * One repo opened by two Claude installs on one machine (Claude Desktop and the
- * CLI, each with its own config folder and device store since #449).
- *
- * The repo tag carries only the project attrs, so each install keeps its own
- * helper, store and credential. An instance another local store holds is kept
- * when that store targets the same deployment, so the installs do not rewrite the
- * tag in turn; any other instance is replaced and reported as drift. Backfill
- * stamps the instance the tag keeps. The status line judges the repo tag's
- * current instance, and reads unknown where it cannot confirm it.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -25,7 +14,6 @@ const GONE = '5a9d3e70-61f2-4b8c-8d47-c0e2a1f96b35'
 const HERE = 'https://ts.example'
 const ELSEWHERE = 'https://ts-other.example'
 const bearer = (origin: string, instance: string) => `${origin}/api/v1/instances/${instance}/bearer`
-// A helper command whose script exists: the plugin's own, for this platform.
 const HELPER = buildHelperCommand(
   { tool: 'claude-code', platform: process.platform },
   { scriptsDir: resolve(__dirname, '../../../plugin/scripts') },
@@ -35,7 +23,6 @@ let base: string
 let repo: string
 let stores: string
 
-/** A complete Claude-lane store for `instance` in `dir`, enrolled with `origin`. */
 function writeStore(dir: string, instance: string, origin = HERE) {
   mkdirSync(dir, { recursive: true })
   writeFileSync(
@@ -63,7 +50,6 @@ function writeRepoFile(body: unknown) {
 
 const readRepoFile = () => JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'))
 
-/** The global enrolment of an install on `instance`, as readGlobalEnrolment returns it. */
 const enrolment = (instance: string, helperCommand: string | null = HELPER) => ({
   sessionId: instance,
   helperCommand,
@@ -83,7 +69,6 @@ beforeEach(() => {
   repo = join(base, 'repo')
   mkdirSync(join(repo, '.git'), { recursive: true })
   stores = join(base, 'tokenscope')
-  // The CLI on the default store, Desktop on its own config-folder store.
   writeStore(stores, CLI)
   writeStore(desktopDir(), DESKTOP)
 })
@@ -196,8 +181,6 @@ describe('statusline — the repo tag instance', () => {
   const landing = () => sessionLanding(env, repo, { now: NOW, ownDir: stores, storeRoot: stores })
 
   it("reads the Desktop install's cache in a repo tagged with its instance, not the CLI's own", () => {
-    // The CLI's own instance has never landed (all its work is in this repo);
-    // the tagged Desktop instance is landing.
     writeCache(stores, CLI, null)
     writeCache(desktopDir(), DESKTOP, '2026-10-15T11:40:00Z')
     writeRepoFile({ env: { OTEL_RESOURCE_ATTRIBUTES: attrs(DESKTOP) } })

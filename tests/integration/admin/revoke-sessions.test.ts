@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * Wave-VII admin revocation surface — end-to-end against testcontainers PG.
- *
- * Covers:
- *   - POST /api/v1/admin/users/:id/revoke-sessions: RBAC, region-scope,
- *     audit-row shape, revoked_at write, self-revoke allowed.
- *   - PATCH /api/v1/admin/users/:id auto-revoke side-effect: role-change
- *     also bumps revoked_at AND writes teammate-sessions-auto-revoked
- *     audit row.
- *   - validate-session middleware: a previously-minted session for the
- *     target whose issuedAt predates revoked_at is rejected with 401
- *     and the cookie is cleared.
- *
- * The middleware test exercises the full cookie loop: mint a session
- * cookie via setSession, bump revoked_at, present the cookie to the
- * middleware, assert that the response has Set-Cookie with Max-Age=0
- * (cookie cleared) AND that the handler throws 401.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -102,14 +84,12 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // Reset role + revoked_at + audit between tests so each starts clean.
   await t.db.execute(sql`UPDATE teammate SET role = 'admin', revoked_at = NULL WHERE id IN (${sql.raw(`'${adminAId}'::uuid`)}, ${sql.raw(`'${adminA2Id}'::uuid`)}, ${sql.raw(`'${adminBId}'::uuid`)})`)
   await t.db.execute(sql`UPDATE teammate SET role = 'developer', revoked_at = NULL WHERE id = ${devAId}::uuid`)
   await t.db.execute(sql`UPDATE teammate SET role = 'platform-admin', revoked_at = NULL WHERE id = ${finopsId}::uuid`)
   await t.db.execute(sql`TRUNCATE TABLE audit_event RESTART IDENTITY CASCADE`)
 })
 
-// ── Event factory (mirror of users-roles.test.ts) ────────────────────
 function makeEvent(opts: {
   method?: string
   path: string
@@ -162,10 +142,6 @@ function makeEvent(opts: {
         },
         appendHeader(name: string, value: string | string[]) {
           const incoming = Array.isArray(value) ? value : [value]
-          // h3's setCookie internally appendHeader's the set-cookie line;
-          // we mirror the cookie-jar bookkeeping from the setHeader path
-          // so deleteCookie (set-cookie with Max-Age=0) actually removes
-          // the entry from the test jar.
           if (name.toLowerCase() === 'set-cookie') {
             for (const item of incoming) {
               const [pair] = item.split(';')
@@ -228,7 +204,6 @@ function devSession(opts?: { issuedAt?: string }): Session {
   }
 }
 
-// ── POST /api/v1/admin/users/:id/revoke-sessions ─────────────────────
 describe('POST /api/v1/admin/users/:id/revoke-sessions (Wave VII)', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/users/[id]/revoke-sessions.post'))
@@ -288,7 +263,6 @@ describe('POST /api/v1/admin/users/:id/revoke-sessions (Wave VII)', () => {
   })
 
   it('admin revoking sole admin in their region → allowed (NO last-admin gate on revoke; user just signs back in)', async () => {
-    // adminB is the sole admin in region B; platform-admin can revoke them.
     const handler = await loadHandler()
     const ev = makeEvent({
       method: 'POST',
@@ -300,7 +274,6 @@ describe('POST /api/v1/admin/users/:id/revoke-sessions (Wave VII)', () => {
     const result = (await handler(ev as never)) as { ok: boolean }
     expect(result.ok).toBe(true)
 
-    // Role unchanged — revocation does NOT touch the role column.
     const rows = await t.client<{ role: string; revoked_at: Date | null }[]>`
       SELECT role, revoked_at FROM teammate WHERE id = ${adminBId}`
     expect(rows[0]!.role).toBe('admin')
@@ -342,7 +315,6 @@ describe('POST /api/v1/admin/users/:id/revoke-sessions (Wave VII)', () => {
       initialSession: adminASession(),
     })
     await expect(handler(ev as never)).rejects.toMatchObject({ statusCode: 403 })
-    // No audit row written on the refused path.
     const audit = await t.client<{ count: string }[]>`SELECT COUNT(*)::text AS count FROM audit_event WHERE event_type = 'teammate-sessions-revoked'`
     expect(Number(audit[0]!.count)).toBe(0)
   })
@@ -408,7 +380,6 @@ describe('POST /api/v1/admin/users/:id/revoke-sessions (Wave VII)', () => {
   })
 })
 
-// ── Auto-revoke on PATCH /api/v1/admin/users/:id (Wave VII) ──────────
 describe('PATCH /api/v1/admin/users/:id — auto-revoke side effect (Wave VII)', () => {
   async function loadPatchHandler() {
     return (await import('../../../server/api/v1/admin/users/[id].patch'))
@@ -416,9 +387,6 @@ describe('PATCH /api/v1/admin/users/:id — auto-revoke side effect (Wave VII)',
   }
 
   it('successful role change → revoked_at set + single teammate-role-changed audit row carries sessionsRevoked=true', async () => {
-    // R1 F4: the auto-revoke is a CONSEQUENCE of the role change, so one
-    // audit row covers both via `payload.sessionsRevoked = true` (instead
-    // of two separate rows). Forensics: filter by one event type.
     const handler = await loadPatchHandler()
     const ev = makeEvent({
       method: 'PATCH',
@@ -435,7 +403,6 @@ describe('PATCH /api/v1/admin/users/:id — auto-revoke side effect (Wave VII)',
     expect(rows[0]!.role).toBe('manager')
     expect(rows[0]!.revoked_at).not.toBeNull()
 
-    // Single audit row carrying both effects via payload.sessionsRevoked.
     const roleAudit = await t.client<{
       payload: { previousRole?: string; newRole?: string; sessionsRevoked?: boolean }
       actor_teammate_id: string | null
@@ -450,7 +417,6 @@ describe('PATCH /api/v1/admin/users/:id — auto-revoke side effect (Wave VII)',
     expect(roleAudit[0]!.payload.newRole).toBe('manager')
     expect(roleAudit[0]!.payload.sessionsRevoked).toBe(true)
 
-    // The legacy `teammate-sessions-auto-revoked` event type is gone.
     const legacyAudit = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count
       FROM audit_event WHERE event_type = 'teammate-sessions-auto-revoked'`
@@ -479,18 +445,6 @@ describe('PATCH /api/v1/admin/users/:id — auto-revoke side effect (Wave VII)',
   })
 })
 
-// Wave-VII revocation gate previously lived in a dedicated
-// `server/middleware/validate-session.ts`. Post-Option-C refactor the
-// gate is folded into `tryAuth()` (server/utils/auth.ts → isRevoked),
-// so there is no separate middleware to exercise here. The behavioural
-// contract — "session whose issuedAt predates teammate.revoked_at must
-// be rejected" — is now covered by tryAuth() unit tests + the live
-// sandbox flow (revoking via the admin endpoint forces the target's
-// next request to fall back to /login). Re-instate a focused
-// integration test against tryAuth when the test harness supports
-// mocking the OIDC session shape.
-
-// ── GET /api/v1/admin/settings — Wave VII build section ──────────────
 describe('GET /api/v1/admin/settings — build.commitSha (Wave VII)', () => {
   async function loadHandler() {
     return (await import('../../../server/api/v1/admin/settings/index.get'))
@@ -512,10 +466,6 @@ describe('GET /api/v1/admin/settings — build.commitSha (Wave VII)', () => {
       build: { commitSha: string | null }
     }
     expect(result.build.commitSha).toBe('abc1234deadbeef')
-    // S8 (7390960) dropped `build.imageTag` (CONTAINER_APP_REVISION) from the
-    // payload entirely — commitSha already answers "what is deployed", so
-    // the revision name was redundant infrastructure detail. No imageTag
-    // assertion belongs here any more.
     expect(result.build).not.toHaveProperty('imageTag')
   })
 

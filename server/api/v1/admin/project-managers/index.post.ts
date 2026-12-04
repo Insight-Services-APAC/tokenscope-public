@@ -1,9 +1,4 @@
-/*
- * POST /api/v1/admin/project-managers — add a teammate to the PMO list
- * (mig 0164). Platform-admin only (A3). The teammate must already exist, be
- * active and confirmed. A second live grant is a 409 (partial unique index).
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireRole } from '../../../../auth/rbac'
@@ -13,6 +8,7 @@ import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { displayText } from '#shared/schemas/display-text'
+import { clientAddress } from '../../../../utils/client-address'
 
 const Body = z.object({
   teammate_id: z.string().uuid(),
@@ -28,7 +24,7 @@ export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
   const body = await readValidated(event, Body)
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {

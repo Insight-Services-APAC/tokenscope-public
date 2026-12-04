@@ -1,29 +1,14 @@
 <script setup lang="ts">
-/*
- * Admin → Rate cards (PRD COST-5, safe half). The provider pricing registry
- * the joiner resolves cost from: cards grouped by scope_key, each carrying a
- * scope tier (global / region), an effective period, a basis, and its lines.
- *
- * Deliberately NO edit and NO delete: costed attribution records pin
- * (rate_card_id, rate_card_version) — COST-7 — so the only mutations are
- * "create a new card" and "retire". The in_use chip surfaces the pin.
- *
- * Scope mirrors the server (GET /api/v1/admin/rate-cards): a region admin
- * sees the global cards plus their own region's; org-wide roles see all and
- * may create global cards. The server re-checks authority on every write —
- * the UI guards are convenience.
- *
- * RBAC: client-side guard via useSession() — server still 401/403s a
- * non-admin's API calls; the page just hides itself.
- */
 
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
+import M365PriceCard from '../../components/m365/PriceCard.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch, type Ref } from 'vue'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
+import { rateCardBasis, rateCardDay, rateCardPeriod, rateCardScopeLabel, rateCardStatus } from '../../utils/rate-card-words'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface CardRow extends Record<string, unknown> {
@@ -55,19 +40,12 @@ const isOrgWide = computed(() => {
 })
 const regionId = computed(() => session.value?.regionId ?? '')
 
-// Both reads are declared lazily and never awaited: navigation is never gated
-// on data, and the skeleton keys on ABSENT data, not `pending`
-// (docs/design/admin-nav-responsiveness.md D1/D2).
 const { data, error, refresh } = useLazyFetch<{ rate_cards: CardRow[] } | null>(
   '/api/v1/admin/rate-cards',
   { server: false, default: () => null, immediate: isAdmin.value },
 )
 const skeleton = computed(() => !error.value && data.value == null)
 
-// The create dialog's region tier picker. Its `error` is kept: a region admin
-// whose read failed sees a select with NO option at all (the "Global" option is
-// org-wide only) and cannot tell that from "you may not pick a region" — the
-// false empty D2 forbids (docs/design/admin-nav-responsiveness.md).
 const {
   data: regionsData,
   error: regionsError,
@@ -77,7 +55,6 @@ const {
   { server: false, default: () => null, immediate: isAdmin.value },
 )
 
-// Cards grouped by scope_key (server orders scope_key, effective desc).
 const groups = computed<{ scopeKey: string; cards: CardRow[] }[]>(() => {
   const out: { scopeKey: string; cards: CardRow[] }[] = []
   for (const card of data.value?.rate_cards ?? []) {
@@ -89,10 +66,6 @@ const groups = computed<{ scopeKey: string; cards: CardRow[] }[]>(() => {
 })
 const scopeKeySuggestions = computed(() => groups.value.map((g) => g.scopeKey))
 
-// Status: retired beats everything; current = effective @> now AND not
-// retired; future = starts after now; active = period ended but the card is
-// still live for late events inside its period (the joiner resolves on the
-// EVENT timestamp, so a non-retired past card still prices stragglers).
 type CardStatus = 'retired' | 'current' | 'future' | 'active'
 function statusOf(card: CardRow): CardStatus {
   if (card.retired_at) return 'retired'
@@ -110,16 +83,14 @@ const STATUS_BADGE: Record<CardStatus, 'rag-green' | 'vision' | 'harmony' | 'neu
   retired: 'neutral',
 }
 
-function fmtDay(iso: string | null): string {
-  return iso ? iso.slice(0, 10) : '—'
-}
+const fmtDay = rateCardDay
 
 const { toast, flashToast, dismissToast } = useResultToast()
 
 const columns = [
-  { key: 'scope', label: 'Scope' },
-  { key: 'effective', label: 'Effective' },
-  { key: 'basis', label: 'Basis' },
+  { key: 'scope', label: 'Applies to' },
+  { key: 'effective', label: 'Period' },
+  { key: 'basis', label: 'Price type' },
   { key: 'version', label: 'Version' },
   { key: 'line_count', label: 'Lines' },
   { key: 'status', label: 'Status' },
@@ -131,7 +102,6 @@ function asCard(row: Record<string, unknown>): CardRow {
   return row as unknown as CardRow
 }
 
-// ── retire ──────────────────────────────────────────────────────────────────
 const mutating = ref<Set<string>>(new Set())
 function markBusy(id: string, busy: boolean) {
   const next = new Set(mutating.value)
@@ -146,7 +116,7 @@ function canRetire(card: CardRow): boolean {
 async function retire(card: CardRow) {
   if (
     !confirm(
-      `Retire ${card.scope_key} v${card.version} (${fmtDay(card.effective_from)} → ${fmtDay(card.effective_to)})? ` +
+      `Retire ${rateCardScopeLabel(card.scope_key)} version ${card.version} (${rateCardPeriod(card.effective_from, card.effective_to)})? ` +
         'It stops pricing future events; already-costed records keep it pinned. This cannot be undone.',
     )
   )
@@ -154,7 +124,7 @@ async function retire(card: CardRow) {
   markBusy(card.id, true)
   try {
     await $fetch(`/api/v1/admin/rate-cards/${card.id}/retire`, { method: 'POST' })
-    flashToast('ok', `Retired ${card.scope_key} v${card.version}.`)
+    flashToast('ok', `Retired ${rateCardScopeLabel(card.scope_key)} version ${card.version}.`)
     await refresh()
   } catch (err) {
     flashToast('err', apiErrorDetail(err, 'Retire refused.'))
@@ -164,7 +134,6 @@ async function retire(card: CardRow) {
   }
 }
 
-// ── new-card dialog ─────────────────────────────────────────────────────────
 interface LineDraft {
   unit: string
   qty: string
@@ -172,8 +141,6 @@ interface LineDraft {
   model: string
 }
 const COST_RE = /^\d{1,6}(\.\d{1,8})?$/
-// The four Anthropic units (mig 0004 / emitter contract — exact strings the
-// joiner filters on), prefilled as a template for anthropic:* scope keys.
 const ANTHROPIC_TEMPLATE: LineDraft[] = [
   { unit: 'input', qty: '1000000', cost: '', model: '' },
   { unit: 'output', qty: '1000000', cost: '', model: '' },
@@ -183,7 +150,7 @@ const ANTHROPIC_TEMPLATE: LineDraft[] = [
 
 const showCreate = ref(false)
 const newScopeKey = ref('')
-const newRegionId = ref('') // '' = global (org-wide roles only)
+const newRegionId = ref('')
 const newFrom = ref('')
 const newTo = ref('')
 const newBasis = ref<'list' | 'negotiated' | 'invoice-derived'>('list')
@@ -213,7 +180,6 @@ useModalA11y({
   },
 })
 
-// Prefill the Anthropic unit template while the lines are still pristine.
 watch(newScopeKey, (key) => {
   if (linesTouched.value) return
   if (key.startsWith('anthropic:')) {
@@ -251,8 +217,6 @@ async function createCard() {
   saving.value = true
   createErrorMsg.value = null
   try {
-    // `Z` (midnight-UTC) bounds — valid in both V8's ISO parser and PG (see
-    // allocation-validation / SetBudgetDialog for the bare-`+00` trap).
     await $fetch('/api/v1/admin/rate-cards', {
       method: 'POST',
       body: {
@@ -287,9 +251,9 @@ async function createCard() {
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-rate-cards" data-admin-page="/admin/rate-cards">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="Data"
       title="Rate cards"
-      sub="Provider pricing that usage is costed from — per scope, region tier, and effective period. Cards are never edited or deleted: create a new card, retire a wrong one."
+      sub="The prices that usage is costed from, by tool, region and period. A card is never edited or deleted: add a new card, or retire a wrong one."
     >
       <template #actions>
         <UiButton kind="primary" size="sm" data-testid="rate-card-new" @click="showCreate = true">
@@ -299,6 +263,8 @@ async function createCard() {
     </UiPageHead>
 
     <AdminResultToast :toast="toast" testid="admin-rate-cards-toast" @dismiss="dismissToast" />
+
+    <M365PriceCard v-if="isOrgWide" />
 
     <UiFetchErrorBanner v-if="error" :error="error" label="rate cards" @retry="refresh" />
     <AdminPageSkeleton v-else-if="skeleton" :rows="6" :toolbar="false" />
@@ -312,8 +278,8 @@ async function createCard() {
     <template v-else>
     <div v-for="group in groups" :key="group.scopeKey" class="mb-6" :data-testid="`rate-card-group-${group.scopeKey}`">
       <div class="flex items-baseline gap-2 mb-2">
-        <h2 class="text-sm font-bold text-carbon font-mono">{{ group.scopeKey }}</h2>
-        <span class="text-[11px] text-carbon-3">{{ group.cards.length }} card{{ group.cards.length === 1 ? '' : 's' }}</span>
+        <h2 class="text-sm font-bold text-carbon">{{ rateCardScopeLabel(group.scopeKey) }}</h2>
+        <span class="text-[11px] text-carbon-3">{{ group.cards.length === 1 ? '1 rate card' : `${group.cards.length} rate cards` }}</span>
       </div>
       <AdminDataTable :rows="group.cards" :columns="columns">
         <template #row="{ row }">
@@ -324,28 +290,28 @@ async function createCard() {
           >
             <td class="px-5 py-3 text-sm">
               <UiBadge :kind="asCard(row).region_id ? 'harmony' : 'vision'">
-                {{ asCard(row).region_code ?? 'Global' }}
+                {{ asCard(row).region_code ?? 'All regions' }}
               </UiBadge>
             </td>
-            <td class="px-5 py-3 text-sm font-mono text-carbon-2 whitespace-nowrap">
-              {{ fmtDay(asCard(row).effective_from) }} → {{ fmtDay(asCard(row).effective_to) }}
+            <td class="px-5 py-3 text-sm text-carbon-2">
+              {{ rateCardPeriod(asCard(row).effective_from, asCard(row).effective_to) }}
             </td>
-            <td class="px-5 py-3 text-sm text-carbon-2">{{ asCard(row).basis }}</td>
+            <td class="px-5 py-3 text-sm text-carbon-2">{{ rateCardBasis(asCard(row).basis) }}</td>
             <td class="px-5 py-3 text-sm font-mono text-carbon-2">v{{ asCard(row).version }}</td>
             <td class="px-5 py-3 text-sm font-mono text-carbon-2">{{ asCard(row).line_count }}</td>
             <td class="px-5 py-3 text-sm">
-              <UiBadge :kind="STATUS_BADGE[statusOf(asCard(row))]">{{ statusOf(asCard(row)) }}</UiBadge>
+              <UiBadge :kind="STATUS_BADGE[statusOf(asCard(row))]">{{ rateCardStatus(statusOf(asCard(row))) }}</UiBadge>
             </td>
             <td class="px-5 py-3 text-sm">
               <UiBadge
                 v-if="asCard(row).in_use"
                 kind="zeal"
-                title="Costed attribution records pin this card — it can be retired but never deleted."
+                title="Costed records use this card. It can be retired but never deleted."
                 :data-testid="`rate-card-in-use-${asCard(row).id}`"
               >
-                in use
+                In use
               </UiBadge>
-              <span v-else class="text-carbon-3">—</span>
+              <span v-else class="text-carbon-3">No</span>
             </td>
             <td class="px-5 py-3 text-sm whitespace-nowrap text-right">
               <UiButton
@@ -365,9 +331,9 @@ async function createCard() {
                 title="Global rate cards can only be retired by an Admin."
                 :data-testid="`rate-card-readonly-${asCard(row).id}`"
               >
-                read-only
+                Read only
               </span>
-              <span v-else class="text-[11px] text-carbon-3">retired {{ fmtDay(asCard(row).retired_at) }}</span>
+              <span v-else class="text-[11px] text-carbon-3">Retired {{ fmtDay(asCard(row).retired_at) }}</span>
             </td>
           </tr>
         </template>
@@ -375,7 +341,6 @@ async function createCard() {
     </div>
     </template>
 
-    <!-- New-card dialog -->
     <div
       v-if="showCreate"
       class="fixed inset-0 z-50 flex items-center justify-center bg-carbon/40 p-4"
@@ -448,7 +413,7 @@ async function createCard() {
               >
             </div>
             <div>
-              <label for="rc-to" class="text-[12px] font-semibold text-carbon">Effective to (exclusive)</label>
+              <label for="rc-to" class="text-[12px] font-semibold text-carbon">Effective to (the day it stops, not included)</label>
               <input
                 id="rc-to"
                 v-model="newTo"
@@ -458,16 +423,16 @@ async function createCard() {
               >
             </div>
             <div>
-              <label for="rc-basis" class="text-[12px] font-semibold text-carbon">Basis</label>
+              <label for="rc-basis" class="text-[12px] font-semibold text-carbon">Price type</label>
               <select
                 id="rc-basis"
                 v-model="newBasis"
                 class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
                 data-testid="rc-basis"
               >
-                <option value="list">list</option>
-                <option value="negotiated">negotiated</option>
-                <option value="invoice-derived">invoice-derived</option>
+                <option value="list">List price</option>
+                <option value="negotiated">Negotiated price</option>
+                <option value="invoice-derived">From invoices</option>
               </select>
             </div>
             <div>
@@ -554,7 +519,7 @@ async function createCard() {
             </div>
             <p class="text-[11px] text-carbon-3 mt-2">
               Cost is per the stated quantity of units (e.g. $3.00 per 1,000,000 input tokens). Lines can't be
-              edited after creation — a price change is a new card.
+              edited after creation. A price change is a new card.
             </p>
           </div>
 

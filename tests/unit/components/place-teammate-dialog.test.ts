@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * PlaceTeammateDialog — a plain confirmation of a move. The history re-home
- * (checkbox, From date, "Check what would move", "Repair history") left the
- * product: reports group by where people sit now, so there is no recorded
- * usage to carry across.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import PlaceTeammateDialog from '../../../app/components/admin/PlaceTeammateDialog.vue'

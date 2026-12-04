@@ -1,10 +1,3 @@
-/*
- * Schema smoke — migrations apply cleanly and all v0.5 tables exist.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 2 verifiable end state:
- * `npm run db:migrate` applies all migrations cleanly against the container
- * Postgres.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 

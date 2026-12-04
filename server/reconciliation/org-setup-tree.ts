@@ -1,7 +1,3 @@
-/*
- * The Org setup tree (docs/design/org-setup/00-spec.md, Server: tree). Pure: built
- * from stored evidence chains rooted at the top person, never from a directory read.
- */
 import type { OrgTreeNode, OrgTreeRegion } from '../../shared/org-setup/contract'
 import type { EvidenceRow, Names } from './placement-check-read'
 import { isUsableEvidence } from './placement-verdict'
@@ -12,19 +8,14 @@ export type OrgSetupRow = Pick<
   'teammateId' | 'name' | 'email' | 'regionId' | 'orgUnitId' | 'onHolding' | 'manual' | 'spend30d' | 'evidence'
 >
 
-/** What the decisions need beyond the contract's node. */
 export interface OrgTreeNodeMeta {
-  /** The node has its own evidence row (they are a TokenScope user). */
   isUser: boolean
-  /** Users at or under the node whose current home is a holding node. */
   onHolding: number
-  /** The node and every manager above them, nearest first (from the first chain seen). */
   chainUp: string[]
 }
 
 export interface OrgTree {
   nodes: OrgTreeNode[]
-  /** Complete walks that never pass through the top person. */
   outsideTop: number
   meta: Map<string, OrgTreeNodeMeta>
 }
@@ -78,7 +69,6 @@ export function buildOrgTree(
     const chain = r.evidence.chain
     const k = chain.findIndex((l) => l.oid === top.oid)
     if (k < 0) {
-      // Only a walk that reached the top of the chart proves it; a capped one is "not read".
       if (r.evidence.walkEnd === 'top-of-chart') outsideTop++
       continue
     }
@@ -111,13 +101,6 @@ export interface ActiveLeaderRow {
   email: string | null
 }
 
-/**
- * Region coverage from CURRENT homes, not from the tree: every person given (the
- * whole placement-check population, read or not — loadPopulationHomes) counts in
- * the region they are in today, whatever their chain says, and a leader counts
- * whether or not anyone reports to them. Regions come in the order given; one
- * without people or leaders is still listed.
- */
 export function regionCoverage(
   homes: readonly Pick<OrgSetupRow, 'regionId' | 'onHolding'>[],
   regions: readonly { id: string; name: string }[],
@@ -137,7 +120,6 @@ export function regionCoverage(
   return [...out.values()]
 }
 
-/** Top first, then depth-first with each node's children by users, largest first. */
 function orderTopDown(byOid: Map<string, OrgTreeNode>, topOid: string): OrgTreeNode[] {
   const children = new Map<string, OrgTreeNode[]>()
   for (const n of byOid.values()) {
@@ -159,7 +141,6 @@ function orderTopDown(byOid: Map<string, OrgTreeNode>, topOid: string): OrgTreeN
     const kids = (children.get(n.oid) ?? []).slice().sort(byUsers)
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!)
   }
-  // Chains that disagree (evidence gathered at different times) can strand a node.
   for (const n of byOid.values()) if (!seen.has(n.oid)) out.push(n)
   return out
 }

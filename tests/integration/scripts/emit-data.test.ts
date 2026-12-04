@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * Synthetic-data emitter — happy path.
- *
- * Spins up the test DB, mocks the fake-azure-monitor stub with a tiny
- * in-process http server, calls emitTick, asserts:
- *   - the POST envelopes match the project_assignment fan-out,
- *   - instance_attestation rows landed for each assignment,
- *   - the joiner wrote one attribution_record per span,
- *   - reusing the session map skips re-INSERT.
- *
- * This guards the integration boundary that the dev sweep relies on:
- * project_assignment → instance_attestation → /admin/ingest → joiner →
- * attribution_record.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -40,9 +26,6 @@ const captured: IngestEnvelope[] = []
 beforeAll(async () => {
   t = await startTestDb()
 
-  // Minimal world: region + bu + practice + two teammates + two
-  // projects + two assignments. The rate_card is provided by migration
-  // 0004_default_rate_card.sql.
   await t.client.unsafe(`
     INSERT INTO region (id, code, display_name) VALUES
       ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'apac', 'APAC');
@@ -66,9 +49,6 @@ beforeAll(async () => {
        '[2026-01-01, 2099-01-01)'::tstzrange);
   `)
 
-  // Tiny in-process stub mirroring tools/fake-azure-monitor's POST
-  // /admin/ingest + GET /v1/sessions/:id/spans surface — enough for
-  // emitTick + the joiner's reader.
   stub = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x')
     if (req.method === 'POST' && url.pathname === '/admin/ingest') {
@@ -110,19 +90,15 @@ describe('emitTick', () => {
     const reader = new LocalCollectorReader(endpoint)
     const result = await emitTick(t.db, reader, endpoint)
 
-    // Two assignments → two sessions, two POSTs.
     expect(result.sessionsCreated).toBe(2)
     expect(captured.length).toBe(2)
     expect(result.spansEmitted).toBe(result.sessionsCreated * 12)
 
-    // instance_attestation has matching rows tagged with 'claude-code'.
     const sessions = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count FROM instance_attestation WHERE tool = 'claude-code'
     `
     expect(Number(sessions[0]!.count)).toBe(2)
 
-    // The joiner wrote one attribution_record per span (the seeded
-    // rate_card covers input/output/cache_read/cache_write wildcards).
     expect(result.joinerResult.attributionRowsWritten).toBe(result.spansEmitted)
     expect(result.joinerResult.spansSkippedNoRateCard).toBe(0)
 
@@ -144,15 +120,11 @@ describe('emitTick', () => {
     expect(sessions.size).toBe(2)
     expect(new Set(sessions.values())).toEqual(firstIds)
 
-    // First tick added two new instance_attestation rows; the second
-    // reused them and added zero. (The fan-out test above already
-    // created two; r1 + r2 inside this test add the two reused ones.)
     const sessionRows = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count FROM instance_attestation WHERE tool = 'claude-code'
     `
-    expect(Number(sessionRows[0]!.count)).toBe(4) // 2 from prior test + 2 reused
+    expect(Number(sessionRows[0]!.count)).toBe(4)
 
-    // Both ticks succeeded.
     expect(r1.spansEmitted).toBe(r2.spansEmitted)
   })
 
@@ -161,8 +133,6 @@ describe('emitTick', () => {
     const before = await t.client<{ count: string }[]>`
       SELECT COUNT(*)::text AS count FROM instance_attestation
     `
-    // Must reject with a postSpans error specifically — not e.g. a
-    // loadAssignments error that would also satisfy `.rejects.toBeTruthy()`.
     await expect(emitTick(t.db, reader, 'http://127.0.0.1:1')).rejects.toThrow(
       /fake-azure-monitor|ECONNREFUSED|fetch failed/i,
     )

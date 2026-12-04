@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Dev stack helper — brings the local stack up/down/status via docker compose.
-#
-# On a workstation the stack publishes to 127.0.0.1 (docker-compose.yml). Inside
-# a cw container (CW_NETWORK set) it adds docker-compose.cw.yml: no published
-# ports, services on the cw network by container name.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

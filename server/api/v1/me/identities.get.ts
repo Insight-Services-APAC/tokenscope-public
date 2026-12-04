@@ -1,8 +1,3 @@
-/*
- * GET /api/v1/me/identities — the caller's linked identities (the Claude /
- * GitHub / client emails they use), so spend across identities attributes to
- * them. The primary (teammate.email) plus any teammate_identity_map rows.
- */
 import { defineEventHandler } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'

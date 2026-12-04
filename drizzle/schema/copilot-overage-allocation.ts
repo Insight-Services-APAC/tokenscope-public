@@ -4,18 +4,6 @@ import { orgUnit } from './identity'
 import { providerEnterprise } from './governance'
 import { workerRun } from './worker-run'
 
-/*
- * copilot_overage_allocation (mig 0106, ADR-0011 D10) — the PERSISTED
- * per-cost-owning-unit distribution of one (enterprise, month)'s PAID pooled
- * Copilot overage (copilot_pool_bill.overage_net_usd). Allocation DISTRIBUTES
- * the already-imported overage net; it never creates or derives money. NULL
- * costOwningUnitId = the explicit unallocated bucket (paid overage with zero
- * attributable weight) -- see drizzle/migrations/0106_... for the two partial
- * unique indexes (one real-CoU-keyed, one unallocated-bucket-keyed) Drizzle
- * can't render. Idempotent delete-and-replace under the
- * copilotOverageAllocation advisory lock -- see
- * server/governance/copilot-overage-allocation.ts.
- */
 export const copilotOverageAllocation = pgTable('copilot_overage_allocation', {
   id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
   providerEnterpriseId: uuid('provider_enterprise_id')

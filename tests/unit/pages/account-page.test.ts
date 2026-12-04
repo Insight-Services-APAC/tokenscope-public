@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * My account (#581, with #576's rename): one page that never shows a false
- * "none yet". Each read has its own state; a failed read says it failed and
- * offers Retry; only a landed read may say "none yet". The device rename saves,
- * re-reads and shows; the no-projects line points to Request a project.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
@@ -91,7 +85,6 @@ describe('My account — the page head and section list (#581)', () => {
   it('keeps the anchors other pages link to', async () => {
     const w = mountPage()
     await flushPromises()
-    // The inbox's "Open my devices", the personal-subscription drawer, the Copilot guide.
     expect(w.find('#your-devices').exists()).toBe(true)
     expect(w.find('#personal-subscription').exists()).toBe(true)
     expect(w.find('#connect-copilot-cli').exists()).toBe(true)
@@ -117,7 +110,6 @@ describe('My account — a failed read is a failure, never "none yet" (#581)', (
     expect(w.text()).not.toContain('No devices connected')
     await w.find('[data-testid="my-instances-retry"]').trigger('click')
     expect(refreshes['/api/v1/me/instances']).toHaveBeenCalled()
-    // The status line says the check failed; it does not count zero devices.
     expect(w.find('[data-testid="account-status"]').text()).toContain("Devices couldn't be checked")
   })
 
@@ -131,7 +123,6 @@ describe('My account — a failed read is a failure, never "none yet" (#581)', (
     await flushPromises()
     expect(w.find(`[data-testid="${testid}-error"]`).exists()).toBe(true)
     expect(w.find(`[data-testid="${emptyId}"]`).exists()).toBe(false)
-    // The other cards are unaffected.
     expect(w.find('[data-testid="my-instances-list"]').exists()).toBe(true)
   })
 
@@ -361,5 +352,30 @@ describe('My account: Connections (#617)', () => {
     expect(text).toContain('last used never')
     expect(text).not.toMatch(/last used\s*—/)
     expect(text).toMatch(/last used \d{1,2} Nov 2026/)
+  })
+})
+
+describe('My account — confirming the last provisional device', () => {
+  it('the confirmation toast outlives the card that listed the device', async () => {
+    const PROV = {
+      instance_id: '9a1e0000-0000-4000-8000-0000000000f1',
+      tool: 'claude-code',
+      device_hint: null,
+      first_seen: '2026-11-01T00:00:00Z',
+      last_seen: null,
+      provisional_spend_usd: '1.00',
+    }
+    const provData = ref<{ provisional_instances: unknown[] }>({ provisional_instances: [PROV] })
+    const page = mountPage({ '/api/v1/me/provisional-instances': { data: provData } })
+    refreshes['/api/v1/me/provisional-instances']!.mockImplementation(async () => {
+      provData.value = { provisional_instances: [] }
+    })
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({}))
+    vi.stubGlobal('confirm', () => true)
+    await flushPromises()
+    await page.find(`[data-testid="provisional-confirm-${PROV.instance_id}"]`).trigger('click')
+    await flushPromises()
+    expect(page.find('[data-testid="provisional-instances"]').exists()).toBe(false)
+    expect(page.find('[data-testid="provisional-toast-ok"]').text()).toContain('Device confirmed')
   })
 })

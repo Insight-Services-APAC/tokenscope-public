@@ -1,26 +1,8 @@
 <script setup lang="ts">
-/*
- * OrgUnitDialog — accessible create / edit editor for a region's Business Unit
- * (org-unit) tree. Modelled on TagSessionDialog: role="dialog" + aria-modal +
- * aria-labelledby, Escape closes, the first field is focused on open, Tab cycles
- * within the dialog (focus trap), and the error is an aria-live alert.
- *
- * Create mode: parent, code, display_name, unit_type, is_cost_owning_unit →
- * POST /api/v1/admin/org-units. The parent defaults to the region's `default`
- * unit and there is no root option; the holding node and anything under it are
- * not offered. A new unit defaults to a cost-owning Business Unit so it can take
- * an owner straight away.
- * Edit mode: code, display_name, unit_type, is_cost_owning_unit →
- * PATCH /api/v1/admin/org-units/{id}. The parent is changed with Move; the
- * `default` unit's and the holding node's codes are fixed.
- *
- * The inline error surfaces `err.data.data.detail` (409 dup, 422 bad parent).
- */
 import { computed, ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { apiErrorDetail } from '../../composables/useApiError'
-// `#shared`, never a relative path — see the note in app/pages/admin/regions/[id].vue.
 import { HOLDING_UNIT_TYPE } from '#shared/placement/holding-nodes'
 import type { OrgNode } from './OrgTree.vue'
 
@@ -35,6 +17,7 @@ const emit = defineEmits<{ close: []; saved: [] }>()
 const parentId = ref<string>('')
 const code = ref('')
 const displayName = ref('')
+const financeCode = ref('')
 const unitType = ref('bu')
 const isCou = ref(true)
 const saving = ref(false)
@@ -45,17 +28,6 @@ const titleId = 'org-unit-dialog-title'
 
 const UNIT_TYPES = ['bu', 'practice', 'team']
 
-/*
- * The per-region Unplaced node. Editing it must NOT offer the cost-owning
- * toggle: it is the one control on that screen that moves the unplaced count,
- * and it moves it to zero by homing everyone's spend to a bucket nobody owns
- * (server/db/org-units.ts holds the enforcing rule — this only removes the
- * accident). Keyed on unit_type, the classification key, so a second holding
- * node under another code is covered too.
- *
- * Create mode can never be a holding node: the type select offers bu/practice/
- * team only.
- */
 const isHoldingNode = computed(
   () => props.mode === 'edit' && props.node?.unit_type === HOLDING_UNIT_TYPE,
 )
@@ -76,22 +48,20 @@ function seedForm() {
     parentId.value = props.node.parent_id ?? ''
     code.value = props.node.code
     displayName.value = props.node.display_name
+    financeCode.value = props.node.finance_code ?? ''
     unitType.value = props.node.unit_type
     isCou.value = props.node.is_cost_owning_unit
   } else {
     parentId.value = props.parents.find(isDefaultUnit)?.id ?? ''
     code.value = ''
     displayName.value = ''
+    financeCode.value = ''
     unitType.value = 'bu'
     isCou.value = true
   }
   error.value = null
 }
 
-// This component renders only when opened (parent v-if), so it is mounted in
-// the "open" state and unmounted to close. isOpen is therefore constantly true
-// while mounted; the parent's modal overlay prevents switching mode/node on a
-// live instance, so seeding once on mount (via onOpen) matches prior behaviour.
 useModalA11y({
   isOpen: () => true,
   dialogEl,
@@ -100,7 +70,6 @@ useModalA11y({
   onOpen: seedForm,
 })
 
-// The parent display name for the read-only line in edit mode.
 function parentLabel(): string {
   if (!props.node?.parent_id) return 'The top of the region'
   const p = props.parents.find((n) => n.id === props.node?.parent_id)
@@ -129,6 +98,7 @@ async function save() {
         body: {
           ...(code.value.trim() !== props.node.code ? { code: code.value.trim() } : {}),
           display_name: displayName.value.trim(),
+          finance_code: financeCode.value.trim() || null,
           unit_type: unitType.value.trim(),
           is_cost_owning_unit: isCou.value,
         },
@@ -170,7 +140,6 @@ async function save() {
       </div>
 
       <div class="px-6 py-4">
-        <!-- Parent -->
         <template v-if="mode === 'create'">
           <label for="oud-parent" class="text-[12px] font-semibold text-carbon">Parent</label>
           <select
@@ -194,7 +163,6 @@ async function save() {
           </div>
         </template>
 
-        <!-- Code -->
         <label for="oud-code" class="text-[12px] font-semibold text-carbon">Code</label>
         <input
           v-if="!codeLocked"
@@ -212,7 +180,6 @@ async function save() {
           {{ code }}
         </div>
 
-        <!-- Display name -->
         <label for="oud-name" class="text-[12px] font-semibold text-carbon">Display name</label>
         <input
           id="oud-name"
@@ -223,10 +190,21 @@ async function save() {
           data-testid="oud-name"
         >
 
-        <!-- Unit type. Read-only on a holding node: its type IS its identity —
-             every reader classifies "not a real placement" on it, and the type
-             select does not offer it, so a live select would silently re-type the
-             node the first time the field was touched. -->
+        <template v-if="mode === 'edit'">
+          <label for="oud-finance-code" class="text-[12px] font-semibold text-carbon">Finance code (optional)</label>
+          <input
+            id="oud-finance-code"
+            v-model="financeCode"
+            maxlength="64"
+            aria-describedby="oud-finance-code-help"
+            class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white font-mono focus:border-brand-harmony"
+            data-testid="oud-finance-code"
+          >
+          <p id="oud-finance-code-help" class="text-[11px] text-carbon-3 mt-1 mb-3">
+            The code your finance system uses for this Business Unit. Goes in the ledger download.
+          </p>
+        </template>
+
         <label for="oud-type" class="text-[12px] font-semibold text-carbon">Unit type</label>
         <select
           v-if="!isHoldingNode"
@@ -245,7 +223,6 @@ async function save() {
           {{ unitType }}
         </div>
 
-        <!-- Cost-owning unit. NOT offered on a holding node — see isHoldingNode. -->
         <template v-if="!isHoldingNode">
           <label class="flex items-center gap-2 text-[12px] font-semibold text-carbon mb-1 cursor-pointer">
             <input

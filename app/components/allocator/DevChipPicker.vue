@@ -1,10 +1,4 @@
 <script setup lang="ts">
-/*
- * DevChipPicker — chip-list of the project's currently-assigned developers.
- * Each chip's × emits 'remove' (the page wires the DELETE). Adding a developer
- * is the separate "Add a developer" search on the page — this component is just
- * the current roster, so it carries no redundant search box or dead CSV stub.
- */
 export interface AssignedDev {
   teammate_id: string
   email: string

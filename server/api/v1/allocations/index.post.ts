@@ -1,20 +1,4 @@
-/*
- * POST /api/v1/allocations — create the baseline budget pool for a
- * project (Journey 3a: "sets total budget + effective range"; first
- * allocation flips the project to is_onboarded). manager / admin /
- * platform-admin scoped to the project, OR a current PM of the project
- * (spec A1).
- *
- * This is the shared-pool baseline (teammate_id NULL). Per-developer
- * caps are layered on via POST /allocations/{id}/split.
- */
-import {
-  defineEventHandler,
-  createError,
-  readValidatedBody,
-  getRequestIP,
-  getHeader,
-} from 'h3'
+import { defineEventHandler, createError, readValidatedBody, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../auth/rbac'
@@ -27,6 +11,7 @@ import { allocation } from '../../../../drizzle/schema'
 import { recordAuditEvent } from '../../../db/audit'
 import { lockProjectRowAt } from '../../../projects/last-manager'
 import { requestClock } from '../../../utils/request-clock'
+import { clientAddress } from '../../../utils/client-address'
 
 const Body = z.object({
   project_id: z.string().uuid(),
@@ -38,7 +23,7 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const session = await requireAuth(event)
   const body = await readValidatedBody(event, (d) => Body.parse(d))
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -46,14 +31,9 @@ export default defineEventHandler(async (event) => {
     if (!proj) {
       throw createError({ statusCode: 404, statusMessage: 'Project not found' })
     }
-    // Lock before the gate (projects/last-manager.ts), so the caller's PM
-    // standing is judged at the post-lock instant and a concurrent demotion or
-    // removal is seen.
     const lockedAt = await lockProjectRowAt(tx, body.project_id, requestClock(event).now)
     const via = await assertProjectScopeOrManager(event, tx, proj, lockedAt)
 
-    // Reject an overlapping baseline pool up front for a clean 409 (the
-    // gist EXCLUDE would otherwise raise a raw constraint error).
     const overlap = await tx.execute<{ id: string }>(sql`
       SELECT id::text AS id FROM allocation
       WHERE scope_type = 'project' AND scope_id = ${body.project_id}::uuid
@@ -78,10 +58,6 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    // The SELECT pre-check above is racy by nature — a concurrent POST can
-    // commit between it and this INSERT. The gist EXCLUDE
-    // (allocation_scope_dev_kind_eff_excl) is the real guard; translate its
-    // 23P01 into the same clean 409 instead of a raw 500.
     let created: { id: string } | undefined
     try {
       ;[created] = await tx
@@ -108,7 +84,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // First allocation onboards the project.
     await tx.execute(sql`
       UPDATE project SET is_onboarded = TRUE WHERE id = ${body.project_id}::uuid
     `)

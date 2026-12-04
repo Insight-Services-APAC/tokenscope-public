@@ -40,3 +40,17 @@ updates:
     # freshly-published action release is proposed. No `ignore:` here either.
     cooldown:
       default-days: 7
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/tools/fake-azure-monitor"
+
+      - "/tools/synthetic-anthropic-api"
+    schedule:
+      interval: weekly
+    # The base images are pinned by digest, so a retagged upstream image
+    # only reaches a build through one of these reviewed PRs. Same 7-day
+    # cooldown as above. A Node major bump here follows the @types/node rule
+    # in the npm block: take it only as a runtime move to an LTS line.
+    cooldown:
+      default-days: 7

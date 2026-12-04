@@ -1,10 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * A failed change only says "nothing happened" when the server said so: a 4xx
- * with a body. A network failure or a 5xx leaves the outcome unknown (the
- * change may have landed before the failure), so the copy says it is unknown
- * and where to check before trying again, and never "Nothing was created".
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
@@ -70,8 +64,6 @@ async function mountPage(page: unknown) {
   return w
 }
 
-// Unmount before the globals go: a page left mounted kept a debounced search
-// that fired after $fetch was unstubbed and failed main's unit job.
 enableAutoUnmount(afterEach)
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -147,7 +139,7 @@ describe('/projects/request', () => {
     await send()
     await w.find('[data-testid="project-request-budget"]').setValue('600')
     await send()
-    const keys = post.mock.calls.map((c) => (c[1] as { body: { idempotency_key: string } }).body.idempotency_key)
+    const keys = post.mock.calls.filter((c) => c[0] === '/api/v1/me/project-requests').map((c) => (c[1] as { body: { idempotency_key: string } }).body.idempotency_key)
     expect(keys).toHaveLength(3)
     expect(keys[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
     expect(keys[1]).toBe(keys[0])

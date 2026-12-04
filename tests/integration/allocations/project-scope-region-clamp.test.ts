@@ -1,26 +1,4 @@
 // @vitest-environment node
-/*
- * assertProjectScope's REGION CLAMP — proven at the ROUTE boundary.
- *
- * server/auth/project-scope.ts is the sole scope gate on six handlers that all
- * admit `manager` upstream. Its manager arm used to be a bare ltree prefix test
- * (`cou.path <@ session.orgPath`) with NO region term — while both of its SQL
- * twins wrap that same test in a region clamp (server/auth/allocation-scope.ts:57,
- * server/auth/org-subtree-scope.ts:51), precisely because org_unit paths are
- * unique only PER REGION (UNIQUE is `(region_id, code)`; nothing pins `path`).
- *
- * So: two regions whose org trees COLLIDE on the same paths ('shared',
- * 'shared.eng'). A manager homed at region A's 'shared.eng' satisfied the prefix
- * test against region B's project verbatim, and the gate let them through — to
- * read region B's project roster, and to WRITE region B's money.
- *
- * A module test cannot see this: the boundary only exists once a handler has
- * resolved a project and handed it to the gate. These call the real handlers.
- *
- * Also the twins' third conjunct, placedBelowRegionRootPredicate() (sea:auth:0004):
- * a manager whose OWN home is the region root has the whole region as a subtree
- * and is refused on every project in it.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -30,21 +8,17 @@ import allocationsPost from '../../../server/api/v1/allocations/index.post'
 import splitPost from '../../../server/api/v1/allocations/[id]/split.post'
 
 let t: TestDb
-// Region A — the caller's own region.
 let regionAId = ''
 let projAId = ''
 let poolAId = ''
 let mgrAId = ''
 let memberAId = ''
-// Region B — the foreign region, with a COLLIDING org path.
 let regionBId = ''
 let projBId = ''
 let poolBId = ''
 let memberBId = ''
 
-/** The colliding path: it exists in BOTH regions, on a genuinely parented unit. */
 const ENG_PATH = 'shared.eng'
-/** A range distinct from the fixtures' pools, so POST /allocations can't 409. */
 const FRESH_RANGE = '[2026-07-01T00:00:00+00,2026-08-01T00:00:00+00)'
 const POOL_RANGE = '[2026-05-01T00:00:00+00,2026-06-01T00:00:00+00)'
 
@@ -85,7 +59,6 @@ function ev(opts: { session: Session; method: 'GET' | 'POST'; params: Record<str
   return e as unknown as Parameters<typeof assignmentsGet>[0]
 }
 
-/** Manager homed at region A's 'shared.eng' — the exact path region B also has. */
 const mgrA = (): Session =>
   ({
     teammateId: mgrAId,
@@ -96,7 +69,6 @@ const mgrA = (): Session =>
     orgPath: ENG_PATH,
   }) as Session
 const adminA = (): Session => ({ ...mgrA(), email: 'admin.a@x.test', role: 'admin' }) as Session
-/** Manager homed at region A's ROOT ('shared'): the prefix test covers every unit in A. */
 const rootMgrA = (): Session => ({ ...mgrA(), email: 'root.mgr.a@x.test', orgPath: 'shared' }) as Session
 const orgWide = (): Session =>
   ({ ...mgrA(), email: 'gfin@x.test', role: 'platform-admin' }) as Session
@@ -110,9 +82,6 @@ async function makeRegion(code: string): Promise<{ regionId: string; engId: stri
     INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
     VALUES (${regionId}::uuid, NULL, 'shared'::ltree, 'default', 'Shared', 'bu', true)
     RETURNING id::text AS id`
-  // Genuinely PARENTED, so the caller homed here is a real least-privilege
-  // placement rather than a region root — the region clamp, not the (absent)
-  // root guard, is what this suite is measuring.
   const [eng] = await t.client<{ id: string }[]>`
     INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
     VALUES (${regionId}::uuid, ${root!.id}::uuid, ${ENG_PATH}::ltree, 'eng', 'Engineering', 'practice', true)
@@ -177,8 +146,6 @@ beforeAll(async () => {
   poolAId = await makePool(projAId)
   poolBId = await makePool(projBId)
 
-  // The premise this whole suite rests on: the two regions really do collide on
-  // the cost-owning unit path, so the ltree prefix test alone cannot separate them.
   const paths = await t.client<{ path: string; region_id: string }[]>`
     SELECT cou.path::text AS path, p.region_id::text AS region_id
     FROM project p JOIN org_unit cou ON cou.id = p.cost_owning_unit_id
@@ -192,7 +159,6 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // Undo anything a money test wrote, so each case starts from the fixture.
   await t.client`DELETE FROM allocation
     WHERE scope_type = 'project' AND scope_id IN (${projAId}::uuid, ${projBId}::uuid)
       AND (teammate_id IS NOT NULL OR effective = ${FRESH_RANGE}::tstzrange)`
@@ -255,9 +221,6 @@ describe('MONEY route — POST /allocations', () => {
 
 describe('MONEY route — POST /allocations/:id/split', () => {
   it('refuses a region-A manager per-dev caps on the region-B pool (403), and writes nothing', async () => {
-    // memberB IS a current assignee of projB, so without the region clamp this
-    // request completes and writes a cap row — the 422 assignee guard does not
-    // stand in for authorization.
     await expect(
       splitPost(
         ev({

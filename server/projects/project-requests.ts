@@ -1,15 +1,12 @@
-/*
- * Project requests (mig 0164, docs/design/project-requests/00-spec.md §3):
- * reads, the duplicate-name hint, and the inbox side of a request's life.
- *
- * The admin list page is the work queue; the inbox only notifies (A10). So
- * notifying never decides anything, and a decision closes every recipient's
- * copy of the request item.
- */
+import { createError } from 'h3'
 import { sql, type SQL } from 'drizzle-orm'
+import type { z } from 'zod'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
-import { dispatchInbox } from '../notifications/dispatch'
+import { notify, reportCondition, clearCondition } from '../alerts'
+import { recordAuditEvent } from '../db/audit'
+import { assertOrgUnitInRegion } from '../db/org-units'
+import type { ProjectRequestBody } from './schemas'
 import { LIKE_ESCAPE, escapeLikeLiteral } from '../utils/sql-like'
 
 type Tx = PostgresJsDatabase<typeof schema>
@@ -45,13 +42,10 @@ interface RowFields {
   decided_at: Date | null
   decision_note: string | null
   created_project_id: string | null
-  /** The project approval created, as it is NOW (the admin may have changed the proposal). */
   created_project_code: string | null
   created_project_name: string | null
 }
 
-// The index signature lets db.execute accept it; Omit<> must see RowFields
-// alone, or every key widens to unknown.
 type Row = RowFields & Record<string, unknown>
 
 export type ProjectRequestView = Omit<RowFields, 'end_date' | 'budget_from' | 'budget_to' | 'created_at' | 'decided_at'> & {
@@ -77,20 +71,12 @@ function toView(r: Row): ProjectRequestView {
 
 export interface ProjectRequestPage {
   requests: ProjectRequestView[]
-  /** Every request matching `where`, not only the ones on this page. */
   total: number
   offset: number
   limit: number
-  /** More matches follow this page (fetch `offset + limit`). */
   has_more: boolean
 }
 
-/**
- * Requests matching `where` (a predicate on alias `pr`): pending first, the
- * OLDEST pending first (the admin queue works from the front), then decided
- * ones newest first; `pr.id` breaks ties so pages never overlap or skip.
- * `total` is counted separately so a page past the end still reports it.
- */
 export async function listProjectRequestsPage(tx: Tx, where: SQL, limit = 200, offset = 0): Promise<ProjectRequestPage> {
   const rows = await tx.execute<Row>(sql`
     SELECT pr.id::text AS id, pr.status, pr.source,
@@ -134,10 +120,8 @@ export async function listProjectRequestsPage(tx: Tx, where: SQL, limit = 200, o
   }
 }
 
-/** Open requests one person may hold at once, so My projects can list them all. */
 export const MAX_PENDING_PER_REQUESTER = 20
 
-/** {@link listProjectRequestsPage}, the rows only. */
 export async function listProjectRequests(tx: Tx, where: SQL, limit = 200): Promise<ProjectRequestView[]> {
   return (await listProjectRequestsPage(tx, where, limit)).requests
 }
@@ -146,10 +130,108 @@ export async function loadProjectRequest(tx: Tx, id: string): Promise<ProjectReq
   return (await listProjectRequests(tx, sql`pr.id = ${id}::uuid`, 1))[0] ?? null
 }
 
-/**
- * Existing projects whose code or name shares a word (3+ characters) with
- * `name`, most shared words first — the duplicate hint on the request form.
- */
+export async function createProjectRequestTx(
+  tx: Tx,
+  requesterId: string,
+  body: z.infer<typeof ProjectRequestBody>,
+  ctx: { ip: string | null; ua: string | null },
+): Promise<ProjectRequestView> {
+  const pmId = body.proposed_pm_teammate_id ?? requesterId
+
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'project-request:' + requesterId}))`)
+
+  if (body.idempotency_key) {
+    const [prior] = await tx.execute<{ id: string; same: boolean }>(sql`
+      SELECT id::text AS id,
+             (display_name = ${body.display_name}
+              AND type = ${body.type}
+              AND region_id = ${body.region_id}::uuid
+              AND cost_owning_unit_id = ${body.cost_owning_unit_id}::uuid
+              AND suggested_code IS NOT DISTINCT FROM ${body.suggested_code ?? null}
+              AND wbs_code IS NOT DISTINCT FROM ${body.wbs_code || null}
+              AND end_date IS NOT DISTINCT FROM ${body.end_date ?? null}::timestamptz
+              AND proposed_pm_teammate_id = ${pmId}::uuid
+              AND budget_usd = ${body.budget.amount_usd}::numeric
+              AND budget_from = ${body.budget.from}::timestamptz
+              AND budget_to = ${body.budget.to}::timestamptz
+              AND justification = ${body.justification}) AS same
+      FROM project_request
+      WHERE requester_teammate_id = ${requesterId}::uuid AND idempotency_key = ${body.idempotency_key}::uuid
+    `)
+    if (prior) {
+      if (!prior.same) {
+        throw createError({
+          statusCode: 422,
+          statusMessage: 'This idempotency_key was already used for a different request. Send a new key for new content.',
+        })
+      }
+      return (await loadProjectRequest(tx, prior.id))!
+    }
+  }
+
+  await assertOrgUnitInRegion(tx, {
+    orgUnitId: body.cost_owning_unit_id,
+    regionId: body.region_id,
+    mustBeActive: true,
+    mustBeCostOwning: true,
+    statusMessage: 'cost_owning_unit_id is not an active Business Unit in this region',
+  })
+  const pm = [...(await tx.execute<{ ok: boolean }>(sql`
+    SELECT TRUE AS ok FROM teammate
+    WHERE id = ${pmId}::uuid AND is_active AND provisional IS NOT TRUE
+  `))][0]
+  if (!pm) {
+    throw createError({ statusCode: 422, statusMessage: 'The proposed project manager must be an existing, active teammate' })
+  }
+
+  const [open] = await tx.execute<{ n: number }>(sql`
+    SELECT COUNT(*)::int AS n FROM project_request
+    WHERE requester_teammate_id = ${requesterId}::uuid AND status = 'pending'
+  `)
+  if (Number(open?.n ?? 0) >= MAX_PENDING_PER_REQUESTER) {
+    throw createError({
+      statusCode: 409,
+      statusMessage: `You already have ${MAX_PENDING_PER_REQUESTER} project requests waiting. Withdraw one or wait for a decision.`,
+    })
+  }
+
+  const rows = await tx.execute<{ id: string }>(sql`
+    INSERT INTO project_request (
+      requester_teammate_id, suggested_code, display_name, type, region_id,
+      cost_owning_unit_id, wbs_code, end_date, proposed_pm_teammate_id,
+      budget_usd, budget_from, budget_to, justification, idempotency_key)
+    VALUES (
+      ${requesterId}::uuid, ${body.suggested_code ?? null}, ${body.display_name}, ${body.type},
+      ${body.region_id}::uuid, ${body.cost_owning_unit_id}::uuid, ${body.wbs_code || null},
+      ${body.end_date ?? null}::timestamptz, ${pmId}::uuid,
+      ${body.budget.amount_usd}::numeric, ${body.budget.from}::timestamptz, ${body.budget.to}::timestamptz,
+      ${body.justification}, ${body.idempotency_key ?? null}::uuid)
+    RETURNING id::text AS id
+  `)
+  const id = [...rows][0]!.id
+
+  await recordAuditEvent(tx, {
+    eventType: 'project-request-created',
+    actorTeammateId: requesterId,
+    subjectKind: 'project_request',
+    subjectId: id,
+    payload: {
+      display_name: body.display_name,
+      suggested_code: body.suggested_code ?? null,
+      region_id: body.region_id,
+      cost_owning_unit_id: body.cost_owning_unit_id,
+      proposed_pm_teammate_id: pmId,
+      budget_usd: body.budget.amount_usd,
+    },
+    ipAddress: ctx.ip,
+    userAgent: ctx.ua,
+  })
+
+  const created = (await loadProjectRequest(tx, id))!
+  await notifyRequestSubmitted(tx, created)
+  return created
+}
+
 export async function findSimilarProjects(
   tx: Tx,
   name: string,
@@ -176,15 +258,13 @@ export async function findSimilarProjects(
   return [...rows]
 }
 
-/** Tell the admins of the request's region (and platform-admins) a request is waiting. */
 export async function notifyRequestSubmitted(tx: Tx, req: ProjectRequestView): Promise<void> {
-  await dispatchInbox(tx, {
-    category: 'project-request',
-    subject: `Project request: ${req.display_name}`,
-    regionId: req.region_id,
-    relatedEntityKind: 'project_request',
-    relatedEntityId: req.id,
-    body: {
+  await reportCondition(
+    tx,
+    'project-request',
+    { key: `project-request:${req.id}`, regionId: req.region_id, teammateId: req.requester_teammate_id },
+    {
+      line: `Project request: ${req.display_name}`,
       requestId: req.id,
       displayName: req.display_name,
       requesterName: req.requester_name ?? req.requester_email,
@@ -192,22 +272,15 @@ export async function notifyRequestSubmitted(tx: Tx, req: ProjectRequestView): P
       unitName: req.unit_name,
       budgetUsd: req.budget_usd,
       actionHref: `/admin/project-requests/${req.id}`,
+      href: `/admin/project-requests/${req.id}`,
     },
-  })
+  )
 }
 
-/** Close every open copy of the request's inbox item, whoever received it (A10). */
-export async function closeRequestInboxItems(tx: Tx, requestId: string, byTeammateId: string): Promise<void> {
-  await tx.execute(sql`
-    UPDATE inbox_item
-       SET ack_state = 'resolved', ack_at = now(), ack_by = ${byTeammateId}::uuid
-     WHERE category = 'project-request'
-       AND related_entity_id = ${requestId}::uuid
-       AND ack_state NOT IN ('resolved', 'dismissed')
-  `)
+export async function closeRequestInboxItems(tx: Tx, requestId: string, _byTeammateId?: string): Promise<void> {
+  await clearCondition(tx, 'project-request', `project-request:${requestId}`)
 }
 
-/** Tell the requester their request was approved or rejected. */
 export async function notifyRequestDecided(
   tx: Tx,
   req: ProjectRequestView,
@@ -218,24 +291,21 @@ export async function notifyRequestDecided(
     projectName: string | null
   },
 ): Promise<void> {
-  await dispatchInbox(tx, {
-    category: 'project-request-decided',
-    severity: 'info',
-    subject:
+  const href = decision.projectCode ? `/projects/${encodeURIComponent(decision.projectCode)}` : '/projects'
+  await notify(tx, 'project-request-decided', req.requester_teammate_id, `project-request:${req.id}`, {
+    line:
       decision.status === 'approved'
         ? `Project request approved: ${req.display_name}`
         : `Project request not approved: ${req.display_name}`,
-    recipientTeammateIdHint: req.requester_teammate_id,
+    requestId: req.id,
+    displayName: req.display_name,
+    decision: decision.status,
+    note: decision.note,
+    projectCode: decision.projectCode,
+    projectName: decision.projectName,
+    actionHref: href,
+    href,
     relatedEntityKind: 'project_request',
     relatedEntityId: req.id,
-    body: {
-      requestId: req.id,
-      displayName: req.display_name,
-      decision: decision.status,
-      note: decision.note,
-      projectCode: decision.projectCode,
-      projectName: decision.projectName,
-      actionHref: decision.projectCode ? `/projects/${encodeURIComponent(decision.projectCode)}` : '/projects',
-    },
   })
 }

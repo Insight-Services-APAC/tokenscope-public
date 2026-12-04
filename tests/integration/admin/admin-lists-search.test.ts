@@ -1,19 +1,4 @@
 // @vitest-environment node
-/*
- * #582: Admin → Projects and Admin → Devices reach every row.
- *
- * Route tests (CLAUDE.md rule 10) for the two GET routes' new server search,
- * filters and offset paging. Both lists used to stop at their first window
- * (projects at 50, devices at the server default of 100) with nothing to refine
- * with. What must hold:
- *   - a search finds a row beyond the first window, and paging reaches the last;
- *   - every filter narrows the rows AND the total identically;
- *   - region scope still bounds every new parameter: a matching row in another
- *     region is never returned, and ?region= another region is still 403;
- *   - the devices "Silent" filter agrees with the row's own badge (the SQL
- *     predicate and projectInstanceRow must not drift);
- *   - a LIKE metacharacter in the search is literal.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -33,7 +18,6 @@ let ouB: string
 const ADMIN_A = '9a1e0000-0000-4000-8000-0000000005a1'
 const PROJECT_COUNT = 120
 const DEV_COUNT = 110
-// Device of the 110th teammate, enrolled FIRST so it sorts last (ts_start DESC).
 let lastDeviceId: string
 let silentDeviceId: string
 let cannotSendDeviceId: string
@@ -67,8 +51,6 @@ beforeAll(async () => {
     id: ADMIN_A, entraOid: 'oid-als-admin', email: 'als-admin@example.com', displayName: 'Admin A', role: 'admin', regionId: regionA, orgUnitId: ouA,
   })
 
-  // ── Projects: 120 in region A (P-001..P-120), plus a same-named foil in B.
-  // Every 10th has ended; every 4th has a budget.
   const now = Date.now()
   const projectRows = Array.from({ length: PROJECT_COUNT }, (_, i) => {
     const n = i + 1
@@ -102,8 +84,6 @@ beforeAll(async () => {
     code: 'P-119-B', codeHash: 'h-als-b', displayName: 'Project 119 in B', type: 'billable', regionId: regionB, costOwningUnitId: ouB,
   })
 
-  // ── Devices: 110 teammates in region A, one device each, enrolled oldest
-  // first for dev 110 so its device is the LAST row of the default order.
   const devs = await t.db
     .insert(schema.teammate)
     .values(
@@ -129,7 +109,6 @@ beforeAll(async () => {
       instanceId: deviceIds[i]!,
       principalOid: d.entraOid,
       teammateId: d.id,
-      // Dev 110 enrolled longest ago → last under ORDER BY ts_start DESC.
       tsStart: new Date(now - (DEV_COUNT - i) * 3_600_000 + (i === DEV_COUNT - 1 ? -60 * 86_400_000 : i === 7 ? -50 * 86_400_000 : 0)),
       tool: i === 5 ? 'copilot-cli' : 'claude-code',
       sessionTokenHash: `h-als-dev-${i}`,
@@ -146,10 +125,6 @@ beforeAll(async () => {
     sessionTokenHash: 'h-als-foil', regionId: regionB, orgUnitId: ouB, attestationState: 'unassigned',
   })
 
-  // Dev 1's device emitted an hour ago (sending); dev 2's two days ago (idle);
-  // dev 8's 40 days ago (not in use). Dev 110 was connected 60+ days ago and never
-  // used (not in use). Dev 7's credential is being rejected (cannot send). Every
-  // other live device was connected recently with no usage yet (idle).
   activeDeviceId = deviceIds[0]!
   silentDeviceId = deviceIds[1]!
   const [rc] = await t.db.select({ id: schema.rateCard.id, version: schema.rateCard.version }).from(schema.rateCard).limit(1)
@@ -239,7 +214,6 @@ describe('GET /api/v1/admin/projects: search, filters, paging (#582)', () => {
   it('searches the display name too, with LIKE metacharacters taken literally', async () => {
     const pct = await projects(`q=${encodeURIComponent('100%_')}`)
     expect(pct.projects.map((p) => p.code)).toEqual(['P-077'])
-    // A bare "%" would match everything if it were not escaped.
     const bare = await projects(`q=${encodeURIComponent('%')}`)
     expect(bare.projects.map((p) => p.code)).toEqual(['P-077'])
   })
@@ -268,7 +242,6 @@ describe('GET /api/v1/admin/projects: search, filters, paging (#582)', () => {
     expect(noBudget.total).toBe(PROJECT_COUNT - PROJECT_COUNT / 4)
     expect(noBudget.projects.every((p) => !p.has_budget)).toBe(true)
 
-    // Combined: ended AND no budget. Ended = multiples of 10; budget = multiples of 4.
     const both = await projects('status=ended&budget=none&limit=200')
     expect(both.projects.map((p) => p.code)).toEqual(['P-010', 'P-030', 'P-050', 'P-070', 'P-090', 'P-110'])
     expect(both.total).toBe(6)
@@ -323,11 +296,9 @@ describe('GET /api/v1/admin/instances: search, filters, paging (#582)', () => {
     expect(idle.instances.map((i) => i.instance_id)).toContain(silentDeviceId)
     expect(idle.total).toBe(DEV_COUNT - 5)
 
-    // The filter and the row's own state agree row for row.
     for (const [state, page] of Object.entries({ revoked, sending, 'cannot-send': cannot, 'not-in-use': notInUse, idle })) {
       expect(page.instances.every((i) => i.state === state)).toBe(true)
     }
-    // The five states partition the region.
     expect(revoked.total + sending.total + cannot.total + notInUse.total + idle.total).toBe(DEV_COUNT)
   })
 

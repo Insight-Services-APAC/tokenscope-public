@@ -1,10 +1,3 @@
-/*
- * The telemetry-cap ops alert compares today's ingestion against
- * TELEMETRY_DAILY_CAP_GB. That number must be the one that actually caps the
- * telemetry workspace, so it travels from the Bicep value that sets the cap
- * rather than being stated twice (docs/design/scaling-to-1000-users.md 0.5).
- * Every hop is a plain string in Bicep; none fails a deploy when crossed.
- */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'

@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * is-main.mjs — a script reached through a symlinked directory still runs.
- *
- * Node realpaths the main module before loading it, so `import.meta.url` is the
- * real file while `process.argv[1]` is the path as invoked. The old string
- * compare made every hook and command exit 0 having done nothing whenever the
- * install path crossed a symlink (first seen as the macOS CI job, where
- * tmpdir() is /var -> /private/var). Scripts are run here through an explicit
- * link, so the guard is exercised on every OS — not only on the one whose temp
- * dir happens to be a symlink — and a source scan keeps the string compare from
- * coming back in any one script.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, cpSync, symlinkSync, writeFileSync, realpathSync, readdirSync, readFileSync } from 'node:fs'
@@ -34,7 +22,6 @@ beforeAll(() => {
     "import { isMainModule } from './is-main.mjs'\nif (isMainModule(import.meta.url)) process.stdout.write('ran')\n",
   )
   linkDir = join(root, 'link')
-  // A junction needs no privilege on Windows; elsewhere the type is ignored.
   symlinkSync(realDir, linkDir, 'junction')
 })
 
@@ -62,8 +49,6 @@ describe('isMainModule', () => {
   })
 
   it('a real script (copilot-redeem.mjs) reached through the link runs main()', () => {
-    // With no arguments main() refuses before touching the network or any
-    // store. Before the fix this exited 0 with no output at all.
     let out: string
     let status = 0
     try {

@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/projects — the region-scoped projects list. Focus: the
- * `allocation_id` field that drives the Admin → Projects "Budget" deep-link
- * (to the allocation editor's top-up control).
- *
- * Load-bearing case (plan adversarial R1 / H1): for a per_dev_fixed project,
- * per-developer caps are ALSO allocation_kind='baseline' rows — only teammate_id
- * distinguishes them — and split.post.ts gives every cap the SAME effective window
- * as the pool baseline. So `ORDER BY lower(effective) DESC LIMIT 1` over
- * kind='baseline' alone is non-deterministic and can land on a developer cap.
- * allocation_id MUST be the shared POOL baseline (teammate_id IS NULL), never a cap.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -25,7 +13,6 @@ let adminId: string
 let devX: string
 let devY: string
 
-// Per-dev caps share the pool's window (split.post.ts) — same lower(effective).
 const WINDOW = '[2026-01-01,2099-01-01)'
 
 beforeAll(async () => {
@@ -73,7 +60,6 @@ async function auditId(): Promise<string> {
     .returning()
   return e!.id
 }
-/** Insert a baseline allocation; teammateId set = a per-developer cap, null = the shared pool. */
 async function addBaseline(projectId: string, opts: { teammateId?: string; budget?: string } = {}): Promise<string> {
   const [a] = await t.db
     .insert(schema.allocation)
@@ -140,13 +126,8 @@ async function list(): Promise<ProjRow[]> {
 describe('GET /api/v1/admin/projects — allocation_id (Budget deep-link)', () => {
   it('per_dev_fixed project: allocation_id is the SHARED POOL baseline, never a developer cap (H1)', async () => {
     const id = await mkProject('BL-PERDEV')
-    // Insert a cap BEFORE the pool (and one after). All three are kind='baseline'
-    // in the SAME effective window, so lower(effective) ties — without the
-    // teammate_id IS NULL guard the LIMIT 1 falls to heap/insertion order and would
-    // return capX (inserted first), NOT the pool. This ordering makes the test
-    // genuinely FAIL if the guard regresses (verified: guard-removed → returns capX).
     const capX = await addBaseline(id, { teammateId: devX, budget: '200.00' })
-    const pool = await addBaseline(id) // teammate_id NULL — the shared pool
+    const pool = await addBaseline(id)
     const capY = await addBaseline(id, { teammateId: devY, budget: '200.00' })
     const row = (await list()).find((r) => r.id === id)!
     expect(row.has_budget).toBe(true)

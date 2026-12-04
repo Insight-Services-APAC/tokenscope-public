@@ -1,11 +1,4 @@
 // @vitest-environment node
-/*
- * Project lifecycle admin endpoints (docs/design/project-lifecycle.md):
- *   - PATCH /admin/projects/:id end_date  → set (end-now / plan) + clear (reopen)
- *   - DELETE /admin/projects/:id          → hard delete only when 4-way empty (D4)
- *   - region scope (D8): a region admin can't end/delete outside their region
- *   - code-burn (D6): a code flagged burned in the deletion audit is rejected
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -143,8 +136,6 @@ describe('DELETE — four-way emptiness (D4)', () => {
       scopeType: 'project', scopeId: id, budgetUsd: '500.00',
       effective: '[2026-01-01,2099-01-01)', allocationKind: 'baseline', auditEventId: evt!.id,
     })
-    // A polymorphic inbox item pointing at the project (e.g. ending-soon) must
-    // also be cleared, or it dangles at a vanished project.
     await t.db.insert(schema.inboxItem).values({
       recipientTeammateId: devId, category: 'project-ending-soon', subject: 'ends soon',
       body: {}, relatedEntityKind: 'project', relatedEntityId: id,
@@ -210,7 +201,6 @@ describe('POST — cost-owning unit', () => {
 
 describe('code-burn (D6)', () => {
   it('rejects a code burned by a prior attributed-then-deleted project, override allows it', async () => {
-    // Simulate the deletion audit a future admin-override delete would write.
     await t.client.unsafe(
       `INSERT INTO audit_event (event_type, subject_kind, payload)
        VALUES ('project-deleted','project','{"code":"PL-BURNED","had_attribution":true}'::jsonb)`,
@@ -223,11 +213,6 @@ describe('code-burn (D6)', () => {
   })
 })
 
-/*
- * Code-scanning #1394: project names are serialised verbatim into MCP tool
- * results (list_my_projects), so they are bounded at BOTH layers — the route
- * validator (shared/schemas/display-text.ts) and a CHECK (mig 0155).
- */
 describe('display-name bounds (#1394)', () => {
   it('PATCH rejects a control character in display_name / client_facing_name (400)', async () => {
     const id = await mkProject('PL-CTRL')
@@ -240,7 +225,6 @@ describe('display-name bounds (#1394)', () => {
     await expect(
       patchHandler(ev({ method: 'PATCH', id, body: { client_facing_name: 'x'.repeat(201) }, session: adminA() })),
     ).rejects.toMatchObject({ statusCode: 400 })
-    // Unicode and punctuation still pass.
     await patchHandler(ev({ method: 'PATCH', id, body: { client_facing_name: 'Café — Ålesund (Ⅱ)' }, session: adminA() }))
   })
 
@@ -261,7 +245,6 @@ describe('display-name bounds (#1394)', () => {
     await expect(
       t.client`UPDATE project SET client_facing_name = ${'y'.repeat(201)} WHERE id = ${id}::uuid`,
     ).rejects.toMatchObject({ code: '23514' })
-    // NULL is "not set" and passes.
     await t.client`UPDATE project SET client_facing_name = NULL WHERE id = ${id}::uuid`
   })
 

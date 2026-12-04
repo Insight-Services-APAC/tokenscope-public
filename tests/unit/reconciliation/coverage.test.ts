@@ -1,10 +1,3 @@
-/*
- * Pure unit tests for the seven-state GitHub enterprise-org coverage classifier
- * (server/reconciliation/coverage.ts) — no DB, no network. Pins the exact precedence
- * table from docs/design/usage-completeness-and-provider-governance.md §6, including
- * the census-independent/dependent split the design doc itself calls out as an
- * apparent (and resolved) contradiction.
- */
 import { describe, it, expect } from 'vitest'
 import {
   classifyOrgCoverage,
@@ -18,7 +11,6 @@ import {
 const ENT = 'ent-1'
 const OTHER_ENT = 'ent-2'
 
-/** A fully-onboarded, healthy baseline — each test overrides only what it needs. */
 function baseFacts(overrides: Partial<OrgCoverageFacts> = {}): OrgCoverageFacts {
   return {
     providerOrgId: 'row-1',
@@ -122,8 +114,6 @@ describe('classifyOrgCoverage — precedence (first match wins)', () => {
 })
 
 describe('classifyOrgCoverage — census-independent vs census-dependent (the "authoritative fallback")', () => {
-  // §6: "mislinked, suspended, not-onboarded, and connected... remain reportable per
-  // org" even when the census is down; "stale" and "not-installed" become undecidable.
   it('degraded (no census): a KNOWN org confirmed suspended is still reported suspended, not coverage-unknown', () => {
     expect(classifyOrgCoverage(baseFacts({ censusAvailable: false, inCensus: false, installation: 'suspended' }))).toBe(
       'suspended',
@@ -187,7 +177,6 @@ describe('summariseEnterpriseCoverage — denominator is a SEPARATE claim from p
     const summary = summariseEnterpriseCoverage(states, { censusAvailable: false, censusCapped: false, censusSize: 0 })
     expect(summary.denominator).toBeNull()
     expect(summary.connected).toBe(0)
-    // Every state key is present and zeroed — never an absent key rendering as undefined.
     for (const s of COVERAGE_STATES) expect(summary.states[s]).toBe(0)
   })
 
@@ -199,8 +188,6 @@ describe('summariseEnterpriseCoverage — denominator is a SEPARATE claim from p
   })
 
   it('denominator is the AUTHORITATIVE census size, not the observed-org count, when uncapped', () => {
-    // Two connected + one stale (a row the census no longer lists) — censusSize (12)
-    // is the enterprise's real org count; the stale straggler must not inflate it.
     const states: CoverageState[] = ['connected', 'connected', 'stale']
     const summary = summariseEnterpriseCoverage(states, { censusAvailable: true, censusCapped: false, censusSize: 12 })
     expect(summary.denominator).toBe(12)
@@ -209,9 +196,6 @@ describe('summariseEnterpriseCoverage — denominator is a SEPARATE claim from p
   })
 
   it('an empty, genuinely-empty enterprise with a WORKING census legitimately reports 0 of 0', () => {
-    // The difference from the "no false 0-of-0" test above: censusAvailable is TRUE
-    // here (the call actually succeeded and confirmed zero orgs), so 0 is an honest
-    // claim, not a fabricated one from absence of signal.
     const summary = summariseEnterpriseCoverage([], { censusAvailable: true, censusCapped: false, censusSize: 0 })
     expect(summary.denominator).toBe(0)
   })

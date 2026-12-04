@@ -1,17 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * ProviderOrgDialog + ProviderEnterpriseDialog — the reconciliation-provider
- * onboarding modals that replace the seed.ts templates.
- *
- * Contract under test (the load-bearing UX, not pixel layout):
- *  - ProviderOrgDialog anthropic path: Discover button gates on a valid
- *    credential name; a 200 auto-fills the (read-only) org id + variant and a
- *    note; a 422 surfaces the SAFE classified reason inline (no raw error/key).
- *  - ProviderOrgDialog github path: shows the enterprise picker (github-only),
- *    hides the credential/discover fields, and POSTs api_kind=null.
- *  - ProviderEnterpriseDialog: rejects a mixed-case github slug client-side
- *    (the submit stays disabled) and surfaces a served 409 inline.
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ProviderOrgDialog from '../../../app/components/admin/ProviderOrgDialog.vue'
@@ -44,10 +31,8 @@ describe('ProviderOrgDialog — anthropic discover flow', () => {
     })
     await flushPromises()
 
-    // Anthropic is the default provider → discover surface is present.
     const discoverBtn = wrapper.find('[data-testid="po-discover"]')
     expect(discoverBtn.exists()).toBe(true)
-    // Disabled until a valid credential name is typed.
     expect(discoverBtn.attributes('disabled')).toBeDefined()
 
     await wrapper.find('[data-testid="po-cred"]').setValue('acme-admin-key')
@@ -56,12 +41,10 @@ describe('ProviderOrgDialog — anthropic discover flow', () => {
     await wrapper.find('[data-testid="po-discover"]').trigger('click')
     await flushPromises()
 
-    // Called the discover endpoint with the credential name.
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v1/admin/reconciliation/anthropic/discover',
       expect.objectContaining({ method: 'POST', body: { credentialSecretName: 'acme-admin-key' } }),
     )
-    // Auto-filled + read-only org id, success note, variant switched.
     const orgId = wrapper.find('[data-testid="po-org-id"]')
     expect((orgId.element as HTMLInputElement).value).toBe('org-discovered-123')
     expect(orgId.attributes('readonly')).toBeDefined()
@@ -84,7 +67,6 @@ describe('ProviderOrgDialog — anthropic discover flow', () => {
     const err = wrapper.find('[data-testid="po-discover-error"]')
     expect(err.exists()).toBe(true)
     expect(err.text().toLowerCase()).toContain('forbidden')
-    // The org id was NOT auto-filled on failure.
     expect((wrapper.find('[data-testid="po-org-id"]').element as HTMLInputElement).value).toBe('')
   })
 
@@ -97,12 +79,10 @@ describe('ProviderOrgDialog — anthropic discover flow', () => {
     })
     await flushPromises()
 
-    // Starts on github, has no anthropic option, and says why.
     const select = wrapper.find('[data-testid="po-provider"]')
     expect((select.element as HTMLSelectElement).value).toBe('github')
     expect(select.findAll('option').map((o) => o.attributes('value'))).toEqual(['github'])
     expect(wrapper.find('[data-testid="po-anthropic-platform-only"]').exists()).toBe(true)
-    // No credential field, no Discover, nothing fetched.
     expect(wrapper.find('[data-testid="po-cred"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="po-discover"]').exists()).toBe(false)
     expect(fetchMock).not.toHaveBeenCalled()
@@ -122,17 +102,14 @@ describe('ProviderOrgDialog — github path', () => {
     await wrapper.find('[data-testid="po-provider"]').setValue('github')
     await flushPromises()
 
-    // Credential/discover fields gone; github org id + enterprise picker present.
     expect(wrapper.find('[data-testid="po-discover"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="po-org-id-gh"]').exists()).toBe(true)
     const picker = wrapper.find('[data-testid="po-enterprise"]')
     expect(picker.exists()).toBe(true)
-    // Only the github enterprise is offered (anthropic filtered out) + the "none" option.
     const options = picker.findAll('option')
     expect(options.map((o) => o.text()).join(' ')).toContain('Acme (GitHub)')
     expect(options.map((o) => o.text()).join(' ')).not.toContain('Acme (Anthropic)')
 
-    // ADR-0010 D4: the github org→region home picker is present and offers the regions.
     const regionPicker = wrapper.find('[data-testid="po-region"]')
     expect(regionPicker.exists()).toBe(true)
     expect(regionPicker.findAll('option').map((o) => o.text()).join(' ')).toContain('APAC')
@@ -169,7 +146,6 @@ describe('ProviderEnterpriseDialog — Copilot billing (ADR-0010 D1/D2)', () => 
     const wrapper = mount(ProviderEnterpriseDialog, { props: { open: true, target: null } })
     await flushPromises()
 
-    // Default provider is github → Copilot billing section is present.
     expect(wrapper.find('[data-testid="pe-copilot-billing"]').exists()).toBe(true)
     await wrapper.find('[data-testid="pe-external-id"]').setValue('acme-corp')
     await wrapper.find('[data-testid="pe-display-name"]').setValue('Acme')
@@ -191,7 +167,6 @@ describe('ProviderEnterpriseDialog — Copilot billing (ADR-0010 D1/D2)', () => 
     vi.stubGlobal('$fetch', vi.fn())
     const wrapper = mount(ProviderEnterpriseDialog, { props: { open: true, target: null } })
     await flushPromises()
-    // Default provider github → section visible; switching to anthropic hides it reactively.
     expect(wrapper.find('[data-testid="pe-copilot-billing"]').exists()).toBe(true)
     await wrapper.find('[data-testid="pe-provider"]').setValue('anthropic')
     await flushPromises()
@@ -224,7 +199,6 @@ describe('ProviderEnterpriseDialog', () => {
       props: { open: true, target: null },
     })
     await flushPromises()
-    // Default provider is github.
     await wrapper.find('[data-testid="pe-external-id"]').setValue('Acme-Corp')
     await wrapper.find('[data-testid="pe-display-name"]').setValue('Acme')
     await flushPromises()

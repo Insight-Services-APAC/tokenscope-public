@@ -1,18 +1,4 @@
 <script setup lang="ts">
-/*
- * BackfillDialog — enqueue an on-demand historical provider-usage pull for a
- * single RECONCILED scope (an anthropic provider_org or a github
- * provider_enterprise). Mirrors ProviderOrgDialog's create path: one POST to
- * .../reconciliation/backfill, server validation surfaced inline, no key value
- * ever carried.
- *
- * The steady-state reconciliation-sync pulls only [yesterday, today]; this lets
- * an admin choose a window so §A surfaces older unaccounted-usage days to tag.
- * The server sets endDate = today; we only collect startDate, constrained to the
- * last 90 days (min/max computed client-side to match the server window).
- *
- * A11y mirrors ProviderOrgDialog / SetBudgetDialog.
- */
 import { ref, computed, type Ref } from 'vue'
 import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
@@ -28,7 +14,6 @@ export interface BackfillTarget {
 }
 
 const props = defineProps<{
-  /* null = closed; a target = open against that scope. */
   target: BackfillTarget | null
 }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
@@ -36,7 +21,6 @@ const emit = defineEmits<{ close: []; saved: [] }>()
 const MAX_BACKFILL_DAYS = 90
 const DEFAULT_BACKFILL_DAYS = 30
 
-/** YYYY-MM-DD for UTC midnight `daysAgo` days before today. */
 function ymdDaysAgo(daysAgo: number): string {
   const d = new Date()
   const utc = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()))

@@ -1,16 +1,4 @@
-/*
- * DELETE /api/v1/admin/regions/:id — hard-delete a region
- * (admin-region-lifecycle).
- *
- * platform-admin ONLY. A hard DELETE is only permitted when the region is
- * EMPTY: no teammate, project or other row references it, and its only units
- * are the two every region gets (the parentless `default` root and the
- * `__UNPLACED__` holding node), which are deleted with it. Otherwise we refuse
- * with a 409 that names the counts so the operator knows exactly what to
- * reassign/remove first. Unlike org_unit (soft-retire via retired_at), region has no
- * retire path — it's either empty-and-deletable or it stays.
- */
-import { defineEventHandler, createError, getRequestIP, getHeader } from 'h3'
+import { createError, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
@@ -20,14 +8,16 @@ import { requireUuidParam } from '../../../../utils/require-uuid-param'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { pgErrorTable } from '../../../../db/pg-error'
 import { UNPLACED_UNIT_CODE } from '../../../../../shared/placement/holding-nodes'
+import { defineDecisionWritingHandler } from '../../../../reconciliation/open-decisions-refresh'
+import { clientAddress } from '../../../../utils/client-address'
 
-export default defineEventHandler(async (event) => {
+export default defineDecisionWritingHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
 
   const regionId = requireUuidParam(event, 'id', 'region id')
 
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
@@ -48,17 +38,6 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Count EVERY table that FKs onto region.id. Only a fully empty region may
-    // be deleted. Missing any of these would let the DELETE hit a raw FK
-    // constraint and 500 instead of returning this clean 409 (adversarial R1
-    // M2). activity_type is the trap: it is region-scoped but independent of
-    // teammates/units/projects, so a region can hold one with all other counts
-    // zero. attribution_record + instance_attestation also FK region_id.
-    // directory_region_rule + region_leader (mig 0068 → 0089) also FK region_id
-    // with a NO-ACTION posture (never CASCADE — that would silently drop curated
-    // region-derivation config and re-scope spend). Without them here, deleting
-    // a region that still has a region rule or an (active OR revoked) leader
-    // 500s on a raw 23503 instead of returning this clean 409.
     const counts = await tx.execute<{
       org_units: string
       teammates: string
@@ -80,8 +59,6 @@ export default defineEventHandler(async (event) => {
         (SELECT COUNT(*) FROM instance_attestation WHERE region_id = ${regionId}::uuid)::text AS instance_attestations,
         (SELECT COUNT(*) FROM directory_region_rule WHERE region_id = ${regionId}::uuid)::text AS region_rules,
         (SELECT COUNT(*) FROM region_leader WHERE region_id = ${regionId}::uuid)::text AS region_leaders,
-        -- allocation.scope_id has no FK (it is polymorphic), so no constraint
-        -- would stop the delete orphaning a budget on the region or its units.
         (SELECT COUNT(*) FROM allocation
           WHERE (scope_type = 'region' AND scope_id = ${regionId}::uuid)
              OR (scope_type = 'cou' AND scope_id IN (SELECT id FROM org_unit WHERE region_id = ${regionId}::uuid)))::text AS allocations
@@ -124,20 +101,11 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // TOCTOU (API-11): a referencing row can be created between the
-    // emptiness counts above and this DELETE. The NO-ACTION FKs then
-    // reject the delete with 23503 — translate to the same clean 409 the
-    // pre-check gives (the projects/[id].delete house pattern).
-    // The region's own two units go first, children before the root. No FK onto
-    // org_unit cascades, so anything still pointing at either one fails with
-    // 23503 and gets the same 409.
     try {
       await tx.execute(sql`DELETE FROM org_unit WHERE region_id = ${regionId}::uuid AND parent_id IS NOT NULL`)
       await tx.execute(sql`DELETE FROM org_unit WHERE region_id = ${regionId}::uuid`)
       await tx.execute(sql`DELETE FROM region WHERE id = ${regionId}::uuid`)
     } catch (err: unknown) {
-      // Name the table that still points here: the counts above cover the common
-      // references, not every FK (rate cards, provider orgs, …).
       const table = pgErrorTable(err)
       translatePgConstraintError(err, {
         '23503': {

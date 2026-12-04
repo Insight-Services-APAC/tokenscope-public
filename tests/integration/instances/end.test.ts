@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * POST /api/v1/instances/{instanceId}/end — OAuth-ONLY (ADR-0005; the legacy
- * session-token auth was removed). Coverage (R2 M1 — the auth-critical rewrite
- * was previously untested):
- *   - owner's emit token → closes (204), sets ts_actual_end.
- *   - non-owner's emit token → 404, byte-identical to an unknown id (S5,
- *     de1c74d — the 403 ownership oracle was deliberately collapsed).
- *   - bogus bearer → 401.
- *   - double-end by the owner → idempotent 204.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -114,12 +104,10 @@ describe('POST /instances/:id/end — OAuth-only', () => {
       data?: unknown
     }
     expect(notOwned.statusCode).toBe(404)
-    // Byte-identical to an unknown id — a 403 (or any body difference) here
-    // would re-open the ownership oracle S5 deliberately closed (de1c74d).
     expect(
       { statusCode: notOwned.statusCode, statusMessage: notOwned.statusMessage, data: notOwned.data },
     ).toEqual({ statusCode: unknown.statusCode, statusMessage: unknown.statusMessage, data: unknown.data })
-    expect(await tsActualEnd(instanceId)).toBeNull() // untouched
+    expect(await tsActualEnd(instanceId)).toBeNull()
   })
 
   it('401s a bogus bearer (OAuth-only; no legacy session-token path)', async () => {

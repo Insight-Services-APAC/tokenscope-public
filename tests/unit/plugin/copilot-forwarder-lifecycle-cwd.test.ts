@@ -1,18 +1,4 @@
-/**
- * forwarder-lifecycle resolveProjectDir — regression guard.
- *
- * Copilot runs the SessionStart/Stop hooks with cwd = the PLUGIN install dir, NOT the
- * project. It passes the project root as COPILOT_PROJECT_DIR (and CLAUDE_PROJECT_DIR for
- * compat). The per-project forwarder must take its cwd from that env — using
- * process.cwd() points the forwarder at the plugin dir, so it tails an empty span file
- * and nothing forwards (the bug found in dogfood against Copilot CLI 1.0.60).
- *
- * The hook's action dispatch is guarded behind an isDirectRun check, so importing the
- * module here is inert (no enrol / spawn / process.exit).
- */
 import { describe, it, expect, afterEach } from 'vitest'
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — mjs import resolved by Vitest
 const { resolveProjectDir } = await import('../../../copilot-plugin/hooks/forwarder-lifecycle.mjs')
 
 describe('resolveProjectDir — project root comes from env, not the plugin-dir cwd', () => {

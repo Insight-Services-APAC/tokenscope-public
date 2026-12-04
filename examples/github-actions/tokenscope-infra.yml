@@ -68,6 +68,14 @@ jobs:
       GH_PAT_2: ${{ secrets.GH_PAT_2 }}
       GH_PAT_3: ${{ secrets.GH_PAT_3 }}
       GH_APP_KEY_1: ${{ secrets.GH_APP_KEY_1 }}
+      # Optional alert email seeds (DEPLOY-AZURE.md, Alert email). The example parameter
+      # files read these with a default of '', so an unset one is empty and is skipped:
+      # what-if and apply see them through the parameter file, no flag needed. They seed
+      # Key Vault only when the secret is first created; later values are ignored (rotate
+      # in Admin, System).
+      MAIL_SMTP_USERNAME: ${{ secrets.MAIL_SMTP_USERNAME }}
+      MAIL_SMTP_PASSWORD: ${{ secrets.MAIL_SMTP_PASSWORD }}
+      MAIL_STOP_LINK_SECRET: ${{ secrets.MAIL_STOP_LINK_SECRET }}
       # DEPRECATED: the earlier named GitHub secrets, still passed for now so a
       # deployment that set them keeps working (CHANGELOG.md has the upgrade note).
       GH_PAT_PARTNER_DEMO: ${{ secrets.GH_PAT_PARTNER_DEMO }}

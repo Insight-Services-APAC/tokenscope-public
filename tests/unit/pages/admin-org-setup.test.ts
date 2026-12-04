@@ -1,14 +1,8 @@
 // @vitest-environment happy-dom
-/*
- * /admin/org-setup and its Admin home card. `$fetch` (a small fake server) and
- * `useLazyFetch` are the only fakes; the page, its step components and the
- * composables run for real.
- */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { ref, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import OrgSetupPage from '../../../app/pages/admin/org-setup.vue'
-import OrgSetupHomeCard from '../../../app/components/admin/OrgSetupHomeCard.vue'
 import type {
   OrgSetupDecision,
   OrgSetupDecisionsResponse,
@@ -17,8 +11,10 @@ import type {
   OrgSetupUnitResult,
   OrgTreeResponse,
 } from '../../../shared/org-setup/contract'
-import type { PlacementCheckResponse, PlacementCheckRow } from '../../../shared/placement/placement-check'
+import type { PlacementApplySetRequest, PlacementApplySetResponse, PlacementCheckRow } from '../../../shared/placement/placement-check'
+import { rowsToApply } from '../../../shared/placement/placement-check-filter'
 import { APAC, EMEA, U_CORE, U_EDGE, U_FAR, U_UNPLACED, checkRow, group, side, tree, uuid } from '../helpers/org-setup-fixture'
+vi.mock('../../../app/composables/useAlertCounts', async (orig) => ({ ...(await orig<typeof import('../../../app/composables/useAlertCounts')>()), refreshPlacementBadge: vi.fn() }))
 
 interface Call {
   url: string
@@ -36,7 +32,6 @@ let server: {
   leaders: Record<string, { id: string; leader_oid: string }[]>
   pass: (body: { retryFailed?: boolean }) => Promise<unknown>
   units: (items: OrgSetupUnitItem[]) => OrgSetupUnitResult[]
-  /** DELETE of an owner or a region leader. */
   revoke: () => Promise<unknown>
   search: { oid: string; email: string; display_name: string; department: null; job_title: null }[]
 }
@@ -60,8 +55,9 @@ async function route(url: string, opts: { method?: string; body?: unknown } = {}
   if (url === '/api/v1/admin/org-setup/units') return { results: server.units((opts.body as { items: OrgSetupUnitItem[] }).items) }
   if (url === '/api/v1/admin/org-setup/dismissals') return { created: true }
   if (url === '/api/v1/admin/placement-check/pass') return server.pass((opts.body ?? {}) as { retryFailed?: boolean })
-  if (url === '/api/v1/admin/placement-check' && method === 'GET') {
-    return { cycle: null, remaining: 0, failedThisCycle: 0, evidenceAge: { oldest: null, newest: null }, summary: [], rows: server.checkRows } satisfies PlacementCheckResponse
+  if (url === '/api/v1/admin/placement-check/apply-set' && method === 'POST') {
+    const body = opts.body as PlacementApplySetRequest
+    return { rows: rowsToApply(server.checkRows, body.groups, new Set(body.manualIds ?? [])) } satisfies PlacementApplySetResponse
   }
   if (url === '/api/v1/admin/placement-check/apply') {
     const items = (opts.body as { items: { teammateId: string }[] }).items
@@ -88,6 +84,8 @@ const STUBS = {
 function stubGlobals(role = 'platform-admin') {
   vi.stubGlobal('definePageMeta', () => {})
   vi.stubGlobal('useSession', () => ({ session: ref({ role }) }))
+  vi.stubGlobal('refreshNuxtData', vi.fn(async () => {}))
+  vi.stubGlobal('useNuxtData', () => ({ data: ref(null) }))
   vi.stubGlobal('$fetch', fetchMock)
   vi.stubGlobal('useLazyFetch', (url: string, opts: { immediate?: boolean } = {}) => {
     const source = () => (url.endsWith('/tree') ? server.tree : url.endsWith('/decisions') ? server.decisions : url.endsWith('/settings') ? server.tree.settings : null)
@@ -135,8 +133,6 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
-
-// ── Step 1 ───────────────────────────────────────────────────────────────────
 
 describe('step 1: top of the organisation', () => {
   async function pickTop(w: VueWrapper) {
@@ -285,8 +281,6 @@ describe('step 1: top of the organisation', () => {
   })
 })
 
-// ── Step 2 ───────────────────────────────────────────────────────────────────
-
 async function openRegions(): Promise<VueWrapper> {
   const w = await mountPage()
   await w.find(tid('org-setup-overview-regions')).trigger('click')
@@ -329,7 +323,6 @@ describe('step 2: regions', () => {
     expect(lastPreviewBody()).toEqual({ leaders: [{ oid: 'oid-a', regionId: EMEA }], newUnits: [] })
     expect(w.find(tid('org-setup-region-change-oid-a')).text()).toContain('35 move from APAC to EMEA')
     expect(w.find(tid('org-setup-preview-status')).text()).toBe('')
-    // 5 of 40 are in EMEA today: not "most".
     expect(w.find(tid('org-setup-region-most-oid-a')).exists()).toBe(false)
   })
 
@@ -365,7 +358,6 @@ describe('step 2: regions', () => {
     await w.find(tid('org-setup-region-pick-oid-a')).setValue('__split')
     expect(w.find(tid('org-setup-region-row-oid-a2')).exists()).toBe(true)
     expect(w.find(tid('org-setup-region-owns-oid-a2')).text()).toBe('Their people follow their Business Unit, Core.')
-    // The split option is not a pick.
     expect(lastPreviewBody()).toEqual({ leaders: [], newUnits: [] })
   })
 
@@ -384,8 +376,6 @@ describe('step 2: regions', () => {
     expect(lastPreviewBody()).toEqual({ leaders: [{ oid: 'oid-e', regionId: uuid(800) }], newUnits: [] })
   })
 })
-
-// ── Step 3 ───────────────────────────────────────────────────────────────────
 
 async function openUnits(regionId = APAC): Promise<VueWrapper> {
   const w = await mountPage()
@@ -435,7 +425,6 @@ describe('step 3: business units', () => {
     vi.useFakeTimers()
     const w = await openUnits()
     await w.find(tid('org-setup-unit-check-oid-a1a')).setValue(true)
-    // Ben Cloud becomes EMEA's leader: Cat Lee now shows on the EMEA tab too.
     await w.find(tid('org-setup-step-regions')).trigger('click')
     await w.find(tid('org-setup-region-pick-oid-a')).setValue('__split')
     await w.find(tid('org-setup-region-pick-oid-a1')).setValue(EMEA)
@@ -477,8 +466,6 @@ describe('step 3: business units', () => {
 
   it('a save whose reply was lost still counts once the tree shows the owner owning the unit', async () => {
     vi.useFakeTimers()
-    // The first POST committed but its reply never arrived: the retry is refused, and
-    // the refreshed tree now shows Eve owning a unit in APAC.
     server.units = (items) => {
       const node = server.tree.nodes.find((n) => n.oid === 'oid-a2a')!
       node.owns = [{ orgUnitId: 'id-lost', name: "Eve Ng's team", regionId: APAC }]
@@ -492,7 +479,6 @@ describe('step 3: business units', () => {
     expect(w.find(tid('org-setup-unit-error-oid-a2a')).exists()).toBe(false)
     expect(w.find(tid('org-setup-unit-owns-oid-a2a')).text()).toContain("Owns Eve Ng's team.")
     expect((w.find(tid('org-setup-unit-check-oid-a2a')).element as HTMLInputElement).disabled).toBe(true)
-    // Nothing is left to send: a second save makes no request.
     const before = postsTo((u) => u.endsWith('/org-setup/units')).length
     await w.find(tid('org-setup-units-save')).trigger('click')
     await flushPromises()
@@ -528,8 +514,6 @@ describe('step 3: business units', () => {
   })
 })
 
-// ── Step 4 ───────────────────────────────────────────────────────────────────
-
 const T_MANUAL = uuid(9001)
 
 async function openReview(): Promise<VueWrapper> {
@@ -550,7 +534,6 @@ async function openReview(): Promise<VueWrapper> {
   return w
 }
 
-/** Applicable in the live check, but in none of the groups the Review step shows (Unplaced → Edge, APAC). */
 const unrelated = (n: number) =>
   checkRow(n, 'place', { derived: { regionId: APAC, regionName: 'APAC', orgUnitId: U_EDGE, orgUnitName: 'Edge', onHolding: false, step: 'chain-unit' } })
 const applies = () => postsTo((u) => u.endsWith('/placement-check/apply')).map((c) => (c.body as { items: { teammateId: string; confirmManual?: boolean }[] }).items)
@@ -610,7 +593,6 @@ describe('step 4: review and apply', () => {
     expect(w.find(tid('org-setup-move-confirm')).exists()).toBe(false)
 
     calls = []
-    // The preview re-reads after a move; Save and move waits for it.
     await vi.advanceTimersByTimeAsync(0)
     await flushPromises()
     await w.find(tid(`org-setup-review-manual-${T_MANUAL}`)).setValue(true)
@@ -635,21 +617,17 @@ describe('step 4: review and apply', () => {
       checkRow(1, 'place', { derived: { regionId: APAC, regionName: 'APAC', orgUnitId: 'id-oid-a1', orgUnitName: 'Cloud & Data', onHolding: false, step: 'chain-unit' } }),
       unrelated(2),
     ]
-    // The tick's preview (debounced) must land before Review reads its groups.
     await vi.advanceTimersByTimeAsync(400)
     await flushPromises()
     await w.find(tid('org-setup-step-review')).trigger('click')
     await vi.advanceTimersByTimeAsync(0)
     await flushPromises()
-    // Unsaved: the unit has no id, so no placement-check filter can name it. No link
-    // (a wider one would show other groups' people), just the count and the note.
     expect(w.find(tid('org-setup-review-group-0')).text()).toContain('1')
     expect(w.find(tid('org-setup-review-see-who-0')).exists()).toBe(false)
     expect(w.find(tid('org-setup-review-save-first-0')).text()).toBe('Save first to see who')
     await w.find(tid('org-setup-review-apply')).trigger('click')
     await flushPromises()
     expect(postsTo((u) => u.endsWith('/org-setup/units'))).toHaveLength(1)
-    // Saved: the group now names the unit by its id, and the link carries it.
     expect(w.find(tid('org-setup-review-save-first-0')).exists()).toBe(false)
     expect(w.find(tid('org-setup-review-see-who-0')).attributes('href')).toBe(
       `/admin/placement-check?verdict=place&current=${APAC}&derived=${APAC}&currentUnit=${U_UNPLACED}&derivedUnit=id-oid-a1`,
@@ -685,7 +663,7 @@ describe('step 4: review and apply', () => {
     await flushPromises()
     const order = calls.filter((c) => c.method === 'POST' && !c.url.endsWith('/preview')).map((c) => c.url)
     expect(order[0]).toBe(`/api/v1/admin/regions/${EMEA}/leaders`)
-    expect(calls.findIndex((c) => c.url === '/api/v1/admin/placement-check')).toBeGreaterThan(0)
+    expect(calls.findIndex((c) => c.url === '/api/v1/admin/placement-check/apply-set')).toBeGreaterThan(0)
   })
 
   it('a failed preview offers Retry, and the apply button is usable once it works', async () => {
@@ -786,13 +764,12 @@ describe('step 4: review and apply', () => {
     await w.find(tid('org-setup-step-review')).trigger('click')
     await vi.advanceTimersByTimeAsync(400)
     await flushPromises()
-    // The last good preview is still on screen, and is not what the choices say now.
     expect(w.find(tid('org-setup-review-status')).text()).toContain('Preview broke.')
     expect(w.find(tid('org-setup-review-groups')).exists()).toBe(true)
     expect(w.find(tid('org-setup-review-apply')).attributes('disabled')).toBeDefined()
     await w.find(tid('org-setup-review-apply')).trigger('click')
     await flushPromises()
-    expect(calls.some((c) => c.url === '/api/v1/admin/placement-check')).toBe(false)
+    expect(calls.some((c) => c.url === '/api/v1/admin/placement-check/apply-set')).toBe(false)
   })
 })
 
@@ -826,8 +803,6 @@ describe('draft choices while a save is running', () => {
   })
 })
 
-// ── Overview ─────────────────────────────────────────────────────────────────
-
 function decision(kind: OrgSetupDecision['kind'], data: Record<string, unknown>): OrgSetupDecision {
   return { kind, subjectKey: `key-${kind}`, title: `Title ${kind}`, detail: `Detail ${kind}`, data }
 }
@@ -854,7 +829,8 @@ describe('overview', () => {
     server.tree.regions[1]!.users = 0
     const w = await mountPage()
     expect(w.find(tid('org-setup-overview-top')).text()).toContain('Top of the organisation: Tess Top.')
-    expect(w.find(tid('org-setup-overview-read')).text()).toMatch(/^Directory read .* ago\. 4 people not read\.$/)
+    expect(w.find(tid('org-setup-overview-read')).exists()).toBe(false)
+    expect(w.text()).not.toMatch(/Last placement check started|people not read/)
     expect(w.find(tid('org-setup-overview-read-button')).exists()).toBe(false)
     expect(w.find(tid('org-setup-cadence-month')).attributes('aria-pressed')).toBe('true')
     expect(w.find(tid(`org-setup-region-card-leaders-${APAC}`)).text()).toBe('Led by Ada Apac')
@@ -872,9 +848,8 @@ describe('overview', () => {
     server.tree.regions[0]!.leaders = []
     server.tree.regions[1]!.leaders = [{ leaderId: uuid(302), oid: 'oid-outside', name: 'Ola Outside', email: null }]
     const w = await mountPage()
-    expect(w.find(tid('org-setup-overview-read')).text()).toMatch(/^Directory read started .* ago, 150 people left to read\./)
+    expect(w.find(tid('org-setup-overview-read')).text()).toMatch(/^Placement check started .* ago, 150 people left to check\./)
     expect(w.find(tid('org-setup-overview-read-button')).text()).toBe('Read directory')
-    // Ada leads APAC in the tree, but the leader table says nobody does; Ola is not in the tree at all.
     expect(w.find(tid(`org-setup-region-card-leaders-${APAC}`)).text()).toBe('No leader yet')
     expect(w.find(tid(`org-setup-region-card-leaders-${EMEA}`)).text()).toBe('Led by Ola Outside')
   })
@@ -928,7 +903,6 @@ describe('overview', () => {
       checkRow(4, 'place'),
     ]
     const w = await mountPage()
-    // The stored count says 1; the live check has 2 in this group and 1 applicable row outside it.
     expect(w.find(tid('org-setup-decision-move')).text()).toBe('Move 2 people')
     await w.find(tid('org-setup-decision-move')).trigger('click')
     await flushPromises()
@@ -974,7 +948,6 @@ describe('overview', () => {
     const w = await mountPage()
     await w.find(tid('org-setup-decision-create-unit')).trigger('click')
     expect((w.find(tid('org-setup-decision-create-name')).element as HTMLInputElement).value).toBe('Cloud & Data')
-    // No unit named by the server: the line names the region rather than guessing a unit.
     expect(w.find(tid('org-setup-decision-create-parent')).text()).toBe('It will sit inside APAC.')
     await w.find(tid('org-setup-decision-create-name')).setValue('   ')
     expect(w.find(tid('org-setup-decision-create-go')).attributes('disabled')).toBeDefined()
@@ -1004,7 +977,6 @@ describe('overview', () => {
     await w.find(tid('org-setup-decision-create-form')).trigger('submit')
     await flushPromises()
     expect(w.find(tid('org-setup-decision-error')).text()).toBe('Cat Lee already owns Ops.')
-    // The form stays open with the name, to fix and try again.
     expect(w.find(tid('org-setup-decision-create-form')).exists()).toBe(true)
   })
 
@@ -1099,13 +1071,13 @@ describe('overview', () => {
   it('names the top person’s own home, Unassigned, or that they are not a user, from the server', async () => {
     const w = await mountPage()
     const line = () => w.find(tid('org-setup-overview-top-home'))
-    expect(line().text()).toBe("Tess Top's own home in TokenScope: APAC · APAC (default). Change it on the Users page")
+    expect(line().text()).toBe("Tess Top's own home in TokenScope: APAC · APAC (default). Change it on the Teammates page")
     expect(line().find(tid('org-setup-overview-top-home-link')).attributes('href')).toBe(`/admin/users?region=${APAC}&q=tess%40example.com`)
 
     server.tree.topHome = { kind: 'unassigned', teammateId: uuid(1), email: 'tess@example.com', regionId: uuid(77) }
     await lazy.get('/api/v1/admin/org-setup/tree')!.refresh()
     await flushPromises()
-    expect(line().text()).toBe("Tess Top's own home in TokenScope: Unassigned. Change it on the Users page")
+    expect(line().text()).toBe("Tess Top's own home in TokenScope: Unassigned. Change it on the Teammates page")
     expect(line().find('a').attributes('href')).toBe(`/admin/users?region=${uuid(77)}&q=tess%40example.com`)
 
     server.tree.topHome = { kind: 'not-a-user' }
@@ -1145,7 +1117,6 @@ describe('overview', () => {
     expect(postsTo((u) => u.endsWith('/org-setup/dismissals'))[0]!.body).toEqual({ kind: 'unit-under-other-region', subjectKey: 'key-unit-under-other-region' })
   })
 
-  /** Keep fails with `err`; `landed` = the dismissal took effect before the failure. */
   async function keepFailing(err: unknown, landed = false) {
     server.decisions.decisions = [decision('unit-under-other-region', { orgUnitId: U_FAR, unitName: 'Far', regionId: EMEA })]
     fetchMock.mockImplementation(async (url: string, opts: { method?: string; body?: unknown } = {}) => {
@@ -1173,44 +1144,7 @@ describe('overview', () => {
     const notice = w.find(tid('org-setup-decision-notice')).text()
     expect(notice).toContain('We could not tell whether that went through')
     expect(notice).not.toContain('Nothing was changed')
-    // The reload shows the dismissal landed: the card is gone, the notice stays.
     expect(w.find(tid('org-setup-decision-keep')).exists()).toBe(false)
     expect(w.find(tid('org-setup-decision-error')).exists()).toBe(false)
-  })
-})
-
-// ── Admin home card ─────────────────────────────────────────────────────────
-
-describe('admin home card', () => {
-  function mountCard(role = 'platform-admin') {
-    stubGlobals(role)
-    return mount(OrgSetupHomeCard, { global: { stubs: STUBS } })
-  }
-
-  it('invites setup before a top person is set', () => {
-    server.tree.settings.top = null
-    const w = mountCard()
-    expect(w.find(tid('admin-org-setup-card')).attributes('href')).toBe('/admin/org-setup')
-    expect(w.text()).toContain('Set up the organisation')
-    expect(w.find(tid('admin-org-setup-card-start')).text()).toBe('Start')
-  })
-
-  it('lists the count and the first three titles while there is something to decide', () => {
-    server.decisions.decisions = allDecisions().slice(0, 4)
-    const w = mountCard()
-    expect(w.find(tid('admin-org-setup-card-count')).text()).toBe('4 things to decide')
-    expect(w.findAll(`${tid('admin-org-setup-card-titles')} li`).map((l) => l.text())).toEqual([
-      'Title moves-waiting',
-      'Title new-team',
-      'Title new-head',
-    ])
-  })
-
-  it('is hidden with nothing to decide, and for anyone but an Admin, who never fetches', () => {
-    expect(mountCard().find(tid('admin-org-setup-card')).exists()).toBe(false)
-    lazy.clear()
-    server.tree.settings.top = null
-    expect(mountCard('admin').find(tid('admin-org-setup-card')).exists()).toBe(false)
-    expect([...lazy.values()].every((e) => e.opts.immediate === false)).toBe(true)
   })
 })

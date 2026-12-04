@@ -1,30 +1,4 @@
 <script setup lang="ts">
-/*
- * ReportAccessSection — per-teammate report-access grants (mig 0129),
- * backed by GET/POST /api/v1/admin/report-access, DELETE
- * /api/v1/admin/report-access/{id} and GET
- * /api/v1/admin/report-access/teammate-search (task #19).
- *
- * Replaces the retired three-mode ReportVisibilitySection dial: instead of
- * ONE org-wide knob, an admin writes ONE grant (REPORT_ACCESS_PERMISSIONS,
- * shared/auth/report-visibility.ts — the two positive permissions that WIDEN)
- * against a NAMED teammate, optionally time-boxed.
- * The vocabulary (labels + descriptions) comes ONLY from that shared module so
- * this pane and the enforcement layer can never say something different about
- * the same value.
- *
- * ORG-WIDE ONLY, END TO END (post external design review, amendment B1): the
- * page (report-access.vue) mounts this component only when isOrgWide, and
- * every endpoint it calls is requireRole(event, 'platform-admin') with no
- * re-narrow step. So unlike the retired section, there is NO read-only mode
- * to render here — if this component is on screen at all, every action on it
- * is available. No `orgWide` prop, no disabled-controls branch.
- *
- * Grant flow mechanics (search → pick → permission → optional expiry →
- * confirm) model CouOwnersModal.vue's list/search/assign/revoke shape; the
- * teammate search is org-wide (B2) so it hits its own endpoint rather than
- * the region-scoped /admin/users list.
- */
 import AdminResultToast from './AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { ref, computed } from 'vue'
@@ -43,6 +17,10 @@ import {
   type ReportAccessPermission,
 } from '#shared/auth/report-visibility'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+import { blankIfEmpty } from '#shared/admin/names'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 export interface ReportAccessGrantRow extends Record<string, unknown> {
   id: string
@@ -73,38 +51,41 @@ const emit = defineEmits<{ changed: [] }>()
 
 const grants = computed(() => props.data?.grants ?? [])
 
-/*
- * AdminDataTable's row slot is typed Record<string, unknown> by design (see
- * the component's own comment) — narrow back to the concrete row shape here,
- * once, the same way activity-tags.vue / instances.vue do.
- */
-function asRow(row: Record<string, unknown>): ReportAccessGrantRow {
-  return row as unknown as ReportAccessGrantRow
+interface PersonRow extends Record<string, unknown> {
+  teammate_id: string
+  display_name: string | null
+  email: string
+  role: string
+  grants: ReportAccessGrantRow[]
+}
+const people = computed<PersonRow[]>(() => {
+  const byId = new Map<string, PersonRow>()
+  for (const g of grants.value) {
+    const row = byId.get(g.teammate_id)
+    if (row) row.grants.push(g)
+    else byId.set(g.teammate_id, { teammate_id: g.teammate_id, display_name: g.display_name, email: g.email, role: g.role, grants: [g] })
+  }
+  return [...byId.values()]
+})
+function asPerson(row: Record<string, unknown>): PersonRow {
+  return row as unknown as PersonRow
 }
 
 const columns: AdminColumn[] = [
   { key: 'teammate', label: 'Teammate' },
   { key: 'role', label: 'Role' },
-  { key: 'permission', label: 'Permission' },
-  { key: 'granted_by', label: 'Granted by' },
-  { key: 'granted_at', label: 'Granted' },
-  { key: 'expires_at', label: 'Expires' },
-  { key: 'actions', label: '' },
+  { key: 'access', label: 'Can see across the company' },
 ]
 
 function fmtTs(iso: string): string {
-  return fmtInstant(iso)
+  return blankIfEmpty(fmtInstant(iso, viewerZone.value))
 }
-/** `asRow(row).expires_at` calls `asRow` fresh each read, so TS can't narrow
- *  the nullable across a ternary's condition and its true-branch — narrow
- *  once, on a plain parameter, instead. */
-function fmtExpiry(v: string | null): string {
-  return v ? fmtTs(v) : '—'
+function fmtEnd(v: string | null): string {
+  return v ? `Ends ${fmtTs(v)}` : 'No end date'
 }
 
 const { toast, flashToast, dismissToast } = useResultToast()
 
-// ── Grant flow: search → pick → permission → optional expiry → confirm ──────
 const query = ref('')
 const results = ref<TeammateHit[]>([])
 const searchError = ref<string | null>(null)
@@ -169,27 +150,23 @@ async function submitGrant() {
         ...(expiresAt.value ? { expires_at: new Date(expiresAt.value).toISOString() } : {}),
       },
     })
-    flashToast('ok', `${confirmName.value} now holds ${REPORT_ACCESS_PERMISSION_LABELS[permission.value]}.`)
+    flashToast('ok', `${confirmName.value} can now see ${REPORT_ACCESS_PERMISSION_LABELS[permission.value]}.`)
     backToSearch()
     emit('changed')
   } catch (e: unknown) {
-    flashToast('err', apiErrorDetail(e, 'Grant failed'))
+    flashToast('err', apiErrorDetail(e, 'Giving access failed'))
   } finally {
     granting.value = false
   }
 }
 
-// ── Row action: one button, two clicks (arm, then fire) — busyId-guarded exactly
-// like CouOwnersModal's assign/revoke, so an accidental click can't change a
-// row that took an admin action (and possibly a live workflow) to create.
 const confirmingRevokeId = ref<string | null>(null)
 const busyId = ref<string | null>(null)
 
-/** The row-action button's label across its three states (idle / armed / busy). */
 function rowActionLabel(row: ReportAccessGrantRow): string {
-  if (busyId.value === row.id) return 'Revoking…'
-  if (confirmingRevokeId.value === row.id) return 'Confirm revoke?'
-  return 'Revoke'
+  if (busyId.value === row.id) return 'Removing…'
+  if (confirmingRevokeId.value === row.id) return 'Confirm removal?'
+  return 'Remove access'
 }
 
 async function onRevokeClick(row: ReportAccessGrantRow) {
@@ -201,11 +178,11 @@ async function onRevokeClick(row: ReportAccessGrantRow) {
   const who = row.display_name ?? row.email
   try {
     await $fetch(`/api/v1/admin/report-access/${row.id}`, { method: 'DELETE' })
-    flashToast('ok', `Revoked ${REPORT_ACCESS_PERMISSION_LABELS[row.permission]} for ${who}.`)
+    flashToast('ok', `Removed ${REPORT_ACCESS_PERMISSION_LABELS[row.permission]} for ${who}.`)
     confirmingRevokeId.value = null
     emit('changed')
   } catch (e: unknown) {
-    flashToast('err', apiErrorDetail(e, 'Revoke failed'))
+    flashToast('err', apiErrorDetail(e, 'Removing access failed'))
   } finally {
     busyId.value = null
   }
@@ -220,18 +197,16 @@ function cancelRevoke() {
     <UiEyebrow>Reporting</UiEyebrow>
     <h2 class="text-lg font-bold text-carbon mt-1 mb-1">Report access</h2>
     <p class="text-xs text-carbon-3 mb-4 leading-relaxed">
-      Everyone already sees reports by their role: Admin sees the whole company; everyone else sees
-      their own region plus whichever Business Units their own position covers. Here you can WIDEN
-      one teammate whose role does not already reach that far to company-wide reporting. Every
-      grant is scoped to that one person and, optionally, an expiry; it is never a whole-org policy
-      change and never touches their platform role.
+      Everyone already sees reports by their role: an Admin sees the whole company; everyone else sees
+      their own region plus whichever Business Units their own position covers. Here you can give one
+      teammate whose role does not reach that far company-wide reporting. Each grant is for that one
+      person and can have an end date. It never changes anyone else's access or their role.
     </p>
 
     <AdminResultToast :toast="toast" testid="report-access-toast" @dismiss="dismissToast" />
 
-    <!-- ── Grant flow ─────────────────────────────────────────────────────── -->
     <div class="mb-6 p-4 rounded-lg border border-calm-2">
-      <h3 class="text-sm font-bold text-carbon">Grant access</h3>
+      <h3 class="text-sm font-bold text-carbon">Give access</h3>
 
       <template v-if="!picked">
         <label for="report-access-search-input" class="sr-only">Search teammates</label>
@@ -239,7 +214,7 @@ function cancelRevoke() {
           id="report-access-search-input"
           v-model="query"
           type="search"
-          placeholder="Search teammates by name or email…"
+          placeholder="Search teammates by name or email address…"
           class="mt-2 w-full px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
           data-testid="report-access-search"
           @input="onSearchInput"
@@ -303,7 +278,7 @@ function cancelRevoke() {
 
         <template v-if="permission">
           <label for="report-access-expiry-input" class="block text-[12px] font-semibold text-carbon mt-3">
-            Expires (optional)
+            Ends on (optional)
           </label>
           <input
             id="report-access-expiry-input"
@@ -312,7 +287,7 @@ function cancelRevoke() {
             class="mt-1 px-3 py-2 text-sm border border-calm-2 rounded-md"
             data-testid="report-access-expiry"
           >
-          <p class="text-[11px] text-carbon-3 mt-0.5">Leave blank for open-ended, until revoked.</p>
+          <p class="text-[11px] text-carbon-3 mt-0.5">Leave blank for no end date. You can remove the access at any time.</p>
 
           <div
             class="mt-3 p-3 rounded-md border border-brand-vision/30 bg-brand-vision/5"
@@ -320,7 +295,7 @@ function cancelRevoke() {
           >
             <p class="text-[12px] text-carbon leading-relaxed">
               <strong>{{ confirmName }}</strong> will see
-              {{ REPORT_ACCESS_PERMISSION_DESCRIPTIONS[permission] }} — company-wide. This does
+              {{ REPORT_ACCESS_PERMISSION_DESCRIPTIONS[permission] }} This is company-wide. This does
               <strong>not</strong> change their platform role.
             </p>
           </div>
@@ -333,75 +308,80 @@ function cancelRevoke() {
               data-testid="report-access-grant-submit"
               @click="submitGrant"
             >
-              {{ granting ? 'Granting…' : 'Grant access' }}
+              {{ granting ? 'Giving access…' : 'Give access' }}
             </UiButton>
           </div>
         </template>
       </template>
     </div>
 
-    <!-- ── Active + expired grants ────────────────────────────────────────── -->
     <AdminDataTable
-      :rows="grants"
+      :rows="people"
       :columns="columns"
-      empty-headline="No grants yet"
-      empty-sub="No explicit grants yet — every teammate still sees whatever their role and Business Unit ownership already give them."
+      empty-headline="No one has extra access yet"
+      empty-sub="Every teammate still sees whatever their role and Business Unit ownership already give them."
       data-testid="report-access-table"
     >
       <template #row="{ row }">
-        <tr
-          class="hover:bg-brand-harmony-sheer/30"
-          :class="{ 'opacity-60': asRow(row).status === 'expired' }"
-        >
+        <tr class="hover:bg-brand-harmony-sheer/30 align-top">
           <td class="px-5 py-3">
-            <div class="text-sm text-carbon font-medium">{{ asRow(row).display_name ?? asRow(row).email }}</div>
-            <div class="text-[11px] text-carbon-3">{{ asRow(row).email }}</div>
+            <div class="text-sm text-carbon font-medium">{{ asPerson(row).display_name ?? asPerson(row).email }}</div>
+            <div class="text-[11px] text-carbon-3">{{ asPerson(row).email }}</div>
           </td>
           <td class="px-5 py-3 text-sm text-carbon-2">
-            <UiBadge kind="outline">{{ roleLabel(asRow(row).role) }}</UiBadge>
+            <UiBadge kind="outline">{{ roleLabel(asPerson(row).role) }}</UiBadge>
           </td>
           <td class="px-5 py-3 text-sm text-carbon">
-            {{ REPORT_ACCESS_PERMISSION_LABELS[asRow(row).permission] }}
-            <UiBadge
-              v-if="asRow(row).status === 'expired'"
-              kind="neutral"
-              class="ml-1.5"
-              :data-testid="`report-access-status-${asRow(row).id}`"
-            >
-              Expired
-            </UiBadge>
-          </td>
-          <td class="px-5 py-3 text-sm text-carbon-2">{{ asRow(row).granted_by_name ?? 'System (migration)' }}</td>
-          <td class="px-5 py-3 text-sm text-carbon-2">{{ fmtTs(asRow(row).granted_at) }}</td>
-          <td class="px-5 py-3 text-sm text-carbon-2">
-            {{ fmtExpiry(asRow(row).expires_at) }}
-          </td>
-          <td class="px-5 py-3 text-right">
-            <UiButton
-              kind="ghost"
-              size="sm"
-              :disabled="busyId === asRow(row).id"
-              :data-testid="`report-access-revoke-${asRow(row).id}`"
-              @click="onRevokeClick(asRow(row))"
-            >
-              {{ rowActionLabel(asRow(row)) }}
-            </UiButton>
-            <UiButton
-              v-if="confirmingRevokeId === asRow(row).id && busyId !== asRow(row).id"
-              kind="ghost"
-              size="sm"
-              class="ml-1"
-              @click="cancelRevoke"
-            >
-              Cancel
-            </UiButton>
+            <ul class="space-y-2">
+              <li
+                v-for="g in asPerson(row).grants"
+                :key="g.id"
+                class="flex flex-wrap items-center gap-x-3 gap-y-1"
+                :class="{ 'opacity-60': g.status === 'expired' }"
+              >
+                <div class="min-w-0">
+                  <span class="font-medium">{{ REPORT_ACCESS_PERMISSION_LABELS[g.permission] }}</span>
+                  <UiBadge
+                    v-if="g.status === 'expired'"
+                    kind="neutral"
+                    class="ml-1.5"
+                    :data-testid="`report-access-status-${g.id}`"
+                  >
+                    Ended
+                  </UiBadge>
+                  <div class="text-[11px] text-carbon-3">
+                    {{ fmtEnd(g.expires_at) }} · given {{ fmtTs(g.granted_at) }} by {{ g.granted_by_name ?? 'the system (migration)' }}
+                  </div>
+                </div>
+                <span class="ml-auto whitespace-nowrap">
+                  <UiButton
+                    kind="ghost"
+                    size="sm"
+                    :disabled="busyId === g.id"
+                    :data-testid="`report-access-revoke-${g.id}`"
+                    @click="onRevokeClick(g)"
+                  >
+                    {{ rowActionLabel(g) }}
+                  </UiButton>
+                  <UiButton
+                    v-if="confirmingRevokeId === g.id && busyId !== g.id"
+                    kind="ghost"
+                    size="sm"
+                    class="ml-1"
+                    @click="cancelRevoke"
+                  >
+                    Cancel
+                  </UiButton>
+                </span>
+              </li>
+            </ul>
           </td>
         </tr>
       </template>
     </AdminDataTable>
     <p class="text-[11px] text-carbon-3 mt-2">
-      An expired grant elevates nothing, and is superseded automatically the next time this teammate
-      is granted the same permission.
+      Access that has ended gives nothing, and is replaced automatically the next time this teammate
+      is given the same access.
     </p>
   </UiCard>
 </template>

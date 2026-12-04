@@ -1,23 +1,3 @@
-/*
- * shared/reports/model-attribution — the NULL-model driver-row key/label/
- * classifier rule after the model-axis subtraction
- * (docs/design/reporting-consolidation/07-model-axis-subtraction-build.md,
- * owner ruling 2026-08-04; mig 0123/0124).
- *
- * What this file pins:
- *   - a real model is always its own key/label, whatever the provenance/reason;
- *   - a NULL-model row is a REMAINDER, keyed by provenance base + reason
- *     suffix so distinct reasons never collide into one row;
- *   - the classifier is DEFAULT-SAFE (design test 20): an unrecognised or
- *     absent reason still classifies as remainder, NEVER as a category/model;
- *   - the notes explain remainders without claiming the provider withholds a
- *     model where the 2026-08-01 capture saw one.
- *
- * MUTATIONS: make `modelBucketKind` return 'model' for an unknown `__` key →
- * the default-safe block goes red; drop the reason suffix from
- * `modelDriverKey` → the distinct-reasons block goes red; label a remainder
- * "Unattributed" → the vocabulary block goes red.
- */
 import { describe, it, expect } from 'vitest'
 import {
   modelDriverLabel,
@@ -38,11 +18,7 @@ describe('modelDriverLabel', () => {
   it('returns the real model whenever one is present, regardless of provenance or reason', () => {
     expect(modelDriverLabel('claude-sonnet-4-6', 'otel-emitted')).toBe('claude-sonnet-4-6')
     expect(modelDriverLabel('claude-opus-4-6', 'api-reconciled')).toBe('claude-opus-4-6')
-    // Arm-3 fan-out rows (mig 0124) are exactly this pair: a NAMED model on
-    // provider-usage provenance.
     expect(modelDriverLabel('claude-haiku-4-6', 'provider-usage')).toBe('claude-haiku-4-6')
-    // A reason beside a real model (cannot occur — 0124 emits NULL reasons on
-    // named rows) must not displace the model.
     expect(modelDriverLabel('claude-opus-5', 'api-reconciled', 'provider-day-grain')).toBe('claude-opus-5')
   })
 
@@ -53,7 +29,6 @@ describe('modelDriverLabel', () => {
     expect(modelDriverLabel(null, 'api-reconciled', 'awaiting-provider-detail')).toBe(
       'Awaiting provider detail',
     )
-    // Revision drift FOLDS into the awaiting wording (D6) — prefixed, not identical.
     expect(modelDriverLabel(null, 'provider-usage', 'provider-revision-drift')).toMatch(
       /^Awaiting provider detail/,
     )
@@ -86,16 +61,11 @@ describe('modelDriverKey', () => {
   })
 
   it('suffixes the reason so distinct reasons NEVER collide into one driver row', () => {
-    // The drivers query groups by (model, provenance, reason) — two
-    // same-provenance remainders with different reasons are two rows and need
-    // two keys (Vue :key, map lookups).
     const dayGrain = modelDriverKey(null, 'provider-usage', 'provider-day-grain')
     const surface = modelDriverKey(null, 'provider-usage', 'surface-remainder')
     expect(dayGrain).toBe(`${PROVIDER_USAGE_MODEL_KEY}:provider-day-grain`)
     expect(surface).toBe(`${PROVIDER_USAGE_MODEL_KEY}:surface-remainder`)
     expect(dayGrain).not.toBe(surface)
-    // …and an UNKNOWN reason still gets its own key rather than folding into
-    // the bare base beside a differently-reasoned sibling.
     expect(modelDriverKey(null, 'api-reconciled', 'some-future-reason')).toBe(
       `${UNATTRIBUTED_MODEL_KEY}:some-future-reason`,
     )
@@ -159,12 +129,6 @@ describe('isProviderUsageProvenance', () => {
 
 describe('the remainder vocabulary names what it is, not a defect', () => {
   it('never reads "Unattributed" — that word claims a fixable collection failure', () => {
-    /*
-     * The subtraction is SANCTIONED now (owner 2026-08-04) and the named rows
-     * carry everything that was measured with a model; what is left is a
-     * remainder, not a failure. The word check survives the redesign: no
-     * remainder label may claim someone forgot to collect something.
-     */
     expect(modelDriverLabel(null, 'api-reconciled')).not.toMatch(/unattributed/i)
     expect(UNATTRIBUTED_MODEL_LABEL).not.toMatch(/unattributed/i)
     for (const reason of MODEL_GAP_REASONS) {
@@ -173,18 +137,10 @@ describe('the remainder vocabulary names what it is, not a defect', () => {
   })
 
   it('still returns the real model when there is one', () => {
-    // Guard the guard: a function that returned a label unconditionally would
-    // satisfy the assertions above.
     expect(modelDriverLabel('claude-opus-5', 'api-reconciled')).toBe('claude-opus-5')
   })
 })
 
-/*
- * The READER's half of the rule (D6). Two kinds only: a row is a rankable
- * MODEL or it is a REMAINDER the coverage footer prices. The old
- * 'structural' / 'not-carried' group bands are retired with the rendering
- * that used them.
- */
 describe('modelBucketKind — exhaustive and default-safe (design test 20)', () => {
   it('a real model is rankable; no synthetic key ever is', () => {
     expect(modelBucketKind('claude-opus-5')).toBe('model')
@@ -202,13 +158,10 @@ describe('modelBucketKind — exhaustive and default-safe (design test 20)', () 
   })
 
   it('an UNRECOGNISED reason still classifies as remainder, never a category', () => {
-    // The default-safe direction: a new view reason value must degrade to the
-    // footer, not resurrect a pseudo-model row (D6, test 20).
     expect(modelBucketKind(modelDriverKey(null, 'api-reconciled', 'reason-from-the-future'))).toBe(
       'remainder',
     )
     expect(modelBucketKind(`${PROVIDER_USAGE_MODEL_KEY}:whatever`)).toBe('remainder')
-    // …and even a synthetic key this module never minted stays out of the ranking.
     expect(modelBucketKind('__some_new_bucket')).toBe('remainder')
   })
 })
@@ -243,8 +196,6 @@ describe('modelBucketNote', () => {
   })
 
   it('never claims the provider withholds a model on the surfaces the capture saw one for', () => {
-    // That exact claim was made about the Claude surfaces and the 2026-08-01
-    // capture disproved it. The generic remainder note owns the gap instead.
     const note = modelBucketNote(modelDriverKey(null, 'provider-usage', 'surface-remainder'))!
     expect(note).not.toMatch(/provider (does not|doesn't) report/i)
     expect(note).not.toMatch(/no model (dimension|reported)/i)

@@ -1,32 +1,17 @@
 <script setup lang="ts">
-/*
- * Admin → Grants (design doc §Grant lifecycle, F3.3). Region-scoped view of a
- * single teammate's authorized connections (oauth_token grants) with an admin
- * revoke per row.
- *
- * `oauth_token` has no region of its own, so the surface is teammate-first: pick
- * a teammate (region-scoped search), then list THEIR grants. The server resolves
- * the teammate's region and re-checks requireRegionScope on both the read and the
- * revoke, so a region admin can never see or revoke a peer-region teammate's
- * grants (the picker only offers same-region teammates anyway).
- *
- * Revoke uses the new admin primitive — POST /api/v1/admin/grants/{id}/revoke
- * (region-scoped, sets revoked_at, cascades ts_actual_end for emit grants).
- *
- * RBAC: client-side guard via useSession() — the server still 401/403s a
- * non-admin's API calls; the page just hides itself.
- */
 
+import { blankIfEmpty } from '#shared/admin/names'
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch } from 'vue'
 import { consola } from 'consola'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
-// Render-boundary sanitizer for a self-registered client_name — see S6: names
-// registered before the bounds fix shipped may still carry control/bidi
-// characters, so this strips them defensively wherever the name is displayed.
+// why(security): strip control and bidi characters from a self-registered client_name at render
 import { sanitizeClientNameForDisplay } from '#shared/schemas/oauth'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface Teammate extends Record<string, unknown> {
@@ -59,11 +44,6 @@ const isOrgWide = computed(() => {
 })
 const regionId = computed(() => session.value?.regionId ?? '')
 
-// All three reads are declared lazily and never awaited: navigation is never
-// gated on data, and each skeleton keys on ABSENT data, not `pending`
-// (docs/design/admin-nav-responsiveness.md D1/D2).
-// The region picker's read keeps its `error` too: collapsing failure into `[]`
-// would render as "no other regions" — the false empty D2 forbids.
 const {
   data: regionsData,
   error: regionsError,
@@ -78,14 +58,12 @@ const scopeRegion = computed(() =>
   isOrgWide.value ? (viewRegionId.value || regionId.value) : regionId.value,
 )
 
-// Teammate search (region-scoped). Pick one → load their grants.
 const search = ref('')
 const teammatesUrl = computed(() => {
   if (!scopeRegion.value) return ''
   const q = search.value.trim()
   return `/api/v1/admin/teammates?region=${scopeRegion.value}&limit=20${q ? `&q=${encodeURIComponent(q)}` : ''}`
 })
-// Explicit keys below because these getters can be '' (D1); the watch carries the refetch.
 const { data: tmData, error: tmError, refresh: refreshTeammates } = useLazyFetch<{ teammates: Teammate[] } | null>(
   () => teammatesUrl.value,
   {
@@ -99,7 +77,6 @@ const { data: tmData, error: tmError, refresh: refreshTeammates } = useLazyFetch
 const teammatesSkeleton = computed(() => !tmError.value && tmData.value == null)
 
 const selected = ref<Teammate | null>(null)
-// Clear the selection when the region view changes (the teammate may not belong).
 watch(scopeRegion, () => { selected.value = null })
 
 const grantsUrl = computed(() =>
@@ -115,8 +92,6 @@ const { data: grantsData, error: grantsError, refresh } = useLazyFetch<{ teammat
     watch: [grantsUrl],
   },
 )
-// Only the CURRENT teammate's grants count as present: the response names its
-// teammate, so the previous pick's list reads as absent while the new one loads.
 const grants = computed(() =>
   grantsData.value && grantsData.value.teammate_id === selected.value?.id ? grantsData.value.grants : null,
 )
@@ -131,11 +106,6 @@ const { toast, flashToast, dismissToast } = useResultToast()
 const revoking = ref<Set<string>>(new Set())
 async function revokeGrant(g: GrantRow) {
   const who = selected.value?.email ?? 'this teammate'
-  // Never interpolate client-authored text (g.client_name) into a native
-  // confirm() dialog — a self-registered name could otherwise spoof or
-  // obscure the dialog itself (S6; account.vue's revokeGrant is the correct
-  // sibling — static text only). The row above already shows the client's
-  // name + id; the dialog only needs to say WHOSE connection this revokes.
   const msg = g.is_emit
     ? `Revoke ${who}'s emit connection? It stops their device emitting immediately.`
     : `Revoke ${who}'s connection? It logs that client out.`
@@ -164,14 +134,14 @@ function grantBadge(g: GrantRow): { kind: 'hunger' | 'rag-amber' | 'rag-green'; 
   }
 }
 function fmtTs(v: string | null): string {
-  return fmtInstant(v)
+  return blankIfEmpty(fmtInstant(v, viewerZone.value))
 }
 </script>
 
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-grants" data-admin-page="/admin/grants">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="People"
       title="Connections"
       sub="Authorized connections (OAuth/MCP grants) per teammate. Revoke a connection to log a client out — emit grants also stop the device emitting."
     />
@@ -179,7 +149,6 @@ function fmtTs(v: string | null): string {
     <AdminResultToast :toast="toast" testid="admin-grants-toast" @dismiss="dismissToast" />
 
     <div class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-6">
-      <!-- Teammate picker -->
       <UiCard>
         <UiEyebrow>Teammate</UiEyebrow>
         <div v-if="isOrgWide">
@@ -231,7 +200,6 @@ function fmtTs(v: string | null): string {
         </ul>
       </UiCard>
 
-      <!-- Grants for the selected teammate -->
       <UiCard>
         <UiEyebrow>Authorized connections</UiEyebrow>
         <p v-if="!selected" class="text-sm text-carbon-2 mt-2" data-testid="admin-grants-noselection">
@@ -286,7 +254,6 @@ function fmtTs(v: string | null): string {
                 <span v-if="revoking.has(g.id)">…</span>
                 <span v-else>Revoke</span>
               </UiButton>
-              <span v-else class="text-[11px] text-carbon-3">—</span>
             </li>
           </ul>
           <p v-else class="text-xs text-carbon-2 mt-3" data-testid="admin-grants-empty">

@@ -1,12 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * OrgTree — depth-render correctness + collapse-on-click.
- *
- * Pins the LTREE-shape rendering: depth comes from server-side
- * nlevel(path); the component indents per depth and shows expand
- * carets only for nodes with children. Roots start expanded;
- * deeper levels start collapsed.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import OrgTree, { type OrgNode } from '../../../app/components/admin/OrgTree.vue'
@@ -64,7 +56,6 @@ describe('OrgTree', () => {
       }),
     ]
     const wrapper = mount(OrgTree, { props: { nodes } })
-    // Both roots render expanded → all 5 nodes visible.
     expect(wrapper.find('[data-testid="org-node-bcm"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="org-node-sigma"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="org-node-tau"]').exists()).toBe(true)
@@ -88,7 +79,6 @@ describe('OrgTree', () => {
     expect(wrapper.find('[data-testid="org-node-sigma"]').exists()).toBe(true)
     await wrapper.find('[data-testid="toggle-bcm"]').trigger('click')
     expect(wrapper.find('[data-testid="org-node-sigma"]').exists()).toBe(false)
-    // Re-expand restores.
     await wrapper.find('[data-testid="toggle-bcm"]').trigger('click')
     expect(wrapper.find('[data-testid="org-node-sigma"]').exists()).toBe(true)
   })

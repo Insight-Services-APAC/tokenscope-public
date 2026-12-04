@@ -1,27 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * THE OWNED-KEY SET — the cross-slice seam W2 and W3 both flagged, closed in W4.
- *
- * `/usage`, `/projects` and `/projects/[code]` mount `DateRangeControl` for its
- * window presets, and that control self-wires to `useReportState` (zero props,
- * by design). `patch()` used to write its WHOLE owned key set on every call, so
- * one preset click stamped `?scope=region` onto a developer-page URL:
- *
- *   - no endpoint on those pages reads `scope`;
- *   - no control on those pages can clear it;
- *   - shared or bookmarked, the URL then carried a REPORTS claim the page never
- *     made — and `parseReportQuery` would happily parse it back.
- *
- * The fix is a declared ownership set per page, injected so the self-wiring
- * control resolves the SAME ownership the page declared. This file pins both
- * directions: the reporting shell still writes `scope`, and a window-scoped page
- * never mints it — nor any other shell key.
- *
- * MUTATIONS this pins:
- *  - drop the `ownedKeys` filter in patch()   → the developer-page tests go red;
- *  - default `ownedKeys` to WINDOW_STATE_KEYS → the reporting-shell test goes red;
- *  - add `scope` to WINDOW_STATE_KEYS         → the developer-page tests go red.
- */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { defineComponent, h, reactive } from 'vue'
 import { mount } from '@vue/test-utils'
@@ -48,10 +25,6 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-/**
- * A page that declares an ownership set, with a CHILD that self-wires to the
- * state exactly as `DateRangeControl` does — the shape the seam actually took.
- */
 function mountPageWithSelfWiringChild(keys: readonly (typeof REPORT_STATE_KEYS)[number][] | null) {
   const captured: { patch?: (p: Record<string, unknown>) => void } = {}
   const Child = defineComponent({
@@ -75,7 +48,6 @@ function mountPageWithSelfWiringChild(keys: readonly (typeof REPORT_STATE_KEYS)[
 describe('the developer pages own the WINDOW, never the reporting shell keys', () => {
   it('a window preset does NOT mint ?scope= on a developer page', () => {
     const c = mountPageWithSelfWiringChild([...WINDOW_STATE_KEYS])
-    // Exactly what DateRangeControl's "Last month" preset does.
     c.patch!({ month: '2026-07', from: null, to: null })
     expect(route.query).toEqual({ month: '2026-07' })
     expect(route.query.scope).toBeUndefined()
@@ -88,7 +60,6 @@ describe('the developer pages own the WINDOW, never the reporting shell keys', (
   })
 
   it('a FOREIGN key already in the URL is preserved, never rewritten', () => {
-    // `?lane=` belongs to usePersonalLens on `/usage`; patch must not touch it.
     route.query = { lane: 'chargeback', window: '30' }
     const c = mountPageWithSelfWiringChild([...WINDOW_STATE_KEYS])
     c.patch!({ month: '2026-07' })
@@ -99,6 +70,22 @@ describe('the developer pages own the WINDOW, never the reporting shell keys', (
     const c = mountPageWithSelfWiringChild([...WINDOW_STATE_KEYS])
     c.patch!({ src: 'cc:c1', month: '2026-07' })
     expect(route.query).toEqual({ src: 'cc:c1', month: '2026-07' })
+  })
+})
+
+describe('a page that provides its keys and writes the window itself', () => {
+  it('mints no ?scope= either: inject does not see its own provide, so the keys are remembered for it', () => {
+    const captured: { patch?: (p: Record<string, unknown>) => void } = {}
+    const Page = defineComponent({
+      setup() {
+        provideReportStateKeys([...WINDOW_STATE_KEYS])
+        captured.patch = useReportState().patch as unknown as (p: Record<string, unknown>) => void
+        return () => h('div')
+      },
+    })
+    mount(Page)
+    captured.patch!({ month: '2026-07', from: null, to: null })
+    expect(route.query).toEqual({ month: '2026-07' })
   })
 })
 

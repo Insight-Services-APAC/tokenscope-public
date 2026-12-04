@@ -1,16 +1,4 @@
 // @vitest-environment node
-/*
- * The liveness probe answers without the database, through the real Front Door
- * gate, over a node socket (so the router sees the raw request path).
- *
- * Liveness restarts the replica. When it shared the bare path's `SELECT 1`, a
- * saturated pool or a Postgres blip failed it and Container Apps restarted a
- * process that was fine. `?probe=live` answers from the process alone; the bare
- * path keeps the DB check for startup, readiness and the Front Door origin probe.
- *
- * The DB module is mocked to fail exactly as an unreachable database does, so
- * the bare path's 503 in the same app proves the mock is in force.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -67,7 +55,6 @@ afterEach(() => {
 
 function get(path: string): Promise<{ status: number; body: Record<string, unknown> }> {
   return new Promise((resolvePromise, reject) => {
-    // No x-azure-fdid header: this is the Container Apps probe, which does not transit Front Door.
     const req = request({ host: '127.0.0.1', port, method: 'GET', path }, (res) => {
       let raw = ''
       res.setEncoding('utf8')
@@ -101,14 +88,6 @@ describe('GET /api/health?probe=live', () => {
 })
 
 describe('the rate-limiter exemption covers the live probe', () => {
-  /*
-   * nuxt-security 2.6.0 resolves per-route security rules by matching
-   * `event.path.split('?')[0]` against the routeRules keys with radix3
-   * (node_modules/nuxt-security/dist/runtime/nitro/context/index.js,
-   * resolveSecurityRules). Its module ships extensionless imports that only a
-   * Nuxt build resolves, so this pins that expression in the shipped module and
-   * the routeRules key it is matched against, rather than importing it.
-   */
   it('nuxt-security strips the query before matching', () => {
     const src = readFileSync(
       resolve(__dirname, '../../../node_modules/nuxt-security/dist/runtime/nitro/context/index.js'),

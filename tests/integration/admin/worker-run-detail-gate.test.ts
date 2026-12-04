@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/admin/worker-runs/[id] is platform-admin only (sapi-p06-worker-runs-01):
- * a stored result can carry every region's rows, e.g. attribution-gap's
- * instances[] with teammate emails.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'

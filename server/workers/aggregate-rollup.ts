@@ -1,55 +1,11 @@
-/*
- * aggregate-rollup — materialises attribution_aggregate from the raw ledger
- * (design: docs/design/my-consumption-my-projects-brief.md §6.1).
- *
- * Grain: (scope_type ∈ {teammate, project}) × UTC day × tool × model ×
- * token_type, with total_tokens / total_cost_usd / advisory_cost_usd
- * (tier-2 subset) / record_count. Every consumption/project dashboard reads
- * THIS table — never the raw ledger — so the recompute set must cover every
- * way a day's cells can change:
- *
- *   1. NEW ledger writes — the joiner appends continuously with
- *      ts_recorded = insert time.
- *   2. RETROACTIVE re-tags — tagSessionTx bumps ts_recorded = now() on every
- *      ledger mutation (project move, activity-only, full clear), so ONE
- *      signal (ts_recorded inside the lookback window) covers both cases.
- *
- * Recompute is DELETE + upsert per (scope, day-chunk) in CHUNKED
- * transactions — delete handles cells that vanished (a re-tag moving a
- * whole conversation off a project), the ON CONFLICT upsert makes
- * concurrent runs harmless, and chunking keeps lock windows short (a
- * 90-day backfill must not block the ledger for minutes).
- *
- * Self-bootstrapping: until a backfill has FULLY completed at least once, the
- * run materialises the whole BACKFILL_DAYS horizon (ts_EVENT-keyed — an old
- * ledger's insert times predate any ts_recorded window). Completeness is
- * tracked in worker_run (result.backfillComplete), NOT the table's row count:
- * a crashed/partial backfill leaves a non-empty table that must NOT look
- * 'done' (else the next run flips to the 2-day incremental window and the
- * un-backfilled historical days — whose ts_recorded is old — are stranded
- * forever). Incremental runs additionally widen their lookback to cover any
- * worker DOWNTIME since the last success, so a multi-day outage can't strand
- * the days written during it.
- */
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 
 type Db = PostgresJsDatabase<typeof schema>
 
-/** Incremental window: today + this many prior days, keyed on ts_recorded. */
 const DEFAULT_LOOKBACK_DAYS = 2
-/**
- * First-run (empty table) backfill horizon, keyed on ts_event.
- *
- * Exported because it is a HORIZON, and a test that seeds a day has to know
- * where it is. `spend-rollup.test.ts` used to hard-code 90 alongside its own
- * seed day; when the calendar walked past the day it seeded, the worker
- * correctly wrote nothing and seven assertions read "expected 29, got 0" for a
- * reason none of them had changed. A copied constant cannot notice that.
- */
 export const DEFAULT_BACKFILL_DAYS = 90
-/** Days recomputed per transaction — bounds lock duration during backfill. */
 const CHUNK_DAYS = 10
 
 export interface AggregateRollupResult {
@@ -57,17 +13,13 @@ export interface AggregateRollupResult {
   daysRecomputed: number
   teammateCells: number
   projectCells: number
-  // mig 0053 — the durable enriched rollup + its session companion, recomputed
-  // in the SAME day-set pass as the legacy scope aggregate so the two can't
-  // drift during the read-migration transition.
   rollupCells: number
   sessionCells: number
-  /** Persisted to worker_run.result — gates future runs out of backfill. */
   backfillComplete: boolean
 }
 
 interface DayRow extends Record<string, unknown> {
-  day: string // 'YYYY-MM-DD'
+  day: string
 }
 
 export async function runAggregateRollup(
@@ -77,27 +29,14 @@ export async function runAggregateRollup(
   const lookbackDays = opts.lookbackDays ?? DEFAULT_LOOKBACK_DAYS
   const backfillDays = opts.backfillDays ?? DEFAULT_BACKFILL_DAYS
 
-  // Freeze-floor (ledger-retention epic): once raw older than the hot window is
-  // archived+dropped, the rollup must NOT recompute those days — a backfill
-  // would recompute the now-absent raw to empty and the DELETE would ERASE the
-  // durable cold cells. So clamp the day-set to days STRICTLY NEWER than the
-  // floor; below it, cells are immutable/authoritative. NULL = no floor (the
-  // safe default while nothing is archived); the archive worker sets it to the
-  // raw-retention boundary it enforces. Env override for ops.
   const freezeFloorDays =
     opts.freezeFloorDays ??
     (process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS ? Number(process.env.LEDGER_ROLLUP_FREEZE_FLOOR_DAYS) : null)
-  // SQL fragment: only recompute event-days newer than (today - floor). Empty
-  // when no floor. Kept in-SQL so it shares now() with the rest of the worker.
   const floorPredicate =
     freezeFloorDays != null && Number.isFinite(freezeFloorDays)
       ? sql`AND (ar.ts_event AT TIME ZONE 'UTC')::date > ((now() AT TIME ZONE 'UTC')::date - ${freezeFloorDays}::int)`
       : sql``
 
-  // Backfill until one has fully COMPLETED (recorded in worker_run, not
-  // inferred from row count — see header). A crashed backfill never reaches
-  // the return that sets the flag, so the next run re-enters backfill and
-  // re-materialises the whole horizon (idempotent via ON CONFLICT).
   const priorComplete = await db.execute<{ ok: number }>(sql`
     SELECT 1 AS ok FROM worker_run
     WHERE worker_name = 'aggregate-rollup' AND status = 'success'
@@ -106,10 +45,6 @@ export async function runAggregateRollup(
   `)
   const isBackfill = [...priorComplete].length === 0
 
-  // Incremental lookback widens to cover worker downtime: a gap longer than
-  // the default would strand event-days whose ts_recorded fell in the gap
-  // (the joiner's deep-rescan does the same). Backfill ignores it (it sweeps
-  // the full horizon regardless).
   let windowDays = backfillDays
   if (!isBackfill) {
     const [last] = await db.execute<{ days: string | null }>(sql`
@@ -120,11 +55,6 @@ export async function runAggregateRollup(
     windowDays = Math.max(lookbackDays, sinceDays)
   }
 
-  // ── Day set ───────────────────────────────────────────────────────────
-  // Incremental: event-days of rows WRITTEN OR RE-TAGGED inside the window
-  // (tagSessionTx bumps ts_recorded, so one signal covers both — indexed
-  // by mig 0046). Backfill: the historical event days themselves — an old
-  // ledger's insert times can predate any ts_recorded window.
   const dayRows = isBackfill
     ? await db.execute<DayRow>(sql`
         SELECT DISTINCT ((ar.ts_event AT TIME ZONE 'UTC')::date)::text AS day
@@ -140,8 +70,6 @@ export async function runAggregateRollup(
       `)
   const days = [...dayRows].map((r) => r.day).sort()
   if (days.length === 0) {
-    // No work this tick. A completed backfill stays complete; an empty-ledger
-    // first run reports complete so it doesn't loop in backfill forever.
     return {
       mode: isBackfill ? 'backfill' : 'incremental',
       daysRecomputed: 0,
@@ -153,7 +81,6 @@ export async function runAggregateRollup(
     }
   }
 
-  // ── Recompute per (scope, day-chunk) — short transactions ────────────
   const recomputeChunk = async (
     scope: 'teammate' | 'project',
     chunk: string[],
@@ -162,10 +89,7 @@ export async function runAggregateRollup(
       chunk.map((d) => sql`${d}::date`),
       sql`, `,
     )
-    // Sargable ts_event range over the chunk's contiguous day-span, so the
-    // recompute scan uses a ts_event index instead of seq-scanning on the
-    // opaque `(ts_event AT TIME ZONE 'UTC')::date` expression (the exact
-    // `::date IN (...)` filter below still pins correctness within the range).
+    // why(perf): sargable ts_event range over the chunk's day-span so the scan uses the ts_event index, not the ::date expression.
     const minDay = chunk[0]!
     const maxDay = chunk[chunk.length - 1]!
     const scopeId = scope === 'teammate' ? sql`ar.teammate_id` : sql`ar.project_id`
@@ -230,14 +154,6 @@ export async function runAggregateRollup(
     return written
   }
 
-  // ── Durable enriched rollup + session companion (mig 0053) ───────────────
-  // Same DELETE+upsert-per-day-chunk shape as recomputeChunk, but at the full
-  // contributor × activity grain, carrying point-in-time region/org/cou and the
-  // cost_basis-keyed indicative split. The session companion captures
-  // COUNT(DISTINCT conversation) per (teammate, project, day) — non-additive at
-  // the spend grain, so a separate table. ON CONFLICT targets the COALESCE
-  // expression indexes (0053). DELETE first makes conflicts impossible in normal
-  // single-locked operation; the upsert is cross-run belt-and-braces.
   const SENTINEL = '00000000-0000-0000-0000-000000000000'
   const recomputeRollupChunk = async (chunk: string[]): Promise<{ rollup: number; session: number }> => {
     const dayList = sql.join(
@@ -328,9 +244,6 @@ export async function runAggregateRollup(
     sessionCells += r.session
   }
 
-  // Reaching here means every chunk committed without throwing — so a
-  // backfill is now COMPLETE. Persisted to worker_run.result by run-health;
-  // future runs read it (priorComplete) to stay out of backfill.
   return {
     mode: isBackfill ? 'backfill' : 'incremental',
     daysRecomputed: days.length,

@@ -1,9 +1,3 @@
-/*
- * claude-redeem.ps1's Desktop merge (Merge-TsDesktopAttrs) must agree with
- * desktop-env.mjs mergeDesktopAttrs. Runs under pwsh when available (CI's
- * macOS and Windows runners), by dot-sourcing the script, which loads its
- * functions without running setup.
- */
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'

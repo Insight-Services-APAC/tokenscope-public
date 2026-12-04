@@ -1,8 +1,3 @@
-/*
- * shared/connect.ts — the admin "Client connection" body validation (#415).
- * Every accepted value ends up in a command a user pastes into a terminal, so the
- * rejections that matter most are whitespace and shell metacharacters.
- */
 import { describe, it, expect } from 'vitest'
 import {
   ClientConnectionBody,
@@ -42,7 +37,6 @@ describe('marketplace source', () => {
     'https://github.com/acme/re`id`po',
     'ssh://git@github.com/acme/repo',
     './local/path',
-    // cmd.exe expands %NAME% even inside quotes.
     'https://github.com/acme/%USERPROFILE%',
     'https://github.com/acme/re%20po',
   ])('rejects %s', (s) => expect(isValidMarketplaceSource(s)).toBe(false))
@@ -103,7 +97,6 @@ describe('command helpers', () => {
   })
 
   it('a plugin that ships WITHOUT a server always needs the step, whatever the origin', () => {
-    // The public Claude build: its server_url default is empty.
     const c = { claudeBundledOrigin: '', copilotBundledOrigin: 'https://placeholder.example' }
     for (const origin of ['https://placeholder.example', 'https://other.example', null]) {
       expect(needsMcpRegistration({ ...c, origin }, 'claude-code')).toBe(true)

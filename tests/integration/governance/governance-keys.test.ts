@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Governance-key propagation (design §4.0, Required outcome 2) — every
- * ingest/replay/reconciliation writer stamps (provider_org_id,
- * provider_enterprise_id), and the bounded/resumable backfill worker resolves
- * historical rows + targeted resweeps. Real Postgres (per AGENTS.md).
- */
 import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -319,12 +313,11 @@ describe('governance-key-backfill worker — bounded, resumable, targeted reswee
     await t.db
       .insert(schema.providerOrg)
       .values({ provider: 'anthropic', externalOrgId: 'bf-org', displayName: 'X', reconciliationMode: 'reconciled' })
-    // 5 resolvable rows (distinct dates so the unique index doesn't collapse them).
     const ids: string[] = []
     for (let i = 0; i < 5; i++) ids.push(await seedUnkeyedRow('anthropic-analytics-api:bf-org', `2026-01-${10 + i}`))
 
     const first = await runGovernanceKeyBackfill(t.db, { batchSize: 2 })
-    expect(first.actualSpend.resolved).toBeLessThanOrEqual(2) // BOUNDED — never the whole backlog in one call
+    expect(first.actualSpend.resolved).toBeLessThanOrEqual(2)
 
     let totalResolved = first.actualSpend.resolved
     let guard = 0
@@ -333,7 +326,7 @@ describe('governance-key-backfill worker — bounded, resumable, targeted reswee
       totalResolved += next.actualSpend.resolved
       guard++
     }
-    expect(totalResolved).toBe(5) // RESUMABLE — converges to the full backlog across calls
+    expect(totalResolved).toBe(5)
 
     const rows = await t.client<{ n: string }[]>`
       SELECT COUNT(*)::text AS n FROM actual_spend WHERE governance_key_status = 'resolved' AND teammate_id = ${teammateId}::uuid`
@@ -341,7 +334,7 @@ describe('governance-key-backfill worker — bounded, resumable, targeted reswee
   })
 
   it('parks a truly-unresolvable row as "unresolved" rather than rescanning it forever', async () => {
-    await seedUnkeyedRow('anthropic-analytics-api', '2026-01-20') // bare prefix — no org suffix, unresolvable
+    await seedUnkeyedRow('anthropic-analytics-api', '2026-01-20')
     const result = await runGovernanceKeyBackfill(t.db, { batchSize: 50 })
     expect(result.actualSpend.parkedUnresolved).toBeGreaterThanOrEqual(1)
     const rows = await t.client<{ governance_key_status: string | null }[]>`
@@ -353,9 +346,8 @@ describe('governance-key-backfill worker — bounded, resumable, targeted reswee
     const id = await seedUnkeyedRow('anthropic-analytics-api:late-org', '2026-01-25')
     await runGovernanceKeyBackfill(t.db, { batchSize: 50 })
     const before = await t.client<{ governance_key_status: string | null }[]>`SELECT governance_key_status FROM actual_spend WHERE id = ${id}::uuid`
-    expect(before[0]!.governance_key_status).toBe('unresolved') // parked — the org didn't exist yet
+    expect(before[0]!.governance_key_status).toBe('unresolved')
 
-    // The org is registered/linked NOW (simulates the admin org-create endpoint).
     const [org] = await t.db
       .insert(schema.providerOrg)
       .values({ provider: 'anthropic', externalOrgId: 'late-org', displayName: 'Late Org', reconciliationMode: 'reconciled' })

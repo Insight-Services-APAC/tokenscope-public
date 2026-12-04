@@ -1,50 +1,11 @@
-/*
- * confirm-instance.ts — the confirm-on-auth merge (emit-on-install, slice 5).
- *
- * docs/design/emit-on-install-provisional-attribution.md §Flows 3 ("Confirm
- * identity") + §Safety properties. This is the ONLY path that promotes a
- * provisional instance to 'confirmed' and re-points it from its provisional
- * SHADOW teammate to the real, authenticated teammate.
- *
- * It is display-only — confirmation NEVER moves money (the finance gate is
- * anchored to the provider bill / `reconciled`, not to identity_state). What it
- * does is upgrade a person's pre-bill OTel usage from "provisional" to
- * "confirmed" for dashboard confidence, and fold the shadow teammate away.
- *
- * THE ANTI-LAUNDERING GATE (the whole point): a provisional instance can only be
- * confirmed by the genuine owner of the email it CLAIMED. The merge requires a
- * real human auth (requireAuth at the endpoint) AND an explicit accept, and here
- * it additionally requires `claimed_email == the authenticated teammate's email`
- * (normalized). This is what stops the laundering vector the review raised:
- *   - An attacker who enrolled a spoof claiming a coworker's email CANNOT confirm
- *     it — their own authenticated email won't match the claim → 403.
- *   - The real owner of that email is the only principal who CAN confirm it, and
- *     they do so EXPLICITLY after seeing the device in their list — so an
- *     unfamiliar device is rejected by a human, never auto-adopted. There is no
- *     email-match auto-merge and no aggregate-reconciliation merge anywhere.
- *
- * Cleanup choice (documented): the freed provisional shadow teammate is
- * MARK-REVOKED, not hard-deleted. Every provisional teammate is named as the
- * actor of its `instance-enrolled-provisional` audit row, and
- * audit_event.actor_teammate_id REFERENCES teammate(id) with NO cascade
- * (RESTRICT) — plus audit_event is append-only — so a DELETE would be refused by
- * the FK. We therefore retire the shadow (revoked_at/ended_at/is_active=false)
- * once it owns no more instances. Real (provisional=false) teammates are NEVER
- * touched.
- *
- * claimed_email choice (documented): on the confirmed row we NULL claimed_email
- * and stamp the verified identity onto principal_oid/principal_email (matching
- * the authenticated provision_emit shape, where claimed_email is NULL and
- * principal_email carries the verified email). The prior claimed_email + prior
- * shadow teammate id are preserved in the `instance-confirmed` audit payload for
- * dispute reconstruction.
- */
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { recordAuditEvent } from '../db/audit'
 import { advisoryGlobalCapLock, advisoryXactLock } from '../db/advisory-lock'
 import { maxLiveInstancesGlobal, maxLiveInstancesPerTeammate } from './emit-provision'
+import { queueUnaccountedRecompute, recomputeQueuedSpan } from '../usage/unaccounted-recompute'
+import { markDeviceConfirmed } from './first-use'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -53,13 +14,9 @@ function normalizeEmail(email: string): string {
 }
 
 export interface ConfirmInstanceInput {
-  /** The authenticated, real (provisional=false) teammate doing the confirm. */
   realTeammateId: string
-  /** The authenticated teammate's email — the anti-laundering gate compares it. */
   realTeammateEmail: string
-  /** The provisional instance to promote. */
   instanceId: string
-  /** Best-effort audit context. */
   ipAddress?: string | null
   userAgent?: string | null
 }
@@ -67,9 +24,7 @@ export interface ConfirmInstanceInput {
 export interface ConfirmInstanceResult {
   instanceId: string
   identityState: 'confirmed'
-  /** True when the instance was ALREADY confirmed for this teammate (idempotent no-op). */
   alreadyConfirmed: boolean
-  /** The provisional shadow teammate that was retired (null when none / no-op). */
   retiredShadowTeammateId: string | null
 }
 
@@ -85,42 +40,14 @@ interface RealRow extends Record<string, unknown> {
   org_unit_id: string
 }
 
-/**
- * Confirm (merge) a provisional instance onto the authenticated real teammate.
- * Runs in ONE transaction: load+gate → re-point attestation → re-bind the emit
- * credential → audit → retire the freed shadow teammate. A mid-sequence failure
- * (incl. a throwing audit) rolls the whole merge back.
- *
- * Throws:
- *   - 404 if the instance does not exist, OR is already confirmed but owned by a
- *     DIFFERENT teammate (no existence leak about another person's device).
- *   - 403 if it is provisional but its claimed_email != the authenticated email
- *     (THE anti-laundering gate).
- * Idempotent: an instance already confirmed for THIS teammate returns a no-op
- * success.
- */
 export async function confirmProvisionalInstance(
   db: Db,
   input: ConfirmInstanceInput,
 ): Promise<ConfirmInstanceResult> {
   const realEmail = normalizeEmail(input.realTeammateEmail)
 
-  return db.transaction(async (tx) => {
-    // LOCK ORDER, the same as provisionEmit's: teammate row, then the principal
-    // and global-cap advisory keys (ascending namespace order), then the device
-    // row. The advisory keys before the DEVICE row: provisionEmit holds them
-    // while it writes instance_attestation, so taking the device first would
-    // deadlock against it. They also make the cap reads below serialise against
-    // the create door, the only way a count-then-write can hold. See
-    // server/db/advisory-lock.ts.
-    //
-    // Load the real teammate's authoritative placement + verified identity,
-    // LOCKED, first (#417): FOR NO KEY UPDATE makes a concurrent placement move
-    // wait, so the placement read here is current, and teammate-before-device is
-    // the order every move uses. Then the principal and global-cap keys, the same
-    // order provisionEmit takes them in (teammate, principal, global cap, rows),
-    // so waiting on a busy teammate never holds the shared cap key.
-    // The NOT provisional guard makes it impossible to re-point onto another shadow.
+  let queued = false
+  const result = await db.transaction(async (tx) => {
     const realRows = await tx.execute<RealRow>(sql`
       SELECT entra_oid,
              email,
@@ -135,7 +62,6 @@ export async function confirmProvisionalInstance(
     await tx.execute(advisoryXactLock('principal', input.realTeammateId))
     await tx.execute(advisoryGlobalCapLock('confirmed'))
 
-    // Lock the attestation row for the life of the merge.
     const attRows = await tx.execute<AttRow>(sql`
       SELECT identity_state,
              claimed_email,
@@ -149,7 +75,6 @@ export async function confirmProvisionalInstance(
       throw createError({ statusCode: 404, statusMessage: 'Instance not found' })
     }
 
-    // Idempotency: already confirmed.
     if (att.identity_state === 'confirmed') {
       if (att.teammate_id === input.realTeammateId) {
         return {
@@ -159,12 +84,10 @@ export async function confirmProvisionalInstance(
           retiredShadowTeammateId: null,
         }
       }
-      // Confirmed for someone else — not this caller's to confirm. 404 (no leak).
       throw createError({ statusCode: 404, statusMessage: 'Instance not found' })
     }
 
-    // From here it is provisional. THE ANTI-LAUNDERING GATE: the claimed email
-    // MUST equal the authenticated real teammate's email (case-insensitive).
+    // why(security): only the genuine owner of the claimed email may confirm a provisional instance; this stops an enrolled spoof being laundered onto a real person.
     if (!att.claimed_email || normalizeEmail(att.claimed_email) !== realEmail) {
       throw createError({
         statusCode: 403,
@@ -183,25 +106,6 @@ export async function confirmProvisionalInstance(
       throw createError({ statusCode: 404, statusMessage: 'Confirming teammate not found' })
     }
 
-    // Confirmation is the THIRD door into the confirmed population, and it was
-    // the only one that never counted. The other two both cap themselves:
-    // provisionEmit caps creates, and the enrol door caps its own provisional
-    // population. This transition moves a row OUT of the second and INTO the
-    // first, and enforced neither. Two distinct escapes follow from that:
-    //
-    //   - The per-teammate cap. A provisional row is bound to its own SHADOW
-    //     teammate, so it never counted against the real one. Enrol N devices
-    //     claiming your own address, confirm all N, and the real teammate ends
-    //     up with N live instances no matter what the cap says. That leg is
-    //     pre-existing.
-    //   - The global confirmed cap. Making that count exclude provisional rows
-    //     is what turned this flip into an increment, so that leg arrived with
-    //     the preceding commit and is mine.
-    //
-    // Enforce both with the SAME predicates the create door uses, so the three
-    // doors cannot drift apart. Neither count includes the row being confirmed
-    // (it is still provisional, and still bound to the shadow), so `>=` is the
-    // correct comparison in both — identical to provisionEmit's.
     const teammateLive = await tx.execute<{ count: string }>(sql`
       SELECT COUNT(*)::text AS count FROM instance_attestation
        WHERE teammate_id = ${input.realTeammateId}::uuid
@@ -241,10 +145,6 @@ export async function confirmProvisionalInstance(
     const priorShadowTeammateId = att.teammate_id
     const priorClaimedEmail = att.claimed_email
 
-    // 1. Re-point the attestation to the real teammate + flip to confirmed.
-    //    Re-place region/org_unit from the real teammate, stamp the verified
-    //    identity onto principal_oid/principal_email, and NULL claimed_email
-    //    (the audit row below preserves it for dispute reconstruction).
     await tx.execute(sql`
       UPDATE instance_attestation
          SET teammate_id    = ${input.realTeammateId}::uuid,
@@ -256,10 +156,8 @@ export async function confirmProvisionalInstance(
              org_unit_id    = ${real.org_unit_id}::uuid
        WHERE instance_id = ${input.instanceId}::uuid
     `)
+    await markDeviceConfirmed(tx as never, input.realTeammateId)
 
-    // 2. Re-bind the live emit credential: it was bound to the SHADOW teammate;
-    //    after the merge it must answer to the real teammate so /bearer ownership
-    //    + the ADR-0005 E2 revocation cascade key off the right identity.
     await tx.execute(sql`
       UPDATE oauth_token
          SET teammate_id = ${input.realTeammateId}::uuid
@@ -268,42 +166,34 @@ export async function confirmProvisionalInstance(
          AND scope = 'tokenscope.emit'
     `)
 
-    // 2b. Backfill the already-written attribution history (PR #87 FIX 2). Rows
-    //     emitted while the instance was provisional were stamped with the SHADOW
-    //     teammate + identity_state='provisional' + the shadow's default placement.
-    //     Confirmation must UPGRADE that history so every downstream surface (incl.
-    //     the owner-scoped me/instances + finance views) sees the real teammate's
-    //     confirmed spend — otherwise the pre-confirm spend stays orphaned on the
-    //     retired shadow. Re-point teammate_id + identity_state and re-stamp the
-    //     denormalized dimensions to the real teammate's, mirroring the attestation
-    //     re-point above. cost_owning_unit_id is only re-homed where it still equals
-    //     the row's org_unit_id (the untagged-spill default) so an explicit
-    //     project-tagged CC is preserved (PG evaluates every SET against the row's
-    //     pre-update values, so the CASE sees the OLD org_unit_id).
-    //     ts_recorded = now() MUST ride the same UPDATE: every ledger mutation
-    //     bumps the write instant (the tag-session.ts:181-200 precedent), and the
-    //     usage-rollup source-write signal keys its recompute set on it — without
-    //     the bump this historical rewrite is invisible to the rollup once the
-    //     trailing window narrows (performance-observability-baseline.md O5,
-    //     dr-H4; usage-rollup-lane.md R4).
-    await tx.execute(sql`
-      UPDATE attribution_record
-         SET teammate_id         = ${input.realTeammateId}::uuid,
-             identity_state      = 'confirmed',
-             region_id           = ${real.region_id}::uuid,
-             cost_owning_unit_id = CASE
-               WHEN cost_owning_unit_id IS NOT DISTINCT FROM org_unit_id
-                 THEN ${real.org_unit_id}::uuid
-               ELSE cost_owning_unit_id
-             END,
-             org_unit_id         = ${real.org_unit_id}::uuid,
-             ts_recorded         = now()
-       WHERE instance_id = ${input.instanceId}::uuid
-         AND teammate_id = ${priorShadowTeammateId}::uuid
+    const moved = await tx.execute<{ first_day: string | null; last_day: string | null }>(sql`
+      WITH moved AS (
+        UPDATE attribution_record
+           SET teammate_id         = ${input.realTeammateId}::uuid,
+               identity_state      = 'confirmed',
+               region_id           = ${real.region_id}::uuid,
+               cost_owning_unit_id = CASE
+                 WHEN cost_owning_unit_id IS NOT DISTINCT FROM org_unit_id
+                   THEN ${real.org_unit_id}::uuid
+                 ELSE cost_owning_unit_id
+               END,
+               org_unit_id         = ${real.org_unit_id}::uuid,
+               ts_recorded         = now()
+         WHERE instance_id = ${input.instanceId}::uuid
+           AND teammate_id = ${priorShadowTeammateId}::uuid
+        RETURNING ts_event
+      )
+      SELECT to_char(MIN((ts_event AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS first_day,
+             to_char(MAX((ts_event AT TIME ZONE 'UTC')::date), 'YYYY-MM-DD') AS last_day
+        FROM moved
     `)
 
-    // 3. Audit (actor = the real teammate; subject = the instance). Carry the
-    //    prior shadow teammate id + claimed email for dispute reconstruction.
+    const span = [...moved][0]
+    if (span?.first_day && span.last_day) {
+      await queueUnaccountedRecompute(tx, input.realTeammateId, span.first_day, span.last_day)
+      queued = true
+    }
+
     await recordAuditEvent(tx as never, {
       eventType: 'instance-confirmed',
       actorTeammateId: input.realTeammateId,
@@ -319,9 +209,6 @@ export async function confirmProvisionalInstance(
       userAgent: input.userAgent ?? null,
     })
 
-    // 4. Retire the freed shadow teammate IFF it now owns no instances AND is
-    //    provisional (NEVER touch a real teammate). Mark-revoke rather than
-    //    delete: the enroll audit row RESTRICTs deletion (see file header).
     let retiredShadowTeammateId: string | null = null
     const remainingRows = await tx.execute<{ n: string }>(sql`
       SELECT COUNT(*)::text AS n
@@ -343,6 +230,17 @@ export async function confirmProvisionalInstance(
       retiredShadowTeammateId = [...retired][0]?.id ?? null
     }
 
+    // why(invariant): LAST in the transaction. The moved rows carry ts_recorded = now(), this transaction's start, and the first-use work above can run past the rollup gate's one-minute margin; a rollup run in between could not see them yet would stamp its slice later than that start. Restamping to the clock here, as provider-transform does, leaves only this statement and the commit in the gap. The clock is read per row, not once as a scalar subquery would be, so a row lock this statement waits on is waited out before its row is stamped. The day bound keeps it to the partitions the move touched.
+    if (span?.first_day && span.last_day) {
+      await tx.execute(sql`
+        UPDATE attribution_record SET ts_recorded = clock_timestamp()
+         WHERE instance_id = ${input.instanceId}::uuid
+           AND teammate_id = ${input.realTeammateId}::uuid
+           AND ts_recorded = now()
+           AND ts_event >= ${span.first_day}::timestamp AT TIME ZONE 'UTC'
+           AND ts_event < (${span.last_day}::date + 1)::timestamp AT TIME ZONE 'UTC'`)
+    }
+
     return {
       instanceId: input.instanceId,
       identityState: 'confirmed' as const,
@@ -350,4 +248,7 @@ export async function confirmProvisionalInstance(
       retiredShadowTeammateId,
     }
   })
+
+  if (queued) await recomputeQueuedSpan(db as never, input.realTeammateId)
+  return result
 }

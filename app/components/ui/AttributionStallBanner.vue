@@ -1,31 +1,16 @@
 <script setup lang="ts">
-/*
- * UiAttributionStallBanner — the degradation banner (ops-alerting §A6.2).
- *
- * Shown when the server's attribution-stall signal holds (the joiner is
- * running but landing nothing while clients still emit — §A2.2, computed by
- * server/usage/attribution-stall.ts and shipped as `attribution_stall` on the
- * /me/home and /me/usage payloads). Renders nothing on null, so it auto-clears
- * with the signal.
- *
- * Constraints:
- *  - the message shape is the design's, verbatim: "Attribution has not landed
- *    data since <time>. Recent spend may be missing from these figures."
- *    (#610: a full stop where the design had an em dash);
- *  - `since` is an INSTANT, so it renders in the viewer's local zone
- *    (clock-and-day-boundary.md: instants render local; day buckets never
- *    convert).
- */
 import { computed } from 'vue'
 import { fmtInstant } from '../../composables/useFormat'
+import { useViewerZone } from '../../composables/useViewerZone'
+
+const { timeZone: viewerZone } = useViewerZone()
 
 const props = defineProps<{
-  /** The `attribution_stall` payload leg; null/absent = no stall, render nothing. */
   stall?: { since: string } | null
 }>()
 
 const sinceLabel = computed(() =>
-  props.stall ? fmtInstant(props.stall.since) : '',
+  props.stall ? fmtInstant(props.stall.since, viewerZone.value) : '',
 )
 </script>
 

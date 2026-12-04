@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * The two ops-alert conditions the scaling plan adds, as pure decisions
- * (docs/design/scaling-to-1000-users.md 0.3 and 0.5). The integration file
- * (tests/integration/workers/ops-alert.test.ts) drives them through the worker
- * and the state machine; this pins the arithmetic.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   DISPATCH_NEAR_FRACTION,
@@ -73,14 +67,12 @@ describe('isWorkerNearDispatchBudget reuses classifyDispatchDuration (no second 
       }
     })
     const { isWorkerNearDispatchBudget: fresh } = await import('../../../server/workers/ops-alert')
-    // 60 s is 'ok' at the real 0.8 and 'near' at 0.25.
     expect(isWorkerNearDispatchBudget([60_000, 60_000])).toBe(false)
     expect(fresh([60_000, 60_000])).toBe(true)
   })
 })
 
 describe('decideTelemetryCap', () => {
-  // 2 GB = 2000 MB; 80% = 1600 MB.
   it('holds at 80% of the cap and reports the percent used', () => {
     expect(TELEMETRY_CAP_FRACTION).toBe(0.8)
     expect(decideTelemetryCap({ megabytes: 1_600 }, 2)).toEqual({ verdict: 'hold', percentOfCap: 80 })

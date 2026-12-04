@@ -1,17 +1,4 @@
 // @vitest-environment node
-/*
- * #142 — per-surface lanes on the FINANCE reporting scope (`/reports/finance`),
- * the read that feeds the live /reporting?scope=finance CoU table. Real
- * Postgres via the REAL handler (per AGENTS.md §"Never mock Drizzle").
- *
- * Contract under test (server/reporting/finance.ts fetchFinanceCous):
- *   - each CoU row carries `lanes` [{ lane, label, usd }] in VENDOR_LANES
- *     order with all-zero lanes elided;
- *   - conservation: Σ non-copilot lanes == anthropicUsd (both fold from the
- *     SAME (CoU × tool) rows) and Σ == the provider bill for the month;
- *   - RBAC unchanged (platform-admin only) and a malformed
- *     month still 400s — the lane split is additive, not a regression.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -22,11 +9,7 @@ import indexHandler from '../../../server/api/v1/reports/finance/index.get'
 let t: TestDb
 let regionA = ''
 let ccA = ''
-/*
- * mig 0129: a DEDICATED teammate for this file's 'platform-admin' session —
- * NEVER the shared sess() default sentinel, which the 'developer' 403 case
- * below ALSO resolves to.
- */
+// why(rbac): a dedicated teammate for platform-admin; grants are keyed on teammate id, and the shared sess() sentinel also backs this file's 403 cases.
 let lanesElevatedId = ''
 
 const ev = (session: Session, query = '') => {
@@ -92,7 +75,6 @@ beforeAll(async () => {
     VALUES ('oid-rl-a', 'a@rl.test', 'A', ${regionA}::uuid, ${ccA}::uuid, true)`
   const [tm] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email='a@rl.test'`
 
-  // May 2026 Anthropic bill, split across Code + two non-Code surfaces.
   const asp = async (tool: string, cost: number) => {
     await t.client`INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source)
       VALUES (${tm!.id}::uuid, '2026-05-05'::date, ${tool}, 100, 100, ${cost}, 'anthropic-analytics-api')`
@@ -101,8 +83,6 @@ beforeAll(async () => {
   await asp('claude-ai', 12)
   await asp('claude-chrome', 6)
 
-  // A SEPARATE, DEDICATED teammate for this file's 'platform-admin' session
-  // (mig 0129) — see the `lanesElevatedId` declaration above.
   await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, is_active)
     VALUES ('oid-rl-gfo', 'gfo@rl.test', 'GFO', ${regionA}::uuid, ${ccA}::uuid, 'platform-admin', true)`
   ;[{ id: lanesElevatedId }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email='gfo@rl.test'`
@@ -119,16 +99,14 @@ describe('/reports/finance — per-CoU surface lanes (#142)', () => {
 
     const cou = res.cous.find((c) => c.code === 'rl-cc')
     expect(cou).toBeDefined()
-    expect(cou!.anthropicUsd).toBeCloseTo(48, 6) // 30 + 12 + 6
+    expect(cou!.anthropicUsd).toBeCloseTo(48, 6)
 
     expect(cou!.lanes.map((l) => l.lane)).toEqual(['claude', 'claude-ai', 'claude-chrome'])
     expect(cou!.lanes.map((l) => l.label)).toEqual(['Claude Code', 'Claude Chat', 'Claude in Chrome'])
     expect(cou!.lanes.map((l) => l.usd)).toEqual([30, 12, 6])
 
-    // Conservation: lanes and the provider totals fold from the same rows.
     const nonCopilot = cou!.lanes.filter((l) => l.lane !== 'copilot').reduce((a, l) => a + l.usd, 0)
     expect(nonCopilot).toBeCloseTo(cou!.anthropicUsd, 6)
-    // …and the whole-company Σ=bill check still foots against the same figure.
     const anthropicBill = res.billCheck.providers.find((p) => p.provider === 'anthropic')
     expect(anthropicBill?.billUsd).toBeCloseTo(48, 6)
   })

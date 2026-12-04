@@ -1,13 +1,4 @@
 // @vitest-environment node
-/*
- * GET /api/v1/me/inbox — `target_project_code`, the drawer's "Open project →"
- * (issue 488). It used to link the budget EDITOR, which a member who is not the
- * project's manager cannot open. It now names the project PAGE, and only for a
- * recipient that page admits (honourable-links rule): a current member, an
- * active owner of the project's Business Unit, or an admin in scope of the
- * project's region (platform-admin, or that region's admin). Exercised through
- * the REAL handler against Postgres.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -85,10 +76,8 @@ beforeAll(async () => {
     VALUES ('INB-OPEN', 'h-inb-open', 'Inbox Open', 'billable', ${regionA}::uuid, ${unitA}::uuid)
     RETURNING id::text AS id`
   projectId = p!.id
-  // A plain member (not the manager): the case the editor link failed.
   await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective, role)
     VALUES (${projectId}::uuid, ${MEMBER}::uuid, tstzrange(now() - interval '1 day', NULL), 'member')`
-  // A membership that has ENDED admits nobody.
   await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective, role)
     VALUES (${projectId}::uuid, ${EX_MEMBER}::uuid, tstzrange(now() - interval '30 days', now() - interval '1 day'), 'member')`
   await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${unitA}::uuid, ${OWNER}::uuid)`

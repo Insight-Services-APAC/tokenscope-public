@@ -1,18 +1,9 @@
-/*
- * PATCH /api/v1/me/inbox/{id} — change ack state on one's own inbox item.
- *
- * Allowed transitions are open → any of {read, acknowledged, dismissed,
- * resolved}; resolved/dismissed → reopen by setting unread (admin escape
- * hatch, but for now we accept any transition; data-model.md doesn't
- * enforce a state machine).
- *
- * Only the recipient can ack their own item (RLS + explicit check).
- */
 import { createError, defineEventHandler, readValidatedBody } from 'h3'
 import { sql } from 'drizzle-orm'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { requireAuth } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'
+import { markRead } from '../../../../alerts'
 import { InboxPatchBody } from '../../../../../shared/schemas/inbox'
 import { recordAuditEvent } from '../../../../db/audit'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
@@ -23,11 +14,26 @@ export default defineEventHandler(async (event) => {
   const id = requireUuidParam(event, 'id', 'inbox item id')
   const body = await readValidatedBody(event, (data) => InboxPatchBody.parse(data))
 
-  // The audit row is written INSIDE the same withRequestRls transaction as the
-  // UPDATE. It used to be a second recordAuditEvent on the context-less platform
-  // pool after it — the exact leak docs/design/rls-enforcement.md §4 names: under
-  // FORCE that INSERT errors and the handler 500s AFTER acking the item.
   await withRequestRls(event, async (tx) => {
+    if (body.ack_state === 'unread' || body.ack_state === 'read' || body.ack_state === 'acknowledged') {
+      const [other] = [
+        ...(await tx.execute<{ id: string }>(sql`
+          SELECT o.id::text AS id
+            FROM inbox_item me
+            JOIN inbox_item o ON o.recipient_teammate_id = me.recipient_teammate_id AND o.category = me.category
+                             AND o.id <> me.id AND o.ack_state IN ('unread', 'read', 'acknowledged')
+           WHERE me.id = ${id}::uuid AND me.recipient_teammate_id = ${session.teammateId}::uuid
+             AND me.ack_state NOT IN ('unread', 'read', 'acknowledged')
+           LIMIT 1`)),
+      ]
+      if (other) {
+        throw createError({
+          statusCode: 409,
+          statusMessage: 'Another item of this kind is open and holds what is current.',
+          data: { liveItemId: other.id },
+        })
+      }
+    }
     const updated = await tx.execute<{ id: string }>(sql`
       UPDATE inbox_item
       SET ack_state = ${body.ack_state},
@@ -41,7 +47,9 @@ export default defineEventHandler(async (event) => {
     if (updated.length === 0) {
       throw createError({ statusCode: 404, statusMessage: 'Inbox item not found' })
     }
+    if (body.ack_state !== 'unread') await markRead(tx, id)
 
+    // why(rls): the audit row shares the request-RLS transaction; a second write on the context-less pool would be refused under row security.
     await recordAuditEvent(tx, {
       eventType: 'inbox-acked',
       actorTeammateId: session.teammateId,

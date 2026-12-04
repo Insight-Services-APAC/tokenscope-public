@@ -9,16 +9,6 @@ const tstzrange = customType<{ data: string }>({
   },
 })
 
-/*
- * copilot_rate_plan (mig 0106, ADR-0011 D9) — effective-dated Copilot seat
- * price + included allowance, keyed (provider_enterprise_id, effective).
- * FORECAST/SHOWBACK input ONLY: server/governance/copilot-rate-plan.ts
- * resolves the plan in force for the period being computed; NEVER used to
- * reconstruct copilot_pool_bill's bill-anchored license/overage figures. See
- * drizzle/migrations/0106_copilot_rate_plan_and_overage_allocation.sql for the
- * EXCLUDE USING gist non-overlap constraint (WHERE retired_at IS NULL) Drizzle
- * can't render.
- */
 export const copilotRatePlan = pgTable('copilot_rate_plan', {
   id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
   providerEnterpriseId: uuid('provider_enterprise_id')

@@ -1,51 +1,23 @@
 <script setup lang="ts">
-/*
- * HomeNeedsTaggingPanel — the needs-tagging worklist.
- *
- * The card is a DECISION QUEUE, not a list of rows: every item is waiting on
- * one of three decisions — tag it, dismiss it ("mine, not project work, not
- * worth a label"), or leave it for later. Dismissal is what lets the queue
- * reach zero; it changes no money (the spend stays unallocated and still
- * charges to the developer's cost centre), and it is reversible from the
- * Dismissed drawer. Design: docs/design/needs-tagging-worklist.md.
- *
- * Two item kinds share the queue and the selection model:
- *   - SESSIONS — conversations with unallocated ledger rows.
- *   - PROVIDER-RECORDED DAYS — §A unaccounted_usage rows (no session id).
- * They stay in separate groups (different units, different provenance) with
- * their own subtotals, because the money is routinely NOT where the item count
- * is: a month of 12 sessions worth $0.52 alongside 10 days worth $168 is the
- * normal shape, and a card that only shows a grand total hides that.
- *
- * EARLIER MONTHS FOLD AWAY (#596). The lists are all-time and the headline is
- * this month, so each group is split at the server clock's month: a session by
- * the UTC day of its last event, a day by its own date. The fold only groups and
- * offers a selection; nothing is selected, dismissed or hidden because it is old.
- * Until the clock lands nothing is split, rather than guessing a month.
- *
- * Selection drives one bulk call (/me/worklist/bulk) for tag / dismiss /
- * restore. Tagging is handed UP to the page, which owns the shared
- * TagSessionDialog; dismiss + restore are posted from here.
- */
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtUsd, fmtTokens, fmtSessionSpan, fmtUtcDay, clientMeta, parseInstantMs } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
-import { deviceLabel } from '#shared/schemas/device-name'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { keptOnEndedNote } from '#shared/usage/counts-towards'
+import { formatCredits } from '../m365/types'
 import {
   WORKLIST_LIST_LIMIT,
   WORKLIST_SMALL_ITEM_USD,
   type WorklistDay,
+  type WorklistM365Session,
   type WorklistSession,
+  type ProjectSuggestion,
+  type SuggestionsResponse,
+  WORKLIST_BULK_MAX_ITEMS,
 } from '#shared/schemas/worklist'
+import { suggestionReason } from '#shared/usage/project-suggestion'
 
-/**
- * The needs-tagging slice of /me/usage — the authoritative MONTH figures, which
- * the capped all-time lists below cannot produce. The month's DISMISSED total
- * lives on the hero card next to the unallocated total it belongs to; this panel
- * describes the dismissed set it can actually restore (see dismissedShownCost).
- */
 export interface WorklistSummary {
   untagged_cost_usd: string
   needs_tagging_count: number
@@ -56,49 +28,42 @@ export interface WorklistSummary {
 const props = defineProps<{
   sessions: WorklistSession[]
   unaccounted: WorklistDay[]
-  dismissed: { sessions: WorklistSession[]; unaccounted: WorklistDay[] }
+  dismissed: { sessions: WorklistSession[]; unaccounted: WorklistDay[]; m365_sessions?: WorklistM365Session[] }
+  m365Sessions?: WorklistM365Session[]
   summary: WorklistSummary
-  /**
-   * The worklist fetch failed. An empty list then means "we don't know", NOT
-   * "nothing to do" — see `settled` below.
-   */
   loadFailed?: boolean
+  suggestions?: SuggestionsResponse | null
 }>()
 
 const emit = defineEmits<{
-  /** Tag ONE session — the page opens the shared dialog. */
   tagSession: [WorklistSession]
-  /** Tag ONE provider-recorded day. */
   tagDay: [WorklistDay]
-  /** Open ONE provider-recorded day's breakdown — the day's counterpart of a
-   *  session's "Details". The page owns the drawer. */
   dayDetail: [WorklistDay]
-  /** Tag the current selection in one save. */
-  tagBulk: [{ sessions: string[]; unaccounted: string[]; count: number; cost_usd: number }]
-  /** A dismiss/restore landed — the page refetches usage + worklist. */
+  tagM365: [WorklistM365Session]
+  tagBulk: [{ sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number }]
   changed: []
 }>()
 
-// ── When and where a session ran (#577) ──────────────────────────────────────
-// A session is recognised by when it ran and on which device, so the row says
-// both; the session id moves to the tooltip. Instants render in the viewer's
-// zone (UTC until mounted: useViewerZone). Provider-recorded days are untouched.
 const { timeZone, isLocal } = useViewerZone()
 const sessionWhen = (s: WorklistSession) =>
   fmtSessionSpan(s.session_first, s.session_last, timeZone.value, { utcLabel: !isLocal.value })
-const sessionDevice = (s: WorklistSession) =>
-  s.instance_id ? deviceLabel({ instance_id: s.instance_id, tool: s.tool, display_name: s.device_name }) : null
+const sessionDevice = (s: WorklistSession) => {
+  if (!s.instance_id) return null
+  const name = s.device_name?.trim()
+  return name || null
+}
+const sessionDeviceId = (s: WorklistSession) => (s.instance_id && !s.device_name?.trim() ? s.instance_id.slice(0, 8) : null)
 
-// ── Selection ────────────────────────────────────────────────────────────────
-// Keyed by kind so a session id and a record id can never collide.
 const sKey = (s: WorklistSession) => `s:${s.session_id}`
 const dKey = (d: WorklistDay) => `d:${d.id}`
+const mKey = (m: WorklistM365Session) => `m:${m.id}`
 const selected = ref<Set<string>>(new Set())
+const m365 = computed(() => props.m365Sessions ?? [])
+const dismissedM365 = computed(() => props.dismissed.m365_sessions ?? [])
+const costOf = (list: { cost_usd: string | number }[]) => list.reduce((a, x) => a + Number(x.cost_usd), 0)
 
-const activeKeys = computed(() => [...props.sessions.map(sKey), ...props.unaccounted.map(dKey)])
+const activeKeys = computed(() => [...props.sessions.map(sKey), ...props.unaccounted.map(dKey), ...m365.value.map(mKey)])
 
-// A refresh (or someone else's tab) can retire an item that is still selected.
-// Prune to what is actually on the card, so the action bar never counts ghosts.
 watch(activeKeys, (keys) => {
   const live = new Set(keys)
   const next = new Set([...selected.value].filter((k) => live.has(k)))
@@ -117,11 +82,13 @@ const selectedSessions = computed(() =>
   props.sessions.filter((s) => selected.value.has(sKey(s))),
 )
 const selectedDays = computed(() => props.unaccounted.filter((d) => selected.value.has(dKey(d))))
-const selectedCount = computed(() => selectedSessions.value.length + selectedDays.value.length)
+const selectedM365 = computed(() => m365.value.filter((m) => selected.value.has(mKey(m))))
+const selectedCount = computed(() => selectedSessions.value.length + selectedDays.value.length + selectedM365.value.length)
 const selectedCost = computed(
   () =>
     selectedSessions.value.reduce((a, s) => a + Number(s.cost_usd), 0) +
-    selectedDays.value.reduce((a, d) => a + Number(d.cost_usd), 0),
+    selectedDays.value.reduce((a, d) => a + Number(d.cost_usd), 0) +
+    costOf(selectedM365.value),
 )
 
 const allSelected = computed(
@@ -133,19 +100,16 @@ function toggleAll() {
   selected.value = allSelected.value ? new Set() : new Set(activeKeys.value)
 }
 
-/*
- * "Select the small ones" — the one-click answer to a queue full of $0.01
- * subagent probes. It only BUILDS a selection: nothing is dismissed, hidden or
- * decided because an item is small; the developer still presses the verb.
- */
+const isSmall = (r: { cost_usd: string; dollars_incomplete?: string }) =>
+  !r.dollars_incomplete && Number(r.cost_usd) < WORKLIST_SMALL_ITEM_USD
 const smallKeys = computed(() => [
-  ...props.sessions.filter((s) => Number(s.cost_usd) < WORKLIST_SMALL_ITEM_USD).map(sKey),
-  ...props.unaccounted.filter((d) => Number(d.cost_usd) < WORKLIST_SMALL_ITEM_USD).map(dKey),
+  ...props.sessions.filter(isSmall).map(sKey),
+  ...props.unaccounted.filter(isSmall).map(dKey),
+  ...m365.value.filter(isSmall).map(mKey),
 ])
 function selectSmall() {
   selected.value = new Set(smallKeys.value)
 }
-// ── This month, and the fold of earlier months (#596) ───────────────────────
 const { today: serverToday } = useServerClock()
 const currentMonth = computed(() => serverToday.value?.slice(0, 7) ?? null)
 function sessionMonth(s: WorklistSession): string | null {
@@ -155,18 +119,17 @@ function sessionMonth(s: WorklistSession): string | null {
 const isEarlierMonth = (month: string | null) => Boolean(month && currentMonth.value && month < currentMonth.value)
 const earlierSessions = computed(() => props.sessions.filter((s) => isEarlierMonth(sessionMonth(s))))
 const earlierDays = computed(() => props.unaccounted.filter((d) => isEarlierMonth(d.day.slice(0, 7))))
-/**
- * A provider day as "10 Nov" (#610), with the year when it is not the server's
- * year, or while the server's year is not known (two years' days must never
- * read alike). A UTC day, never converted.
- */
+const earlierM365 = computed(() => m365.value.filter((m) => isEarlierMonth(m.day.slice(0, 7))))
 function dayLabel(day: string): string {
   const year = serverToday.value?.slice(0, 4)
   return fmtUtcDay(day, { year: !year || day.slice(0, 4) !== year })
 }
-const earlierSet = computed(() => new Set([...earlierSessions.value.map(sKey), ...earlierDays.value.map(dKey)]))
+const earlierSet = computed(
+  () => new Set([...earlierSessions.value.map(sKey), ...earlierDays.value.map(dKey), ...earlierM365.value.map(mKey)]),
+)
 const sessionsOpen = ref(false)
 const daysOpen = ref(false)
+const m365Open = ref(false)
 
 const earlierKeys = computed(() => [...earlierSet.value])
 function selectEarlier() {
@@ -174,19 +137,15 @@ function selectEarlier() {
 }
 const earlierLabel = computed(() => `Select the ${earlierKeys.value.length} from earlier months`)
 
-// A list at the read cap may hold fewer earlier items than exist, so its count
-// is "of those shown"; the fold says so rather than claim the backlog's size.
 const sessionsAtCap = computed(() => props.sessions.length >= WORKLIST_LIST_LIMIT)
 const daysAtCap = computed(() => props.unaccounted.length >= WORKLIST_LIST_LIMIT)
+const m365AtCap = computed(() => m365.value.length >= WORKLIST_LIST_LIMIT)
 const monthLabel = (month: string) =>
   new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.parse(`${month}-01T00:00:00Z`))
 const foldLabel = (count: number, cost: number, atCap: boolean) =>
   `Earlier months · ${count} ${count === 1 ? 'item' : 'items'}${atCap ? ' of those shown' : ''} · ${fmtUsd(cost)}`
-const costOf = (list: { cost_usd: string | number }[]) => list.reduce((a, x) => a + Number(x.cost_usd), 0)
-
 type GroupItem<T> = { kind: 'row'; key: string; row: T } | { kind: 'fold'; key: string } | { kind: 'month'; key: string; label: string }
 
-/** One flat grid per group, so a row renders the same in the open list and the fold. */
 function groupItems<T>(
   all: T[],
   earlier: T[],
@@ -212,38 +171,47 @@ function groupItems<T>(
 }
 const sessionItems = computed(() => groupItems(props.sessions, earlierSessions.value, sessionsOpen.value, sKey, sessionMonth))
 const dayItems = computed(() => groupItems(props.unaccounted, earlierDays.value, daysOpen.value, dKey, (d: WorklistDay) => d.day.slice(0, 7)))
+const m365Items = computed(() =>
+  groupItems(m365.value, earlierM365.value, m365Open.value, mKey, (m: WorklistM365Session) => m.day.slice(0, 7)),
+)
+const m365When = (m: WorklistM365Session) => {
+  const first = m.first_at ?? m.last_at
+  const last = m.last_at ?? m.first_at
+  return first && last
+    ? fmtSessionSpan(first, last, timeZone.value, { utcLabel: !isLocal.value })
+    : `${dayLabel(m.day)} · time not reported`
+}
+const creditsLabel = (c: string) => formatCredits(Number(c))
+
+function priceLabel(r: { cost_usd: string; dollars_incomplete?: string }): string {
+  return r.dollars_incomplete ? 'not priced yet' : fmtUsd(r.cost_usd)
+}
+
+function dismissTitle(r: { cost_usd: string; dollars_incomplete?: string }): string {
+  return `Dismiss: leave ${r.dollars_incomplete ? 'it' : fmtUsd(r.cost_usd)} unallocated on your Business Unit`
+}
 
 const smallLabel = computed(() => `Select the ${smallKeys.value.length} under ${fmtUsd(WORKLIST_SMALL_ITEM_USD)}`)
 
-// ── Group subtotals (of what is SHOWN — the month figures are in `summary`) ──
 const sessionsShownCost = computed(() => props.sessions.reduce((a, s) => a + Number(s.cost_usd), 0))
 const daysShownCost = computed(() => props.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0))
-// The dismissed drawer describes ITSELF: how many items are restorable and what
-// they are worth. Deliberately not the month figure — the drawer is all-time, so
-// pairing a month count with an all-time list would make one of them a lie. The
-// month's dismissed total is on the hero, beside the unallocated total it sits in.
+const m365ShownCost = computed(() => costOf(m365.value))
 const dismissedShown = computed(
-  () => props.dismissed.sessions.length + props.dismissed.unaccounted.length,
+  () => props.dismissed.sessions.length + props.dismissed.unaccounted.length + dismissedM365.value.length,
 )
 const dismissedShownCost = computed(
   () =>
     props.dismissed.sessions.reduce((a, s) => a + Number(s.cost_usd), 0) +
-    props.dismissed.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0),
+    props.dismissed.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0) +
+    costOf(dismissedM365.value),
 )
-// Either dismissed list can be at the read cap, in which case "restore
-// everything" is not something this drawer can offer — it can only restore what
-// it is holding. Say so, and name the button after what it actually does.
 const dismissedAtCap = computed(
   () =>
     props.dismissed.sessions.length >= WORKLIST_LIST_LIMIT ||
-    props.dismissed.unaccounted.length >= WORKLIST_LIST_LIMIT,
+    props.dismissed.unaccounted.length >= WORKLIST_LIST_LIMIT ||
+    dismissedM365.value.length >= WORKLIST_LIST_LIMIT,
 )
 
-// The lists are all-time and capped; the counts in `summary` are this month and
-// uncapped, so the two differ in BOTH directions and the card must say which.
-// (The old copy assumed one direction and announced a "showing the 12 most
-// recent" tail that did not exist — the 22 it compared against was 12 sessions
-// plus 10 days.) Only ever state a difference that is actually there.
 const moreSessions = computed(() =>
   Math.max(0, props.summary.needs_tagging_sessions - props.sessions.length),
 )
@@ -256,50 +224,41 @@ const olderSessions = computed(() =>
 const olderDays = computed(() =>
   Math.max(0, props.unaccounted.length - props.summary.needs_tagging_days),
 )
-/*
- * The BACKLOG, named. `summary` is month-scoped; the lists below are not, so a
- * developer could read "2 items this month need a decision" over 15 live
- * Tag/Dismiss buttons worth $100.27 — the headline describing the queue's
- * ARRIVAL RATE while the thing under it is its DEPTH.
- *
- * Derived, never a second source of truth: everything rendered below, minus the
- * month the headline already states.
- */
-const olderCount = computed(() => olderSessions.value + olderDays.value)
-/** Everything rendered below: the QUEUE, which is the question being asked. */
-const listedCount = computed(() => props.sessions.length + props.unaccounted.length)
+const olderCount = computed(() => olderSessions.value + olderDays.value + earlierM365.value.length)
+const listedCount = computed(() => props.sessions.length + props.unaccounted.length + m365.value.length)
 const monthCost = computed(() => Number(props.summary.untagged_cost_usd ?? 0))
-/** Share of the queue that is this month — drives the proportion bar. */
 const monthSharePct = computed(() =>
   listedCost.value > 0 ? Math.min(100, (monthCost.value / listedCost.value) * 100) : 0,
 )
 const listedCost = computed(
   () =>
     props.sessions.reduce((a, s) => a + Number(s.cost_usd), 0) +
-    props.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0),
+    props.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0) +
+    m365ShownCost.value,
 )
 const olderCost = computed(() =>
   Math.max(0, listedCost.value - Number(props.summary.untagged_cost_usd ?? 0)),
 )
 
-// ── Bulk actions ─────────────────────────────────────────────────────────────
-const busy = ref<'dismiss' | 'restore' | null>(null)
+const busy = ref<'dismiss' | 'restore' | 'accept' | null>(null)
 const error = ref<string | null>(null)
+const keptNote = ref<string | null>(null)
 
-async function post(action: 'dismiss' | 'restore', sessions: string[], unaccounted: string[]) {
+async function post(action: 'dismiss' | 'restore', sessions: string[], unaccounted: string[], m365Ids: string[] = []) {
   if (busy.value) return
   busy.value = action
   error.value = null
+  keptNote.value = null
   try {
-    await $fetch('/api/v1/me/worklist/bulk', { method: 'POST', body: { action, sessions, unaccounted } })
+    const res = await $fetch<{ kept_on_ended?: number } | null>('/api/v1/me/worklist/bulk', {
+      method: 'POST',
+      body: { action, sessions, unaccounted, ...(m365Ids.length ? { m365_sessions: m365Ids } : {}) },
+    })
+    keptNote.value = keptOnEndedNote(res?.kept_on_ended ?? 0)
     selected.value = new Set()
     emit('changed')
   } catch (e: unknown) {
     error.value = apiErrorDetail(e, `Could not ${action} those items`)
-    // A rejection usually means the card is stale — someone else tagged the item,
-    // or it left the queue. Refetch anyway (the message stays): otherwise the
-    // now-invalid item is still listed and still selected, and the developer can
-    // only click the same failing button again.
     emit('changed')
   } finally {
     busy.value = null
@@ -311,43 +270,128 @@ const dismissSelected = () =>
     'dismiss',
     selectedSessions.value.map((s) => s.session_id),
     selectedDays.value.map((d) => d.id),
+    selectedM365.value.map((m) => m.id),
   )
 const dismissSession = (s: WorklistSession) => post('dismiss', [s.session_id], [])
 const dismissDay = (d: WorklistDay) => post('dismiss', [], [d.id])
+const dismissM365 = (m: WorklistM365Session) => post('dismiss', [], [], [m.id])
 const restoreAll = () =>
   post(
     'restore',
     props.dismissed.sessions.map((s) => s.session_id),
     props.dismissed.unaccounted.map((d) => d.id),
+    dismissedM365.value.map((m) => m.id),
   )
 const restoreSession = (s: WorklistSession) => post('restore', [s.session_id], [])
 const restoreDay = (d: WorklistDay) => post('restore', [], [d.id])
+const restoreM365 = (m: WorklistM365Session) => post('restore', [], [], [m.id])
+
+const deviceSuggestions = computed(
+  () => new Map((props.suggestions?.devices ?? []).map((d) => [d.instance_id, d as ProjectSuggestion])),
+)
+const toolSuggestions = computed(
+  () => new Map((props.suggestions?.tool_days ?? []).map((d) => [d.tool, d as ProjectSuggestion])),
+)
+const sessionSuggestion = (s: WorklistSession): ProjectSuggestion | null =>
+  (s.instance_id ? deviceSuggestions.value.get(s.instance_id) : null) ?? null
+const daySuggestion = (d: WorklistDay): ProjectSuggestion | null => toolSuggestions.value.get(d.tool) ?? null
+const suggestedSessions = computed(() => props.sessions.filter((s) => sessionSuggestion(s)))
+const suggestedDays = computed(() => props.unaccounted.filter((d) => daySuggestion(d)))
+const suggestedCount = computed(() => suggestedSessions.value.length + suggestedDays.value.length)
+const suggestedCost = computed(() => costOf(suggestedSessions.value) + costOf(suggestedDays.value))
+const suggestedKeys = computed(() => [...suggestedSessions.value.map(sKey), ...suggestedDays.value.map(dKey)])
+const suggestedLabel = computed(() => `Select the ${suggestedKeys.value.length} with a suggestion`)
+function selectSuggested() {
+  selected.value = new Set(suggestedKeys.value)
+}
+interface AcceptGroup {
+  project: ProjectSuggestion
+  sessions: string[]
+  unaccounted: string[]
+}
+function groupSuggested(sessions: WorklistSession[], days: WorklistDay[]): AcceptGroup[] {
+  const groups = new Map<string, AcceptGroup>()
+  const of = (p: ProjectSuggestion) => {
+    const g = groups.get(p.project_id) ?? { project: p, sessions: [], unaccounted: [] }
+    groups.set(p.project_id, g)
+    return g
+  }
+  for (const s of sessions) {
+    const p = sessionSuggestion(s)
+    if (p) of(p).sessions.push(s.session_id)
+  }
+  for (const d of days) {
+    const p = daySuggestion(d)
+    if (p) of(p).unaccounted.push(d.id)
+  }
+  return [...groups.values()].sort((a, b) => a.project.project_code.localeCompare(b.project.project_code, 'en'))
+}
+const acceptReport = ref<{ code: string; name: string; tagged: number; failed: string | null }[] | null>(null)
+const acceptSkipped = ref(0)
+
+async function accept(sessions: WorklistSession[], days: WorklistDay[]) {
+  if (busy.value) return
+  const groups = groupSuggested(sessions, days)
+  if (!groups.length) return
+  busy.value = 'accept'
+  error.value = null
+  keptNote.value = null
+  acceptReport.value = null
+  acceptSkipped.value = 0
+  const report: { code: string; name: string; tagged: number; failed: string | null }[] = []
+  let kept = 0
+  let skipped = 0
+  try {
+    for (const g of groups) {
+      const ids = [...g.sessions.map((id) => ({ s: id })), ...g.unaccounted.map((id) => ({ d: id }))]
+      let tagged = 0
+      let failed: string | null = null
+      for (let i = 0; i < ids.length; i += WORKLIST_BULK_MAX_ITEMS) {
+        const chunk = ids.slice(i, i + WORKLIST_BULK_MAX_ITEMS)
+        try {
+          const res = await $fetch<{ total?: number; kept_on_ended?: number; skipped_decided?: number } | null>('/api/v1/me/worklist/bulk', {
+            method: 'POST',
+            body: {
+              action: 'tag',
+              project_id: g.project.project_id,
+              sessions: chunk.flatMap((x) => ('s' in x ? [x.s] : [])),
+              unaccounted: chunk.flatMap((x) => ('d' in x ? [x.d] : [])),
+              only_undecided: true,
+            },
+          })
+          tagged += res?.total ?? 0
+          kept += res?.kept_on_ended ?? 0
+          skipped += res?.skipped_decided ?? 0
+        } catch (e: unknown) {
+          failed = apiErrorDetail(e, 'Could not tag those items')
+          break
+        }
+      }
+      report.push({ code: g.project.project_code, name: g.project.project_name, tagged, failed })
+    }
+  } finally {
+    acceptReport.value = report
+    acceptSkipped.value = skipped
+    keptNote.value = keptOnEndedNote(kept)
+    selected.value = new Set()
+    busy.value = null
+    emit('changed')
+  }
+}
+const acceptAll = () => accept(suggestedSessions.value, suggestedDays.value)
+const acceptSession = (s: WorklistSession) => accept([s], [])
+const acceptDay = (d: WorklistDay) => accept([], [d])
 
 function tagSelected() {
   emit('tagBulk', {
     sessions: selectedSessions.value.map((s) => s.session_id),
     unaccounted: selectedDays.value.map((d) => d.id),
+    m365_sessions: selectedM365.value.map((m) => m.id),
     count: selectedCount.value,
     cost_usd: selectedCost.value,
   })
 }
 
-/*
- * "Nothing needs tagging 🎉" is a CLAIM about the developer's month, and it is
- * only safe to make when the data actually arrived. If the fetch failed, or the
- * last decision was rejected (a 401 after a deploy signs everyone out, say),
- * the list is empty because we know nothing — and congratulating someone on an
- * empty queue while an error sits above it is the "a failed fetch must never
- * read as a confident $0.00" rule, broken.
- *
- * The two reasons are kept APART rather than folded into one flag, because they
- * are different facts and the replacement copy has to say which one happened.
- * `error` is set only by a rejected dismiss/restore (see `post` above) — never
- * by the fetch — so telling someone "couldn't load your worklist" after a 409 on
- * an otherwise healthy load is simply untrue. It is also the LIKELIEST way to
- * land here: `post` explains that a rejection usually means the item already
- * left the queue, and it refetches, which is exactly how the list ends up empty.
- */
 const loadUnknown = computed(() => props.loadFailed === true)
 const decisionRejected = computed(() => !loadUnknown.value && error.value !== null)
 const settled = computed(() => !loadUnknown.value && !decisionRejected.value)
@@ -358,22 +402,7 @@ const showDismissed = ref(false)
 <template>
   <UiCard id="worklist" accent="zeal" data-testid="untagged-card" class="mb-4">
     <div class="flex items-baseline gap-3 flex-wrap">
-      <!-- HEADING ONLY. Every control below — multi-select, the dismissed count
-           and its show link, the sessions vs provider-recorded-days split and
-           its explanation, tool marks, model chips, session ids, Tag and
-           Dismiss — is unchanged. -->
       <UiEyebrow>Still undecided</UiEyebrow>
-      <!--
-        THE QUEUE, THEN ITS SPLIT — as figures, not a sentence.
-        This header used to be a month-scoped figure with an 11px "this month"
-        beside it and a 32-word byline carrying four numbers. The reader's two
-        questions are "how much is undecided" and "how much of it is old"; both
-        were answers they had to assemble from prose. The instruction that
-        followed ("Tag to a budget or an activity — or dismiss what isn't worth
-        it") described the Tag and Dismiss buttons on every row beneath it, and
-        the caveat about dismissed spend now lives on the Dismiss control, where
-        it is read at the moment it applies rather than as a standing disclaimer.
-      -->
       <span
         v-if="listedCount"
         class="text-2xl font-bold text-brand-zeal-ink"
@@ -383,8 +412,6 @@ const showDismissed = ref(false)
       <span v-if="listedCount" class="text-sm text-carbon-2">
         · {{ listedCount }} {{ listedCount === 1 ? 'item' : 'items' }}
       </span>
-      <!-- Decided-and-left. Muted by design: it is not work, but hiding it
-           entirely would make a dismissal irreversible in practice. -->
       <button
         v-if="dismissedShown"
         type="button"
@@ -421,9 +448,46 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
     </div>
 
     <p v-if="error" class="text-xs text-rag-red mt-2" role="alert" data-testid="worklist-error">{{ error }}</p>
+    <p v-if="keptNote" class="text-xs text-carbon-2 mt-2" role="status" data-testid="worklist-kept">
+      {{ keptNote }}. Usage on an ended budget stays there.
+    </p>
 
-    <!-- Selection toolbar + action bar. One selection spans both groups, so a
-         "select all → tag" clears the month in one save. -->
+    <div
+      v-if="suggestedCount"
+      class="mt-3 flex items-center gap-3 flex-wrap rounded-lg bg-brand-harmony-sheer px-3 py-2 text-xs"
+      data-testid="suggestions-banner"
+    >
+      <span class="text-carbon-2">
+        <b class="text-carbon">{{ suggestedCount }}</b> {{ suggestedCount === 1 ? 'has' : 'have' }} a suggestion from your own earlier choices
+        · <span style="font-variant-numeric: tabular-nums">{{ fmtUsd(suggestedCost) }}</span>
+      </span>
+      <UiButton
+        kind="primary"
+        size="sm"
+        :disabled="busy !== null"
+        data-testid="suggestions-accept-all"
+        @click="acceptAll"
+      >
+        {{ busy === 'accept' ? 'Tagging…' : `Accept these ${suggestedCount} suggestions` }}
+      </UiButton>
+      <span class="text-carbon-3">
+        {{ groupSuggested(suggestedSessions, suggestedDays).map((g) => `${g.project.project_code} ${g.sessions.length + g.unaccounted.length}`).join(' · ') }}
+      </span>
+    </div>
+    <div v-if="acceptReport" class="mt-2 text-xs" role="status" data-testid="suggestions-report">
+      <p
+        v-for="r in acceptReport"
+        :key="r.code"
+        :class="r.failed ? 'text-rag-red' : 'text-carbon-2'"
+        :data-testid="`suggestions-report-${r.code}`"
+      >
+        {{ r.failed ? `${r.code} ${r.name}: ${r.tagged} tagged, then it stopped: ${r.failed}` : `${r.tagged} tagged to ${r.code} ${r.name}` }}
+      </p>
+      <p v-if="acceptSkipped" class="text-carbon-2" data-testid="suggestions-report-skipped">
+        {{ acceptSkipped }} {{ acceptSkipped === 1 ? 'was' : 'were' }} already decided elsewhere and {{ acceptSkipped === 1 ? 'was' : 'were' }} left as {{ acceptSkipped === 1 ? 'it is' : 'they are' }}.
+      </p>
+    </div>
+
     <div
       v-if="activeKeys.length"
       class="mt-3 flex items-center gap-3 flex-wrap text-xs"
@@ -450,6 +514,15 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         {{ smallLabel }}
       </button>
       <button
+        v-if="suggestedKeys.length"
+        type="button"
+        class="text-carbon-3 hover:text-brand-harmony underline underline-offset-2"
+        data-testid="worklist-select-suggested"
+        @click="selectSuggested"
+      >
+        {{ suggestedLabel }}
+      </button>
+      <button
         v-if="earlierKeys.length"
         type="button"
         class="text-carbon-3 hover:text-brand-harmony underline underline-offset-2"
@@ -461,7 +534,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
 
       <div
         v-if="selectedCount"
-        class="ml-auto flex items-center gap-2 rounded-lg bg-brand-harmony-sheer px-3 py-1.5"
+        class="ml-auto flex flex-wrap items-center gap-2 rounded-lg bg-brand-harmony-sheer px-3 py-1.5"
         data-testid="worklist-action-bar"
       >
         <span class="font-semibold text-carbon" style="font-variant-numeric: tabular-nums">
@@ -485,15 +558,13 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
       </div>
     </div>
 
-    <!-- SESSIONS — conversations. 2-column grid of compact cards so the actions
-         sit next to their session rather than across a full-width ocean. -->
     <div v-if="sessions.length" class="mt-4" data-testid="untagged-sessions">
       <div class="flex items-baseline gap-2 text-[11px] text-carbon-3 mb-2">
         <span class="font-bold uppercase tracking-[1px] text-carbon-2">Sessions</span>
         <span data-testid="sessions-subtotal">{{ sessions.length }} · {{ fmtUsd(sessionsShownCost) }}</span>
         <span v-if="moreSessions">· {{ moreSessions }} more this month not shown</span>
       </div>
-      <div class="grid md:grid-cols-2 gap-2">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
         <template v-for="item in sessionItems" :key="item.key">
         <button
           v-if="item.kind === 'fold'"
@@ -510,7 +581,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         >{{ item.label }}</p>
         <div
           v-else
-          class="flex items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-colors"
+          class="flex flex-wrap sm:flex-nowrap items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-colors"
           :class="isSelected(sKey(item.row)) ? 'border-brand-harmony bg-brand-harmony-sheer' : 'border-brand-zeal-lite/70 bg-white/70'"
           :data-testid="`untagged-${item.row.session_id}`"
         >
@@ -523,21 +594,41 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
             @change="toggle(sKey(item.row))"
           >
           <Icon :name="clientMeta(item.row.tool).icon" class="text-base shrink-0" :title="clientMeta(item.row.tool).name" />
-          <div class="min-w-0 flex-1">
+          <div class="min-w-32 sm:min-w-0 flex-1">
             <div class="text-xs text-carbon truncate" :title="`Session ${item.row.session_id}`">
               <span class="font-semibold" :data-testid="`untagged-when-${item.row.session_id}`">{{ sessionWhen(item.row) }}</span>
               <UsageModelBadge :by-model="item.row.by_model" class="ml-1.5 align-middle" />
             </div>
             <div class="text-[11px] text-carbon-3 mt-0.5 truncate" :data-testid="`untagged-device-${item.row.session_id}`">
-              {{ clientMeta(item.row.tool).name }}<template v-if="sessionDevice(item.row)"> · {{ sessionDevice(item.row) }}</template> · {{ fmtTokens(item.row.tokens) }}
+              {{ clientMeta(item.row.tool).name }}<template v-if="sessionDevice(item.row)"> · {{ sessionDevice(item.row) }}</template><template v-else-if="sessionDeviceId(item.row)"> · unnamed device <span class="font-mono text-[10px] opacity-70" title="Name this device under My devices">{{ sessionDeviceId(item.row) }}</span></template> · {{ fmtTokens(item.row.tokens) }}
+            </div>
+            <div
+              v-if="sessionSuggestion(item.row)"
+              class="text-[11px] text-brand-harmony mt-0.5 truncate"
+              :title="suggestionReason(sessionSuggestion(item.row)!, 'device')"
+              :data-testid="`suggestion-${item.row.session_id}`"
+            >
+              ↳ {{ sessionSuggestion(item.row)!.project_code }} {{ sessionSuggestion(item.row)!.project_name }}
+              <span class="text-carbon-3">· {{ suggestionReason(sessionSuggestion(item.row)!, 'device') }}</span>
             </div>
           </div>
           <span
             class="text-sm font-bold text-carbon shrink-0"
             style="font-variant-numeric: tabular-nums"
-          >{{ fmtUsd(item.row.cost_usd) }}</span>
+          >{{ priceLabel(item.row) }}</span>
           <UiButton
+            v-if="sessionSuggestion(item.row)"
             kind="primary"
+            size="sm"
+            :disabled="busy !== null"
+            :title="suggestionReason(sessionSuggestion(item.row)!, 'device')"
+            :data-testid="`accept-${item.row.session_id}`"
+            @click="acceptSession(item.row)"
+          >
+            Accept
+          </UiButton>
+          <UiButton
+            :kind="sessionSuggestion(item.row) ? 'secondary' : 'primary'"
             size="sm"
             :disabled="busy !== null"
             :data-testid="`tag-${item.row.session_id}`"
@@ -549,7 +640,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
             kind="ghost"
             size="sm"
             :disabled="busy !== null"
-            :title="`Dismiss: leave ${fmtUsd(item.row.cost_usd)} unallocated on your Business Unit`"
+            :title="dismissTitle(item.row)"
             :data-testid="`dismiss-${item.row.session_id}`"
             @click="dismissSession(item.row)"
           >
@@ -560,31 +651,27 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
       </div>
     </div>
 
+    <template v-else-if="!unaccounted.length && !m365.length && settled">
+      <p class="text-xs text-carbon-2 mt-3" data-testid="worklist-empty">
+        Nothing needs tagging: all your spend is on a project, categorised, or dismissed.
+      </p>
+      <slot name="empty-offer" />
+    </template>
     <p
-      v-else-if="!unaccounted.length && settled"
-      class="text-xs text-carbon-2 mt-3"
-      data-testid="worklist-empty"
-    >
-      Nothing needs tagging: all your spend is on a project, categorised, or dismissed.
-    </p>
-    <p
-      v-else-if="!unaccounted.length && loadUnknown"
+      v-else-if="!unaccounted.length && !m365.length && loadUnknown"
       class="text-xs text-carbon-3 mt-3"
       data-testid="worklist-unknown"
     >
       Couldn't load your worklist, so this list may be incomplete. Retry above.
     </p>
     <p
-      v-else-if="!unaccounted.length"
+      v-else-if="!unaccounted.length && !m365.length"
       class="text-xs text-carbon-3 mt-3"
       data-testid="worklist-stale"
     >
       Your last change didn't go through, so this list may be out of date.
     </p>
 
-    <!-- §A — PROVIDER-RECORDED DAYS: usage the provider's API counted that OTel
-         didn't capture (e.g. an un-enrolled container). Same queue, same
-         decisions, but the unit is a DAY, so it reads visually distinct. -->
     <div v-if="unaccounted.length" class="mt-5 pt-4 border-t border-brand-zeal-lite/70" data-testid="unaccounted-section">
       <div class="flex items-baseline gap-2 text-[11px] text-carbon-3 mb-2">
         <span class="font-bold uppercase tracking-[1px] text-carbon-2">Provider-recorded days</span>
@@ -592,15 +679,9 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         <span v-if="moreDays">· {{ moreDays }} more this month not shown</span>
       </div>
       <p class="text-xs text-carbon-2 mb-2">
-        <!--
-          WAS: "Usage the provider's API counted that your OTel didn't — tag each
-          day to a budget, same as a session." Two problems in one line — it
-          named the transport (OTel) to a reader who never chose it, and its
-          second half described the Tag button sitting on every row below.
-        -->
         Days your provider billed for with nothing recorded on your machine.
       </p>
-      <div class="grid md:grid-cols-2 gap-2">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
         <template v-for="item in dayItems" :key="item.key">
         <button
           v-if="item.kind === 'fold'"
@@ -617,7 +698,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         >{{ item.label }}</p>
         <div
           v-else
-          class="flex items-center gap-2.5 rounded-lg border border-dashed px-3 py-2.5 transition-colors"
+          class="flex flex-wrap sm:flex-nowrap items-center gap-2.5 rounded-lg border border-dashed px-3 py-2.5 transition-colors"
           :class="isSelected(dKey(item.row)) ? 'border-brand-harmony bg-brand-harmony-sheer' : 'border-brand-zeal-lite/90 bg-brand-zeal-lite/15'"
           :data-testid="`unaccounted-row-${item.row.id}`"
         >
@@ -630,21 +711,25 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
             @change="toggle(dKey(item.row))"
           >
           <Icon :name="clientMeta(item.row.tool).icon" class="text-base shrink-0" :title="clientMeta(item.row.tool).name" />
-          <div class="min-w-0 flex-1">
+          <div class="min-w-32 sm:min-w-0 flex-1">
             <div class="text-xs text-carbon truncate">
               <span class="font-semibold">{{ dayLabel(item.row.day) }}</span>
-              <!-- Tokens are elided at 0: the provider's billing API reports cost
-                   without a token count for most lanes, so "· 0" is noise, not data. -->
               <span class="text-carbon-3"> · {{ clientMeta(item.row.tool).name }}<template v-if="item.row.tokens"> · {{ fmtTokens(item.row.tokens) }}</template></span>
+            </div>
+            <div
+              v-if="daySuggestion(item.row)"
+              class="text-[11px] text-brand-harmony mt-0.5 truncate"
+              :title="suggestionReason(daySuggestion(item.row)!, 'tool-day')"
+              :data-testid="`suggestion-day-${item.row.id}`"
+            >
+              ↳ {{ daySuggestion(item.row)!.project_code }} {{ daySuggestion(item.row)!.project_name }}
+              <span class="text-carbon-3">· {{ suggestionReason(daySuggestion(item.row)!, 'tool-day') }}</span>
             </div>
           </div>
           <span
             class="text-sm font-bold text-carbon shrink-0"
             style="font-variant-numeric: tabular-nums"
-          >{{ fmtUsd(item.row.cost_usd) }}</span>
-          <!-- The same drill-down affordance a session row carries. The day's
-               model mix, token lanes and requests are all recorded by the
-               provider; until now the row showed only the dollar figure. -->
+          >{{ priceLabel(item.row) }}</span>
           <UiButton
             kind="ghost"
             size="sm"
@@ -655,7 +740,18 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
             Details
           </UiButton>
           <UiButton
+            v-if="daySuggestion(item.row)"
             kind="primary"
+            size="sm"
+            :disabled="busy !== null"
+            :title="suggestionReason(daySuggestion(item.row)!, 'tool-day')"
+            :data-testid="`accept-day-${item.row.id}`"
+            @click="acceptDay(item.row)"
+          >
+            Accept
+          </UiButton>
+          <UiButton
+            :kind="daySuggestion(item.row) ? 'secondary' : 'primary'"
             size="sm"
             :disabled="busy !== null"
             :data-testid="`unaccounted-tag-${item.row.id}`"
@@ -667,7 +763,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
             kind="ghost"
             size="sm"
             :disabled="busy !== null"
-            :title="`Dismiss: leave ${fmtUsd(item.row.cost_usd)} unallocated on your Business Unit`"
+            :title="dismissTitle(item.row)"
             :data-testid="`dismiss-day-${item.row.id}`"
             @click="dismissDay(item.row)"
           >
@@ -678,8 +774,72 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
       </div>
     </div>
 
-    <!-- DISMISSED — decided, out of the queue, still yours. Restorable one by
-         one or all at once. The spend never left the unallocated total. -->
+    <div v-if="m365.length" class="mt-5 pt-4 border-t border-brand-zeal-lite/70" data-testid="m365-sessions-section">
+      <div class="flex items-baseline gap-2 text-[11px] text-carbon-3 mb-2">
+        <span class="font-bold uppercase tracking-[1px] text-carbon-2">Microsoft 365 Copilot sessions</span>
+        <span data-testid="m365-subtotal">{{ m365.length }} · {{ fmtUsd(m365ShownCost) }}</span>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+        <template v-for="item in m365Items" :key="item.key">
+        <button
+          v-if="item.kind === 'fold'"
+          type="button"
+          class="md:col-span-2 text-left text-xs font-semibold text-brand-harmony hover:underline underline-offset-2 py-1"
+          :aria-expanded="m365Open"
+          data-testid="m365-earlier-toggle"
+          @click="m365Open = !m365Open"
+        >{{ m365Open ? '▾' : '▸' }} {{ foldLabel(earlierM365.length, costOf(earlierM365), m365AtCap) }}</button>
+        <p
+          v-else-if="item.kind === 'month'"
+          class="md:col-span-2 text-[11px] font-bold uppercase tracking-[1px] text-carbon-3 mt-1"
+          data-testid="m365-earlier-month"
+        >{{ item.label }}</p>
+        <div
+          v-else
+          class="flex flex-wrap sm:flex-nowrap items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-colors"
+          :class="isSelected(mKey(item.row)) ? 'border-brand-harmony bg-brand-harmony-sheer' : 'border-brand-zeal-lite/70 bg-white/70'"
+          :data-testid="`m365-untagged-${item.row.id}`"
+        >
+          <input
+            type="checkbox"
+            class="rounded border-calm-2 shrink-0"
+            :checked="isSelected(mKey(item.row))"
+            :aria-label="`Select Microsoft 365 Copilot session of ${dayLabel(item.row.day)}`"
+            :data-testid="`select-m365-${item.row.id}`"
+            @change="toggle(mKey(item.row))"
+          >
+          <span class="inline-block w-2 h-2 rounded-full shrink-0" style="background: var(--lane-m365)" aria-hidden="true" />
+          <div class="min-w-32 sm:min-w-0 flex-1">
+            <div class="text-xs text-carbon truncate">
+              <span class="font-semibold" :data-testid="`m365-when-${item.row.id}`">{{ m365When(item.row) }}</span>
+            </div>
+            <div class="text-[11px] text-carbon-3 mt-0.5 truncate">Microsoft 365 Copilot · {{ creditsLabel(item.row.credits) }}</div>
+          </div>
+          <span class="text-sm font-bold text-carbon shrink-0" style="font-variant-numeric: tabular-nums">{{ priceLabel(item.row) }}</span>
+          <UiButton
+            kind="primary"
+            size="sm"
+            :disabled="busy !== null"
+            :data-testid="`m365-tag-${item.row.id}`"
+            @click="emit('tagM365', item.row)"
+          >
+            Tag
+          </UiButton>
+          <UiButton
+            kind="ghost"
+            size="sm"
+            :disabled="busy !== null"
+            :title="dismissTitle(item.row)"
+            :data-testid="`m365-dismiss-${item.row.id}`"
+            @click="dismissM365(item.row)"
+          >
+            Dismiss
+          </UiButton>
+        </div>
+        </template>
+      </div>
+    </div>
+
     <div
       v-if="showDismissed && dismissedShown"
       class="mt-5 pt-4 border-t border-calm-2"
@@ -712,7 +872,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
           <span class="text-[11px] text-carbon-3 min-w-0 flex-1 truncate">
             <span :title="`Session ${s.session_id}`">{{ sessionWhen(s) }}</span><template v-if="sessionDevice(s)"> · {{ sessionDevice(s) }}</template>
           </span>
-          <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ fmtUsd(s.cost_usd) }}</span>
+          <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ priceLabel(s) }}</span>
           <UiButton
             kind="ghost"
             size="sm"
@@ -733,13 +893,34 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
           <span class="text-[11px] text-carbon-3 min-w-0 flex-1 truncate">
             {{ dayLabel(u.day) }} · {{ clientMeta(u.tool).name }}
           </span>
-          <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ fmtUsd(u.cost_usd) }}</span>
+          <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ priceLabel(u) }}</span>
           <UiButton
             kind="ghost"
             size="sm"
             :disabled="busy !== null"
             :data-testid="`restore-day-${u.id}`"
             @click="restoreDay(u)"
+          >
+            Restore
+          </UiButton>
+        </li>
+        <li
+          v-for="m in dismissedM365"
+          :key="m.id"
+          class="flex items-center gap-3 px-3 py-2"
+          :data-testid="`dismissed-m365-${m.id}`"
+        >
+          <span class="inline-block w-2 h-2 rounded-full shrink-0 opacity-60" style="background: var(--lane-m365)" aria-hidden="true" />
+          <span class="text-[11px] text-carbon-3 min-w-0 flex-1 truncate">
+            {{ m365When(m) }} · Microsoft 365 Copilot · {{ creditsLabel(m.credits) }}
+          </span>
+          <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ priceLabel(m) }}</span>
+          <UiButton
+            kind="ghost"
+            size="sm"
+            :disabled="busy !== null"
+            :data-testid="`restore-m365-${m.id}`"
+            @click="restoreM365(m)"
           >
             Restore
           </UiButton>

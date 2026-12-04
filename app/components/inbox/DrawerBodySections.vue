@@ -1,24 +1,19 @@
 <script setup lang="ts">
-/*
- * DrawerBodySections — the drawer body for every kind drawn from the table in
- * ./drawer-copy.ts (#573): what happened, what it means, what to do, and an
- * optional closing line. The words live in the table, not here, so a test can
- * read every kind's copy without mounting this.
- */
 import { computed } from 'vue'
 import { drawerCopy } from './drawer-copy'
+import { useViewerZone } from '../../composables/useViewerZone'
 
 const props = defineProps<{
   category: string
   body: Record<string, unknown>
-  /** The recipient's name for the alert's device, when it has one (#576). */
   deviceName?: string | null
-  /* #642: closed by the period-end sweep, so "What to do" no longer applies. */
   closed?: boolean
 }>()
 
+const { timeZone: viewerZone } = useViewerZone()
+
 const copy = computed(() =>
-  drawerCopy({ category: props.category, body: props.body, target_device_name: props.deviceName ?? null }),
+  drawerCopy({ category: props.category, body: props.body, target_device_name: props.deviceName ?? null }, viewerZone.value),
 )
 </script>
 
@@ -43,6 +38,14 @@ const copy = computed(() =>
       </h3>
       <p class="text-xs text-carbon-2 leading-relaxed whitespace-pre-line" data-testid="drawer-detail">{{ copy.detail }}</p>
     </div>
+    <NuxtLink
+      v-if="copy.link"
+      :to="copy.link.to"
+      class="inline-block text-sm font-semibold text-brand-harmony underline underline-offset-2"
+      data-testid="drawer-body-link"
+    >
+      {{ copy.link.label }}
+    </NuxtLink>
     <p v-if="copy.footnote" class="text-xs text-carbon-3 leading-relaxed" data-testid="drawer-footnote">
       {{ copy.footnote }}
     </p>

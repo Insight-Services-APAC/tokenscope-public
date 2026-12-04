@@ -1,38 +1,11 @@
 #!/usr/bin/env node
-/*
- * External review before push (CLAUDE.md "Review shapes": internal agents
- * prove, external agents judge; one build, one external review, one fix pass).
- *
- * PreToolUse gate (Bash matcher, .claude/settings.json): `git push` is refused
- * when it would publish CODE that no external review has been recorded for.
- * On 2026-10-08 two follow-on builds were pushed on internal tests alone, and
- * the PR reviewer then found four trust-boundary bugs an external pass would
- * have caught first.
- *
- * Cheap where it can be: it keys on the CODE trees only (CODE_PATHS), so a
- * docs, copy or test-only push needs nothing, and a pure history rewrite (same
- * trees) passes. A recorded review covers that exact code state. Code a branch
- * took from origin/main (updating from main) is not new: only a code file that
- * differs from both the upstream and origin/main needs the review (newCodeFiles).
- *
- *   node scripts/check-external-review.mjs --hook            (the gate)
- *   node scripts/check-external-review.mjs --record <file>   (after the review
- *        and its fix pass: records the current code state as reviewed, citing
- *        the external review's output file)
- *   node scripts/check-external-review.mjs --status          (what a push needs)
- *
- * Emergency escape, visible in the transcript: prefix the push with
- * SKIP_EXTERNAL_REVIEW=1. The ledger lives in the git common dir, so every
- * worktree of the clone shares it and nothing is committed.
- */
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { classify, currentBranch, pushConfigRedirects, simpleCommands, unmodelledForm } from './check-no-upstream-backlinks.mjs'
+import { classify, currentBranch, mayRunGit, pushConfigRedirects, simpleCommands, unmodelledForm } from './check-no-upstream-backlinks.mjs'
 
-/** Directories and root files whose change is a change of behaviour. */
 export const CODE_PATHS = [
   'app',
   'server',
@@ -57,8 +30,7 @@ export const CODE_PATHS = [
 ]
 
 export function isPush(command) {
-  // A push the parser cannot see (a wrapper, an alias…) still counts, so decide() refuses it.
-  return pushCommands(command).length > 0 || (/\bgit\b/.test(command) && unmodelledForm(command) !== null)
+  return pushCommands(command).length > 0 || (mayRunGit(command) && unmodelledForm(command) !== null)
 }
 
 function pushCommands(command) {
@@ -68,7 +40,6 @@ function pushCommands(command) {
   })
 }
 
-/** The escape counts only as an environment assignment on the push itself. */
 export function pushSkipsReview(command) {
   const pushes = pushCommands(command)
   return (
@@ -87,7 +58,6 @@ const MIN_REVIEW_BYTES = 200
 
 const gitDefault = (args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
-/** A digest of the code trees at `ref`: equal digests mean equal code. */
 export function codeFingerprint(ref, git = gitDefault) {
   const trees = CODE_PATHS.map((p) => {
     try {
@@ -112,33 +82,11 @@ export function reviewedFingerprints(text) {
   )
 }
 
-/**
- * Code files HEAD changes that are on neither `base` nor origin/main: what a
- * push would publish that no merged PR already carried. Updating a branch from
- * main brings main's merged (and reviewed) code into it; compared with the
- * branch's upstream alone, that code reads as new and the gate would ask for a
- * review of other PRs' code (five times on 2026-11-10). A changed file is let
- * through only when it CAME FROM MAIN: main changed it since the branch last
- * took main (their merge base), and HEAD's copy is main's copy. Everything else
- * that differs from the upstream still needs the review: the branch's own
- * changes, a hand-resolved conflict, and a branch change reverted back to
- * main's copy (main did not change that file, so the revert is the branch's
- * own work). Returns null when it cannot tell (no origin/main, no merge base,
- * a git error), and the caller then judges by the whole code fingerprint.
- *
- * Its limit is the gate's: it trusts the local origin/main ref. A ref moved by
- * hand to dodge the gate is deliberate evasion, which CI, the PR review and the
- * merge card still meet; a stale ref only makes the exemption smaller.
- */
 export function newCodeFiles(base, git = gitDefault) {
   try {
-    // ':(top)' anchors each path at the repository root, whatever folder the hook runs in;
-    // -z keeps file names exact (no quoting, no trimmed spaces).
     const pathspecs = CODE_PATHS.map((p) => `:(top)${p}`)
     const changed = (from, to) =>
       new Set(
-        // --no-relative: a diff.relative=true config would otherwise still limit the
-        // output to the current folder, whatever the pathspecs say.
         git(['diff', '--name-only', '-z', '--no-renames', '--no-relative', from, to, '--', ...pathspecs])
           .split('\0')
           .filter(Boolean),
@@ -155,7 +103,6 @@ export function newCodeFiles(base, git = gitDefault) {
   }
 }
 
-/** The ref a push is compared against: the branch's upstream, else origin/main. */
 function pushBase(git = gitDefault) {
   try {
     return git(['rev-parse', '--abbrev-ref', '@{upstream}'])
@@ -164,14 +111,9 @@ function pushBase(git = gitDefault) {
   }
 }
 
-/**
- * Pure decision. `allow` with a reason, or `deny` with what to do.
- */
 export function decide({ command, head, base, reviewed, branch = null, pushRedirected = false, newCode = null }) {
   if (!isPush(command)) return { allow: true, reason: 'not a push' }
   if (pushSkipsReview(command)) return { allow: true, reason: 'skipped explicitly' }
-  // HEAD and the base are read in this directory: a push of another checkout
-  // or other refs would be compared against the wrong code.
   const unmodelled = unmodelledForm(command, branch, pushRedirected)
   if (unmodelled) return { allow: false, unmodelled }
   if (head === base) return { allow: true, reason: 'no code change' }
@@ -180,7 +122,6 @@ export function decide({ command, head, base, reviewed, branch = null, pushRedir
   return { allow: false }
 }
 
-/** The hook's and --status's one judgement, read from git in this directory. */
 function judge(command, extra = {}) {
   const base = pushBase()
   const ledger = ledgerPath()
@@ -248,8 +189,6 @@ function main(argv) {
     return 0
   }
   if (argv[0] === '--status') {
-    // The same judgement the hook makes, with the same branch and push config, for a
-    // plain push of the current branch.
     const { d, base, newCode } = judge('git push', {
       branch: currentBranch(gitDefault),
       pushRedirected: pushConfigRedirects(gitDefault),

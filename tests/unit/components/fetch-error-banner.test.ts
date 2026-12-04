@@ -1,9 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * FetchErrorBanner (FE-2) — the shared "the fetch behind this failed" surface.
- * Hidden while error is null; visible with the extracted detail + a Retry
- * button that emits `retry` so the page can re-run the failed useFetch.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import FetchErrorBanner from '../../../app/components/ui/FetchErrorBanner.vue'

@@ -1,13 +1,4 @@
 <script setup lang="ts">
-/*
- * UsageModelBadge — the dominant-model chip (sprint design §4): ONE subtle
- * badge showing the top model by cost share, with the full model mix in the
- * native tooltip. The rich mix visualisation belongs to My Consumption
- * (next sprint); this chip is deliberately the ceiling for list views.
- *
- * Renders nothing when the breakdown is empty (legacy rows) — never a
- * placeholder chip.
- */
 import { computed } from 'vue'
 import {
   dominantModel,
@@ -24,7 +15,6 @@ const display = computed(() => (dominant.value ? modelDisplay(dominant.value.mod
 const others = computed(() => Math.max(0, slices.value.length - 1))
 const title = computed(() => modelMixTitle(slices.value))
 
-// Family tints reuse the UiBadge brand palette (styles.css tokens).
 const FAMILY_CLASS: Record<string, string> = {
   fable: 'bg-brand-harmony-lite text-brand-harmony',
   opus: 'bg-brand-hunger-lite text-brand-heart',

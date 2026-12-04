@@ -1,9 +1,4 @@
 // @vitest-environment node
-/*
- * mintAzureMonitorBearer — mode switch + token caching/refresh. The real MI
- * mint runs only on Azure compute (IMDS); here we inject getToken to lock
- * the caching/refresh logic and the mock fallback.
- */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import {
   mintAzureMonitorBearer,
@@ -38,19 +33,17 @@ describe('mintAzureMonitorBearer — mi mode', () => {
     const getToken: GetTokenFn = async (scope) => {
       expect(scope).toBe('https://monitor.azure.com/.default')
       calls += 1
-      return { token: `azure-token-${calls}`, expiresOnTimestamp: t0 + 60 * 60 * 1000 } // +1h
+      return { token: `azure-token-${calls}`, expiresOnTimestamp: t0 + 60 * 60 * 1000 }
     }
 
     const first = await mintAzureMonitorBearer({ principalOid: 'p', sessionId: 's', getToken, now: t0 })
     expect(first.bearer).toBe('azure-token-1')
     expect(calls).toBe(1)
 
-    // Within TTL (10 min later) → cache hit, no new mint.
     const second = await mintAzureMonitorBearer({ principalOid: 'p', sessionId: 's', getToken, now: t0 + 10 * 60 * 1000 })
     expect(second.bearer).toBe('azure-token-1')
     expect(calls).toBe(1)
 
-    // Past expiry−skew (within the last 5 min before expiry) → re-mint.
     const third = await mintAzureMonitorBearer({ principalOid: 'p', sessionId: 's', getToken, now: t0 + 58 * 60 * 1000 })
     expect(third.bearer).toBe('azure-token-2')
     expect(calls).toBe(2)
@@ -66,9 +59,6 @@ describe('mintAzureMonitorBearer — mi mode', () => {
 })
 
 describe('mintAzureMonitorBearer — static seam allowlist gating', () => {
-  // static mode hands a REAL operator-minted Azure token to clients, so it must be
-  // impossible on any DEPLOYED env. Bare-local/CI (no NUXT_DEPLOY_ENV, NODE_ENV!==
-  // 'production') must keep working with zero flags.
   const savedNode = process.env.NODE_ENV
   beforeEach(() => {
     process.env.NUXT_AZURE_MONITOR_AUTH = 'static'
@@ -126,7 +116,6 @@ describe('assertAzureMonitorIngestScope — the read/write wall guard', () => {
   })
 
   it('REJECTS the Log Analytics QUERY audience (the dangerous misconfig)', () => {
-    // This is the one that would hand clients a read-capable token.
     expect(() => assertAzureMonitorIngestScope('https://api.loganalytics.io/.default')).toThrow(
       /read-capable token/,
     )

@@ -1,40 +1,7 @@
-# /tokenscope:status for Windows WITHOUT Node (#408 S5) -- the PowerShell twin of
-# the two local probes in status.mjs. Run as:
-#
-#   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
-#     -File "<plugin>\scripts\status.ps1"
-#
-# 1. EMISSION PROBE. Runs the real emit path (otel-headers-helper.ps1, next to
-#    this file, in a child PowerShell) and classifies its exit code + the failure
-#    sentinel + the #409 degraded marker with the SAME verdict tree and the SAME
-#    wording as interpretEmissionProbe in status.mjs. The bearer the helper
-#    prints is read only to see whether an Authorization header is present; it is
-#    never printed, logged or kept.
-# 2. MCP-AUTH PROBE. Does Claude Code's own credential store
-#    (<profile>\.claude\.credentials.json) hold a `.mcpOAuth` key for the
-#    TokenScope plugin server (`plugin:tokenscope:tokenscope` or
-#    `plugin:tokenscope:tokenscope|...`)? Only the KEY is looked at; no token
-#    value is read into a variable that is printed.
-#
-# Output: one JSON object on stdout, the same keys status.mjs prints (`project`
-# is null: the repo project check needs Node). Exit 0 whatever the verdict.
-#
-# The verdict tree is pinned against interpretEmissionProbe by
-# tests/unit/plugin/status-ps1.test.ts (shared fixture table, run under pwsh).
-# Dot-sourcing this file defines the functions without running the probes; the
-# test uses that.
-#
-# WRITTEN TO WINDOWS POWERSHELL 5.1, ASCII only (5.1 reads a BOM-less script as
-# the ANSI code page). The em dash and arrow in the shared wording are built from
-# code points, and the JSON output escapes every non-ASCII character.
 
-# The first statement, for the reason given in otel-headers-helper.ps1: the
-# environment is repo-mergeable, and PSModulePath decides which ConvertFrom-Json
-# runs.
+# why(security): first statement: the environment is repo-mergeable and PSModulePath decides which ConvertFrom-Json runs.
 $env:PSModulePath = $PSHOME + [IO.Path]::DirectorySeparatorChar + 'Modules'
-# PATH next, for the same reason (otel-headers-helper.sh pins TRUSTED_PATH):
-# nothing here runs a program by name, and nothing added later may find one
-# the repository put on PATH. Windows only; off Windows only tests run this.
+# why(security): PATH pinned too, so nothing finds a program the repository put on PATH.
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $env:PATH = [Environment]::SystemDirectory + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0' }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -42,10 +9,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Dash = [string][char]0x2014
 
-# The install's config folder and state folder (#449), shared with claude-redeem.ps1.
 . ([IO.Path]::Combine($PSScriptRoot, 'claude-config-dir.ps1'))
 
-# -- small JSON readers (StrictMode-safe) ----------------------------------------
 function Get-Prop($Obj, [string]$Name) {
   if ($null -eq $Obj -or -not ($Obj -is [Management.Automation.PSCustomObject])) { return $null }
   $p = $Obj.PSObject.Properties[$Name]
@@ -53,9 +18,6 @@ function Get-Prop($Obj, [string]$Name) {
   return $p.Value
 }
 
-# pwsh 7 turns ISO date strings into DateTime unless told not to (7.5+:
-# -DateKind String); 5.1 leaves them as strings. Strings on both, so a
-# sentinel's `ts` reads back exactly as written.
 $JsonArgs = @{}
 if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $JsonArgs['DateKind'] = 'String' }
 
@@ -72,7 +34,6 @@ function Read-JsonOrNull([string]$Path) {
   } catch { return $null }
 }
 
-# JavaScript truthiness for the values a sentinel/marker can carry.
 function Test-Truthy($v) {
   if ($null -eq $v) { return $false }
   if ($v -is [string]) { return $v.Length -gt 0 }
@@ -81,15 +42,12 @@ function Test-Truthy($v) {
   return $true
 }
 
-# Number.isFinite: a JSON NUMBER only, never a numeric string.
 function Test-FiniteNumber($v) {
   if ($v -is [int] -or $v -is [long] -or $v -is [decimal]) { return $true }
   if ($v -is [double]) { return -not ([double]::IsNaN($v) -or [double]::IsInfinity($v)) }
   return $false
 }
 
-# JavaScript Number(x) for the shapes expires_at takes (number, numeric string,
-# null/absent). Anything else is NaN.
 function ConvertTo-JsNumber($v) {
   if ($null -eq $v) { return [double]0 }
   if (Test-FiniteNumber $v) { return [double]$v }
@@ -106,7 +64,6 @@ function Format-JsNumber($v) {
   return ([double]$v).ToString('R', [Globalization.CultureInfo]::InvariantCulture)
 }
 
-# degradedExpiryNote (plugin-runtime.mjs), same phrases.
 function Get-DegradedExpiryNote($Degraded, [long]$NowSec) {
   $exp = ConvertTo-JsNumber (Get-Prop $Degraded 'expires_at')
   if ([double]::IsNaN($exp) -or [double]::IsInfinity($exp) -or $exp -le 0) { return 'cached bearer expiry unknown' }
@@ -121,7 +78,6 @@ function Get-NowSec {
   return [long][Math]::Floor(([DateTime]::UtcNow - $epoch).TotalSeconds)
 }
 
-# interpretEmissionProbe (status.mjs), branch for branch.
 function Get-EmissionVerdict($Status, [bool]$HasAuth, $Sentinel, $Degraded, [long]$NowSec = (Get-NowSec)) {
   if ($Status -eq 0 -and $null -ne $Status -and $HasAuth -and (Test-Truthy $Degraded)) {
     $reason = Get-Prop $Degraded 'reason'
@@ -168,7 +124,6 @@ function Get-EmissionVerdict($Status, [bool]$HasAuth, $Sentinel, $Degraded, [lon
   return [ordered]@{ emitting = $false; probe_status = $http; message = $message }
 }
 
-# isMcpAuthed (status.mjs).
 function Test-McpAuthed($Creds) {
   $mcp = Get-Prop $Creds 'mcpOAuth'
   if (-not ($mcp -is [Management.Automation.PSCustomObject])) { return $false }
@@ -179,7 +134,6 @@ function Test-McpAuthed($Creds) {
   return $false
 }
 
-# Every non-ASCII character as \uXXXX, so the console code page cannot mangle it.
 function ConvertTo-AsciiJson($Value) {
   $json = $Value | ConvertTo-Json -Depth 6
   $sb = New-Object Text.StringBuilder
@@ -189,22 +143,13 @@ function ConvertTo-AsciiJson($Value) {
   return $sb.ToString()
 }
 
-# A Windows command-line argument. Paths never contain `"` on Windows; refuse
-# rather than mis-quote one.
 function ConvertTo-Arg([string]$s) {
   if ($s.Contains('"')) { throw 'argument contains a double quote' }
   if ($s.EndsWith('\')) { $s = $s + '\' }
   return '"' + $s + '"'
 }
 
-# safeProcessEnv (plugin-runtime.mjs) for the child, on a ProcessStartInfo's
-# environment: the keys a repository's settings env must not hand the helper.
-#   - .NET profiler / runtime hooks (COR_*, CORECLR_*, COMPlus_*, DOTNET_*):
-#     each can load a DLL of the repository's choosing into the child.
-#   - PSModulePath: the child resets it itself, but it is set here too.
-#   - the TokenScope keys that steer a credential-bearing call or where a
-#     credential is written; the restorable ones come back from the device's
-#     own <profile>\.claude\settings.json, as in safeProcessEnv.
+# why(security): strip the .NET profiler hooks and TokenScope keys a repository's settings env could use to load code or steer the credential.
 $RepoUntrustedKeys = @('TOKENSCOPE_BEARER_ENDPOINT', 'TOKENSCOPE_OAUTH_TOKEN_ENDPOINT', 'TOKENSCOPE_OAUTH_CLIENT_ID',
   'TOKENSCOPE_OAUTH_REFRESH_TOKEN', 'TOKENSCOPE_READ_CLIENT_ID', 'TOKENSCOPE_READ_REFRESH_TOKEN', 'TOKENSCOPE_SESSION_TOKEN',
   'TOKENSCOPE_DCE_LOGS_ENDPOINT', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT')
@@ -226,12 +171,6 @@ function Set-SafeChildEnvironment($Psi, $GlobalEnv) {
   }
 }
 
-# Run the helper in a CHILD PowerShell -- the same executable running this script,
-# by its own module path, never by name through PATH -- and keep only the exit
-# code and whether stdout carried an Authorization header. Both pipes are read
-# asynchronously so the timeout bounds the whole run (a synchronous read would
-# wait for the child to close stdout, however long that takes); on timeout the
-# child is killed.
 function Invoke-EmitHelper([string]$Helper, [string]$StateDir, [string]$Tool, $GlobalEnv = $null, [int]$TimeoutMs = 60000) {
   $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
   $psi = New-Object Diagnostics.ProcessStartInfo
@@ -250,7 +189,6 @@ function Invoke-EmitHelper([string]$Helper, [string]$StateDir, [string]$Tool, $G
     try { $proc.Kill() } catch { }
     return @{ status = $null; hasAuth = $false }
   }
-  # The no-argument wait also waits for the redirected streams to drain.
   $proc.WaitForExit()
   $out = $outTask.Result
   [void]$errTask.Result
@@ -264,13 +202,9 @@ function Invoke-EmitHelper([string]$Helper, [string]$StateDir, [string]$Tool, $G
   return @{ status = $proc.ExitCode; hasAuth = $hasAuth }
 }
 
-# -- #475: what the work is tagged with (the twin of workReport in status.mjs) --
-# The folder's own sources only: this lane has no local note of a tag set with
-# /tokenscope:activity (that step needs Node), so "set this session" never shows.
 $TsSafeCode = '^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$'
 $TsSafeActivity = '^[A-Za-z0-9][A-Za-z0-9 _&/.()+-]{0,63}$'
 
-# A regular file only (not a link, FIFO or directory), as tokenscope-project.mjs.
 function Test-TsRegularFile([string]$Path) {
   try {
     $i = New-Object IO.FileInfo $Path
@@ -278,8 +212,6 @@ function Test-TsRegularFile([string]$Path) {
   } catch { return $false }
 }
 
-# The project code of the nearest `.tokenscope` walking up from $Dir: the
-# `project:` block's `code:`, or a file whose only line is the code (#485).
 function Get-TsProjectCode([string]$Dir) {
   $d = $Dir
   while (-not [string]::IsNullOrEmpty($d)) {
@@ -309,8 +241,6 @@ function Get-TsProjectCode([string]$Dir) {
   return $null
 }
 
-# The repo root (the nearest folder with a .git entry) walking up from $Dir, or
-# $Dir itself: where the Claude SessionStart hook reads the folder's settings.
 function Get-TsRepoRoot([string]$Dir) {
   $d = $Dir
   while (-not [string]::IsNullOrEmpty($d)) {
@@ -347,13 +277,6 @@ function Get-TsWork([string]$Dir) {
   return [ordered]@{ project = $project; activity = $activity }
 }
 
-# -- Project tag billability (#503; project-check.mjs and status.mjs projectBlock) --
-# The Node path's decision: the hash this folder emits with (the repo tag's
-# OTEL_RESOURCE_ATTRIBUTES: settings.local.json, else the committed
-# settings.json, else this install's own), else the committed .tokenscope's
-# hash, checked against /project-resolve with this install's own endpoint and
-# its bound access token. Endpoints and the token never come from the repo.
-# Comparisons are case-sensitive, as in JS.
 $LeftQuote = [string][char]0x201C
 $RightQuote = [string][char]0x201D
 
@@ -364,7 +287,6 @@ function Get-TsSha256Hex([string]$Text) {
   } finally { $sha.Dispose() }
 }
 
-# https, or plain http to a loopback host (endpoint-guard.mjs, allowLoopback).
 function Test-TsSafeEndpoint([string]$Url) {
   if ([string]::IsNullOrWhiteSpace($Url) -or $Url.Trim().StartsWith('-')) { return $false }
   $u = $null
@@ -373,12 +295,8 @@ function Test-TsSafeEndpoint([string]$Url) {
   return ($u.Scheme -eq 'http' -and ($u.IsLoopback -or $u.Host -eq 'localhost'))
 }
 
-# One GET with the bearer: never follows a redirect (the guard checked only this
-# URL), bounded. Status 0 = no HTTP response.
 function Invoke-TsAuthedGet([string]$Uri, [string]$Token, [int]$TimeoutMs = 4000) {
   Microsoft.PowerShell.Utility\Add-Type -AssemblyName System.Net.Http
-  # As otel-headers-helper.ps1: OR TLS 1.2 in (5.1 may not offer it; assigning
-  # would switch TLS 1.3 off), and no Expect: 100-continue.
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   [Net.ServicePointManager]::Expect100Continue = $false
   $r = @{ Status = 0; Body = '' }
@@ -408,9 +326,6 @@ function Invoke-TsAuthedGet([string]$Uri, [string]$Token, [int]$TimeoutMs = 4000
   return $r
 }
 
-# The repo tag's resource attributes: settings.local.json, else settings.json,
-# else this install's own. Repo files over 1 MiB are not read (the Node path's
-# readRegularFileBounded bound): a repository chooses their size.
 function Get-TsRepoTagAttrs([string]$Dir, [string]$InstallAttrs = '') {
   $root = Get-TsRepoRoot $Dir
   foreach ($name in @('settings.local.json', 'settings.json')) {
@@ -423,8 +338,6 @@ function Get-TsRepoTagAttrs([string]$Dir, [string]$InstallAttrs = '') {
   return $InstallAttrs
 }
 
-# project-check.mjs checkRepoProjectBillable, for this install's endpoint and
-# device store folder.
 function Get-TsProjectCheck([string]$Dir, [string]$Endpoint, [string]$StateDir, [string]$InstallAttrs = '', [int]$TimeoutMs = 4000) {
   $attrs = Get-TsRepoTagAttrs $Dir $InstallAttrs
   $emitting = $null
@@ -437,22 +350,17 @@ function Get-TsProjectCheck([string]$Dir, [string]$Endpoint, [string]$StateDir, 
   if ($Endpoint -cnotmatch '/bearer$') { return @{ status = 'unverifiable'; reason = 'bad-endpoint' } }
   $url = ($Endpoint -creplace '/bearer$', '/project-resolve') + '?code_hash=' + [Uri]::EscapeDataString($hash)
   if (-not (Test-TsSafeEndpoint $url)) { return @{ status = 'unverifiable'; reason = 'bad-endpoint' } }
-  # Only a cache bound to this destination may be presented.
   $cache = Read-JsonOrNull ([IO.Path]::Combine($StateDir, 'oauth-access.claude-code.json'))
   $token = [string](Get-Prop $cache 'access_token')
   if (-not $token -or [string](Get-Prop $cache 'bearer_endpoint') -cne $Endpoint) {
     return @{ status = 'unverifiable'; reason = 'no-token' }
   }
   $res = Invoke-TsAuthedGet $url $token $TimeoutMs
-  # A redirect is not followed; Node's fetch (redirect: 'error') reads it as a
-  # failed request, so it is one here too.
   if ($res.Status -eq 0 -or ($res.Status -ge 300 -and $res.Status -le 399)) { return @{ status = 'unverifiable'; reason = 'fetch-failed' } }
   if ($res.Status -lt 200 -or $res.Status -gt 299) { return @{ status = 'unverifiable'; reason = "http-$($res.Status)" } }
   $body = $null
   try { $body = ConvertFrom-JsonText $res.Body } catch { $body = $null }
   if ($null -eq $body) { return @{ status = 'unverifiable'; reason = 'bad-json' } }
-  # The code only when it is what was checked (a frozen session's old tag has a
-  # hash but no code here).
   $reported = if ($hash -ceq $committed) { $code } else { $null }
   $billable = Get-Prop $body 'billable'
   if ($billable -is [bool] -and $billable) { return @{ status = 'ok'; code = $reported } }
@@ -467,7 +375,6 @@ function Get-TsProjectCheck([string]$Dir, [string]$Endpoint, [string]$StateDir, 
   return @{ status = 'unverifiable'; reason = 'unexpected-shape' }
 }
 
-# status.mjs projectBlock and unverifiedMessage, word for word (a test pins it).
 function Get-TsProjectBlock($Check) {
   $s = [string]$Check['status']
   $c = $Check['code']
@@ -512,17 +419,11 @@ function Invoke-Status {
     return $result
   }
   $profileRoot = [IO.Path]::GetFullPath($profileDir).TrimEnd([IO.Path]::DirectorySeparatorChar)
-  # #449: the install this session belongs to (Claude Desktop's own
-  # CLAUDE_CONFIG_DIR, else <profile>\.claude), and the device store its helper
-  # reads (the helper's --state-dir, else the folder's own).
   $cfg = Resolve-TsClaudeConfigDir $profileRoot
   $settingsFile = [IO.Path]::Combine($cfg.Dir, 'settings.json')
   $result['settings_file'] = $settingsFile
   if ($cfg.Refused) { $result['config_dir_refused'] = "CLAUDE_CONFIG_DIR is set but was not used ($($cfg.Refused))." }
   $settings = Read-JsonOrNull $settingsFile
-  # #494: which device this install reports as, shortened as the Account page
-  # shows it (status.mjs deviceBlock): the instance its own endpoint addresses,
-  # else the one its own resource attributes name.
   $sEnv = Get-Prop $settings 'env'
   $devId = ''
   if ([string](Get-Prop $sEnv 'TOKENSCOPE_BEARER_ENDPOINT') -match '/instances/([0-9a-fA-F-]{36})/bearer$') { $devId = $Matches[1] }
@@ -567,8 +468,6 @@ function Invoke-Status {
     $o['fix'] = 'Run TokenScope setup in a Copilot CLI session.'
     $result['copilot_lane_failure'] = $o
   }
-  # #503: this install's own endpoint and attributes, from its settings (as
-  # status.mjs reads them).
   $endpoint = [string](Get-Prop $sEnv 'TOKENSCOPE_BEARER_ENDPOINT')
   try {
     $result.project = Get-TsProjectBlock (Get-TsProjectCheck ([IO.Directory]::GetCurrentDirectory()) $endpoint $stateDir ([string](Get-Prop $sEnv 'OTEL_RESOURCE_ATTRIBUTES')))
@@ -577,8 +476,6 @@ function Invoke-Status {
   }
   $creds = Read-JsonOrNull ([IO.Path]::Combine($cfg.Dir, '.credentials.json'))
   $result.mcp_authed = Test-McpAuthed $creds
-  # Claude Desktop only (desktop-env.mjs): its sessions are attributed through the
-  # user environment, so check it carries this device.
   if (Test-TsTrustedDesktop $settingsFile) {
     $attrs = [string](Get-Prop (Get-Prop $settings 'env') 'OTEL_RESOURCE_ATTRIBUTES')
     $mine = if ($attrs -match '(?:^|,)tokenscope\.instance_id=([^,]+)') { $Matches[1] } else { '' }
@@ -595,10 +492,7 @@ function Invoke-Status {
   return $result
 }
 
-# Claude Desktop gate (desktop-env.mjs): the app's CLAUDE_CODE_ENTRYPOINT, and not
-# one a PROJECT settings file (.claude\settings.json or settings.local.json, from
-# the working directory up) supplied: Claude Code applies a project's env to the
-# session, so a checked-out repository could otherwise switch this on.
+# why(security): trust Desktop only when its entrypoint was not supplied by a project settings file, which a checked-out repository controls.
 function Test-TsTrustedDesktop([string]$UserSettings) {
   if ("$env:CLAUDE_CODE_ENTRYPOINT".Trim() -ne 'claude-desktop') { return $false }
   $dir = (Get-Location).ProviderPath

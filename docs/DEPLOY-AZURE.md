@@ -38,7 +38,10 @@ adds steps.
 - A subscription and an empty resource group in the target region.
 - **Owner** (or Contributor + User Access Administrator) on that resource group.
   The template assigns the app's managed identity its roles, which needs
-  permission to create role assignments.
+  permission to create role assignments, and creates one custom role (the
+  secret writer, see Alert email), which needs
+  `Microsoft.Authorization/roleDefinitions/write`. "Role Based Access Control
+  Administrator" alone is not enough.
 - These resource providers registered on the subscription:
 
   ```bash
@@ -204,6 +207,13 @@ Preview any apply with `az deployment group what-if` and the same `--parameters`
 
 ## 3. Sandbox
 
+The sandbox has no private endpoint, so its PostgreSQL server carries the
+`AllowAzureServices` firewall rule: any Azure-hosted address, in any tenant, can
+reach the database port, and only the admin password and the database roles stand
+in the way. That is acceptable for a pilot with a strong generated password. For
+anything that holds real data, use the VNet-integrated example (§4), where the
+database has a private endpoint and no public rule.
+
 1. **Copy and edit the parameters.**
 
    ```bash
@@ -212,7 +222,7 @@ Preview any apply with `az deployment group what-if` and the same `--parameters`
 
    Set `location`, a unique `projectName`, `entraIdTenantId`,
    `entraIdClientId` and `bootstrapAdminEmail` (your own email; the first
-   sign-in with it becomes `platform-admin`). Leave `entraIdRedirectUri`,
+   sign-in with it becomes an Admin). Leave `entraIdRedirectUri`,
    `appPublicOrigin` and `workerBaseUrl` empty for now.
 
 2. **First apply.** It creates every resource. The Container App is **expected
@@ -242,6 +252,11 @@ Preview any apply with `az deployment group what-if` and the same `--parameters`
      --query properties.outputs.containerAppUrl.value -o tsv
    ```
 
+   Optional: `param topupWarnUsd = 50000` (already in the example files) sets the
+   install default for "Warn when a top-up is more than" (whole US dollars, 1 to
+   1,000,000). Change it to your own amount; a platform admin can still change it
+   later in Admin, Settings, Thresholds & lifecycle (the project lifecycle page).
+
 5. **Wire the public host, sign-in and the workers.** In `my.bicepparam` set:
 
    ```
@@ -255,7 +270,7 @@ Preview any apply with `az deployment group what-if` and the same `--parameters`
    URL the Connect dialog shows developers: without it the dialog says the
    deployment has no pinned public origin and shows no URL, rather than
    guessing one. What the dialog tells developers to install is set in
-   **Admin → Policies → Client connection** (platform admins).
+   **Admin → Settings → Client connection** (admins).
 
    In the app registration, add two **Web** redirect URIs:
    `https://<containerAppUrl>/auth/entra/callback` and
@@ -264,9 +279,23 @@ Preview any apply with `az deployment group what-if` and the same `--parameters`
 6. **Apply again.** The worker jobs are created and sign-in is live.
 
 7. **Check it.** `curl https://<containerAppUrl>/api/health` returns 200. Sign
-   in with the bootstrap email; you land as platform-admin.
+   in with the bootstrap email; you land as an Admin.
 
 ### Optional: Front Door
+
+With Front Door enforced (`frontDoorId` set), the rate limiter and the audit rows
+use the client address Front Door overwrites (`X-Azure-SocketIP`). Without it they
+use the `X-Forwarded-For` entry set by the Container Apps ingress
+(`TRUSTED_PROXY_HOPS`, default `1`; use `2` if another proxy or WAF that sets
+`X-Forwarded-For` sits in front of the ingress; `0` if nothing is in front, since
+at `1` a direct caller could choose their own address). On a publicly reachable
+Front Door origin (the Standard sandbox), a direct caller who knows the Front
+Door ID can send their own `X-Azure-SocketIP`; that only selects their
+rate-limit bucket and audit address. The private-link (Premium, VNet) shape
+closes it; the posture is described under "Network - edge & ingress" in
+[Authentication and Security](wiki/Authentication-and-Security.md). See "Request rate limit and
+client address" in [CONFIGURATION.md](CONFIGURATION.md) for the limits and how to
+change them.
 
 Front Door (Standard + WAF; `frontDoorSku = 'Premium'` adds Microsoft's
 managed rule sets) goes in front of the public app in three applies, because
@@ -291,6 +320,13 @@ bypass of the WAF but is not a network boundary; a caller who skips Front Door
 also picks the address the rate limiter counts against. App sign-in still
 applies either way. That is fine for a sandbox; for production use the VNet
 posture with Front Door Premium, where the app has no public address at all.
+
+The WAF also blocks (403) any one address that makes more than
+`frontDoorRateLimitPerIpPer5Min` requests in 5 minutes (default 6,000, page
+assets included; a cold Home load is about 96). It is there to stop a flood,
+not to limit people: per-person limits are the app's `RATE_LIMIT_*` settings.
+Everyone behind one NAT address shares it, so raise it if many people reach
+TokenScope from one office address.
 
 ## 4. Staging and production (VNet-integrated)
 
@@ -399,7 +435,7 @@ that combination before deploying anything.
 
 6. **Check it.** `https://<frontDoorEndpointFqdn>/api/health` returns 200 and
    `/api/v1/meta/build` reports your commit; the bootstrap email signs in as
-   platform-admin. The deploy workflow checks each deploy through the app's
+   an Admin. The deploy workflow checks each deploy through the app's
    public origin (`appPublicOrigin`), so it verifies Front Door end to end.
 
 7. **Tune the WAF, then block.** Premium's managed rule sets start in Log
@@ -493,6 +529,351 @@ shows the join job's runs.
   [PROVIDERS.md](PROVIDERS.md). Telemetry goes from each device straight to the
   deployment's OTLP ingest endpoint; no collector runs anywhere.
 - **Providers and settings:** [CONFIGURATION.md](CONFIGURATION.md).
+
+### Optional: alert email
+
+Off unless you turn it on; nobody gets email they did not choose. Two routes:
+Azure Communication Services Email (below), or a mail relay your organisation
+already runs, over authenticated SMTP ([SMTP relay](#alert-email-through-an-smtp-relay)).
+
+**Everything can be set in the app.** After the deploy, an admin opens
+Admin, System, fills in the Email card (route, host, port, user name, sender,
+daily limit, summary hour and day), sets the relay password and the stop-link
+key on the Secrets card, and presses "Send a test email to me". Nothing below
+is required at deploy time except, for Communication Services, the role in
+step 3. The parameters and secrets in this guide only **seed** the first
+values, so a deployment can come up with mail already on.
+
+**What seeding does, and does not.** A secret is written from your secrets file
+only when it is created, on the first apply that deploys the Key Vault. Later
+applies never write `mail-smtp-password` or `mail-stop-link-secret` again, so a
+value an admin set or rotated in the app is never overwritten, and a value you
+add to the secrets file after the first apply is ignored: rotate it in Admin,
+System instead. The non-secret settings (host, port, sender, route) are seeds
+the same way: once an admin saves the Email card, the saved values are used.
+
+**What the template creates.** Every apply with `deployRbac = true` also
+creates a second managed identity (`id-<name>-secretwriter`), used only by the
+web app to write a new version of those two secrets, and a custom role holding
+the single data action `Microsoft.KeyVault/vaults/secrets/setSecret/action`,
+assigned on each of the two secrets (not on the vault). That identity cannot
+read any secret and cannot write any other. The app reads the secrets with its
+normal identity (`AZURE_CLIENT_ID`, vault `AZURE_KEYVAULT_URL`) and writes with
+the writer (`NUXT_SECRET_WRITER_CLIENT_ID`).
+
+**What the deploying identity needs.** Creating that role needs
+`Microsoft.Authorization/roleDefinitions/write` on the resource group:
+**Owner**, or Contributor plus User Access Administrator. The built-in
+"Role Based Access Control Administrator" is **not** enough (it can assign
+roles but not create one). With `deployRbac = false` none of this is created
+and Admin shows the two secrets as "set at deploy only"; the
+[manual steps](#alert-email-without-deployrbac) below enable it by hand.
+
+#### Alert email through Communication Services
+
+For Communication Services you need an
+Azure Communication Services resource with an Email service and a connected
+domain (Azure's own managed domain works to start with; a domain of yours needs
+its DNS records verified first). This section has not yet been run end to end
+against Azure: if a step differs from what you see, the Azure portal's own
+pages for these resources are the authority.
+
+1. Create the resources in one geography (a domain can only be connected to a
+   Communication Services resource whose data location is in the same
+   geography), and connect a managed domain:
+
+   ```bash
+   az communication create --name <acs-name> --resource-group <rg> --location global --data-location <e.g. Australia>
+   az communication email create --name <email-name> --resource-group <rg> --location global --data-location <the same>
+   az communication email domain create --domain-name AzureManagedDomain --email-service-name <email-name> --resource-group <rg> --location global --domain-management AzureManaged
+   az communication update --name <acs-name> --resource-group <rg> \
+     --linked-domains "$(az communication email domain show --domain-name AzureManagedDomain --email-service-name <email-name> --resource-group <rg> --query id -o tsv)"
+   ```
+
+   If `az` says the `communication` commands are not found, add them with
+   `az extension add --name communication`.
+
+2. Note two values from the portal:
+   - **Endpoint:** the Communication Services resource, Keys page, "Endpoint"
+     (an `https://` address). That is `mailAcsEndpoint`.
+   - **Sender:** the Email service, the domain, "MailFrom addresses". A managed
+     domain's sender cannot be changed (`DoNotReply@<the domain>`). That is
+     `mailFromAddress`.
+
+3. Let the app's identity send. Give the user-assigned identity the deployment
+   created (its principal id is the `identityPrincipalId` output of the last
+   apply, a deployment Azure names `main` after the template) a role on the
+   Communication Services resource:
+
+   ```bash
+   az role assignment create --role "Communication and Email Service Owner" \
+     --assignee-object-id "$(az deployment group show -g "$RG" -n main --query properties.outputs.identityPrincipalId.value -o tsv)" \
+     --assignee-principal-type ServicePrincipal \
+     --scope "$(az communication show --name <acs-name> --resource-group <rg> --query id -o tsv)"
+   ```
+
+   That built-in role is wider than sending needs. Microsoft's managed-identity
+   sample uses a custom role with only `Microsoft.Communication/CommunicationServices/Read`
+   and `/Write`, which is the narrowest it documents; use that if your
+   organisation creates custom roles.
+
+4. Choose where the values go (any one is enough):
+   - **In the app, after the deploy:** nothing to add now. Admin, System, Email
+     card: route Azure Communication Services, endpoint, sender. The stop-link
+     key is generated on the first apply; no password is needed with this route.
+   - **At deploy, with a parameter file:** uncomment the Alert email block's
+     `mailRoute = 'acs'` lines in your parameter file and replace the
+     placeholders: `mailAcsEndpoint` and `mailFromAddress` from step 2, and the
+     summary hour and day for your people's morning. Apply. Optionally set your
+     own stop-link key first (`MAIL_STOP_LINK_SECRET`, at least 32 characters:
+     `printf 'MAIL_STOP_LINK_SECRET=%q\n' "$(openssl rand -base64 48)" >> "$SECRETS"`, then
+     `set -a; . "$SECRETS"; set +a`) and uncomment the `mailStopLinkSecret` line;
+     without it the first apply generates one.
+   - **At deploy, with GitHub Actions:** the same parameter file block, plus the
+     optional `MAIL_STOP_LINK_SECRET` GitHub secret
+     ([examples/github-actions](../examples/github-actions/README.md)).
+
+5. Check: in Admin, System, the Email card says it is on, and "Send a test
+   email to me" reaches you. Then opt in yourself under My account, Email, and
+   wait for the next run (every 15 minutes) or the summary hour.
+
+Every email carries a link that stops it with no sign-in (it opens a page with
+one button, because mail scanners open every link), and the
+`List-Unsubscribe` headers for the mail client's own unsubscribe. Whether a
+client shows that one-click unsubscribe depends on the client; it has not been
+checked against real ACS mail yet. Rotating the stop-link key changes how new
+links are signed; only links in mail already delivered stop working.
+
+#### Alert email through an SMTP relay
+
+If your organisation already has a mail relay for applications, TokenScope can
+send through it instead of Communication Services. The relay must take
+authenticated SMTP with TLS: STARTTLS on port 587, or implicit TLS on 465.
+TokenScope never sends without TLS.
+
+1. **Get from whoever runs the relay:** the host name, the port (587 or 465),
+   an account (user name and password) that may send as the sender address you
+   want (for example `tokenscope-noreply@<your domain>`), and the relay's
+   sending limits. If outbound traffic from your Container Apps environment is
+   restricted, allow TCP to the relay on that port.
+
+2. **Choose where the values go** (any one is enough; the first password can
+   always be typed in the app):
+   - **In the app, after the deploy:** nothing to add now. Admin, System, Email
+     card: route mail relay, host, port, user name, sender. Secrets card: set
+     `mail-smtp-password` (paste it). The stop-link key is generated on the
+     first apply; "Generate one for me" replaces it.
+   - **At deploy, with a parameter file:** add the account and password to
+     your secrets file, load it, uncomment the Alert email block's SMTP lines
+     (and the two `readEnvironmentVariable` lines under "Seeds"), replace the
+     placeholders (host, port, sender), and apply:
+
+     ```bash
+     read -r  -p 'Relay account: ' u
+     read -rs -p 'Relay password (not echoed): ' p; echo
+     printf 'MAIL_SMTP_USERNAME=%q\nMAIL_SMTP_PASSWORD=%q\n' "$u" "$p" >> "$SECRETS"
+     unset u p
+     set -a; . "$SECRETS"; set +a
+     ```
+
+     `read -rs` keeps the password out of the shell history, and `%q` quotes
+     it so a `$`, backtick or quote survives when the file is sourced. Do the
+     same for a `MAIL_STOP_LINK_SECRET` you paste rather than generate.
+
+     `MAIL_STOP_LINK_SECRET` is optional (32+ characters); unset, the first
+     apply generates one.
+   - **At deploy, with GitHub Actions:** the same parameter file block, and
+     these GitHub secrets in the environment: `MAIL_SMTP_USERNAME`,
+     `MAIL_SMTP_PASSWORD`, and optionally `MAIL_STOP_LINK_SECRET`
+     ([examples/github-actions](../examples/github-actions/README.md)). The
+     example workflow passes whichever are set; an unset one is empty, which
+     is fine.
+
+3. If someone else holds the password, they can set it in the app (step 2,
+   first option), or leave it out here: the vault gets a placeholder until it
+   is set.
+
+4. Check: in Admin, System, the Email card says it is on, and "Send a test
+   email to me" reaches you. If the relay refuses the login, refuses the
+   sender, or cannot be reached, the test shows the relay's reply code, when there is one, and what it means. Opt in
+   yourself under My account, Email. When the relay asks TokenScope to wait
+   (its sending limit), mail waits for the next run; mail still unsent after
+   two days is dropped rather than sent late.
+
+A password set in Admin is bound to the relay host, port and user name it was
+set for (host and user name in any letter case): change any of them and set the
+password again. A password seeded at deploy is bound to the deployment's own
+host, port and user name the same way.
+
+To change the password later, rotate it in Admin, System, Secrets: the next
+email uses it, with no restart or redeploy. Do not put a new value in the
+secrets file for this; a later apply ignores it.
+
+#### Alert email without deployRbac
+
+With `deployRbac = false` the template does not create the writer identity,
+its role or its assignments (it cannot, without permission to create roles),
+and Admin shows the two secrets as "set at deploy only". To let admins set
+them in the app, someone with Owner (or Contributor plus User Access
+Administrator) on the resource group does this once. The role JSON and
+assignments are the same as the template's:
+
+```bash
+RG=<your resource group>
+SUB=$(az account show --query id -o tsv)
+KV=$(az deployment group show -g "$RG" -n main --query properties.outputs.keyVaultName.value -o tsv)
+APP=$(az deployment group show -g "$RG" -n main --query properties.outputs.containerAppName.value -o tsv)
+ROLE="TokenScope Manual Secret Writer ($RG)"
+
+cat > secret-writer-role.json <<EOF
+{
+  "Name": "$ROLE",
+  "IsCustom": true,
+  "Description": "Write a new version of a Key Vault secret. Cannot read secrets.",
+  "Actions": [],
+  "DataActions": ["Microsoft.KeyVault/vaults/secrets/setSecret/action"],
+  "AssignableScopes": ["/subscriptions/$SUB/resourceGroups/$RG"]
+}
+EOF
+az role definition create --role-definition @secret-writer-role.json
+
+az identity create -g "$RG" -n id-tokenscope-secretwriter
+WRITER_ID=$(az identity show -g "$RG" -n id-tokenscope-secretwriter --query id -o tsv)
+WRITER_CLIENT=$(az identity show -g "$RG" -n id-tokenscope-secretwriter --query clientId -o tsv)
+WRITER_PRINCIPAL=$(az identity show -g "$RG" -n id-tokenscope-secretwriter --query principalId -o tsv)
+
+# The secrets must exist first (an apply creates both). One assignment per secret, not on the vault:
+for s in mail-smtp-password mail-stop-link-secret; do
+  az role assignment create --role "$ROLE" \
+    --assignee-object-id "$WRITER_PRINCIPAL" --assignee-principal-type ServicePrincipal \
+    --scope "$(az keyvault show -n "$KV" --query id -o tsv)/secrets/$s"
+done
+
+# Attach the writer to the web app and tell it which identity to write with:
+az containerapp identity assign -g "$RG" -n "$APP" --user-assigned "$WRITER_ID"
+az containerapp update -g "$RG" -n "$APP" --set-env-vars NUXT_SECRET_WRITER_CLIENT_ID="$WRITER_CLIENT"
+```
+
+Two cautions. The app's own identity must still be able to read the vault
+(Key Vault Secrets User on the vault, which `deployRbac = false` also leaves to
+you). And every later apply rewrites the Container App from the template, which
+drops the attached identity and the env var: repeat the last two commands after
+each apply, or move to `deployRbac = true`.
+
+Before switching to `deployRbac = true`, remove the manual role and its
+assignments (the template creates its own, and two writers confuse the
+self-check):
+
+```bash
+for s in mail-smtp-password mail-stop-link-secret; do
+  az role assignment delete --role "$ROLE" --assignee "$WRITER_PRINCIPAL" \
+    --scope "$(az keyvault show -n "$KV" --query id -o tsv)/secrets/$s"
+done
+az role definition delete --name "$ROLE"
+az containerapp identity remove -g "$RG" -n "$APP" --user-assigned "$WRITER_ID"
+az identity delete -g "$RG" -n id-tokenscope-secretwriter
+```
+
+**A soft-deleted secret fails the apply.** If a mail secret was deleted from
+the vault earlier, the apply fails with `Conflict` (the name is held for the
+retention period). Recover or purge it first:
+
+```bash
+az keyvault secret recover --vault-name "$KV" --name mail-smtp-password
+# or: az keyvault secret purge --vault-name "$KV" --name mail-smtp-password
+```
+
+Same for `mail-stop-link-secret`. The vault has purge protection on, so
+recovering is the usual route; purging is refused until the retention period
+ends.
+
+### Optional: agent run cost
+
+Off unless you turn it on; with nothing set the app makes no call and shows nothing about
+agents. It shows what Foundry agents cost to run, per project (see
+[Agent Run Cost](wiki/Agent-Run-Cost.md)). **The route is a daily Cost Management export.** The
+Cost Management Query API is not used. Settings, and what "off" means:
+[CONFIGURATION.md](CONFIGURATION.md#optional-agent-run-cost-foundry).
+
+This was built and tested against recorded export files only. Your first live install is the
+first time it meets a real export: after the first export has run (allow 8 to 24 hours), open
+the agent list in Admin and report anything unexpected.
+
+**1. A storage account and container for the export.** The account can be in the app's
+resource group, another resource group or another subscription, and need not be in the scope
+the export reads. **Create the container first** (for example `cost-exports`): the template's
+role grant is on the container and fails if it does not exist. If the account has a firewall, allow trusted
+Azure services (Cost Management writes through that exception) and make sure the app can reach
+the account's blob endpoint. The `Microsoft.CostManagementExports` resource provider must be
+registered on the subscription that holds the account.
+
+**2. Create the export.** You need Cost Management Contributor (or Owner) at each scope you
+read. In the Azure portal, Cost Management, Exports, Create:
+
+- Scope: the subscription or resource group that holds your Foundry resources.
+- Export type: Cost and usage details, **actual cost** (not amortized).
+- Frequency: daily export of month-to-date costs.
+- Format: CSV. Compression may be on (gzip). Parquet is not read.
+- Destination: the storage account and container above, with a directory (for example
+  `foundry`). Azure writes the export under `<directory>/<export name>/`; the directory is
+  what you give TokenScope as the path in step 3 (`foundry` below).
+
+The same from the command line, with the `costmanagement` extension. **This command was not
+run when these docs were written**; check the flags with `az costmanagement export create --help`,
+and use the portal if they differ:
+
+```bash
+az costmanagement export create \
+  --name foundry-actual-cost \
+  --type ActualCost \
+  --scope "subscriptions/<subscription id>" \
+  --storage-account-id "<the storage account resource id>" \
+  --storage-container cost-exports \
+  --storage-directory foundry \
+  --timeframe MonthToDate \
+  --recurrence Daily \
+  --recurrence-period from="<today, yyyy-mm-ddT00:00:00Z>" to="<a date years ahead>" \
+  --schedule-status Active
+```
+
+The command line leaves the format and compression to the service default; choose gzip in the
+portal. To cover Foundry resources in several subscriptions or resource groups, create one export per
+scope into the same container and directory, each with its own export name. TokenScope reads every
+export under the directory; a charge that two overlapping exports both carry is counted once, and
+the read status warns that two exports cover the same resources. Use "Run now" on the export so you do not
+wait for the schedule.
+
+**3. Tell the app, and grant read access.** In your parameter file (the example files carry
+these lines, commented out):
+
+```bicep
+param agentCostExportContainerUrl = 'https://<account>.blob.core.windows.net/cost-exports'
+param agentCostExportPath = 'foundry'
+param agentCostExportContainerId = '/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<account>/blobServices/default/containers/<container>'
+```
+
+With `deployRbac = true` the apply gives the app's managed identity **Storage Blob Data Reader**
+on the export container (read only: list and read blobs, nothing else; no other container of the
+account). The container must already exist. When its account is in another resource group or
+subscription, the deploying identity needs Owner (or User Access Administrator) there too.
+
+**Without deployRbac.** The apply still sets the two app settings but cannot grant the role.
+Someone with Owner or User Access Administrator on the container's account does it once. Leave
+`agentCostExportContainerId` empty so the template does not try:
+
+```bash
+PRINCIPAL=$(az deployment group show -g "$RG" -n main --query properties.outputs.identityPrincipalId.value -o tsv)
+az role assignment create --role "Storage Blob Data Reader" \
+  --assignee-object-id "$PRINCIPAL" --assignee-principal-type ServicePrincipal \
+  --scope "<the container resource id, the value of agentCostExportContainerId>"
+```
+
+A role assignment can take a few minutes to apply.
+
+**Outside Azure** (the container image run elsewhere): set the two settings, plus
+`AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_CLIENT_SECRET` for a service principal, and
+grant that principal the same role on the container. [RUN-LOCALLY.md](RUN-LOCALLY.md#optional-agent-run-cost)
+shows where they go.
 
 ### Deploying with GitHub Actions
 

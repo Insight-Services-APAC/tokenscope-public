@@ -1,18 +1,4 @@
 // @vitest-environment node
-/*
- * The model axis reads what was measured — S1 write side.
- * Design: docs/design/reporting-consolidation/07-model-axis-subtraction-build.md
- * (owner ruling 2026-08-04), tests 1-5, 16, 17.
- *
- * A fill day's model split is `cap(GREATEST(0, api_m − otel_m))` — a
- * subtraction of two OBSERVED per-model operands (provider_usage_fact cost /
- * token rows vs corroborated OTel), NEVER an apportionment. Written by
- * reconcileUnaccountedUsage into unaccounted_usage_model in the SAME
- * transaction as the parent upsert (mig 0123), replaced wholesale per run.
- *
- * Each day below is its own (teammate, day, tool) cell, so scenarios cannot
- * contaminate one another through the per-cell completeness gate.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
@@ -33,7 +19,6 @@ const GH_SOURCE = 'copilot-consumption:model-split-ent'
 
 type Lane = 'provider-billed' | 'self-billed' | 'unknown'
 
-/** The provider API truth for (teammate, day, 'claude-code') — the PARENT operand. */
 async function bill(day: string, costUsd: string, tokens = 0): Promise<void> {
   await t.db.insert(schema.actualSpend).values({
     teammateId,
@@ -46,7 +31,6 @@ async function bill(day: string, costUsd: string, tokens = 0): Promise<void> {
   })
 }
 
-/** One OTel row carrying a MODEL — the per-model subtrahend. */
 async function otel(
   day: string,
   model: string,
@@ -72,7 +56,6 @@ async function otel(
   })
 }
 
-/** One provider_usage_fact COST row (cost_type set, no tokens — mig 0118 measure_chk). */
 async function factCost(
   day: string,
   model: string | null,
@@ -86,7 +69,6 @@ async function factCost(
             ${opts.costType ?? 'tokens'}, ${costUsd})`
 }
 
-/** One provider_usage_fact TOKEN row (cost_type NULL, no cost — the disjoint measure). */
 async function factTokens(
   day: string,
   model: string,
@@ -102,7 +84,6 @@ async function factTokens(
             ${inputTokens}, ${outputTokens}, ${opts.requests ?? null})`
 }
 
-/** The copilot-cli API lane: v_teammate_usage_daily's github arm reads this ledger. */
 async function copilotDay(day: string, usd: string, credits: number): Promise<void> {
   await t.db.insert(schema.reconciliationRecord).values({
     teammateId,
@@ -193,12 +174,87 @@ afterAll(async () => {
 }, 30_000)
 
 beforeEach(async () => {
-  // unaccounted_usage_model cascades from its parent (mig 0123 FK).
   await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid`
   await t.client`DELETE FROM attribution_record WHERE teammate_id = ${teammateId}::uuid`
   await t.client`DELETE FROM actual_spend WHERE teammate_id = ${teammateId}::uuid`
   await t.client`DELETE FROM provider_usage_fact WHERE teammate_id = ${teammateId}::uuid`
   await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+})
+
+
+async function rowVersions(table: string): Promise<string[]> {
+  const rows = await t.client.unsafe<{ v: string }[]>(
+    `SELECT ctid::text || ':' || xmin::text AS v FROM ${table} ORDER BY 1`,
+  )
+  return rows.map((r) => r.v)
+}
+
+describe('issue 672 — the per-model rows are applied as a difference', () => {
+  const seed = async () => {
+    await bill('2026-06-10', '30.000000')
+    await factCost('2026-06-10', 'claude-fable-5', '18.000000')
+    await factCost('2026-06-10', 'claude-haiku-4-5', '12.000000')
+    await otel('2026-06-10', 'claude-fable-5', '5.000000')
+    await otel('2026-06-10', 'claude-haiku-4-5', '3.000000')
+  }
+  const parentStamp = async () => {
+    const [r] = await t.client<{ v: string }[]>`
+      SELECT computed_at::text AS v FROM unaccounted_usage
+       WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-10'::date AND tool = 'claude-code'`
+    return r!.v
+  }
+
+  it('a second run with no new data rewrites neither the parent nor a child', async () => {
+    await seed()
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const parents = await rowVersions('unaccounted_usage')
+    const kids = await rowVersions('unaccounted_usage_model')
+    expect(kids).toHaveLength(2)
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect(await rowVersions('unaccounted_usage')).toEqual(parents)
+    expect(await rowVersions('unaccounted_usage_model')).toEqual(kids)
+  })
+
+  it('money moving between models changes the children and STAMPS the unchanged parent', async () => {
+    await seed()
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect(await children('2026-06-10')).toEqual([
+      { model: 'claude-fable-5', cost: 13, tokens: 0 },
+      { model: 'claude-haiku-4-5', cost: 9, tokens: 0 },
+    ])
+    const before = await parentStamp()
+    await t.client`
+      UPDATE provider_usage_fact SET cost_usd = CASE model WHEN 'claude-fable-5' THEN 12 ELSE 18 END
+       WHERE teammate_id = ${teammateId}::uuid AND date = '2026-06-10'::date`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect((await parent('2026-06-10'))!.cost).toBe(22)
+    expect(await children('2026-06-10')).toEqual([
+      { model: 'claude-fable-5', cost: 7, tokens: 0 },
+      { model: 'claude-haiku-4-5', cost: 15, tokens: 0 },
+    ])
+    expect(await parentStamp()).not.toBe(before)
+  })
+
+  it('a model the provider stops reporting loses its row, and the others are left alone', async () => {
+    await seed()
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const fable = async () => {
+      const [r] = await t.client<{ v: string }[]>`
+        SELECT m.ctid::text || ':' || m.xmin::text AS v FROM unaccounted_usage_model m
+         WHERE m.model = 'claude-fable-5'`
+      return r!.v
+    }
+    const untouched = await fable()
+    await t.client`DELETE FROM provider_usage_fact
+      WHERE teammate_id = ${teammateId}::uuid AND model = 'claude-haiku-4-5'`
+    await t.client`UPDATE actual_spend SET cost_usd = 18
+      WHERE teammate_id = ${teammateId}::uuid AND date = '2026-06-10'::date`
+    await t.client`DELETE FROM attribution_record
+      WHERE teammate_id = ${teammateId}::uuid AND model = 'claude-haiku-4-5'`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect(await children('2026-06-10')).toEqual([{ model: 'claude-fable-5', cost: 13, tokens: 0 }])
+    expect(await fable()).toBe(untouched)
+  })
 })
 
 describe('unaccounted_usage_model — the per-model residual children (design D1-D3)', () => {
@@ -213,10 +269,9 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
 
     const p = await parent('2026-06-10')
     expect(p!.cost).toBe(22)
-    expect(p!.reason).toBeNull() // children exist → nothing to explain (r1-H5)
+    expect(p!.reason).toBeNull()
     const rows = await children('2026-06-10')
     expect(rows.reduce((a, r) => a + r.cost, 0)).toBe(p!.cost)
-    // The exact-at-6dp claim, SQL-side, not through float summing.
     const [foot] = await t.client<{ ok: boolean }[]>`
       SELECT SUM(m.cost_usd) = u.cost_usd AS ok
         FROM unaccounted_usage u JOIN unaccounted_usage_model m ON m.unaccounted_usage_id = u.id
@@ -226,24 +281,22 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
   })
 
   it('design test 2 — conservation, tokens: from the TOKEN lane, integer; a cost-proportion reuse must fail it', async () => {
-    // Cost split 60/40 but token split 10/90 — deliberately decorrelated, so
-    // children derived from cost proportions cannot satisfy this.
     await bill('2026-06-11', '30.000000', 10_000)
     await factCost('2026-06-11', 'claude-fable-5', '18.000000')
     await factCost('2026-06-11', 'claude-haiku-4-5', '12.000000')
-    await factTokens('2026-06-11', 'claude-fable-5', 800, 200) // 1 000
-    await factTokens('2026-06-11', 'claude-haiku-4-5', 8_000, 1_000) // 9 000
+    await factTokens('2026-06-11', 'claude-fable-5', 800, 200)
+    await factTokens('2026-06-11', 'claude-haiku-4-5', 8_000, 1_000)
     await otel('2026-06-11', 'claude-fable-5', '5.000000', { tokens: 100 })
     await otel('2026-06-11', 'claude-haiku-4-5', '3.000000', { tokens: 400 })
 
     await reconcileUnaccountedUsage(t.db, WINDOW)
 
     const p = await parent('2026-06-11')
-    expect(p!.tokens).toBe(9_500) // 10 000 − 500
+    expect(p!.tokens).toBe(9_500)
     const rows = await children('2026-06-11')
     expect(rows).toEqual([
-      { model: 'claude-fable-5', cost: 13, tokens: 900 }, // 1 000 − 100
-      { model: 'claude-haiku-4-5', cost: 9, tokens: 8_600 }, // 9 000 − 400
+      { model: 'claude-fable-5', cost: 13, tokens: 900 },
+      { model: 'claude-haiku-4-5', cost: 9, tokens: 8_600 },
     ])
     expect(rows.reduce((a, r) => a + r.tokens, 0)).toBe(p!.tokens)
   })
@@ -258,8 +311,6 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
 
     await reconcileUnaccountedUsage(t.db, WINDOW)
 
-    // R = 20.004463 − 3.104063 = 16.900400 = Σ floored → every named cell is
-    // its untouched observed subtraction, at full 6dp precision.
     expect(await children('2026-06-12')).toEqual([
       { model: 'claude-fable-5', cost: 10, tokens: 0 },
       { model: 'claude-haiku-4-5', cost: 2.9004, tokens: 0 },
@@ -268,10 +319,6 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
   })
 
   it('design test 4 — drift: otel_m > api_m floors to 0, the DESCENDING cap truncates the tail, Σ = parent, deterministic', async () => {
-    // fable drifts (OTel 5 > API 2 → floored 0); sonnet floored 16, haiku
-    // floored 5; R = 28 − 10 = 18 < Σ floored 21 → the cap allocates sonnet
-    // whole and truncates haiku to 2. An ASC walk would instead emit
-    // haiku 5 + sonnet 13 — which is what makes this the cap-order tripwire.
     await bill('2026-06-13', '28.000000')
     await factCost('2026-06-13', 'claude-fable-5', '2.000000')
     await factCost('2026-06-13', 'claude-sonnet-5', '20.000000')
@@ -283,24 +330,20 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const first = await children('2026-06-13')
     expect(first).toEqual([
-      { model: 'claude-haiku-4-5', cost: 2, tokens: 0 }, // truncated: 5 observed, 2 remaining
-      { model: 'claude-sonnet-5', cost: 16, tokens: 0 }, // its whole observed subtraction
+      { model: 'claude-haiku-4-5', cost: 2, tokens: 0 },
+      { model: 'claude-sonnet-5', cost: 16, tokens: 0 },
     ])
     const p = await parent('2026-06-13')
-    expect(first.reduce((a, r) => a + r.cost, 0)).toBe(p!.cost) // Σ = 18 = parent
-    for (const r of first) expect(r.cost).toBeGreaterThanOrEqual(0) // no negative child
-    // No named cell above its own observed subtraction; the drift model is absent.
+    expect(first.reduce((a, r) => a + r.cost, 0)).toBe(p!.cost)
+    for (const r of first) expect(r.cost).toBeGreaterThanOrEqual(0)
     expect(first.find((r) => r.model === 'claude-fable-5')).toBeUndefined()
     expect(first.find((r) => r.model === 'claude-sonnet-5')!.cost).toBeLessThanOrEqual(16)
     expect(first.find((r) => r.model === 'claude-haiku-4-5')!.cost).toBeLessThanOrEqual(5)
-    // Deterministic across runs: a recompute reproduces the identical set.
     await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(await children('2026-06-13')).toEqual(first)
   })
 
   it('design test 4b — cap ties break by model name ASC, deterministically', async () => {
-    // fable drifts to floored 0; opus and haiku TIE at floored 10 with
-    // R = 14 — the name-ASC rule allocates haiku whole and truncates opus.
     await bill('2026-06-14', '22.000000')
     await factCost('2026-06-14', 'claude-haiku-4-5', '10.000000')
     await factCost('2026-06-14', 'claude-opus-5', '10.000000')
@@ -315,13 +358,8 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
   })
 
   it('design test 5 — no facts vs github-only money: zero children, and the two absences carry DISTINCT reasons', async () => {
-    // Key 1: fill with ZERO cost-bearing facts — the transient window
-    // (fact lane refreshes hourly against the 2h reconcile cadence).
     await bill('2026-06-15', '20.000000')
     await otel('2026-06-15', 'claude-fable-5', '5.000000')
-    // Key 2: copilot-cli backed ONLY by github money (day-grain, model NULL —
-    // mig 0120) plus a MODEL row that is requests-only. The requests row must
-    // never become a cost operand (design test 6's core).
     await copilotDay('2026-06-15', '8.000000', 200)
     await factCost('2026-06-15', null, '8.000000', {
       provider: 'github',
@@ -341,15 +379,11 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     const cli = await parent('2026-06-15', 'copilot-cli')
     expect(cli!.cost).toBe(8)
     expect(cli!.reason).toBe('provider-day-grain')
-    expect(await children('2026-06-15', 'copilot-cli')).toEqual([]) // no money children from requests rows
+    expect(await children('2026-06-15', 'copilot-cli')).toEqual([])
   })
 
   it('design test 16 (r1-H1) — mixed billing lanes in ONE key: per-model OTel cells sum EXACTLY to the tool cell', async () => {
     const day = '2026-06-16'
-    // One (teammate, day, tool) cell: fable rows still 'unknown' (pre-0119
-    // shape), haiku rows fully-stamped self-billed. The gate is a per-CELL
-    // decision — any unknown row holds the WHOLE cell on the old operand — so
-    // it must not decompose per model.
     await otel(day, 'claude-fable-5', '4.000000', { lane: 'unknown', tokens: 100 })
     await otel(day, 'claude-fable-5', '1.000000', { lane: 'unknown', tokens: 50 })
     await otel(day, 'claude-haiku-4-5', '3.000000', { lane: 'self-billed', tokens: 300 })
@@ -370,9 +404,6 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     )
     expect(toolCells).toHaveLength(1)
     expect(modelCells).toHaveLength(2)
-    // The unknown row holds the whole cell on the OLD operand: 5 + 3 = 8 — and
-    // the model cells decompose that SAME decision, never a per-model one
-    // (a per-model gate would zero the fully-stamped self-billed haiku cell).
     expect(Number(toolCells[0]!.otel_usd)).toBe(8)
     expect(modelCells.map((r) => [r.model, Number(r.otel_usd)])).toEqual([
       ['claude-fable-5', 5],
@@ -381,17 +412,15 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     expect(modelCells.reduce((a, r) => a + Number(r.otel_usd), 0)).toBe(Number(toolCells[0]!.otel_usd))
     expect(modelCells.reduce((a, r) => a + Number(r.otel_tokens), 0)).toBe(Number(toolCells[0]!.otel_tokens))
 
-    // And through the writer: the children subtract exactly the operand the
-    // parent subtracted, decomposed — Σ children = parent survives the mix.
     await bill(day, '10.000000')
     await factCost(day, 'claude-fable-5', '6.000000')
     await factCost(day, 'claude-haiku-4-5', '4.000000')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     const p = await parent(day)
-    expect(p!.cost).toBe(2) // 10 − 8, the old operand — the parent's own gate
+    expect(p!.cost).toBe(2)
     expect(await children(day)).toEqual([
-      { model: 'claude-fable-5', cost: 1, tokens: 0 }, // 6 − 5, not 6 − 0
-      { model: 'claude-haiku-4-5', cost: 1, tokens: 0 }, // 4 − 3, not capped-at-2
+      { model: 'claude-fable-5', cost: 1, tokens: 0 },
+      { model: 'claude-haiku-4-5', cost: 1, tokens: 0 },
     ])
   })
 
@@ -403,8 +432,6 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     await reconcileUnaccountedUsage(t.db, WINDOW)
     expect((await children('2026-06-17')).length).toBeGreaterThan(0)
 
-    // The developer DECIDES about the day (tags it) — then the provider view
-    // stops backing the key entirely (the API source for the day went away).
     await t.client`
       UPDATE unaccounted_usage SET project_id = ${projectId}::uuid, tagged_at = now(), tagged_by = ${teammateId}::uuid
       WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-17'`
@@ -413,13 +440,10 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     await reconcileUnaccountedUsage(t.db, WINDOW)
 
     const p = await parent('2026-06-17')
-    expect(p).not.toBeNull() // the decision is preserved history…
+    expect(p).not.toBeNull()
     expect(p!.project_id).toBe(projectId)
-    expect(p!.cost).toBe(0) // …but its contribution drops to 0
+    expect(p!.cost).toBe(0)
     expect(p!.tokens).toBe(0)
-    // …and its children are GONE — a zeroed parent with surviving children
-    // would break Σ children ≤ parent, and arm 2's cost_usd > 0 filter would
-    // hide that, not repair it.
     expect(await children('2026-06-17')).toEqual([])
   })
 
@@ -440,8 +464,6 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
   })
 
   it('multi-source facts aggregate per model — neither dropped nor doubled (05 test 5 survives)', async () => {
-    // One fill key standing against TWO provider orgs' fact rows: the join
-    // omits `source` on purpose (provider-day-detail.ts:43-50; the 0121 index).
     await bill('2026-06-19', '40.000000')
     await factCost('2026-06-19', 'claude-fable-5', '25.000000', { source: 'anthropic-analytics-api:org-a' })
     await factCost('2026-06-19', 'claude-fable-5', '5.000000', { source: 'anthropic-analytics-api:org-b' })
@@ -450,7 +472,7 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
 
     await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(await children('2026-06-19')).toEqual([
-      { model: 'claude-fable-5', cost: 24, tokens: 0 }, // (25 + 5) − 6 — the cross-source aggregate
+      { model: 'claude-fable-5', cost: 24, tokens: 0 },
       { model: 'claude-haiku-4-5', cost: 10, tokens: 0 },
     ])
   })
@@ -461,7 +483,7 @@ describe('unaccounted_usage_model — the per-model residual children (design D1
     await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(await children('2026-06-20')).toEqual([{ model: 'claude-fable-5', cost: 30, tokens: 0 }])
 
-    await otel('2026-06-20', 'claude-fable-5', '10.000000') // late OTel arrives
+    await otel('2026-06-20', 'claude-fable-5', '10.000000')
     await reconcileUnaccountedUsage(t.db, WINDOW)
     expect(await children('2026-06-20')).toEqual([{ model: 'claude-fable-5', cost: 20, tokens: 0 }])
   })

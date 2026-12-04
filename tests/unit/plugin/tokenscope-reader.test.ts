@@ -1,9 +1,3 @@
-/*
- * .tokenscope reader — walk-up + YAML parsing unit tests.
- *
- * Per docs/build/mvp-lite-epic.md §Epic 5 testing: "unit (skill arg
- * parsing, .tokenscope YAML reader, walk-up logic)".
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,14 +8,6 @@ let root: string
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), 'ts-reader-'))
-  // Create a nested layout:
-  //   root/
-  //     .tokenscope            <-- present at root
-  //     deep/very/nested/
-  //       (no .tokenscope here; walk-up should find root's)
-  //     other/repo/.tokenscope <-- present at this level too
-  //     other/repo/inside/
-  //       (walk-up should find other/repo/.tokenscope, not root's)
   mkdirSync(join(root, 'deep', 'very', 'nested'), { recursive: true })
   mkdirSync(join(root, 'other', 'repo', 'inside'), { recursive: true })
 
@@ -58,12 +44,10 @@ describe('findTokenscopeFile', () => {
   it('skips a .tokenscope DIRECTORY (the plugin state dir under the home) and keeps walking', () => {
     const base = mkdtempSync(join(tmpdir(), 'ts-reader-dir-'))
     try {
-      // home/.tokenscope is the state directory; home/repo/sub has no tag.
       mkdirSync(join(base, '.tokenscope'), { recursive: true })
       mkdirSync(join(base, 'repo', 'sub'), { recursive: true })
       const found = findTokenscopeFile(join(base, 'repo', 'sub'))
       expect(found === null || !found.startsWith(base)).toBe(true)
-      // A real tag file above is still found.
       writeFileSync(join(base, 'repo', '.tokenscope'), 'project:\n  code: ABC\n')
       expect(findTokenscopeFile(join(base, 'repo', 'sub'))).toBe(join(base, 'repo', '.tokenscope'))
     } finally {
@@ -88,8 +72,6 @@ describe('findTokenscopeFile', () => {
   })
 
   it('returns null when no .tokenscope is found above /', () => {
-    // Use a temp dir guaranteed outside any .tokenscope ancestor — tmpdir
-    // root on most systems has no .tokenscope.
     const orphan = mkdtempSync(join(tmpdir(), 'ts-no-file-'))
     expect(findTokenscopeFile(orphan)).toBeNull()
     rmSync(orphan, { recursive: true, force: true })

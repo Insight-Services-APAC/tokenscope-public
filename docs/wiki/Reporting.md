@@ -803,6 +803,13 @@ it. It **refuses to subtract across a `basis` change**: a month recorded
 difference is what changing the question costs. Both figures are returned and
 only the arithmetic is withheld.
 
+Since mig 0233 a recorded month also stores what each Business Unit and lane read
+(`reporting_snapshot_charge`, flagged by `reporting_snapshot.units_recorded`). The
+Finance scope uses it for "Changed since recorded": the stored rows and the live
+rows go through the same aggregation (`couRowsFromCharges`), and a unit is listed
+only when its figure or a lane moved by at least a whole cent. A month recorded
+before that migration has no per-unit record and shows nothing.
+
 Recording serialises on the period via the `reportingSnapshot` advisory lock +
 `SELECT ... FOR UPDATE`, so a concurrent governance recompute can never be
 half-captured. `chargeback_exempt`'s provenance stays explicit on the row via
@@ -845,7 +852,7 @@ documented exception to the "every handler has `requireRole`" rule.
 Every report groups and scopes a person's usage, history included, by where that
 person sits **now** (`teammate.region_id`, `teammate.org_unit_id`, and the
 nearest active cost-owning ancestor of that unit for their Business Unit). Move
-someone in Org setup, the placement check or the Users page and every report
+someone in Placement, the placement check or the Teammates page and every report
 reflects it within the report cache's minute; nothing is rewritten.
 
 - Readers go through `v_usage_rollup_current`, `v_complete_usage_current` and
@@ -878,10 +885,7 @@ The reported unit is a **Business Unit (BU)**. "Cost centre" is a different
 object in this product — an optional finance code tag carried on a BU, set in
 admin config and unused today — so the two words are never interchangeable.
 
-The org's own term differs per region (`unitTerm` in
-`drizzle/seed-org-structure.ts`: APAC and North America "Business Unit", EMEA
-"Area of Expertise", Global IT "Team"). It is not a database column and nothing
-reads it, so every surface renders `BU_LABEL` from
+There is no per-region word for it: every surface renders `BU_LABEL` from
 `shared/reports/vocabulary.ts`, "Business Unit". Wire keys,
 routes, columns and `data-testid`s still say `costCentre` / `cost-centre` and
 are unaffected.
@@ -907,6 +911,224 @@ write time. Re-homing a
 project changes future usage only, so a project row can show a real total beside
 `$0.00 from this Business Unit`; the row says so. An admin applies the change to
 recorded usage with **Migrate** (`API-Reference.md`).
+
+### Broken down by (preview)
+
+While the `ai-budget` preview is on, the Business Units list and each unit's
+page say how the usage of the unit's **people** was broken down
+(`peopleUsage` on both routes; `server/reporting/unit-people.ts`, words in
+`shared/reports/unit-people.ts`):
+
+- **Tagged by the person**: a tag, their repository's project, or their own
+  "not on a project". Usage on a project from before bases were recorded counts
+  here.
+- **Their default**: the person's own default project placed it.
+- **Assigned by a manager**: an assignment placed it.
+- **Not broken down yet**: nobody has placed it.
+
+The four add up to the people's total, beside "N of M signed in". Three things
+hold it honest:
+
+- **It is about people, not projects.** It follows where each person sits now,
+  so a person's usage stays in their own Business Unit whatever project it
+  counts towards. Assigning one unit's people to another unit's project moves
+  nothing between units; only project figures move.
+- **It is a different number from the unit's burn and from its projects list**
+  and is never added to either. The projects list is a project figure: a
+  project there shows its full total, with the assigned part marked and how many
+  of those people sit in other units.
+- **Assigned is never counted as tagged.** The coverage headline counts the
+  person's own tags and defaults only, so a blanket assignment cannot make
+  adoption look done.
+
+Finance's project overlay is unchanged: it weights the bill by people's own
+tags only. Assigned usage is not chargeback.
+
+## Splits by project type and by kind of work
+
+The region report, the across-regions report and each Business Unit page can
+split usage by **Project type** (billable, pursuit, internal) and by **Kind of
+work** (the activity a session was tagged with). Pick one in the drivers table;
+the choice rides the URL as `axis=project-type` or `axis=activity`, so a link
+keeps it. A link naming an axis the report does not offer opens on projects.
+
+- **Project type** has an **On no project** row for usage that sits on no project,
+  and a **Projects** count on every other row (distinct projects with usage in the
+  window). A project whose type is not known shows as **Project type not known**,
+  never inside On no project.
+- **Kind of work** has a **Not set** row for usage with no activity. When no usage
+  in the window carries one, the table says where an admin defines the list
+  (Admin, Activity tags). Spelling and case differences fold into one row.
+- **Both are attributed usage.** They read the same rollup and the same clamp as the
+  other drivers, so the rows add up to the table headline. On the chargeback lens
+  the table carries the usual gap note: no provider bills by project type or kind of
+  work, so these rows are never added to the chargeback headline.
+- **A Business Unit page** shows them under **Burn split**, and the rows add up to
+  the unit's burn. The drill route returns both splits as `splits` so switching
+  needs no new request.
+- **CSV.** Every report CSV that has project rows ends with `wbs_code` and
+  `project_type`, blank on rows that are not projects (the driver exports, the
+  per-person token sheet and the finance project overlay). The finance drill table
+  shows both columns.
+
+## Who sees the Reporting menu entry
+
+Reporting shows in the menu exactly when `GET /api/v1/reports/meta` would list at
+least one tab; both use `reportTabsFor` (`shared/nav/report-tabs.ts`). A developer
+in a real region has their own region tab, so they see the entry. A developer with
+no region (placed in the system holding region) and no Business Unit, grant or role
+that gives another tab sees no entry, so nothing leads to an empty report. Managers
+and admins always have a tab and the menu skips the query for them.
+
+## Spend by reporting line
+
+Under the drivers on the Region tab, on the All regions report, on a Business
+Unit's page and, for any manager, on My usage ("My team"), a card groups the same
+spend by **manager** or by **job function**. It works in both lenses on the
+Region tab, on All regions and on a Business Unit's page. All regions is the
+company-wide view, so it is where the top of the manager chain shows; it is
+offered only to people whose access already covers every region. On My usage it shows in the Usage lens only: "My team" is a view of
+usage, so it is hidden under chargeback and the page says so. In the billed lens
+the groups read the same chargeable bill as the report's headline.
+
+- **Manager.** One row per person at the top of a chain, each carrying that
+  person's whole chain: their own usage plus everyone below them. A name that
+  has people under it can be opened, one level at a time, with a trail back up.
+  Inside a level the manager's own usage is its own row ("Name (own spend)").
+- **Job function.** One row per value of one directory field (job title unless a
+  platform admin picks another: job title, department, division, company name,
+  office location or the directory code (costCenter), set in Admin, Policies, Directory).
+- **By today's reporting lines.** All spend, past included, is grouped by the
+  manager chain and job function each person has in the directory now. The
+  directory keeps no history, so when someone changes manager their past spend
+  moves with them. Anyone the directory has no manager
+  for is shown as a person at the top of a chain. People with a TokenScope account the directory
+  does not hold (they have left, or were never in it) are **Not in today's directory**; guests
+  are **Guest accounts**; identities known only from billing or a first enrolment are matched to the directory by
+  email (an address counts when exactly one non-guest directory person holds it, across mail and
+  sign-in name together, ignoring case and surrounding blanks; two people, or only a guest, is no match), and those
+  who match none are **Not yet
+  matched to a directory account**; spend of people whose whole chain lies outside what the report covers is
+  **Chain outside this report**; in the job-function grouping, people whose field is empty are
+  **No job function**. Each row says its own reason.
+- **The groups add up.** Every row, with the special rows, adds to the report's
+  total. In the billed lens a **Not tied to a person** row holds charges that
+  belong to no person (GitHub's pooled bill when it is in the figure); it shows at the top of the chart only.
+- **A loop in the directory** (A manages B, B manages A) puts the people in the loop
+  at the top of the chart (whoever reports to one of them stays under them), so nobody is
+  counted twice.
+- **Who sees what.** The Region, All regions and Business Unit cards read exactly what those
+  reports already show the same person; they add no name or amount. A manager
+  without report access sees only their own chain on My usage, and asking for a
+  manager outside it answers 404.
+- **How it is built.** At each directory refresh the roster's manager links and
+  job-function field are turned into two small tables (a person per row, and every
+  ancestor and descendant pair), in the same transaction that replaces the roster.
+  Reports read those tables and the usage rollups only; they never call the
+  directory. Changing the job-function field rebuilds them at once from the stored
+  roster. Upgrade: migration 0213 adds two roster columns, so the next directory
+  read starts again from the first page, and job titles appear after it.
+
+## The AI budget tab (preview)
+
+While the `ai-budget` preview is on (Admin, Settings, Preview features: one switch
+that turns on Count everyone and One AI budget together), Reporting has an
+**AI budget** tab. With the switch off there is no tab, every AI budget route
+answers 404, My usage is what it was, and no budget alert is raised. The tab
+reads the billed figures only (`server/ai-budget/**`, `server/billed/**`).
+
+### Who sees what
+
+- **Admins and finance report readers** see the company, every tool and every
+  Business Unit, and may set company and tool budgets.
+- **A Business Unit owner** sees only their own unit: its budget, its spend per
+  tool and its people. They set that unit's budget. They see no company or
+  per-tool totals, and no month forecast (it would be built from company-wide
+  figures); the status shows only whether spend so far is over budget.
+- Everyone else gets 403. Opening a unit's people list is audited with ids and
+  counts, never names or dollars.
+
+### Setting budgets
+
+Budgets are set for a calendar year at three levels: the **company** (all
+tools), a **tool** (Claude, GitHub Copilot, Microsoft 365 Copilot) and a
+**Business Unit**. A year amount is split evenly over the twelve months, with
+the remainder on December, or you can give each month. The levels need not add
+up: a company budget below its tools' budgets is allowed, and the tab says by
+how much they differ. A unit budget has no tool. Microsoft 365 Copilot can be
+given a tool budget only while the `m365-copilot` preview is also on.
+
+### How the forecast works
+
+The rules are fixed, not settings, and are stated under the chart.
+
+- **Settled** is per tool: a day is settled once two full UTC days have passed
+  after it and that tool's pull from its provider succeeded for that day (every
+  connected Claude source and every reconciled GitHub enterprise must have
+  answered; a GitHub pull of older months does not cover the recent ones). The
+  chart, the forecast and the alerts use this one rule. A day that is not
+  settled is drawn as such and left out of the forecast. A day inside the
+  month that no pull covered is forecast at the mean, not counted as spend, and
+  listed as an incomplete input. "Settled through" names the latest day every
+  tool has settled, and is left out while a tool has none.
+- **This month**: the mean of the last 14 settled, complete days times the days
+  remaining. **Later months**: the mean of the last 3 complete months, or of
+  the complete months there are if fewer, with the basis named. A closed month
+  is complete when none of its bill rows is flagged incomplete and its last day
+  was covered by a successful pull; an incomplete month is named and left out.
+- **Seats are fixed**: the current seat count at the current price, once for
+  each month not yet billed, so a seat is never counted twice.
+- Closed months count as billed. A tool with fewer than 14 settled days has no
+  forecast; the company forecast leaves it out and names it.
+- "What is driving the forecast" lists up to three lines from fixed rules, the
+  largest dollar effect first.
+
+### Billed, usage and Microsoft estimated
+
+- **Billed** is what the providers bill: Claude as the Business Unit it is
+  charged to, GitHub Copilot as the pooled figure, and the totals and budgets
+  on the tab use it.
+- **Usage** is what people used, whether or not it is billed. Projects, people
+  and "This month by kind of work" are usage, are labelled so, and will not
+  equal the billed total.
+- **Microsoft 365 Copilot** dollars are estimated: credits at your price,
+  indicative per Business Unit, and never part of a billed or chargeable total.
+  They appear only while the `m365-copilot` preview is on. Buying a prepaid
+  pool is not spend.
+- Per tool, the units plus one unallocated line (what the bill does not home
+  to a unit) equal the tool's total. A unit without its own budget shows no
+  status and gets no alert.
+
+### Unused seats
+
+A paid seat is unused when it shows no activity for 30 days (GitHub Copilot)
+or 28 days (Microsoft 365 Copilot). A GitHub seat with no activity date counts
+only if it was created more than 30 days ago. The list shows the person, the
+last activity and the monthly cost, and removes nothing. The named list is for
+platform admins; a finance report reader sees the counts and the monthly cost
+without names.
+
+### Budget alerts
+
+Alerts go to the inbox of admins and finance report readers who have signed
+in: a tool or the company forecast over its year's budget, a Business Unit over
+its own month budget (also to that unit's owner), and unused seats. Each is
+raised once per alert per month, closes itself when the condition clears, and
+all close when the switch goes off. They are evaluated after each usage rollup
+on current figures only. An alert is never built on incomplete inputs: a tool
+whose forecast has an uncovered day or an incomplete month raises nothing, the
+company forecast alert waits until every tool has a forecast and none has an
+incomplete input, and a Business Unit with an incomplete figure raises nothing.
+An alert already open for such a subject closes until its inputs are complete.
+
+### My usage
+
+With the switch on, My usage opens with one card per tool the person used this
+month: spend, and what is left only where a source states a limit (Claude's
+own allowance; GitHub Copilot's included allowance when the rate plan states
+one; Microsoft's limit when `m365-copilot` is on). A tool with no limit shows
+spend only. "Where it went" follows the person's chosen range across tools.
+The route is `GET /api/v1/me/ai-budget`.
 
 ### "day N of M"
 

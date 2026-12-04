@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * OAuth 2.1 Authorization Server — full-flow integration (ADR-0005 credential
- * pathway). Real DB via testcontainers + the actual handlers called directly
- * (the region-lifecycle.test.ts pattern: ev() builds an h3-shaped event; the
- * OAuth handlers return RFC-6749 JSON bodies and set res.statusCode rather than
- * throwing, so we assert on the returned body + res.statusCode).
- *
- * Coverage (per brief):
- *   - Happy path: register → authorize(issues code) → token(code+PKCE) →
- *     access+refresh → refresh(new access) → revoke → token rejected.
- *   - PKCE failure (wrong verifier → invalid_grant).
- *   - Expired/used code → invalid_grant.
- *   - Cross-client code theft → invalid_grant.
- *   - requireOAuthBearer: accepts valid; rejects expired / revoked-token /
- *     E2-revoked-teammate.
- */
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
@@ -71,16 +55,17 @@ type AnyHandler = (e: unknown) => Promise<unknown>
 const userSession = (): Session =>
   ({ teammateId, email: 'oauth-user@example.com', displayName: 'OAuth User', role: 'developer', regionId, orgPath: 'oa.svc' }) as Session
 
-/**
- * Build an h3-shaped event. `authed` injects a TokenScope session (for the
- * authorize endpoint's requireAuth); omit it to model an unauthenticated GET.
- */
+let peerSeq = 0
+// why(security): registration is throttled per source address, so each request without a named peer comes from its own address and only the throttle test floods one.
+const nextPeer = () => { peerSeq += 1; return `127.1.${(peerSeq >> 8) & 255}.${peerSeq & 255}` }
+
 function ev(opts: {
   method?: string
   params?: Record<string, string>
   query?: Record<string, string>
   body?: unknown
   headers?: Record<string, string>
+  peer?: string
   session?: Session
 }) {
   const headers: Record<string, string> = {
@@ -100,7 +85,7 @@ function ev(opts: {
         method,
         url,
         body: opts.body,
-        socket: { remoteAddress: '127.0.0.1' },
+        socket: { remoteAddress: opts.peer ?? nextPeer() },
         get headers() {
           return { ...headers, 'content-type': 'application/json' }
         },
@@ -113,10 +98,6 @@ function ev(opts: {
         setHeader(n: string, v: string | string[]) { this._headers[n.toLowerCase()] = v },
         removeHeader(n: string) { this._headers[n.toLowerCase()] = '' },
         appendHeader(n: string, v: string | string[]) { this._headers[n.toLowerCase()] = v },
-        // sendRedirect() routes through h3's send() which defers
-        // res.end(data) via setImmediate — provide a no-op so the deferred
-        // flush doesn't throw an async uncaught exception after the handler
-        // promise has already resolved.
         write() { return true },
         end() { this._ended = true; return this },
         get headersSent() { return this._ended },
@@ -135,14 +116,12 @@ function statusOf(e: unknown): number {
   return (e as { node: { res: { statusCode: number } } }).node.res.statusCode
 }
 
-// ── PKCE helpers ────────────────────────────────────────────────────────────
 function makePkce() {
-  const verifier = randomBytes(48).toString('base64url') // 64 chars, valid charset
+  const verifier = randomBytes(48).toString('base64url')
   const challenge = createHash('sha256').update(verifier).digest('base64url')
   return { verifier, challenge }
 }
 
-// Register a fresh client; returns { client_id, client_secret }.
 async function registerClient(): Promise<{ client_id: string; client_secret: string }> {
   const out = await call<{ client_id: string; client_secret: string }>(
     registerHandler,
@@ -151,9 +130,6 @@ async function registerClient(): Promise<{ client_id: string; client_secret: str
   return out
 }
 
-// Approve consent via authorize.post (the consent page's grant) and return the
-// `code` from the 302 Location. (The GET now hands off to the consent page; the
-// code is issued by the POST — mirrors the real browser flow without a browser.)
 async function authorizeForCode(
   clientId: string,
   challenge: string,
@@ -175,7 +151,6 @@ async function authorizeForCode(
     session: opts.session ?? userSession(),
   })
   await call(authorizePostHandler, e)
-  // No Accept: application/json → the POST 302s with code+state in the Location.
   expect(statusOf(e)).toBe(302)
   const loc = (e as { node: { res: { _headers: Record<string, string> } } }).node.res._headers['location']
   expect(loc).toBeTruthy()
@@ -188,16 +163,13 @@ async function authorizeForCode(
 
 describe('OAuth happy path', () => {
   it('register → authorize → token → refresh → revoke → rejected', async () => {
-    // 1. Register.
     const client = await registerClient()
     expect(client.client_id).toMatch(/^[0-9a-f-]{36}$/)
     expect(client.client_secret).toMatch(/^[0-9a-f]{64}$/)
 
-    // 2. Authorize → code.
     const { verifier, challenge } = makePkce()
     const { code } = await authorizeForCode(client.client_id, challenge)
 
-    // 3. Token (authorization_code + PKCE).
     const tok = await call<{ access_token: string; refresh_token: string; scope: string; token_type: string; expires_in: number }>(
       tokenHandler,
       ev({
@@ -214,10 +186,8 @@ describe('OAuth happy path', () => {
     expect(tok.access_token).toBeTruthy()
     expect(tok.refresh_token).toBeTruthy()
     expect(tok.token_type).toBe('bearer')
-    // emit is NOT grantable via the interactive flow (R1 F1) — only read+tag.
     expect(tok.scope).toBe('tokenscope.read tokenscope.tag')
 
-    // 4. Refresh → NEW access token, SAME refresh token (NON-ROTATING, ADR-0005).
     const refreshed = await call<{ access_token: string; refresh_token: string }>(
       tokenHandler,
       ev({
@@ -231,11 +201,8 @@ describe('OAuth happy path', () => {
     )
     expect(refreshed.access_token).toBeTruthy()
     expect(refreshed.access_token).not.toBe(tok.access_token)
-    // Non-rotating: the refresh token is echoed UNCHANGED and stays live.
     expect(refreshed.refresh_token).toBe(tok.refresh_token)
 
-    // The SAME refresh token is still valid and reusable across multiple cycles
-    // (this is the durable-emission fix — re-presenting it must NOT invalidate it).
     const reuse = ev({
       body: {
         grant_type: 'refresh_token',
@@ -249,7 +216,6 @@ describe('OAuth happy path', () => {
     expect(reuseRes.access_token).toBeTruthy()
     expect(reuseRes.refresh_token).toBe(tok.refresh_token)
 
-    // A third cycle still works (durability under repeated active use).
     const reuse2 = ev({
       body: {
         grant_type: 'refresh_token',
@@ -261,7 +227,6 @@ describe('OAuth happy path', () => {
     const reuse2Res = await call<{ access_token: string }>(tokenHandler, reuse2)
     expect(reuse2Res.access_token).toBeTruthy()
 
-    // 5. Revoke the (still-same) refresh token.
     const revRes = await call<Record<string, never>>(
       revokeHandler,
       ev({
@@ -274,8 +239,6 @@ describe('OAuth happy path', () => {
     )
     expect(revRes).toEqual({})
 
-    // 6. The revoked refresh token is rejected — revocation, not rotation, is
-    //    the control that ends a durable refresh credential.
     const afterRevoke = ev({
       body: {
         grant_type: 'refresh_token',
@@ -327,7 +290,7 @@ describe('RFC 7009 revoke by access token, and the teammate on refresh/revoke au
       }),
     )
     expect(refreshed.access_token).toBeTruthy()
-    expect(refreshed.teammateId).toBeUndefined() // not leaked into the token response
+    expect(refreshed.teammateId).toBeUndefined()
     const refreshAudit = (await auditRows('oauth_token_issue', client.client_id)).filter((r) => r.grant_type === 'refresh_token')
     expect(refreshAudit).toHaveLength(1)
     expect(refreshAudit[0]!.actor_teammate_id).toBe(teammateId)
@@ -340,7 +303,6 @@ describe('RFC 7009 revoke by access token, and the teammate on refresh/revoke au
       )
     expect((await bearer()).teammateId).toBe(teammateId)
 
-    // Another client's credentials revoke nothing, and write no audit row.
     const foreign = await call(revokeHandler, ev({
       body: { token: refreshed.access_token, client_id: other.client_id, client_secret: other.client_secret },
     }))
@@ -538,7 +500,7 @@ describe('PKCE + code failure modes', () => {
         grant_type: 'authorization_code',
         code,
         redirect_uri: REDIRECT_URI,
-        code_verifier: randomBytes(48).toString('base64url'), // different verifier
+        code_verifier: randomBytes(48).toString('base64url'),
         client_id: client.client_id,
         client_secret: client.client_secret,
       },
@@ -562,7 +524,6 @@ describe('PKCE + code failure modes', () => {
     }
     const first = await call<{ access_token: string }>(tokenHandler, ev({ body }))
     expect(first.access_token).toBeTruthy()
-    // Second exchange of the same code → consumed → invalid_grant.
     const e2 = ev({ body })
     const second = await call<{ error: string }>(tokenHandler, e2)
     expect(second.error).toBe('invalid_grant')
@@ -572,7 +533,6 @@ describe('PKCE + code failure modes', () => {
     const client = await registerClient()
     const { verifier, challenge } = makePkce()
     const { code } = await authorizeForCode(client.client_id, challenge)
-    // Force-expire the code in the DB.
     await t.db.execute(sql`
       UPDATE oauth_auth_code SET expires_at = now() - interval '1 minute'
       WHERE code_hash = ${hashSessionToken(code)}
@@ -595,9 +555,7 @@ describe('PKCE + code failure modes', () => {
     const victim = await registerClient()
     const attacker = await registerClient()
     const { verifier, challenge } = makePkce()
-    // Victim's client gets the code (authorized by the user).
     const { code } = await authorizeForCode(victim.client_id, challenge)
-    // Attacker tries to redeem it with ITS OWN credentials.
     const e = ev({
       body: {
         grant_type: 'authorization_code',
@@ -628,7 +586,6 @@ describe('authorize endpoint guards', () => {
         scope: 'tokenscope.read',
         state: randomBytes(16).toString('hex'),
       },
-      // no session → unauthenticated
     })
     await call(authorizeHandler, e)
     expect(statusOf(e)).toBe(302)
@@ -702,23 +659,18 @@ describe('client + token endpoint auth', () => {
   it('non-loopback redirect_uri at /register → rejected', async () => {
     const e = ev({ body: { client_name: 'Bad', redirect_uris: ['https://evil.example.com/cb'] } })
     const res = await call<{ error: string }>(registerHandler, e)
-    // zod schema rejects → invalid_client_metadata (400).
     expect(res.error).toBe('invalid_client_metadata')
     expect(statusOf(e)).toBe(400)
   })
 })
 
-// ── requireOAuthBearer ────────────────────────────────────────────────────────
 describe('requireOAuthBearer', () => {
-  // Mint an EMIT access token the LEGIT way — issueEmitCredential (internal client)
-  // + refresh — since emit is NOT grantable via the interactive flow (R1 F1).
   async function mintEmitAccessToken(): Promise<string> {
     const cred = await issueEmitCredential(t.db as never, teammateId)
     const refreshed = await refreshAccessToken(t.db as never, cred.tokens.refresh_token, cred.clientId)
     return refreshed.access_token
   }
 
-  // Mint a token via the full interactive flow, returning the raw access token.
   async function mintAccessToken(scope = 'tokenscope.read tokenscope.tag'): Promise<{ accessToken: string; clientId: string }> {
     const client = await registerClient()
     const { verifier, challenge } = makePkce()
@@ -753,11 +705,9 @@ describe('requireOAuthBearer', () => {
 
   it('R1 F1: the interactive flow does NOT grant tokenscope.emit (only read+tag)', async () => {
     const { accessToken } = await mintAccessToken('tokenscope.read tokenscope.emit')
-    // emit was stripped → the minted token is read-only, rejected at the emit gate.
     await expect(
       requireOAuthBearer(bearerEv(accessToken) as never, 'tokenscope.emit', t.db as never),
     ).rejects.toMatchObject({ statusCode: 401 })
-    // but still valid for read.
     const tm = await requireOAuthBearer(bearerEv(accessToken) as never, 'tokenscope.read', t.db as never)
     expect(tm.teammateId).toBe(teammateId)
   })
@@ -801,7 +751,6 @@ describe('requireOAuthBearer', () => {
   })
 
   it('rejects when the bound teammate is revoked AFTER issuance (ADR-0005 E2)', async () => {
-    // A dedicated teammate so we don't poison the shared one.
     const [tm2] = await t.db
       .insert(schema.teammate)
       .values({ entraOid: 'oa-oid-e2', email: 'e2-user@example.com', displayName: 'E2', role: 'developer', regionId, orgUnitId: ouId })
@@ -826,11 +775,9 @@ describe('requireOAuthBearer', () => {
       }),
     )
 
-    // Token works before revocation.
     const ok = await requireOAuthBearer(bearerEv(tok.access_token) as never, undefined, t.db as never)
     expect(ok.teammateId).toBe(tm2!.id)
 
-    // Revoke the teammate AFTER the token was issued.
     await t.db.execute(sql`UPDATE teammate SET revoked_at = now() WHERE id = ${tm2!.id}::uuid`)
 
     await expect(
@@ -839,7 +786,6 @@ describe('requireOAuthBearer', () => {
   })
 })
 
-// ── Registration hardening (MEDIUM-1) ─────────────────────────────────────────
 describe('register hardening', () => {
   it('rejects the reserved emit client_name (no client created)', async () => {
     const before = [
@@ -866,9 +812,7 @@ describe('register hardening', () => {
   })
 })
 
-// ── Non-rotating refresh + E2 teammate-revocation cascade (HIGH-1/HIGH-2) ──────
 describe('refresh: teammate revocation (ADR-0005 E2)', () => {
-  // Full flow for a fresh teammate; returns the live access + refresh tokens.
   async function mintPair(): Promise<{
     accessToken: string
     refreshToken: string
@@ -917,7 +861,6 @@ describe('refresh: teammate revocation (ADR-0005 E2)', () => {
 
   it('a revoked teammate can no longer refresh (invalid_grant)', async () => {
     const p = await mintPair()
-    // Revoke the teammate directly (anchor: revoked_at > refresh_issued_at).
     await t.db.execute(sql`UPDATE teammate SET revoked_at = now() WHERE id = ${p.tmId}::uuid`)
 
     const e = ev({
@@ -935,14 +878,12 @@ describe('refresh: teammate revocation (ADR-0005 E2)', () => {
 
   it('the eager oauth_token cascade revokes existing tokens (refresh + bearer both rejected)', async () => {
     const p = await mintPair()
-    // Mirror the admin-handler eager cascade: revoke teammate + cascade oauth_token.
     await t.db.execute(sql`UPDATE teammate SET revoked_at = now() WHERE id = ${p.tmId}::uuid`)
     await t.db.execute(sql`
       UPDATE oauth_token SET revoked_at = now()
       WHERE teammate_id = ${p.tmId}::uuid AND revoked_at IS NULL
     `)
 
-    // Refresh now fails (row revoked_at IS NOT NULL).
     const e = ev({
       body: {
         grant_type: 'refresh_token',
@@ -954,7 +895,6 @@ describe('refresh: teammate revocation (ADR-0005 E2)', () => {
     const res = await call<{ error: string }>(tokenHandler, e)
     expect(res.error).toBe('invalid_grant')
 
-    // The previously-issued access token is rejected by requireOAuthBearer.
     await expect(
       requireOAuthBearer(
         ev({ method: 'GET', headers: { authorization: `Bearer ${p.accessToken}` } }) as never,
@@ -965,12 +905,9 @@ describe('refresh: teammate revocation (ADR-0005 E2)', () => {
   })
 })
 
-// ── S6: consent-page info fetch (server-verified client identity + scopes) ────
-// The GET handler's Accept: application/json branch is what app/pages/oauth/
-// authorize.vue calls to render the consent screen — never route.query.
 describe('authorize GET — consent info fetch (Accept: application/json)', () => {
   it('returns the server-verified client_name — a query-supplied client_name has no effect', async () => {
-    const client = await registerClient() // registers "Test MCP"
+    const client = await registerClient()
     const { challenge } = makePkce()
     const e = ev({
       method: 'GET',
@@ -980,8 +917,6 @@ describe('authorize GET — consent info fetch (Accept: application/json)', () =
         redirect_uri: REDIRECT_URI,
         code_challenge: challenge,
         code_challenge_method: 'S256',
-        // Not a real query field on this endpoint — proves the response can't
-        // be steered by anything the caller puts in the URL.
         client_name: 'Definitely Not Test MCP',
         scope: 'tokenscope.read',
         state: randomBytes(16).toString('hex'),
@@ -1011,7 +946,6 @@ describe('authorize GET — consent info fetch (Accept: application/json)', () =
         code_challenge: challenge,
         code_challenge_method: 'S256',
         state: randomBytes(16).toString('hex'),
-        // scope omitted entirely.
       },
       headers: { accept: 'application/json' },
       session: userSession(),
@@ -1019,8 +953,6 @@ describe('authorize GET — consent info fetch (Accept: application/json)', () =
     const info = await call<{ granted_scopes: string[] }>(authorizeHandler, infoE)
     expect(info.granted_scopes).toEqual(['tokenscope.read'])
 
-    // Drive the SAME no-scope request through the real approve → token
-    // exchange and confirm the ACTUAL grant matches what was rendered.
     const state = randomBytes(16).toString('hex')
     const postE = ev({
       method: 'POST',
@@ -1032,7 +964,6 @@ describe('authorize GET — consent info fetch (Accept: application/json)', () =
         code_challenge_method: 'S256',
         state,
         action: 'approve',
-        // scope omitted — same as the GET above.
       },
       session: userSession(),
     })
@@ -1080,7 +1011,6 @@ describe('authorize GET — consent info fetch (Accept: application/json)', () =
   })
 })
 
-// ── S6: registration bounds (client_name / redirect_uris) ─────────────────────
 describe('registration bounds (S6)', () => {
   it('over-long client_name (129 chars) → 400', async () => {
     const e = ev({ body: { client_name: 'x'.repeat(129), redirect_uris: [REDIRECT_URI] } })
@@ -1126,11 +1056,8 @@ describe('registration bounds (S6)', () => {
   })
 })
 
-// ── S6: registration ceiling — reserved headroom ───────────────────────────────
 describe('registration ceiling — reserved headroom (S6)', () => {
   it('a fresh source still registers once the global ceiling is saturated by one flooding source', async () => {
-    // Saturate the GLOBAL ceiling with synthetic rows — no real registration
-    // flow needed for these; only their existence matters.
     const countRows = [
       ...(await t.db.execute<{ count: string }>(sql`SELECT COUNT(*)::text AS count FROM oauth_client`)),
     ]
@@ -1145,35 +1072,27 @@ describe('registration ceiling — reserved headroom (S6)', () => {
     }
 
     const FLOOD_IP = '203.0.113.9'
-    // Drive the flooding source's OWN recent-registration count up to the
-    // per-source limit. Each of these succeeds — the global ceiling is
-    // already saturated, but THIS source's own recent volume is still
-    // trivial for every one of them.
     for (let i = 0; i < SOURCE_REGISTRATION_LIMIT; i++) {
       const e = ev({
         body: { client_name: `Flood ${i}`, redirect_uris: [REDIRECT_URI] },
-        headers: { 'x-forwarded-for': FLOOD_IP },
+        peer: FLOOD_IP,
       })
       const res = await call<{ client_id?: string; error?: string }>(registerHandler, e)
       expect(statusOf(e)).toBe(201)
       expect(res.client_id).toBeTruthy()
     }
 
-    // The SAME flooding source is now denied — global ceiling hit AND its own
-    // recent volume is non-trivial.
     const deniedE = ev({
       body: { client_name: 'One Too Many', redirect_uris: [REDIRECT_URI] },
-      headers: { 'x-forwarded-for': FLOOD_IP },
+      peer: FLOOD_IP,
     })
     const denied = await call<{ error: string }>(registerHandler, deniedE)
     expect(denied.error).toBe('temporarily_unavailable')
     expect(statusOf(deniedE)).toBe(429)
 
-    // A DIFFERENT, low-volume source still succeeds — the global ceiling can
-    // never fully lock out a fresh registrant (reserved headroom).
     const freshE = ev({
       body: { client_name: 'Fresh Registrant', redirect_uris: [REDIRECT_URI] },
-      headers: { 'x-forwarded-for': '198.51.100.42' },
+      peer: '198.51.100.42',
     })
     const fresh = await call<{ client_id?: string; error?: string }>(registerHandler, freshE)
     expect(statusOf(freshE)).toBe(201)
@@ -1181,7 +1100,6 @@ describe('registration ceiling — reserved headroom (S6)', () => {
   })
 })
 
-// ── S6: tokenscope.read discloses the read→emit provisioning crossing ─────────
 describe('oauth-scopes labels (S6)', () => {
   it('the tokenscope.read label mentions device provisioning (ADR-0005 E1 disclosure)', () => {
     expect(OAUTH_SCOPE_LABELS['tokenscope.read']).toMatch(/provision/i)

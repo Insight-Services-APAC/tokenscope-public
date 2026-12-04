@@ -1,31 +1,4 @@
 <script setup lang="ts">
-/*
- * SessionDetailDrawer — the developer's "how was THIS conversation's spend
- * attributed" drill-down. A right-anchored slide-over, opened from any
- * recent-session row (My usage today; My consumption / project detail next).
- *
- * It is a pure CONSUMER of the already-shipped session contract
- * `GET /api/v1/me/sessions/{sid}` → SessionDetail (breakdowns.ts primitives):
- * the model×token-type matrix, per-lane split, main-vs-aux (harness) overhead,
- * cache economics (hit ratio + $ saved) and the estimated-vs-advisory fidelity
- * split. All of it was computed server-side and, until now, never surfaced.
- *
- * NOT EVERY PROVIDER PRICES PER TOKEN LANE (fix sprint F3 / D16). A credit-
- * priced session's whole cost is conserved on ONE carrier lane by design
- * (server/usage/span-costing.ts), so drawing the other lanes as $0.00 would say
- * "cache reads were free" when the truth is "this provider never quoted a
- * per-lane price". The payload's `priced_per_lane` decides: money per lane when
- * it is true, an explicit "not priced per lane" when it is false — and the lane
- * BARS measure tokens either way, which is what the section header promises and
- * what stays real on every provider.
- *
- * Teammate-scoped by the endpoint (AR-based ownership → 404 for a foreign id);
- * this component trusts that gate and never passes a teammate id.
- *
- * Accessibility: role="dialog" + aria-modal + aria-labelledby via the shared
- * useModalA11y contract (Escape, focus-trap, focus-restore) — the same one
- * TagSessionDialog uses.
- */
 import { ref, computed, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtUsd, fmtTokens, fmtTimeAgo, clientMeta } from '../../composables/useFormat'
@@ -33,12 +6,13 @@ import { modelDisplay } from '../../composables/useModelDisplay'
 import { ADVISORY_INFO } from '#shared/usage/advisory-copy'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { useModalA11y } from '../../composables/useModalA11y'
+import { ECON_MIN_SESSIONS } from '#shared/usage/session-economics'
 import { TOKEN_TYPES, type SessionDetail } from '#shared/schemas/usage'
 import { querySourceLabel } from '#shared/usage/query-source'
 import { deviceLabel } from '#shared/schemas/device-name'
+import CountsTowardsParts from '../usage/CountsTowards.vue'
 
 const props = defineProps<{
-  /** Claude session id (conversation) to load; null = drawer closed. */
   sessionId: string | null
 }>()
 const emit = defineEmits<{ close: [] }>()
@@ -63,11 +37,6 @@ async function load(id: string) {
   }
 }
 
-// The DATA fetch is driven by the id directly (not useModalA11y.onOpen) so it
-// runs under SSR-null guard AND in tests — useModalA11y's body is client-only
-// (`import.meta.client`), which is right for focus/Escape but would strand the
-// fetch. A null id (drawer closed) clears the payload so a reopen never flashes
-// the previous session.
 watch(
   () => props.sessionId,
   (id) => {
@@ -80,20 +49,13 @@ watch(
   { immediate: true },
 )
 
-// useModalA11y handles ONLY the a11y contract (Escape-close, focus-trap,
-// focus-restore) — client-only by design.
 useModalA11y({
   isOpen: () => !!props.sessionId,
   dialogEl,
-  // UiButton is a COMPONENT, so this ref holds its instance; useModalA11y
-  // resolves that to its root element. No cast — the cast was the bug.
   firstField: closeBtn,
   onClose: () => emit('close'),
 })
 
-// ── Derived views over the detail payload ────────────────────────────────
-
-/** Human elapsed span between first and last attributed event. */
 const durationLabel = computed(() => {
   const d = detail.value
   if (!d) return ''
@@ -107,7 +69,6 @@ const durationLabel = computed(() => {
   return m ? `${h}h ${m}m` : `${h}h`
 })
 
-/** Model-mix donut slices, cost-share desc (endpoint already orders by_model). */
 const modelSlices = computed(() =>
   (detail.value?.by_model ?? []).map((m) => ({
     label: modelDisplay(m.model).label,
@@ -126,21 +87,12 @@ function laneLabel(tt: string): string {
   return LANE_LABELS[tt] ?? tt
 }
 
-/**
- * Does this session's provider price per token lane (D14)? Server-derived and
- * shipped on the payload; the client never re-derives it from the tool name.
- * Absent (an older payload) is treated as "priced" — the pre-F3 behaviour.
- */
-const pricedPerLane = computed(() => detail.value?.priced_per_lane !== false)
+// why(provider): lanes carry money when the ledger recorded it or the server repriced them from the rate card.
+const pricedPerLane = computed(() => {
+  const p = detail.value?.lane_pricing
+  return p === 'recorded' || p === 'rate-card'
+})
 
-/**
- * Token-lane rows in canonical order (input → output → cache-read → cache-write).
- *
- * `cost` is `number | null`, and NULL means the provider does not price per
- * lane — NOT $0.00. The section measures TOKENS (D16): that is what the header
- * promises, it is real on every provider, and it is the one lane quantity a
- * credit-priced session still has.
- */
 const laneRows = computed(() => {
   const by = new Map((detail.value?.by_token_type ?? []).map((t) => [t.token_type, t]))
   return TOKEN_TYPES.map((tt) => {
@@ -154,18 +106,8 @@ const laneRows = computed(() => {
     }
   }).filter((r) => r.tokens > 0 || (r.cost ?? 0) > 0)
 })
-/** Bars are sized by TOKENS — see laneRows. */
 const laneMaxTokens = computed(() => Math.max(0, ...laneRows.value.map((r) => r.tokens)))
 
-/**
- * The model × token-type matrix. Rows follow by_model order (cost desc);
- * columns are the four canonical lanes.
- *
- * The CELL MEASURE follows the same rule as the lane bars: money where the
- * provider prices per lane, TOKENS where it does not. The row total stays money
- * either way — a model's total IS priced (each span's whole cost lands on that
- * span's own model), it is only the lane split that the provider never quoted.
- */
 const matrixModels = computed(() => (detail.value?.by_model ?? []).map((m) => m.model))
 const matrixLanes = computed(() =>
   TOKEN_TYPES.filter((tt) => (detail.value?.matrix ?? []).some((c) => c.token_type === tt)),
@@ -190,27 +132,37 @@ function modelRowTotal(model: string): number {
   return Number(detail.value?.by_model.find((m) => m.model === model)?.cost_usd ?? 0)
 }
 
-/** Main-vs-aux (harness overhead) split by cost. NULL query_source = unknown lane. */
 const querySplit = computed(() => {
   const rows = detail.value?.by_query_source ?? []
   const total = rows.reduce((a, r) => a + Number(r.cost_usd), 0)
-  return rows
-    .map((r) => {
-      // The raw wire token, not the word 'main', decides the conversation lane
-      // (shared/usage/query-source.ts) — an equality test here never matched.
-      const label = querySourceLabel(r.query_source)
-      return {
-        label,
-        raw: r.query_source,
-        cost: Number(r.cost_usd),
-        tokens: r.tokens,
-        share: total > 0 ? Number(r.cost_usd) / total : 0,
-      }
-    })
+  const byLabel = new Map<string, { label: string; cost: number; tokens: number }>()
+  for (const r of rows) {
+    const label = querySourceLabel(r.query_source)
+    const row = byLabel.get(label) ?? { label, cost: 0, tokens: 0 }
+    row.cost += Number(r.cost_usd)
+    row.tokens += r.tokens
+    byLabel.set(label, row)
+  }
+  return [...byLabel.values()]
+    .map((r) => ({ ...r, share: total > 0 ? r.cost / total : 0 }))
     .sort((a, b) => b.cost - a.cost)
 })
 
 const advisoryUsd = computed(() => Number(detail.value?.fidelity.tier2_cost_usd ?? 0))
+const POSITION_WORDS = {
+  'above-p90': 'This one is at or above the 90th percentile of your sessions that month.',
+  'above-median': 'This one cost more than most of your sessions that month.',
+  'at-or-below-median': 'This one cost no more than a typical session of yours that month.',
+} as const
+
+// why(invariant): the server says whether the session's first and last UTC days fall in different months; two cost figures differing is not evidence, since a live session grows between reads.
+const spansMonths = computed(() => detail.value?.typical?.spans_months === true)
+
+const typicalMonthLabel = computed(() => {
+  const m = detail.value?.typical?.month
+  return m ? new Date(`${m}-01T00:00:00Z`).toLocaleString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }) : ''
+})
+
 const hitPct = computed(() => {
   const r = detail.value?.cache.hit_ratio
   return r == null ? null : Math.round(r * 100)
@@ -218,9 +170,6 @@ const hitPct = computed(() => {
 </script>
 
 <template>
-  <!-- z-[60] (above the z-50 activity drawer) so the activity→session drill-down
-       always lands the session drawer ON TOP, regardless of DOM sibling order on
-       the hosting page. -->
   <div
     v-if="sessionId"
     class="fixed inset-0 z-[60] flex justify-end bg-carbon/40"
@@ -234,7 +183,6 @@ const hitPct = computed(() => {
       aria-modal="true"
       :aria-labelledby="titleId"
     >
-      <!-- Header -->
       <div class="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-calm-2 px-6 py-4 flex items-start justify-between gap-4">
         <div class="min-w-0">
           <p class="text-xs font-bold uppercase tracking-[1.4px] text-brand-harmony">Session detail</p>
@@ -248,20 +196,16 @@ const hitPct = computed(() => {
         <UiButton ref="closeBtn" kind="ghost" size="sm" data-testid="session-detail-close" @click="emit('close')">Close</UiButton>
       </div>
 
-      <!-- Loading -->
       <div v-if="pending" class="px-6 py-16 text-center text-sm text-carbon-3" data-testid="session-detail-loading">
         Loading session detail…
       </div>
 
-      <!-- Error -->
       <div v-else-if="error" class="px-6 py-16 text-center" data-testid="session-detail-error">
         <p class="text-sm text-rag-red">{{ error }}</p>
         <UiButton v-if="sessionId" kind="ghost" size="sm" class="mt-3" @click="load(sessionId)">Retry</UiButton>
       </div>
 
-      <!-- Content -->
       <div v-else-if="detail" class="px-6 py-5 space-y-6">
-        <!-- Summary tiles -->
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="session-detail-summary">
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Cost</div>
@@ -281,13 +225,38 @@ const hitPct = computed(() => {
           </div>
         </div>
 
-        <!-- Context line: project · activity · when · fidelity -->
+        <section v-if="detail.typical" class="text-xs" data-testid="session-detail-typical">
+          <h3 class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 mb-1">Against your typical session</h3>
+          <p v-if="!detail.typical.enough" class="text-carbon-2 m-0" data-testid="session-detail-typical-empty">
+            Not enough sessions in {{ typicalMonthLabel }} to say what is typical yet. This needs at least {{ ECON_MIN_SESSIONS }}; you have {{ detail.typical.sessions }}.
+          </p>
+          <template v-else>
+            <p class="text-carbon-2 m-0" data-testid="session-detail-typical-line">
+              Your median session in {{ typicalMonthLabel }} cost {{ fmtUsd(detail.typical.median_usd ?? '0') }} and one in ten cost {{ fmtUsd(detail.typical.p90_usd ?? '0') }} or more, across {{ detail.typical.sessions }} sessions.
+              <template v-if="detail.typical.position">{{ POSITION_WORDS[detail.typical.position] }}</template>
+              <span v-if="spansMonths" data-testid="session-detail-typical-month-cost">
+                This session ran into another month, so this compares its {{ fmtUsd(detail.typical.month_cost_usd) }} in {{ typicalMonthLabel }}, not its {{ fmtUsd(detail.cost_usd) }} in all.
+              </span>
+            </p>
+            <p v-if="detail.typical.cache_write_dominates" class="text-carbon-2 mt-1 mb-0" data-testid="session-detail-typical-cache">
+              Most of its cost is cache writes.
+              <NuxtLink to="/usage/playbook#R3" class="underline">See how the cache time limit causes that</NuxtLink>
+            </p>
+          </template>
+        </section>
+
+        <section v-if="detail.counts_towards" class="text-xs" data-testid="session-detail-counts-towards">
+          <h3 class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 mb-1">Counts towards</h3>
+          <CountsTowardsParts :value="detail.counts_towards" />
+        </section>
         <div class="flex flex-wrap items-center gap-2 text-xs">
-          <span
-            v-if="detail.project_code"
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-brand-harmony-sheer text-brand-harmony font-semibold"
-          >{{ detail.project_code }}<span class="text-carbon-3 font-normal">· {{ detail.project_display_name }}</span></span>
-          <span v-else class="px-2 py-0.5 rounded bg-calm/60 text-carbon-3 font-semibold">Unallocated</span>
+          <template v-if="!detail.counts_towards">
+            <span
+              v-if="detail.project_code"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-brand-harmony-sheer text-brand-harmony font-semibold"
+            >{{ detail.project_code }}<span class="text-carbon-3 font-normal">· {{ detail.project_display_name }}</span></span>
+            <span v-else class="px-2 py-0.5 rounded bg-calm/60 text-carbon-3 font-semibold">Unallocated</span>
+          </template>
           <span v-if="detail.activity" class="px-2 py-0.5 rounded bg-brand-zeal-lite/60 text-carbon-2 font-medium">{{ detail.activity }}</span>
           <span
             v-if="detail.instance_id"
@@ -303,7 +272,6 @@ const hitPct = computed(() => {
           >incl. {{ fmtUsd(detail.fidelity.tier2_cost_usd) }} indicative</span>
         </div>
 
-        <!-- Model mix -->
         <section data-testid="session-detail-models">
           <UiEyebrow>Model mix</UiEyebrow>
           <div class="mt-3">
@@ -311,7 +279,6 @@ const hitPct = computed(() => {
           </div>
         </section>
 
-        <!-- Token lanes -->
         <section data-testid="session-detail-lanes">
           <UiEyebrow>Where the tokens went</UiEyebrow>
           <ul class="mt-3 space-y-2">
@@ -328,21 +295,17 @@ const hitPct = computed(() => {
               </div>
             </li>
           </ul>
-          <!-- D16: say what is true instead of printing $0.00 four times. The
-               money is stated once, in the Cost tile above. -->
           <p
-            v-if="laneRows.length && !pricedPerLane"
+            v-if="laneRows.length && detail.lane_pricing_note"
             class="text-[11px] text-carbon-3 mt-2"
-            data-testid="session-detail-lanes-unpriced"
+            :data-pricing="detail.lane_pricing"
+            data-testid="session-detail-lanes-note"
           >
-            Not priced per lane — this provider bills in credits per request, not per token
-            lane, so this session’s cost (stated once, above) cannot be split across these
-            lanes. The token counts are measured.
+            {{ detail.lane_pricing_note }}
           </p>
           <p v-if="!laneRows.length" class="text-xs text-carbon-3 italic mt-2">No token-lane detail for this session.</p>
         </section>
 
-        <!-- Model × lane matrix -->
         <section v-if="matrixModels.length" data-testid="session-detail-matrix">
           <UiEyebrow>{{ pricedPerLane ? 'Cost by model & lane' : 'Tokens by model & lane' }}</UiEyebrow>
           <div class="mt-3 overflow-x-auto">
@@ -369,14 +332,11 @@ const hitPct = computed(() => {
           </div>
         </section>
 
-        <!-- Cache economics + harness overhead -->
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <section class="rounded-lg bg-white border border-calm-2 px-4 py-3" data-testid="session-detail-cache">
             <UiEyebrow>Cache economics</UiEyebrow>
             <p class="text-base font-bold text-carbon mt-1">
               <template v-if="detail.cache.savings_usd != null">Caching saved {{ fmtUsd(detail.cache.savings_usd) }}</template>
-              <!-- Not "saved nothing": with no per-lane price there is no input
-                   rate to reprice the cached tokens against. -->
               <template v-else-if="!pricedPerLane">Cache saving not priceable</template>
               <template v-else>No cache savings measurable</template>
             </p>

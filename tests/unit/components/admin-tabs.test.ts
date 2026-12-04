@@ -1,7 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * AdminTabs — v-model emit + aria-current contract.
- */
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import AdminTabs, { type AdminTab } from '../../../app/components/admin/AdminTabs.vue'

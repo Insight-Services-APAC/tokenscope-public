@@ -1,9 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * #580: Home says whether each enabled tool is sending, silent or not
- * connected, from the server's verdicts; Connect only where it is needed; a
- * failed check never claims "not connected".
- */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
@@ -55,7 +50,6 @@ describe('HomeToolStatusStrip', () => {
     const line = w.find('[data-testid="home-tool-claude-code"]')
     expect(line.attributes('data-state')).toBe('sending')
     expect(line.text()).toContain('Work laptop · last usage 12m ago')
-    // It knows when usage was last recorded, not that the device is sending now.
     expect(line.text()).not.toContain('sending')
     expect(w.find('[data-testid="home-tool-connect-claude-cli"]').exists()).toBe(false)
   })
@@ -72,10 +66,23 @@ describe('HomeToolStatusStrip', () => {
     expect(line.text().match(/Claude Code/g)).toHaveLength(1)
   })
 
+  it('with every tool sending it still offers Connect another device, which opens the connect guides', async () => {
+    const { w } = mountStrip({
+      instances: [
+        { instance_id: '9a1e0000-0000-4000-8000-000000000011', tool: 'claude-code', display_name: 'Work laptop', last_emission: recent, revoked: false, state: 'sending' },
+        { instance_id: '9a1e0000-0000-4000-8000-000000000012', tool: 'copilot-cli', display_name: 'Work laptop', last_emission: recent, revoked: false, state: 'sending' },
+      ],
+    })
+    await flushPromises()
+    expect(w.findAll('[data-testid^="home-tool-connect-"]').map((b) => b.attributes('data-testid'))).toEqual(['home-tool-connect-another'])
+    const link = w.get('[data-testid="home-tool-connect-another"]')
+    expect(link.text()).toContain('Connect another device')
+    expect(link.attributes('href')).toBe('/account#connect-a-tool')
+  })
+
   it('a client with no live device shows "Not connected", and Connect opens the same guide', async () => {
     const { w } = mountStrip({
       instances: [
-        // A revoked device is not a connection.
         { instance_id: '9a1e0000-0000-4000-8000-000000000003', tool: 'copilot-cli', display_name: null, last_emission: recent, revoked: true, state: 'revoked' },
       ],
     })
@@ -83,9 +90,9 @@ describe('HomeToolStatusStrip', () => {
     expect(w.find('[data-testid="home-tool-copilot-cli"]').text()).toContain('Not connected')
     await w.find('[data-testid="home-tool-connect-copilot-cli"]').trigger('click')
     expect(w.emitted('connect')![0]).toEqual(['copilot-cli'])
-    // Claude Code: one line, both installs offered (#454 not landed).
     expect(w.find('[data-testid="home-tool-connect-claude-desktop"]').exists()).toBe(true)
     expect(w.find('[data-testid="home-tool-connect-claude-cli"]').exists()).toBe(true)
+    expect(w.find('[data-testid="home-tool-connect-another"]').exists()).toBe(true)
   })
 
   it('a device the server cannot sign in is amber and links to My account devices', async () => {

@@ -1,80 +1,4 @@
-/*
- * Provider wire shape — the probe engine behind
- * POST /api/v1/admin/diagnostics/provider-wire-shape.
- *
- * THE PROBLEM. We ask both providers to break usage down BY MODEL and then drop
- * the model at ingest, so that spend renders under a label the codebase defines
- * as naming a collection failure. Every claim we had about what the providers
- * send came from our own Zod schemas, which are assumptions. Two of the three
- * schemas are permissive enough to parse identically whether the field arrives,
- * arrives null, or never arrives at all — so they are not evidence of anything.
- * This engine collects the evidence.
- *
- * TWO MODES, ONE SUMMARISER (server/diagnostics/wire-shape.ts):
- *   - LIVE: issue one page of a real provider call and summarise the UNPARSED
- *     body. Answers "what does the provider send today". Costs a provider call.
- *   - STORED: summarise `actual_spend.raw_payload` / `reconciliation_record.raw`.
- *     Answers "what have we been receiving and silently dropping". Costs nothing,
- *     touches no credential, and is safe on any environment. The delta between the
- *     two is itself a signal.
- *
- * WHAT "STORED" IS AND IS NOT. The pollers store the PARSED object, not the wire
- * bytes (analytics-poller.ts:527 stores the Zod output rows). That is faithful
- * where the schema is `.passthrough()` — every Enterprise ROW schema and the
- * Admin `UsageRecord`/`Actor` are, so top-level row fields, `model` among them,
- * genuinely survive and an undeclared one genuinely shows up. It is NOT faithful
- * inside a STRIPPING object: `ModelBreakdown`, its `tokens` and its
- * `estimated_cost` (client.ts:51-67) and the Enterprise `cache_creation`
- * (enterprise-client.ts:51-57) are plain `z.object(...)`, so any unknown field
- * nested in those subtrees is discarded BEFORE storage. The stored scan is
- * structurally blind there, and "no unknown fields under model_breakdown[]" is
- * evidence of the parser, not of the provider. Each surface therefore declares
- * its stripping subtrees (SurfaceMeta.strippingSubtrees) and the stored report
- * carries them as `unobservable` so the gap is stated, not inferred. Only the
- * LIVE mode can see into them. (Making persistence verbatim is separate tracked
- * work; this module states the limit rather than papering over it.)
- *
- * WHICH SURFACES ARE PROBED IS DRIVEN BY CONFIGURATION, never assumed.
- * provider_org.api_kind (mig 0063) selects which Anthropic client a given org
- * reconciles through — 'enterprise-analytics' or 'claude-code-admin' — exactly as
- * server/workers/analytics-poller.ts:710 branches on it. A surface with no
- * matching provider_org is reported 'not-configured', which is a NEUTRAL
- * expected state: an environment wired only to Enterprise Analytics is not
- * unhealthy for having no Admin org, and showing it as an error would be a false
- * alarm about a variant the operator deliberately does not use.
- *
- * GITHUB HAS THE SAME TWO-VARIANT SHAPE, driven by the CREDENTIAL KIND rather
- * than by api_kind. github.ts:305-308 splits the Copilot read surface in two and
- * the adapter branches on `scope.credential.kind === 'github-app'`:
- *   - PAT mode reads per-user ai_credit/usage  -> 'github-ai-credit-usage'
- *   - App mode reads the users-1-day metrics report -> 'github-user-daily-credits'
- * Both are legitimate deployments, so both surfaces exist and the one the
- * enterprise does not use reports 'not-configured' — the SAME neutral state the
- * unused Anthropic variant reports, for the same reason. Neither is an error and
- * neither earns a red badge.
- *
- * THE STORED SCAN DETECTS THE SHAPE, IT DOES NOT INFER IT FROM THE CREDENTIAL.
- * The two modes write different `reconciliation_record.raw` payloads (an
- * `items` array vs a single `record` object), and an estate that migrated
- * PAT -> App has BOTH in its history — a 30-day window can straddle the switch.
- * Each stored reader therefore selects on the PAYLOAD, so today's credential kind
- * cannot hide yesterday's rows.
- *
- * SAFETY:
- *   - Never returns a response body. Only shapes (see wire-shape.ts's privacy
- *     contract), plus a provider's own ERROR text, which is returned raw and
- *     credential-scrubbed because a classified reason hides the cause.
- *   - `download_links` on the GitHub metrics report are SIGNED URLS — holding one
- *     IS access to the per-user data. The client accessor never returns them, and
- *     wire-shape.ts's key denylist (CAPABILITY_KEY_SUBSTRINGS) withholds their
- *     values if they reach the summariser anyway.
- *   - Every surface is isolated: one erroring surface reports itself and the
- *     others still return.
- *   - Read-only throughout. Nothing here writes, backfills or mutates.
- *   - Every live call is bounded and SAYS SO: one page, no cursor following; and
- *     for the two-step GitHub App surface, one report envelope, one of its signed
- *     NDJSON files, and a stated line cap on that file.
- */
+// why(security): returns shapes only, never body values; signed download_links are never reported.
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import { AnthropicEnterpriseClient, oneBucketAfter } from '../anthropic/enterprise-client'
@@ -99,26 +23,9 @@ import anthropicAdminBaseline from './baselines/anthropic-admin-claude-code.json
 import githubAiCreditBaseline from './baselines/github-ai-credit-usage.json'
 import githubUserDailyCreditsBaseline from './baselines/github-user-daily-credits.json'
 
-// The resolvers below use only db.execute(sql`…`), so this works on the
-// RLS-bound request transaction as well as a schema-typed handle.
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
-/*
- * How this engine reaches the database: a RUNNER, never a handle.
- *
- * Every DB read here is short and front-loaded — resolve a credential, resolve a
- * target, read stored payloads — and is then followed by network work that can
- * take up to PROBE_FETCH_OPTS.timeoutMs. Handing the engine one handle wrapped in
- * an RLS transaction would hold that transaction open across as many as four
- * external provider calls: idle-in-transaction, a pooled connection hostage to a
- * slow provider, and pool starvation under two concurrent operators.
- *
- * A runner inverts it. Each leaf read is `await runDb((tx) => …)` — its own SHORT
- * transaction, opened and closed before any fetch starts — so the RLS session
- * GUCs are set for every query AND no transaction is ever open while an HTTP call
- * is in flight. The route passes `(fn) => withRequestRls(event, fn)`; a test
- * passes `(fn) => fn(db)`.
- */
+// why(perf): each DB read is its own short transaction so none is open across a provider fetch.
 export type DbRunner = <T>(fn: (tx: Db) => Promise<T>) => Promise<T>
 
 export type SurfaceId =
@@ -136,29 +43,13 @@ export const SURFACE_ORDER: SurfaceId[] = [
   'github-user-daily-credits',
 ]
 
-/**
- * The probe's OWN key for the lines of the downloaded NDJSON file on the GitHub
- * App surface. They arrive as a SEPARATE HTTP response, so there is no envelope
- * key to reuse; naming it distinctly keeps "GitHub sent this" and "the probe
- * assembled this" apart in the path list. Both the baseline and the surface's own
- * bound note say so.
- */
 const NDJSON_RECORDS_KEY = 'ndjson_records'
 
 interface SurfaceMeta {
   label: string
-  /** The provider path, for display. */
   endpoint: string
-  /** The path one provider row sits at in the summarised value. */
   itemsPath: string
   baseline: WireShapeBaseline
-  /**
-   * Path prefixes whose contents the poller's Zod parse STRIPS before storage —
-   * a plain `z.object(...)` with no `.passthrough()`. The STORED scan cannot see
-   * an unknown field inside these, so an empty `added` list under one of them is
-   * evidence about our parser and about nothing else. Empty means every schema
-   * on this surface's row path is passthrough and the stored scan is faithful.
-   */
   strippingSubtrees: string[]
 }
 
@@ -168,7 +59,6 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     endpoint: '/v1/organizations/analytics/user_usage_report',
     itemsPath: 'data[]',
     baseline: anthropicEnterpriseUsageBaseline as WireShapeBaseline,
-    // UsageRow and Actor are .passthrough(); the nested cache_creation object is not.
     strippingSubtrees: ['data[].cache_creation'],
   },
   'anthropic-enterprise-user-cost': {
@@ -176,7 +66,6 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     endpoint: '/v1/organizations/analytics/user_cost_report',
     itemsPath: 'data[]',
     baseline: anthropicEnterpriseCostBaseline as WireShapeBaseline,
-    // CostRow and Actor are both .passthrough() and neither nests a plain object.
     strippingSubtrees: [],
   },
   'anthropic-admin-claude-code': {
@@ -184,7 +73,6 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     endpoint: '/v1/organizations/usage_report/claude_code',
     itemsPath: 'data[]',
     baseline: anthropicAdminBaseline as WireShapeBaseline,
-    // client.ts:51-67 — the breakdown element and both of its nested objects strip.
     strippingSubtrees: [
       'data[].model_breakdown[]',
       'data[].model_breakdown[].tokens',
@@ -196,7 +84,6 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     endpoint: '/enterprises/{enterprise}/settings/billing/ai_credit/usage',
     itemsPath: 'usageItems[]',
     baseline: githubAiCreditBaseline as WireShapeBaseline,
-    // UsageItemSchema is .passthrough() and its items nest no plain objects.
     strippingSubtrees: [],
   },
   'github-user-daily-credits': {
@@ -204,102 +91,48 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     endpoint: '/enterprises/{enterprise}/copilot/metrics/reports/users-1-day',
     itemsPath: `${NDJSON_RECORDS_KEY}[]`,
     baseline: githubUserDailyCreditsBaseline as WireShapeBaseline,
-    // UserMetricsRecordSchema is .passthrough() and one NDJSON record nests no
-    // plain objects, so the stored `raw.record` is a faithful copy of the line.
     strippingSubtrees: [],
   },
 }
 
-/*
- * Tight budget for the live calls: a probe an operator is watching should fail
- * fast and show the real status. retries:0 in particular means a 429 is surfaced
- * as a 429 instead of being slept through — the operator wants to SEE the rate
- * limit, not wait it out.
- */
 const PROBE_FETCH_OPTS: ResilientFetchOptions = { timeoutMs: 20_000, retries: 0 }
 
-/** Matches the page size the pollers request, so the probe issues production's request. */
 const PROBE_PAGE_LIMIT = 1000
 
-/**
- * How many NDJSON lines the GitHub App surface parses from the ONE signed file it
- * downloads. A few hundred records is a large enough sample to answer "which keys
- * does a per-user record carry", and the cap is REPORTED (FetchBoundInfo) for the
- * same reason the stored scan reports its row cap: a silent cap reads as "we looked
- * at everything".
- */
 export const PROBE_NDJSON_LINE_LIMIT = 300
 
 export interface WireShapeRequestInfo {
   method: 'GET'
   path: string
-  /** Query parameters as sent, with identifying values replaced by a placeholder. */
   params: ParamPairs
   note: string
 }
 
 export interface ProviderErrorInfo {
-  /** HTTP status. 0 means no response was received (DNS / TLS / timeout). */
   status: number
-  /** The provider's own error text, verbatim apart from truncation + credential scrubbing. */
   bodyText: string
   truncated: boolean
 }
 
-/**
- * Paths present in the data and absent from the baseline. Against a
- * schema-derived baseline these are fields we RECEIVE AND NEVER DECLARED — the
- * exact defect class this feature exists to surface — so the meaning is carried
- * explicitly rather than left for a reader to infer from the path list.
- */
 export interface UndeclaredReport {
   kind: 'undeclared-by-schema' | 'new-since-capture' | 'not-determined'
   paths: string[]
   note: string
 }
 
-/**
- * `data_refreshed_at` from the report envelope. We already parse this field on
- * both Enterprise reports and have never read it. Anthropic's published contract
- * states that rows after this timestamp are an INCOMPLETE TAIL and that figures
- * are revised for up to 30 days, so a number read without it may be provisional.
- *
- * THIS IS THE ONE FIELD VALUE THE REPORT RETURNS, and it is deliberate. It is an
- * ORG-LEVEL export watermark: it names no person, carries no figure, and is the
- * only honest answer to "is this number settled or still moving". Because it is
- * surfaced by DECISION here, the generic summariser must not also emit it as a
- * distinct value — wire-shape.ts's DELIBERATELY_SURFACED_KEYS stops it, so the
- * exception stays one considered exception instead of becoming a general rule.
- */
 export interface FreshnessInfo {
   dataRefreshedAt: string | null
-  /** The end of the window this probe asked for. */
   windowEndingAt: string
-  /** dataRefreshedAt >= windowEndingAt. null when the field was absent or unparseable. */
   coversWindow: boolean | null
   note: string
 }
 
-/**
- * What a TWO-STEP live read actually fetched. Only the GitHub App surface has one:
- * a report envelope, then ONE of the signed NDJSON files it links to.
- *
- * Every field is a bound the probe APPLIED, reported rather than left implicit —
- * `itemCount` alone would read as a census of the enterprise-day when it is a
- * sample of one file's first `lineLimit` lines.
- */
 export interface FetchBoundInfo {
-  /** Entries `download_links` carried. Their VALUES are never reported — see `note`. */
   linksAvailable: number
-  /** How many were downloaded. The probe follows the first link only. */
   linksRead: number
-  /** The line cap applied to that file. */
   lineLimit: number
-  /** Non-blank lines consumed from it, unparseable ones included. */
   linesRead: number
-  /** True when the file held more non-blank lines than the cap — a PREFIX, not the file. */
   linesCapped: boolean
-  /** Lines that were not JSON and were skipped. */
   linesUnparseable: number
   note: string
 }
@@ -330,60 +163,27 @@ export type LiveSurfaceReport = SurfaceBase &
         drift: DriftReport
         undeclared: UndeclaredReport
         freshness: FreshnessInfo | null
-        /** Set only for a surface whose live read is bounded beyond "one page". */
         fetchBound: FetchBoundInfo | null
         durationMs: number
       }
   )
 
 export interface StoredScanInfo {
-  /** How far back the scan looked. */
   windowDays: number
-  /** The row cap applied. */
   rowLimit: number
-  /** Database rows read (each row's payload holds many provider rows). */
   rowsScanned: number
-  /**
-   * True only when a row BEYOND the cap exists — the scan is a PREFIX, not the
-   * whole window. Determined by asking the database for rowLimit + 1 and
-   * discarding the extra, so a window holding exactly rowLimit rows is reported
-   * as what it is: exhaustive.
-   */
   capped: boolean
-  /** The table/column the rows came from. */
   source: string
-  /**
-   * How the rows were narrowed to THIS surface. Reported because a scan that
-   * silently mixes lanes or tenants produces a shape report attributed to the
-   * wrong one, and the operator has no other way to see which rows were read.
-   */
   filter: string
-  /**
-   * The same window WITHOUT this surface's filters. Absent on surfaces that do
-   * not compute one. See UnfilteredCounts for why it exists.
-   */
   unfiltered?: UnfilteredCounts
 }
 
-/**
- * Row counts for the scan's window before its filters, so `rowsScanned: 0` can be
- * READ instead of guessed at.
- *
- * A live run reported zero rows for the GitHub stored scan, and zero is at least
- * three different facts: the window holds no Copilot data at all; it holds data
- * under a different enterprise_ref than the one probed; or it holds data for this
- * enterprise in the OTHER credential mode's payload shape. Those demand different
- * actions and looked identical to the operator, which is the defect this closes.
- */
 export interface UnfilteredCounts {
-  /** Rows the window holds for this provider, before enterprise, lane and shape filtering. */
   rowsForProvider: number
-  /** Of those, how many carry the exact enterprise_ref this scan probed. */
   rowsForEnterprise: number
   note: string
 }
 
-/** How to read UnfilteredCounts against rowsScanned. */
 const UNFILTERED_NOTE =
   'Read these against "rows scanned". All three zero: the window genuinely holds no rows for this ' +
   'provider. Provider rows above zero and enterprise rows zero: rows exist, but under a different ' +
@@ -393,12 +193,6 @@ const UNFILTERED_NOTE =
   'through the other credential mode. The enterprise comparison uses the same exact-match ' +
   'predicate the scan does, so a casing difference shows up here as a mismatch rather than hiding.'
 
-/**
- * Subtrees the STORED scan is structurally unable to describe, because the
- * poller's Zod parse strips unknown fields inside them before the payload is
- * written. Carried on the report so "nothing undeclared here" is never read as
- * evidence of absence. See this module's header.
- */
 export interface UnobservableReport {
   paths: string[]
   note: string
@@ -415,14 +209,7 @@ export type StoredSurfaceReport = SurfaceBase &
         summary: ShapeSummary
         drift: DriftReport
         undeclared: UndeclaredReport
-        /**
-         * Observed paths our Zod schema supplies a `.default(...)` for. Their
-         * presence here is 100% by construction and is NOT evidence the provider
-         * sent them — the poller stored a PARSED row, so a default is
-         * indistinguishable from a real value at this layer.
-         */
         defaultedPaths: string[]
-        /** Subtrees this mode cannot see into. Empty means the stored rows are faithful. */
         unobservable: UnobservableReport
         durationMs: number
       }
@@ -430,7 +217,6 @@ export type StoredSurfaceReport = SurfaceBase &
 
 export interface WireShapeReport {
   generatedAt: string
-  /** The UTC day the live probe asked for. */
   day: string
   mode: 'live' | 'stored' | 'both'
   note: string
@@ -438,18 +224,12 @@ export interface WireShapeReport {
   stored: StoredSurfaceReport[]
 }
 
-/** Yesterday (UTC) — a day the providers have had time to populate. */
 export function defaultProbeDay(now: Date = new Date()): string {
   const d = new Date(now.getTime())
   d.setUTCDate(d.getUTCDate() - 1)
   return d.toISOString().slice(0, 10)
 }
 
-/*
- * The operator-facing summary of what this report does and does not contain. It
- * states the ONE deliberate exception to "no body value is returned" rather than
- * claiming a blanket that the code does not deliver.
- */
 const REPORT_NOTE =
   'Shape only. No successful response body is returned, stored or logged — only its key paths, ' +
   'types and counts, plus the values described next. Values are listed for low-cardinality string ' +
@@ -465,7 +245,6 @@ const REPORT_NOTE =
   'classified reason hides the cause. The stored scan reads PARSED payloads, so it cannot see ' +
   'inside the subtrees each surface lists as unobservable.'
 
-/** Turn a provider error / thrown transport failure into the report's error shape. */
 function errorInfo(page: Extract<RawPage, { ok: false }>): ProviderErrorInfo {
   return { status: page.status, bodyText: page.bodyText, truncated: page.truncated }
 }
@@ -478,7 +257,6 @@ function thrownInfo(err: unknown): ProviderErrorInfo {
   }
 }
 
-/** Derive the undeclared-paths section from a drift report + the baseline's provenance. */
 function undeclaredFrom(drift: DriftReport, baseline: WireShapeBaseline): UndeclaredReport {
   if (drift.status === 'no-baseline' || drift.status === 'no-data') {
     return {
@@ -506,13 +284,11 @@ function undeclaredFrom(drift: DriftReport, baseline: WireShapeBaseline): Undecl
   }
 }
 
-/** The paths in this summary that the baseline marks as schema-defaulted. */
 function defaultedPathsIn(summary: ShapeSummary, baseline: WireShapeBaseline): string[] {
   const defaulted = new Set(baseline.paths.filter((p) => p.defaulted).map((p) => p.path))
   return summary.paths.map((p) => p.path).filter((p) => defaulted.has(p)).sort()
 }
 
-/** The stored mode's blind spots for one surface, stated rather than left to be inferred. */
 function unobservableIn(meta: SurfaceMeta): UnobservableReport {
   if (meta.strippingSubtrees.length === 0) {
     return {
@@ -533,7 +309,6 @@ function unobservableIn(meta: SurfaceMeta): UnobservableReport {
   }
 }
 
-/** Read `data_refreshed_at` off an Enterprise report envelope. */
 function freshnessFrom(body: unknown, windowEndingAt: string): FreshnessInfo {
   const raw = (body as { data_refreshed_at?: unknown })?.data_refreshed_at
   const dataRefreshedAt = typeof raw === 'string' ? raw : null
@@ -554,18 +329,11 @@ function freshnessFrom(body: unknown, windowEndingAt: string): FreshnessInfo {
   }
 }
 
-// ── Configuration discovery ─────────────────────────────────────────────────
-
 export interface AnthropicOrgTarget {
   externalOrgId: string
   apiKind: 'enterprise-analytics' | 'claude-code-admin'
 }
 
-/**
- * The Anthropic orgs to probe, one per api_kind (deterministically the
- * lowest external_org_id), because api_kind is what selects the client —
- * analytics-poller.ts:710 branches on exactly this column.
- */
 export async function findAnthropicTargets(db: Db): Promise<AnthropicOrgTarget[]> {
   const rows = await db.execute<{ external_org_id: string; api_kind: string }>(sql`
     SELECT DISTINCT ON (api_kind) external_org_id, api_kind
@@ -583,7 +351,6 @@ export async function findAnthropicTargets(db: Db): Promise<AnthropicOrgTarget[]
   return out
 }
 
-/** The GitHub enterprise to probe (deterministically the lowest external_id). */
 export async function findGithubEnterprise(db: Db): Promise<string | null> {
   const rows = await db.execute<{ external_id: string }>(sql`
     SELECT external_id
@@ -595,11 +362,6 @@ export async function findGithubEnterprise(db: Db): Promise<string | null> {
   return rows[0]?.external_id ?? null
 }
 
-/**
- * A Copilot login to ask ai_credit/usage about. The endpoint is per-user and
- * rejects org+user together, so a login is mandatory. Its value never reaches the
- * report — redactRequestParams replaces it.
- */
 export async function findGithubProbeLogin(db: Db, enterpriseSlug: string): Promise<string | null> {
   const rows = await db.execute<{ github_login: string }>(sql`
     SELECT github_login
@@ -611,8 +373,6 @@ export async function findGithubProbeLogin(db: Db, enterpriseSlug: string): Prom
   `)
   return rows[0]?.github_login ?? null
 }
-
-// ── Live probes ─────────────────────────────────────────────────────────────
 
 function notConfigured(id: SurfaceId, reason: string, mode: 'live'): LiveSurfaceReport
 function notConfigured(id: SurfaceId, reason: string, mode: 'stored'): StoredSurfaceReport
@@ -632,7 +392,6 @@ function notConfigured(
   } as LiveSurfaceReport | StoredSurfaceReport
 }
 
-/** Build the OK/errored live report from a raw page. */
 function liveFromPage(
   id: SurfaceId,
   target: string | null,
@@ -703,7 +462,6 @@ async function probeAnthropicEnterprise(
   endpointBase: string,
 ): Promise<LiveSurfaceReport[]> {
   const ids: SurfaceId[] = ['anthropic-enterprise-user-usage', 'anthropic-enterprise-user-cost']
-  // Its own short transaction, closed before the first fetch below.
   const credential = await runDb((tx) =>
     resolveOrgCredential(tx, { provider: 'anthropic', externalOrgId: target.externalOrgId }),
   )
@@ -711,19 +469,9 @@ async function probeAnthropicEnterprise(
     const reason = `Anthropic org ${target.externalOrgId} is registered as enterprise-analytics but no API key resolves for its credential_secret_name.`
     return ids.map((id) => notConfigured(id, reason, 'live'))
   }
-  // The exact window the poller uses for this report (analytics-poller.ts:437-440).
   const startingAt = `${day}T00:00:00Z`
   const endingAt = oneBucketAfter(startingAt)
-  /*
-   * MIRRORS THE PRODUCTION CALLERS, which send different arrays per report
-   * (analytics-poller.ts, reconciliation/adapters/anthropic.ts): cost_type goes
-   * to the cost report only, because UsageRow has no such field.
-   *
-   * The probe exists to observe what production receives. Asking a different
-   * question makes it blind to production's actual shape -- in particular
-   * `requests: null`, which the provider returns only when cost_type is
-   * grouped, and which is exactly the value that broke the parse.
-   */
+  // why(provider): mirror production's per-report request arrays; cost_type goes to the cost report only.
   const usageGroupBy = ['product', 'model']
   const costGroupBy = ['product', 'model', 'cost_type']
   const client = new AnthropicEnterpriseClient(endpointBase, credential.value)
@@ -786,16 +534,6 @@ async function probeAnthropicAdmin(
 const GITHUB_PAT_SURFACE: SurfaceId = 'github-ai-credit-usage'
 const GITHUB_APP_SURFACE: SurfaceId = 'github-user-daily-credits'
 
-/*
- * The two GitHub Copilot read surfaces, from ONE credential resolution.
- *
- * The credential kind decides which of them reconciliation actually calls
- * (github.ts's `scope.credential.kind === 'github-app'` branch), so the probe
- * calls that one and reports the other as 'not-configured'. That is the same
- * neutral state the unused Anthropic api_kind variant reports: a deployment that
- * deliberately runs one mode has not failed at the other, and neither reason
- * below describes a call that was made.
- */
 async function probeGithub(runDb: DbRunner, day: string): Promise<LiveSurfaceReport[]> {
   const both = (reason: string): LiveSurfaceReport[] => [
     notConfigured(GITHUB_PAT_SURFACE, reason, 'live'),
@@ -808,8 +546,6 @@ async function probeGithub(runDb: DbRunner, day: string): Promise<LiveSurfaceRep
   try {
     credential = await runDb((tx) => resolveEnterpriseCredential(tx, { provider: 'github', externalId: slug }))
   } catch (err) {
-    // MissingGithubAppKeyError and friends are CONFIG gaps, not provider errors.
-    // Its message names only the secret NAME, never a value.
     return both(err instanceof Error ? err.message : String(err))
   }
   if (!credential) {
@@ -836,7 +572,6 @@ async function probeGithub(runDb: DbRunner, day: string): Promise<LiveSurfaceRep
   ]
 }
 
-/** PAT mode: one page of per-user ai_credit/usage for one login and one day. */
 async function probeGithubAiCredit(
   runDb: DbRunner,
   slug: string,
@@ -855,9 +590,6 @@ async function probeGithubAiCredit(
   const [year, month, dayOfMonth] = day.split('-').map(Number) as [number, number, number]
   const started = Date.now()
   try {
-    // Inside the try for the same reason as its App-mode sibling below: withPat
-    // REFUSES a value that parses as a PEM (the hardened seam against a key being
-    // sent as a bearer), and an escaping throw would take every other surface down.
     const client = GithubCopilotClient.withPat(slug, pat, PROBE_FETCH_OPTS)
     const raw = await client.rawAiCreditUsagePage(login, { year, month, day: dayOfMonth })
     return liveFromPage(id, slug, raw, Date.now() - started, { withFreshness: false, windowEndingAt: day })
@@ -866,7 +598,6 @@ async function probeGithubAiCredit(
   }
 }
 
-/** App mode: the users-1-day report envelope plus ONE of its signed NDJSON files. */
 async function probeGithubUserDailyCredits(
   slug: string,
   credential: { value: string; appId?: string },
@@ -882,13 +613,6 @@ async function probeGithubUserDailyCredits(
   }
   const started = Date.now()
   try {
-    /*
-     * Constructed INSIDE the try. GithubAppAuth asserts the App id and decodes the
-     * PEM at construction (fail-loud, by design), so a misconfigured key throws
-     * here — and outside the try that throw escapes runLiveProbes and takes every
-     * other surface's report down with it. Surface isolation is a promise this
-     * module makes in its header; a config error is exactly the case that tests it.
-     */
     const client = GithubCopilotClient.withApp(
       slug,
       new GithubAppAuth(credential.appId, credential.value),
@@ -901,7 +625,6 @@ async function probeGithubUserDailyCredits(
   }
 }
 
-/** The bound the App surface applied, as the report states it. */
 function fetchBoundFrom(nd: RawUserDailyCreditsPage['ndjson']): FetchBoundInfo {
   return {
     linksAvailable: nd?.linksAvailable ?? 0,
@@ -920,20 +643,6 @@ function fetchBoundFrom(nd: RawUserDailyCreditsPage['ndjson']): FetchBoundInfo {
   }
 }
 
-/**
- * Assemble the App surface's report from the two-step read.
- *
- * Both stages are reported on ONE surface, so the envelope's own keys and the
- * per-user record's keys are read together — which is what the question "does a
- * Copilot per-user record carry a model dimension" needs. A step-2 failure is an
- * ERROR for the whole surface rather than an `ok` with zero records: zero records
- * with no error would read as "GitHub sent nothing".
- *
- * Exported for unit testing: this is the ONLY place a live `download_links` value
- * can reach a report, so the test that it does not has to drive this function
- * rather than a layer above it (the App path needs a real installation token, so
- * no stub can reach it end to end).
- */
 export function liveFromTwoStep(
   id: SurfaceId,
   target: string,
@@ -948,9 +657,6 @@ export function liveFromTwoStep(
   }
   const nd = raw.ndjson
   if (nd?.error) {
-    // The step is named because the two calls fail for entirely different reasons
-    // — a permission gap on the report, a signature/expiry problem on the file.
-    // The provider's own text follows verbatim (credential- and link-scrubbed).
     return liveFromPage(
       id,
       target,
@@ -1034,15 +740,10 @@ export async function runLiveProbes(runDb: DbRunner, opts: { day: string }): Pro
   return SURFACE_ORDER.map((id) => reports.get(id)!).filter(Boolean)
 }
 
-// ── Stored-payload scan ─────────────────────────────────────────────────────
-
-/** Default window for the stored scan. Wide enough to span a poll cadence, bounded. */
 export const STORED_DEFAULT_WINDOW_DAYS = 30
-/** Default row cap. Each row's payload holds many provider rows, so this is a large sample. */
 export const STORED_DEFAULT_ROW_LIMIT = 200
 export const STORED_MAX_ROW_LIMIT = 2000
 
-/** Everything that is an array becomes elements; anything else becomes one element. */
 function asRows(value: unknown): unknown[] {
   if (value === null || value === undefined) return []
   return Array.isArray(value) ? value : [value]
@@ -1055,13 +756,8 @@ function storedOk(
   durationMs: number,
 ): StoredSurfaceReport {
   const meta = SURFACES[id]
-  // Wrapped under the surface's OWN item key so paths line up with the LIVE
-  // baselines (data[]… / usageItems[]… / ndjson_records[]…) — one baseline serves
-  // both modes, which is what makes the two comparable.
   const root = { [meta.itemsPath.replace(/\[\]$/, '')]: rows }
   const summary = summariseShape(root, { itemsPath: meta.itemsPath })
-  // A stored payload has no HTTP envelope, so the comparison is scoped to the row
-  // subtree; without this every envelope key would read as removed.
   const drift = compareToBaseline(meta.baseline, summary, { scopePrefix: meta.itemsPath })
   return {
     id,
@@ -1096,13 +792,6 @@ export interface StoredScanOptions {
   rowLimit: number
 }
 
-/**
- * Scan stored provider payloads. Read-only, credential-free, no provider call.
- *
- * The two Anthropic Enterprise surfaces are derived from the SAME row sample
- * (one payload carries both `usage` and `cost`), so "usage has model, cost does
- * not" cannot be a sampling artefact of two different scans.
- */
 export async function runStoredScans(runDb: DbRunner, opts: StoredScanOptions): Promise<StoredSurfaceReport[]> {
   const targets = await runDb((tx) => findAnthropicTargets(tx))
   const byKind = new Map(targets.map((t) => [t.apiKind, t]))
@@ -1155,19 +844,12 @@ export async function runStoredScans(runDb: DbRunner, opts: StoredScanOptions): 
         source: 'actual_spend.raw_payload',
         filter: 'source = anthropic-analytics-api:<the org whose api_kind is claude-code-admin>',
       }
-      // The Admin poller stores either one record or an array of them.
       reports.set('anthropic-admin-claude-code', storedOk('anthropic-admin-claude-code', read.rows.flatMap(asRows), scan, Date.now() - started))
     } catch (err) {
       reports.set('anthropic-admin-claude-code', storedErrored('anthropic-admin-claude-code', err))
     }
   }
 
-  /*
-   * BOTH Copilot shapes are scanned, whatever credential the enterprise holds
-   * today. Each reader selects on the PAYLOAD, so an estate that migrated
-   * PAT -> App mid-window reports real rows on both surfaces instead of one empty
-   * one, and the mode in force today cannot hide the history of the other.
-   */
   const slug = await runDb((tx) => findGithubEnterprise(tx))
   if (!slug) {
     const reason = 'No GitHub enterprise is registered in provider_enterprise.'
@@ -1211,15 +893,6 @@ export async function runStoredScans(runDb: DbRunner, opts: StoredScanOptions): 
   return SURFACE_ORDER.map((id) => reports.get(id)!).filter(Boolean)
 }
 
-/**
- * A bounded read: at most `rowLimit` rows, plus whether MORE existed beyond them.
- *
- * `capped` cannot be derived from `rows.length === rowLimit` — a window holding
- * exactly rowLimit rows is exhaustive, and reporting it as truncated sends the
- * operator looking for data that is already all there. Every reader below asks
- * the database for rowLimit + 1, keeps rowLimit, and lets the existence of the
- * discarded row be the answer.
- */
 interface BoundedRead {
   rows: unknown[]
   capped: boolean
@@ -1229,11 +902,6 @@ function bounded(all: unknown[], rowLimit: number): BoundedRead {
   return { rows: all.slice(0, rowLimit), capped: all.length > rowLimit }
 }
 
-/**
- * The most recent stored Anthropic payloads for one api_kind. Bounded by BOTH a
- * date window and a row cap; the caller reports whether the cap was hit, because
- * a silently truncated scan reads as "we looked at everything".
- */
 async function readAnthropicPayloads(
   db: Db,
   apiKind: 'enterprise-analytics' | 'claude-code-admin',
@@ -1255,36 +923,11 @@ async function readAnthropicPayloads(
   return bounded(rows.map((r) => r.payload), rowLimit)
 }
 
-/*
- * The reconciliation categories carrying per-user Copilot CONSUMPTION, in either
- * credential mode. normaliseSeatDay (github.ts:157) emits one line per category
- * from categoriseSku, which returns only these two; normaliseMetricsCreditLine
- * (github.ts:204) writes copilot_interactive unconditionally. So this list is the
- * lane for both shapes — exactly and only. Naming it keeps a future category that
- * happens to carry an `items` array or a `record` object (a different endpoint, a
- * different shape) out of these surfaces' reports.
- */
 const GITHUB_COPILOT_CATEGORIES = ['copilot_interactive', 'copilot_coding_agent'] as const
 
-/** Every category predicate below, as one reusable fragment. */
 const githubLaneFilter = sql`r.category IN (${sql.join(GITHUB_COPILOT_CATEGORIES.map((c) => sql`${c}`), sql`, `)})`
 
-/**
- * The most recent stored Copilot ai_credit usageItems arrays FOR ONE ENTERPRISE —
- * the PAT-mode payload, written by normaliseSeatDay as
- * `raw = { login, licenseOrg, periodDate, category, items }`. Same bounding contract.
- *
- * Every filter is load-bearing, not defensive garnish. Without `enterprise_ref`
- * a second registered enterprise's payloads are summarised and attributed to the
- * one named in the report — the probe would be describing a tenant it did not
- * probe. Without `category` any other GitHub lane that stores an `items` array
- * joins the same summary, and a shape report that silently unions two endpoints
- * is worse than no report: every path in it is true of *something*. And the
- * `jsonb_typeof(raw->'items')` test is what makes this the PAT-SHAPE reader
- * rather than a PAT-MODE one: the App-mode rows sitting beside these in a
- * migrated estate carry no `items` and are excluded by their payload, not by an
- * assumption about which credential is configured today.
- */
+// why(security): the enterprise_ref filter keeps another enterprise's payloads out of this report.
 async function readGithubUsageItems(
   db: Db,
   enterpriseSlug: string,
@@ -1305,17 +948,6 @@ async function readGithubUsageItems(
   return bounded(rows.map((r) => r.items), rowLimit)
 }
 
-/**
- * The most recent stored Copilot users-1-day NDJSON records FOR ONE ENTERPRISE —
- * the App-mode payload, written by normaliseMetricsCreditLine (github.ts:213) as
- * `raw = { login, periodDate, credits, record }` where `record` is the SINGLE
- * per-user NDJSON line. One row is one record, so the reader selects the object
- * and asRows wraps it; there is no array to flatten as there is on the PAT shape.
- *
- * Selected by PAYLOAD, exactly like its sibling above and for the same reason: a
- * `jsonb_typeof(raw->'record') = 'object'` test finds these rows in an estate
- * that has since switched back to a PAT, where a credential-kind test would not.
- */
 async function readGithubMetricsRecords(
   db: Db,
   enterpriseSlug: string,
@@ -1336,16 +968,6 @@ async function readGithubMetricsRecords(
   return bounded(rows.map((r) => r.record), rowLimit)
 }
 
-/**
- * The same window with NONE of a surface's filters, so `rowsScanned: 0` can be
- * diagnosed instead of guessed at. See UnfilteredCounts.
- *
- * The enterprise comparison deliberately repeats the scans' EXACT-match predicate
- * rather than a case-insensitive one: these two numbers only mean anything if
- * they are counted the same way the scan counts, and a lower()-matched total
- * beside an exact-matched scan would hide precisely the casing mismatch an
- * operator is here to find.
- */
 async function readGithubRowCounts(
   db: Db,
   enterpriseSlug: string,
@@ -1363,8 +985,6 @@ async function readGithubRowCounts(
     rowsForEnterprise: Number(rows[0]?.enterprise_rows ?? 0),
   }
 }
-
-// ── Entry point ─────────────────────────────────────────────────────────────
 
 export interface RunWireShapeOptions {
   mode: 'live' | 'stored' | 'both'

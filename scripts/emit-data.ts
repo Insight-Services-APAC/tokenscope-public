@@ -1,25 +1,3 @@
-/*
- * Synthetic-data emitter — one-shot bulk.
- *
- * Usage:
- *   (npm run reads .env; or set DATABASE_URL and NUXT_AZURE_MONITOR_ENDPOINT, e.g.
- *   NUXT_AZURE_MONITOR_ENDPOINT=http://127.0.0.1:4318)
- *   npm run emit:data
- *
- * What it does:
- *   1. Reads existing teammates + project_assignment rows (seed must have run).
- *   2. For each (teammate, project) pair, creates one instance_attestation row.
- *   3. POSTs a small batch of spans (input/output/cache_read/cache_write)
- *      per session to the fake-azure-monitor /admin/ingest endpoint.
- *   4. Runs runReadJoiner once, which joins the spans against
- *      instance_attestation, looks up the seeded Anthropic rate_card, and
- *      writes attribution_record rows.
- *   5. Prints a summary so the developer can confirm rows landed before
- *      reloading the UI.
- *
- * Companion: scripts/emit-stream.ts — same shape but keeps emitting on
- * an interval to verify the at-speed read path.
- */
 import { createHash, randomUUID } from 'node:crypto'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
@@ -39,20 +17,12 @@ interface Assignment {
   cost_owning_unit_id: string
 }
 
-// Unit names match drizzle/migrations/0004_default_rate_card.sql
-// verbatim — the joiner does an exact string match, so 'cache-read'
-// here vs 'cache_read' there silently routes spans to the skip pile.
 const TOKEN_TYPES: Array<{ unit: string; min: number; max: number }> = [
   { unit: 'input', min: 800, max: 6000 },
   { unit: 'output', min: 200, max: 1500 },
   { unit: 'cache-read', min: 400, max: 3000 },
   { unit: 'cache-write', min: 100, max: 800 },
 ]
-// MODEL must match a rate_line.model in the resolved rate_card OR fall
-// back to the model:NULL wildcard line — see
-// drizzle/migrations/0004_default_rate_card.sql for the seeded set. The
-// migration seeds wildcard lines only, so any model string works today;
-// if a model-specific line is added later, update this constant.
 const MODEL = 'claude-sonnet-4-6'
 const SPANS_PER_SESSION = 12
 
@@ -130,9 +100,6 @@ export async function emitTick(
       sessionId = randomUUID()
     }
 
-    // One Claude conversation per synthetic instance/session (real instances
-    // carry several; this exercises the claude_session_id column + per-conversation
-    // grouping in the views without needing live Claude data).
     const claudeSessionId = randomUUID()
     const spans = Array.from({ length: SPANS_PER_SESSION }, () => {
       const slot = TOKEN_TYPES[randInt(0, TOKEN_TYPES.length - 1)]!
@@ -140,24 +107,15 @@ export async function emitTick(
         tokens: randInt(slot.min, slot.max),
         tokenType: slot.unit,
         model: MODEL,
-        // Spread events across the last 24 hours so the joiner's default
-        // window picks them up; randomise so consecutive ticks don't all
-        // share one timestamp (which would dedupe on the idempotency key).
         tsEvent: new Date(
           Date.now() - randInt(0, 23 * 60 * 60 * 1000),
         ).toISOString(),
         sourceRunId: `emit-${randomUUID().slice(0, 8)}`,
-        // B′ (ADR-0004): the joiner attributes by the EMITTED project hash, so the
-        // synthetic emitter stamps each span with its (teammate, project) hash —
-        // mirroring what the plugin injects from a repo's .tokenscope.
         projectCodeHash: a.project_code_hash,
         claudeSessionId,
       }
     })
 
-    // POST first, INSERT second. If the stub is unreachable the session
-    // row never gets created, so failed ticks don't leave orphan
-    // instance_attestation rows that the joiner later scans over.
     await postSpans(endpoint, sessionId, spans)
     spansEmitted += spans.length
 
@@ -183,9 +141,6 @@ export async function emitTick(
     sessionIds.push(sessionId)
   }
 
-  // Scope the joiner to the sessions we just touched — bypasses any
-  // pre-existing rows that the default 24-hour window would otherwise
-  // sweep over.
   const joinerResult = await runReadJoiner(db, reader, { sessionIds })
 
   return {
@@ -207,9 +162,6 @@ async function main() {
     process.exit(1)
   }
 
-  // Worker lane: emitTick runs the REAL read joiner (runReadJoiner), so this
-  // handle mints worker writes and must carry the lane's estate-wide RLS
-  // identity + UTC pin (server/db/worker-db.ts).
   const { client, db } = await createWorkerDb(dbUrl, { max: 1, idle_timeout: 5 })
   const reader = new LocalCollectorReader(endpoint)
 
@@ -225,8 +177,6 @@ async function main() {
   }
 }
 
-// Run main() only when this file is the tsx entrypoint — emit-stream.ts
-// imports `emitTick` and must not trigger this main().
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err) => {
     console.error(err)

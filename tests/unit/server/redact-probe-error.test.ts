@@ -1,12 +1,4 @@
 // @vitest-environment node
-/*
- * classifyProbeError — the redaction contract every admin probe handler
- * shares (modelled on api/health.get.ts's "log raw, return static" pattern).
- * Pins the property that actually matters: NO substring of the raw error —
- * host, database, user, port, connection string — ever reaches the returned
- * value, while the raw error still reaches the server log at full fidelity
- * under a correlation id the caller also gets back.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { consola } from 'consola'
 import { classifyProbeError, describeError } from '../../../server/utils/redact-probe-error'
@@ -15,12 +7,10 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-/** Shapes postgres-js's `Errors.connection()` factory (src/errors.js). */
 function syntheticConnectionError(code: string, host: string, port: number): Error {
   return Object.assign(new Error(`write ${code} ${host}:${port}`), { code, errno: code, address: host, port })
 }
 
-/** Shapes postgres-js's PostgresError (src/errors.js `Object.assign(this, x)`). */
 function syntheticPostgresError(code: string, message: string, extra: Record<string, unknown> = {}): Error {
   return Object.assign(new Error(message), { name: 'PostgresError', code, ...extra })
 }
@@ -64,14 +54,6 @@ describe('classifyProbeError — redaction', () => {
     expect(classifyProbeError(syntheticPostgresError('42P01', 'relation "foo" does not exist'), 'x').reason).toBe('relation-missing')
   })
 
-  /*
-   * A bounded probe must be able to name its OWN bound. Before 57014 was
-   * classified, a `statement_timeout` a probe set on its own transaction came
-   * back as 'unknown' — the uninformative-by-construction shape this module
-   * exists to avoid — and it must not read as 'driver-unreachable' either: the
-   * connection was fine and the server answered; the WORK was too slow, which
-   * is a different fix.
-   */
   it("maps a cancelled statement (57014) to statement-timeout, not 'unknown' and not 'driver-unreachable'", () => {
     vi.spyOn(consola, 'error').mockImplementation(() => {})
     const reason = classifyProbeError(
@@ -85,16 +67,11 @@ describe('classifyProbeError — redaction', () => {
 
   it('finds the code UNDER a wrapper — drizzle rethrows every driver error as DrizzleQueryError with the real one on .cause', () => {
     vi.spyOn(consola, 'error').mockImplementation(() => {})
-    // drizzle-orm/pg-core/session.js: `throw new DrizzleQueryError(query, params, e)`.
-    // The wrapper has no `code` of its own, so reading only `err.code` would
-    // classify every database probe failure as 'unknown' — an "unavailable"
-    // signal that never says why.
     const wrapped = Object.assign(new Error('Failed query: select * from v_cost_drift'), {
       cause: syntheticPostgresError('42P01', 'relation "v_cost_drift" does not exist'),
     })
     const result = classifyProbeError(wrapped, 'x')
     expect(result.reason).toBe('relation-missing')
-    // Still nothing from the wrapper's own message (which carries the SQL).
     expect(JSON.stringify(result)).not.toContain('v_cost_drift')
   })
 
@@ -126,9 +103,7 @@ describe('classifyProbeError — redaction', () => {
 
     expect(errSpy).toHaveBeenCalledTimes(1)
     const loggedArgs = errSpy.mock.calls[0]!
-    // The correlation id ties the log line back to this exact response.
     expect(loggedArgs.some((a) => typeof a === 'string' && a.includes(result.correlationId))).toBe(true)
-    // The raw error object itself (or its message) reached the log — full fidelity.
     expect(loggedArgs).toContain(err)
   })
 

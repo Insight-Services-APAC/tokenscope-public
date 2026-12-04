@@ -1,10 +1,4 @@
 // @vitest-environment node
-/*
- * Project requests (docs/design/project-requests/00-spec.md §3, A10, A11, A12):
- * submit → inbox to the region's admins → approve / reject / withdraw, with the
- * conditional-update 409s, the final-destination re-validation, rollback on a
- * refused create, and the inbox close-out on decision.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
@@ -18,6 +12,8 @@ import adminGet from '../../../server/api/v1/admin/project-requests/[id].get'
 import approve from '../../../server/api/v1/admin/project-requests/[id]/approve.post'
 import reject from '../../../server/api/v1/admin/project-requests/[id]/reject.post'
 import { MAX_PENDING_PER_REQUESTER } from '../../../server/projects/project-requests'
+import { withRlsContext, rlsRoleFor } from '../../../server/db/rls'
+import { countsForViewer } from '../../../server/alerts'
 
 let t: TestDb
 let regionA: string
@@ -59,10 +55,37 @@ async function statusOf(id: string): Promise<string> {
   const [r] = await t.client<{ status: string }[]>`SELECT status FROM project_request WHERE id = ${id}::uuid`
   return r!.status
 }
-async function inboxFor(requestId: string) {
-  return t.client<{ recipient: string; category: string; ack_state: string }[]>`
-    SELECT recipient_teammate_id::text AS recipient, category, ack_state
-    FROM inbox_item WHERE related_entity_id = ${requestId}::uuid ORDER BY category, recipient_teammate_id`
+async function waitingCondition(requestId: string) {
+  return t.client<{ region_id: string | null; teammate_id: string | null; cleared: boolean; facts: Record<string, unknown> }[]>`
+    SELECT region_id::text AS region_id, teammate_id::text AS teammate_id, cleared_at IS NOT NULL AS cleared, facts
+      FROM alert_condition WHERE kind = 'project-request' AND subject_key = ${'project-request:' + requestId}
+     ORDER BY opened_at`
+}
+async function decidedNotices(requestId: string) {
+  return t.client<{ notice_id: string; teammate_id: string; facts: Record<string, unknown>; item_id: string | null; recipient: string | null }[]>`
+    SELECT n.id::text AS notice_id, n.teammate_id::text AS teammate_id, n.facts,
+           i.id::text AS item_id, i.recipient_teammate_id::text AS recipient
+      FROM alert_notice n
+      LEFT JOIN alert_delivery d ON d.alert_notice_id = n.id AND d.removed_at IS NULL
+      LEFT JOIN inbox_item i ON i.id = d.inbox_item_id AND i.category = 'project-request-decided'
+     WHERE n.kind = 'project-request-decided' AND n.subject_key = ${'project-request:' + requestId}`
+}
+async function liveItems(recipient: string, category: string) {
+  return t.client<{ id: string; ack_state: string; subject: string; body: Record<string, unknown> }[]>`
+    SELECT id::text AS id, ack_state, subject, body FROM inbox_item
+     WHERE recipient_teammate_id = ${recipient}::uuid AND category = ${category}
+       AND ack_state IN ('unread', 'read', 'acknowledged')`
+}
+function lineOf(body: Record<string, unknown>, noticeId: string) {
+  return (body.lines as { noticeId: string | null; facts: Record<string, unknown> }[]).find((l) => l.noticeId === noticeId)
+}
+async function waitingCount(s: Session): Promise<number> {
+  const counts = await withRlsContext(
+    t.db,
+    { userTeammateId: s.teammateId, userRole: rlsRoleFor(s.role), userRegionId: s.regionId, userOrgPath: s.orgPath },
+    (tx) => countsForViewer(tx),
+  )
+  return counts['admin-project-requests'] ?? 0
 }
 
 beforeAll(async () => {
@@ -80,7 +103,7 @@ beforeAll(async () => {
   buA2 = await unit(regionA, 'pra-two')
   buB = await unit(regionB, 'prb-one')
   const mk = async (oid: string, role: string, regionId: string, orgUnitId: string) => {
-    const [row] = await t.db.insert(schema.teammate).values({ entraOid: oid, email: `${oid}@x.test`, displayName: oid, role, regionId, orgUnitId }).returning()
+    const [row] = await t.db.insert(schema.teammate).values({ entraOid: oid, email: `${oid}@x.test`, displayName: oid, role, regionId, orgUnitId, signedInAt: new Date() }).returning()
     return row!.id
   }
   requesterId = await mk('pr-req', 'developer', regionA, buA)
@@ -96,12 +119,25 @@ afterAll(async () => {
 }, 30_000)
 
 describe('submit', () => {
-  it('stores the request, audits it, and notifies the region admins and platform-admins only', async () => {
+  it('stores the request, audits it, and shows it to the region admins and platform-admins only', async () => {
+    const before = { adminA: await waitingCount(adminA()), adminB: await waitingCount(adminB()), platform: await waitingCount(platform()) }
     const r = await newRequest('Acme data platform', { suggested_code: 'ACME-DP' })
     expect(r.status).toBe('pending')
-    const items = await inboxFor(r.id)
-    expect(items.map((i) => i.recipient).sort()).toEqual([adminAId, platformId].sort())
-    expect(items.every((i) => i.category === 'project-request')).toBe(true)
+    const episodes = await waitingCondition(r.id)
+    expect(episodes).toHaveLength(1)
+    expect(episodes[0]).toMatchObject({ region_id: regionA, teammate_id: requesterId, cleared: false })
+    expect(episodes[0]!.facts).toMatchObject({
+      requestId: r.id,
+      line: 'Project request: Acme data platform',
+      href: `/admin/project-requests/${r.id}`,
+    })
+    expect(await waitingCount(adminA())).toBe(before.adminA + 1)
+    expect(await waitingCount(platform())).toBe(before.platform + 1)
+    expect(await waitingCount(adminB())).toBe(before.adminB)
+    expect(await waitingCount(requester())).toBe(0)
+    const [{ n: items }] = (await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM inbox_item WHERE category = 'project-request'`) as [{ n: number }]
+    expect(items).toBe(0)
     const audits = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'project-request-created' AND subject_id = ${r.id}::uuid`
     expect(audits.length).toBe(1)
   })
@@ -133,7 +169,6 @@ describe('submit', () => {
       body: { display_name: name, type: 'internal', region_id: regionA, cost_owning_unit_id: buA, budget: BUDGET, justification: 'Cap test.' },
       session: capper(),
     }))
-    // Older decided history must not push pending requests out of the list.
     for (let i = 0; i < 3; i++) {
       const d = (await file(`Decided ${i}`)) as RequestView
       await reject(routeEvent({ method: 'POST', params: { id: d.id }, body: { note: 'no' }, session: adminA() }))
@@ -145,12 +180,9 @@ describe('submit', () => {
     expect(mine.requests.filter((r) => r.status === 'rejected')).toHaveLength(3)
     expect(mine.requests.slice(0, MAX_PENDING_PER_REQUESTER).every((r) => r.status === 'pending')).toBe(true)
 
-    // Withdrawing one frees exactly one slot.
     const first = mine.requests[0] as unknown as RequestView
     await withdraw(routeEvent({ method: 'POST', params: { id: first.id }, session: capper() }))
 
-    // A concurrent submission takes that slot while ours waits: another session holds the
-    // requester's lock and adds the 20th pending row. Ours must wait, then count 20 and refuse.
     let release!: () => void
     const released = new Promise<void>((r) => (release = r))
     let locked!: () => void
@@ -198,12 +230,14 @@ describe('submit with an idempotency key (mig 0170)', () => {
       WHERE requester_teammate_id = ${teammateId}::uuid AND idempotency_key = ${key}::uuid`) as [{ n: number }]
     return n
   }
-  async function sideEffects(requestId: string): Promise<{ audits: number; items: number }> {
-    const [row] = await t.client<{ audits: number; items: number }[]>`
+  async function sideEffects(requestId: string): Promise<{ audits: number; conditions: number; lastSeen: string | null }> {
+    const [row] = await t.client<{ audits: number; conditions: number; lastSeen: string | null }[]>`
       SELECT (SELECT COUNT(*)::int FROM audit_event
                WHERE event_type = 'project-request-created' AND subject_id = ${requestId}::uuid) AS audits,
-             (SELECT COUNT(*)::int FROM inbox_item
-               WHERE related_entity_id = ${requestId}::uuid AND category = 'project-request') AS items`
+             (SELECT COUNT(*)::int FROM alert_condition
+               WHERE kind = 'project-request' AND subject_key = ${'project-request:' + requestId}) AS conditions,
+             (SELECT MAX(last_seen_at)::text FROM alert_condition
+               WHERE kind = 'project-request' AND subject_key = ${'project-request:' + requestId}) AS "lastSeen"`
     return row!
   }
 
@@ -219,6 +253,7 @@ describe('submit with an idempotency key (mig 0170)', () => {
   it('a resend with the same key returns the same request and files, audits and notifies nothing', async () => {
     const before = await sideEffects(filed.id)
     expect(before.audits).toBe(1)
+    expect(before.conditions).toBe(1)
     expect(await send(requester(), keyed(KEY))).toEqual(filed)
     expect(await rowsWithKey(requesterId, KEY)).toBe(1)
     expect(await sideEffects(filed.id)).toEqual(before)
@@ -245,7 +280,6 @@ describe('submit with an idempotency key (mig 0170)', () => {
     expect(theirs.requester_teammate_id).toBe(pmId)
     expect(await rowsWithKey(pmId, KEY)).toBe(1)
     expect(await rowsWithKey(requesterId, KEY)).toBe(1)
-    // Each requester's resend finds their own row.
     expect((await send(other(), keyed(KEY))).id).toBe(theirs.id)
     expect((await send(requester(), keyed(KEY))).id).toBe(filed.id)
   })
@@ -292,7 +326,6 @@ describe('admin reads are region-scoped', () => {
     expect(all).toMatchObject({ total: n, has_more: false })
     expect(all.requests).toHaveLength(n)
 
-    // Paging walks the whole queue in the same order, with no overlap or gap.
     const walked: string[] = []
     for (let offset = 0; ; offset += 2) {
       const p = await pageAt(offset)
@@ -304,7 +337,6 @@ describe('admin reads are region-scoped', () => {
     const page2 = await pageAt(2)
     expect(page2.requests.map((r) => r.id)).toEqual(all.requests.slice(2, 4).map((r) => r.id))
 
-    // Past the end: no rows, but the total still says how many there are.
     expect(await pageAt(n + 10)).toMatchObject({ requests: [], total: n, has_more: false })
   })
 
@@ -316,12 +348,12 @@ describe('admin reads are region-scoped', () => {
 describe('approve', () => {
   it('creates the project with the proposed PM, the requester as member, the baseline; closes and notifies', async () => {
     const r = await newRequest('Approve me', { proposed_pm_teammate_id: pmId, suggested_code: 'APP-ME' })
+    const waitingBefore = await waitingCount(adminA())
     const out = (await approve(routeEvent({ method: 'POST', params: { id: r.id }, body: { code: 'APP-FINAL', display_name: 'Approved under another name', note: 'Go' }, session: adminA() }))) as {
       request: RequestView; project: { id: string; code: string }; allocation_id: string
     }
     expect(out.project.code).toBe('APP-FINAL')
     expect(out.request).toMatchObject({ status: 'approved', created_project_id: out.project.id, created_project_code: 'APP-FINAL' })
-    // The request keeps what was ASKED for; the created project is named as it is.
     const mine = (await listMine(routeEvent({ method: 'GET', session: requester() }))) as {
       requests: { id: string; display_name: string; created_project_code: string | null; created_project_name: string | null }[]
     }
@@ -344,15 +376,21 @@ describe('approve', () => {
     const approvedAudit = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'project-request-approved' AND subject_id = ${r.id}::uuid`
     expect(approvedAudit.length).toBe(1)
 
-    const items = await inboxFor(r.id)
-    expect(items.filter((i) => i.category === 'project-request').every((i) => i.ack_state === 'resolved')).toBe(true)
-    expect(items.filter((i) => i.category === 'project-request-decided')).toEqual([
-      { recipient: requesterId, category: 'project-request-decided', ack_state: 'unread' },
-    ])
-    const [decided] = await t.client<{ asked: string; created: string; code: string }[]>`
-      SELECT body->>'displayName' AS asked, body->>'projectName' AS created, body->>'projectCode' AS code
-      FROM inbox_item WHERE related_entity_id = ${r.id}::uuid AND category = 'project-request-decided'`
-    expect(decided).toEqual({ asked: 'Approve me', created: 'Approved under another name', code: 'APP-FINAL' })
+    expect((await waitingCondition(r.id)).map((c) => c.cleared)).toEqual([true])
+    expect(await waitingCount(adminA())).toBe(waitingBefore - 1)
+    const notices = await decidedNotices(r.id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ teammate_id: requesterId, recipient: requesterId })
+    const items = await liveItems(requesterId, 'project-request-decided')
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ id: notices[0]!.item_id, ack_state: 'unread', subject: 'Project request approved: Approve me' })
+    expect(items[0]!.body).toMatchObject({
+      module: true,
+      displayName: 'Approve me',
+      projectName: 'Approved under another name',
+      projectCode: 'APP-FINAL',
+    })
+    expect(lineOf(items[0]!.body, notices[0]!.notice_id)).toBeDefined()
   })
 
   it('a second decision on the same request is 409', async () => {
@@ -443,9 +481,15 @@ describe('reject and withdraw', () => {
     const [row] = await t.client<{ status: string; note: string }[]>`
       SELECT status, decision_note AS note FROM project_request WHERE id = ${r.id}::uuid`
     expect(row).toEqual({ status: 'rejected', note: 'Use the existing Acme project.' })
-    const items = await inboxFor(r.id)
-    expect(items.filter((i) => i.category === 'project-request').every((i) => i.ack_state === 'resolved')).toBe(true)
-    expect(items.some((i) => i.category === 'project-request-decided' && i.recipient === requesterId)).toBe(true)
+    expect((await waitingCondition(r.id)).map((c) => c.cleared)).toEqual([true])
+    const notices = await decidedNotices(r.id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ teammate_id: requesterId, recipient: requesterId })
+    expect(notices[0]!.facts).toMatchObject({ decision: 'rejected', line: 'Project request not approved: Reject me' })
+    const items = await liveItems(requesterId, 'project-request-decided')
+    expect(items).toHaveLength(1)
+    expect(items[0]!.id).toBe(notices[0]!.item_id)
+    expect(lineOf(items[0]!.body, notices[0]!.notice_id)?.facts).toMatchObject({ decision: 'rejected', note: 'Use the existing Acme project.' })
     const audits = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'project-request-rejected' AND subject_id = ${r.id}::uuid`
     expect(audits.length).toBe(1)
   })
@@ -453,7 +497,8 @@ describe('reject and withdraw', () => {
   it('the requester withdraws a pending request; a decision after it is 409', async () => {
     const r = await newRequest('Withdraw me')
     expect(await withdraw(routeEvent({ method: 'POST', params: { id: r.id }, session: requester() }))).toEqual({ id: r.id, status: 'withdrawn' })
-    expect((await inboxFor(r.id)).every((i) => i.ack_state === 'resolved')).toBe(true)
+    expect((await waitingCondition(r.id)).map((c) => c.cleared)).toEqual([true])
+    expect(await decidedNotices(r.id)).toEqual([])
     await expect(approve(routeEvent({ method: 'POST', params: { id: r.id }, body: { code: 'LATE' }, session: adminA() })))
       .rejects.toMatchObject({ statusCode: 409 })
     const audits = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'project-request-withdrawn' AND subject_id = ${r.id}::uuid`

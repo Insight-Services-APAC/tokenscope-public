@@ -1,30 +1,3 @@
-/*
- * #431 — an interactive token minted while a region move (or role change, or
- * revoke-sessions) commits must not skip the forced re-login.
- *
- * The move bumps teammate.revoked_at to its transaction's NOW() and revokes the
- * teammate's interactive tokens, holding the teammate row FOR NO KEY UPDATE
- * until it commits. Two holes, both closed in server/auth/oauth.ts:
- *
- *  1. THE EXCHANGE. A token inserted after the move's revocation query and
- *     before its commit escaped both: the move never saw it, and its issue time
- *     postdated revoked_at. consumeAuthCode now locks the teammate row first, so
- *     the two serialise. Both orders are proven below with a real second
- *     transaction held open.
- *  2. THE CONSENT. A code approved while the move was open was created after
- *     the move's NOW(), so "revoked_at < created_at" let it through although the
- *     session that approved it was void. The code now carries that session's
- *     mint time (session_issued_at, mig 0168) and the exchange judges the
- *     earlier of the two.
- *
- * Real Postgres; reassignTeammateRegion is the real move. The role-change
- * PATCH and revoke-sessions are not driven here: they share its order (UPDATE
- * teammate, which takes the same FOR NO KEY UPDATE lock, then revoke the
- * tokens in the same transaction), which is what both cases depend on.
- *
- * Every held transaction is released in a finally: a failed assertion must
- * not leave the teammate row locked for the next case's beforeEach.
- */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { randomBytes, createHash } from 'node:crypto'
 import { sql } from 'drizzle-orm'
@@ -93,7 +66,6 @@ async function mintCode(sessionIssuedAt: string): Promise<string> {
   })
 }
 
-/** The token.post.ts exchange, minus the request plumbing: consume, then mint. */
 async function exchange(tx: unknown, raw: string): Promise<boolean> {
   const code = await consumeAuthCode(tx as never, raw)
   if (!code) return false
@@ -104,7 +76,6 @@ async function exchange(tx: unknown, raw: string): Promise<boolean> {
 const move = (tx: unknown) =>
   reassignTeammateRegion(tx as never, { teammateId: subjectId, regionId: regionBId, orgUnitId: ouBId, caller: { teammateId: adminId } })
 
-/** Resolves once some backend is waiting on a row lock in this database. */
 async function waitForBlockedLock(): Promise<void> {
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
@@ -112,8 +83,6 @@ async function waitForBlockedLock(): Promise<void> {
       SELECT COUNT(*)::int AS n FROM pg_locks l
         JOIN pg_database d ON d.oid = l.database
        WHERE NOT l.granted AND d.datname = current_database()`
-    // A row-lock wait shows as a waiting transactionid or tuple lock, which
-    // carries no database; count those too.
     const [w] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM pg_stat_activity
        WHERE datname = current_database() AND wait_event_type = 'Lock'`
@@ -188,7 +157,6 @@ describe('#431: exchange vs a committing region move', () => {
     expect(await exchangeTx).toBe(true)
     await moveTx
 
-    // The token was minted, and the move that committed after it revoked it.
     const [r] = await t.client<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM oauth_token WHERE teammate_id = ${subjectId}::uuid`
     expect(r!.n).toBe(1)
     expect(await liveTokens()).toBe(0)
@@ -208,7 +176,6 @@ describe('#431: the exchange does not wait without limit', () => {
     await locked.p
     try {
       const err = await t.db.transaction((tx) => exchange(tx, raw)).then(() => null, (e: unknown) => e)
-      // drizzle may wrap the driver error; the Postgres message is on it or its cause.
       const e = err as { message?: string; cause?: { message?: string } } | null
       expect(`${e?.message ?? ''} ${e?.cause?.message ?? ''}`).toMatch(/lock timeout/i)
     } finally {
@@ -224,12 +191,9 @@ describe('#431: the exchange does not wait without limit', () => {
 
 describe('#431: the code is judged by the session that approved it', () => {
   it('refuses a code whose approving session predates revoked_at, though the code itself is newer', async () => {
-    // The consent was approved on a session minted a minute ago; the move's
-    // NOW() landed 30 s ago; the code row itself is created now.
     await t.client`UPDATE teammate SET revoked_at = now() - interval '30 seconds' WHERE id = ${subjectId}::uuid`
     const raw = await mintCode(new Date(Date.now() - 60_000).toISOString())
     expect(await t.db.transaction((tx) => exchange(tx, raw))).toBe(false)
-    // Refused in the CAS, so the code is not burned (same as deactivation).
     const [row] = await t.client<{ consumed_at: string | null }[]>`
       SELECT consumed_at::text AS consumed_at FROM oauth_auth_code WHERE code_hash = ${hashSessionToken(raw)}`
     expect(row!.consumed_at).toBeNull()

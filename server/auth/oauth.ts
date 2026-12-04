@@ -1,19 +1,3 @@
-/*
- * OAuth 2.1 Authorization Server core (ADR-0005 — the credential pathway).
- *
- * Ported from a sibling project's lib/oauth/* (Redis) to TokenScope's Postgres/Drizzle.
- * Provides: client register/validate (RFC 7591), PKCE S256 validate (RFC 7636),
- * auth-code issue/consume (single-use, atomic), and token issue/refresh/revoke.
- *
- * Hashing: client secrets, auth codes, and access/refresh tokens are stored
- * only as HMAC-SHA-256 hashes (hashSessionToken). The raw value is returned to
- * the client once and never persisted — same discipline as
- * instance_attestation.session_token_hash.
- *
- * Errors: throws OAuthError with an RFC 6749 string `error` code. The endpoint
- * handlers translate that into the RFC-6749 JSON body { error, error_description }
- * the MCP SDK requires (NOT the RFC-9457 problem+json our own APIs use).
- */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { and, eq, isNull, or, sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -22,13 +6,6 @@ import { oauthClient, oauthAuthCode, oauthToken } from '../../drizzle/schema'
 import { clientNameSchema, MAX_REDIRECT_URIS, REDIRECT_URI_MAX_LEN } from '../../shared/schemas/oauth'
 import { deviceBoundEmitSql } from './emit-revocation'
 
-// ── Scopes ────────────────────────────────────────────────────────────────
-//
-// A deliberately small set for the MVP: read (authenticated dashboard-style
-// reads — "my projects / tags / budget"), tag (the agentic self-tag write — the
-// MCP `tag_session` tool; granted ALONGSIDE read on the read credential, never on
-// emit), and emit (the ingest-refresh scope ADR-0005 E1 keeps separate from read).
-// Mirrors a sibling project's VALID_SCOPES but TokenScope-shaped.
 export const OAUTH_SCOPES = ['tokenscope.read', 'tokenscope.tag', 'tokenscope.emit'] as const
 export type OAuthScope = (typeof OAUTH_SCOPES)[number]
 
@@ -36,23 +13,9 @@ export function isValidScope(s: string): s is OAuthScope {
   return (OAUTH_SCOPES as readonly string[]).includes(s)
 }
 
-// Scopes a PUBLIC client may obtain via the interactive authorization_code flow.
-// `tokenscope.emit` is DELIBERATELY excluded: the broadly-readable durable emit
-// credential must NEVER be issued over the LLM-adjacent client channel — it is
-// minted ONLY via the internal emit-credential path (setup exchange) and the
-// provision_emit→redeem handoff (process→server). Restricting the consent flow
-// here closes the second, un-isolated route to an emit credential (adversarial R1
-// F1; mcp-client-backbone §"Emit-credential isolation").
+// why(security): tokenscope.emit is excluded here so the durable emit credential never issues over the LLM-adjacent consent flow.
 export const INTERACTIVE_GRANTABLE_SCOPES: readonly string[] = ['tokenscope.read', 'tokenscope.tag']
 
-/**
- * The INTERACTIVE-grantable subset of a requested scope string, defaulting to
- * `tokenscope.read` when no scope was requested. Single source of truth for
- * "what will actually be granted" — authorize.get.ts's consent-page info fetch
- * uses this to RENDER the permission list and authorize.post.ts uses the SAME
- * function to ISSUE the grant, so the two can never drift (S6 Consent (b)). An
- * unknown/unrecognised scope in the request is silently dropped, never echoed.
- */
 export function computeGrantedScopes(scopeParam: string | undefined): OAuthScope[] {
   if (!scopeParam) return ['tokenscope.read']
   return scopeParam
@@ -60,36 +23,15 @@ export function computeGrantedScopes(scopeParam: string | undefined): OAuthScope
     .filter((s): s is OAuthScope => Boolean(s) && (INTERACTIVE_GRANTABLE_SCOPES as readonly string[]).includes(s))
 }
 
-// ── Lifetimes ───────────────────────────────────────────────────────────────
-/** Auth code: 5 min, single-use (RFC 6749 recommends ≤10 min). */
 export const AUTH_CODE_TTL_MS = 5 * 60 * 1000
-/** Access token: 30 days (matches a sibling project's PAT-as-access-token lifetime). */
 export const ACCESS_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000
-/**
- * Refresh token: 90 days. For a credential bound to a LIVE device this is an
- * IDLE window, renewed on every use (`deviceIdleWindowEnd`); every other
- * credential keeps it as a fixed lifetime from issuance.
- */
 export const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000
 
-/**
- * `now() + REFRESH_TOKEN_TTL_MS` as SQL — the horizon a live emitting device and
- * its bound credential renew to on use. The device (`ts_expected_end`, renewed by
- * /bearer and re-provisioning) and the credential (`refresh_expires_at`, renewed
- * by refresh) share it so neither outlives the other by more than a refresh
- * cycle. Always applied through GREATEST: renewal never shortens.
- */
 export function deviceIdleWindowEnd() {
   return sql`now() + make_interval(secs => ${REFRESH_TOKEN_TTL_MS / 1000})`
 }
-/**
- * Grace window for the access token a refresh supersedes (AUTH-3): the old
- * hash stays valid this long after the refresh so concurrent refreshers
- * sharing one refresh token don't invalidate each other's access tokens.
- */
 export const ACCESS_TOKEN_GRACE_MS = 60 * 1000
 
-/** OAuth error with an RFC 6749 string error code. */
 export class OAuthError extends Error {
   constructor(
     public readonly code: string,
@@ -102,13 +44,11 @@ export class OAuthError extends Error {
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
-// ── Redirect URI validation (RFC 8252 — loopback only) ──────────────────────
 const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]']
 export function isValidRedirectUri(uri: string): boolean {
   try {
     const parsed = new URL(uri)
     if (parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname)) return true
-    // Also accept 127.0.0.0/8 (RFC 8252 §7.3 allows the whole loopback range).
     if (parsed.protocol === 'http:' && /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname)) return true
     return false
   } catch {
@@ -116,101 +56,31 @@ export function isValidRedirectUri(uri: string): boolean {
   }
 }
 
-// ── PKCE ────────────────────────────────────────────────────────────────────
-/**
- * Validate a code_verifier against a stored code_challenge. S256 only.
- * Constant-time comparison on the computed challenge.
- */
 export function validatePkce(codeVerifier: string, codeChallenge: string, method: string): boolean {
   if (method !== 'S256') return false
-  // S256: BASE64URL(SHA256(code_verifier)) === code_challenge.
   const computed = createHash('sha256').update(codeVerifier).digest('base64url')
   if (computed.length !== codeChallenge.length) return false
   return timingSafeEqual(Buffer.from(computed), Buffer.from(codeChallenge))
 }
 
-// ── Clients (RFC 7591) ──────────────────────────────────────────────────────
 export interface RegisteredClient {
   clientId: string
   clientSecret: string
   clientName: string
   redirectUris: string[]
-  /** RFC 7591 `client_secret_expires_at` — unix seconds. See MAX_CLIENT_SECRET_AGE_MS. */
   clientSecretExpiresAt: number
 }
 
-/**
- * Reserved client_name no public registrant may claim — it belongs to the
- * internal emit client. Trust rides on the `internal` column, not this name;
- * the reservation is defence-in-depth so the name can't be squatted.
- */
 export const RESERVED_EMIT_CLIENT_NAME = 'tokenscope-emit'
 
-/**
- * Coarse DoS backstop: the public registration endpoint is unauthenticated, so
- * cap the TOTAL number of oauth_client rows. A generous ceiling — real MCP
- * clients number in the low dozens; this only stops a registration-flood. No
- * Redis; a COUNT(*) per registration is cheap.
- */
 export const MAX_OAUTH_CLIENTS = 1000
 
-/**
- * Absolute ceiling on oauth_client rows: at or above it EVERY registration is
- * refused, whatever the source. Separate from the per-source + global rule
- * below, which never denies a fresh source.
- */
 export const HARD_MAX_OAUTH_CLIENTS = 10 * MAX_OAUTH_CLIENTS
 
-/**
- * Client secrets are bounded, not eternal (S6 — a never-expiring secret was
- * part of the original registration root cause). A year is generous for the
- * MVP's low-dozens client scale (mirrors MAX_OAUTH_CLIENTS' "generous
- * ceiling" posture) — enforced against the client row's OWN created_at in
- * validateClientCredentials, so no schema/migration is needed to carry it.
- */
 export const MAX_CLIENT_SECRET_AGE_MS = 365 * 24 * 60 * 60 * 1000
 
-/**
- * Per-source registration ceiling (S6 Ceiling fix), alongside the global one.
- * Root cause: a single global COUNT(*) ceiling turned ANY one anonymous
- * caller's write volume into a durable denial of every first-time MCP
- * onboarding. The global cap alone is therefore too blunt — once it's
- * saturated, EVERY registrant is refused regardless of who caused it.
- *
- * The fix reserves headroom: the global ceiling only ever denies a caller
- * whose OWN recent registration volume is non-trivial. A low-volume new
- * registrant is never blocked by someone else's flood (below the separate
- * HARD_MAX_OAUTH_CLIENTS, which refuses everyone). This in-memory sliding
- * window (no Redis in MVP, consistent with the global cap's "no Redis; a
- * COUNT(*) is cheap" posture) is per-process — it blunts a single-replica
- * flood rather than providing airtight cross-replica limiting. At the global
- * ceiling, registration first reaps abandoned registrations
- * (reapAbandonedOAuthClients), so a flood keeps the hard ceiling shut only
- * while it sustains HARD_MAX_OAUTH_CLIENTS registrations per grace hour.
- */
 const SOURCE_WINDOW_MS = 60 * 60 * 1000
 export const SOURCE_REGISTRATION_LIMIT = 20
-/*
- * BOUNDED MEMORY (H30). The map used to be pruned only when the SAME source was
- * read again, so a flood from many distinct sources (each seen once) grew it
- * without limit for the life of the process. Three bounds, all O(1) amortised:
- *
- *   - Insertion order is recency order: recordSourceRegistration re-inserts its
- *     key at the end, so the front of the map is always the source whose LAST
- *     registration is oldest.
- *   - On every insert, up to SOURCE_SWEEP_BATCH entries are swept from the
- *     front while they are fully expired. The sweep stops at the first live
- *     entry — everything behind it is newer — so each key is deleted at most
- *     once and the cost per insert is constant.
- *   - At MAX_TRACKED_SOURCES the least-recently-active source is evicted. That
- *     forgets one source's count (it fails OPEN for that source, never closed),
- *     which is the right side to fail on: the global COUNT(*) ceilings still
- *     stand, and the cap only bites under a many-source flood.
- *
- * Each source also keeps at most SOURCE_REGISTRATION_LIMIT timestamps: the
- * ceiling only ever asks "has this source reached the limit?", and the newest
- * LIMIT timestamps answer that exactly.
- */
 export const MAX_TRACKED_SOURCES = 10_000
 export const SOURCE_SWEEP_BATCH = 8
 const recentRegistrationsBySource = new Map<string, number[]>()
@@ -231,7 +101,7 @@ function sweepExpiredSources(now: number): void {
   for (const [key, timestamps] of recentRegistrationsBySource) {
     if (examined++ >= SOURCE_SWEEP_BATCH) return
     const newest = timestamps[timestamps.length - 1]
-    if (newest !== undefined && newest > cutoff) return // live; everything after is newer
+    if (newest !== undefined && newest > cutoff) return
     recentRegistrationsBySource.delete(key)
   }
 }
@@ -243,7 +113,6 @@ export function recordSourceRegistration(source: string, now: number): void {
   if (timestamps.length > SOURCE_REGISTRATION_LIMIT) {
     timestamps.splice(0, timestamps.length - SOURCE_REGISTRATION_LIMIT)
   }
-  // Delete-then-set moves the key to the END: insertion order stays recency order.
   recentRegistrationsBySource.delete(source)
   if (recentRegistrationsBySource.size >= MAX_TRACKED_SOURCES) {
     const oldest = recentRegistrationsBySource.keys().next()
@@ -252,23 +121,19 @@ export function recordSourceRegistration(source: string, now: number): void {
   recentRegistrationsBySource.set(source, timestamps)
 }
 
-/** Test seam: the tracked-source count, to prove the map stays bounded. */
+let registrationsSinceStart = 0
+
+export function noteRegistration(): number {
+  registrationsSinceStart += 1
+  return registrationsSinceStart
+}
+
 export function trackedSourceCountForTest(): number {
   return recentRegistrationsBySource.size
 }
 
-/**
- * A real register → authorize → token flow completes in seconds, so a public
- * client this old that has never had a token or auth code was abandoned.
- */
 export const ABANDONED_REGISTRATION_GRACE_HOURS = 1
 
-/**
- * Delete abandoned public registrations: older than the grace and never issued
- * a token or auth code. Shared by session-gc and registerClient so the
- * predicate cannot drift. Run it BEFORE any delete of dead tokens or codes, or
- * "never had one" becomes "has none left".
- */
 export async function reapAbandonedOAuthClients(
   db: Pick<Db, 'execute'>,
   nowIso: string,
@@ -284,17 +149,6 @@ export async function reapAbandonedOAuthClients(
   return [...rows].map((r) => r.client_id)
 }
 
-/**
- * Register a new dynamic PUBLIC client; returns the raw secret ONCE.
- *
- * Always writes `internal = false` — the internal emit client is created ONLY
- * by ensureEmitClient (no public path can set the flag). Rejects the reserved
- * emit client_name and enforces the registration ceilings (DoS backstop).
- *
- * `source` (typically the caller IP) drives the per-source ceiling — optional
- * so a non-HTTP caller of this helper degrades to the global cap only, same
- * as before this fix.
- */
 export async function registerClient(
   db: Db,
   input: { clientName?: string; redirectUris: string[]; source?: string },
@@ -302,9 +156,6 @@ export async function registerClient(
   if (!input.redirectUris || input.redirectUris.length === 0) {
     throw new OAuthError('invalid_client_metadata', 'At least one redirect_uri is required')
   }
-  // Bounds re-asserted here (not just at the HTTP schema) so a non-HTTP caller
-  // of this helper is bounded too (S6 Bounds fix). Same schema the HTTP layer
-  // uses (shared/schemas/oauth.ts) — one definition, two enforcement points.
   if (input.redirectUris.length > MAX_REDIRECT_URIS) {
     throw new OAuthError(
       'invalid_client_metadata',
@@ -334,8 +185,6 @@ export async function registerClient(
       nameCheck.error.issues[0]?.message ?? 'Invalid client_name',
     )
   }
-  // Reserved-name guard: the internal emit client's name is off-limits to public
-  // registrants (even though identity is the `internal` flag, not the name).
   if (clientName === RESERVED_EMIT_CLIENT_NAME) {
     throw new OAuthError('invalid_client_metadata', 'client_name is reserved')
   }
@@ -343,13 +192,6 @@ export async function registerClient(
   const now = Date.now()
   const source = input.source ?? 'unknown'
 
-  // Registration ceilings (coarse DoS backstop on the unauthenticated endpoint).
-  // At HARD_MAX_OAUTH_CLIENTS deny everyone; otherwise deny ONLY when the global
-  // ceiling is saturated AND this source's own recent volume is non-trivial —
-  // see the Ceiling doc comment above.
-  // The ceiling checks, the insert and the per-source record hold one
-  // transaction-scoped advisory lock, so concurrent registrations cannot all
-  // read a count below a ceiling and then all insert.
   const clientSecret = randomBytes(32).toString('hex')
   const row = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('oauth_client_registration'))`)
@@ -368,7 +210,7 @@ export async function registerClient(
     if (globalCount >= HARD_MAX_OAUTH_CLIENTS) {
       throw new OAuthError('temporarily_unavailable', 'Client registration limit reached')
     }
-    if (globalCount >= MAX_OAUTH_CLIENTS && sourceCount >= SOURCE_REGISTRATION_LIMIT) {
+    if (sourceCount >= SOURCE_REGISTRATION_LIMIT) {
       throw new OAuthError('temporarily_unavailable', 'Client registration limit reached')
     }
     const [inserted] = await tx
@@ -407,8 +249,6 @@ export interface ClientRow {
 }
 
 export async function getClient(db: Db, clientId: string): Promise<ClientRow | null> {
-  // clientId is a uuid PK; a malformed (non-uuid) value would throw at the DB
-  // layer. Guard so a bad client_id yields a clean null (→ invalid_client).
   if (!isUuid(clientId)) return null
   const [row] = await db
     .select({
@@ -423,7 +263,6 @@ export async function getClient(db: Db, clientId: string): Promise<ClientRow | n
   return row ?? null
 }
 
-/** Validate client_id + client_secret. Returns the client if valid, else null. */
 export async function validateClientCredentials(
   db: Db,
   clientId: string,
@@ -444,12 +283,7 @@ export async function validateClientCredentials(
     .limit(1)
   if (!row) return null
   if (!constantTimeEqualHex(hashSessionToken(clientSecret), row.clientSecretHash)) return null
-  // Bounded client secrets (S6): a secret past MAX_CLIENT_SECRET_AGE_MS
-  // authenticates as invalid, same as a wrong one — RFC 6749 doesn't
-  // distinguish "wrong" from "expired" client credentials, so there is no
-  // separate error surface to leak which case applies. The internal emit
-  // client never reaches this function (token.post.ts routes it through a
-  // secretless public-client path), but `!row.internal` guards it anyway.
+  // why(security): an expired client secret authenticates as invalid, same as a wrong one, so no error leaks which case applied.
   if (!row.internal && Date.now() - new Date(row.createdAt).getTime() > MAX_CLIENT_SECRET_AGE_MS) {
     return null
   }
@@ -461,15 +295,6 @@ export async function validateClientCredentials(
   }
 }
 
-// ── Authorization codes (single-use) ────────────────────────────────────────
-/**
- * Issue an auth code bound to a teammate; returns the raw code for the redirect.
- *
- * `sessionIssuedAt` is the approving cookie session's mint time (Session.issuedAt,
- * the value isRevoked() judges). consumeAuthCode refuses the code if
- * teammate.revoked_at is later, so a consent approved while a role change or
- * region move was committing cannot outlive the session it came from (#431).
- */
 export async function issueAuthCode(
   db: Db,
   params: {
@@ -482,8 +307,6 @@ export async function issueAuthCode(
     sessionIssuedAt: string
   },
 ): Promise<string> {
-  // An unreadable mint time sorts to epoch, as in server/utils/auth.ts: it must
-  // fail the revocation check, never pass it.
   const sessionIssuedMs = Date.parse(params.sessionIssuedAt)
   const code = randomBytes(32).toString('hex')
   await db.insert(oauthAuthCode).values({
@@ -510,61 +333,8 @@ export interface ConsumedAuthCode {
   codeChallengeMethod: string
 }
 
-/**
- * Consume an auth code: atomically mark it consumed iff it was unconsumed AND
- * not expired AND its teammate is still active AND was not revoked
- * (teammate.revoked_at) after the code, or the session that approved it, was
- * minted. The
- * `consumed_at IS NULL AND expires_at > now()` predicate + RETURNING makes this
- * a single-statement compare-and-swap — concurrent exchanges of the same code
- * see at most one success (replay-safe).
- *
- * DEACTIVATION is in the CAS predicate, not a follow-up read, so a deactivation
- * landing concurrently with an exchange cannot be straddled. A code minted
- * BEFORE the teammate was deactivated must not be exchangeable AFTER it: the
- * cleanup worker inspects existing oauth_token rows before retiring an account
- * (privileged-identity-cleanup.ts's has_live_token gate) but an OUTSTANDING auth
- * code is invisible to it, so this is the one path by which a retired account
- * could re-arm itself with a fresh 30-day token pair. Revocation is the same
- * hole for revoke-sessions, which revokes oauth_token rows but cannot see codes:
- * the minted token's issued_at would postdate revoked_at and pass every later
- * E2 check.
- *
- * A refused code is left UNBURNED (the CAS simply matches no row) and the caller
- * reports the same opaque invalid_grant as for an unknown code — no
- * deactivation oracle. Unburned is deliberate and not a weakening: the code is
- * useless while the account is retired, its TTL is 5 minutes
- * (AUTH_CODE_TTL_MS), and holding it still requires the raw secret.
- *
- * THE REVOCATION ANCHOR is the earlier of the code's created_at and the mint
- * time of the cookie session that approved it (session_issued_at, mig 0168). A
- * consent approved while a role change or region move was committing read the
- * old revoked_at, and its code was created after the move's NOW(); judging
- * created_at alone let that code through although its session was void (#431).
- *
- * CALL IT INSIDE THE EXCHANGE TRANSACTION. It first locks the teammate row FOR
- * NO KEY UPDATE, the lock every role change, region move and revoke-sessions
- * holds from its revoked_at bump to its commit (#431). Either the exchange
- * locks first, and the move's token revocation, a later statement, sees the
- * token this transaction commits; or the move does, and the CAS below, a new
- * statement under READ COMMITTED, reads its committed revoked_at. Without the
- * lock a token inserted between the move's revocation query and its commit
- * escaped both. Not FOR UPDATE: moves rely on not conflicting with an FK's
- * FOR KEY SHARE (#417). `teammate` is in the RLS bootstrap set, so the lock
- * works on this endpoint's context-less lane.
- *
- * The wait is capped (lock_timeout, transaction-local). A bulk placement can
- * hold many teammate rows in one transaction; waiting it out could outlast the
- * client's own request timeout, and the exchange would then burn the code and
- * mint a token nobody receives. On timeout the statement throws, the exchange
- * transaction rolls back with the code unconsumed, and the client may retry.
- *
- * Two comparisons differ in detail from the cookie check (revocationDenies):
- * the code is refused when revoked_at EQUALS the anchor (the cookie only when
- * it is later), and session_issued_at comes from the app's clock while
- * revoked_at and created_at come from the database's. The clock skew is the
- * one the cookie check already lives with; the equal case fails closed here.
- */
+// why(security): the code CAS refuses a deactivated or revoked teammate, so a retired account cannot re-arm with an outstanding code.
+// why(security): locks the teammate row FOR NO KEY UPDATE so a concurrent role change or revoke-sessions cannot miss the new token.
 export async function consumeAuthCode(db: Db, rawCode: string): Promise<ConsumedAuthCode | null> {
   const codeHash = hashSessionToken(rawCode)
   await db.execute(sql`SET LOCAL lock_timeout = '5s'`)
@@ -615,15 +385,10 @@ export async function consumeAuthCode(db: Db, rawCode: string): Promise<Consumed
   }
 }
 
-/** Call in the exchange transaction, after issueTokens succeeds. */
 export async function markAuthCodeTokenIssued(db: Db, authCodeId: string): Promise<void> {
   await db.update(oauthAuthCode).set({ tokenIssuedAt: sql`now()` }).where(eq(oauthAuthCode.id, authCodeId))
 }
 
-/**
- * Did `teammateId`'s code yield a token? Not `consumed_at`: a failed exchange
- * sets that too. Unknown / another teammate's code → `false` (no oracle).
- */
 export async function isAuthCodeRedeemed(db: Db, rawCode: string, teammateId: string): Promise<boolean> {
   const [row] = await db
     .select({ tokenIssuedAt: oauthAuthCode.tokenIssuedAt })
@@ -633,7 +398,6 @@ export async function isAuthCodeRedeemed(db: Db, rawCode: string, teammateId: st
   return !!row?.tokenIssuedAt
 }
 
-// ── Tokens ──────────────────────────────────────────────────────────────────
 export interface IssuedTokens {
   access_token: string
   token_type: 'bearer'
@@ -642,33 +406,6 @@ export interface IssuedTokens {
   scope: string
 }
 
-/**
- * Issue an access + refresh token pair for an authorized teammate.
- *
- * This is the ONLY place an oauth_token row is created — both the interactive
- * authorization_code exchange (api/v1/oauth/token.post.ts) and the durable emit
- * credential (auth/emit-credential.ts::issueEmitCredential, reached from
- * /setup/redeem and /setup/enroll) land here. The is_active gate therefore makes
- * "no OAuth credential is ever minted for a deactivated teammate" true at the
- * choke point rather than once per caller.
- *
- * For the authorization_code lane this is a BACKSTOP: consumeAuthCode already
- * refuses in its CAS, and the interactive /authorize that mints the code needs a
- * cookie session, which isRevoked() (server/utils/auth.ts) gates on the same
- * column. For the emit lane it is likewise defence in depth:
- *   - /setup/redeem requires a handoff minted by an authenticated caller;
- *   - /setup/enroll either creates a fresh provisional shadow (is_active
- *     defaults TRUE) or REUSES one, and a reusable shadow is necessarily still
- *     active — the only thing that retires a shadow is confirm-instance.ts,
- *     which flips the instance to identity_state='confirmed' in the same
- *     transaction, and enroll-provision.ts's reuse predicate matches only
- *     identity_state='provisional' rows.
- * So neither door is reachable with a deactivated teammate today. This gate is
- * here so that stays true for callers added later. A throw on the emit lane
- * surfaces as a 500 (redeem/enroll translate their own failures, not
- * OAuthError) — acceptable for a branch no traced path reaches, and strictly
- * better than minting.
- */
 export async function issueTokens(
   db: Db,
   params: { teammateId: string; clientId: string; scope: string },
@@ -677,8 +414,6 @@ export async function issueTokens(
   if (scopeArray.length === 0) {
     throw new OAuthError('invalid_scope', 'At least one scope is required')
   }
-  // Defence in depth — the scope string was validated at /authorize but
-  // re-validate here in case the stored code was tampered with.
   const invalid = scopeArray.filter((s) => !isValidScope(s))
   if (invalid.length > 0) {
     throw new OAuthError('invalid_scope', `Invalid scope(s): ${invalid.join(', ')}`)
@@ -688,46 +423,7 @@ export async function issueTokens(
   const refreshToken = randomBytes(32).toString('base64url')
   const now = Date.now()
 
-  /*
-   * The deactivation gate is IN the INSERT, not a read before it.
-   *
-   * It was a `SELECT is_active` followed by `db.insert(...)`. Both statements
-   * are correct in isolation, and between them is a window: a deactivation
-   * landing there is straddled, and the mint proceeds on a teammate the check
-   * just declared active. That window is exactly what the sibling gates on this
-   * axis were written to avoid — `consumeAuthCode` puts the predicate in its
-   * compare-and-swap and `refreshAccessToken` puts it in the UPDATE's join,
-   * both with the reasoning spelled out — and this function's own docstring
-   * calls itself the choke point where "no OAuth credential is ever minted for
-   * a deactivated teammate" becomes true. A choke point with a read-then-write
-   * race does not make that sentence true; it makes it nearly true.
-   *
-   * INSERT … SELECT … WHERE EXISTS is the single-statement form: the row is
-   * written only if the teammate is active as of the INSERT's own snapshot.
-   * Zero rows inserted ⇒ the gate refused, and we raise the same `invalid_grant`
-   * the read-then-write form did — no new error surface for callers.
-   *
-   * WHAT THIS DOES NOT BUY. Under READ COMMITTED it removes the application-level
-   * window, not every window: a deactivation that COMMITS just after this
-   * statement's snapshot is taken is still not seen, so a token row can be
-   * written moments before the account is retired. Closing that needs the
-   * deactivation side to take a row lock and revoke tokens in the same
-   * transaction, which is a change to the cleanup worker, not to this function.
-   * The residual is inert in practice — every consumer re-checks `is_active` on
-   * use (requireOAuthBearer, refreshAccessToken), so such a token authorises
-   * nothing — but it would become live again if the account were ever
-   * reactivated, and it should not be described as "no interval at all".
-   *
-   * FAIL CLOSED is unchanged and is now structural: a missing teammate row, or
-   * a NULL/false `is_active` (mig 0001 declares the column NOT NULL DEFAULT
-   * TRUE, so NULL is not expected), all fail `is_active IS TRUE` and insert
-   * nothing. `IS TRUE`, not `= TRUE`, so a NULL yields false rather than NULL.
-   *
-   * Written as raw SQL because drizzle's `.insert().values()` builds INSERT …
-   * VALUES, which has no room for a predicate. Column list mirrors the schema
-   * (drizzle/schema/auth.ts) — the remaining columns take their defaults, as
-   * they did before.
-   */
+  // why(security): the is_active gate is inside the INSERT, not a read before it, so a concurrent deactivation cannot be straddled.
   const inserted = await db.execute<{ id: string }>(sql`
     INSERT INTO oauth_token (
       access_token_hash, refresh_token_hash, client_id, teammate_id, scope,
@@ -762,50 +458,7 @@ export async function issueTokens(
   }
 }
 
-/**
- * Refresh: NON-ROTATING (ADR-0005). Re-mint a fresh ACCESS token IN PLACE on the
- * existing oauth_token row, keeping the SAME refresh token live and reusable
- * across cycles. Revocation — not rotation — is the control: the row's
- * revoked_at (explicit revoke, or the E2 teammate-revocation cascade), the
- * teammate's deactivation, or its bound device ending is what kills a refresh,
- * never the act of using it.
- *
- * This is the durable-emission fix: the headless emit helper re-presents the
- * same env refresh token every ~29min; a rotating scheme would invalidate it on
- * the first refresh and recreate the silent-death. The returned `refresh_token`
- * is the SAME one the caller presented (echoed for RFC-6749 conformance).
- *
- * SLIDING EXPIRY, DEVICE-BOUND ONLY. A bound credential that passes the gate has
- * `refresh_expires_at` renewed to `deviceIdleWindowEnd()`. Without it the
- * headless helper hit a hard wall 90 days after redeem with no interactive path
- * to recover. Unbound credentials keep the fixed lifetime, because a user
- * re-consents those interactively.
- *
- * Atomicity + checks in ONE UPDATE (compare-and-swap on the matched row):
- *   - refresh_token_hash matches, row live (revoked_at IS NULL), not expired,
- *     owned by this client_id;
- *   - E2 (ADR-0005): the bound teammate must NOT have been revoked at/after the
- *     refresh credential was granted (teammate.revoked_at > oauth_token.refresh_issued_at)
- *     — a revoked teammate can no longer mint fresh access tokens via refresh.
- *     refresh_issued_at (not the per-refresh-bumped access_issued_at) is the
- *     stable anchor. The join is in the UPDATE so the race is closed in-statement.
- *     A DEVICE-BOUND emit credential is judged against `tm.emit_revoked_at`
- *     instead (#414, server/auth/emit-revocation.ts): a role or region change
- *     bumps revoked_at alone and must not stop a device emitting.
- *   - DEACTIVATION: `tm.is_active IS TRUE`. A separate, durable axis from E2 —
- *     no timestamp comparison, because a retired account has no "after" to be on
- *     the right side of. The privileged-identity-cleanup worker only ever sets
- *     is_active=FALSE (never revoked_at), so without this a cleaned account
- *     refreshes itself a fresh access token every ~29 minutes, indefinitely.
- *     `IS TRUE` (not `= TRUE`) so a NULL fails CLOSED rather than yielding NULL.
- *   - DEVICE LIVENESS: a credential bound to a device (`instance_id`) refreshes
- *     only while that device is live, unpurged and owned by the same teammate.
- *     Ending a device (revoke, re-provision, session-gc) therefore ends its
- *     credential's ability to refresh. Unbound credentials (read/tag, legacy
- *     emit) are not device-gated.
- * No match ⇒ invalid_grant (replayed/expired/revoked refresh, revoked teammate,
- * DEACTIVATED teammate, or an ended/foreign bound device).
- */
+// why(security): refresh is non-rotating; revocation, deactivation or an ended bound device ends it, all checked in one UPDATE.
 export async function refreshAccessToken(
   db: Db,
   refreshToken: string,
@@ -817,13 +470,6 @@ export async function refreshAccessToken(
   const accessExpiresAt = new Date(now + ACCESS_TOKEN_TTL_MS)
   const accessIssuedAt = new Date(now)
 
-  // Re-issue ONLY the access token (hash + issued/expiry) on the existing row.
-  // The refresh token row stays live; we do NOT revoke it and do NOT rotate it.
-  // The OUTGOING hash is parked one-deep in prev_access_token_hash with a ~60 s
-  // grace horizon (mig 0044, AUTH-3): concurrent refreshers sharing this refresh
-  // token (one instance per host) would otherwise invalidate each other's access
-  // tokens in a ping-pong. SET expressions read the OLD row values, so
-  // `prev_access_token_hash = t.access_token_hash` captures the superseded hash.
   const rows = await db.execute<{ teammate_id: string; scope: string }>(sql`
     UPDATE oauth_token t
        SET prev_access_token_hash = t.access_token_hash,
@@ -876,22 +522,13 @@ export async function refreshAccessToken(
   }
 }
 
-/**
- * Revoke a token (RFC 7009): the refresh token, the current access token, or
- * the access token a refresh just superseded. All three live on one
- * oauth_token row, so revoking the row ends both tokens (RFC 7009 §2.1 permits
- * that). Returns the row's teammate, or null when nothing was revoked; the
- * endpoint answers 200 either way.
- */
 export async function revokeOAuthToken(
   db: Db,
   token: string,
   clientId: string,
 ): Promise<{ teammateId: string } | null> {
   const hash = hashSessionToken(token)
-  // RFC 7009 §2.1: a client may only revoke a token issued TO IT. Bind the
-  // revoke to the authenticated client so a registered client can't revoke
-  // another client's token even if it learns the raw value.
+  // why(security): a client may revoke only tokens issued to it, even if it learns another client token.
   const [row] = await db
     .update(oauthToken)
     .set({ revokedAt: new Date() })
@@ -910,7 +547,6 @@ export async function revokeOAuthToken(
   return row ?? null
 }
 
-// ── helpers ──────────────────────────────────────────────────────────────────
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 function isUuid(s: string): boolean {
   return UUID_RE.test(s)

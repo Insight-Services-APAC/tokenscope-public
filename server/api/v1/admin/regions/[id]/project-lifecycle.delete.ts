@@ -1,15 +1,11 @@
-/*
- * DELETE /api/v1/admin/regions/:id/project-lifecycle — clear a region override
- * so the region reverts to the platform default (D9). Region admin scoped to
- * their own region; org-wide admins any region. Audited. 404 if no override.
- */
-import { defineEventHandler, getRouterParam, createError, getRequestIP, getHeader } from 'h3'
+import { defineEventHandler, getRouterParam, createError, getHeader } from 'h3'
 import { z } from 'zod'
 import { requireRole, requireRegionScope } from '../../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
 import { clearRegionLifecyclePolicy } from '../../../../../db/project-lifecycle-policy'
+import { clientAddress } from '../../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
@@ -17,7 +13,7 @@ export default defineEventHandler(async (event) => {
   const parsed = z.string().uuid().safeParse(getRouterParam(event, 'id'))
   if (!parsed.success) throw createError({ statusCode: 400, statusMessage: 'Invalid region id' })
   const regionId = parsed.data
-  const ip = getRequestIP(event, { xForwardedFor: true }) ?? null
+  const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
