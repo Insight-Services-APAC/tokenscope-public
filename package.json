@@ -78,7 +78,7 @@
     "@nuxt/eslint": "^1.15.1",
     "@playwright/cli": "^0.1.24",
     "@playwright/test": "^1.65.0",
-    "@testcontainers/postgresql": "^12.2.1",
+    "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "^24.19.2",
     "@types/nodemailer": "^8.0.2",
     "@vitejs/plugin-vue": "^6.0.10",
