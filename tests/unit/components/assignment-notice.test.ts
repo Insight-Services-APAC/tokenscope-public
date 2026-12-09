@@ -236,10 +236,22 @@ describe('AssignmentNotice on My usage: the default project', () => {
     replies[COVERAGE] = { body: none }
     replies[DEFAULT] = { body: { defaults: [], choices: CHOICES } }
     const w = await mountNotice({ withDefault: true })
-    expect(w.find('[data-testid="assignment-notice-none"]').text()).toBe('No assignment covers your usage.')
-    expect(w.find('[data-testid="default-project-none"]').text()).toContain('You have no default project.')
+    const lead = w.find('[data-testid="assignment-notice-none"]').text()
+    expect(lead).toContain('Where your untagged usage goes')
+    expect(lead).toContain("Usage you tag yourself, or that a repository's project file places, goes to that project. The rest is not broken down by project, because you have no default project and nobody has assigned you to one.")
+    expect(w.text()).not.toContain('No assignment covers your usage')
+    expect(w.find('[data-testid="default-project-none"]').exists()).toBe(false)
     expect(w.find('[data-testid="default-project-set"]').exists()).toBe(true)
     expect(w.find('[data-testid="default-project-rule"]').text()).toContain('never to earlier days')
+  })
+
+  it('with a default and no assignment: no untagged lead, the default says where usage goes', async () => {
+    replies[COVERAGE] = { body: none }
+    replies[DEFAULT] = { body: { defaults: [{ tool: '*', fromDay: '2026-11-03', shares: [share(P1, 'Q3 Results Briefing', 100)] }], choices: CHOICES } }
+    const w = await mountNotice({ withDefault: true })
+    expect(w.find('[data-testid="assignment-notice-none"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('No assignment covers your usage')
+    expect(w.find('[data-testid="default-project-list"]').exists()).toBe(true)
   })
 
   it('nothing to choose: says why and offers no button', async () => {

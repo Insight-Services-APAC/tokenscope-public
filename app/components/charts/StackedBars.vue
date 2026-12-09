@@ -3,6 +3,8 @@ import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { computed, ref } from 'vue'
 import ChartsDayTable from './DayTable.vue'
 import ChartsViewSwitch from './ViewSwitch.vue'
+import ChartsDayHits from './DayHits.vue'
+import { pickDay } from '../../composables/useDayHits'
 import { niceMax, seriesColor } from '../../composables/useChartScale'
 import { dayAxis } from '#shared/reports/day-axis'
 
@@ -18,9 +20,13 @@ const props = withDefaults(
     partialDay?: string | null
     remainderKeys?: string[]
     offerTable?: boolean
+    selectable?: boolean
+    openDay?: string | null
   }>(),
   {
     offerTable: false,
+    selectable: false,
+    openDay: null,
     height: 160,
     keyOrder: undefined,
     labelFor: undefined,
@@ -29,6 +35,8 @@ const props = withDefaults(
     remainderKeys: () => [],
   },
 )
+
+const emit = defineEmits<{ 'select-day': [day: string] }>()
 
 const fmtVal = (v: number) => (props.format ? props.format(v) : fmtUsd(v))
 
@@ -106,6 +114,15 @@ const segments = computed<Seg[]>(() => {
   return out
 })
 
+const hits = computed(() =>
+  dense.value.map((d, i) => ({
+    day: d.day,
+    label: `${hoverDay(d.day)} (UTC), ${fmtVal([...d.m.values()].reduce((a, b) => a + b, 0))}. Open this day.`,
+    x: PAD.left + i * slot.value,
+    width: slot.value,
+  })),
+)
+
 const xLabels = computed(() => {
   const d = dense.value
   if (!d.length) return []
@@ -147,8 +164,10 @@ const tableValue = (day: string, key: string) => byDay.value.get(day)?.get(key) 
         preserveAspectRatio="none"
         :style="{ height: `${height}px` }"
         class="block w-full"
-        role="img"
+        :role="selectable ? 'group' : 'img'"
+        :class="{ 'cursor-pointer': selectable }"
         aria-label="Stacked daily breakdown"
+        @click="selectable && pickDay($event, hits, W, (d) => emit('select-day', d))"
       >
         <rect
           v-for="(s, i) in segments"
@@ -160,6 +179,14 @@ const tableValue = (day: string, key: string) => byDay.value.get(day)?.get(key) 
         >
           <title>{{ hoverDay(s.day) }} · {{ display(s.key) }}: {{ fmtVal(s.value) }}</title>
         </rect>
+        <ChartsDayHits
+          v-if="selectable"
+          :hits="hits"
+          :y="PAD.top"
+          :height="innerH"
+          :open-day="openDay"
+          @select="emit('select-day', $event)"
+        />
       </svg>
       <div class="relative h-3.5" data-testid="stacked-bars-x-labels">
         <span
@@ -178,6 +205,8 @@ const tableValue = (day: string, key: string) => byDay.value.get(day)?.get(key) 
       :partial-day="axis.partialDay"
       :format="fmtVal"
       caption="Daily breakdown, one row per UTC day"
+      :openable="selectable"
+      @open-day="emit('select-day', $event)"
     />
     <p v-else class="text-xs text-carbon-3 italic py-8 text-center">No data in this window yet.</p>
     <div v-if="hasData && view === 'chart'" class="flex flex-wrap gap-x-4 gap-y-1 mt-1 px-1">

@@ -15,6 +15,8 @@ import { useActivityFirstPage } from '../composables/useActivityFirstPage'
 import { budgetPace, budgetPaceKind, budgetPaceLabel, projectedMonthEnd, type BudgetPace } from '../composables/useRagState'
 import { useConnectConfig } from '../composables/useConnectConfig'
 import { useProjectSuggestions } from '../composables/useProjectSuggestions'
+import { useMyProjects } from '../composables/useMyProjects'
+import { RECENT_SPEND_DEFAULT_WINDOW, useRecentSpend } from '../composables/useRecentSpend'
 import { fmtUtcDay } from '../composables/useFormat'
 import { useMyAssignmentsRead } from '../composables/useMyAssignments'
 import type { MonthRecapShown } from '../components/home/RecapCard.vue'
@@ -224,10 +226,7 @@ function flagDay(day: string): string {
   const year = serverToday.value?.slice(0, 4)
   return fmtUtcDay(day, { year: !year || day.slice(0, 4) !== year })
 }
-const { data: myProjects, refresh: refreshMyProjects, error: myProjectsError } = useFetch<{ projects: { id: string; code: string; display_name: string; type: string }[] }>(
-  '/api/v1/me/projects',
-  { default: () => ({ projects: [] }), lazy: true },
-)
+const { data: myProjects, refresh: refreshMyProjects, error: myProjectsError } = useMyProjects()
 const { data: activityTypes, refresh: refreshActivityTypes, error: activityTypesError } = useFetch<{ activity_types: { label: string; is_standard: boolean; is_mine: boolean }[] }>(
   '/api/v1/me/activity-types',
   { default: () => ({ activity_types: [] }), lazy: true },
@@ -283,6 +282,7 @@ const offerHasDefault = computed<boolean | null>(() =>
 const offerProjectCount = computed(() => (isEmptyAccount.value || myProjectsError.value ? 0 : (myProjects.value?.projects.length ?? 0)))
 
 useActivityFirstPage()
+void useRecentSpend(ref(RECENT_SPEND_DEFAULT_WINDOW))
 await homeFetch
 type TagTarget = DialogTagTarget
 const tagSession = ref<TagTarget | null>(null)

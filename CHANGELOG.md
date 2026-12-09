@@ -7,6 +7,116 @@ the publish tooling stamps the heading and a pre-PR gate reminds you to add
 the line — see the internal `tools/publish/README.md`, which is not part of
 the public mirror.)
 
+## v1.0.11 — 2026-12-09 (snapshot 6cceef11)
+
+- Fixed: after an upgrade, a browser that had used TokenScope before could
+  show "Something went wrong" on Home until its cache was cleared. Each build
+  now gives its scripts new names, so no cache clear is needed after this or
+  any later upgrade. Returning users download the scripts again once after
+  each upgrade.
+- Region, All regions: the company view now opens with one sentence, like a
+  single region: usage or chargeable so far, the change on last month, how many
+  regions make up most of it, and active people.
+- Business Unit page: "How usage found its project" now counts the unit's
+  people's untagged work under No project, so the chart shows usage that landed
+  nowhere, and its sentence no longer compares against a month whose usage
+  was mostly recorded before the way was.
+- Project page: a budget change on the chart's last day no longer draws a
+  label over the axis; the list under the chart names it.
+- Reports read the coverage check and the figures it governs in one snapshot,
+  so a report can no longer show a figure its own check would have refused.
+- Admin Diagnostics: the Microsoft 365 fold appears only where Microsoft 365
+  Copilot is turned on. The Stop these emails page no longer points to email settings on
+  an install that sends no email.
+- Admins can set the month the financial year starts in (install default
+  `NUXT_FY_START_MONTH`, else January). Quarters and a new Year to date follow
+  it on every date range control; days stay UTC.
+- Ending a pursuit project now asks how it ended (optional, changeable later),
+  and Finance gains a cost of pursuit table by outcome for the financial year
+  to date, by project and never by person, with CSV. A won pursuit that
+  becomes billable keeps its outcome, and only its spend before the day of the
+  change counts as pursuit cost.
+- Rate cards: the new-card form shows what the card would change on the last
+  settled month's usage before you create it. Nothing is written.
+- Recording a reporting snapshot now shows a Ready to record? checklist (days
+  settled, bills arrived, unmatched spend, waiting placements), each linking
+  to where it is fixed. The checks advise and never block.
+- Business Unit page: "Ending in the next 30 days" lists the unit's projects
+  that end soon, the usage they carry a month, the people on them and what
+  follows; "How usage found its project" shows six months of how the unit's
+  usage reached a project, as a chart or a table.
+- Region report opens with a sentence; unit count charts use whole-number axes,
+  and "none recorded" replaces a comparison between zeros.
+- The budget forecast's rate driver now says what an average settled day costs
+  this month and last month, in dollars.
+- Your day on My usage now shows when each session worked, not just when it was
+  open. The "at once" peak counts working sessions, the busiest stretch always
+  has a length, the table gains an Active column, and a click on a chart
+  gridline now opens its day.
+- A project's managers are told 14 days before its last budget day when the
+  project carries on past it and no later budget exists: an alert on the project
+  page and an Inbox item. Renew it in one click at the last budget's monthly rate
+  through the project's end, with the total shown (the alert shows the project's
+  own recent average beside it), set a different budget, or say it is meant to end.
+  A top-up that runs past the budget counts as cover.
+- A new project's page shows its managers a "Getting started" strip for the first
+  14 days: budget set, members sending usage, a repo tagged, first tagged usage.
+- A project's "Budget against time" chart now shows where the budget changed:
+  the line steps up on the day a top-up was approved, a marker says the day and
+  the amount (up or down), and the chart and its table name who asked and who
+  approved. A top-up or an edit made directly says it had no request. A project whose budget did not change looks
+  as before.
+- On a project with agents (while agent run cost is on), "What the money bought"
+  lists the agents' run cost as its own line so the lines add up to the headline,
+  Top models says its share is of people's attributed spend, and the every-agent
+  panel follows the month the page shows.
+- Tag from the terminal: the `tag` prompt in Claude Code, and a new `tag` skill
+  in the Copilot plugin (tokenscope-copilot 0.1.33), list what is waiting for a
+  project grouped by the project TokenScope suggests (the same suggestions as
+  Home), up to 100 at a time and saying when more is waiting, and accept them in
+  one go once you say yes. Two new assistant tools,
+  `list_untagged` and `accept_suggestions`, do the work with the permissions you
+  already granted.
+- Ask for more budget from the terminal: the new `request_budget` assistant tool
+  shows a project's spend against its budget and files the same request as the
+  project page, for members only.
+- My usage: open any day on the daily spend chart to see it session by session,
+  one lane per session across the 24 UTC hours, with the busiest stretch called
+  out and a table view. Only you see it.
+- My projects: the velocity note now compares the last 7 settled days with the
+  weekly average of the 4 weeks before, so a week that has just started no
+  longer reads as a drop.
+- My usage: someone with no assignment and no default project now reads plainly
+  where their untagged usage goes.
+- Faster at scale: a project's own page, the usage reconciliation (one day of
+  a large estate now takes about half the time) and My usage for a person with
+  a very busy day stay quick on slower database hosts.
+- Faster first visit: Home and My usage start loading their figures while the
+  page itself is still arriving, and the app no longer fetches other pages'
+  code in the background on load. Nothing to configure.
+- Faster project suggestions on Home and My usage: settled days are read from
+  the daily session summary instead of every usage record of the last 30 days.
+  The suggestions now count whole UTC days, as the per-tool ones already did.
+- My usage: This quarter and Year to date read settled days from the daily
+  rollup, so they load in a few seconds instead of timing out, and the Your AI
+  panel no longer holds them up. With any range
+  other than one month, the page says "the selected range" rather than
+  "month to date".
+- Business Unit page: the unit cards for This quarter and Year to date read
+  settled days from the daily rollup too.
+- Ready to record? names each source that is still settling and the day it
+  settles, for example "the usage feeds until 5 Jan, the Anthropic bill until
+  31 Dec".
+- Upgrading: migration 0236 adds joint statistics on the daily usage rollup's
+  project and basis and analyses the table once. Nothing to configure.
+- Upgrading: migrations 0237 to 0240 run on deploy. They add the budget-end
+  acknowledgement, a lasting link from each allocation to the event that
+  created it (backfilled where it can be proven), the financial year setting
+  and the pursuit outcome. Optional: set `NUXT_FY_START_MONTH` (1 to 12) for
+  the financial year's default start month (on Azure, the Bicep parameter
+  `fyStartMonth`, which sets it); admins can change it in the app. No browser
+  cache clear is needed after this upgrade.
+
 ## v1.0.10 — 2026-12-04 (snapshot 9d17f640)
 
 - Business Unit opening, "Why the unit moved": use per person no longer counts

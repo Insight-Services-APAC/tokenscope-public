@@ -13,6 +13,7 @@ const TREE = [
   'server/utils/skill-prompts.gen.ts',
   'plugin/commands/setup.md',
   'copilot-plugin/skills/tokenscope-setup/SKILL.md',
+  'copilot-plugin/skills/tag/SKILL.md',
   'copilot-plugin/skills/project/SKILL.md',
   'copilot-plugin/skills/usage/SKILL.md',
 ]
@@ -51,6 +52,7 @@ describe.skipIf(PUBLIC_SNAPSHOT)('check-skill-prompts-sync', () => {
     'server/utils/skill-prompts.gen.ts',
     'plugin/commands/setup.md',
     'copilot-plugin/skills/tokenscope-setup/SKILL.md',
+    'copilot-plugin/skills/tag/SKILL.md',
     'copilot-plugin/skills/project/SKILL.md',
     'copilot-plugin/skills/usage/SKILL.md',
   ])('exits 1 naming %s when only that target drifts', (target) => {

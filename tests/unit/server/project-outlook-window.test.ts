@@ -25,6 +25,7 @@ vi.mock('../../../server/usage/consumption', () => ({
 vi.mock('../../../server/usage/rollup-gate', () => ({ resolveProjectOwnGate: async () => null }))
 vi.mock('../../../server/usage/project-outlook-reads', () => ({
   fetchProjectOutlookFacts: async () => seen.facts,
+  fetchProjectBudgetHistory: async () => [],
   fetchProjectFrameBudget: async (_tx: unknown, _id: string, span: unknown) => {
     seen.budgetSpan.push(span)
     return 1000

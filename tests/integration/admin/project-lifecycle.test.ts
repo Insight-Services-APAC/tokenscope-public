@@ -154,6 +154,19 @@ describe('DELETE — four-way emptiness (D4)', () => {
     expect(Number(left[0]!.ib)).toBe(0)
   })
 
+  it('deletes a project that carries a budget-end acknowledgement, which goes with it', async () => {
+    const id = await mkProject('PL-ACK')
+    const [evt] = await t.db.insert(schema.auditEvent).values({ eventType: 'project-budget-end-acknowledged', actorSystem: 'test', payload: {} }).returning()
+    await t.client.unsafe(
+      `INSERT INTO project_budget_end_ack (project_id, budget_end_day, acknowledged_by, audit_event_id) VALUES ('${id}', '2026-12-31', '${devId}', '${evt!.id}')`,
+    )
+    const out = await deleteHandler(ev({ method: 'DELETE', id, session: adminA() }))
+    expect((out as { deleted: boolean }).deleted).toBe(true)
+    expect(await exists(id)).toBe(false)
+    const left = await t.client<{ n: string }[]>`SELECT COUNT(*)::text AS n FROM project_budget_end_ack WHERE project_id = ${id}::uuid`
+    expect(Number(left[0]!.n)).toBe(0)
+  })
+
   it('refuses to delete a project with a tagged repo (409, hard blocker)', async () => {
     const id = await mkProject('PL-REPO')
     await t.client.unsafe(

@@ -8,6 +8,7 @@ import type { Session } from '../../../server/utils/auth'
 import listGet from '../../../server/api/v1/admin/rate-cards/index.get'
 import createPost from '../../../server/api/v1/admin/rate-cards/index.post'
 import retirePost from '../../../server/api/v1/admin/rate-cards/[id]/retire.post'
+import previewPost from '../../../server/api/v1/admin/rate-cards/preview.post'
 
 let t: TestDb
 let regionId: string
@@ -348,5 +349,82 @@ describe('retire — one-shot, scoped, audited', () => {
     await expect(
       retirePost(ev({ method: 'POST', session: finops(), params: { id: 'not-a-uuid' } })),
     ).rejects.toMatchObject({ statusCode: 400 })
+  })
+})
+
+type PreviewResult = {
+  estimate: boolean
+  month: string
+  has_usage: boolean
+  now_usd: number
+  new_usd: number
+  change_usd: number
+  lines: { label: string; now_usd: number; new_usd: number }[]
+  other: unknown
+}
+
+describe('preview — last settled month under the card in force and the draft', () => {
+  const SCOPE = 'anthropic:claude-code'
+  const day = (d: string) => new Date(`${d}T00:00:00Z`)
+
+  function previewEv(body: unknown, session: Session) {
+    const e = ev({ method: 'POST', body, session }) as unknown as { context: Record<string, unknown> }
+    e.context.serverClock = { now: '2026-12-08T10:00:00.000Z', today: '2026-12-08', settledThrough: '2026-12-07' }
+    return e as unknown as Parameters<typeof createPost>[0]
+  }
+  const draft = (over: Record<string, unknown> = {}) => ({
+    scope_key: SCOPE,
+    region_id: regionId,
+    effective: '[2027-01-01,2027-02-01)',
+    basis: 'list',
+    provenance: { source: 'test' },
+    lines: [{ unit: 'input', unit_qty: 1_000_000, unit_cost_usd: '5.00', model: null }],
+    ...over,
+  })
+
+  beforeAll(async () => {
+    const card = (effective: string, cost: string) => createPost(ev({
+      method: 'POST',
+      body: draft({ effective, lines: [{ unit: 'input', unit_qty: 1_000_000, unit_cost_usd: cost, model: null }] }),
+      session: admin(),
+    }))
+    await card('[2026-10-01,2026-11-16)', '3.00')
+    await card('[2026-11-16,2027-01-01)', '4.00')
+    const row = (d: string, rid: string, tool: string, tokens: bigint) => ({
+      periodStart: day(d), teammateId: finopsId, regionId: rid, orgUnitId: ouId, tool,
+      model: 'm1', tokenType: 'input', totalTokens: tokens, totalCostUsd: '0', recordCount: 1,
+    })
+    await t.db.insert(schema.spendRollupDaily).values([
+      row('2026-11-10', regionId, 'claude-code', 1_000_000n),
+      row('2026-11-20', regionId, 'claude-code', 1_000_000n),
+      row('2026-12-02', regionId, 'claude-code', 9_000_000n),
+      row('2026-11-12', regionId, 'tool-other', 9_000_000n),
+      row('2026-11-12', otherRegionId, 'claude-code', 2_000_000n),
+    ])
+  }, 60_000)
+
+  it('costs the settled month per day under the card in force then and under the draft; writes nothing', async () => {
+    const cardsBefore = await cardCount(SCOPE)
+    const res = (await previewPost(previewEv(draft(), admin()))) as unknown as PreviewResult
+    expect(res.estimate).toBe(true)
+    expect(res.month).toBe('2026-11')
+    expect(res.has_usage).toBe(true)
+    expect(res.now_usd).toBeCloseTo(3 + 4, 6)
+    expect(res.new_usd).toBeCloseTo(10, 6)
+    expect(res.lines[0]!.label).toBe('m1, input tokens')
+    expect(await cardCount(SCOPE)).toBe(cardsBefore)
+  })
+
+  it('a global draft needs a platform admin, and a region draft needs that region', async () => {
+    await expect(previewPost(previewEv(draft({ region_id: null }), admin()))).rejects.toMatchObject({ statusCode: 403 })
+    await expect(previewPost(previewEv(draft({ region_id: otherRegionId }), admin()))).rejects.toMatchObject({ statusCode: 403 })
+  })
+
+  it('a scope the pricing worker does not resolve prices nothing, so there is nothing to compare', async () => {
+    for (const scope_key of ['acme:claude-code', 'github:copilot-cli']) {
+      const res = (await previewPost(previewEv(draft({ scope_key }), admin()))) as unknown as PreviewResult & { not_priced: boolean }
+      expect(res.not_priced).toBe(true)
+      expect(res.has_usage).toBe(false)
+    }
   })
 })

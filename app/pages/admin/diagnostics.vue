@@ -2,13 +2,14 @@
 import M365DiagnosticsRow from '../../components/m365/DiagnosticsRow.vue'
 import { statsWindowLabel, analyzeLabel } from '~/utils/db-stats-labels'
 
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import type { AbDecompositionTermName } from '#shared/usage/ab-decomposition-terms'
 import type { UnhomedCause } from '#shared/usage/unhomed-causes'
 import { REPORT_VISIBILITY_PERSONAS } from '#shared/auth/report-visibility'
 import { fmtInstant, fmtTimeAgo } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
+import { useM365Offered } from '../../composables/useM365'
 import { workRollup, workerCountersInWords, type AreaStatus } from '#shared/diagnostics/health-rollup'
 import { directoryReadWords } from '#shared/admin/directory-read-health'
 import { workerLabel } from '#shared/workers/worker-labels'
@@ -169,6 +170,14 @@ const isAdmin = computed(() => {
   const r = session.value?.role
   return r === 'admin' || r === 'platform-admin'
 })
+
+const { offered: m365Offered } = useM365Offered()
+const mountedInBrowser = ref(false)
+onMounted(() => {
+  mountedInBrowser.value = true
+})
+// why(invariant): the capabilities read can settle after the server drew the page, so the Microsoft 365 line waits for the browser to mount, and an install without the preview draws no heading at all
+const showM365 = computed(() => mountedInBrowser.value && session.value?.role === 'platform-admin' && m365Offered.value)
 
 const canSeeEstateFinance = computed(() => {
   const r = session.value?.role
@@ -1171,7 +1180,7 @@ const probesArea = computed(() => {
 })
 const lineStatuses = computed<AreaStatus[]>(() => [
   pipelineArea.value.status, lastSyncArea.value.status, workArea.value.status, 'unknown', databaseArea.value.status,
-  costingArea.value.status, probesArea.value.status, 'unknown', ...(session.value?.role === 'platform-admin' ? ['unknown' as AreaStatus] : []),
+  costingArea.value.status, probesArea.value.status, 'unknown', ...(showM365.value ? ['unknown' as AreaStatus] : []),
 ])
 const healthyLines = computed(() => lineStatuses.value.filter((x) => x === 'ok').length)
 const uncheckedLines = computed(() => lineStatuses.value.filter((x) => x === 'unknown').length)
@@ -1675,7 +1684,7 @@ const anyAreaProblem = computed(() =>
 <AdminArrivalsTodayLine :enabled="isAdmin" />
           </div>
         </AdminHealthFold>
-        <AdminHealthFold v-if="session?.role === 'platform-admin'" :title="'Microsoft 365'" :status="'unknown'" :lazy="true"  testid="admin-health-m365">
+        <AdminHealthFold v-if="showM365" :title="'Microsoft 365'" :status="'unknown'" :lazy="true"  testid="admin-health-m365">
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
 <M365DiagnosticsRow />
           </div>

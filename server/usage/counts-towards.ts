@@ -19,6 +19,7 @@ export interface CountsTowardsKeys {
   dayIds: readonly string[]
   m365SessionIds?: readonly string[]
   tool?: string
+  bounds?: { from: string; to: string }
 }
 
 export type CountsTowardsKind = 'session' | 'provider-day' | 'm365-session'
@@ -62,6 +63,7 @@ export function countsTowardsStatement(teammateId: string, keys: CountsTowardsKe
        WHERE ar.teammate_id = ${teammateId}::uuid
          AND (ar.claude_session_id IN (${list(keys.sessionIds)}) ${legacyArm})
          ${keys.tool ? sql`AND ar.tool = ${keys.tool}` : sql``}
+         ${keys.bounds ? sql`AND ar.ts_event >= ${keys.bounds.from}::timestamptz AND ar.ts_event < ${keys.bounds.to}::timestamptz` : sql``}
        GROUP BY 1, 2, 3, 4, 5, 6`)
   }
   if (keys.dayIds.length > 0) {

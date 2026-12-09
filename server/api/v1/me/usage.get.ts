@@ -57,9 +57,10 @@ import {
 } from '../../../usage/me-usage-window'
 import { requestClock } from '../../../utils/request-clock'
 import { ackAndTrialRows, composeInsights, insightWindow as insightWindowFor } from '../../../usage/my-insights'
-import { resolveRollupCoverage, resolveRollupGates } from '../../../usage/rollup-gate'
+import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { withLiveCopy } from '../../../usage/me-live-copy'
 import { timePhase } from '../../../observability/request-timing'
+import { raiseSortMemory } from '../../../db/sort-memory'
 
 
 
@@ -77,8 +78,7 @@ export default defineEventHandler(async (event) => {
   const lane = parseSpendLens(parsed.lane)
 
   return await withRequestRls(event, async (rtx) => {
-    // why(perf): a busy person's live day sorts tens of thousands of rows, which spilled to disk at Postgres's 4 MB default; raised for this transaction only, never lowered
-    await rtx.execute(sql`SELECT set_config('work_mem', '16MB', true) WHERE pg_size_bytes(current_setting('work_mem')) < pg_size_bytes('16MB')`)
+    await raiseSortMemory(rtx)
     const tx = batchedReads(rtx)
     const clock = requestClock(event)
     const now = new Date(clock.now)
@@ -113,7 +113,7 @@ export default defineEventHandler(async (event) => {
       withLiveCopy(
         tx,
         teammateId,
-        await resolveRollupGates(tx, await rollupCoverageP, gateWindows, nowIso, teammateId, ['mtd', 'page']),
+        await resolveClosedWindowGates(tx, await rollupCoverageP, gateWindows, nowIso, teammateId, ['mtd', 'page']),
         gateWindows,
       ))()
     const mtdGateP = (async () => (await gatesP)[0] ?? null)()
@@ -157,7 +157,7 @@ export default defineEventHandler(async (event) => {
     const windowNoProjectP = timePhase('u-unallocated', async () =>
       getUnallocatedSummary(tx, teammateId, resolved.startIso, Number((await baseAllowanceUsd(tx)).toFixed(2)), clampedEnd, await rollupGateP),
     )
-    const totalsBasisP = timePhase('u-totals-basis', () => projectTotalsBasis(tx, nowIso, spendWindow))
+    const totalsBasisP = timePhase('u-totals-basis', () => projectTotalsBasis(tx, nowIso, spendWindow, { pastHorizon: true }))
 
     const projectsP = (async () => {
       const [windowProjects, totalsBasis] = await Promise.all([windowProjectsP, totalsBasisP])
@@ -194,7 +194,7 @@ export default defineEventHandler(async (event) => {
         resolved.monthRange!,
         new Date(`${currentDaily.frontierDay}T00:00:00.000Z`),
       )
-      const [prevGate] = await resolveRollupGates(
+      const [prevGate] = await resolveClosedWindowGates(
         tx,
         await rollupCoverageP,
         [prevWindow],

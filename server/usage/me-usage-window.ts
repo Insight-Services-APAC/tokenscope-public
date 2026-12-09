@@ -331,7 +331,7 @@ export async function teammateClaudeWindow(
 }
 
 export const DELTA_TOO_EARLY = 'too early to compare'
-export const DELTA_CUSTOM_RANGE = 'no month-on-month for a custom range'
+export const DELTA_CUSTOM_RANGE = 'month-on-month shows only under a month window'
 
 export const DELTA_MIN_ELAPSED_DAYS = 3
 

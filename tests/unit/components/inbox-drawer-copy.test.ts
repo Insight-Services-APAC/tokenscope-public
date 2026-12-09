@@ -373,3 +373,13 @@ describe('an assignment about to end: its own last day, or one of its projects e
     expect([happened, means, todo].join(' ')).not.toMatch(/—|cost cent|platform admin/i)
   })
 })
+
+describe('the budget-ending drawer', () => {
+  it('names the last budget day and the project end, and opens the project', () => {
+    const copy = drawerCopy({ ...withTargets('budget-ending'), body: { projectName: 'Harbour', lastBudgetDay: '2026-12-31', projectLastDay: '2027-03-31' } } as never)
+    const text = JSON.stringify(copy)
+    expect(text).toContain('Harbour')
+    expect(text).toContain('no later budget is set')
+    expect(primaryAction({ ...withTargets('budget-ending') } as never)?.label).toBe('Open project')
+  })
+})

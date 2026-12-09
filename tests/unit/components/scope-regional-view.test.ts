@@ -164,6 +164,66 @@ describe('ScopeRegionalView — the four exclusive states', () => {
     expect(w.find('[data-testid="export-csv-button"]').exists()).toBe(true)
   })
 
+  it('opens with one sentence built from the tiles figures, and follows the range', () => {
+    const month = mount(ScopeRegionalView, {
+      props: { ...baseProps, report: makeReport({ meta: { ...makeReport().meta, settledThrough: '2026-07-09' }, kpis: { ...makeReport().kpis, momDeltaPct: 0.04 }, forecast: { dayOfMonth: 10, daysInMonth: 31 } as never }), pending: false },
+      global,
+    })
+    expect(month.find('[data-testid="regional-opening"]').text()).toContain('Region A has used $50 so far in July 2026, 4% more than at the same day last month.')
+    const range = mount(ScopeRegionalView, {
+      props: { ...baseProps, report: makeReport({ meta: { ...makeReport().meta, range: { from: '2026-07-01', to: '2026-07-05' } } }), pending: false },
+      global,
+    })
+    const text = range.find('[data-testid="regional-opening"]').text()
+    expect(text).toContain('from 2026-07-01 to 2026-07-05')
+    expect(text).not.toMatch(/more than|less than/)
+  })
+
+  it('the opening names the viewer\'s scope, reads the month from the server clock, and names leaders only on the headline basis', () => {
+    const opening = (over: Parameters<typeof makeReport>[0]) =>
+      mount(ScopeRegionalView, { props: { ...baseProps, report: makeReport(over), pending: false }, global }).find('[data-testid="regional-opening"]').text()
+    const scoped = opening({ budgetCoverage: { ...makeReport().budgetCoverage, scopeLabel: 'Platform Engineering' } })
+    expect(scoped.startsWith('Platform Engineering has used')).toBe(true)
+    const noForecast = opening({ meta: { ...makeReport().meta, settledThrough: '2026-07-09' }, forecast: null as never })
+    expect(noForecast).toContain('so far in July 2026')
+    const past = opening({ meta: { ...makeReport().meta, asOfDate: '2026-07-31', settledThrough: '2026-08-20' }, kpis: { ...makeReport().kpis, momDeltaPct: 0.1 } })
+    expect(past).toContain('in July 2026, 10% more than the month before')
+    const shorter = opening({ meta: { ...makeReport().meta, month: '2026-06', asOfDate: '2026-06-30', settledThrough: '2026-08-20' }, kpis: { ...makeReport().kpis, momDeltaPct: 0.1 } })
+    const early = opening({ meta: { ...makeReport().meta, month: '2026-07', asOfDate: '2026-07-05', settledThrough: '2026-08-20' }, kpis: { ...makeReport().kpis, momDeltaPct: 0.1 } })
+    expect(early).toContain('10% more than the same days of the month before')
+    expect(shorter).toContain('10% more than the same days of the month before')
+    const unattributed = opening({
+      practices: [
+        { key: 'unattributed', label: 'Unattributed', value: 80, spendClass: 'indicative', isDefault: false },
+        { key: 'a', label: 'Practice A', value: 12, spendClass: 'indicative', isDefault: false },
+        { key: 'b', label: 'Practice B', value: 8, spendClass: 'indicative', isDefault: false },
+      ] as never,
+    })
+    expect(unattributed).not.toMatch(/practices? makes? up/)
+  })
+
+  it('names no Business Unit leaders while the headline leaves out part-month Copilot charges the rank still holds', () => {
+    const rank = [
+      { key: 'x', label: 'Unit X', value: 980 },
+      { key: 'y', label: 'Unit Y', value: 20 },
+    ]
+    const text = (partial: boolean) =>
+      mount(ScopeRegionalView, {
+        props: {
+          ...baseProps,
+          lane: 'chargeback',
+          pending: false,
+          report: makeReport({
+            chargebackByCostCentre: rank,
+            copilot: { ...makeReport().copilot, partialMonthUnavailable: partial },
+          }),
+        },
+        global,
+      }).find('[data-testid="regional-opening"]').text()
+    expect(text(false)).toContain('makes up 98% of it')
+    expect(text(true)).not.toContain('makes up')
+  })
+
   it('requirement 5: every provider clock survives, inside the ONE notes disclosure', () => {
     const w = mount(ScopeRegionalView, { props: { ...baseProps, report: makeReport(), pending: false }, global })
     expect(w.find('[data-testid="regional-settling"]').exists()).toBe(true)

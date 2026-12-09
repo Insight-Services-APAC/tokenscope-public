@@ -108,8 +108,10 @@ export async function reconcileUnaccountedUsage(
         )`
     await tx.execute(sql`
       WITH parent AS (${parentScope}),
+      -- why(perf): carries the parent row with it, so nothing joins parent back by id; the planner guesses a handful of rows on both sides and that join compared every pair
       api_model AS (
-        SELECT p.id, btrim(f.model) AS model,
+        SELECT p.id, p.teammate_id, p.day, p.tool, p.cost_usd AS r_usd, p.tokens AS r_tok,
+               btrim(f.model) AS model,
                SUM(f.cost_usd) AS api_usd,
                SUM(COALESCE(f.input_tokens, 0) + COALESCE(f.output_tokens, 0))
                  FILTER (WHERE f.cost_type IS NULL) AS api_tokens
@@ -117,7 +119,7 @@ export async function reconcileUnaccountedUsage(
         JOIN provider_usage_fact f
           ON f.teammate_id = p.teammate_id AND f.date = p.day AND f.tool = p.tool
         WHERE f.model IS NOT NULL
-        GROUP BY p.id, btrim(f.model)
+        GROUP BY p.id, p.teammate_id, p.day, p.tool, p.cost_usd, p.tokens, btrim(f.model)
       ),
       otel_model AS (${corroboratedOtelDaily({
         startExpr: sql`${opts.startDate}::date::timestamptz`,
@@ -128,14 +130,13 @@ export async function reconcileUnaccountedUsage(
         withModel: true,
       })}),
       floored AS (
-        SELECT p.id, a.model,
-               p.cost_usd AS r_usd, p.tokens AS r_tok,
+        SELECT a.id, a.model,
+               a.r_usd, a.r_tok,
                GREATEST(0, COALESCE(a.api_usd, 0) - COALESCE(o.otel_usd, 0)) AS f_usd,
                GREATEST(0, COALESCE(a.api_tokens, 0) - COALESCE(o.otel_tokens, 0)) AS f_tok
-        FROM parent p
-        JOIN api_model a ON a.id = p.id
+        FROM api_model a
         LEFT JOIN otel_model o
-          ON o.teammate_id = p.teammate_id AND o.day = p.day AND o.tool = p.tool
+          ON o.teammate_id = a.teammate_id AND o.day = a.day AND o.tool = a.tool
          AND o.model = a.model
       ),
       alloc AS (
@@ -155,7 +156,8 @@ export async function reconcileUnaccountedUsage(
         DELETE FROM unaccounted_usage_model m
          USING parent p
          WHERE m.unaccounted_usage_id = p.id
-           AND NOT EXISTS (SELECT 1 FROM wanted w WHERE w.id = m.unaccounted_usage_id AND w.model = m.model)
+           -- why(perf): NOT IN over a list the planner thinks is small is a hashed lookup; NOT EXISTS against the same misjudged list became a loop over every pair. Neither column is ever NULL, so the two mean the same
+           AND (m.unaccounted_usage_id, m.model) NOT IN (SELECT w.id, w.model FROM wanted w)
         RETURNING m.unaccounted_usage_id AS id
       ),
       put AS (

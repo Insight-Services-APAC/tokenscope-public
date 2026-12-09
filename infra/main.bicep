@@ -59,10 +59,15 @@ param anthropicApiEndpoint string = ''
 @description('Preview features this deployment offers (NUXT_PREVIEW_FEATURES): a comma-separated list of switch keys. Empty (the default) = no preview exists here: no admin page, no switch, nothing shown. An offered preview is still off until a platform admin turns it on.')
 param previewFeatures string = ''
 
-@description('Install default for "Warn when a top-up is more than", in USD (NUXT_TOPUP_WARN_USD). A top-up above it is still allowed, after a red warning and an audit entry. A platform admin can change it in Admin, Settings. Whole dollars from 1 to 1000000; default 50000.')
+@description('Install default for "Warn when a top-up is more than", in USD (NUXT_TOPUP_WARN_USD). A top-up above it is still allowed, after a red warning and an audit entry. A platform admin can change it in Admin, Settings, Thresholds & lifecycle (the project lifecycle page). Whole dollars from 1 to 1000000; default 50000.')
 @minValue(1)
 @maxValue(1000000)
 param topupWarnUsd int = 50000
+
+@description('Install default for the month the financial year starts in (NUXT_FY_START_MONTH), 1 to 12. "This quarter" and "Year to date" on every screen follow it; days stay UTC. A platform admin can change it in Admin, Settings. Default 1 (January).')
+@minValue(1)
+@maxValue(12)
+param fyStartMonth int = 1
 
 // ── Database (secrets) ───────────────────────────────────────────────
 
@@ -916,6 +921,7 @@ module containerApp 'modules/container-app.bicep' = {
     anthropicApiEndpoint: anthropicApiEndpoint
     previewFeatures: previewFeatures
     topupWarnUsd: topupWarnUsd
+    fyStartMonth: fyStartMonth
     tags: tags
   }
   dependsOn: [

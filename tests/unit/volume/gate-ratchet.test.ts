@@ -184,7 +184,7 @@ describe('volume gate ratchet', () => {
 
   it('only the per-person routes carry a statement ratchet', () => {
     const ratcheted = GATE_ROUTES.filter((r) => r.statementRatchet !== undefined).map((r) => r.id)
-    expect(ratcheted).toEqual(['me/usage', 'me/home', 'me/activity/export'])
+    expect(ratcheted).toEqual(['reports/teammate/[id]', 'me/usage', 'me/usage (whole seed range)', 'me/cost-centres (whole seed range)', 'me/home', 'me/activity/export'])
   })
 })
 

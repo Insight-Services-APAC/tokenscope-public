@@ -9,6 +9,7 @@ import { resetReportCache } from '../../../server/reporting/report-cache'
 export interface CapturedStatement {
   text: string
   params: unknown[]
+  sentAt?: number
 }
 
 export interface CapturingDb {
@@ -30,7 +31,7 @@ export function createCapturingDb(url: string, connection: Record<string, string
     schema,
     logger: {
       logQuery(text: string, params: unknown[]) {
-        sink.push({ text, params })
+        sink.push({ text, params, sentAt: performance.now() })
       },
     },
   })
@@ -73,7 +74,7 @@ function groupSort(label: string, g: SortGroups | undefined): string {
   )
 }
 
-interface PlanNode {
+export interface PlanNode {
   'Node Type': string
   'Relation Name'?: string
   'Index Name'?: string
@@ -548,4 +549,57 @@ export async function explainAnalyzedText(
     if (err !== rollback) return `could not explain analyze: ${(err as Error).message}`
   }
   return plan
+}
+
+// why(perf): statements of one transaction run one after another, so the gap to the next one sent is a statement's share of the run
+export function statementGaps(statements: CapturedStatement[], endedAt: number): number[] {
+  return statements.map((st, i) => {
+    const next = statements[i + 1]?.sentAt ?? endedAt
+    return st.sentAt === undefined ? 0 : Math.max(0, Math.round(next - st.sentAt))
+  })
+}
+
+const NOT_EXPLAINABLE = /^\s*(?:lock|set|savepoint|release|begin|commit|rollback)\b/i
+
+// why(perf): EXPLAIN ANALYZE runs each write, so a rolled-back replay in order sees the state the real run saw
+export interface AnalyzedReplay {
+  plans: string[]
+  error: { statement: number; message: string } | null
+}
+
+export async function replayAnalyzed(client: CapturingDb['client'], statements: CapturedStatement[]): Promise<AnalyzedReplay> {
+  const rollback = new Error('replay-analyzed: roll back')
+  const plans: string[] = []
+  try {
+    await client.begin(async (tx) => {
+      for (const st of statements) {
+        if (NOT_EXPLAINABLE.test(st.text)) {
+          await tx.unsafe(st.text, st.params as never[])
+          plans.push('')
+          continue
+        }
+        const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${st.text}`, st.params as never[])
+        plans.push(rows.map((row) => String((row as Record<string, unknown>)['QUERY PLAN'])).join('\n'))
+      }
+      throw rollback
+    })
+  } catch (err) {
+    if (err !== rollback) return { plans, error: { statement: plans.length + 1, message: (err as Error).message } }
+  }
+  return { plans, error: null }
+}
+
+// why(perf): a fixed CPU sum (streamed through the SELECT list, so it never touches disk) and a fixed on-disk sort, logged beside a timing, tell a slow runner from a slow query
+export async function runnerCalibration(client: CapturingDb['client']): Promise<{ cpuMs: number; spillMs: number }> {
+  const t0 = performance.now()
+  await client.unsafe('SELECT sum(x) FROM (SELECT generate_series(1, 3000000) AS x) s')
+  const cpuMs = Math.round(performance.now() - t0)
+  let spillMs = -1
+  await client.begin(async (tx) => {
+    await tx.unsafe("SET LOCAL work_mem = '64kB'")
+    const t1 = performance.now()
+    await tx.unsafe('SELECT count(*) FROM (SELECT x FROM generate_series(1, 1000000) x ORDER BY x DESC OFFSET 0) s')
+    spillMs = Math.round(performance.now() - t1)
+  })
+  return { cpuMs, spillMs }
 }

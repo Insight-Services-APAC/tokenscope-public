@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed } from 'vue'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../../composables/useReportState'
 import ReportSkeleton from '../../../components/reporting/ReportSkeleton.vue'
@@ -111,7 +112,7 @@ const windowWord = computed(() => {
   const w = data.value?.window
   if (!w) return ''
   if (!w.is_month) return `${w.from} → ${w.to}`
-  return new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+  return dateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
     new Date(Date.parse(`${w.month}-01T00:00:00Z`)),
   )
 })

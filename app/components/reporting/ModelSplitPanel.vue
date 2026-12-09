@@ -13,8 +13,10 @@ const props = withDefaults(
     lane?: MeasureLane
     billedLane?: BilledLaneMeta
     topN?: number
+    // why(invariant): a caller whose page total also holds money no model explains (agent run cost) names the narrower base here, so the share never reads as a share of the whole page.
+    denominatorWord?: string
   }>(),
-  { denominatorUsd: null, lane: 'attributed', billedLane: undefined, topN: 10 },
+  { denominatorUsd: null, lane: 'attributed', billedLane: undefined, topN: 10, denominatorWord: undefined },
 )
 
 const isBilled = computed(() => props.lane === 'billed')
@@ -122,7 +124,7 @@ const emptyCopy = computed(() => {
     >
       <span data-testid="model-split-footer-named">
         Models named for <b class="text-carbon-2">{{ fmtUsd(coverage.namedUsd) }}</b>
-        · {{ fmtPct(coverage.namedShare) }} of {{ laneWord }} spend</span
+        · {{ fmtPct(coverage.namedShare) }} of {{ denominatorWord ?? `${laneWord} spend` }}</span
       ><span
         v-if="coverage.dayGrainUsd > 0"
         data-testid="model-split-footer-day-grain"

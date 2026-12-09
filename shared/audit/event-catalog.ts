@@ -250,6 +250,7 @@ const CATALOG: Record<string, CatalogEntry> = {
     text: (c) =>
       `removed ${str(c.payload, 'email') ?? 'a person'} from ${c.subject ?? 'a project'}`,
   },
+  'project-budget-end-acknowledged': { area: 'Projects', text: (c) => `said the budget on ${c.subject ?? 'a project'} is meant to end` },
   'project-asked-member': { area: 'Projects', text: (c) => `asked a member about their usage on ${c.subject ?? 'a project'}` },
   'project-member-role-changed': {
     area: 'Projects',
@@ -712,6 +713,10 @@ const CATALOG: Record<string, CatalogEntry> = {
     area: 'Settings',
     text: (c) =>
       `chose ${str(c.payload, 'choice') ?? 'to go ahead'} after seeing this warning: "${str(c.payload, 'warning') ?? 'a warning'}"`,
+  },
+  'financial-year-setting-updated': {
+    area: 'Settings',
+    text: () => 'changed the month the financial year starts in',
   },
   'topup-warning-setting-updated': {
     area: 'Settings',

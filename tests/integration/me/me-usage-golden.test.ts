@@ -255,7 +255,8 @@ describe('page_freshness.settled_source', () => {
       page_freshness: { settled_source: SettledSource }
     }
     expect(april.page_freshness.settled_source.page).toBe('rollup')
-    expect(april.page_freshness.settled_source.previous_period).toBe('view')
+    // why(perf): March starts before the 62-day sweep horizon; its days are served by the rollup on its write signals, as the recap's month before is.
+    expect(april.page_freshness.settled_source.previous_period).toBe('rollup')
 
     const from = new Date(KO_NOW.getTime() - 35 * 86_400_000).toISOString().slice(0, 10)
     const to = new Date(KO_NOW.getTime() - 31 * 86_400_000).toISOString().slice(0, 10)
@@ -268,11 +269,74 @@ describe('page_freshness.settled_source', () => {
 
   it('reports the MONTH-TO-DATE basis separately from the page basis', async () => {
     const past = new Date(KO_NOW.getTime() - 200 * 86_400_000).toISOString().slice(0, 7)
-    const res = (await handler(ev(`month=${past}`, devSession()))) as unknown as {
-      page_freshness: { settled_source: SettledSource }
+    // why(invariant): a rebuild pending on the old month sends its page basis raw while the month to date stays on the rollup, so the two bases are shown to be reported apart.
+    await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+      VALUES ('golden-past', ${[ids.alice]}::uuid[], ${`${past}-10`}::date, ${`${past}-10`}::date, 'test')`
+    try {
+      const res = (await handler(ev(`month=${past}`, devSession()))) as unknown as {
+        page_freshness: { settled_source: SettledSource }
+      }
+      expect(res.page_freshness.settled_source.page).toBe('view')
+      expect(res.page_freshness.settled_source.month_to_date).toBe('rollup')
+    } finally {
+      await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = 'golden-past'`
     }
-    expect(res.page_freshness.settled_source.page).toBe('view')
-    expect(res.page_freshness.settled_source.month_to_date).toBe('rollup')
+  })
+
+  it('a range starting before the sweep horizon and running to today (Year to date) is read from the rollup, with the same figures as raw', async () => {
+    // why(invariant): usage on older days, before the 14 March horizon, so a reader that dropped or doubled them changes the figures.
+    const inst = await t.client<{ id: string }[]>`
+      SELECT instance_id::text AS id FROM attribution_record
+       WHERE teammate_id = ${ids.alice}::uuid LIMIT 1`
+    for (const [day, cost] of [
+      ['2026-01-20T09:00:00Z', 17],
+      ['2026-02-10T09:00:00Z', 19],
+      ['2026-03-13T23:30:00Z', 23],
+    ] as const) {
+      await t.client`
+        INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
+           tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event,
+           claude_session_id)
+        VALUES (${inst[0]!.id}::uuid, ${ids.alice}::uuid, ${ids.regionApac}::uuid,
+                ${ids.uApacCto}::uuid, ${ids.uApacCto}::uuid, ${ids.projScholarship}::uuid,
+                'claude-code', 'claude-sonnet-4-6', 'input', 1000, ${cost}, 'tier-1',
+                'estimated', ${day}::timestamptz, ${'conv-older-' + day})`
+    }
+    await buildUsageRollup(t.db)
+    const query = 'from=2026-01-01&to=2026-05-15'
+    try {
+      const gated = (await handler(ev(query, devSession()))) as unknown as {
+        page_freshness: { settled_source: SettledSource }
+        where_it_went: { totals_freshness: { state: string } | null }
+      }
+      expect(gated.page_freshness.settled_source.page).toBe('rollup')
+      expect(gated.where_it_went.totals_freshness, 'the project totals read the rollup past the horizon, with their "as of" line').not.toBeNull()
+      // why(invariant): the raw side reads no rollup at all (no run shuts the page gate, no backfill marker shuts the project totals basis), so it has no "as of" line; the comparison is of the figures.
+      const figures = (r: unknown) => JSON.parse(JSON.stringify(normalise(r), (k, v) => (k === 'totals_freshness' ? undefined : v)))
+      const [marker] = await t.client<{ value: string }[]>`
+        SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+      await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+      await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+      try {
+        const raw = (await handler(ev(query, devSession()))) as unknown as {
+          page_freshness: { settled_source: SettledSource }
+          where_it_went: { totals_freshness: unknown }
+        }
+        expect(raw.page_freshness.settled_source.page, 'the coverage shut, or the comparison proves nothing').toBe('view')
+        expect(raw.where_it_went.totals_freshness, 'the project totals read raw, or the comparison proves nothing for them').toBeNull()
+        const fromHorizon = await handler(ev('from=2026-03-14&to=2026-05-15', devSession()))
+        expect(normalise(raw), 'the older days carry usage, or the comparison proves nothing').not.toEqual(normalise(fromHorizon))
+        expect(figures(gated)).toEqual(figures(raw))
+      } finally {
+        await t.client`INSERT INTO worker_run (worker_name, status, started_at)
+          VALUES ('usage-rollup', 'success', now())`
+        await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'backfill-complete', ${marker!.value})`
+      }
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id LIKE 'conv-older-%'`
+      await buildUsageRollup(t.db)
+    }
   })
 })
 

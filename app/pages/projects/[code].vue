@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed, nextTick, onMounted, ref, watch, watchEffect, type ComponentPublicInstance } from 'vue'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../composables/useReportState'
 import { modelDisplay } from '../../composables/useModelDisplay'
@@ -21,6 +22,9 @@ import ManagePanel, { type ManageTab } from '../../components/projects/ManagePan
 import BudgetRequestCard from '../../components/projects/BudgetRequestCard.vue'
 import ProjectCloseOut from '../../components/projects/ProjectCloseOut.vue'
 import UseInRepo from '../../components/projects/UseInRepo.vue'
+import BudgetEndAlert from '../../components/projects/BudgetEndAlert.vue'
+import GettingStarted from '../../components/projects/GettingStarted.vue'
+import type { ProjectSetupResponse } from '#shared/projects/setup'
 import AskAboutChange from '../../components/projects/AskAboutChange.vue'
 import ProjectOutlook from '../../components/projects/ProjectOutlook.vue'
 import ProjectAgents from '../../components/projects/ProjectAgents.vue'
@@ -70,6 +74,7 @@ interface ProjectResp {
     display_name: string
     type: string
     wbs_code: string | null
+    pursuit_outcome?: string | null
     end_date: string | null
     ended: boolean
   }
@@ -263,22 +268,38 @@ const outlookState = computed<'loading' | 'error' | 'ready'>(() =>
 )
 // why(invariant): the agent section is fetched only when the outlook says agents are linked, so an install without the source, or a project without agents, never asks.
 const hasAgents = computed(() => (outlook.value?.agents_linked ?? 0) > 0)
-const { data: agentSection, refresh: refreshAgents } = await useFetch<ProjectAgentsResponse>(
+const { data: agentSection, error: agentsError, refresh: refreshAgents } = await useFetch<ProjectAgentsResponse>(
   () =>
     data.value
       ? `/api/v1/me/projects/${encodeURIComponent(code.value)}/agents`
       : `/api/v1/reports/project/${encodeURIComponent(code.value)}/agents`,
-  { lazy: true, immediate: false, watch: false },
+  { query: { month: computed(() => rs.month.value ?? undefined) }, lazy: true, immediate: false, watch: false },
 )
 watch(hasAgents, (on) => { if (on) void refreshAgents() }, { immediate: true })
+// why(invariant): with agent run cost on the page the model split measures against the people's attributed spend and says so, because the page total also holds money no model explains; without it the wording is what it was.
+const modelBaseWord = computed(() => (hasAgents.value || data.value?.agent != null ? "people's attributed spend" : undefined))
+// why(invariant): the every-agent panel is read again when the page's month changes, so it never shows another month than the page.
+watch(() => rs.month.value, () => { if (hasAgents.value) void refreshAgents() })
 async function onManaged() {
   // why(invariant): a budget change moves the monthly budget line in the agents section too, so it is read again whenever agents are linked.
   forgetCloseOut()
-  await Promise.all([refreshProject?.(), refreshBudgetRequests?.(), refreshOutlook?.(), hasAgents.value ? refreshAgents() : undefined, closeOutRef.value?.refresh()])
+  await Promise.all([refreshProject?.(), refreshBudgetRequests?.(), refreshOutlook?.(), hasAgents.value ? refreshAgents() : undefined, closeOutRef.value?.refresh(), canManage.value ? refreshSetup?.() : undefined])
 }
 
 const canManage = computed(() => payload.value?.viewer.can_manage === true)
 const canRequestBudget = computed(() => payload.value?.viewer.access === 'member' && !canManage.value)
+// why(rbac): only a manager asks for the setup route (the server refuses anyone else); a failed read hides the two panels rather than the page.
+const { data: setup, refresh: refreshSetup } = await useFetch<ProjectSetupResponse>(
+  () => `/api/v1/me/projects/${encodeURIComponent(code.value)}/setup`,
+  { lazy: true, immediate: false, watch: false },
+)
+watch(
+  () => (canManage.value && data.value ? payload.value?.project.id : null),
+  (id) => {
+    if (id) void refreshSetup?.()
+  },
+  { immediate: true },
+)
 const waitingForManager = computed(() =>
   budgetRequestsState.value === 'ready' ? pendingBudgetRequests.value.length : 0,
 )
@@ -639,7 +660,7 @@ watchEffect(() => {
 })
 const todayIso = computed<string | null>(() => serverClock.value?.today ?? null)
 function monthWordOf(month: string): string {
-  return new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+  return dateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
     new Date(Date.parse(`${month}-01T00:00:00Z`)),
   )
 }
@@ -938,7 +959,7 @@ const memberIngestOnlyTools = computed(
         <template #actions>
           <div id="manage" class="flex items-center gap-3 flex-wrap print:[&_button]:hidden print:[&_a]:hidden">
             <UiBadge v-if="data?.velocity.is_flagged" kind="rag-amber" data-testid="velocity-flag">
-              velocity {{ Math.round((data.velocity.delta_pct ?? 0) * 100) }}% above 4-week mean
+              last 7 settled days {{ Math.round((data.velocity.delta_pct ?? 0) * 100) }}% above the 4-week average
             </UiBadge>
             <UiButton
               v-if="canRequestBudget"
@@ -1033,13 +1054,27 @@ const memberIngestOnlyTools = computed(
         </ProjectChargebackView>
 
         <template v-if="data">
+        <BudgetEndAlert
+          v-if="canManage && setup?.budget_end"
+          :project-id="data.project.id"
+          :project-name="data.project.display_name"
+          :alert="setup.budget_end"
+          @changed="onManaged"
+        />
+        <GettingStarted
+          v-if="canManage && setup?.getting_started"
+          :strip="setup.getting_started"
+          :project-name="data.project.display_name"
+          @open-members="openManage('members')"
+          @open-budget="openManage('budget')"
+        />
         <ProjectOutlook
           :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
           :state="outlookState"
           @retry="refreshOutlook?.()"
           @changed="onManaged"
         />
-        <ProjectAgents v-if="hasAgents && agentSection" :agents="agentSection" />
+        <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
         <section data-testid="project-hero-band">
           <div class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3 mb-4">
             <span class="text-[17px] font-extrabold text-carbon">{{ windowWord }}</span>
@@ -1220,7 +1255,7 @@ const memberIngestOnlyTools = computed(
             <UiEyebrow>Top models</UiEyebrow>
             <span class="text-[11px] text-carbon-3">ranked by attributed cost · this window</span>
           </div>
-          <ModelSplitPanel :rows="panelRows" :denominator-usd="mixTotalUsd" :top-n="10" />
+          <ModelSplitPanel :rows="panelRows" :denominator-usd="mixTotalUsd" :top-n="10" :denominator-word="modelBaseWord" />
         </UiCard>
 
         <UiCard v-if="activitySegments.length" data-testid="proj-activity-strip">
@@ -1497,6 +1532,8 @@ const memberIngestOnlyTools = computed(
           :project-code="payload.project.code"
           :end-date="payload.project.end_date"
           :ended="payload.project.ended"
+          :project-type="payload.project.type"
+          :pursuit-outcome="payload.project.pursuit_outcome ?? null"
           :budget-allocation-id="payload.viewer.budget_allocation_id"
           :budget-topup-allocation-id="payload.viewer.budget_topup_allocation_id ?? null"
           :today-utc="todayIso"
@@ -1562,7 +1599,7 @@ const memberIngestOnlyTools = computed(
           @retry="refreshOutlook?.()"
           @changed="onManaged"
         />
-        <ProjectAgents v-if="hasAgents && agentSection" :agents="agentSection" />
+        <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
         <div class="flex items-center gap-2 flex-wrap">
           <UiBadge kind="neutral" data-testid="proj-reports-lane-pill">Attributed usage</UiBadge>
           <InfoDot label="About this page's lane">
@@ -1654,7 +1691,7 @@ const memberIngestOnlyTools = computed(
 
         <UiCard data-testid="project-reports-models">
           <UiEyebrow>Top models</UiEyebrow>
-          <ModelSplitPanel :rows="reportsPanelRows" :denominator-usd="reportsMixTotalUsd" :top-n="10" />
+          <ModelSplitPanel :rows="reportsPanelRows" :denominator-usd="reportsMixTotalUsd" :top-n="10" :denominator-word="modelBaseWord" />
         </UiCard>
 
         <UiCard data-testid="project-reports-contribution">

@@ -25,8 +25,13 @@ param imageTag = 'latest'
 param deployRbac = true
 
 // Optional: the amount above which a top-up shows a red warning (USD). The top-up is still
-// allowed. This is the install default; a platform admin can change it in Admin, Settings.
+// allowed. This is the install default; a platform admin can change it in Admin, Settings,
+// Thresholds & lifecycle (the project lifecycle page).
 param topupWarnUsd = 50000
+
+// Optional: the month the financial year starts in (1 to 12; default 1 = January). "This quarter" and
+// "Year to date" follow it. This is the install default; a platform admin can change it in Admin, Settings.
+// param fyStartMonth = 7
 
 // ── Secrets: read from the environment, never written here ───────────────
 // Source your secrets file first (docs/DEPLOY-AZURE.md §Secrets). A missing

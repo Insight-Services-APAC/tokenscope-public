@@ -48,6 +48,7 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
   }
   const conversationId = sidParsed.data
 
+  // why(invariant): the header, the month cost and the rollup gate are one snapshot, so a rollup tick between them cannot pair a gate with figures it did not judge.
   return await withRequestRls(event, async (tx) => {
     const headerRows = await tx.execute<HeaderRow>(sql`
       SELECT
@@ -158,5 +159,5 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       ...(countsTowards ? { counts_towards: countsTowards } : {}),
       typical,
     }
-  })
+  }, { isolationLevel: 'repeatable read' })
 })

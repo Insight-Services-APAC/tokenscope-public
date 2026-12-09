@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed, ref } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtUsd } from '../../composables/useFormat'
@@ -31,7 +32,7 @@ defineEmits<{ dismiss: [] }>()
 
 // why(invariant): a YYYY-MM is a UTC month, so it is named in UTC; formatting it in the browser's zone could name the month before.
 const monthName = (m: string, long = true) =>
-  new Intl.DateTimeFormat('en-GB', { month: 'long', ...(long ? { year: 'numeric' } : {}), timeZone: 'UTC' }).format(
+  dateTimeFormat('en-GB', { month: 'long', ...(long ? { year: 'numeric' } : {}), timeZone: 'UTC' }).format(
     new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1)),
   )
 const nextMonth = (m: string) => {

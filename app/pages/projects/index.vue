@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed, ref } from 'vue'
 import ReportSkeleton from '../../components/reporting/ReportSkeleton.vue'
 import InfoDot from '../../components/ui/InfoDot.vue'
@@ -58,7 +59,7 @@ const lastMonthPeriod = computed(() => (isLastMonth.value ? data.value?.period ?
 const monthWord = computed(() => {
   const day = lastMonthPeriod.value ? `${lastMonthPeriod.value.month}-01` : todayUtc.value
   return day
-    ? new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+    ? dateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
         new Date(Date.parse(`${day}T00:00:00Z`)),
       )
     : ''
@@ -180,7 +181,8 @@ function velocityNote(p: ProjectCard): string | null {
   const d = p.velocity.delta_pct
   if (d == null) return null
   const pct = Math.round(d * 100)
-  return `this week ${pct > 0 ? '+' : ''}${pct}% vs 4-week avg`
+  if (pct === 0) return 'last 7 settled days level with the 4-week average'
+  return `last 7 settled days ${Math.abs(pct)}% ${pct > 0 ? 'above' : 'below'} the 4-week average`
 }
 
 const aggregateAge = computed(() => {

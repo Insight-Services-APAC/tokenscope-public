@@ -39,6 +39,7 @@ export const project = pgTable('project', {
   allocationMode: text('allocation_mode').notNull().default('shared_pool'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   endDate: timestamp('end_date', { withTimezone: true }),
+  pursuitOutcome: text('pursuit_outcome'),
   metadata: jsonb('metadata'),
   source: text('source').notNull().default('manual'),
   isPinned: boolean('is_pinned').notNull().default(true),

@@ -196,7 +196,7 @@ async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<stri
   patch(fixture)
   sentQuery = undefined
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: unknown; default?: () => unknown }) => {
-    const isHome = url.startsWith('/api/v1/me/home')
+    const isHome = url === '/api/v1/me/home' || url.startsWith('/api/v1/me/home?')
     if (isHome) sentQuery = opts?.query
     return {
       data: isHome ? ref(fixture) : isRef(reads[url]) ? reads[url] : ref(url in reads ? reads[url] : (opts?.default?.() ?? {})),

@@ -9,12 +9,13 @@ type Db = PostgresJsDatabase<Record<string, unknown>>
 
 export const M365_TOOL = M365_COPILOT_TOOL
 
+// why(perf): both are SECURITY DEFINER functions, which Postgres cannot inline, so called bare they run once per Microsoft 365 row; as a sub-select they run once per statement (an InitPlan), with the same answer, since both are STABLE.
 export function m365RowVisibleSql(tool: SQL): SQL {
-  return sql`(${tool} IS DISTINCT FROM ${M365_TOOL} OR public.m365_usage_visible())`
+  return sql`(${tool} IS DISTINCT FROM ${M365_TOOL} OR (SELECT public.m365_usage_visible()))`
 }
 
 export function m365RowBuiltSql(tool: SQL): SQL {
-  return sql`(${tool} IS DISTINCT FROM ${M365_TOOL} OR public.m365_usage_on())`
+  return sql`(${tool} IS DISTINCT FROM ${M365_TOOL} OR (SELECT public.m365_usage_on()))`
 }
 
 export function hasAmountSql(alias: SQL): SQL {

@@ -49,6 +49,10 @@ export const placedInUnit = (unitId: string) => sql`
   JOIN teammate t ON t.id = r.teammate_id
   JOIN v_org_unit_cost_owner c ON c.org_unit_id = t.org_unit_id AND c.cost_owning_unit_id = ${unitId}::uuid`
 
+// why(invariant): work of people who have signed in, on no project and in no Business Unit (not provider-reported, which counts in the person's unit): the opening's no-project line is these rows, and the path chart adds them to the unit's own project-less rows; use after placedInUnit.
+export const unitPeopleNoProject = sql`r.tool <> ${M365_COPILOT_TOOL} AND r.project_id IS NULL AND r.cost_owning_unit_id IS NULL
+         AND r.usage_provenance <> 'provider-usage' AND t.signed_in_at IS NOT NULL AND t.is_active`
+
 // why(rbac): one unit by id, written into the SQL; the caller has already clamped the id to the viewer's units.
 export async function unitTopProjects(tx: Tx, unitId: string, window: { from: string; to: string }, limit = TOP_PEOPLE_DEFAULT) {
   const rows = await tx.execute<{ project_id: string | null; code: string | null; name: string | null; usd: string; total: string; n: number }>(sql`

@@ -1,4 +1,4 @@
-import type { OutlookChart } from '#shared/schemas/project-outlook'
+import type { OutlookBudgetChange, OutlookChart } from '#shared/schemas/project-outlook'
 import { niceCeil } from '../ai-budget/chart-geometry'
 
 export interface OutlookLayout {
@@ -18,6 +18,9 @@ export interface OutlookGeometry {
   forecastPath: string
   pacePath: string
   budgetY: number | null
+  budgetPath: string
+  budgetEnd: { usd: number; y: number } | null
+  budgetMarks: { x: number; y: number; change: OutlookBudgetChange }[]
   todayX: number
   endX: number
   startX: number
@@ -31,13 +34,25 @@ export function buildOutlookGeometry(chart: OutlookChart, layout: OutlookLayout)
   const plotW = layout.width - layout.left - layout.right
   const plotH = layout.height - layout.top - layout.bottom
   const last = chart.actual[chart.actual.length - 1] ?? { x: 0, usd: 0, partial: false }
-  const yMax = niceCeil(Math.max(chart.budget_usd ?? 0, chart.forecast?.to.usd ?? 0, last.usd, chart.pace_end_usd ?? 0))
+  const yMax = niceCeil(Math.max(chart.budget_usd ?? 0, chart.budget_start_usd ?? 0, ...(chart.budget_changes ?? []).map((c) => Number(c.budget_after_usd)), chart.forecast?.to.usd ?? 0, last.usd, chart.pace_end_usd ?? 0))
   const xOf = (x: number) => layout.left + (chart.days_total > 0 ? (x / chart.days_total) * plotW : 0)
   const yOf = (v: number) => layout.top + plotH - (v / yMax) * plotH
   const settled = chart.actual.filter((p) => !p.partial)
   const partial = chart.actual.filter((p) => p.partial)
   const settledEnd = settled[settled.length - 1]
   const toPt = (p: { x: number; usd: number }) => ({ x: xOf(p.x), y: yOf(p.usd) })
+  const steps = chart.budget_changes ?? []
+  const budgetPoints: { x: number; y: number }[] = []
+  let endLevel = chart.budget_start_usd ?? 0
+  if (chart.budget_start_usd !== undefined) {
+    budgetPoints.push(toPt({ x: 0, usd: endLevel }))
+    for (const c of steps) {
+      budgetPoints.push(toPt({ x: c.x, usd: endLevel }))
+      endLevel = Number(c.budget_after_usd)
+      budgetPoints.push(toPt({ x: c.x, usd: endLevel }))
+    }
+    budgetPoints.push(toPt({ x: chart.days_total, usd: endLevel }))
+  }
   return {
     yMax,
     ticks: [0, 1, 2, 3, 4].map((i) => ({ value: (yMax / 4) * i, y: yOf((yMax / 4) * i) })),
@@ -46,6 +61,9 @@ export function buildOutlookGeometry(chart: OutlookChart, layout: OutlookLayout)
     forecastPath: chart.forecast ? pathOf([toPt(chart.forecast.from), toPt(chart.forecast.to)]) : '',
     pacePath: chart.pace_end_usd !== null ? pathOf([toPt({ x: 0, usd: 0 }), toPt({ x: chart.days_total, usd: chart.pace_end_usd })]) : '',
     budgetY: chart.budget_usd !== null ? yOf(chart.budget_usd) : null,
+    budgetPath: chart.budget_start_usd !== undefined ? pathOf(budgetPoints) : '',
+    budgetEnd: chart.budget_start_usd !== undefined ? { usd: endLevel, y: yOf(endLevel) } : null,
+    budgetMarks: steps.map((c) => ({ x: xOf(c.x), y: yOf(Number(c.budget_after_usd)), change: c })),
     todayX: xOf(last.x),
     endX: xOf(chart.days_total),
     startX: xOf(0),

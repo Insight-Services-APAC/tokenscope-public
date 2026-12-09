@@ -7,6 +7,7 @@ import { apiErrorDetail } from '../../composables/useApiError'
 import { useMyAssignmentsRead } from '../../composables/useMyAssignments'
 import {
   OWN_TAG_WINS,
+  UNTAGGED_GOES,
   choicesForTool,
   coverageNotes,
   coverageSentence,
@@ -55,6 +56,11 @@ const absent = computed(() => coverage.absent.value || defaults.absent.value)
 const showsDefault = computed(() => !!props.withDefault && (defaults.ready.value || defaults.failed.value))
 const visible = computed(
   () => !absent.value && (assignments.value.length > 0 || coverage.failed.value || showsDefault.value || !!message.value || !!failure.value),
+)
+
+// why(invariant): only someone with no assignment and no default reads this; anyone else already sees where their usage counts in the lines below.
+const untaggedLead = computed(
+  () => showsDefault.value && coverage.ready.value && defaults.ready.value && !assignments.value.length && !myDefaults.value.length,
 )
 
 const leaving = ref<MyCoverageItem | null>(null)
@@ -190,11 +196,10 @@ function clearDefault(d: MyDefault) {
       </li>
     </ul>
     <p v-if="assignments.length" class="mt-2 text-[12px] text-carbon-2" data-testid="assignment-notice-own">{{ OWN_TAG_WINS }}</p>
-    <p
-      v-else-if="showsDefault && coverage.ready.value"
-      class="text-[12px] text-carbon-2"
-      data-testid="assignment-notice-none"
-    >No assignment covers your usage.</p>
+    <div v-else-if="untaggedLead" data-testid="assignment-notice-none">
+      <h3 class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3">Where your untagged usage goes</h3>
+      <p class="mt-1 font-semibold">{{ UNTAGGED_GOES }}</p>
+    </div>
 
     <div
       v-if="showsDefault"
@@ -209,7 +214,7 @@ function clearDefault(d: MyDefault) {
         @retry="defaults.refresh()"
       />
       <template v-if="defaults.ready.value">
-        <p v-if="!myDefaults.length" class="mt-1 text-carbon-2" data-testid="default-project-none">
+        <p v-if="!myDefaults.length && !untaggedLead" class="mt-1 text-carbon-2" data-testid="default-project-none">
           You have no default project. Usage you do not tag yourself counts where an assignment puts it; otherwise it is not broken down.
         </p>
         <ul v-else class="mt-1 space-y-2" data-testid="default-project-list">

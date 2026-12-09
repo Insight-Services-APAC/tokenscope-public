@@ -259,6 +259,11 @@ param previewFeatures string = ''
 @maxValue(1000000)
 param topupWarnUsd int = 50000
 
+@description('Install default for the month the financial year starts in (NUXT_FY_START_MONTH). Non-secret config.')
+@minValue(1)
+@maxValue(12)
+param fyStartMonth int = 1
+
 @description('Tags applied to every resource.')
 param tags object = {}
 
@@ -510,6 +515,9 @@ var baseEnvVars = [
   // Install default for the top-up warning amount (server/db/topup-warning.ts). A platform admin's
   // saved value in Admin, Settings wins over it. Non-secret.
   { name: 'NUXT_TOPUP_WARN_USD', value: string(topupWarnUsd) }
+  // Install default for the month the financial year starts in (server/db/financial-year.ts). A platform
+  // admin's saved value in Admin, Settings wins over it. Non-secret.
+  { name: 'NUXT_FY_START_MONTH', value: string(fyStartMonth) }
   // Entra directory people-picker (Region Leaders / Add-teammate): 'graph' = real
   // Microsoft Graph (User.Read.All, app-only via the OIDC app reg); unset/other =
   // the 6-person mock roster. ALL deployed envs use real Graph — the mock is for

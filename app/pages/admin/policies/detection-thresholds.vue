@@ -39,7 +39,8 @@ const regionCode = computed(() => settings.value?.region?.code ?? null)
 
 const hasUnsaved = ref(false)
 const allowanceUnsaved = ref(false)
-useUnsavedChangesGuard(computed(() => hasUnsaved.value || allowanceUnsaved.value))
+const fyUnsaved = ref(false)
+useUnsavedChangesGuard(computed(() => hasUnsaved.value || allowanceUnsaved.value || fyUnsaved.value))
 </script>
 
 <template>
@@ -59,6 +60,7 @@ useUnsavedChangesGuard(computed(() => hasUnsaved.value || allowanceUnsaved.value
       @update:dirty="allowanceUnsaved = $event"
       @saved="(reading) => { if (governance) governance = { ...governance, base_allowance: reading } }"
     />
+    <AdminFinancialYearCard :can-edit="isPlatform" @update:dirty="fyUnsaved = $event" />
     <AdminGovernanceDialsSection
       :data="governance"
       :regions="regionsData?.regions ?? []"

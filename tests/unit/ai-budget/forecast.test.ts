@@ -270,6 +270,9 @@ describe('drivers', () => {
     const d = rateUpDriver({ tool: 'anthropic', name: 'Claude', thisMonthMean: 138, lastMonthMean: 100, remainingDays: 10 })!
     expect(d.figure).toBe('+38%')
     expect(d.effect_usd).toBe(380)
+    const big = rateUpDriver({ tool: 'anthropic', name: 'Claude', thisMonthMean: 5608.72, lastMonthMean: 3358.43, remainingDays: 10 })!
+    expect(big.detail).toBe('An average settled day costs $5,609 this month, against $3,358 last month.')
+    expect(big.detail).not.toMatch(/mean/i)
   })
 
   it('a pool that lasts past the month end is not a driver', () => {

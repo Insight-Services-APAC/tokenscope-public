@@ -662,7 +662,7 @@ describe('the stop routes and the pages', () => {
     const link = stopToken(OLD_STOP, ids.reader, 'summary', since, new Date())
     expect(await stopGet(routeEvent({ method: 'GET', session: sess(ids.reader, 'manager'), query: { t: link } }) as never)).toMatchObject({ state: 'valid' })
     await putSecret('mail-stop-link-secret', { value: PASTED_STOP })
-    expect(await stopGet(routeEvent({ method: 'GET', session: sess(ids.reader, 'manager'), query: { t: link } }) as never)).toEqual({ state: 'invalid' })
+    expect(await stopGet(routeEvent({ method: 'GET', session: sess(ids.reader, 'manager'), query: { t: link } }) as never)).toEqual({ state: 'invalid', mail: true })
     await expect(stopPost(routeEvent({ method: 'POST', session: sess(ids.reader, 'manager'), query: { t: link } }) as never)).rejects.toMatchObject({ statusCode: 404 })
   })
 

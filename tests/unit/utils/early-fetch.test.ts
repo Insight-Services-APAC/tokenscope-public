@@ -2,10 +2,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { globSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import {
+  AI_BUDGET_READ,
   CHROME_READS,
   EARLY_FETCH_TTL_MS,
   HOME_READS,
+  USAGE_READS,
+  USAGE_WINDOW_READS,
   LAYOUTLESS_PATHS,
+  dropEarlyFetches,
   earlyFetch,
   earlyKey,
   earlyReadsFor,
@@ -38,8 +42,24 @@ describe('earlyReadsFor', () => {
   })
 
   it("sends the chrome on every page, and Home's own reads on Home only", () => {
-    expect(earlyReadsFor('/usage', true)).toEqual(CHROME_READS)
+    expect(earlyReadsFor('/projects', true)).toEqual(CHROME_READS)
     expect(earlyReadsFor('/', true)).toEqual([...CHROME_READS, ...HOME_READS])
+  })
+
+  it("sends My usage's reads on its default window, with the AI budget only where it is offered", () => {
+    expect(earlyReadsFor('/usage', true)).toEqual([...CHROME_READS, ...USAGE_READS, ...USAGE_WINDOW_READS])
+    expect(earlyReadsFor('/usage/', true, { search: '?lane=billed', features: ['ai-budget'] })).toEqual([
+      ...CHROME_READS,
+      ...USAGE_READS,
+      ...USAGE_WINDOW_READS,
+      AI_BUDGET_READ,
+    ])
+  })
+
+  it('leaves the window reads to the page when the address names a month or a range', () => {
+    for (const search of ['?month=2026-11', '?from=2026-11-01&to=2026-11-15', '?to=2026-11-15']) {
+      expect(earlyReadsFor('/usage', true, { search, features: ['ai-budget'] })).toEqual([...CHROME_READS, ...USAGE_READS])
+    }
   })
 
   it('sends nothing on a page without the layout', () => {
@@ -96,6 +116,12 @@ describe('earlyFetch', () => {
     expect(fallback).toHaveBeenCalledTimes(1)
   })
 
+  it('hands nothing on once the reads are dropped, so a change of person fetches afresh', async () => {
+    startEarlyFetches([{ url: '/api/v1/me/default-project' }], async () => ({ from: 'early' }))
+    dropEarlyFetches()
+    expect(await earlyFetch('/api/v1/me/default-project')).toEqual({ from: 'fetch', url: '/api/v1/me/default-project' })
+  })
+
   it('does not hand a request to a call with a different query', async () => {
     startEarlyFetches([{ url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } }], async () => ({ from: 'early' }))
     expect(await earlyFetch('/api/v1/me/instances', { query: { limit: 500 } })).toEqual({ from: 'fetch', url: '/api/v1/me/instances' })
@@ -142,36 +168,50 @@ describe('earlyFetch', () => {
 })
 
 describe('every early read matches the call that takes it', () => {
-  const sites: Record<string, { file: string; query?: string }> = {
+  const sites: Record<string, { file: string; query?: string; fetcher?: string }> = {
     '/api/v1/me/inbox?ack_state=unread&limit=1': { file: 'app/components/nav/AppHeader.vue' },
     '/api/v1/me/alert-counts': { file: 'app/composables/useAlertCounts.ts' },
     '/api/v1/meta/build': { file: 'app/components/ui/BuildStamp.vue' },
     '/api/v1/connect/config': { file: 'app/composables/useConnectConfig.ts' },
     '/api/v1/me/instances': { file: 'app/components/home/ToolStatusStrip.vue', query: "query: { limit: 500, spend: 'none' }" },
-    '/api/v1/me/assignments': { file: 'app/components/me/AssignmentNotice.vue' },
+    '/api/v1/me/assignments': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
+    '/api/v1/me/default-project': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
+    '/api/v1/me/reporting-lines': { file: 'app/pages/usage/index.vue', fetcher: 'app/components/reporting/ReportingLineCard.vue' },
+    '/api/v1/me/ai-budget': { file: 'app/composables/useMyAiBudget.ts' },
+    '/api/v1/me/sessions/suggestions': { file: 'app/composables/useProjectSuggestions.ts' },
   }
+  const all = [...new Map([...CHROME_READS, ...HOME_READS, ...USAGE_READS, ...USAGE_WINDOW_READS, AI_BUDGET_READ].map((r) => [r.url, r])).values()]
 
   it('names a call site for every read', () => {
-    expect(Object.keys(sites).sort()).toEqual([...CHROME_READS, ...HOME_READS].map((r) => r.url).sort())
+    expect(Object.keys(sites).sort()).toEqual(all.map((r) => r.url).sort())
   })
 
-  for (const r of [...CHROME_READS, ...HOME_READS]) {
+  for (const r of all) {
     it(`${r.url} is fetched as written, through earlyFetch`, () => {
       const site = sites[r.url]!
       const src = read(site.file)
-      expect(src).toContain(`'${r.url}'`)
+      expect(src).toContain(r.url === '/api/v1/me/reporting-lines' ? `endpoint="${r.url}"` : `'${r.url}'`)
       if (site.query) expect(src).toContain(site.query)
-      const fetching = r.url === '/api/v1/me/assignments' ? read('app/composables/useMyAssignments.ts') : src
-      expect(fetching).toContain('$fetch: earlyFetchOption')
+      expect(read(site.fetcher ?? site.file)).toContain('$fetch: earlyFetchOption')
     })
   }
+
+  it("My team asks for the manager axis first, the key My usage's early read is filed under", () => {
+    expect(read('app/components/reporting/ReportingLineCard.vue')).toContain("const axis = ref<ReportingLineAxis>('manager')")
+  })
 
   it('the plugin runs in the browser only and sends what earlyReadsFor says', () => {
     const plugin = read('app/plugins/early-fetch.client.ts')
     expect(plugin).toContain('routePath(window.location.pathname, useRuntimeConfig().app.baseURL)')
-    expect(plugin).toContain('earlyReadsFor(path, signedIn)')
+    expect(plugin).toContain('earlyReadsFor(path, signedIn, { search: window.location.search, features: caps?.features ?? [] })')
+    expect(plugin).toContain("nuxtApp.payload.data['me-capabilities']")
+    expect(read('app/composables/useMyAiBudget.ts')).toContain("key: 'me-capabilities'")
     expect(plugin).toContain('payload.serverRendered')
     expect(plugin).toContain('payload.error')
+  })
+
+  it('the plugin drops unused early reads when the person signed in changes in place', () => {
+    expect(read('app/plugins/early-fetch.client.ts')).toContain('watch(() => session.value?.teammateId ?? null, () => dropEarlyFetches())')
   })
 
   it('a read two components share joins the request in flight', () => {

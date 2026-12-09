@@ -1,3 +1,4 @@
+import { namedQuarter } from '#shared/reports/financial-year'
 import type { CostCentreWindow } from '#shared/schemas/cost-centres'
 
 function monthEnd(month: string): string | null {
@@ -26,13 +27,6 @@ export function ownerWindowLabel(w: CostCentreWindow | null | undefined): string
   return `${w.from} → ${w.to}`
 }
 
-const QUARTER_START = /^(\d{4})-(01|04|07|10)-01$/
-const QUARTER_END: Record<string, string> = { '01': '03-31', '04': '06-30', '07': '09-30', '10': '12-31' }
-
-export function quarterLabel(from: string, to: string): string | null {
-  const m = QUARTER_START.exec(from)
-  if (!m) return null
-  const [, year, startMonth] = m
-  if (to !== `${year}-${QUARTER_END[startMonth!]}`) return null
-  return `Q${(Number(startMonth) - 1) / 3 + 1} ${year}`
+export function quarterLabel(from: string, to: string, startMonth: number): string | null {
+  return namedQuarter(from, to, startMonth)
 }

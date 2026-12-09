@@ -48,7 +48,7 @@ describe('consumption perf gate', () => {
     const src = norm(read('server/usage/session-rows.ts'))
     const matches = src.match(/from attribution_record/g) ?? []
     expect(matches.length).toBe(1)
-    expect(src).toContain('ar.teammate_id = ${')
+    expect(src).toContain('ar.teammate_id = (select ${')
     expect(src).toContain('ar.ts_event >= ${')
     expect(src).toContain('ar.ts_event < ${')
     expect(

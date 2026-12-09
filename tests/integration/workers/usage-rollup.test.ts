@@ -577,8 +577,8 @@ describe('usage-rollup — a mass identity confirmation exceeding the per-run ca
     const [{ id: tmC }] = await t.client<{ id: string }[]>`
       SELECT id::text AS id FROM teammate WHERE email = 'c@url.test'`
     const shadowOid = `provisional:${randomUUID()}`
-    const [{ span0 }] = await t.client<{ span0: string }[]>`
-      SELECT ((now() AT TIME ZONE 'UTC')::date - 200)::text AS span0`
+    const spanFixedBeforeEveryFixtureDayInThisFile = '2026-05-15'
+    const span0 = spanFixedBeforeEveryFixtureDayInThisFile
     await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, provisional)
       VALUES (${shadowOid}, 'c@url.test', 'shadow of c', ${regionId}::uuid, ${unitId}::uuid, true)`
     const [{ id: shadowId }] = await t.client<{ id: string }[]>`

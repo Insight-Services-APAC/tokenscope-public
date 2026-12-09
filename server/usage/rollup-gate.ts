@@ -147,7 +147,7 @@ export async function resolveRollupGatesAndOlder(
   return { gates: r.gates, olderCurrent: r.olderStale === false }
 }
 
-// why(perf): the days of a window older than the sweep horizon (the recap's month before, read on days 3 to 7 of a month) are served by the rollup on its write signals and rebuild requests, the guarantee the untagged list already relies on (docs/design/usage-rollup-lane.md, "Who reads it"); the days inside the horizon keep the plain gate.
+// why(perf): the days of a window older than the sweep horizon (the recap's month before, read on days 3 to 7 of a month; My usage's This quarter and Year to date) are served by the rollup on its write signals and rebuild requests, the guarantee the untagged list already relies on (docs/design/usage-rollup-lane.md, "Who reads it"); the days inside the horizon keep the plain gate.
 // A stale older day, or a rebuild pending on the window's older days, still sends the whole window raw.
 export async function resolveClosedWindowGates(
   tx: Tx,
@@ -161,7 +161,11 @@ export async function resolveClosedWindowGates(
   const horizonStart = Date.parse(`${coverage.todayUtc}T00:00:00.000Z`) - coverage.horizonDays * 86_400_000
   const horizonIso = new Date(horizonStart).toISOString()
   const reaches = windows.map(
-    (w) => Date.parse(w.startIso) < horizonStart && isUtcMidnight(w.startIso) && isUtcMidnight(w.endIso),
+    // why(invariant): a window running to now (This quarter, Year to date) is welcome: only its older days are proven here, and its days from the horizon on take the plain gate, which already serves a live end.
+    (w) =>
+      Date.parse(w.startIso) < horizonStart &&
+      isUtcMidnight(w.startIso) &&
+      (isUtcMidnight(w.endIso) || Date.parse(w.endIso) > horizonStart),
   )
   if (!reaches.some(Boolean)) return resolveRollupGates(tx, coverage, windows, nowIso, teammateId, names)
   const wholly = windows.map((w, i) => reaches[i]! && Date.parse(w.endIso) <= horizonStart)

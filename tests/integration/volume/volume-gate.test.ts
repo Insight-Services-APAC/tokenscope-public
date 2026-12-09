@@ -37,10 +37,18 @@ import {
   createCapturingDb,
   explainText,
   loadRelationSizes,
+  planFacts,
+  readText,
+  replayAnalyzed,
   runGateRouteTimed,
+  runnerCalibration,
+  statementGaps,
   type CapturingDb,
+  type PlanNode,
   type RouteResult,
 } from './harness'
+import { PgDialect } from 'drizzle-orm/pg-core'
+import { sessionRowsSql } from '../../../server/usage/session-rows'
 import { reconcileUnaccountedUsage } from '../../../server/usage/unaccounted-reconciliation'
 import { runUsageRollup, NARROW_REFRESH_DAYS } from '../../../server/workers/usage-rollup'
 import { runUsageReconciliation, ALWAYS_RECONCILED_PRIOR_DAYS } from '../../../server/workers/usage-reconciliation'
@@ -189,6 +197,7 @@ describe('volume gate: the usage reconciliation at this size', () => {
   class Rollback extends Error {}
 
   const run = { day: '', ms: 0, changed: -1, rows: 0, failure: null as unknown }
+  let t0Run = 0
 
   beforeAll(
     async () => {
@@ -204,13 +213,13 @@ describe('volume gate: the usage reconciliation at this size', () => {
                       FROM unaccounted_usage_model m WHERE m.unaccounted_usage_id = u.id) AS models
               FROM unaccounted_usage u WHERE u.day = ${run.day}::date`
           await tx.execute(snapshot('vol_rest_before'))
-          const t0 = performance.now()
+          t0Run = performance.now()
           await reconcileUnaccountedUsage(tx as never, {
             startDate: run.day,
             endDate: run.day,
             sweepDismissals: false,
           })
-          run.ms = Math.round(performance.now() - t0)
+          run.ms = Math.round(performance.now() - t0Run)
           await tx.execute(snapshot('vol_rest_after'))
           const [diff] = await tx.execute<{ changed: string; rows: string }>(sql`
             SELECT COUNT(*) FILTER (WHERE b.teammate_id IS NULL OR a.teammate_id IS NULL
@@ -227,9 +236,24 @@ describe('volume gate: the usage reconciliation at this size', () => {
         if (!(err instanceof Rollback)) run.failure = err
       }
       const statements = worker.drain().filter((st) => !/vol_rest_/.test(st.text))
+      const gaps = statementGaps(statements, t0Run + run.ms)
       console.warn(
-        `[volume-gate] reconcile ${JSON.stringify({ ...run, statements: statements.length, failure: run.failure ? String((run.failure as Error).message ?? run.failure) : null })}`,
+        `[volume-gate] reconcile ${JSON.stringify({ ...run, statements: statements.length, statementMs: gaps, runner: await runnerCalibration(t.client), failure: run.failure ? String((run.failure as Error).message ?? run.failure) : null })}`,
       )
+      // why(perf): the same code takes 1 to 4 s on different runners; the slowest statements' analyzed plans, with buffers and spills, say whether that is the disk or the plan
+      if (!run.failure) {
+        const replay = await replayAnalyzed(t.client, statements)
+        if (replay.error) {
+          console.warn(`[volume-gate] analyzed replay stopped at reconcile statement ${replay.error.statement}/${statements.length}: ${replay.error.message}`)
+        }
+        const slowest = gaps.map((ms, i) => ({ ms, i })).sort((a, b) => b.ms - a.ms).slice(0, 3)
+        for (const { ms, i } of slowest) {
+          const plan = replay.plans[i] ?? '(not replayed)'
+          console.warn(
+            `[volume-gate] analyzed (reconcile statement ${i + 1}/${statements.length}, ${ms} ms in the run)\n${readText(statements[i]!.text, null, 160)}\n${plan.split('\n').slice(0, 160).join('\n')}`,
+          )
+        }
+      }
       if (run.failure) {
         for (const [i, st] of statements.entries()) {
           const plan = await explainText(t.client, st)
@@ -550,6 +574,31 @@ describe('volume gate: the fleet operator (issue 762): routes', () => {
 
 describe('volume gate: one person with a heavy live day (issue 814): routes', () => {
   describeRoutes(TODAY_HEAVY_GATE_ROUTES)
+
+  // why(perf): the routes above read the live day up to the hour the gate runs; this reads the whole day, as a run late in the UTC day does
+  it("reads their whole live day from the ledger by the person's index, at any hour", async () => {
+    const day = fx.params.anchorDay
+    const next = new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)
+    const query = new PgDialect().sqlToQuery(
+      sessionRowsSql({
+        teammateId: fx.people.todayHeavy!.teammateId,
+        window: { startIso: `${day}T00:00:00.000Z`, endIso: `${next}T00:00:00.000Z` },
+        gate: null,
+      }),
+    )
+    const sizes = await loadRelationSizes(t.client)
+    const explain = async (text: string) => {
+      const [row] = await t.client.unsafe(`EXPLAIN (FORMAT JSON) ${text}`, query.params as never[])
+      const json = (row as Record<string, unknown>)['QUERY PLAN']
+      const plan = (typeof json === 'string' ? JSON.parse(json) : json) as Array<{ Plan: PlanNode }>
+      return planFacts(plan[0]!.Plan, sizes)
+    }
+    const namedToPlanner = await explain(query.sql.replace(/\(SELECT (\$\d+)::uuid\)/, '$1::uuid'))
+    const current = await explain(query.sql)
+    console.warn(`[volume-gate] live-day ledger read ${JSON.stringify({ day, namedToPlanner: namedToPlanner.seqScans, current: current.seqScans, indexes: current.indexes })}`)
+    expect(query.sql).toMatch(/\(SELECT \$\d+::uuid\)/)
+    expect(current.seqScans).toEqual([])
+  })
 
   it('their heavy days are their own tags, so suggestions has history to count', async () => {
     const [row] = await t.client.unsafe(

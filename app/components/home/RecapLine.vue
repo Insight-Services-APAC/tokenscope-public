@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { habitTrend } from '#shared/usage/month-review'
@@ -9,7 +10,7 @@ defineEmits<{ expand: []; dismiss: [] }>()
 
 // why(invariant): a YYYY-MM is a UTC month, so it is named in UTC.
 const monthName = (m: string, long = true) =>
-  new Intl.DateTimeFormat('en-GB', { month: 'long', ...(long ? { year: 'numeric' } : {}), timeZone: 'UTC' }).format(
+  dateTimeFormat('en-GB', { month: 'long', ...(long ? { year: 'numeric' } : {}), timeZone: 'UTC' }).format(
     new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1)),
   )
 

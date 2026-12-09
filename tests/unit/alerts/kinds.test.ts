@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { ALERT_KINDS, ALERT_AUDIENCES, ALERT_MENUS, RETIRED_CATEGORIES, alertKind } from '../../../server/alerts/kinds'
 import { INBOX_CATEGORY_INFO } from '../../../shared/inbox/categories'
 
-const MODULE_SQL = ['0192_alert_module.sql', '0210_budget_alert_audiences.sql']
+const MODULE_SQL = ['0192_alert_module.sql', '0210_budget_alert_audiences.sql', '0237_budget_end_alert.sql']
   .map((f) => readFileSync(resolve(__dirname, '../../../drizzle/migrations', f), 'utf8'))
   .join('\n')
   .split('\n')
@@ -24,7 +24,7 @@ describe('alert kinds', () => {
   it('every audience a kind names is one the module knows, and the SQL implements it', () => {
     for (const k of ALERT_KINDS) expect(ALERT_AUDIENCES).toContain(k.audience)
     for (const a of new Set(ALERT_KINDS.map((k) => k.audience))) {
-      expect(MODULE_SQL, `audience ${a} is not in migrations 0192 and 0210`).toContain(`'${a}'`)
+      expect(MODULE_SQL, `audience ${a} is not in migrations 0192, 0210 and 0237`).toContain(`'${a}'`)
     }
   })
 
@@ -43,7 +43,7 @@ describe('alert kinds', () => {
   it('an inbox kind is about the person (spec Q2) unless it is an AI budget alert for finance readers or a unit owner', () => {
     for (const k of ALERT_KINDS.filter((x) => x.output === 'inbox')) {
       const budget = k.kind.startsWith('ai-budget-')
-      expect(budget ? ['finance-readers', 'unit-owner'] : ['self', 'project-people'], k.kind).toContain(k.audience)
+      expect(budget ? ['finance-readers', 'unit-owner'] : ['self', 'project-people', 'project-managers'], k.kind).toContain(k.audience)
     }
   })
 

@@ -34,7 +34,7 @@ import { providerPredicate } from '../billed/billed-classes'
 import { ccRollupClamp, ccRollupFrom } from '../reporting/cost-centres'
 import { m365UnpricedMonthSql, rollupLive } from '../usage/m365-lane'
 import { loadUnitUsageMonth, usageToolCase } from './unit-usage-forecast'
-import { placedInUnit } from './usage-lane'
+import { placedInUnit, unitPeopleNoProject } from './usage-lane'
 import { addMonths } from './forecast-loader'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -390,14 +390,13 @@ async function readOverBudget(tx: Tx, unitId: string, clock: ServerClock): Promi
     .slice(0, MAX_NEEDS)
 }
 
-// why(invariant): work of people who have signed in, this month to the last settled day, on no project and in no Business Unit (not provider-reported, which counts in the person's unit); those people are who a reminder reaches.
+// why(invariant): this month to the last settled day; those people are who a reminder reaches.
 async function readNoProject(tx: Tx, unitId: string, w: { from: string; to: string }): Promise<NoProjectRow> {
   const [row] = [
     ...(await tx.execute<NoProjectRow & Record<string, unknown>>(sql`
       SELECT COALESCE(SUM(r.cost_usd), 0)::text AS usd, COUNT(DISTINCT r.teammate_id)::int AS people
         FROM ${rollupLive} r ${placedInUnit(unitId)}
-       WHERE r.day >= ${w.from}::date AND r.day < ${w.to}::date AND r.tool <> ${M365_COPILOT_TOOL}
-         AND r.project_id IS NULL AND r.usage_provenance <> 'provider-usage' AND t.signed_in_at IS NOT NULL AND t.is_active
+       WHERE r.day >= ${w.from}::date AND r.day < ${w.to}::date AND ${unitPeopleNoProject}
        HAVING SUM(r.cost_usd) > 0`)),
   ]
   return row ?? { usd: '0', people: 0 }

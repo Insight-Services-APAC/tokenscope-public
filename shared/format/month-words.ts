@@ -1,3 +1,5 @@
+import { dateTimeFormat } from './date-time-format'
+
 export const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 
 export function monthShort(month1: number): string | undefined {
@@ -10,8 +12,8 @@ export function formatMonthWords(
   t: number | Date,
 ): string {
   // locale-ok: every caller names its locale (the pinned-locale ratchet checks them).
-  const parts = new Intl.DateTimeFormat(locale, options).formatToParts(t)
-  const numeric = new Intl.DateTimeFormat('en-US', {
+  const parts = dateTimeFormat(locale, options).formatToParts(t)
+  const numeric = dateTimeFormat('en-US', {
     month: 'numeric',
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
   }).format(t)

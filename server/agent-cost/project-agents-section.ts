@@ -38,7 +38,12 @@ export interface AgentSectionInput {
   mapping: readonly AgentPartMappingRow[]
   agent: ProjectAgentCostResult
   budgets: ReadonlyMap<string, number>
+  focusMonth?: string | null
 }
+
+// why(invariant): the panel follows the page's month only for a real month that has begun; anything else (none, a range, a future month) is this month, as before.
+export const agentFocusMonth = (month: string | null | undefined, today: string): string =>
+  month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month <= today.slice(0, 7) ? month : today.slice(0, 7)
 
 // why(invariant): every figure here comes from the rows passed in, so the headline, the bars and the table cannot disagree; the people's figure is one number for the project and is never spread across agents.
 export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
@@ -59,10 +64,11 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     else if (part === 'support') c.support += r.costUsd
     else c.notGiven += r.costUsd
   }
+  const focus = agentFocusMonth(a.focusMonth, a.today)
   const perAgentNow = new Map<string, number>()
   const nowRows = new Map<string, { usd: number; noUsd: number }>()
   for (const d of a.agent.days) {
-    if (d.day.slice(0, 7) === nowMonth) {
+    if (d.day.slice(0, 7) === focus) {
       const n = nowRows.get(d.agentId) ?? { usd: 0, noUsd: 0 }
       if (d.costUsd === null) n.noUsd += 1
       else n.usd += 1
@@ -70,7 +76,7 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     }
     if (d.costUsd === null) continue
     at(d.day.slice(0, 7)).run += d.costUsd
-    if (d.day.slice(0, 7) === nowMonth) perAgentNow.set(d.agentId, (perAgentNow.get(d.agentId) ?? 0) + d.costUsd)
+    if (d.day.slice(0, 7) === focus) perAgentNow.set(d.agentId, (perAgentNow.get(d.agentId) ?? 0) + d.costUsd)
   }
 
   const withCost = [...cell].filter(([m, c]) => m >= spanFirst && c.build + c.support + c.run + c.notGiven > 0).map(([m]) => m).sort()
@@ -113,8 +119,8 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
       ].join(' ')
     : `${name} has cost at least ${usdWords(total)} ${since}, of which ${usdWords(run)} is its agents’ run cost. The total is incomplete, so no budget status is shown.`
 
-  const now = months[months.length - 1]!
-  const people = Number(now.build_usd) + Number(now.support_usd) + Number(now.not_given_usd)
+  const fc = cell.get(focus) ?? { build: 0, support: 0, run: 0, notGiven: 0 }
+  const people = fc.build + fc.support + fc.notGiven
   const firstTagged = a.agent.firstTaggedDay
   const rows = a.agent.agents.map((g) => {
     const manual = g.kind !== 'foundry'
@@ -141,10 +147,10 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     still_filling_days: a.agent.stillFillingDays,
     months,
     this_month: {
-      label: monthLabel(nowMonth),
+      label: monthLabel(focus),
       agents: rows,
       people_usd: money(people),
-      total_usd: complete ? money(people + Number(now.run_usd)) : null,
+      total_usd: complete ? money(people + fc.run) : null,
     },
     first_day_label: firstTagged && `${firstMonth}-01` < firstTagged ? `Agent run cost from ${dayWithYear(firstTagged)}` : null,
     notes: [AGENT_NOTE_OTHER_RESOURCE, AGENT_NOTE_PEOPLES_TIME],

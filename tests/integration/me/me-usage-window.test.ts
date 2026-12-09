@@ -268,7 +268,7 @@ describe('/me/usage — hero tiles (T14 server half)', () => {
         continue
       }
       expect(tile.delta_pct ?? tile.delta_abs ?? null).toBeNull()
-      expect(tile.delta_empty_reason).toBe('no month-on-month for a custom range')
+      expect(tile.delta_empty_reason).toBe('month-on-month shows only under a month window')
     }
   })
 

@@ -11,6 +11,10 @@ When it is off, nothing about agents appears anywhere. Admins link agents to pro
 - **Per project:** the cost of each linked agent per day, and the project's cost in parts: building
   and changing, supporting and running, the agents' run cost, and "kind of work not given". The parts add up to
   the project's total, and the project's budget and forecast cover all of them.
+  On the project's page, "What the money bought" lists the agents' run cost as its own line beside the
+  kinds of work, so the lines add up to the headline; "Top models" measures its share against people's
+  attributed spend and says so (agents run no model a person chose); and "Every agent" shows the month
+  the page shows, whether that is this month, last month or a month picked in the address.
 - **Per agent, for admins:** the Microsoft Foundry agents found in the cost data, with their first
   and last day seen and cost so far, and the project each is linked to. An agent with no project
   is listed as such; its cost is on no project and is never spread across projects.

@@ -1,3 +1,4 @@
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { coverageOrgGapSubject } from '#shared/inbox/coverage-states'
 import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 
@@ -58,6 +59,7 @@ export function variantForCategory(category: string): DrawerBodyVariant {
     case 'assignment-confirm':
     case 'assignment-ending':
     case 'project-ending-soon':
+    case 'budget-ending':
     case 'project-ended-retag':
     case 'untagged-backlog':
     case 'reconciliation-gap':
@@ -106,7 +108,7 @@ export function closedNote(item: Pick<InboxItem, 'ack_state' | 'body'>): string 
       return `Closed automatically: the week of ${fmtUtcDay(b.closed_week_start, { year: true })} is over.`
     }
     if (typeof b.closed_month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(b.closed_month)) {
-      const month = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+      const month = dateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' })
         .format(Date.parse(`${b.closed_month}-01T00:00:00Z`))
       return `Closed automatically: ${month} is over.`
     }

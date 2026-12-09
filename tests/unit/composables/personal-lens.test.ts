@@ -2,7 +2,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { defineComponent, ref, h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { parseSpendLens, SPEND_LENSES, PERSONAL_LENS_COPY } from '../../../shared/usage/lens'
+import { parseSpendLens, SPEND_LENSES, PERSONAL_LENS_COPY, personalLensCopy } from '../../../shared/usage/lens'
 import { usePersonalLens } from '../../../app/composables/usePersonalLens'
 import { useRefreshOnVisible } from '../../../app/composables/useRefreshOnVisible'
 
@@ -134,5 +134,20 @@ describe('useRefreshOnVisible — the month-boundary staleness fix', () => {
     setVisibility('visible')
     await nextTick()
     expect(refresh).not.toHaveBeenCalled()
+  })
+})
+
+describe('personalLensCopy', () => {
+  it('keeps the month copy for a month window', () => {
+    for (const lens of SPEND_LENSES) expect(personalLensCopy(lens, true)).toEqual(PERSONAL_LENS_COPY[lens])
+  })
+
+  it('never says month to date or this month for a longer window, and keeps the label', () => {
+    for (const lens of SPEND_LENSES) {
+      const copy = personalLensCopy(lens, false)
+      expect(copy.label).toBe(PERSONAL_LENS_COPY[lens].label)
+      expect(copy.basis).toMatch(/the selected range$/)
+      expect(`${copy.basis} ${copy.caption}`).not.toMatch(/month to date|this month/)
+    }
   })
 })

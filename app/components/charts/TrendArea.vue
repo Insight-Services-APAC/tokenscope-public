@@ -3,6 +3,8 @@ import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { computed, ref } from 'vue'
 import ChartsDayTable from './DayTable.vue'
 import ChartsViewSwitch from './ViewSwitch.vue'
+import ChartsDayHits from './DayHits.vue'
+import { pickDay } from '../../composables/useDayHits'
 import { niceMax, padDays } from '../../composables/useChartScale'
 import { dayAxis } from '#shared/reports/day-axis'
 
@@ -16,9 +18,12 @@ const props = withDefaults(
     format?: (v: number) => string
     emptyLabel?: string
     offerTable?: boolean
+    selectable?: boolean
+    openDay?: string | null
   }>(),
-  { height: 160, format: undefined, partialDay: null, emptyLabel: undefined, offerTable: false },
+  { height: 160, format: undefined, partialDay: null, emptyLabel: undefined, offerTable: false, selectable: false, openDay: null },
 )
+const emit = defineEmits<{ 'select-day': [day: string] }>()
 
 const view = ref<'chart' | 'table'>('chart')
 
@@ -76,6 +81,22 @@ const tableValue = computed(() => {
   return (day: string) => m.get(day) ?? 0
 })
 
+const hits = computed(() => {
+  const step = axisLen.value <= 1 ? innerW.value : innerW.value / (axisLen.value - 1)
+  const lo = PAD.left
+  const hi = PAD.left + innerW.value
+  return tableDays.value.map((day, i) => {
+    const from = Math.max(lo, x(i) - step / 2)
+    const to = Math.min(hi, x(i) + step / 2)
+    return {
+      day,
+      label: `${hoverDay(day)} (UTC), ${fmtPoint(tableValue.value(day))}. Open this day.`,
+      x: from,
+      width: Math.max(0, to - from),
+    }
+  })
+})
+
 const xLabels = computed(() => {
   const d = dense.value
   if (!d.length) return []
@@ -87,18 +108,26 @@ const xLabels = computed(() => {
 <template>
   <div data-testid="trend-area">
     <ChartsViewSwitch v-if="offerTable && hasData" v-model="view" label="Show daily spend as" />
-    <svg v-if="hasData && view === 'chart'" :viewBox="`0 0 ${W} ${height}`" class="w-full" role="img" aria-label="Daily spend trend">
+    <svg
+      v-if="hasData && view === 'chart'"
+      :viewBox="`0 0 ${W} ${height}`"
+      class="w-full"
+      :role="selectable ? 'group' : 'img'"
+      :class="{ 'cursor-pointer': selectable }"
+      aria-label="Daily spend trend"
+      @click="selectable && pickDay($event, hits, W, (d) => emit('select-day', d))"
+    >
       <line
         v-for="g in gridLines"
         :key="g.f"
         :x1="PAD.left" :x2="W - PAD.right" :y1="g.yv" :y2="g.yv"
-        stroke="var(--calm-2, #eee)" stroke-width="1"
+        stroke="var(--calm-2, #eee)" stroke-width="1" pointer-events="none"
       />
       <text
         v-for="g in gridLines"
         :key="'t' + g.f"
         :x="PAD.left - 6" :y="g.yv + 3"
-        text-anchor="end" class="fill-carbon-3" font-size="9"
+        text-anchor="end" class="fill-carbon-3" font-size="9" pointer-events="none"
       >{{ fmtAxis(max * g.f) }}</text>
       <path :d="areaPath" fill="var(--brand-harmony)" opacity="0.10" />
       <path :d="linePath" fill="none" stroke="var(--brand-harmony)" stroke-width="2" />
@@ -120,8 +149,16 @@ const xLabels = computed(() => {
         v-for="l in xLabels"
         :key="l.i"
         :x="x(l.i)" :y="height - 6"
-        text-anchor="middle" class="fill-carbon-3" font-size="9"
+        text-anchor="middle" class="fill-carbon-3" font-size="9" pointer-events="none"
       >{{ l.label }}</text>
+      <ChartsDayHits
+        v-if="selectable"
+        :hits="hits"
+        :y="PAD.top"
+        :height="innerH"
+        :open-day="openDay"
+        @select="emit('select-day', $event)"
+      />
     </svg>
     <ChartsDayTable
       v-else-if="hasData"
@@ -131,6 +168,8 @@ const xLabels = computed(() => {
       :partial-day="partial?.day ?? null"
       :format="fmtPoint"
       caption="Daily spend, one row per UTC day"
+      :openable="selectable"
+      @open-day="emit('select-day', $event)"
     />
     <p v-else class="text-xs text-carbon-3 italic py-8 text-center" data-testid="trend-area-empty">
       {{ emptyLabel ?? 'No spend in this window yet.' }}

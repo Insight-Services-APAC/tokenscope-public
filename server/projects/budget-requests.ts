@@ -15,6 +15,8 @@ import type { BudgetRequestRow } from '../../shared/schemas/project-budget'
 
 type Tx = PostgresJsDatabase<typeof schema>
 
+export const NOT_A_MEMBER_DETAIL = 'Only current members of a project can ask for more budget on it.'
+
 interface Ctx {
   at: string
   ipAddress: string | null
@@ -125,7 +127,7 @@ export async function fileBudgetRequest(
   const at = await lockProjectRowAt(tx, args.projectId, args.at)
   const project = await projectFacts(tx, args.projectId, at)
   if (!(await isCurrentMember(tx, args.projectId, args.requesterId, at))) {
-    throw problem(403, 'Not a member of this project', 'Only current members of a project can ask for more budget on it.')
+    throw problem(403, 'Not a member of this project', NOT_A_MEMBER_DETAIL)
   }
   if (project.ended) {
     throw problem(409, 'Project has ended', 'This project has ended, so its budget can no longer change.')

@@ -71,6 +71,7 @@ export default defineEventHandler(async (event) => {
           allocationKind: 'baseline',
           createdBy: session.teammateId,
           auditEventId: evt.id,
+          createdEventId: evt.id,
           source: 'manual',
         })
         .returning({ id: allocation.id })

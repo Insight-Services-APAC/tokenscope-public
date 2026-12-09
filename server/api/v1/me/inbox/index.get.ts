@@ -18,6 +18,7 @@ import {
   parseInboxCursor,
   type InboxCursor,
 } from '../../../../inbox/filters'
+import { managedProjectIds, narrowBudgetEndingItem, projectTargets } from '../../../../inbox/narrow-lines'
 
 interface InboxRow extends Record<string, unknown> {
   id: string
@@ -147,6 +148,16 @@ export default defineEventHandler(async (event) => {
   const page = hasMore ? rows.slice(0, query.limit) : [...rows]
   const total = Number(totalRows[0]?.n ?? 0)
   const nextCursor = hasMore ? (page[page.length - 1]?.page_cursor ?? null) : null
-  const items = page.map(({ page_cursor: _c, ...rest }) => rest)
+  const hasGrouped = page.some((r) => r.category === 'budget-ending')
+  const managed = hasGrouped ? await withRequestRls(event, (tx) => managedProjectIds(tx, session.teammateId)) : new Set<string>()
+  const narrowed = page.map(({ page_cursor: _c, ...rest }) => narrowBudgetEndingItem(rest, managed))
+  const moved = narrowed.filter((n, i) => n.related_entity_id !== null && n.related_entity_id !== page[i]!.related_entity_id)
+  const targets = moved.length > 0
+    ? await withRequestRls(event, (tx) => projectTargets(tx, session.teammateId, moved.map((n) => n.related_entity_id!)))
+    : new Map<string, { code: string; allocationId: string | null }>()
+  const items = narrowed.map((n) => {
+    const to = moved.includes(n) ? targets.get(n.related_entity_id!) : undefined
+    return to ? { ...n, target_project_code: to.code, target_allocation_id: to.allocationId } : n
+  })
   return { items, total, next_cursor: nextCursor, group_counts: groupCounts, viewer_is_admin: isAdminRole(session.role) }
 })

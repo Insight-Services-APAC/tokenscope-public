@@ -40,6 +40,7 @@ import RegionalTopModels from './regional/RegionalTopModels.vue'
 import RegionalSignals from './regional/RegionalSignals.vue'
 import { buildRegionalTrend } from './regional/build-regional-trend'
 import { buildSurfaceHero } from './build-surface-hero'
+import { regionOpeningSentence, openingPeriod, BU_NOUN, PRACTICE_NOUN } from '#shared/reports/region-opening'
 import { monthLabel } from './window-labels'
 import { periodBandWindow, rollingBandNote } from './band-labels'
 import { publishPrintFacts, windowFromMeta } from './print-facts'
@@ -183,6 +184,34 @@ const windowLabel = computed(() => {
   const meta = props.report?.meta
   if (!meta) return ''
   return meta.range ? `${meta.range.from} → ${meta.range.to}` : monthLabel(meta.month)
+})
+
+// why(invariant): the leaders are named only from rows on the headline's own basis: none while the headline leaves out monthly Copilot charges for a part month that the rank still holds, and the Unattributed row stays in the whole without being named as a leader
+function openingGroups(r: NonNullable<typeof props.report>, chargeback: boolean) {
+  if (drill.value) return []
+  if (chargeback) {
+    if (r.copilot?.partialMonthUnavailable === true) return []
+    return r.chargebackByCostCentre.map((g) => ({ label: g.label, value: g.value, isDefault: g.key === '__unallocated' }))
+  }
+  return r.practices.map((g) => ({ label: g.label, value: g.value, isDefault: g.isDefault || g.key === 'unattributed' }))
+}
+
+const openingSentence = computed(() => {
+  const r = props.report
+  if (!r) return null
+  const chargeback = isChargeback.value
+  const range = r.meta.range ?? null
+  return regionOpeningSentence({
+    name: r.budgetCoverage?.scopeLabel ?? r.drill?.displayName ?? r.region?.displayName ?? 'This region',
+    lens: chargeback ? 'chargeback' : 'usage',
+    totalUsd: chargeback ? r.kpis.chargeableUsd : r.kpis.genuineUsd,
+    changePct: range ? null : chargeback ? r.kpis.chargeMomDeltaPct : r.kpis.momDeltaPct,
+    activeUsers: r.kpis.activeUsers,
+    monthLabel: monthLabel(r.meta.month),
+    ...openingPeriod(r.meta, chargeback),
+    groups: openingGroups(r, chargeback),
+    groupNoun: chargeback ? BU_NOUN : PRACTICE_NOUN,
+  })
 })
 
 const periodWindow = computed(() => (props.report ? periodBandWindow(props.report.meta) : ''))
@@ -338,6 +367,10 @@ function driversDrillable(row: DriverRow): DrillTarget | null {
     >
 
       <ReportBand data-testid="regional-band-period">
+        <p
+          class="text-lg leading-snug font-semibold text-carbon"
+          data-testid="regional-opening"
+        >{{ openingSentence }}</p>
         <ScopeHero :report="report" :lane="lane" />
 
         <template v-if="isChargeback">

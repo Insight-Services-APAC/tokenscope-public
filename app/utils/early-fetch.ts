@@ -13,7 +13,37 @@ export const HOME_READS: readonly EarlyRead[] = [
   { url: '/api/v1/connect/config' },
   { url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } },
   { url: '/api/v1/me/assignments' },
+  { url: '/api/v1/me/default-project' },
+  { url: '/api/v1/me/sessions/suggestions' },
 ]
+
+export const USAGE_READS: readonly EarlyRead[] = [
+  { url: '/api/v1/me/assignments' },
+  { url: '/api/v1/me/default-project' },
+  { url: '/api/v1/me/sessions/suggestions' },
+]
+
+export const USAGE_WINDOW_READS: readonly EarlyRead[] = [
+  { url: '/api/v1/me/reporting-lines', query: { axis: 'manager' } },
+]
+
+export const AI_BUDGET_READ: EarlyRead = { url: '/api/v1/me/ai-budget' }
+
+const WINDOW_PARAMS = ['month', 'from', 'to'] as const
+
+export interface EarlyContext {
+  search?: string
+  features?: readonly string[]
+}
+
+// why(perf): My usage's window reads carry the chosen month or range, so they start early only on the default window, where the request is known exactly; any other window fetches as before.
+function usageReads(ctx: EarlyContext): EarlyRead[] {
+  const params = new URLSearchParams(ctx.search ?? '')
+  if (WINDOW_PARAMS.some((p) => params.has(p))) return [...USAGE_READS]
+  const reads = [...USAGE_READS, ...USAGE_WINDOW_READS]
+  if (ctx.features?.includes('ai-budget')) reads.push(AI_BUDGET_READ)
+  return reads
+}
 
 export const EARLY_FETCH_TTL_MS = 10_000
 
@@ -46,11 +76,13 @@ export function earlyKey(url: string, query?: Record<string, unknown>): string {
 
 export const LAYOUTLESS_PATHS: readonly string[] = ['/login', '/mail/stop', '/oauth/authorize']
 
-export function earlyReadsFor(path: string, signedIn: boolean): readonly EarlyRead[] {
+export function earlyReadsFor(path: string, signedIn: boolean, ctx: EarlyContext = {}): readonly EarlyRead[] {
   if (!signedIn) return []
   const bare = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
   if (LAYOUTLESS_PATHS.includes(bare)) return []
-  return bare === '/' ? [...CHROME_READS, ...HOME_READS] : CHROME_READS
+  if (bare === '/') return [...CHROME_READS, ...HOME_READS]
+  if (bare === '/usage') return [...CHROME_READS, ...usageReads(ctx)]
+  return CHROME_READS
 }
 
 export function routePath(pathname: string, baseURL = '/'): string {
@@ -88,6 +120,57 @@ export function earlyFetch<T = unknown>(url: string, opts: Record<string, unknow
 }
 
 export const earlyFetchOption = earlyFetch as unknown as typeof globalThis.$fetch
+
+export const INLINE_READS_GLOBAL = '__tsEarlyReads'
+
+export interface InlineRead {
+  at: number
+  p: Promise<Response>
+}
+
+// why(perf): on a cold load the plugin runs only after every chunk has downloaded and run, about a second after the HTML; a script in the HTML's head starts the same reads as the page is parsed, so they overlap the chunk downloads. The keys are earlyKey strings built on the server from fixed read lists, never from the request, and '<' is escaped so the list cannot close the script tag.
+export function inlineReadsScript(reads: readonly EarlyRead[], baseURL = '/'): string | null {
+  if (reads.length === 0) return null
+  const base = baseURL.endsWith('/') ? baseURL : `${baseURL}/`
+  const keys = JSON.stringify(reads.map((r) => earlyKey(r.url, r.query))).replace(/</g, '\\u003c')
+  const prefix = JSON.stringify(base).replace(/</g, '\\u003c')
+  return `(function(){var k=${keys},b=${prefix},m={},t=Date.now();for(var i=0;i<k.length;i++){var p=fetch(b+k[i].slice(1),{credentials:'same-origin',headers:{accept:'application/json'}});p.catch(function(){});m[k[i]]={at:t,p:p}}window.${INLINE_READS_GLOBAL}=m})()`
+}
+
+async function bodyOf(res: Response): Promise<unknown> {
+  const text = await res.text()
+  if (!text) return undefined
+  return (res.headers.get('content-type') ?? '').includes('json') ? JSON.parse(text) : text
+}
+
+// why(invariant): only a successful answer is taken as is; a failed or refused one (an error status, a 429, a network failure) is asked again through $fetch, so the caller sees $fetch's own error shape and the rate-limit notice still fires.
+export function adoptInlineRead(read: EarlyRead, inline: InlineRead, fetcher: Fetcher): Pending {
+  const again = () => fetcher(read.url, read.query ? { query: read.query } : undefined)
+  const promise = inline.p.then(
+    (res) => (res.ok ? bodyOf(res).catch(again) : again()),
+    again,
+  )
+  promise.catch(() => {})
+  return { promise, at: inline.at }
+}
+
+export function startEarlyFetchesFrom(
+  reads: readonly EarlyRead[],
+  inline: Record<string, InlineRead> | undefined,
+  fetcher: Fetcher,
+  now = Date.now(),
+): void {
+  for (const r of reads) {
+    const key = earlyKey(r.url, r.query)
+    const started = inline?.[key]
+    if (started) pending.set(key, adoptInlineRead(r, started, fetcher))
+    else startEarlyFetches([r], fetcher, now)
+  }
+}
+
+export function dropEarlyFetches(): void {
+  pending.clear()
+}
 
 export function resetEarlyFetches(): void {
   pending.clear()

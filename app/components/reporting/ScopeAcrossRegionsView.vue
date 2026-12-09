@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { regionOpeningSentence, openingPeriod, REGION_NOUN } from '#shared/reports/region-opening'
+import { monthLabel } from './window-labels'
 import UiFetchErrorBanner from '../ui/FetchErrorBanner.vue'
 import UiRegionSelector from '../ui/RegionSelector.vue'
 import { regionSelectorOptions, regionSelectorVisible, ALL_REGIONS_LABEL } from './region-options'
@@ -90,6 +92,30 @@ const props = withDefaults(
 )
 
 const isChargeback = computed(() => props.lane === 'chargeback')
+
+// why(invariant): the company sentence uses the hero's own totals and the region rank's own rows, and names no leader from a chargeback rank that still holds monthly Copilot charges the headline leaves out
+const openingSentence = computed(() => {
+  const r = props.report
+  if (!r) return null
+  const chargeback = isChargeback.value
+  const groups = chargeback
+    ? r.copilot?.partialMonthUnavailable === true
+      ? []
+      : r.chargebackByRegion.map((g) => ({ label: g.label, value: g.chargeableUsd, isDefault: g.regionId == null }))
+    : r.regionCards.map((c) => ({ label: c.displayName, value: c.genuineUsd, isDefault: c.regionId == null }))
+  const period = openingPeriod(r.meta, chargeback)
+  return regionOpeningSentence({
+    name: 'The company',
+    lens: chargeback ? 'chargeback' : 'usage',
+    totalUsd: chargeback ? r.kpis.chargeableUsd : r.kpis.genuineUsd,
+    changePct: period.range ? null : chargeback ? r.kpis.chargeMomDeltaPct : r.kpis.momDeltaPct,
+    activeUsers: r.kpis.activeUsers,
+    monthLabel: monthLabel(r.meta.month),
+    ...period,
+    groups,
+    groupNoun: REGION_NOUN,
+  })
+})
 
 publishPrintFacts(() => {
   const r = props.report
@@ -229,6 +255,10 @@ const chargebackLaneMode = computed(() => chargebackLegend.value.length >= 2)
 
     <div v-else-if="showData && report" data-testid="across-data" class="space-y-8">
       <ReportBand data-testid="across-band-period">
+        <p
+          class="text-lg leading-snug font-semibold text-carbon"
+          data-testid="across-opening"
+        >{{ openingSentence }}</p>
         <ScopeHero :report="report" :lane="lane" />
 
         <template v-if="isChargeback">

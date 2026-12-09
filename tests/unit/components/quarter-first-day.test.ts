@@ -3,9 +3,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import DateRangeControl from '../../../app/components/reporting/DateRangeControl.vue'
-import { currentQuarterRange } from '../../../app/components/reporting/period-presets'
+import { quarterToDate, resolveFinancialCalendar } from '../../../shared/reports/financial-year'
 import { stubServerClock } from '../../helpers/server-clock'
 
+const currentQuarterRange = (today: string, settled: string) => quarterToDate(resolveFinancialCalendar(today, 1), settled)
 const BOUNDARIES = [
   { today: '2026-01-01', settled: '2025-12-31' },
   { today: '2026-04-01', settled: '2026-03-31' },

@@ -203,6 +203,7 @@ export async function createProject(
         allocationKind: 'baseline',
         createdBy: actorTeammateId,
         auditEventId: evt.id,
+        createdEventId: evt.id,
         source: 'manual',
       })
       .returning({ id: allocation.id })

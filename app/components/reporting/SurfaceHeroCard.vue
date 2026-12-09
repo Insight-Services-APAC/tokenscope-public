@@ -4,6 +4,7 @@ import UiCard from '../ui/Card.vue'
 import ChartWeeklyLanes from './charts/ChartWeeklyLanes.client.vue'
 import { useChartTheme } from './charts/useChartTheme'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
+import { compositionDeltaText } from './charts/composition-delta-text'
 import { heroHasData, type BuiltSurfaceHero } from './build-surface-hero'
 
 const props = defineProps<{
@@ -14,23 +15,7 @@ const props = defineProps<{
 const hasData = computed(() => heroHasData(props.built))
 const delta = computed(() => props.built?.delta ?? null)
 
-const deltaText = computed(() => {
-  const d = delta.value
-  if (!d) return null
-  const dir = (v: number) => (v >= 0 ? 'up' : 'down')
-  const mom =
-    d.nonCodeMomPct == null
-      ? ''
-      : `, ${dir(d.nonCodeMomPct)} ${fmtPct(Math.abs(d.nonCodeMomPct))} MoM`
-  const pts =
-    d.nonCodeShareDeltaPts == null
-      ? ''
-      : `, ${dir(d.nonCodeShareDeltaPts)} ${(Math.abs(d.nonCodeShareDeltaPts) * 100).toFixed(1)} pts`
-  return (
-    `Non-Code surfaces ${fmtUsd(d.nonCodeAvgWeekUsd)}/wk${mom}` +
-    ` · share ${fmtPct(d.nonCodeSharePct)}${pts}`
-  )
-})
+const deltaText = computed(() => compositionDeltaText(delta.value))
 
 function compactUsd(v: number): string {
   const a = Math.abs(v)

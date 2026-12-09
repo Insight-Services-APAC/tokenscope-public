@@ -1,5 +1,6 @@
 import type { BudgetToolKey } from '../../shared/schemas/ai-budget'
 import { utcDayOfMonth, utcDaysInMonth, shiftUtcDay } from '../../shared/reports/clock'
+import { usd0 } from '../../shared/ai-budget/unit-opening'
 import type {
   CompanyForecast,
   ForecastDriver,
@@ -269,7 +270,7 @@ export function rateUpDriver(a: {
     kind: 'rate-up',
     tool: a.tool,
     title: `${a.name} use is up ${pct}% on last month`,
-    detail: `Settled-day mean ${round2(a.thisMonthMean)} a day this month against ${round2(a.lastMonthMean)} last month.`,
+    detail: `An average settled day costs ${usd0(a.thisMonthMean)} this month, against ${usd0(a.lastMonthMean)} last month.`,
     effect_usd: round2((a.thisMonthMean - a.lastMonthMean) * Math.max(0, a.remainingDays)),
     figure: `+${pct}%`,
   }

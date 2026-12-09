@@ -623,6 +623,42 @@ describe('the project pages read assigned usage from the daily rollup', () => {
     expect(await projectTotalsBasis(t.db, NOW_ISO, todayOnly)).toBeNull()
   })
 
+  it('pastHorizon: a window older than the horizon or the swept width takes the rollup only on the opt-in, and the other checks still stand', async () => {
+    const old = { startIso: `${day(-80)}T00:00:00.000Z`, endIso: NOW_ISO }
+    expect(await projectTotalsBasis(t.db, NOW_ISO, old)).toBeNull()
+    expect(await projectTotalsBasis(t.db, NOW_ISO, old, { pastHorizon: true })).not.toBeNull()
+
+    const [saved] = await t.client<{ value: string }[]>`
+      SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-days'`
+    try {
+      await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'wide-days'`
+      const swept = { startIso: `${day(-50)}T00:00:00.000Z`, endIso: NOW_ISO }
+      expect(await projectTotalsBasis(t.db, NOW_ISO, swept)).toBeNull()
+      expect(await projectTotalsBasis(t.db, NOW_ISO, swept, { pastHorizon: true })).not.toBeNull()
+    } finally {
+      if (saved) await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'wide-days', ${saved.value})`
+    }
+
+    await t.client`SELECT request_rollup_rebuild('test:everyone-old', NULL::uuid[], ${day(-70)}::date, ${day(-69)}::date, NULL, 'test')`
+    try {
+      expect(await projectTotalsBasis(t.db, NOW_ISO, old, { pastHorizon: true })).toBeNull()
+      expect(
+        await projectTotalsBasis(t.db, NOW_ISO, { startIso: `${day(-60)}T00:00:00.000Z`, endIso: NOW_ISO }, { pastHorizon: true }),
+      ).not.toBeNull()
+    } finally {
+      await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = 'test:everyone-old'`
+    }
+
+    const marker = await t.client<{ value: string }[]>`
+      SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+    try {
+      await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+      expect(await projectTotalsBasis(t.db, NOW_ISO, old, { pastHorizon: true })).toBeNull()
+    } finally {
+      if (marker[0]) await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'backfill-complete', ${marker[0].value})`
+    }
+  })
+
   it('reads live when the rollup holds none of the window\'s settled days (emptied, its marker kept)', async () => {
     const early = { startIso: `${D0}T00:00:00.000Z`, endIso: `${D2}T00:00:00.000Z` }
     expect(await projectTotalsBasis(t.db, NOW_ISO, early)).not.toBeNull()

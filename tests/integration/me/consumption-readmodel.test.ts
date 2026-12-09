@@ -21,6 +21,7 @@ import {
   completeProjectSpendByMember,
 } from '../../../server/usage/complete-spend'
 import { monthToDateWindow } from '../../../server/utils/period'
+import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { fetchCatalog, fetchRateLines } from '../../../server/usage/insights'
 
 let t: TestDb
@@ -238,7 +239,8 @@ describe('consumption read-model (aggregate-backed)', () => {
     await t.client`DELETE FROM attribution_record WHERE source_run_id = 'post-rollup'`
   })
 
-  it('velocity: current week vs trailing mean (no flag without history)', async () => {
+  it('velocity: last seven settled days vs trailing mean (no flag without five weeks of history)', async () => {
+    const { settledThrough } = resolveServerClock(new Date())
     const [vrc] = await t.db
       .select({ id: schema.rateCard.id, version: schema.rateCard.version })
       .from(schema.rateCard)
@@ -268,16 +270,49 @@ describe('consumption read-model (aggregate-backed)', () => {
       rateCardVersion: vrc!.version,
       fidelityTier: 'tier-1',
       costBasis: 'estimated',
-      tsEvent: new Date(),
+      tsEvent: new Date(Date.parse(`${settledThrough}T12:00:00.000Z`)),
       sourceRunId: 'vel1',
       querySource: 'main',
     } as never)
     await runAggregateRollup(t.db)
 
-    const v = await fetchProjectVelocity(t.db, vProj!.id, 0.25)
+    const v = await fetchProjectVelocity(t.db, vProj!.id, 0.25, settledThrough)
     expect(Number(v.current_week_usd)).toBeGreaterThan(0)
     expect(v.delta_pct).toBeNull()
     expect(v.is_flagged).toBe(false)
+  })
+
+  it('velocity: a project older than the baseline compares even when its first spend falls inside the baseline', async () => {
+    const { settledThrough } = resolveServerClock(new Date())
+    const [vrc] = await t.db
+      .select({ id: schema.rateCard.id, version: schema.rateCard.version })
+      .from(schema.rateCard)
+      .limit(1)
+    const [vTm] = await t.db
+      .insert(schema.teammate)
+      .values({ entraOid: 'oid-cn-vel-old', email: 'cn.vel.old@example.com', regionId, orgUnitId })
+      .returning()
+    const [vProj] = await t.db
+      .insert(schema.project)
+      .values({
+        code: 'CN-VEL-OLD', codeHash: 'h-cn-vel-old', displayName: 'Velocity Old', type: 'billable', regionId, costOwningUnitId: orgUnitId,
+        wbsCode: '9.9.8', createdAt: new Date(Date.parse(`${shiftUtcDay(settledThrough, -60)}T00:00:00.000Z`)),
+      })
+      .returning()
+    const row = (day: string, run: string) => ({
+      instanceId: INSTANCE, claudeSessionId: `conv-${run}`, teammateId: vTm!.id, projectId: vProj!.id, regionId, orgUnitId,
+      costOwningUnitId: orgUnitId, tool: 'claude-code', model: 'claude-fable-5', tokenType: 'input', tokens: 100_000n,
+      costUsd: '1.000000', rateCardId: vrc!.id, rateCardVersion: vrc!.version, fidelityTier: 'tier-1', costBasis: 'estimated',
+      tsEvent: new Date(Date.parse(`${day}T12:00:00.000Z`)), sourceRunId: run, querySource: 'main',
+    })
+    await t.db.insert(schema.attributionRecord).values([
+      row(shiftUtcDay(settledThrough, -20), 'vel-old-1'),
+      row(settledThrough, 'vel-old-2'),
+    ] as never)
+    await runAggregateRollup(t.db)
+
+    const v = await fetchProjectVelocity(t.db, vProj!.id, 0.25, settledThrough)
+    expect(v.delta_pct).not.toBeNull()
   })
 
   it('membership gate: member resolves, outsider gets null (the 404 backing)', async () => {

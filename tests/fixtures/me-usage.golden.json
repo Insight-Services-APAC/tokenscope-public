@@ -1276,7 +1276,7 @@
           "key": "attributed",
           "value_usd": "373.00",
           "delta_pct": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,
@@ -1302,7 +1302,7 @@
           "no_budget_usd": "0.00",
           "untagged_usd": "5.00",
           "delta_pct": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,
@@ -1330,7 +1330,7 @@
           "count": 4,
           "days_so_far": 15,
           "delta_abs": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,
@@ -1640,7 +1640,7 @@
           "key": "attributed",
           "value_usd": "13.00",
           "delta_pct": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,
@@ -1681,7 +1681,7 @@
           "no_budget_usd": "0.00",
           "untagged_usd": "0.00",
           "delta_pct": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,
@@ -1724,7 +1724,7 @@
           "count": 1,
           "days_so_far": 30,
           "delta_abs": null,
-          "delta_empty_reason": "no month-on-month for a custom range",
+          "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
             0,
             0,

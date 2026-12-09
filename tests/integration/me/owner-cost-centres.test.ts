@@ -4,6 +4,7 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import handler, { OWNER_PROJECT_ROW_CAP } from '../../../server/api/v1/me/cost-centres.get'
+import { buildUsageRollup } from '../helpers/usage-rollup'
 
 let t: TestDb
 let regionId = ''
@@ -92,6 +93,7 @@ interface Resp {
   cost_centres: CardRow[]
   total: number
   window: { from: string; to: string; month: string | null; runs_to_now: boolean }
+  totals_freshness?: { state: string; as_of: string | null } | null
 }
 
 const call = async (query = ''): Promise<Resp> =>
@@ -376,5 +378,124 @@ describe('/me/cost-centres — the project list is ranked, bounded, and honest a
   it('a centre with nothing held back says so with zeroes, not with silence', async () => {
     const w = cc(await call(), 'w')
     expect(w.omitted_projects).toEqual({ count: 0, cost_usd: '0.00', dormant_count: 0 })
+  })
+})
+
+describe('/me/cost-centres — the rollup read is the live read, to the cent', () => {
+  let qOwner = ''
+  let qUnit = ''
+  const dayAgo = (n: number) => new Date(now.getTime() - n * 86_400_000).toISOString().slice(0, 10)
+
+  const session = (): Session => ({ ...ownerSession(), teammateId: qOwner }) as Session
+  const callQ = async (query: string): Promise<Resp> => (await handler(ev(session(), query))) as unknown as Resp
+
+  beforeAll(async () => {
+    const mkUnit = async (path: string, code: string) => {
+      await t.client`INSERT INTO org_unit (region_id, path, code, display_name, unit_type, is_cost_owning_unit)
+        VALUES (${regionId}::uuid, ${path}::ltree, ${code}, ${code}, 'bu', true)`
+      const [r] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM org_unit WHERE code=${code}`
+      return r!.id
+    }
+    qUnit = await mkUnit('q', 'q')
+    const otherUnit = await mkUnit('qo', 'qo')
+    const mkTeammate = async (email: string, unit: string) => {
+      await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, is_active)
+        VALUES ('oid-'||${email}, ${email}, ${email}, ${regionId}::uuid, ${unit}::uuid, true)`
+      const [r] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email=${email}`
+      return r!.id
+    }
+    qOwner = await mkTeammate('q-owner@a.test', qUnit)
+    const member = await mkTeammate('q-member@a.test', qUnit)
+    await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${qUnit}::uuid, ${qOwner}::uuid)`
+    const mkProject = async (code: string, cou: string) => {
+      await t.client`INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+        VALUES (${code}, 'hash-'||${code}, ${code}, 'billable', ${regionId}::uuid, ${cou}::uuid)`
+      const [r] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM project WHERE code=${code}`
+      return r!.id
+    }
+    const projQ = await mkProject('PROJ-Q', qUnit)
+    const projOther = await mkProject('PROJ-QO', otherUnit)
+    await t.client`INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
+      VALUES (gen_random_uuid(), 'p', ${member}::uuid, 'claude-code', ${regionId}::uuid, ${qUnit}::uuid, 'h', 'P')`
+    const [{ id: inst }] = await t.client<{ id: string }[]>`SELECT instance_id::text AS id FROM instance_attestation WHERE teammate_id=${member}::uuid LIMIT 1`
+
+    const ar = async (cost: number, tsIso: string, key: string, cou: string | null, project: string | null) => {
+      await t.client`INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+        VALUES (${inst}::uuid, ${member}::uuid, ${regionId}::uuid, ${qUnit}::uuid, ${cou}::uuid, ${project}::uuid, 'claude-code', 'claude-sonnet-4-6', 'input', 100, ${cost}, 'tier-1', 'estimated', ${tsIso}::timestamptz, ${key})`
+    }
+    // why(invariant): the days lie past the 62-day horizon, in last month, recent and today (read live), each carrying every kind of row the cards and their reconciliation add up.
+    const days = [
+      [dayAgo(100), 1],
+      [`${prevMonth}-05`, 2],
+      [dayAgo(3), 3],
+      [todayDate, 4],
+    ] as const
+    for (const [d, k] of days) {
+      const ts = `${d}T00:00:00.000Z`
+      await ar(10 * k, ts, `q-tagged-${d}`, qUnit, projQ)
+      await ar(7 * k, ts, `q-untagged-${d}`, qUnit, null)
+      await ar(5 * k, ts, `q-foreign-${d}`, qUnit, projOther)
+      await ar(3 * k, ts, `q-cross-${d}`, otherUnit, projQ)
+      await ar(2 * k, ts, `q-member-${d}`, null, null)
+    }
+    await buildUsageRollup(t.db)
+  }, 180_000)
+
+  const figures = (r: Resp) => ({
+    cost_centres: r.cost_centres,
+    total: r.total,
+    window: r.window,
+  })
+  const windows = [
+    ['a month', `month=${prevMonth}`],
+    ['a window from over 62 days ago to now', `from=${dayAgo(100)}&to=${todayDate}`],
+    ['a recent window to now', `from=${dayAgo(10)}&to=${todayDate}`],
+  ] as const
+
+  for (const [label, query] of windows) {
+    it(`${label}: the cards are the same from the rollup as from the live lane`, async () => {
+      const withRollup = await callQ(query)
+      expect(withRollup.totals_freshness, 'the rollup must have served this window').toBeTruthy()
+      expect(withRollup.cost_centres[0]!.projects.length).toBe(1)
+
+      const [saved] = await t.client<{ value: string }[]>`
+        SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+      await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete'`
+      try {
+        const live = await callQ(query)
+        expect(live.totals_freshness ?? null).toBeNull()
+        expect(figures(withRollup)).toEqual(figures(live))
+      } finally {
+        await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'backfill-complete', ${saved!.value})`
+      }
+    })
+  }
+
+  it('the "as of" line also waits for a rebuild of someone placed in the unit who is on no project', async () => {
+    const query = `month=${prevMonth}`
+    const [run] = await t.client<{ id: string }[]>`
+      INSERT INTO worker_run (worker_name, status, started_at, finished_at)
+      VALUES ('usage-rollup', 'success', now(), now()) RETURNING id::text AS id`
+    try {
+      expect((await callQ(query)).totals_freshness?.state).toBe('current')
+      await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+        VALUES ('q-owner-unit', ${[qOwner]}::uuid[], ${`${prevMonth}-05`}::date, ${`${prevMonth}-05`}::date, 'test')`
+      expect((await callQ(query)).totals_freshness?.state).toBe('updating')
+    } finally {
+      await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = 'q-owner-unit'`
+      await t.client`DELETE FROM worker_run WHERE id = ${run!.id}::uuid`
+    }
+  })
+
+  it('the long window adds up what was written, with today read live', async () => {
+    const r = await callQ(`from=${dayAgo(100)}&to=${todayDate}`)
+    const q = r.cost_centres[0]!
+    const k = 1 + 2 + 3 + 4
+    expect(q.projects[0]!.mtd_cost_usd).toBe(((10 + 3) * k).toFixed(2))
+    expect(Number(q.reconciliation.untagged_usd)).toBe(7 * k)
+    expect(Number(q.reconciliation.member_untagged_usd)).toBe(2 * k)
+    expect(Number(q.reconciliation.off_centre_usd)).toBe(3 * k)
+    expect(Number(q.reconciliation.foreign_project_usd)).toBe(5 * k)
   })
 })

@@ -129,9 +129,11 @@ export default defineEventHandler(async (event) => {
     ],
     () =>
       withRequestRls(event, async (tx) => {
+        // why(invariant): the gate is read again inside the data snapshot, so the rows are never read against a rollup state older than the data.
+        const rollupGate = await resolveRollupGate(tx, win, now.toISOString(), subjectId)
         const [tokensheet, contribution, coverage] = await Promise.all([
-          fetchTeammateTokenSheet(tx, gate.scope.usage, subjectId, win, gate.rollupGate),
-          fetchTeammateContribution(tx, gate.scope.usage, subjectId, win, gate.rollupGate),
+          fetchTeammateTokenSheet(tx, gate.scope.usage, subjectId, win, rollupGate),
+          fetchTeammateContribution(tx, gate.scope.usage, subjectId, win, rollupGate),
           reportCoverageMeta(tx),
         ])
         return {
@@ -162,7 +164,7 @@ export default defineEventHandler(async (event) => {
             coverage,
           },
         }
-      }),
+      }, { isolationLevel: 'repeatable read' }),
   )
   setHeader(event, 'cache-control', 'no-store')
   return body

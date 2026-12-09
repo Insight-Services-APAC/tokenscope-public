@@ -110,6 +110,12 @@ activity types and any guidance your admins have written.
 
 It leaves your list of usage to tag and moves to the Dismissed list. Its usage stays unallocated, and you can restore it.
 
+### I open a day on My usage
+
+Pick a day on the Daily spend chart, with the mouse or the arrow keys and Enter, to see that day session by session: one lane for each session across the 24 UTC hours, coloured by project, with the busiest stretch boxed and a table of the same sessions. Only you can see it. Nothing in a report or on a manager's page shows your day this way.
+
+For example, if Tuesday cost $750, the lanes can show that four sessions ran at once between 14:10 and 15:40. A session that ran across midnight shows only its part of that UTC day, and its cost is the cost on that day.
+
 ### My project ends
 
 You can no longer tag usage to it. On My projects it folds under Ended projects, unless it has usage in the month shown, when it stays listed above the fold. Under Last month, a project that ended during that month keeps its card.
@@ -165,6 +171,10 @@ The daily or weekly summary opens with your own figures: your usage this month a
 ### Home
 
 On days 1 to 7 of a month Home shows a review of last month. The first time you open Home that month it is in full, at the top: how much you spent, three habits against the month before (how much of your usage was counted on a project, how much of your cache spend reused context rather than rebuilding it, and how much of your spend ran on lighter models), and one experiment to try, with a link to the playbook that shows how. After that it folds to one line below this month's figures; "Show the review" opens it again, and Dismiss hides it for the month on every device. Only you see it. When your worklist is empty and you have no default project, it offers "Set a default project".
+
+### My usage: your day, session by session
+
+Pick any day on My usage's Daily spend chart (the 30 and 90 day windows, the total and the by-model views; by keyboard, the arrow keys move between days and Enter opens one) to see why that day cost what it did. The panel draws one lane for each session across the 24 UTC hours, coloured by project, calls out the busiest stretch ("You ran up to 4 sessions at once between 14:10 and 15:40") and offers the same sessions as a table. A session's cost is its cost on that UTC day, the same figure the Activity list sums; a session that ran across midnight shows only its part of the day. Today opens too and is labelled as still filling. Only you see it: it is read for your own account only and appears in no report.
 
 ### My usage: insights and "I'm trying this"
 
@@ -321,6 +331,10 @@ One item in your inbox, listing each one. A line leaves when the device signs in
 #### A project of yours is ending
 
 One item in your inbox, listing each one. A line leaves when the project ends, or its end date moves out of the warning window.
+
+#### A project's budget ends and nothing follows
+
+One item in your inbox, listing each one. A line leaves when a later budget is added, the end date moves, a manager says it is meant to end, or the project ends.
 
 #### Is this a personal subscription?
 

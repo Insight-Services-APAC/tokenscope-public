@@ -2,21 +2,17 @@
 import { computed } from 'vue'
 import { useReportState } from '../../composables/useReportState'
 import { lastCompleteMonth } from './period-presets'
-import { monthShort as monthWord } from '#shared/format/month-words'
+import { previousQuarters } from '#shared/reports/financial-year'
 
 const rs = useReportState()
 
-const { today } = useServerClock()
+const { today, financial } = useServerClock()
 const lastComplete = computed(() => (today.value ? lastCompleteMonth(today.value) : null))
 
 function monthLong(m: string): string {
   const d = new Date(`${m}-01T00:00:00.000Z`)
   return d.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
 }
-function monthShort(m1: number): string {
-  return monthWord(m1) ?? String(m1)
-}
-
 const months = computed(() => {
   if (!lastComplete.value) return []
   const y0 = Number(lastComplete.value.slice(0, 4))
@@ -29,25 +25,13 @@ const months = computed(() => {
 })
 
 const quarters = computed(() => {
-  if (!lastComplete.value) return []
-  const y0 = Number(lastComplete.value.slice(0, 4))
-  const m0 = Number(lastComplete.value.slice(5, 7))
-  let endAbs = y0 * 12 + (m0 - 1)
-  while (((endAbs % 12) % 3) !== 2) endAbs--
-  return Array.from({ length: 4 }, (_, i) => {
-    const idx = endAbs - i * 3
-    const ey = Math.floor(idx / 12)
-    const em = (idx % 12) + 1
-    const q = em / 3
-    const sm = em - 2
-    const lastDay = new Date(Date.UTC(ey, em, 0)).getUTCDate()
-    return {
-      value: `q:${ey}-${q}`,
-      label: `Q${q} ${ey} · ${monthShort(sm)}–${monthShort(em)}`,
-      from: `${ey}-${String(sm).padStart(2, '0')}-01`,
-      to: `${ey}-${String(em).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
-    }
-  })
+  if (!financial.value) return []
+  return previousQuarters(financial.value, 4).map((q) => ({
+    value: `q:${q.from}`,
+    label: `${q.label} · ${q.months.replace(' to ', '–')}`,
+    from: q.from,
+    to: q.to,
+  }))
 })
 
 const selected = computed(() => {

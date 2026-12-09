@@ -58,8 +58,8 @@ async function main() {
       VALUES ('allocation-created', ${tm.id}::uuid, 'project', ${p.id}::uuid, '{"demo":true}'::jsonb)
       RETURNING id::text`
     await db`
-      INSERT INTO allocation (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, audit_event_id, source)
-      VALUES ('project', ${p.id}::uuid, NULL, ${plan.budget}, tstzrange(${mStart}::timestamptz, ${mEnd}::timestamptz, '[)'), 'baseline', ${aud.id}::uuid, ${MARK})`
+      INSERT INTO allocation (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, audit_event_id, created_event_id, created_at, source)
+      VALUES ('project', ${p.id}::uuid, NULL, ${plan.budget}, tstzrange(${mStart}::timestamptz, ${mEnd}::timestamptz, '[)'), 'baseline', ${aud.id}::uuid, ${aud.id}::uuid, ${mStart}::timestamptz, ${MARK})`
 
     const instanceId = randomUUID()
     await db`

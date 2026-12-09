@@ -196,10 +196,10 @@ export async function writeYear(
       if (amount === null || amount === undefined) continue
       await tx.execute(sql`
         INSERT INTO allocation
-          (scope_type, scope_id, tool, teammate_id, budget_usd, effective, allocation_kind, created_by, audit_event_id, source)
+          (scope_type, scope_id, tool, teammate_id, budget_usd, effective, allocation_kind, created_by, audit_event_id, created_event_id, source)
         VALUES
           (${scopeType}, ${scopeId}::uuid, ${tool}::text, NULL, ${amount}::numeric,
-           ${monthRange(body.year, i + 1)}::tstzrange, 'baseline', ${actor.teammateId}::uuid, ${evt.id}::uuid, 'manual')
+           ${monthRange(body.year, i + 1)}::tstzrange, 'baseline', ${actor.teammateId}::uuid, ${evt.id}::uuid, ${evt.id}::uuid, 'manual')
       `)
     }
   } catch (err: unknown) {

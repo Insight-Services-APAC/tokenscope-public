@@ -5,6 +5,7 @@ import type { HelpEntry } from './using-tokenscope'
 const AUDIENCE_WORDS: Record<AlertAudience, string> = {
   self: 'you',
   'project-people': "the project's managers, and the people who tagged usage to it this month or last",
+  'project-managers': "the project's current managers, and nobody else",
   'project-managers-owners':
     "the project's managers and the owners of its Business Unit; a project with neither counts for its region's admins, and the administrators of the whole deployment",
   'project-managers-else-region-admins':

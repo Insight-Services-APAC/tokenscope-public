@@ -42,6 +42,7 @@ function devCount(v: number): string {
         :series="series"
         :value-format="devCount"
         :height="240"
+        integer-axis
         :trailing-mean-days="TRAILING_MEAN_DAYS"
       />
     </ClientOnly>

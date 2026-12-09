@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
 import { fmtUsd, fmtTokens, fmtSessionSpan, fmtUtcDay, clientMeta, parseInstantMs } from '../../composables/useFormat'
@@ -17,6 +18,7 @@ import {
   WORKLIST_BULK_MAX_ITEMS,
 } from '#shared/schemas/worklist'
 import { suggestionReason } from '#shared/usage/project-suggestion'
+import { groupSuggested, suggestionLookup } from '#shared/usage/suggestion-groups'
 
 export interface WorklistSummary {
   untagged_cost_usd: string
@@ -141,7 +143,7 @@ const sessionsAtCap = computed(() => props.sessions.length >= WORKLIST_LIST_LIMI
 const daysAtCap = computed(() => props.unaccounted.length >= WORKLIST_LIST_LIMIT)
 const m365AtCap = computed(() => m365.value.length >= WORKLIST_LIST_LIMIT)
 const monthLabel = (month: string) =>
-  new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.parse(`${month}-01T00:00:00Z`))
+  dateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.parse(`${month}-01T00:00:00Z`))
 const foldLabel = (count: number, cost: number, atCap: boolean) =>
   `Earlier months · ${count} ${count === 1 ? 'item' : 'items'}${atCap ? ' of those shown' : ''} · ${fmtUsd(cost)}`
 type GroupItem<T> = { kind: 'row'; key: string; row: T } | { kind: 'fold'; key: string } | { kind: 'month'; key: string; label: string }
@@ -286,15 +288,9 @@ const restoreSession = (s: WorklistSession) => post('restore', [s.session_id], [
 const restoreDay = (d: WorklistDay) => post('restore', [], [d.id])
 const restoreM365 = (m: WorklistM365Session) => post('restore', [], [], [m.id])
 
-const deviceSuggestions = computed(
-  () => new Map((props.suggestions?.devices ?? []).map((d) => [d.instance_id, d as ProjectSuggestion])),
-)
-const toolSuggestions = computed(
-  () => new Map((props.suggestions?.tool_days ?? []).map((d) => [d.tool, d as ProjectSuggestion])),
-)
-const sessionSuggestion = (s: WorklistSession): ProjectSuggestion | null =>
-  (s.instance_id ? deviceSuggestions.value.get(s.instance_id) : null) ?? null
-const daySuggestion = (d: WorklistDay): ProjectSuggestion | null => toolSuggestions.value.get(d.tool) ?? null
+const lookup = computed(() => suggestionLookup(props.suggestions))
+const sessionSuggestion = (s: WorklistSession): ProjectSuggestion | null => lookup.value.session(s)
+const daySuggestion = (d: WorklistDay): ProjectSuggestion | null => lookup.value.day(d)
 const suggestedSessions = computed(() => props.sessions.filter((s) => sessionSuggestion(s)))
 const suggestedDays = computed(() => props.unaccounted.filter((d) => daySuggestion(d)))
 const suggestedCount = computed(() => suggestedSessions.value.length + suggestedDays.value.length)
@@ -304,34 +300,12 @@ const suggestedLabel = computed(() => `Select the ${suggestedKeys.value.length} 
 function selectSuggested() {
   selected.value = new Set(suggestedKeys.value)
 }
-interface AcceptGroup {
-  project: ProjectSuggestion
-  sessions: string[]
-  unaccounted: string[]
-}
-function groupSuggested(sessions: WorklistSession[], days: WorklistDay[]): AcceptGroup[] {
-  const groups = new Map<string, AcceptGroup>()
-  const of = (p: ProjectSuggestion) => {
-    const g = groups.get(p.project_id) ?? { project: p, sessions: [], unaccounted: [] }
-    groups.set(p.project_id, g)
-    return g
-  }
-  for (const s of sessions) {
-    const p = sessionSuggestion(s)
-    if (p) of(p).sessions.push(s.session_id)
-  }
-  for (const d of days) {
-    const p = daySuggestion(d)
-    if (p) of(p).unaccounted.push(d.id)
-  }
-  return [...groups.values()].sort((a, b) => a.project.project_code.localeCompare(b.project.project_code, 'en'))
-}
 const acceptReport = ref<{ code: string; name: string; tagged: number; failed: string | null }[] | null>(null)
 const acceptSkipped = ref(0)
 
 async function accept(sessions: WorklistSession[], days: WorklistDay[]) {
   if (busy.value) return
-  const groups = groupSuggested(sessions, days)
+  const groups = groupSuggested(lookup.value, sessions, days)
   if (!groups.length) return
   busy.value = 'accept'
   error.value = null
@@ -471,7 +445,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         {{ busy === 'accept' ? 'Tagging…' : `Accept these ${suggestedCount} suggestions` }}
       </UiButton>
       <span class="text-carbon-3">
-        {{ groupSuggested(suggestedSessions, suggestedDays).map((g) => `${g.project.project_code} ${g.sessions.length + g.unaccounted.length}`).join(' · ') }}
+        {{ groupSuggested(lookup, suggestedSessions, suggestedDays).map((g) => `${g.project.project_code} ${g.sessions.length + g.unaccounted.length}`).join(' · ') }}
       </span>
     </div>
     <div v-if="acceptReport" class="mt-2 text-xs" role="status" data-testid="suggestions-report">

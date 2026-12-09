@@ -1,3 +1,4 @@
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { fmtInstant, fmtUsd } from '../../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
 import { coverageStateWords } from '#shared/inbox/coverage-states'
@@ -51,6 +52,7 @@ export const PRIMARY_DESTINATION: Record<KnownInboxCategory, 'footer' | 'in-body
   'quota-request': 'in-body',
   'quota-request-decided': 'in-body',
   'project-ending-soon': 'footer',
+  'budget-ending': 'footer',
   'project-ended-retag': 'footer',
   'untagged-backlog': 'footer',
   'sync-conflict': 'none',
@@ -137,7 +139,7 @@ function utcDay(raw: string | null): string {
 function utcMonth(raw: string | null): string {
   const m = raw ? /^(\d{4})-(\d{2})/.exec(raw) : null
   if (!m) return MISSING
-  return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+  return dateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
     new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1)),
   )
 }
@@ -179,6 +181,26 @@ export function drawerCopy(
           {
             heading: 'What to do',
             text: "If the work goes on, ask the project's manager whether it is being extended, or tag new sessions to the project that takes over.",
+          },
+        ],
+      }
+    }
+    case 'budget-ending': {
+      const last = str(b, 'lastBudgetDay')
+      const end = str(b, 'projectLastDay')
+      return {
+        sections: [
+          {
+            heading: 'What happened',
+            text: `The last budget on ${str(b, 'projectName') ?? str(b, 'project') ?? MISSING} runs to ${utcDay(last)} (UTC) and no later budget is set${end ? `, while the project itself runs to ${utcDay(end)}` : ''}.`,
+          },
+          {
+            heading: 'What it means',
+            text: 'After that day the project shows "no budget set" and its budget alerts stop. Budgets report, they block nothing.',
+          },
+          {
+            heading: 'What to do',
+            text: 'Open the project to renew the budget, set a different one, or say it is meant to end. Adding a budget or moving the end date closes this alert.',
           },
         ],
       }
@@ -553,6 +575,7 @@ export function primaryAction(
         ? { label: 'Add top-up', to: `/allocations/${item.target_allocation_id}?focus=topup` }
         : null
     case 'project-ending-soon':
+    case 'budget-ending':
       return project ? { label: 'Open project', to: project } : { label: 'Open My projects', to: '/projects' }
     case 'project-ended-retag':
       return { label: 'Re-tag in the worklist', to: WORKLIST }

@@ -329,7 +329,7 @@ const centres = computed<CentreVm[]>(() =>
             <div class="md:text-right space-y-1">
               <div v-if="row.runRate" class="tabular-nums">
                 <span class="md:hidden text-[10px] font-bold uppercase tracking-[1px] text-carbon-3 mr-1">Run-rate</span>
-                <span class="text-[13px] text-carbon-2">this week </span>
+                <span class="text-[13px] text-carbon-2">last 7 days </span>
                 <span class="text-[13px] font-semibold text-carbon">{{ row.runRate }}</span>
                 <span
                   v-if="row.velocityFlagged"

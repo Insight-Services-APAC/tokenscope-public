@@ -143,7 +143,7 @@
     },
     {
       "name": "tag",
-      "description": "Tag one of your Claude sessions to a budget and/or activity (lists your budgets + activity suggestions, then tag_session)",
+      "description": "Tag your untagged sessions to projects: accept the suggestions Home shows in one go, or tag one session to a budget and/or activity",
       "arguments": [
         {
           "name": "session_id",

@@ -20,7 +20,7 @@
     {
       "name": "tokenscope-copilot",
       "description": "Attribute GitHub Copilot CLI token spend to projects via the TokenScope attribution platform.",
-      "version": "0.1.32",
+      "version": "0.1.33",
       "author": {
         "name": "Insight Services APAC"
       },

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { useLoadingFromStatus } from '../../composables/useBusyAfterMount'
 
@@ -9,12 +9,17 @@ useHead({ title: 'Stop these emails · TokenScope', meta: [{ name: 'robots', con
 const route = useRoute()
 const token = typeof route.query.t === 'string' ? route.query.t : ''
 
-const { data, status } = useLazyFetch<{ state: 'valid' | 'invalid' | 'expired' | 'try-again'; what?: string }>('/api/v1/mail/stop', {
+const { data, status } = useLazyFetch<{ state: 'valid' | 'invalid' | 'expired' | 'try-again'; what?: string; mail?: boolean }>('/api/v1/mail/stop', {
   query: { t: token },
   server: false,
   default: () => ({ state: 'invalid' as const }),
 })
 const pending = useLoadingFromStatus(status)
+const choiceHelp = computed(() =>
+  data.value?.mail === false
+    ? 'This TokenScope does not send email, so there is nothing to change here.'
+    : 'Change which emails you get in Settings: sign in and open My account, Email.',
+)
 const stopped = ref<string | null>(null)
 const error = ref<string | null>(null)
 const busy = ref(false)
@@ -53,7 +58,7 @@ async function stop() {
       <template v-else-if="data?.state === 'expired'">
         <h1 class="mt-2 text-lg font-bold text-carbon">This link has expired</h1>
         <p class="mt-2 text-sm text-carbon-2" data-testid="mail-stop-expired">
-          Change which emails you get in Settings: sign in and open My account, Email.
+          {{ choiceHelp }}
         </p>
       </template>
       <template v-else-if="data?.state === 'try-again'">
@@ -65,7 +70,7 @@ async function stop() {
       <template v-else>
         <h1 class="mt-2 text-lg font-bold text-carbon">This link does not work</h1>
         <p class="mt-2 text-sm text-carbon-2" data-testid="mail-stop-invalid">
-          Change which emails you get in Settings: sign in and open My account, Email.
+          {{ choiceHelp }}
         </p>
       </template>
     </div>

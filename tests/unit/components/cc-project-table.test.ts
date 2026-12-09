@@ -313,6 +313,19 @@ describe('ScopeCostCentreView — the owner’s projects are the scope’s prima
     expect(html.indexOf('cc-owned-projects')).toBeLessThan(html.indexOf('cc-budget-table'))
   })
 
+  it('says how current the rollup-read figures are, once, under the heading; a live read says nothing', () => {
+    const stubs = { ...global.stubs, UiBadge: { template: '<span><slot /></span>' } }
+    const fresh = { state: 'updating' as const, as_of: '2026-07-10T04:05:06.000Z' }
+    const w = mount(ScopeCostCentreView, { global: { ...global, stubs }, props: { ...scopeProps, owned: [card()], ownedFreshness: fresh } })
+    const line = w.find('[data-testid="cc-owned-totals-freshness"]')
+    expect(line.exists()).toBe(true)
+    expect(line.find('[data-testid="assigned-freshness"]').attributes('data-state')).toBe('updating')
+    expect(w.findAll('[data-testid="assigned-freshness"]').length).toBe(1)
+
+    const live = mount(ScopeCostCentreView, { global: { ...global, stubs }, props: { ...scopeProps, owned: [card()], ownedFreshness: null } })
+    expect(live.find('[data-testid="cc-owned-totals-freshness"]').exists()).toBe(false)
+  })
+
   it('a viewer who owns nothing simply has no project section — not an error or a gate', () => {
     const w = mount(ScopeCostCentreView, { global, props: { ...scopeProps, owned: [] } })
     expect(w.find('[data-testid="cc-owned-projects"]').exists()).toBe(false)

@@ -17,6 +17,7 @@ import { formatCredits } from '../m365/types'
 import { fmtSessionSpan, fmtUtcDay } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { useM365 } from '../../composables/useM365'
+import { useMyProjects } from '../../composables/useMyProjects'
 
 const { timeZone: activityZone, isLocal: activityZoneIsLocal } = useViewerZone()
 
@@ -78,9 +79,7 @@ const dayError = computed<string | null>(() => {
   return null
 })
 
-const { data: projData, error: projError, refresh: refreshProjects } = useLazyFetch<{
-  projects: { id: string; code: string; display_name: string }[]
-}>('/api/v1/me/projects', { key: 'activity-card-projects', default: () => ({ projects: [] }) })
+const { data: projData, error: projError, refresh: refreshProjects } = useMyProjects()
 const projectOptions = computed(() => {
   const list = projData.value?.projects ?? []
   if (project.value && !list.some((p) => p.code === project.value)) {

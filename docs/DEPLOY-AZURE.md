@@ -257,6 +257,11 @@ database has a private endpoint and no public rule.
    1,000,000). Change it to your own amount; a platform admin can still change it
    later in Admin, Settings, Thresholds & lifecycle (the project lifecycle page).
 
+   Optional: `param fyStartMonth = 1` (commented in the example files) sets the install
+   default for the month the financial year starts in (1 to 12; 1 is January). Quarters and
+   year to date follow it; a platform admin can still change it later in Admin, Settings,
+   Thresholds & lifecycle.
+
 5. **Wire the public host, sign-in and the workers.** In `my.bicepparam` set:
 
    ```

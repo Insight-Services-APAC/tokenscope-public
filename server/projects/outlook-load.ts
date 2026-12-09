@@ -5,6 +5,7 @@ import { REFRESH_DAYS } from '../workers/usage-rollup'
 import {
   completeProjectSpendByDay,
   completeProjectSpendByToolBasis,
+  fetchProjectBudgetHistory,
   fetchProjectFrameBudget,
   fetchProjectOlderSpend,
   fetchProjectOutlookFacts,
@@ -85,12 +86,13 @@ export async function loadProjectOutlook(
   const page = { ...ONE_PROJECT_PAGE, own }
   const none = Promise.resolve(null)
   const agentWin = agentCheckWindow(frame.from, frame.through, clock.settledThrough)
-  const [recentDaily, recentTools, recentKinds, older, budgetUsd, pending, agentRead] = await Promise.all([
+  const [recentDaily, recentTools, recentKinds, older, budgetUsd, budgetHistory, pending, agentRead] = await Promise.all([
     hasRecent ? timePhase('mpo-daily', () => completeProjectSpendByDay(tx, projectId, window, page)) : none,
     hasRecent ? timePhase('mpo-tools', () => completeProjectSpendByToolBasis(tx, projectId, window, page)) : none,
     hasRecent ? timePhase('mpo-kinds', () => completeProjectSpendByActivity(tx, projectId, window, page)) : none,
     frame.from < olderBefore ? timePhase('mpo-older', () => fetchProjectOlderSpend(tx, projectId, frame.from, olderBefore, denseFrom)) : none,
     timePhase('mpo-budgets', () => fetchProjectFrameBudget(tx, projectId, budgetSpan)),
+    timePhase('mpo-budget-changes', () => fetchProjectBudgetHistory(tx, projectId, frame)),
     canDecide ? timePhase('mpo-requests', () => listPendingBudgetRequests(tx as never, projectId)) : none,
     // why(invariant): with the source off no agent query runs and the response is what it was before the feature.
     agentCostOn() ? timePhase('mpo-agents', () => fetchProjectAgentCost(tx, projectId, frame.from, agentWin.toDay, clock.settledThrough, frame.through)) : none,
@@ -123,6 +125,7 @@ export async function loadProjectOutlook(
     reads: {
       daily,
       budgetUsd,
+      budgetHistory,
       denseFrom,
       kinds: [...kinds.values()].sort((a, b) => b.costUsd - a.costUsd),
       tools: [...tools.values()],

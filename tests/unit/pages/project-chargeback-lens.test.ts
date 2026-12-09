@@ -209,7 +209,7 @@ async function mountPage(opts: MountOpts) {
         return { data: ref({ drill: { teammate: opts.teammateGrant ?? 'none', project: 'region-wide' } }) }
       }
       const isReports = u.startsWith('/api/v1/reports/project/')
-      if (o?.query && !u.endsWith('/outlook')) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
+      if (o?.query && !u.endsWith('/outlook') && !u.endsWith('/agents')) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
       if (isReports) {
         return { data: ref(opts.reports ?? null), pending: ref(false), error: ref(null), refresh: vi.fn() }
       }

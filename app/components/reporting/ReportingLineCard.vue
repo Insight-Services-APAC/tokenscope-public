@@ -7,6 +7,7 @@ import { useReportingLineStamp } from '../../composables/useReportingLineStamp'
 import { fmtInstant, fmtTimeAgo } from '../../composables/useFormat'
 import { placementClocksWords } from '#shared/placement/precedence'
 import { useViewerZone } from '../../composables/useViewerZone'
+import { earlyFetchOption } from '../../utils/early-fetch'
 import type { DriverRow } from '#shared/reports/types'
 import type { DrillTarget } from './drill-contract'
 import {
@@ -38,14 +39,16 @@ const axis = ref<ReportingLineAxis>('manager')
 const parent = ref<string | null>(null)
 const stamp = useReportingLineStamp()
 
-const query = computed(() => {
+// why(perf): a parent passes params as a fresh object each render, so the query is rebuilt from a string that only changes with its values; a watch on the object refetched the groups every time the page redrew.
+const queryText = computed(() => {
   const q: Record<string, string> = {}
   for (const [k, v] of Object.entries(props.params)) if (v != null && v !== '') q[k] = String(v)
   q.axis = axis.value
   if (parent.value) q.parent = parent.value
   if (stamp.value) q._v = stamp.value
-  return q
+  return JSON.stringify(q)
 })
+const query = computed(() => JSON.parse(queryText.value) as Record<string, string>)
 
 interface Wrapped {
   hasReports: boolean
@@ -61,6 +64,7 @@ const {
   server: false,
   default: () => null,
   watch: [query],
+  $fetch: earlyFetchOption,
 })
 
 const hidden = computed(() => props.wrapped && raw.value != null && !(raw.value as Wrapped).hasReports)

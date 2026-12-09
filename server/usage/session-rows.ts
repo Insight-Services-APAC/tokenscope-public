@@ -53,7 +53,8 @@ function ledgerArm(teammateId: string, fromIso: string, toIso: string, untaggedO
            MAX(ar.ts_event) AS last_event,
            MAX(ar.instance_id::text) AS instance_id
       FROM attribution_record ar
-     WHERE ar.teammate_id = ${teammateId}::uuid
+     -- why(perf): the person goes in as a subquery so the planner cannot weigh them by name; a heavy person who is most of a young month's partition otherwise tips this read into a sequential scan of it
+     WHERE ar.teammate_id = (SELECT ${teammateId}::uuid)
        AND ar.ts_event >= ${fromIso}::timestamptz
        AND ar.ts_event <  ${toIso}::timestamptz
        ${untaggedOnly ? sql`AND ar.project_id IS NULL` : sql``}

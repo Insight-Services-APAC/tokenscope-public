@@ -168,10 +168,10 @@ export default defineEventHandler(async (event) => {
     for (const cap of body.caps) {
       await tx.execute(sql`
         INSERT INTO allocation
-          (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, created_by, audit_event_id, source)
+          (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, created_by, audit_event_id, created_event_id, source)
         VALUES
           ('project', ${pool.project_id}::uuid, ${cap.teammate_id}::uuid, ${cap.budget_usd}::numeric,
-           ${pool.effective}::tstzrange, 'baseline', ${session.teammateId}::uuid, ${evt.id}::uuid, 'manual')
+           ${pool.effective}::tstzrange, 'baseline', ${session.teammateId}::uuid, ${evt.id}::uuid, ${evt.id}::uuid, 'manual')
       `)
     }
     await tx.execute(sql`

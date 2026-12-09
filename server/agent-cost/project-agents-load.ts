@@ -22,6 +22,7 @@ export async function loadProjectAgents(
   tx: Reads,
   project: { id: string; code: string; display_name: string; region_id: string },
   clock: { now: string; today: string; settledThrough: string },
+  month: string | null = null,
 ): Promise<ProjectAgentsResponse | null> {
   const spanFirst = `${shiftMonth(clock.today.slice(0, 7), -(AGENT_SECTION_MONTHS - 1))}-01`
   const win = agentCheckWindow(spanFirst, clock.today, clock.settledThrough)
@@ -51,5 +52,6 @@ export async function loadProjectAgents(
     mapping,
     agent,
     budgets,
+    focusMonth: month,
   })
 }

@@ -70,9 +70,11 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/meta': { requests: 1, statements: 3, reads: 3 },
   'reports/export: region people': { requests: 1, statements: 10, reads: 10 },
   'reports/export: all regions people': { requests: 1, statements: 7, reads: 7 },
-  'reports/teammate': { requests: 1, statements: 11, reads: 13 },
+  // why(perf): the report reads its rollup gate again inside one repeatable-read transaction with its data (the transaction and the gate's two reads), so the page rises by three.
+  'reports/teammate': { requests: 1, statements: 14, reads: 16 },
   'reports/teammate: export': { requests: 1, statements: 8, reads: 8 },
-  'reports/project': { requests: 2, statements: 16, reads: 19 },
+  // why(perf): the outlook's batched read carries the budget history behind the budget line's steps, one read more in the same statement here and on the close-out and statement below.
+  'reports/project': { requests: 2, statements: 16, reads: 20 },
   'reports/business-units': { requests: 1, statements: 9, reads: 9 },
   'reports/business-unit': { requests: 3, statements: 28, reads: 43 },
   // why(perf): the drill loads both Burn splits so switching them is instant, two reads more than before.
@@ -81,10 +83,13 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/business-unit: more over soft cap': { requests: 1, statements: 4, reads: 4 },
   'reports/export: business unit people': { requests: 1, statements: 7, reads: 7 },
   'reports/export: business unit drivers people': { requests: 1, statements: 9, reads: 9 },
-  'reports/finance': { requests: 2, statements: 20, reads: 20 },
+  'reports/finance': { requests: 3, statements: 24, reads: 24 },
   'reports/finance: business unit': { requests: 1, statements: 9, reads: 9 },
   'reports/finance: business unit, more people': { requests: 1, statements: 6, reads: 6 },
   'me/usage': { requests: 1, statements: 10, reads: 45 },
+  'me/usage: whole seed range': { requests: 1, statements: 10, reads: 45 },
+  // why(perf): the owner's cards for the seed's whole range: 12 reads and the request's setting statement, counted from the route.
+  'me/cost-centres: whole seed range': { requests: 1, statements: 13, reads: 13 },
   home: { requests: 5, statements: 20, reads: 36 },
   'me/activity: export': { requests: 1, statements: 42, reads: 42 },
   'me/project team: export': { requests: 1, statements: 5, reads: 5 },
@@ -92,12 +97,12 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'my project': { requests: 2, statements: 24, reads: 45 },
   // why(perf): the recap is held to the 12-statement ceiling; its reads include the disowned-session ledger read that keeps the habit cells equal to the totals.
   'me/recap': { requests: 1, statements: 12, reads: 13 },
-  // why(perf): measured by CI: 6 statements and 15 reads for the close-out and the same for its export.
-  'project close-out': { requests: 1, statements: 6, reads: 15 },
-  'project close-out: export': { requests: 1, statements: 6, reads: 15 },
-  // why(perf): measured by CI: 7 statements and 15 reads for the statement and its export, one statement more than the close-out on its range frame.
-  'project statement': { requests: 1, statements: 7, reads: 15 },
-  'project statement: export': { requests: 1, statements: 7, reads: 15 },
+  // why(perf): measured by CI: 6 statements and 16 reads for the close-out and the same for its export.
+  'project close-out': { requests: 1, statements: 6, reads: 16 },
+  'project close-out: export': { requests: 1, statements: 6, reads: 16 },
+  // why(perf): measured by CI: 7 statements and 16 reads for the statement and its export, one statement more than the close-out on its range frame.
+  'project statement': { requests: 1, statements: 7, reads: 16 },
+  'project statement: export': { requests: 1, statements: 7, reads: 16 },
   'admin/users': { requests: 1, statements: 3, reads: 3 },
   'admin/teammates': { requests: 1, statements: 2, reads: 2 },
   'admin/placement-check': { requests: 1, statements: 8, reads: 8 },
@@ -343,6 +348,8 @@ export const GATE_ROUTES: GateRoute[] = [
       query: { ...lastMonth(fx), src: 'across' },
       params: { id: fx.people.heavy.teammateId },
     }),
+    // why(perf): the report reads its rollup gate again inside one repeatable-read transaction with its data (the transaction and the gate's two reads), so it sends three statements more than its former eleven.
+    statementRatchet: 14,
   },
   {
     id: 'reports/teammate/[id]/export',
@@ -518,6 +525,14 @@ export const GATE_ROUTES: GateRoute[] = [
     request: (fx) => ({ session: admin(fx), query: { month: fx.params.anchorDay.slice(0, 7) } }),
   },
   {
+    id: 'reports/finance/cost-of-pursuit',
+    family: 'finance',
+    page: 'reports/finance',
+    file: 'server/api/v1/reports/finance/cost-of-pursuit.get.ts',
+    load: () => import('../../server/api/v1/reports/finance/cost-of-pursuit.get'),
+    request: (fx) => ({ session: admin(fx) }),
+  },
+  {
     id: 'reports/finance/[couId]',
     peopleList: true,
     family: 'finance',
@@ -552,6 +567,43 @@ export const GATE_ROUTES: GateRoute[] = [
     file: 'server/api/v1/me/usage.get.ts',
     load: () => import('../../server/api/v1/me/usage.get'),
     request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+  },
+  {
+    // why(perf): a range from the seed's first day, so its older days lie past the 62-day sweep horizon, the shape of This quarter and Year to date; it is held to the month view's statements and reads.
+    id: 'me/usage (whole seed range)',
+    statementRatchet: 10,
+    // why(perf): My usage's page budget: a raw read of the older days fits the statement count but not this time.
+    timeCeilingMs: 3_000,
+    family: 'my-usage',
+    page: 'me/usage: whole seed range',
+    file: 'server/api/v1/me/usage.get.ts',
+    load: () => import('../../server/api/v1/me/usage.get'),
+    request: (fx) => ({
+      session: fx.sessions.heavy,
+      query: {
+        from: new Date(Date.parse(`${fx.params.anchorDay}T00:00:00Z`) - (fx.params.days - 1) * 86_400_000).toISOString().slice(0, 10),
+        to: fx.params.anchorDay,
+      },
+    }),
+    explainReads: true,
+  },
+  {
+    // why(perf): a range from the seed's first day, so its older days lie past the 62-day sweep horizon, the shape of This quarter and Year to date; a raw read of them timed out at 30 s on dev.
+    id: 'me/cost-centres (whole seed range)',
+    statementRatchet: 13,
+    timeCeilingMs: 3_000,
+    family: 'business-units',
+    page: 'me/cost-centres: whole seed range',
+    file: 'server/api/v1/me/cost-centres.get.ts',
+    load: () => import('../../server/api/v1/me/cost-centres.get'),
+    request: (fx) => ({
+      session: fx.sessions.unitOwner,
+      query: {
+        from: new Date(Date.parse(`${fx.params.anchorDay}T00:00:00Z`) - (fx.params.days - 1) * 86_400_000).toISOString().slice(0, 10),
+        to: fx.params.anchorDay,
+      },
+    }),
     explainReads: true,
   },
   {
@@ -935,6 +987,8 @@ export const OPERATOR_GATE_ROUTES: GateRoute[] = [
       params: { id: operator(fx).person.teammateId },
     }),
     explainReads: true,
+    // why(perf): the report reads its rollup gate again inside one repeatable-read transaction with its data (the transaction and the gate's two reads), so it sends three statements more than its former eleven.
+    statementRatchet: 14,
     timeCeilingMs: 1_500,
   },
   {
@@ -1002,13 +1056,6 @@ export const TODAY_HEAVY_GATE_ROUTES: GateRoute[] = [
     request: (fx) => ({ session: todayHeavy(fx) }),
     explainReads: true,
     timeCeilingMs: 800,
-    allowSeqScan: {
-      table: 'attribution_record',
-      read: 'WITH convs AS ( SELECT sr.instance_id::text AS key',
-      why:
-        "With its rollup gate closed, suggestions read the person's own 30 days of raw rows. The heavy-day person owns most of " +
-        "the current month's partition in the seed (210,000 of its rows), so the planner scans it: 85 ms, the route 148 ms (measured).",
-    },
   },
   {
     id: 'me/sessions/untagged (heavy live day)',
@@ -1131,6 +1178,23 @@ export const PREVIEW_GATE_ROUTES: GateRoute[] = [
     explainReads: true,
   },
   {
+    // why(perf): My usage sends its range to this panel; from the seed's first day its older days lie past the 62-day sweep horizon, the shape of This quarter and Year to date.
+    id: 'me/ai-budget (whole seed range)',
+    family: 'my-usage',
+    page: 'my usage: your AI, whole seed range',
+    timeCeilingMs: 3_000,
+    file: 'server/api/v1/me/ai-budget.get.ts',
+    load: () => import('../../server/api/v1/me/ai-budget.get'),
+    request: (fx) => ({
+      session: fx.sessions.heavy,
+      query: {
+        from: new Date(Date.parse(`${fx.params.anchorDay}T00:00:00Z`) - (fx.params.days - 1) * 86_400_000).toISOString().slice(0, 10),
+        to: fx.params.anchorDay,
+      },
+    }),
+    explainReads: true,
+  },
+  {
     id: 'me/assignments',
     family: 'my-usage',
     page: 'my usage: counts towards',
@@ -1213,6 +1277,22 @@ export const PREVIEW_GATE_ROUTES: GateRoute[] = [
     request: (fx) => ({ session: fx.sessions.platformAdmin, params: { ccId: fx.largestUnit.id } }),
   },
   {
+    id: 'ai-budget/unit-opening (ending projects)',
+    family: 'budget',
+    page: 'ai-budget: unit opening ending projects',
+    file: 'server/api/v1/ai-budget/unit-opening/[ccId]/ending.get.ts',
+    load: () => import('../../server/api/v1/ai-budget/unit-opening/[ccId]/ending.get'),
+    request: (fx) => ({ session: fx.sessions.platformAdmin, params: { ccId: fx.largestUnit.id } }),
+  },
+  {
+    id: 'ai-budget/unit-opening (project path)',
+    family: 'budget',
+    page: 'ai-budget: unit opening project path',
+    file: 'server/api/v1/ai-budget/unit-opening/[ccId]/project-path.get.ts',
+    load: () => import('../../server/api/v1/ai-budget/unit-opening/[ccId]/project-path.get'),
+    request: (fx) => ({ session: fx.sessions.platformAdmin, params: { ccId: fx.largestUnit.id } }),
+  },
+  {
     id: 'ai-budget/unit-backing (who stands behind the spend)',
     family: 'budget',
     page: 'ai-budget: who stands behind the spend',
@@ -1241,6 +1321,8 @@ export const PREVIEW_FIRST_LOAD: Record<string, { requests: number; statements: 
   'assignments: the editor': { requests: 2, statements: 12, reads: 12 },
   'my usage: counts towards': { requests: 2, statements: 15, reads: 16 },
   'my usage: your AI': { requests: 1, statements: 7, reads: 7 },
+  // why(perf): a range other than the month reads its projects once more than the month view.
+  'my usage: your AI, whole seed range': { requests: 1, statements: 8, reads: 8 },
   'me/project: assignments': { requests: 1, statements: 5, reads: 5 },
   'ai-budget: overview': { requests: 1, statements: 20, reads: 20 },
   'ai-budget: by tool': { requests: 1, statements: 20, reads: 20 },
@@ -1249,6 +1331,8 @@ export const PREVIEW_FIRST_LOAD: Record<string, { requests: number; statements: 
   'ai-budget: units csv': { requests: 1, statements: 14, reads: 14 },
   'ai-budget: unit opening head': { requests: 1, statements: 12, reads: 12 },
   'ai-budget: unit opening detail': { requests: 1, statements: 12, reads: 12 },
+  'ai-budget: unit opening ending projects': { requests: 1, statements: 12, reads: 12 },
+  'ai-budget: unit opening project path': { requests: 1, statements: 12, reads: 12 },
   'ai-budget: who stands behind the spend': { requests: 1, statements: 12, reads: 12 },
 }
 

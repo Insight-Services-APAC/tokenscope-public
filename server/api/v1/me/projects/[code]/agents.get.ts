@@ -9,7 +9,12 @@ import { findProjectForAdmin, requireProjectMembership } from '../../../../../us
 import { loadProjectAgents } from '../../../../../agent-cost/project-agents-load'
 import { requireAgentCostOn } from '../../../../../agent-cost/gate'
 import { requestClock } from '../../../../../utils/request-clock'
+import { requireAgentMonthInRange } from '../../../../../agent-cost/agent-month'
+import { MONTH_REGEX } from '../../../../../utils/period'
+import { getValidated } from '../../../../../utils/validated-body'
 import type { ProjectAgentsResponse } from '../../../../../../shared/agent-cost/project-section'
+
+const AgentsQuery = z.object({ month: z.string().regex(MONTH_REGEX).optional() })
 
 export default defineEventHandler(async (event): Promise<ProjectAgentsResponse> => {
   requireAgentCostOn(event)
@@ -18,7 +23,9 @@ export default defineEventHandler(async (event): Promise<ProjectAgentsResponse> 
   if (!codeParsed.success) {
     throw createError({ statusCode: 400, statusMessage: 'Invalid project code' })
   }
+  const query = await getValidated(event, AgentsQuery)
   const clock = requestClock(event)
+  requireAgentMonthInRange(query.month, clock.today)
 
   return await withRequestRls(event, async (rtx) => {
     const tx = batchedReads(rtx)
@@ -39,7 +46,7 @@ export default defineEventHandler(async (event): Promise<ProjectAgentsResponse> 
         },
       })
     }
-    const out = await loadProjectAgents(tx, project, clock)
+    const out = await loadProjectAgents(tx, project, clock, query.month ?? null)
     if (!out) throw createError({ statusCode: 404, statusMessage: 'No agents are linked to this project' })
     return out
   }, { isolationLevel: 'repeatable read' })

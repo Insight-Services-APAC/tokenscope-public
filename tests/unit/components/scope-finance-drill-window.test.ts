@@ -35,6 +35,7 @@ const STUBS = {
   SettlingStateChip: true,
   CoverageMarker: true,
   FinanceTrust: true,
+  CostOfPursuit: true,
 }
 
 let calls = { n: 0 }

@@ -6,7 +6,13 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import suggestionsHandler from '../../../server/api/v1/me/sessions/suggestions.get'
+import { buildUsageRollup } from '../helpers/usage-rollup'
+import { resolveRollupCoverage, resolveRollupGates } from '../../../server/usage/rollup-gate'
+import { REFRESH_DAYS } from '../../../server/workers/usage-rollup'
 import bulkHandler from '../../../server/api/v1/me/worklist/bulk.post'
+import { withRlsContext, rlsRoleFor } from '../../../server/db/rls'
+import { resolveServerClock } from '../../../shared/reports/clock'
+import { acceptSuggestions, askForBudget, listUntagged, LIST_CHANGED, MCP_BULK_ACTOR, NOT_A_MEMBER, type InRls } from '../../../server/mcp/assistant-work'
 
 let t: TestDb
 let devId = ''
@@ -214,5 +220,148 @@ describe('GET /api/v1/me/sessions/suggestions', () => {
        WHERE claude_session_id IN (${decided}, ${open})`
     expect(rows.find((r) => r.claude_session_id === decided)?.project_id).toBe(p2!.id)
     expect(rows.find((r) => r.claude_session_id === open)?.project_id).toBe(projMain)
+  })
+})
+
+describe('suggestions read the same from the daily rollup as from the ledger', () => {
+  const COMPETE_DEVICE = randomUUID()
+  const SPAN_DEVICE = randomUUID()
+  const byDevice = (r: { devices: { instance_id: string }[] }) =>
+    [...r.devices].sort((a, b) => a.instance_id.localeCompare(b.instance_id))
+
+  async function seedRow(instance: string, conv: string, projectId: string, ageMs: number) {
+    const [rc] = await t.db.select({ id: schema.rateCard.id, version: schema.rateCard.version }).from(schema.rateCard).limit(1)
+    await t.db.insert(schema.attributionRecord).values({
+      instanceId: instance, claudeSessionId: conv, teammateId: devId, projectId, projectBasis: 'person-tag', regionId: regionA, orgUnitId: ouA,
+      costOwningUnitId: null, tool: 'claude-code', model: 'claude-sonnet-4-6', tokenType: 'output', tokens: 1000n,
+      costUsd: '1.00', rateCardId: rc!.id, rateCardVersion: rc!.version, fidelityTier: 'tier-2',
+      costBasis: 'telemetry-only', tsEvent: new Date(Date.now() - ageMs),
+    })
+  }
+
+  it('gives the same project and counts with the rollup gate closed and open, for competing tags and a conversation spanning a settled day and today', async () => {
+    const [third] = await t.db.insert(schema.project).values({
+      code: 'SG-THIRD', codeHash: 'h-SG-THIRD', displayName: 'SG-THIRD', type: 'billable', regionId: regionA, costOwningUnitId: ouA,
+    }).returning()
+    await member(third!.id, devId, '[2026-01-01,2099-01-01)')
+    await seedDevice(COMPETE_DEVICE, devId, regionA, ouA)
+    await seedDevice(SPAN_DEVICE, devId, regionA, ouA)
+    for (let i = 0; i < 4; i++) await seedSession(COMPETE_DEVICE, devId, regionA, ouA, projMain, 2)
+    await seedSession(COMPETE_DEVICE, devId, regionA, ouA, third!.id, 3)
+    const spanning = randomUUID()
+    await seedRow(SPAN_DEVICE, spanning, projMain, 2 * 86_400_000)
+    await seedRow(SPAN_DEVICE, spanning, projMain, 60_000)
+    for (let i = 0; i < 2; i++) await seedSession(SPAN_DEVICE, devId, regionA, ouA, projMain, 3)
+
+    const nowIso = new Date().toISOString()
+    const startIso = `${new Date(Date.parse(nowIso) - 30 * 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z`
+    const gateFor = async () =>
+      (await resolveRollupGates(t.db as never, await resolveRollupCoverage(t.db as never, nowIso, devId), [{ startIso, endIso: nowIso }], nowIso, devId, ['suggestions']))[0]
+
+    expect(await gateFor()).toBeNull()
+    const ledger = await suggestions(devSession())
+
+    await buildUsageRollup(t.db)
+    // why(invariant): runUsageRollup builds the tables; the scheduler records the successful run and the wide sweep its reach, as the rollup-gate test sets them.
+    await t.client`INSERT INTO worker_run (worker_name, status, started_at) VALUES ('usage-rollup', 'success', now())`
+    await t.client`INSERT INTO kv_store (mount, key, value)
+      VALUES ('usage-rollup', 'wide-through', ${nowIso.slice(0, 10)}), ('usage-rollup', 'wide-days', ${String(REFRESH_DAYS)})
+      ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value`
+    const gate = await gateFor()
+    expect(gate).not.toBeNull()
+    expect(gate!.settledThrough >= new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10)).toBe(true)
+    const rollup = await suggestions(devSession())
+
+    expect(byDevice(rollup)).toEqual(byDevice(ledger))
+    expect(rollup.devices.find((d: { instance_id: string }) => d.instance_id === COMPETE_DEVICE))
+      .toMatchObject({ project_id: projMain, matched: 4, of: 5 })
+    expect(rollup.devices.find((d: { instance_id: string }) => d.instance_id === SPAN_DEVICE))
+      .toMatchObject({ project_id: projMain, matched: 3, of: 3 })
+  }, 120_000)
+})
+
+describe('the assistant tools: the same worklist and suggestions as Home', () => {
+  const asDev: InRls = (fn, opts) =>
+    withRlsContext(
+      t.db as never,
+      { userRegionId: regionA, userOrgPath: 'sg.a', userRole: rlsRoleFor('developer'), userTeammateId: devId },
+      async (tx) => fn(tx as never),
+      opts,
+    )
+  const clock = () => resolveServerClock(new Date())
+
+  it('list_untagged groups the caller\'s own waiting sessions under the suggestion Home shows, with its reason, and never another person\'s', async () => {
+    const mine = await seedSession(DEV_DEVICE, devId, regionA, ouA, null)
+    await seedSession(OTHER_DEVICE, otherId, regionB, ouB, null)
+    const res = await listUntagged(asDev, devId, clock())
+    const group = res.groups.find((g) => g.project_id === projMain)!
+    expect(group.project_code).toBe('SG-MAIN')
+    expect(group.sessions).toBeGreaterThanOrEqual(1)
+    expect(group.reasons[0]).toMatch(/of your \d+ sessions tagged in the last 30 days on this device went to this project/)
+    expect(JSON.stringify(res)).not.toContain('SG-OTHER')
+    expect(res.groups.map((g) => g.project_id)).not.toContain(projOther)
+    expect(res.today).toBe(clock().today)
+    expect(res.settled_through).toBe(clock().settledThrough)
+    expect(res.waiting).toBe(res.suggested + res.no_suggestion.count)
+    const row = await t.client<{ project_id: string | null }[]>`
+      SELECT project_id::text AS project_id FROM attribution_record WHERE claude_session_id = ${mine}`
+    expect(row[0]!.project_id).toBeNull()
+  })
+
+  it('accept_suggestions tags only suggested items, through the bulk writer, as the person, and leaves the rest waiting', async () => {
+    const suggested = await seedSession(DEV_DEVICE, devId, regionA, ouA, null)
+    const noSuggestion = await seedSession(DEV_DEVICE_MIXED, devId, regionA, ouA, null)
+    const listed = (await listUntagged(asDev, devId, clock())).groups.find((g) => g.project_id === projMain)!
+    expect(listed.session_ids).toContain(suggested)
+    const res = await acceptSuggestions(asDev, devId, clock(), [{ project_id: projMain, approval: listed.approval }])
+    expect(res.projects).toEqual([expect.objectContaining({ project_code: 'SG-MAIN', failed: null })])
+    expect(res.changed).toEqual([])
+    expect(res.tagged).toBeGreaterThanOrEqual(1)
+    const rows = await t.client<{ claude_session_id: string; project_id: string | null; project_basis: string | null }[]>`
+      SELECT DISTINCT claude_session_id, project_id::text AS project_id, project_basis FROM attribution_record
+       WHERE claude_session_id IN (${suggested}, ${noSuggestion})`
+    expect(rows.find((r) => r.claude_session_id === suggested)).toMatchObject({ project_id: projMain, project_basis: 'person-tag' })
+    expect(rows.find((r) => r.claude_session_id === noSuggestion)?.project_id).toBeNull()
+    const audit = await t.client<{ actor_system: string; actor_teammate_id: string }[]>`
+      SELECT actor_system, actor_teammate_id::text AS actor_teammate_id FROM audit_event
+       WHERE event_type = 'session-tagged' AND subject_id = ${suggested}::uuid`
+    expect(audit).toEqual([{ actor_system: MCP_BULK_ACTOR, actor_teammate_id: devId }])
+    expect(res.left).toBeGreaterThanOrEqual(1)
+  })
+
+  it('accept_suggestions tags nothing in a group that changed since it was listed, nor for a project with no suggestion', async () => {
+    const listed = (await listUntagged(asDev, devId, clock())).groups.find((g) => g.project_id === projMain)
+    const before = await seedSession(DEV_DEVICE, devId, regionA, ouA, null)
+    const stale = listed?.approval ?? '0000000000000000'
+    const late = await seedSession(DEV_DEVICE, devId, regionA, ouA, null)
+    const res = await acceptSuggestions(asDev, devId, clock(), [
+      { project_id: projMain, approval: stale },
+      { project_id: projOther, approval: '0000000000000000' },
+    ])
+    expect(res).toMatchObject({ tagged: 0, projects: [] })
+    expect(res.changed.map((c) => c.project_id).sort()).toEqual([projMain, projOther].sort())
+    const rows = await t.client<{ project_id: string | null }[]>`
+      SELECT project_id::text AS project_id FROM attribution_record WHERE claude_session_id IN (${before}, ${late})`
+    expect(rows.every((r) => r.project_id === null)).toBe(true)
+    expect(res.changed[0]!.detail).toBe(LIST_CHANGED)
+  })
+
+  it('request_budget reads the project first, files once, and refuses a second request and a project the caller is not in, in the page\'s words', async () => {
+    const ctx = await askForBudget(asDev, { teammateId: devId, clock: clock(), project: 'sg-main' })
+    expect(ctx).toMatchObject({ kind: 'context', project: { id: projMain, code: 'SG-MAIN' }, today: clock().today })
+    const filed = await askForBudget(asDev, { teammateId: devId, clock: clock(), project: 'SG-MAIN', amountUsd: '500', reason: 'More agent runs this sprint' })
+    expect(filed).toMatchObject({ kind: 'filed', request: { project_code: 'SG-MAIN', status: 'pending' } })
+    const again = await askForBudget(asDev, { teammateId: devId, clock: clock(), project: 'SG-MAIN', amountUsd: '100', reason: 'Again' })
+    expect(again).toEqual({
+      kind: 'refused',
+      detail: 'You already have a budget request waiting on this project. Withdraw it to ask for a different amount.',
+    })
+    expect(await askForBudget(asDev, { teammateId: devId, clock: clock(), project: 'SG-OTHER', amountUsd: '100', reason: 'x' })).toEqual({
+      kind: 'refused',
+      detail: NOT_A_MEMBER,
+    })
+    const rows = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM quota_request WHERE requester_teammate_id = ${devId}::uuid`
+    expect(rows[0]!.n).toBe(1)
   })
 })

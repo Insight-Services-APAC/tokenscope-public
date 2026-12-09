@@ -366,6 +366,8 @@ const LANE_CURRENT = liveOf('v_resolved_usage_current')
  */
 const ROLLUP = sql`v_usage_rollup_current`
 
+const rollupCurrentLive = liveOf('v_usage_rollup_current')
+
 /**
  * Which table the project axis scans (usage-rollup-lane.md R5b).
  *
@@ -804,26 +806,32 @@ export interface ProjectTotalsBasis {
  * refresh horizon (REFRESH_DAYS), beyond which nothing regenerates its days, or the window
  * has no whole settled day to take from it. One statement, asked once per request.
  */
+// why(invariant): pastHorizon skips only the two horizon checks (the rest stand): an older day is kept current by the worker's write signals and rebuild requests (usage-rollup-lane.md R11/R12), as the report beside the owner's cards relies on, so cards that show projectTotalsFreshness may opt in; a reader that pages a person (the budget alert) or edits a budget must not.
 export async function projectTotalsBasis(
   db: AnyDb,
   nowIso: string,
   window: SpendWindow,
+  options?: { pastHorizon?: boolean },
 ): Promise<ProjectTotalsBasis | null> {
+  const pastHorizon = options?.pastHorizon === true
   const todayUtc = utcDayOf(nowIso)
   const todayStart = Date.parse(`${todayUtc}T00:00:00.000Z`)
   const basis = { settledThrough: utcDayOf(new Date(todayStart - 86_400_000).toISOString()), todayUtc }
   const horizon = todayStart - REFRESH_DAYS * 86_400_000
-  if (Date.parse(window.startIso) < horizon) return null
+  if (!pastHorizon && Date.parse(window.startIso) < horizon) return null
   const bounds = splitBounds(basis, window)
   if (!bounds || bounds.rollupTo === null) return null
+  const insideSweep = pastHorizon
+    ? sql`TRUE`
+    : sql`${window.startIso}::timestamptz >= (${todayUtc}::date - LEAST(${REFRESH_DAYS}::int, COALESCE(
+               (SELECT CASE WHEN value ~ '^[0-9]+$' THEN value::int END FROM kv_store
+                 WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}), ${LEGACY_WIDE_DAYS}::int)))::timestamp AT TIME ZONE 'UTC'`
   const [r] = [
     ...(await db.execute<{ usable: boolean }>(sql`
       SELECT EXISTS (SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete')
          -- Inside the width the last sweep regenerated (WIDE_DAYS_KEY; absent = a sweep from
          -- before the width moved to REFRESH_DAYS), not only inside REFRESH_DAYS above.
-         AND ${window.startIso}::timestamptz >= (${todayUtc}::date - LEAST(${REFRESH_DAYS}::int, COALESCE(
-               (SELECT CASE WHEN value ~ '^[0-9]+$' THEN value::int END FROM kv_store
-                 WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}), ${LEGACY_WIDE_DAYS}::int)))::timestamp AT TIME ZONE 'UTC'
+         AND ${insideSweep}
          -- Holds any of the window's settled days. MIN from the window's start is answered
          -- from an index on day; an EXISTS over the range was
          -- planned as a sequential scan of the per-person table (volume gate, issue 751).
@@ -924,12 +932,14 @@ const uuidList = (ids: readonly string[]): SQL =>
  * One statement for every project of the page. A project id absent from the map has no
  * note (none is asked for an empty list).
  */
+// why(invariant): unitIds adds Business Units keyed by their own id (the rollup's people on the unit, and people placed in or below it), so a unit card that reads untagged usage is qualified too.
 export async function projectTotalsFreshness(
   db: AnyDb,
   projectIds: readonly string[],
   window: SpendWindow,
+  unitIds: readonly string[] = [],
 ): Promise<Map<string, ProjectAssignedFreshness>> {
-  if (projectIds.length === 0) return new Map()
+  if (projectIds.length === 0 && unitIds.length === 0) return new Map()
   const from = utcDayOf(window.startIso)
   // The window's exclusive end as a day: a mid-day end (month to date) includes its own day.
   const end = new Date(window.endIso)
@@ -942,10 +952,10 @@ export async function projectTotalsFreshness(
     as_of: string | null
     run_recent: boolean
   }>(sql`
-    WITH ids AS (SELECT unnest(${uuidList(projectIds)}) AS pid),
+    WITH ids AS (SELECT unnest(${uuidList([...projectIds, ...unitIds])}) AS pid),
     people AS MATERIALIZED (
       SELECT i.pid, ef.teammate_id
-        FROM ids i
+        FROM unnest(${uuidList(projectIds)}) AS i(pid)
         JOIN usage_effective ef ON ef.shares @> jsonb_build_array(jsonb_build_object('p', i.pid))
        WHERE ef.period && daterange(${from}::date, ${toExclusive}::date)
       UNION
@@ -953,6 +963,17 @@ export async function projectTotalsFreshness(
         FROM ${rollupLive} rd
        WHERE rd.project_id = ANY(${uuidList(projectIds)})
          AND rd.day >= ${from}::date AND rd.day < ${toExclusive}::date
+      UNION
+      SELECT rd.cost_owning_unit_id, rd.teammate_id
+        FROM ${rollupLive} rd
+       WHERE rd.cost_owning_unit_id = ANY(${uuidList(unitIds)})
+         AND rd.day >= ${from}::date AND rd.day < ${toExclusive}::date
+      UNION
+      SELECT anc.id, t.id
+        FROM org_unit anc
+        JOIN org_unit tou ON anc.path @> tou.path AND tou.region_id = anc.region_id
+        JOIN teammate t ON t.org_unit_id = tou.id
+       WHERE anc.id = ANY(${uuidList(unitIds)})
     ), run AS (
       SELECT MAX(started_at) AS as_of
         FROM worker_run
@@ -2212,6 +2233,65 @@ const ZERO_RESIDUAL: CostCentreLaneResidual = {
   memberUntaggedUsd: 0,
 }
 
+interface ResidualSource {
+  rows: SQL
+  where: SQL
+}
+
+// why(perf): on a basis the two statements read the rollup's settled days (current lens for the first, stamped for the second) summed per person, project and unit, plus today's live rows, instead of the lane over the whole window; the sums are the lane's.
+function residualSources(
+  ccs: SQL,
+  window: SpendWindow,
+  rollup: ProjectTotalsBasis | null | undefined,
+): { scopedSource: ResidualSource; memberSource: ResidualSource } {
+  const bounds = rollup ? splitBounds(rollup, window) : null
+  if (!bounds || bounds.rollupTo === null) {
+    const where = windowPredicate(window)
+    return { scopedSource: { rows: LANE_CURRENT, where }, memberSource: { rows: LANE, where } }
+  }
+  const liveWhere = sql`lv.ts_event >= ${bounds.liveFrom}::timestamptz AND lv.ts_event < ${window.endIso}::timestamptz`
+  const days = sql`r.day >= ${bounds.rollupFrom}::date AND r.day <= ${bounds.rollupTo}::date`
+  return {
+    scopedSource: {
+      rows: sql`(
+        SELECT r.teammate_id, r.project_id, r.cost_owning_unit_id, r.tool, r.usage_provenance,
+               SUM(r.cost_usd) AS cost_usd
+          FROM ${rollupCurrentLive} r
+         WHERE ${days}
+           -- why(perf): a superset in the base table's own indexed columns (stored unit, project, person), so the planner can use the indexes; the view's current unit is a CASE no index serves, and the outer WHERE applies the exact test.
+           AND (r.stamped_cost_owning_unit_id = ANY(${ccs})
+                OR r.project_id = ANY(ARRAY(SELECT pp.id FROM project pp WHERE pp.cost_owning_unit_id = ANY(${ccs})))
+                OR r.teammate_id = ANY(ARRAY(
+                     SELECT pt.id FROM teammate pt
+                       JOIN v_org_unit_cost_owner pc ON pc.org_unit_id = pt.org_unit_id
+                      WHERE pc.cost_owning_unit_id = ANY(${ccs}))))
+         GROUP BY r.teammate_id, r.project_id, r.cost_owning_unit_id, r.tool, r.usage_provenance
+        UNION ALL
+        SELECT lv.teammate_id, lv.project_id, lv.cost_owning_unit_id, lv.tool, lv.usage_provenance, lv.cost_usd
+          FROM ${LANE_CURRENT} lv
+         WHERE ${liveWhere}
+      )`,
+      where: sql`TRUE`,
+    },
+    memberSource: {
+      rows: sql`(
+        SELECT r.teammate_id, r.project_id, r.cost_owning_unit_id, r.usage_provenance,
+               SUM(r.cost_usd) AS cost_usd
+          FROM ${rollupLive} r
+         WHERE ${days}
+           AND r.project_id IS NULL AND r.cost_owning_unit_id IS NULL
+           AND r.usage_provenance <> 'provider-usage'
+         GROUP BY r.teammate_id, r.project_id, r.cost_owning_unit_id, r.usage_provenance
+        UNION ALL
+        SELECT lv.teammate_id, lv.project_id, lv.cost_owning_unit_id, lv.usage_provenance, lv.cost_usd
+          FROM ${LANE} lv
+         WHERE ${liveWhere}
+      )`,
+      where: sql`TRUE`,
+    },
+  }
+}
+
 /**
  * The cost-centre→project sum-back (consistency contract §6.3) for MANY cost
  * centres in ONE round trip. See {@link CostCentreLaneResidual} for the identity
@@ -2229,12 +2309,14 @@ export async function completeCostCentreProjectResiduals(
   db: AnyDb,
   costOwningUnitIds: readonly string[],
   window: SpendWindow,
+  rollup?: ProjectTotalsBasis | null,
 ): Promise<Map<string, CostCentreLaneResidual>> {
   if (costOwningUnitIds.length === 0) return new Map()
   const ccs = sql`ARRAY[${sql.join(
     costOwningUnitIds.map((id) => sql`${id}::uuid`),
     sql`, `,
   )}]`
+  const { scopedSource, memberSource } = residualSources(ccs, window, rollup)
 
   /*
    * ONE row can belong to TWO of these cost centres at once — homed at A while
@@ -2262,9 +2344,9 @@ export async function completeCostCentreProjectResiduals(
              u.project_id,
              u.cost_owning_unit_id AS home_cou,
              p.cost_owning_unit_id AS proj_cou
-        FROM ${LANE_CURRENT} u
+        FROM ${scopedSource.rows} u
         LEFT JOIN project p ON p.id = u.project_id
-       WHERE ${windowPredicate(window)}
+       WHERE ${scopedSource.where}
          AND (u.cost_owning_unit_id = ANY(${ccs}) OR p.cost_owning_unit_id = ANY(${ccs}))
     )
     SELECT c.cc::text AS cou_id,
@@ -2311,7 +2393,7 @@ export async function completeCostCentreProjectResiduals(
   const memberRows = await db.execute<{ cou_id: string; member_untagged: string }>(sql`
     SELECT home.id::text AS cou_id,
            COALESCE(SUM(u.cost_usd), 0)::text AS member_untagged
-      FROM ${LANE} u
+      FROM ${memberSource.rows} u
       JOIN teammate t ON t.id = u.teammate_id
       JOIN org_unit tou ON tou.id = t.org_unit_id
       LEFT JOIN LATERAL (
@@ -2322,7 +2404,7 @@ export async function completeCostCentreProjectResiduals(
          ORDER BY nlevel(anc.path) DESC
          LIMIT 1
       ) home ON TRUE
-     WHERE ${windowPredicate(window)}
+     WHERE ${memberSource.where}
        AND u.project_id IS NULL
        AND u.cost_owning_unit_id IS NULL
        AND u.usage_provenance <> 'provider-usage'

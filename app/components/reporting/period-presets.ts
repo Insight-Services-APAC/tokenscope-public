@@ -8,18 +8,6 @@ export function lastCompleteMonth(today: string): string {
   return utcMonthOf(shiftUtcDay(`${utcMonthOf(today)}-01`, -1))
 }
 
-export function currentQuarterRange(
-  today: string,
-  settledThrough: string,
-): { from: string; to: string } | null {
-  const year = today.slice(0, 4)
-  const month = Number(today.slice(5, 7))
-  const qStartMonth = Math.floor((month - 1) / 3) * 3 + 1
-  const from = `${year}-${String(qStartMonth).padStart(2, '0')}-01`
-  if (settledThrough < from) return null
-  return { from, to: settledThrough }
-}
-
 export function trailingRange(settledThrough: string, days: number): { from: string; to: string } {
   return { from: shiftUtcDay(settledThrough, -(days - 1)), to: settledThrough }
 }

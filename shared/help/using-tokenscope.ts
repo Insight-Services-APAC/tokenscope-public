@@ -123,6 +123,14 @@ export const HELP_WHAT_HAPPENS: HelpEntry[] = [
     body: ['It leaves your list of usage to tag and moves to the Dismissed list. Its usage stays unallocated, and you can restore it.'],
   },
   {
+    id: 'i-open-a-day',
+    term: 'I open a day on My usage',
+    body: [
+      'Pick a day on the Daily spend chart, with the mouse or the arrow keys and Enter, to see that day session by session: one lane for each session across the 24 UTC hours, coloured by project, with the busiest stretch boxed and a table of the same sessions. Only you can see it. Nothing in a report or on a manager\'s page shows your day this way.',
+      'For example, if Tuesday cost $750, the lanes can show that four sessions ran at once between 14:10 and 15:40. A session that ran across midnight shows only its part of that UTC day, and its cost is the cost on that day.',
+    ],
+  },
+  {
     id: 'my-project-ends',
     term: 'My project ends',
     body: [

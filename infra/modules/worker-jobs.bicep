@@ -140,6 +140,10 @@ var workers = [
   // the admin PATCH end_date API (a future value = a planned end); near-no-op
   // until a project has a future end_date set.
   { name: 'ending-soon', cron: '0 8 * * *' }
+  // A project's last budget ends while the project carries on and nothing follows
+  // it: warns the project's managers 14 days ahead. A daily scan of the budgets
+  // that end within 14 days; near-no-op while none does.
+  { name: 'budget-ending', cron: '30 8 * * *' }
   // Assignment timers (issue 676, Count everyone): lapse a waiting assignment
   // after 30 days, ask the assigner of an open one to confirm it every 90, tell
   // them a week before one stops. Near-no-op until assignments exist (the

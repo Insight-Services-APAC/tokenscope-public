@@ -84,6 +84,10 @@ export const WORKER_LABELS: Readonly<Record<string, WorkerLabel>> = Object.freez
     title: 'Copilot bill',
     summary: 'Reads the GitHub enterprise billing report and records the pooled Copilot charge for each Business Unit.',
   },
+  'budget-ending': {
+    title: 'Budget ending reminders',
+    summary: "Warns a project's managers when its last budget is about to end and nothing follows it.",
+  },
   'ending-soon': {
     title: 'Project ending reminders',
     summary: 'Warns people on a project that is close to its end date.',

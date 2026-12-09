@@ -3,7 +3,9 @@
 import AdminResultToast from '../../components/admin/AdminResultToast.vue'
 import M365PriceCard from '../../components/m365/PriceCard.vue'
 import { useResultToast } from '../../composables/useResultToast'
-import { computed, ref, watch, type Ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import RateCardPreview from '../../components/admin/RateCardPreview.vue'
+import type { RateCardPreviewResponse } from '#shared/admin/rate-card-preview'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
@@ -203,14 +205,87 @@ function lineValid(l: LineDraft): boolean {
   if (!Number.isInteger(qty) || qty <= 0) return false
   return COST_RE.test(l.cost) && Number(l.cost) > 0
 }
-const canSubmit = computed(() => {
-  if (saving.value) return false
+const draftValid = computed(() => {
   if (!/^[a-z0-9-]+:[a-z0-9-]+$/.test(newScopeKey.value)) return false
   if (!isOrgWide.value && !newRegionId.value) return false
   if (!newFrom.value || !newTo.value || newFrom.value >= newTo.value) return false
   if (newLines.value.length < 1 || newLines.value.length > 20) return false
   return newLines.value.every(lineValid)
 })
+const canSubmit = computed(() => !saving.value && draftValid.value)
+
+function draftBody() {
+  return {
+    scope_key: newScopeKey.value,
+    region_id: newRegionId.value || null,
+    effective: `[${newFrom.value}T00:00:00Z,${newTo.value}T00:00:00Z)`,
+    basis: newBasis.value,
+    provenance: {
+      source: 'admin-ui',
+      ...(newNote.value.trim() ? { note: newNote.value.trim() } : {}),
+    },
+    lines: newLines.value.map((l) => ({
+      unit: l.unit.trim(),
+      unit_qty: Number(l.qty),
+      unit_cost_usd: l.cost,
+      model: l.model.trim() ? l.model.trim() : null,
+    })),
+  }
+}
+
+const PREVIEW_DEBOUNCE_MS = 500
+const preview = ref<RateCardPreviewResponse | null>(null)
+const previewLoading = ref(false)
+const previewError = ref<string | null>(null)
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewSeq = 0
+
+function clearPreview() {
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = null
+  previewSeq += 1
+  preview.value = null
+  previewLoading.value = false
+  previewError.value = null
+}
+
+async function loadPreview() {
+  const seq = ++previewSeq
+  previewLoading.value = true
+  previewError.value = null
+  try {
+    const res = await $fetch<RateCardPreviewResponse>('/api/v1/admin/rate-cards/preview', {
+      method: 'POST',
+      body: draftBody(),
+    })
+    if (seq === previewSeq) preview.value = res
+  } catch (err) {
+    if (seq !== previewSeq) return
+    previewError.value = apiErrorDetail(err, 'The estimate could not be loaded.')
+    consola.warn('rate-card preview failed', err)
+  } finally {
+    if (seq === previewSeq) previewLoading.value = false
+  }
+}
+
+watch(
+  () => (showCreate.value && draftValid.value ? JSON.stringify(draftBody()) : null),
+  (key) => {
+    if (previewTimer) clearTimeout(previewTimer)
+    previewTimer = null
+    if (key === null) {
+      clearPreview()
+      return
+    }
+    previewSeq += 1
+    previewLoading.value = true
+    previewTimer = setTimeout(() => {
+      previewTimer = null
+      void loadPreview()
+    }, PREVIEW_DEBOUNCE_MS)
+  },
+)
+onBeforeUnmount(clearPreview)
 
 async function createCard() {
   if (!canSubmit.value) return
@@ -219,22 +294,7 @@ async function createCard() {
   try {
     await $fetch('/api/v1/admin/rate-cards', {
       method: 'POST',
-      body: {
-        scope_key: newScopeKey.value,
-        region_id: newRegionId.value || null,
-        effective: `[${newFrom.value}T00:00:00Z,${newTo.value}T00:00:00Z)`,
-        basis: newBasis.value,
-        provenance: {
-          source: 'admin-ui',
-          ...(newNote.value.trim() ? { note: newNote.value.trim() } : {}),
-        },
-        lines: newLines.value.map((l) => ({
-          unit: l.unit.trim(),
-          unit_qty: Number(l.qty),
-          unit_cost_usd: l.cost,
-          model: l.model.trim() ? l.model.trim() : null,
-        })),
-      },
+      body: draftBody(),
     })
     showCreate.value = false
     flashToast('ok', `Created rate card ${newScopeKey.value}.`)
@@ -522,6 +582,8 @@ async function createCard() {
               edited after creation. A price change is a new card.
             </p>
           </div>
+
+          <RateCardPreview v-if="draftValid" :preview="preview" :loading="previewLoading" :error="previewError" />
 
           <p v-if="createErrorMsg" class="text-xs text-rag-red mt-3" data-testid="rate-card-create-error" role="alert">
             {{ createErrorMsg }}

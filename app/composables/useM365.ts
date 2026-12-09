@@ -1,11 +1,18 @@
 import { computed, onMounted, ref, toValue, watch, type MaybeRefOrGetter, type Ref } from 'vue'
+import { SHARED_READ } from '../utils/render-reuse'
 
-export function useM365<T>(url: string, query?: MaybeRefOrGetter<Record<string, string | undefined>>, key?: string) {
+export function useM365Offered() {
   const { data: caps, refresh: refreshCaps } = useLazyFetch<{ features?: string[] } | null>('/api/v1/me/capabilities', {
     key: 'me-capabilities',
     default: () => null,
+    ...SHARED_READ,
   })
   const offered = computed(() => caps.value?.features?.includes('m365-copilot') === true)
+  return { offered, refreshCaps }
+}
+
+export function useM365<T>(url: string, query?: MaybeRefOrGetter<Record<string, string | undefined>>, key?: string) {
+  const { offered, refreshCaps } = useM365Offered()
 
   const { data: typedData, error, status, refresh: read } = useLazyFetch<T>(url, { server: false, query, key: key ?? `m365:${url}`, immediate: false, watch: false })
   // why(invariant): Nitro's typed-route union is too deep to read `.value` through for a non-literal URL: widen to the caller's type.

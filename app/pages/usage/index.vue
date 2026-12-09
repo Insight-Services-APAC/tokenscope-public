@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import UsageDayPanel from '../../components/usage/DayPanel.vue'
+import { useDayPanel } from '../../composables/useDayPanel'
 import type { TagTarget as DialogTagTarget } from '../../components/home/TagSessionDialog.vue'
 import { useActivityFirstPage } from '../../composables/useActivityFirstPage'
 import { useProjectSuggestions } from '../../composables/useProjectSuggestions'
+import { useMyProjects } from '../../composables/useMyProjects'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../composables/useReportState'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import { projectedMonthEnd } from '../../composables/useRagState'
@@ -26,7 +29,7 @@ import type { MeHeroTileWire, MeHeroWindowWire } from '../../components/me/MeHer
 import type { LensDisclosureData } from '../../components/me/LensDisclosure.vue'
 import type { WorklistDay, WorklistM365Session, WorklistResponse, WorklistSession } from '#shared/schemas/worklist'
 import type { TagSaveResult } from '#shared/usage/counts-towards'
-import { PERSONAL_LENS_COPY, type SpendLens } from '#shared/usage/lens'
+import { personalLensCopy, type SpendLens } from '#shared/usage/lens'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 import { ECON_MIN_SESSIONS } from '#shared/usage/session-economics'
 import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
@@ -185,6 +188,7 @@ await ensure()
 
 const windowDays = ref<30 | 90>(30)
 const stackByModel = ref(false)
+const { openDay, chartEl: trendChartEl, open: openDayPanel, close: closeDay } = useDayPanel()
 
 const lane = usePersonalLens()
 
@@ -243,11 +247,12 @@ const shownLane = computed<SpendLens>({
     lane.value = v
   },
 })
-const lensCopy = computed(() => PERSONAL_LENS_COPY[resolvedLane.value])
-const LENS_CAPTIONS: Record<SpendLens, string> = {
-  usage: PERSONAL_LENS_COPY.usage.caption,
-  chargeback: PERSONAL_LENS_COPY.chargeback.caption,
-}
+const windowIsMonth = computed(() => data.value?.hero_tiles?.window?.is_month ?? true)
+const lensCopy = computed(() => personalLensCopy(resolvedLane.value, windowIsMonth.value))
+const LENS_CAPTIONS = computed<Record<SpendLens, string>>(() => ({
+  usage: personalLensCopy('usage', windowIsMonth.value).caption,
+  chargeback: personalLensCopy('chargeback', windowIsMonth.value).caption,
+}))
 
 const heroTiles = computed<MeHeroTileWire[]>(() => data.value?.hero_tiles?.tiles ?? [])
 const tilesWindow = computed<MeHeroWindowWire | null>(() => data.value?.hero_tiles?.window ?? null)
@@ -509,10 +514,7 @@ const { data: quarantined } = useFetch<{ sessions: QuarantinedRow[] }>(
   '/api/v1/me/quarantined-spend',
   { default: () => ({ sessions: [] }), lazy: true },
 )
-const { data: myProjects } = useFetch<{ projects: { id: string; code: string; display_name: string; type: string }[] }>(
-  '/api/v1/me/projects',
-  { default: () => ({ projects: [] }), lazy: true },
-)
+const { data: myProjects } = useMyProjects()
 const { data: activityTypes } = useFetch<{ activity_types: { label: string; is_standard: boolean; is_mine: boolean }[] }>(
   '/api/v1/me/activity-types',
   { default: () => ({ activity_types: [] }), lazy: true },
@@ -731,24 +733,38 @@ async function onAssignmentsChanged() {
             >by model</button>
           </UsageWindowToggle>
         </div>
-        <ChartsStackedBars
-          v-if="stackByModel && chartEndDay"
-          :rows="stackedRows"
-          :key-order="modelKeyOrder"
-          :label-for="(k) => modelDisplay(k).label"
-          :window-days="windowDays"
-          :end-day="chartEndDay"
-          :partial-day="chartPartialDay"
-          offer-table
-        />
-        <ChartsTrendArea
-          v-else-if="chartEndDay"
-          :series="data.series"
-          :window-days="windowDays"
-          :end-day="chartEndDay"
-          :partial-day="chartPartialDay"
-          offer-table
-          empty-label="No telemetry-observed spend in this window: provider-recorded days are listed below, not charted here."
+        <div ref="trendChartEl">
+          <ChartsStackedBars
+            v-if="stackByModel && chartEndDay"
+            :rows="stackedRows"
+            :key-order="modelKeyOrder"
+            :label-for="(k) => modelDisplay(k).label"
+            :window-days="windowDays"
+            :end-day="chartEndDay"
+            :partial-day="chartPartialDay"
+            :open-day="openDay"
+            offer-table
+            selectable
+            @select-day="openDayPanel"
+          />
+          <ChartsTrendArea
+            v-else-if="chartEndDay"
+            :series="data.series"
+            :window-days="windowDays"
+            :end-day="chartEndDay"
+            :partial-day="chartPartialDay"
+            :open-day="openDay"
+            offer-table
+            selectable
+            empty-label="No telemetry-observed spend in this window: provider-recorded days are listed below, not charted here."
+            @select-day="openDayPanel"
+          />
+        </div>
+        <UsageDayPanel
+          v-if="openDay"
+          :day="openDay"
+          :still-filling="openDay === chartPartialDay"
+          @close="closeDay"
         />
         <p v-if="advisory > 0" class="text-[10px] text-carbon-3 mt-1 text-right">
           {{ advisorySentence(fmtUsd(advisory), `the last ${windowDays} days`) }}

@@ -174,7 +174,7 @@ describe('/projects — the caller’s share on each card (D25/D26)', () => {
 describe('/projects — velocity stays real, with day-1 honesty (D26)', () => {
   it('shows the 4-week delta whenever a baseline exists', async () => {
     const w = await mountPage([card()])
-    expect(w.find('[data-testid="velocity-note-ACME-1"]').text()).toContain('+33% vs 4-week avg')
+    expect(w.find('[data-testid="velocity-note-ACME-1"]').text()).toContain('last 7 settled days 33% above the 4-week average')
   })
 
   it('no baseline → "velocity needs a baseline: unknown, not quiet"', async () => {

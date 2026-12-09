@@ -53,6 +53,15 @@ beforeAll(async () => {
     await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body, ack_state)
       VALUES (${ME}::uuid, ${category}, ${i === 0 ? 'urgent' : 'info'}, ${`open ${category}`}, '{}'::jsonb, ${OPEN_STATES[i % 3]!})`
   }
+  // why(rbac): a budget-ending item is read only while one of its lines is a project the reader manages, so the reader manages the project its line names
+  const [managed] = await t.client<{ id: string }[]>`
+    INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+    VALUES ('ICG-MGD', 'h-icg-mgd', 'Managed', 'billable', ${regionId}::uuid, ${unitId}::uuid) RETURNING id::text AS id`
+  await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective, role)
+    VALUES (${managed!.id}::uuid, ${ME}::uuid, '[2026-01-01,2099-01-01)'::tstzrange, 'manager')`
+  await t.client`UPDATE inbox_item
+    SET body = jsonb_build_object('lines', jsonb_build_array(jsonb_build_object('facts', jsonb_build_object('projectId', ${managed!.id}::text))))
+    WHERE recipient_teammate_id = ${ME}::uuid AND category = 'budget-ending'`
   await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body)
     VALUES (${ME}::uuid, ${UNKNOWN}, 'info', 'from a newer server', '{}'::jsonb)`
   await t.client`INSERT INTO inbox_item (recipient_teammate_id, category, severity, subject, body, ack_state)

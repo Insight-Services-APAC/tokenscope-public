@@ -6,6 +6,7 @@ import { cacheStats, pivotByModel, pivotByTokenType, type BreakdownCell } from '
 import type { CacheStats, ModelSpend, TokenTypeSpend } from '../../shared/schemas/usage'
 import { classifyQuerySource } from '../../shared/usage/query-source'
 import type { InsightCell } from './insights'
+import { shiftUtcDay } from '../../shared/reports/clock'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -245,67 +246,90 @@ export interface VelocityState {
   is_flagged: boolean
 }
 
-function isoWeekStartUtc(d: Date): string {
-  const day = d.getUTCDay()
-  const offset = (day + 6) % 7
-  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - offset)
-  return new Date(monday).toISOString().slice(0, 10)
+// why(invariant): the trend compares the last seven SETTLED days with the weekly mean of the 28 settled days before them, so a young calendar week never reads as a drop; it needs five full weeks of history or it says nothing.
+export const VELOCITY_WINDOW_DAYS = 7
+export const VELOCITY_BASELINE_WEEKS = 4
+
+export interface VelocityWindows {
+  currentFrom: string
+  baselineFrom: string
+  through: string
+}
+
+export function velocityWindows(settledThrough: string): VelocityWindows {
+  return {
+    currentFrom: shiftUtcDay(settledThrough, -(VELOCITY_WINDOW_DAYS - 1)),
+    baselineFrom: shiftUtcDay(settledThrough, -(VELOCITY_WINDOW_DAYS * (VELOCITY_BASELINE_WEEKS + 1) - 1)),
+    through: settledThrough,
+  }
 }
 
 export async function fetchProjectVelocity(
   tx: Tx,
   projectId: string,
   flagThreshold: number,
+  settledThrough: string,
 ): Promise<VelocityState> {
-  const byProject = await fetchProjectVelocities(tx, [projectId], () => flagThreshold)
-  return byProject.get(projectId) ?? velocityFromWeeks(new Map(), flagThreshold)
+  const byProject = await fetchProjectVelocities(tx, [projectId], () => flagThreshold, settledThrough)
+  return byProject.get(projectId) ?? velocityOf({ current: 0, baseline: 0, hasHistory: false }, flagThreshold)
 }
 
 export async function fetchProjectVelocities(
   tx: Tx,
   projectIds: readonly string[],
   thresholdFor: (projectId: string) => number,
+  settledThrough: string,
 ): Promise<Map<string, VelocityState>> {
   if (projectIds.length === 0) return new Map()
-  const rows = await tx.execute<{ project_id: string; week: string; cost_usd: string }>(sql`
-    SELECT scope_id::text AS project_id,
-           date_trunc('week', period_start AT TIME ZONE 'UTC')::date::text AS week,
-           SUM(total_cost_usd)::text AS cost_usd
-    FROM attribution_aggregate
-    WHERE scope_type = 'project'
-      AND scope_id = ANY(ARRAY[${sql.join(
+  const w = velocityWindows(settledThrough)
+  const endIso = `${shiftUtcDay(w.through, 1)}T00:00:00.000Z`
+  const currentIso = `${w.currentFrom}T00:00:00.000Z`
+  const baselineIso = `${w.baselineFrom}T00:00:00.000Z`
+  const historyCutIso = `${shiftUtcDay(w.baselineFrom, 1)}T00:00:00.000Z`
+  const rows = await tx.execute<{ project_id: string; current_usd: string; baseline_usd: string; has_history: boolean }>(sql`
+    SELECT ids.id::text AS project_id,
+           COALESCE(SUM(a.total_cost_usd) FILTER (WHERE a.period_start >= ${currentIso}::timestamptz), 0)::text AS current_usd,
+           COALESCE(SUM(a.total_cost_usd) FILTER (WHERE a.period_start < ${currentIso}::timestamptz), 0)::text AS baseline_usd,
+           (EXISTS (SELECT 1 FROM project p WHERE p.id = ids.id AND p.created_at < ${historyCutIso}::timestamptz)
+            OR EXISTS (
+             SELECT 1 FROM attribution_aggregate h
+              WHERE h.scope_type = 'project' AND h.scope_id = ids.id
+                AND h.period_kind = 'day'
+                AND h.period_start < ${historyCutIso}::timestamptz
+           )) AS has_history
+      FROM unnest(ARRAY[${sql.join(
         projectIds.map((id) => sql`${id}::uuid`),
         sql`, `,
-      )}])
-      AND period_kind = 'day'
-      AND period_start >= date_trunc('week', now() AT TIME ZONE 'UTC') - interval '28 days'
-    GROUP BY 1, 2 ORDER BY 1, 2
+      )}]) AS ids(id)
+      LEFT JOIN attribution_aggregate a
+        ON a.scope_type = 'project' AND a.scope_id = ids.id
+       AND a.period_kind = 'day'
+       AND a.period_start >= ${baselineIso}::timestamptz
+       AND a.period_start < ${endIso}::timestamptz
+     GROUP BY ids.id
   `)
-  const byProject = new Map<string, Map<string, number>>()
-  for (const r of [...rows]) {
-    let weeks = byProject.get(r.project_id)
-    if (!weeks) byProject.set(r.project_id, (weeks = new Map()))
-    weeks.set(r.week, Number(r.cost_usd))
-  }
+  const byProject = new Map(
+    [...rows].map((r) => [
+      r.project_id,
+      { current: Number(r.current_usd), baseline: Number(r.baseline_usd), hasHistory: r.has_history === true },
+    ]),
+  )
   return new Map(
     projectIds.map((id) => [
       id,
-      velocityFromWeeks(byProject.get(id) ?? new Map(), thresholdFor(id)),
+      velocityOf(byProject.get(id) ?? { current: 0, baseline: 0, hasHistory: false }, thresholdFor(id)),
     ]),
   )
 }
 
-function velocityFromWeeks(byWeek: Map<string, number>, flagThreshold: number): VelocityState {
-  const now = new Date()
-  const current = byWeek.get(isoWeekStartUtc(now)) ?? 0
-  const priorKeys = [1, 2, 3, 4].map((w) =>
-    isoWeekStartUtc(new Date(now.getTime() - w * 7 * 86_400_000)),
-  )
-  const hasHistory = priorKeys.some((k) => byWeek.has(k))
-  const mean = priorKeys.reduce((a, k) => a + (byWeek.get(k) ?? 0), 0) / priorKeys.length
-  const delta = hasHistory && mean > 0 ? (current - mean) / mean : null
+export function velocityOf(
+  sums: { current: number; baseline: number; hasHistory: boolean },
+  flagThreshold: number,
+): VelocityState {
+  const mean = sums.baseline / VELOCITY_BASELINE_WEEKS
+  const delta = sums.hasHistory && mean > 0 ? (sums.current - mean) / mean : null
   return {
-    current_week_usd: current.toFixed(2),
+    current_week_usd: sums.current.toFixed(2),
     trailing_mean_usd: mean.toFixed(2),
     delta_pct: delta === null ? null : Number(delta.toFixed(4)),
     is_flagged: delta !== null && delta >= flagThreshold,
@@ -318,6 +342,7 @@ export interface MemberProject extends Record<string, unknown> {
   display_name: string
   type: string
   wbs_code: string | null
+  pursuit_outcome: string | null
   end_date: string | null
   ended: boolean
   region_id: string
@@ -331,7 +356,7 @@ export async function requireProjectMembership(
   code: string,
 ): Promise<MemberProject | null> {
   const rows = await tx.execute<MemberProject>(sql`
-    SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code,
+    SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code, p.pursuit_outcome,
            p.end_date::text AS end_date,
            (NOT ${activeProjectPredicate('p')}) AS ended,
            p.region_id::text AS region_id,
@@ -365,7 +390,7 @@ export async function requireProjectMembership(
 // why(rbac): no membership condition; the caller must check the viewer is an admin in scope of region_id
 export async function findProjectForAdmin(tx: Tx, code: string): Promise<MemberProject | null> {
   const rows = await tx.execute<MemberProject>(sql`
-    SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code,
+    SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code, p.pursuit_outcome,
            p.end_date::text AS end_date,
            (NOT ${activeProjectPredicate('p')}) AS ended,
            p.region_id::text AS region_id,

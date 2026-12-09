@@ -28,6 +28,7 @@ const props = withDefaults(
     legend?: boolean
     totalTail?: TrendPoint[]
     trailingMeanDays?: number
+    integerAxis?: boolean
   }>(),
   {
     forecastFrom: undefined,
@@ -38,6 +39,7 @@ const props = withDefaults(
     legend: true,
     totalTail: undefined,
     trailingMeanDays: 0,
+    integerAxis: false,
   },
 )
 
@@ -237,6 +239,7 @@ const option = computed<ECOption>(() => {
     yAxis: {
       type: 'value',
       min: 0,
+      ...(props.integerAxis ? { minInterval: 1 } : {}),
       axisLine: { show: false },
       axisTick: { show: false },
       axisLabel: { color: carbon3, fontSize: 10, formatter: (v: number) => fmt(v) },

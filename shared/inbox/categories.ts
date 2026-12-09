@@ -33,6 +33,7 @@ export const INBOX_CATEGORY_INFO = {
   'quota-request-decided': { label: 'Budget decision', group: 'requests' },
   'added-to-project': { label: 'Added to a project', group: 'projects' },
   'project-ending-soon': { label: 'Project ending soon', group: 'projects' },
+  'budget-ending': { label: 'Budget ends, nothing follows', group: 'budgets' },
   'project-ended-retag': { label: 'Project ended', group: 'projects' },
   'assignment-waiting': { label: 'Assignment to accept', group: 'requests' },
   'assignment-decided': { label: 'Assignment decision', group: 'requests' },

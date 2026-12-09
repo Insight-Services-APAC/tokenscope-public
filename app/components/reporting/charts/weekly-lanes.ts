@@ -23,6 +23,7 @@ export interface WeeklyLaneSeries {
 
 export interface CompositionDelta {
   nonCodeAvgWeekUsd: number
+  nonCodePriorAvgWeekUsd: number
   nonCodeMomPct: number | null
   nonCodeSharePct: number
   nonCodeShareDeltaPts: number | null
@@ -116,6 +117,7 @@ export function computeCompositionDelta(
   const priorShare = prior4Total > 0 ? prior4NonCode / prior4Total : null
   return {
     nonCodeAvgWeekUsd: last4NonCode / 4,
+    nonCodePriorAvgWeekUsd: prior4NonCode / 4,
     nonCodeMomPct: prior4NonCode > 0 ? (last4NonCode - prior4NonCode) / prior4NonCode : null,
     nonCodeSharePct: share,
     nonCodeShareDeltaPts: priorShare == null ? null : share - priorShare,

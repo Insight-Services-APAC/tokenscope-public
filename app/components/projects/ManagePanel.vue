@@ -7,6 +7,7 @@ import { warningFromError } from '../../utils/warning-from-error'
 import { formatMonthWords } from '#shared/format/month-words'
 import { useViewerZone } from '../../composables/useViewerZone'
 import ProjectStatement from './ProjectStatement.vue'
+import { PURSUIT_OUTCOMES, PURSUIT_OUTCOME_LABEL, type PursuitOutcome } from '#shared/schemas/pursuit-outcome'
 
 const { timeZone: viewerZone } = useViewerZone()
 
@@ -15,6 +16,8 @@ const props = defineProps<{
   projectCode: string
   endDate: string | null
   ended: boolean
+  projectType?: string
+  pursuitOutcome?: string | null
   budgetAllocationId: string | null
   budgetTopupAllocationId?: string | null
   todayUtc: string | null
@@ -123,8 +126,48 @@ async function saveEndDate(day: string | null) {
     emit('changed')
   } catch (err) {
     endError.value = failed(err, 'Could not change the end date.', 'the end date was saved')
+    endSaving.value = false
+    return
+  }
+  try {
+    if (day && outcomeChanged.value && outcomeChoice.value) await patchOutcome(outcomeChoice.value)
+  } catch (err) {
+    outcomeError.value = failed(err, 'The end date was saved, but the outcome was not.', 'the outcome was saved')
   } finally {
     endSaving.value = false
+  }
+}
+
+const isPursuit = computed(() => props.projectType === 'pursuit')
+const outcomeChoice = ref<PursuitOutcome | null>(asOutcome(props.pursuitOutcome))
+const outcomeError = ref<string | null>(null)
+const outcomeSaving = ref(false)
+const outcomeChanged = computed(() => outcomeChoice.value !== asOutcome(props.pursuitOutcome))
+watch(
+  () => props.pursuitOutcome,
+  (v) => {
+    outcomeChoice.value = asOutcome(v)
+  },
+)
+function asOutcome(v: string | null | undefined): PursuitOutcome | null {
+  return (PURSUIT_OUTCOMES as readonly string[]).includes(v ?? '') ? (v as PursuitOutcome) : null
+}
+async function patchOutcome(value: PursuitOutcome | null) {
+  await $fetch(`/api/v1/projects/${props.projectId}/pursuit-outcome`, {
+    method: 'PATCH',
+    body: { pursuit_outcome: value },
+  })
+  emit('changed')
+}
+async function saveOutcome(value: PursuitOutcome | null) {
+  outcomeSaving.value = true
+  outcomeError.value = null
+  try {
+    await patchOutcome(value)
+  } catch (err) {
+    outcomeError.value = failed(err, 'Could not save the outcome.', 'the outcome was saved')
+  } finally {
+    outcomeSaving.value = false
   }
 }
 watch(endDay, () => {
@@ -385,6 +428,57 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statem
         </div>
       </div>
       <p v-if="endError" class="text-[12px] text-brand-heart mt-2" data-testid="manage-end-error">{{ endError }}</p>
+
+      <fieldset v-if="isPursuit" class="mt-5 border-t border-calm-2 pt-4" data-testid="manage-pursuit-outcome">
+        <legend class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 pr-2">Ending a pursuit project</legend>
+        <p id="manage-outcome-question" class="text-sm font-semibold text-carbon mb-2">How did this pursuit end?</p>
+        <div class="inline-flex flex-wrap gap-1 p-1 rounded-lg bg-calm-1" role="radiogroup" aria-labelledby="manage-outcome-question">
+          <label
+            v-for="o in PURSUIT_OUTCOMES"
+            :key="o"
+            class="px-3 py-1.5 rounded-md text-[13px] cursor-pointer text-carbon-2 has-[:checked]:bg-white has-[:checked]:font-bold has-[:checked]:text-brand-harmony has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand-harmony"
+          >
+            <input v-model="outcomeChoice" type="radio" name="pursuit-outcome" :value="o" class="sr-only" :data-testid="`manage-outcome-${o}`">
+            {{ PURSUIT_OUTCOME_LABEL[o] }}
+          </label>
+        </div>
+        <p class="text-[11px] text-carbon-3 mt-2" data-testid="manage-outcome-note">
+          Asked only for pursuit projects. It can be set or changed later from Manage.
+        </p>
+        <div class="mt-2 flex gap-2">
+          <UiButton
+            kind="secondary"
+            size="sm"
+            :disabled="outcomeSaving || !outcomeChanged || !outcomeChoice"
+            data-testid="manage-outcome-save"
+            @click="saveOutcome(outcomeChoice)"
+          >
+            Save outcome
+          </UiButton>
+          <UiButton
+            v-if="asOutcome(pursuitOutcome)"
+            kind="ghost"
+            size="sm"
+            :disabled="outcomeSaving"
+            data-testid="manage-outcome-clear"
+            @click="saveOutcome(null)"
+          >
+            Clear the outcome
+          </UiButton>
+        </div>
+        <p v-if="outcomeError" class="text-[12px] text-brand-heart mt-2" role="alert" data-testid="manage-outcome-error">{{ outcomeError }}</p>
+      </fieldset>
+      <div v-else-if="asOutcome(pursuitOutcome)" class="mt-5 border-t border-calm-2 pt-4" data-testid="manage-pursuit-outcome-readonly">
+        <p class="text-sm text-carbon-2">
+          This project was a pursuit that ended as
+          <strong class="text-carbon" data-testid="manage-outcome-readonly-value">{{ PURSUIT_OUTCOME_LABEL[asOutcome(pursuitOutcome)!] }}</strong>.
+          Cost of pursuit still counts it.
+        </p>
+        <UiButton kind="ghost" size="sm" class="mt-2" :disabled="outcomeSaving" data-testid="manage-outcome-clear" @click="saveOutcome(null)">
+          Clear the outcome
+        </UiButton>
+        <p v-if="outcomeError" class="text-[12px] text-brand-heart mt-2" role="alert" data-testid="manage-outcome-error">{{ outcomeError }}</p>
+      </div>
     </section>
 
     <section v-show="tab === 'members'" aria-label="Members" data-testid="manage-members">

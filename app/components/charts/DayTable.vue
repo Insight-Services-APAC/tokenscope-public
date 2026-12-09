@@ -9,7 +9,9 @@ const props = defineProps<{
   partialDay: string | null
   format: (v: number) => string
   caption: string
+  openable?: boolean
 }>()
+const emit = defineEmits<{ 'open-day': [day: string] }>()
 
 const multi = computed(() => props.columns.length > 1)
 const withYear = computed(() => new Set(props.days.map((d) => d.slice(0, 4))).size > 1)
@@ -46,7 +48,15 @@ const rows = computed(() =>
       <tbody class="divide-y divide-calm-1">
         <tr v-for="r in rows" :key="r.day" :data-testid="`chart-day-row-${r.day}`">
           <th scope="row" class="text-left font-normal text-carbon px-2 py-1 whitespace-nowrap tabular-nums">
-            {{ r.label }}<span v-if="r.partial" class="text-carbon-3 italic" data-testid="chart-day-partial"> (still filling)</span>
+            <button
+              v-if="openable"
+              type="button"
+              class="underline text-brand-harmony"
+              :aria-label="`Open ${r.label} (UTC), session by session`"
+              :data-day="r.day"
+              :data-testid="`chart-day-open-${r.day}`"
+              @click="emit('open-day', r.day)"
+            >{{ r.label }}</button><template v-else>{{ r.label }}</template><span v-if="r.partial" class="text-carbon-3 italic" data-testid="chart-day-partial"> (still filling)</span>
           </th>
           <td v-for="(v, i) in r.cells" :key="i" class="text-right px-2 py-1 tabular-nums text-carbon-2">{{ format(v) }}</td>
           <td v-if="multi" class="text-right px-2 py-1 tabular-nums font-semibold text-carbon">{{ format(r.total) }}</td>

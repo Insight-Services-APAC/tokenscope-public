@@ -45,7 +45,20 @@ export const MANIFEST = [
       },
     ],
   },
-  { file: 'tag.md', konst: 'SKILL_TAG', targets: [] },
+  {
+    file: 'tag.md',
+    konst: 'SKILL_TAG',
+    targets: [
+      {
+        kind: 'copilot-cli',
+        path: 'copilot-plugin/skills/tag/SKILL.md',
+        frontmatter: [
+          "description: 'Tag your untagged sessions to TokenScope projects: accept the suggested projects in one go, or tag one session to a budget and/or activity'",
+          "argument-hint: '[session id]'",
+        ],
+      },
+    ],
+  },
   {
     file: 'project.md',
     konst: 'SKILL_PROJECT',

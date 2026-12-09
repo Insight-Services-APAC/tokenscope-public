@@ -294,11 +294,6 @@
       "count": 1
     }
   },
-  "server/api/v1/me/sessions/untagged.get.ts": {
-    "tokenscope/bounded-array-bind": {
-      "count": 1
-    }
-  },
   "server/auth/demo-signin.ts": {
     "tokenscope/catch-returns-default": {
       "count": 2

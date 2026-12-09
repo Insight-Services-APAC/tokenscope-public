@@ -3,7 +3,8 @@ import { computed, ref } from 'vue'
 import UiCard from '../ui/Card.vue'
 import ChartTrend from './charts/ChartTrend.client.vue'
 import ChartWeeklyLanes from './charts/ChartWeeklyLanes.client.vue'
-import { fmtUsd, fmtPct } from '../../composables/useFormat'
+import { fmtUsd } from '../../composables/useFormat'
+import { compositionDeltaText } from './charts/composition-delta-text'
 import { computePeakDay } from './charts/weekly-lanes'
 import { shortDay } from './charts/chart-utils'
 import type { ChargeDailyPoint } from '#shared/reports/types'
@@ -37,23 +38,7 @@ const peakDay = computed(() =>
   computePeakDay(laneSeries.value, { excludeFrom: props.built?.forecastFrom }),
 )
 
-const deltaText = computed(() => {
-  const d = weekly.value?.delta
-  if (!d) return null
-  const dir = (v: number) => (v >= 0 ? 'up' : 'down')
-  const mom =
-    d.nonCodeMomPct == null
-      ? ''
-      : `, ${dir(d.nonCodeMomPct)} ${fmtPct(Math.abs(d.nonCodeMomPct))} MoM`
-  const pts =
-    d.nonCodeShareDeltaPts == null
-      ? ''
-      : `, ${dir(d.nonCodeShareDeltaPts)} ${(Math.abs(d.nonCodeShareDeltaPts) * 100).toFixed(1)} pts`
-  return (
-    `Non-Code surfaces ${fmtUsd(d.nonCodeAvgWeekUsd)}/wk${mom}` +
-    ` · share ${fmtPct(d.nonCodeSharePct)}${pts}`
-  )
-})
+const deltaText = computed(() => compositionDeltaText(weekly.value?.delta ?? null))
 
 const totalSeries = computed(() => [
   {

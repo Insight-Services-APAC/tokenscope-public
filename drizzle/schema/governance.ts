@@ -60,6 +60,8 @@ export const allocation = pgTable('allocation', {
   allocationKind: text('allocation_kind').notNull().default('baseline'),
   createdBy: uuid('created_by').references(() => teammate.id),
   auditEventId: uuid('audit_event_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  createdEventId: uuid('created_event_id'),
   source: text('source').notNull().default('manual'),
   isPinned: boolean('is_pinned').notNull().default(true),
   lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),

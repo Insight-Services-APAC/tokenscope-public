@@ -69,6 +69,23 @@ describe('ReportingLineCard billed window', () => {
     expect(asked!.query._v).toBe('2026-07-02T09:00:00Z')
   })
 
+  it('a parent redrawing with the same window does not change the query, so the groups are not fetched again', async () => {
+    let queryRef: { value: Record<string, string> } | null = null
+    vi.stubGlobal('useSession', () => ({ session: ref({ role: 'member' }) }))
+    vi.stubGlobal('useLazyFetch', (_url: unknown, opts: { query: { value: Record<string, string> } }) => {
+      queryRef = opts.query
+      return { data: ref({ ...base, billedLane: { availability: 'present', arms: [] } }), error: ref(null), refresh: vi.fn(), status: ref('success') }
+    })
+    const w = mount(Card, { props: { endpoint: '/api/v1/me/reporting-lines', params: { month: undefined, from: undefined, to: undefined } } })
+    const first = queryRef!.value
+    expect(first).toEqual({ axis: 'manager' })
+    await w.setProps({ params: { month: undefined, from: undefined, to: undefined } })
+    expect(queryRef!.value).toBe(first)
+    await w.setProps({ params: { month: '2026-11' } })
+    expect(queryRef!.value).toEqual({ month: '2026-11', axis: 'manager' })
+    expect(queryRef!.value).not.toBe(first)
+  })
+
   it('an empty directory says what is true: no one has a chain, and charges with no person stay in their own row', () => {
     const w = mountCard({ ...base, directory: { read: false, builtAt: null }, billedLane: { availability: 'present', arms: [] } })
     const note = w.find('[data-testid="reporting-line-no-directory"]').text()

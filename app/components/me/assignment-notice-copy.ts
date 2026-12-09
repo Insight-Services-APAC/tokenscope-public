@@ -48,6 +48,8 @@ function listWords(items: readonly string[]): string {
 }
 
 export const OWN_TAG_WINS = 'Anything you tag yourself goes where you put it.'
+export const UNTAGGED_GOES =
+  "Usage you tag yourself, or that a repository's project file places, goes to that project. The rest is not broken down by project, because you have no default project and nobody has assigned you to one."
 
 export function coverageUsageWords(tools: readonly string[] | null): string {
   return tools === null || tools.length === 0 ? 'AI usage' : `${listWords(tools.map(toolLabel))} usage`

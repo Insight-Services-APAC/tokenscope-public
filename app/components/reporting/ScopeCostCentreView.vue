@@ -38,6 +38,8 @@ import type { CostCentreReport, CostCentreDrill, CostCentreTrend } from './cost-
 import type { SplitAxis } from '#shared/reports/split-axes'
 import { BU_LABEL, BU_LABEL_LOWER, BU_LABEL_LOWER_PLURAL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import UsageLateLine from './UsageLateLine.vue'
+import AssignedFreshnessNote from '../projects/AssignedFreshnessNote.vue'
+import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 
 const props = withDefaults(
   defineProps<{
@@ -45,6 +47,7 @@ const props = withDefaults(
     owned?: PnlCostCentreCard[] | null
     ownedWindowLabel?: string
     ownedPending?: boolean
+    ownedFreshness?: AssignedFreshness | null
     ownedError?: unknown
     drill: CostCentreDrill | null
     trend?: CostCentreTrend | null
@@ -82,6 +85,7 @@ const props = withDefaults(
     owned: null,
     ownedWindowLabel: '',
     ownedPending: false,
+    ownedFreshness: null,
     ownedError: undefined,
     trend: null,
     trendPending: false,
@@ -394,6 +398,9 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
             <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_LOWER_PLURAL }}</h3>
             <p class="text-[11px] text-carbon-3">Budget vs burn · select a project for its team</p>
           </div>
+          <p v-if="ownedFreshness" class="-mt-1" data-testid="cc-owned-totals-freshness">
+            <AssignedFreshnessNote :freshness="ownedFreshness" what="project-total" />
+          </p>
           <CcProjectTable
             :cards="ownedCentres"
             :window-label="ownedWindowLabel"

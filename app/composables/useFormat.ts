@@ -1,3 +1,4 @@
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { getCurrentInstance } from 'vue'
 import { toolLabel } from '#shared/usage/surface'
 import { githubSurfaceAdapter } from '#shared/usage/github-surface'
@@ -16,13 +17,13 @@ export function fmtUsd(
   if (n == null || n === '') return EM_DASH
   const v = Number(n)
   if (!Number.isFinite(v)) return EM_DASH
-  const digits = opts.whole ? 0 : 2
-  const abs = Math.abs(v).toLocaleString('en-US', {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  })
+  const abs = (opts.whole ? USD_WHOLE : USD_CENTS).format(Math.abs(v))
   return `${v < 0 ? '-' : ''}$${abs}`
 }
+
+// why(perf): toLocaleString with options builds a new number formatter on every call, and Home formats every amount on it while hydrating; the two formats are built once.
+const USD_CENTS = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const USD_WHOLE = new Intl.NumberFormat('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
 
 export function fmtTokens(n: number | string | null | undefined): string {
   if (n == null || n === '') return EM_DASH
@@ -80,6 +81,12 @@ export function fmtTimeAgo(iso: string | null | undefined, nowIso?: string | nul
   return `${d}d ago`
 }
 
+export function fmtUtcWeekdayDay(day: string): string {
+  const ms = Date.parse(`${day}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return day
+  return formatMonthWords('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }, ms).replace(',', '')
+}
+
 export function parseInstantMs(raw: string | null | undefined): number {
   if (!raw) return NaN
   const iso = /^\d{4}-\d{2}-\d{2} /.test(raw)
@@ -105,8 +112,8 @@ export function fmtInstant(
 
 function zoneParts(t: number, timeZone: string) {
   const day = formatMonthWords('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone }, t)
-  const time = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(t)
-  const key = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone }).format(t)
+  const time = dateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(t)
+  const key = dateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone }).format(t)
   return { day: day.replace(',', ''), time, key }
 }
 

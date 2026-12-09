@@ -1,8 +1,9 @@
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { formatMonthWords } from '#shared/format/month-words'
 import type { UsageFreshness } from '#shared/reports/types'
 
 function dayKey(t: number, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone }).format(t)
+  return dateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone }).format(t)
 }
 
 export function usageLateText(f: UsageFreshness | null | undefined, timeZone: string): string | null {
@@ -10,7 +11,7 @@ export function usageLateText(f: UsageFreshness | null | undefined, timeZone: st
   const t = Date.parse(f.countedThrough)
   const now = Date.parse(f.now)
   if (!Number.isFinite(t) || !Number.isFinite(now)) return null
-  const time = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(t)
+  const time = dateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone }).format(t)
   const when =
     dayKey(t, timeZone) === dayKey(now, timeZone)
       ? time

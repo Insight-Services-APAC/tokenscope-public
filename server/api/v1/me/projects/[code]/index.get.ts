@@ -5,6 +5,7 @@ import { requireAuth } from '../../../../../auth/rbac'
 import { isProjectAdmin } from '../../../../../auth/project-authority'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { batchedReads } from '../../../../../db/batched-reads'
+import { raiseSortMemory } from '../../../../../db/sort-memory'
 import { timePhase } from '../../../../../observability/request-timing'
 import {
   fetchAdvisorySpend,
@@ -120,6 +121,7 @@ export default defineEventHandler(async (event) => {
   )
 
   return await withRequestRls(event, async (rtx) => {
+    await raiseSortMemory(rtx)
     const tx = batchedReads(rtx)
     let project = await timePhase('mp-project', () => requireProjectMembership(tx, session.teammateId, codeParsed.data))
     if (!project) {
@@ -174,6 +176,7 @@ export default defineEventHandler(async (event) => {
       display_name: project.display_name,
       type: project.type,
       wbs_code: project.wbs_code,
+      pursuit_outcome: project.pursuit_outcome,
       end_date: project.end_date,
       ended: project.ended,
     }
@@ -227,7 +230,7 @@ export default defineEventHandler(async (event) => {
     const velocityThresholdP = timePhase('mp-dial', () =>
       resolveGovernanceSetting(tx, GOV_VELOCITY_SPIKE_THRESHOLD, project.region_id),
     )
-    const velocityP = velocityThresholdP.then((t) => timePhase('mp-velocity', () => fetchProjectVelocity(tx, projectId, t)))
+    const velocityP = velocityThresholdP.then((t) => timePhase('mp-velocity', () => fetchProjectVelocity(tx, projectId, t, clock.settledThrough)))
     velocityP.catch(() => undefined)
 
     const ownGate = await timePhase('mp-gate-members', () =>

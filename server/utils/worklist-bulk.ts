@@ -82,7 +82,9 @@ export async function applyWorklistBulk(
   tx: Tx,
   teammateId: string,
   body: WorklistBulkBody,
+  opts: { actorSystem?: string } = {},
 ): Promise<WorklistBulkResult> {
+  const actorSystem = opts.actorSystem ?? ACTOR_SYSTEM
   const sessions = [...new Set(body.sessions)]
   const unaccounted = [...new Set(body.unaccounted)]
   const m365 = [...new Set(body.m365_sessions)]
@@ -161,7 +163,7 @@ export async function applyWorklistBulk(
     }
     for (const sid of tagSessions) {
       try {
-        const res = await tagSessionTx(tx, teammateId, sid, axes, { actorSystem: ACTOR_SYSTEM })
+        const res = await tagSessionTx(tx, teammateId, sid, axes, { actorSystem })
         taggedSessions += 1
         if (res.kept_on_ended) keptOnEnded += 1
       } catch (err) {
@@ -171,7 +173,7 @@ export async function applyWorklistBulk(
     }
     for (const id of [...tagDays].sort()) {
       try {
-        await tagUnaccountedTx(tx, teammateId, id, axes, { actorSystem: ACTOR_SYSTEM })
+        await tagUnaccountedTx(tx, teammateId, id, axes, { actorSystem })
         taggedDays += 1
       } catch (err) {
         if (!isFrozenOnEndedError(err)) throw err
@@ -186,7 +188,7 @@ export async function applyWorklistBulk(
         continue
       }
       try {
-        await tagM365SessionTx(tx, teammateId, id, axes, { actorSystem: ACTOR_SYSTEM })
+        await tagM365SessionTx(tx, teammateId, id, axes, { actorSystem })
         taggedM365 += 1
       } catch (err) {
         if (!isFrozenOnEndedError(err)) throw err
@@ -300,7 +302,7 @@ export async function applyWorklistBulk(
     await recordAuditEvent(tx, {
       eventType: body.action === 'dismiss' ? 'worklist-dismissed' : 'worklist-restored',
       actorTeammateId: teammateId,
-      actorSystem: ACTOR_SYSTEM,
+      actorSystem,
       subjectKind: 'worklist',
       subjectId: null,
       payload: {

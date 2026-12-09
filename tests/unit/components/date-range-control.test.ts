@@ -100,12 +100,19 @@ describe('DateRangeControl', () => {
     expect(w.find('[data-testid="date-range-editor"]').exists()).toBe(false)
   })
 
-  it('"This quarter" pill stays active when stored `to` is not today — from-only match (#8)', () => {
+  it('"This quarter" pill is active only when both ends match: a stored `to` before the settled day reads as Custom', () => {
     rs.from.value = QUARTER_START
     rs.to.value = '2000-06-15'
     const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-testid="date-range-custom"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('"This quarter" pill is active when the stored range is the quarter to the settled day', () => {
+    rs.from.value = QUARTER_START
+    rs.to.value = SETTLED
+    const w = mount(DateRangeControl)
     expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-testid="date-range-custom"]').attributes('aria-pressed')).toBe('false')
   })
 })
 
@@ -148,5 +155,90 @@ describe('DateRangeControl held to bounds (an ended project, 22 Jun to 1 Aug)', 
     await w.find('[data-testid="date-range-to"]').trigger('change')
     expect(w.find('[data-testid="date-range-invalid"]').text()).toContain('2026-08-01')
     expect(rs.patch).not.toHaveBeenCalled()
+  })
+})
+
+describe('DateRangeControl on the financial calendar', () => {
+  it('with the January default the labels read as the calendar quarter and the year starts 1 Jan', () => {
+    stubServerClock('2026-12-08T09:14:00Z')
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-quarter"]').text()).toBe('This quarter Q4 2026 · Oct to Dec')
+    expect(w.find('[data-testid="date-range-ytd"]').text()).toBe('Year to date from 1 Jan')
+  })
+
+  it('with a July start, the quarter and the year follow it', async () => {
+    stubServerClock('2026-12-08T09:14:00Z', 7)
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-quarter"]').text()).toBe('This quarter Q2 FY27 · Oct to Dec')
+    expect(w.find('[data-testid="date-range-ytd"]').text()).toBe('Year to date from 1 Jul')
+    await w.find('[data-testid="date-range-ytd"]').trigger('click')
+    expect(rs.patch).toHaveBeenCalledWith({ month: null, from: '2026-07-01', to: '2026-12-07' })
+  })
+
+  it('a July start in the first half of the calendar year starts the year the year before', async () => {
+    stubServerClock('2027-03-15T09:14:00Z', 7)
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-quarter"]').text()).toContain('Q3 FY27 · Jan to Mar')
+    await w.find('[data-testid="date-range-quarter"]').trigger('click')
+    expect(rs.patch).toHaveBeenCalledWith({ month: null, from: '2027-01-01', to: '2027-03-14' })
+  })
+
+  it('"Year to date" is the active preset when the URL range starts on the year start', () => {
+    stubServerClock('2026-12-08T09:14:00Z', 7)
+    rs.from.value = '2026-07-01'
+    rs.to.value = '2026-12-07'
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('false')
+  })
+
+  it('on the first day of the financial year "Year to date" is disabled and writes nothing', async () => {
+    stubServerClock('2026-07-01T09:14:00Z', 7)
+    const w = mount(DateRangeControl)
+    const pill = w.find('[data-testid="date-range-ytd"]')
+    expect(pill.attributes('disabled')).toBeDefined()
+    expect(pill.attributes('title')).toContain('no completed day yet')
+    await pill.trigger('click')
+    expect(rs.patch).not.toHaveBeenCalled()
+  })
+
+  it('on 1 Jan with a July start the year is half done: Year to date is live, This quarter is not', () => {
+    stubServerClock('2027-01-01T09:14:00Z', 7)
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('disabled')).toBeDefined()
+  })
+  it('a custom range starting on the year start but ending early is Custom, not Year to date', () => {
+    stubServerClock('2026-12-08T09:14:00Z', 7)
+    rs.from.value = '2026-07-01'
+    rs.to.value = '2026-09-30'
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-testid="date-range-custom"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('in the first quarter, where the quarter and the year share a range, the pick wins and Year to date is the default', async () => {
+    stubServerClock('2026-08-15T09:14:00Z', 7)
+    const w = mount(DateRangeControl)
+    await w.find('[data-testid="date-range-ytd"]').trigger('click')
+    rs.from.value = '2026-07-01'
+    rs.to.value = '2026-08-14'
+    await w.vm.$nextTick()
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('false')
+    await w.find('[data-testid="date-range-quarter"]').trigger('click')
+    await w.vm.$nextTick()
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('aria-pressed')).toBe('false')
+  })
+
+  it('with nothing picked, a shared range reads as Year to date', () => {
+    stubServerClock('2026-08-15T09:14:00Z', 7)
+    rs.from.value = '2026-07-01'
+    rs.to.value = '2026-08-14'
+    const w = mount(DateRangeControl)
+    expect(w.find('[data-testid="date-range-ytd"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-testid="date-range-quarter"]').attributes('aria-pressed')).toBe('false')
   })
 })

@@ -30,6 +30,10 @@ export const ALLOWLIST = new Map([
     'Identity is the caller-supplied, deliberately-unverified `claimed_email`; adopting it would let a caller choose its own RLS scope. Needs a bounded enrolment identity (design decision). See the file header.',
   ],
   [
+    'server/api/v1/mail/stop.get.ts',
+    'Signed-out by design (spec §4: the stop link works with no sign-in), so there is no identity to carry: a refused link reads only whether this install sends mail, and answers that one yes or no, so the page offers My account, Email only when it exists.',
+  ],
+  [
     'server/api/v1/mail/stop.post.ts',
     'Signed-out by design (spec §4: the stop link works with no sign-in): the identity is the HMAC-signed link, verified before any query; the write goes through the SECURITY DEFINER alert_mail_stop() (mig 0195), and the audit row names that person.',
   ],

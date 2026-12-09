@@ -15,7 +15,7 @@ function walk(dir: string, out: string[] = []): string[] {
 }
 
 const CALL =
-  /(\.toLocale(?:Date|Time)?String|\.localeCompare|\bIntl\.(?:DateTimeFormat|NumberFormat|PluralRules|RelativeTimeFormat|ListFormat|Collator|DisplayNames|Segmenter)|\bformatMonthWords)\s*(?:\?\.)?\s*\(/g
+  /(\.toLocale(?:Date|Time)?String|\.localeCompare|\bIntl\.(?:DateTimeFormat|NumberFormat|PluralRules|RelativeTimeFormat|ListFormat|Collator|DisplayNames|Segmenter)|\bformatMonthWords|\bdateTimeFormat)\s*(?:\?\.)?\s*\(/g
 
 function argsFrom(src: string, start: number): string[] {
   const args: string[] = []

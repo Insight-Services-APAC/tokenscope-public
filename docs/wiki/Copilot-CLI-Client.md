@@ -210,6 +210,7 @@ copilot-plugin/
   scripts/...                     shared helpers (mcp-origin, real-home, trusted-git, …)
   skills/tokenscope-setup/SKILL.md   connect + provision
   skills/project/SKILL.md            bind this repo to a project (.tokenscope)
+  skills/tag/SKILL.md                tag what is waiting: accept the suggestions, or one session
   skills/usage/SKILL.md              month-to-date usage
   skills/status/SKILL.md             is this device emitting, landing and attributing?
 ```
@@ -217,8 +218,10 @@ copilot-plugin/
 Most of `scripts/` is vendored verbatim from `plugin/scripts/` by
 `npm run sync:copilot-plugin`; `npm run check:copilot-plugin-sync` fails when a
 copy is stale. The skills reuse the same MCP tools (`provision_emit`,
-`my_usage`, `list_my_projects`, `resolve_repo_project`, `tag_session`) as the
-Claude Code prompts; `tokenscope-setup` passes `tool: 'copilot-cli'` to
+`my_usage`, `list_my_projects`, `resolve_repo_project`, `tag_session`,
+`list_untagged`, `accept_suggestions`) as the Claude Code prompts, and the `tag`
+skill accepts the suggested projects for everything waiting, as Home does;
+`tokenscope-setup` passes `tool: 'copilot-cli'` to
 `provision_emit`. The plugin's skill files are generated from the same skill
 sources as the server's MCP prompts, so the two never drift apart.
 

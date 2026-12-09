@@ -183,7 +183,7 @@ container; left empty, you grant the role yourself.
 `NUXT_RECONCILIATION_GAP_PCT` / `_GAP_USD`, `NUXT_HEARTBEAT_GRACE_MINUTES` /
 `_LOOKBACK_DAYS`, `NUXT_BASE_ALLOWANCE_USD`, `LEDGER_ROLLUP_FREEZE_FLOOR_DAYS`,
 `MAX_PROVISIONAL_INSTANCES` / `_PER_EMAIL`, `MAX_LIVE_EMIT_INSTANCES` /
-`_PER_TEAMMATE`, `NUXT_TOPUP_WARN_USD`.
+`_PER_TEAMMATE`, `NUXT_TOPUP_WARN_USD`, `NUXT_FY_START_MONTH`.
 
 `NUXT_BASE_ALLOWANCE_USD` is the default base allowance (US dollars per person per
 month of usage on no project; default `100`). An Admin can set another figure on
@@ -196,6 +196,13 @@ default until they choose "Back to the default".
 first and the choice is written to the audit log. A platform admin can change the
 amount in Admin, Settings, Thresholds & lifecycle (the project lifecycle page); that saved value wins over the
 install default. The 1,000,000 maximum for one top-up is not configurable.
+
+`NUXT_FY_START_MONTH` is the install default for the month the financial year starts in
+(a number from 1 to 12; default `1`, January; Bicep parameter `fyStartMonth`). "This quarter"
+and "Year to date" on every screen follow it, and the quarters are counted from it: a July start
+makes October to December "Q2 FY27". Days stay UTC. A platform admin can change the month in
+Admin, Settings, Thresholds & lifecycle; that saved value wins over the install default. A value
+outside 1 to 12 is logged once and January is used.
 
 `PERSONAL_FIELD_REMOVAL_ENABLED` switches on the second step of the daily
 `soft-purge` worker. It is **off** unless it is `true`. Off, each run only

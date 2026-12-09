@@ -1,5 +1,9 @@
 // https://nuxt.com/docs/api/configuration/nuxt-config
 import pkg from './package.json' with { type: 'json' }
+import { clientScriptFileNames, newBuildTag } from './scripts/build/client-file-names'
+
+// why(invariant): one id per build in every browser script's name, so an immutable cached script is never stale (scripts/build/client-file-names.ts says why a content hash is not enough).
+const BUILD_TAG = newBuildTag()
 
 // Routes left out of the typed route table (see `nitro.hooks` below for why):
 // ones no page calls, and ones pages call only with an explicit answer type. `/api/v1/instances/:instanceId` itself and the two OAuth
@@ -15,6 +19,7 @@ const MACHINE_ONLY_ROUTES = [
   // table costs no type. Added when #737's routes took the table past the limit again.
   /^\/api\/v1\/admin\/(mail|secrets)(\/|$)/,
   /^\/api\/v1\/admin\/diagnostics\/secret-writer$/,
+  /^\/api\/v1\/admin\/reporting-readiness\//,
   // The AI budget routes (issue 683): every page caller names its answer type
   // (`useLazyFetch<T>`, `$fetch<T>`) or sends a PUT whose answer is unused, so leaving the table costs no type.
   /^\/api\/v1\/ai-budget\//,
@@ -25,6 +30,11 @@ const MACHINE_ONLY_ROUTES = [
   // why(invariant): the Thresholds page names its answer type for the base allowance save and reset (`$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/admin\/base-allowance$/,
   /^\/api\/v1\/me\/sessions\/suggestions$/,
+  // why(invariant): the project page names the setup answer (`useFetch<T>`) and ignores the budget-end answer, so leaving the table costs no type.
+  /^\/api\/v1\/me\/projects\/:code\/setup$/,
+  /^\/api\/v1\/projects\/:id\/budget-end-ack$/,
+  // why(invariant): the day panel names its answer type (`$fetch<UsageDayResponse>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/me\/usage\/day$/,
   // The reporting-lines routes (issue 710): the one card that calls them takes its endpoint as a
   // string prop, names its answer type (`useLazyFetch<T>`, `$fetch<T>`) and sends a PUT whose answer
   // is unused, so leaving the table costs no type. Added when they took the table past the limit.
@@ -52,6 +62,10 @@ const MACHINE_ONLY_ROUTES = [
   /^\/api\/v1\/me\/projects\/:code\/(close-out(\/export)?|statement(\/export)?|team\/ask)$/,
   // why(invariant): the project statement (useFetch<ProjectCloseOutResponse>, its export by URL) and the suggested budget ($fetch<T>) name their answer type, so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/pickers\/suggested-budget$/,
+  // why(invariant): the rate card preview, cost of pursuit and finance report callers name their answer type (`$fetch<T>`, `useFetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit; a PUT or PATCH route under a prefix with a GET-only route stays in, or its call is typed against that route's methods.
+  /^\/api\/v1\/admin\/rate-cards\/preview$/,
+  /^\/api\/v1\/reports\/finance\/cost-of-pursuit$/,
+  /^\/api\/v1\/reports\/finance(\/:couId(\/people)?)?$/,
   // why(invariant): the region leader callers (the leaders dialog, the org setup draft) name their answer type or ignore it, so leaving the table costs no type.
   /^\/api\/v1\/admin\/regions\/:id\/leaders(\/|$)/,
 ]
@@ -71,6 +85,19 @@ export default defineNuxtConfig({
   // (__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ and nothing else): the console
   // then names the element and both renderings. A few KB of client code.
   debug: { hydration: true },
+
+  // why(perf): a link fetches its page's code when the reader points at or focuses it, not whenever it scrolls into view; on load every header link pulled about forty chunks after the page's own reads.
+  experimental: { defaults: { nuxtLink: { prefetchOn: { visibility: false, interaction: true } } } },
+
+  // why(perf): over HTTP/1.1 a cold load's 8 chunk prefetches queued on the same six connections as the page's own 57 modulepreloads; links already fetch their page's code on pointer or focus, so nothing is prefetched on load.
+  hooks: {
+    'build:manifest'(manifest) {
+      for (const file of Object.values(manifest)) file.prefetch = false
+    },
+  },
+
+  // why(invariant): Nuxt keeps a client build's own chunk and entry names; the folder follows Nuxt's default and its install override.
+  vite: { $client: { build: { rolldownOptions: { output: clientScriptFileNames(process.env.NUXT_APP_BUILD_ASSETS_DIR || '/_nuxt/', BUILD_TAG) } } } },
 
   modules: ['@nuxt/ui', '@nuxt/eslint', 'nuxt-oidc-auth', 'nuxt-security', 'nuxt-echarts'],
 

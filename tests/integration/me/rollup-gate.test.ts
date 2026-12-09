@@ -650,6 +650,32 @@ describe('resolveClosedWindowGates: a whole window older than the 62-day sweep h
     })
   })
 
+  describe('a window running from before the horizon to now (1 January to now: Year to date)', () => {
+    const YTD = { startIso: '2026-01-01T00:00:00.000Z', endIso: NOW_ISO }
+
+    it('is served by the rollup up to the settled day, the plain gate of the horizon onwards', async () => {
+      expect(await resolveRollupGate(t.db, YTD, NOW_ISO, TEAMMATE), 'the plain gate shuts at the horizon').toBeNull()
+      expect(await gates(YTD)).toEqual([{ settledThrough: '2026-05-14', todayUtc: TODAY }])
+    })
+
+    it('a stale older day sends the whole window raw', async () => {
+      await t.client`INSERT INTO unaccounted_usage
+          (teammate_id, day, tool, cost_usd, tokens, computed_at)
+        VALUES (${TEAMMATE}::uuid, '2026-02-10'::date, 'copilot', 1, 1, now())`
+      expect(await gates(YTD)).toEqual([null])
+    })
+
+    it('a rebuild pending on an older day of the window sends it raw', async () => {
+      await t.client`INSERT INTO usage_rollup_rebuild (dedupe_key, people, first_day, last_day, reason)
+        VALUES ('older-ytd', ${[TEAMMATE]}::uuid[], '2026-01-20'::date, '2026-01-20'::date, 'test')`
+      expect(await gates(YTD)).toEqual([null])
+    })
+
+    it('a window starting part way through a day is read raw', async () => {
+      expect(await gates({ startIso: '2026-01-01T06:00:00.000Z', endIso: NOW_ISO })).toEqual([null])
+    })
+  })
+
   it('a window inside the horizon is the plain gate', async () => {
     const inside = { startIso: '2026-04-01T00:00:00.000Z', endIso: '2026-05-01T00:00:00.000Z' }
     expect(await gates(inside)).toEqual([await resolveRollupGate(t.db, inside, NOW_ISO, TEAMMATE)])

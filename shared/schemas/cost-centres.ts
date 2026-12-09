@@ -52,5 +52,10 @@ export const MyCostCentresResponse = z.object({
   cost_centres: z.array(CostCentreCard),
   total: z.number(),
   window: CostCentreWindow,
+  // why(invariant): set only when the window figures were read from the daily rollup (null on the live read), so the page shows its one "as of" line exactly when the figures can lag.
+  totals_freshness: z
+    .object({ state: z.enum(['current', 'updating', 'behind']), as_of: z.string().nullable() })
+    .nullable()
+    .optional(),
 })
 export type MyCostCentresResponse = z.infer<typeof MyCostCentresResponse>

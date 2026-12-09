@@ -4,6 +4,7 @@ import type { PreviewFeature } from '../preview-features'
 export const ALERT_AUDIENCES = [
   'self',
   'project-people',
+  'project-managers',
   'project-managers-owners',
   'project-managers-else-region-admins',
   'region-admins',
@@ -303,6 +304,17 @@ export const ALERT_KINDS = [
     emailAtOnce: false,
     period: null,
     titleMany: '{n} of your projects are ending',
+  }),
+  aboutYou({
+    kind: 'budget-ending',
+    type: 'condition',
+    label: "A project's budget ends and nothing follows",
+    dealtWith: 'a later budget is added, the end date moves, a manager says it is meant to end, or the project ends',
+    audience: 'project-managers',
+    severity: 'attention',
+    emailAtOnce: false,
+    period: null,
+    titleMany: '{n} of your projects have a budget that ends with nothing after it',
   }),
   aboutYou({
     kind: 'personal-subscription-prompt',

@@ -51,6 +51,7 @@ export interface VolumeFixture {
   sessions: {
     platformAdmin: Session
     manager: Session
+    unitOwner: Session
     user: Session
     heavy: Session
     operator?: Session
@@ -773,7 +774,11 @@ function session(role: string, who: { teammateId: string; email: string; regionI
   } as unknown as Session
 }
 
-async function seedCallers(t: VolumeTarget, largest: VolumeUnit): Promise<{ platformAdmin: Session; manager: Session }> {
+async function seedCallers(
+  t: VolumeTarget,
+  largest: VolumeUnit,
+  mid: VolumeUnit,
+): Promise<{ platformAdmin: Session; manager: Session; unitOwner: Session }> {
   const mk = async (email: string, role: string): Promise<string> => {
     const [row] = await t.client<{ id: string }[]>`
       INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, is_active, signed_in_at)
@@ -783,8 +788,19 @@ async function seedCallers(t: VolumeTarget, largest: VolumeUnit): Promise<{ plat
   }
   const adminId = await mk('platform-admin@volume.test', 'platform-admin')
   const managerId = await mk('manager@volume.test', 'manager')
+  // why(invariant): a person who owns two units opens the Business Unit page with cards; the platform admin owns none, so the route behind the cards answers empty for them.
+  const ownerId = await mk('unit-owner@volume.test', 'developer')
+  for (const unit of [largest, mid]) {
+    await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${unit.id}::uuid, ${ownerId}::uuid)`
+  }
   await grantReportAccess(t.client, adminId)
   return {
+    unitOwner: session('developer', {
+      teammateId: ownerId,
+      email: 'unit-owner@volume.test',
+      regionId: largest.regionId,
+      orgPath: largest.path,
+    }),
     platformAdmin: session('platform-admin', {
       teammateId: adminId,
       email: 'platform-admin@volume.test',
@@ -844,7 +860,7 @@ export async function seedVolume(
     operator: r.operatorRows > 0 ? await loadPerson(t, 'user', 'operator') : undefined,
     todayHeavy: r.todayHeavyRows > 0 ? await loadPerson(t, 'user', 'today') : undefined,
   }
-  const callers = await seedCallers(t, largestUnit)
+  const callers = await seedCallers(t, largestUnit, midUnit)
   await t.client.unsafe('ANALYZE teammate, report_access_grant')
   const [lastUsage] = await t.client<{ day: string }[]>`SELECT MAX(day)::text AS day FROM unaccounted_usage`
   return {

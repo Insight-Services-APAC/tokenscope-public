@@ -155,7 +155,7 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
       const incomplete = combinedIncompleteNote(m365IncompleteNote(spend?.m365?.unpricedMonths), agents?.incomplete ?? [])
       const [allocation, velocity] = await Promise.all([
         lastMonthBudgets ? Promise.resolve(lastMonthBudgets.get(m.id) ?? 0) : fetchProjectAllocation(tx, m.id),
-        fetchProjectVelocity(tx, m.id, thresholdFor(m.region_id)),
+        fetchProjectVelocity(tx, m.id, thresholdFor(m.region_id), clock.settledThrough),
       ])
       return {
         id: m.id,

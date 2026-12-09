@@ -511,6 +511,7 @@ describe('every column that references a teammate is either checked or on the ig
     'reporting_line_setting', 'sync_conflict', 'system_client', 'telemetry_recovery_request',
     'topup_warning_setting', 'usage_assignment_share', 'worker_enablement', 'usage_unit_placement', 'placement_evidence',
     'directory_region_rule', 'reporting_snapshot', 'tagging_guidance', 'agent', 'agent_project_link',
+    'project_budget_end_ack', 'financial_year_setting',
   ])
 
   it('lists no foreign key to teammate that the eligibility check neither reads nor ignores', async () => {

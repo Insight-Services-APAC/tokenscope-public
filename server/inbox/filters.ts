@@ -31,7 +31,13 @@ export function kindFiltersSql(f: Pick<InboxFilters, 'category' | 'group' | 'sev
       ? sql`AND (i.category IN (${inList(categoriesInGroup('other'))}) OR i.category NOT IN (${inList(KNOWN_INBOX_CATEGORIES)}))`
       : sql`AND i.category IN (${inList(categoriesInGroup(f.group))})`
   const severityFilter = f.severity ? sql`AND i.severity = ${f.severity}` : sql``
-  return sql`${categoryFilter} ${groupFilter} ${severityFilter}`
+  // why(rbac): the alert reaches managers only and its audience is written when the worker runs, so the read asks again; an item may list several projects (no single related project), so it stays while any of its lines is a project the reader still manages.
+  const stillManages = sql`AND (i.category <> 'budget-ending' OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements(COALESCE(i.body->'lines', '[]'::jsonb)) l
+      JOIN project_assignment pa ON pa.project_id = (l->'facts'->>'projectId')::uuid
+     WHERE pa.teammate_id = i.recipient_teammate_id
+       AND pa.role = 'manager' AND pa.effective @> now()))`
+  return sql`${categoryFilter} ${groupFilter} ${severityFilter} ${stillManages}`
 }
 
 const CURSOR_RE =

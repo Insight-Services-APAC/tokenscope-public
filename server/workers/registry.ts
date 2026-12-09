@@ -27,6 +27,7 @@ import {
 import { runBudgetAlert } from './budget-alert'
 import { runConnectorHealth } from './connector-health'
 import { runEndingSoon } from './ending-soon'
+import { runBudgetEnding } from './budget-ending'
 import { runUsageAssignments } from './usage-assignments'
 import { runHeartbeatCoverage } from './heartbeat-coverage'
 import { runAttributionGap } from './attribution-gap'
@@ -345,6 +346,13 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     recommendedCron: '0 5 * * *',
     description:
       'Read the enterprise billing usage report → write the POOLED Copilot chargeback (copilot_pool_bill), homed org→CoU. A reader, not a calculator (provider-billing-attribution-model.md §B).',
+  },
+  {
+    name: 'budget-ending',
+    run: (db) => runBudgetEnding(db),
+    recommendedCron: '30 8 * * *',
+    description:
+      "Warn a project's managers 14 days before the last budget day when the project carries on and no later budget exists (one inbox line per project)",
   },
   {
     name: 'ending-soon',

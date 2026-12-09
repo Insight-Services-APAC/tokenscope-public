@@ -19,7 +19,7 @@ describe('How TokenScope works (#604)', () => {
       'business-unit', 'usage', 'chargeback', 'estimated', 'dismissed',
       'not-the-providers-number', 'estimated-figures', 'not-settled-yet', 'utc-days',
     ])
-    expect(HELP_WHAT_HAPPENS).toHaveLength(5)
+    expect(HELP_WHAT_HAPPENS).toHaveLength(6)
   })
 
   it('keeps usage and the bill apart in the "not the provider\'s number" answer, with one worked example each', () => {

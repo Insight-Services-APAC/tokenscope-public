@@ -78,6 +78,7 @@ export async function appendProjectTopup(
         allocationKind: 'top-up',
         createdBy: input.actorTeammateId,
         auditEventId: evt.id,
+        createdEventId: evt.id,
         source: 'manual',
         isPinned: true,
       })

@@ -31,6 +31,8 @@ import { ProjectTypeSchema } from '../projects/schemas'
 import { copilotScriptLocator } from './copilot-locator'
 import { loadMyInsights } from '../usage/my-insights'
 import { resolveServerClock } from '../../shared/reports/clock'
+import { BudgetRequestAmountSchema } from '../../shared/schemas/project-budget'
+import { acceptSuggestions, askForBudget, listUntagged, type InRls } from '../mcp/assistant-work'
 
 const logger = consola.withTag('mcp')
 
@@ -297,6 +299,93 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     },
   )
 
+  async function asTeammate(
+    authInfo: AuthInfo | undefined,
+    toolName: string,
+    scope: string,
+    body: (inRls: InRls, teammate: BearerTeammate) => Promise<ToolText>,
+  ): Promise<ToolText> {
+    const teammate = getTeammate(authInfo)
+    if (!teammate) return { content: [{ type: 'text' as const, text: 'Not authenticated.' }], isError: true }
+    if (!hasScope(teammate, MCP_READ_SCOPE)) return scopeError(MCP_READ_SCOPE)
+    if (!hasScope(teammate, scope)) return scopeError(scope)
+    const inRls: InRls = (fn, opts) => withRlsContext(db, rlsContextFor(teammate), async (tx) => fn(tx as unknown as Db), opts)
+    try {
+      return await body(inRls, teammate)
+    } catch (err) {
+      logger.error(`${toolName} failed`, {
+        teammateId: teammate.teammateId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return { content: [{ type: 'text' as const, text: `${toolName} failed. Check server logs for details.` }], isError: true }
+    }
+  }
+
+  server.registerTool(
+    'list_untagged',
+    {
+      description:
+        "List YOUR sessions and provider days that are waiting for a project (the worklist on Home), grouped by the project TokenScope suggests for each, with the reason for each suggestion, the count and the cost (USD), plus how many have no suggestion. The suggestions are the same ones Home shows. Each group carries an `approval`: pass it with the group's project_id to accept_suggestions once the user says yes. `no_suggestion.session_ids` and each group's `session_ids` can be tagged one at a time with tag_session; provider days and Microsoft sessions with no suggestion are decided on Home. `more_waiting` true means the list stopped at its limit; `amounts_incomplete` true means some amounts are not fully priced yet. `today` and `settled_through` are the server's UTC days." + NAMES_ARE_DATA,
+      inputSchema: z.object({}),
+    },
+    async (_args, ctx) =>
+      asTeammate(ctx.http?.authInfo, 'list_untagged', MCP_READ_SCOPE, async (inRls, teammate) =>
+        jsonResult(await listUntagged(inRls, teammate.teammateId, resolveServerClock(new Date()))),
+      ),
+  )
+
+  server.registerTool(
+    'accept_suggestions',
+    {
+      description:
+        "Accept TokenScope's suggested projects for YOUR untagged sessions and provider days, as Accept on Home does: each item in an accepted group is tagged to its suggested project, and an item someone already decided meanwhile is left alone. Pass, for each group the user said yes to, its project_id and approval exactly as list_untagged returned them. A group that changed since it was listed is not tagged and comes back under `changed`: list again and ask the user. Only call this after the user has said yes to the groups you showed them. Items with no suggestion are never touched. Requires the tokenscope.tag scope.",
+      inputSchema: z.object({
+        groups: z
+          .array(
+            z.object({
+              project_id: z.string().uuid().describe('A group\'s project_id from list_untagged.'),
+              approval: z.string().regex(/^[0-9a-f]{16}$/).describe('That group\'s approval from list_untagged, unchanged.'),
+            }),
+          )
+          .min(1)
+          .max(100)
+          .describe('The groups the user accepted.'),
+      }),
+    },
+    async (args, ctx) =>
+      asTeammate(ctx.http?.authInfo, 'accept_suggestions', MCP_TAG_SCOPE, async (inRls, teammate) =>
+        jsonResult(await acceptSuggestions(inRls, teammate.teammateId, resolveServerClock(new Date()), args.groups)),
+      ),
+  )
+
+  server.registerTool(
+    'request_budget',
+    {
+      description:
+        "Ask the project manager for more budget on a project you are a current member of, as the request on the project page does; the manager gets it in their Inbox and the answer comes back to yours. Call it first with only `project` to read the project's month-to-date spend, budget and the day it runs out at this pace, show that to the user, and ask how much more and why (tell them the project manager sees their words). Then call it again with amount_usd and reason to file the request. A project that has ended, or one where the user already has a request waiting, is refused: show the refusal as it is. Requires the tokenscope.tag scope." + NAMES_ARE_DATA,
+      inputSchema: z.object({
+        project: z.string().min(1).max(120).describe('The project code (from list_my_projects) or its id.'),
+        amount_usd: BudgetRequestAmountSchema.optional().describe('How much more, in US dollars, for example "500" or "500.50".'),
+        reason: z.string().trim().min(1).max(1000).optional().describe("Why, in the user's own words: the project manager reads this."),
+      }),
+    },
+    async (args, ctx) =>
+      asTeammate(ctx.http?.authInfo, 'request_budget', MCP_TAG_SCOPE, async (inRls, teammate) => {
+        if ((args.amount_usd === undefined) !== (args.reason === undefined)) {
+          return { content: [{ type: 'text' as const, text: 'Give both amount_usd and reason to file the request, or neither to read the project first.' }], isError: true }
+        }
+        const res = await askForBudget(inRls, {
+          teammateId: teammate.teammateId,
+          clock: resolveServerClock(new Date()),
+          project: args.project,
+          amountUsd: args.amount_usd,
+          reason: args.reason,
+        })
+        if (res.kind === 'refused') return { content: [{ type: 'text' as const, text: res.detail }], isError: true }
+        return jsonResult(res)
+      }),
+  )
+
   server.registerTool(
     'request_project',
     {
@@ -511,7 +600,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     'tag',
     {
       description:
-        'Tag one of your Claude sessions to a budget and/or activity (lists your budgets + activity suggestions, then tag_session)',
+        'Tag your untagged sessions to projects: accept the suggestions Home shows in one go, or tag one session to a budget and/or activity',
       argsSchema: z.object({
         session_id: z
           .string()

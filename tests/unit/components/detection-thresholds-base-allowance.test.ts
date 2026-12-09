@@ -34,6 +34,7 @@ const STUBS = {
   AdminPageSkeleton: true,
   AdminGovernanceDialsSection: { template: '<div data-testid="dials" />' },
   AdminBaseAllowanceCard: BaseAllowanceCard,
+  AdminFinancialYearCard: true,
 }
 
 function reading(over: Partial<BaseAllowanceReading> = {}): BaseAllowanceReading {

@@ -33,6 +33,22 @@ export const PERSONAL_LENS_COPY: Readonly<Record<SpendLens, SpendLensCopy>> = {
   },
 } as const
 
+// why(invariant): a window other than one month (This quarter, Year to date, a custom range) must not say "month to date" or "this month".
+const PERSONAL_RANGE_COPY: Readonly<Record<SpendLens, Pick<SpendLensCopy, 'basis' | 'caption'>>> = {
+  usage: {
+    basis: 'attributed usage · connected and provider-reported surfaces, at our rate card · the selected range',
+    caption: 'Every token you spent in the selected range on the tools and providers TokenScope can see, valued at our rate card.',
+  },
+  chargeback: {
+    basis: 'chargeback · what cross-charges to your Business Unit · the selected range',
+    caption: PERSONAL_LENS_COPY.chargeback.caption,
+  },
+}
+
+export function personalLensCopy(lens: SpendLens, isMonth: boolean): SpendLensCopy {
+  return isMonth ? PERSONAL_LENS_COPY[lens] : { ...PERSONAL_LENS_COPY[lens], ...PERSONAL_RANGE_COPY[lens] }
+}
+
 export const PROJECT_LENS_COPY: Readonly<Record<SpendLens, SpendLensCopy>> = {
   usage: {
     label: PERSONAL_LENS_COPY.usage.label,

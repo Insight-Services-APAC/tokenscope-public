@@ -114,8 +114,15 @@ export async function evaluateBaseAllowance(db: Db, now: Date): Promise<BaseAllo
       scanned += 1
       const key = `${KIND}:${teammateId}:${month}`
       try {
-        const gate = await resolveRollupGate(db, window, window.endIso, teammateId)
-        const { unallocated } = await getUnallocatedSummary(db, teammateId, window.startIso, allowance, window.endIso, gate)
+        // why(invariant): the person's gate and the figure it governs are one snapshot, as the candidate read is.
+        const { unallocated } = await db.transaction(
+          async (tx) => {
+            const rdb = tx as unknown as Db
+            const gate = await resolveRollupGate(rdb, window, window.endIso, teammateId)
+            return getUnallocatedSummary(rdb, teammateId, window.startIso, allowance, window.endIso, gate)
+          },
+          { isolationLevel: 'repeatable read', accessMode: 'read only' },
+        )
         const total = Number(unallocated.total_cost_usd)
         const state = allowanceState(total, allowance)
         if (state === 'under') continue

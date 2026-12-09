@@ -19,6 +19,18 @@ export interface OutlookChartPoint {
   partial: boolean
 }
 
+export interface OutlookBudgetChange {
+  day: string
+  x: number
+  label: string
+  amount_usd: string
+  budget_after_usd: string
+  kind: 'top-up' | 'edit' | 'ended' | 'started'
+  via: 'request' | 'direct'
+  asked_by: string | null
+  approved_by: string | null
+}
+
 export interface OutlookChart {
   frame_kind: 'project' | 'month'
   days_total: number
@@ -26,6 +38,8 @@ export interface OutlookChart {
   pace_end_usd: number | null
   forecast: { from: { x: number; usd: number }; to: { x: number; usd: number } } | null
   budget_usd: number | null
+  budget_start_usd?: number
+  budget_changes?: OutlookBudgetChange[]
   labels: { start: string; today: string; end: string }
   aria_label: string
   table: { label: string; spent_usd: string; pace_usd: string | null }[]

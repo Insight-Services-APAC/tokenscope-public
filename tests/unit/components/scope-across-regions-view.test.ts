@@ -656,3 +656,26 @@ describe('ScopeAcrossRegionsView — the period band and the rolling band', () =
     expect(at('surface-hero-card')).toBeLessThan(at('tier-exposure-card'))
   })
 })
+
+describe('ScopeAcrossRegionsView: the company opens with a sentence', () => {
+  const opening = (over: Partial<AcrossReport>, lane: 'usage' | 'chargeback' = 'usage') =>
+    mount(ScopeAcrossRegionsView, { props: { ...baseProps, report: makeReport(over), pending: false, lane }, global })
+      .find('[data-testid="across-opening"]')
+      .text()
+
+  it('states the hero total, its change, the leading region and the active people, month to date', () => {
+    expect(opening({ meta: { ...meta, settledThrough: '2026-07-09' } })).toBe(
+      'The company has used $58 so far in July 2026, 93% more than at the same day last month. One region makes up 86% of it, and 3 people were active.',
+    )
+  })
+
+  it('follows the chargeback lens with the chargeable total', () => {
+    expect(opening({ meta: { ...meta, settledThrough: '2026-07-09' } }, 'chargeback')).toMatch(/^The company has \$12 chargeable so far in July 2026/)
+  })
+
+  it('gives a custom range without a change', () => {
+    const text = opening({ meta: { ...meta, range: { from: '2026-07-01', to: '2026-07-05' } } })
+    expect(text).toMatch(/^The company has used \$58 from 2026-07-01 to 2026-07-05\./)
+    expect(text).not.toMatch(/more than|less than/)
+  })
+})

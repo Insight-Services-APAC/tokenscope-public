@@ -1,4 +1,5 @@
 import { shiftUtcDay, utcMonthEnd } from '../../shared/reports/clock'
+import { replayBudget, type PoolAllocationHistory } from './budget-replay'
 import { resolveReportWindow } from '../reporting/params'
 import { formatMonthWords } from '../../shared/format/month-words'
 import { githubSurfaceAdapter } from '../../shared/usage/github-surface'
@@ -11,6 +12,7 @@ import {
   OUTLOOK_NO_KIND_LABEL,
   type OutlookBasis,
   type OutlookChart,
+  type OutlookBudgetChange,
   type OutlookKindRow,
   type OutlookToolRow,
   type BudgetRequestPrefill,
@@ -44,6 +46,7 @@ export interface OutlookFacts {
 export interface OutlookReads {
   daily: ReadonlyMap<string, number>
   budgetUsd: number
+  budgetHistory?: readonly PoolAllocationHistory[]
   denseFrom?: string
   kinds: readonly { activity: string | null; costUsd: number }[]
   tools: readonly { tool: string; basis: string; costUsd: number }[]
@@ -271,6 +274,10 @@ export function buildOutlook(args: {
     pace_usd: paceAt(x) === null ? null : money(paceAt(x)!),
   }))
 
+  // why(invariant): the replayed line is shown when it moves or when it differs from the budget the frame reads now (a month before a later raise), so the response is unchanged for an untouched budget.
+  const replayed = (reads.budgetHistory?.length ?? 0) > 0 ? budgetStepsOf(reads.budgetHistory!, frame) : null
+  const budgetSteps = replayed && (replayed.changes.length > 0 || Math.abs(replayed.startUsd - (hasBudget ? budget : 0)) >= 0.005) ? replayed : null
+  const budgetWords = budgetSteps && budgetSteps.changes.length === 0 ? usdWords(budgetSteps.startUsd) : usdWords(budget)
   const waiting = pending?.length ?? 0
   const sentence = incomplete
     ? incompleteSentenceOf(name, sinceLabel, used, waiting, ended)
@@ -283,6 +290,8 @@ export function buildOutlook(args: {
     forecast:
       forecast === null ? null : { from: { x: daysGone, usd: Number(used.toFixed(2)) }, to: { x: daysTotal, usd: Number(forecast.toFixed(2)) } },
     budget_usd: hasBudget ? Number(budget.toFixed(2)) : null,
+    ...(budgetSteps ? { budget_start_usd: budgetSteps.startUsd } : {}),
+    ...(budgetSteps && budgetSteps.changes.length > 0 ? { budget_changes: budgetSteps.changes } : {}),
     labels: {
       start: frame.kind === 'month' ? dayWords(frame.from, false) : dayWords(frame.from),
       today: todayInFrame ? 'today' : dayWords(frame.through),
@@ -291,7 +300,7 @@ export function buildOutlook(args: {
     aria_label: incomplete
       ? `${name}: AI spend ${sinceLabel} is at least ${usdWords(used)}, and the total is incomplete.`
       : `${name}: AI spend ${sinceLabel} is ${usdWords(used)} with ${timeGonePct}% of the ${frame.kind === 'month' ? 'month' : 'time'} gone${
-      hasBudget ? `, against a ${usdWords(budget)} budget` : ', with no budget set'
+      hasBudget || budgetSteps ? `, against a ${budgetWords} budget${budgetSteps && budgetSteps.changes.length > 0 ? ` that changed ${budgetSteps.changes.length === 1 ? 'once' : `${budgetSteps.changes.length} times`}` : ''}` : ', with no budget set'
     }${forecast !== null ? `, forecast ${usdWords(forecast)} at the end` : ''}.`,
     table,
   }
@@ -365,6 +374,10 @@ export function buildOutlook(args: {
     viewer: { can_decide: pending !== null },
     requests,
   }
+}
+
+export function budgetStepsOf(history: readonly PoolAllocationHistory[], frame: OutlookFrame): { startUsd: number; changes: OutlookBudgetChange[] } {
+  return replayBudget(history, frame, { dayDiff, money, dayWords: (d) => dayWords(d, frame.kind !== 'month') })
 }
 
 // why(invariant): the note names the frame the figures are for, so a reader who chose a longer range sees which month, or which dates, the outlook answers.

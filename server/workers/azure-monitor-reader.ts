@@ -1,4 +1,5 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import { rateCardScopeKey } from '../admin/rate-card-scope'
 import { sql } from 'drizzle-orm'
 import { consola } from 'consola'
 import type * as schema from '../../drizzle/schema'
@@ -1354,10 +1355,8 @@ async function resolveRateCard(
   eventTs: string,
   regionId: string | null,
 ): Promise<RateCardWithLines | null> {
-  const provider =
-    tool === 'claude-code' ? 'anthropic' : tool === 'copilot-cli' ? 'github' : null
-  if (!provider) return null
-  const scopeKey = `${provider}:${tool}`
+  const scopeKey = rateCardScopeKey(tool)
+  if (!scopeKey) return null
   const cards = await db.execute<{ id: string; version: number }>(
     sql`SELECT id::text AS id, version FROM rate_card
         WHERE scope_key = ${scopeKey}

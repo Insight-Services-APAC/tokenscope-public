@@ -55,6 +55,8 @@ const {
   key: 'reports-cost-centres-owned',
   lazy: true,
   server: false,
+  // why(perf): useFetch retries a failed GET once by default, so a timed-out read ran a second time behind the first; the report beside it already never retries.
+  retry: false,
 })
 const ownedPending = useLoadingFromStatus(ownedStatus)
 
@@ -240,6 +242,7 @@ const overSoftCapExportFilename = computed(
     :owned="owned?.cost_centres ?? null"
     :owned-window-label="ownedWindowLabel"
     :owned-pending="ownedPending"
+    :owned-freshness="owned?.totals_freshness ?? null"
     :owned-error="ownedError"
     :drill="drill"
     :is-drill="Boolean(rs.cc.value)"

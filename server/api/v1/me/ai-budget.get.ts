@@ -8,7 +8,7 @@ import { previewSwitches } from '../../../db/preview-features'
 import { requestClock } from '../../../utils/request-clock'
 import { MONTH_REGEX, monthKeyUtc } from '../../../utils/period'
 import { DATE_REGEX, resolveReportWindow } from '../../../reporting/params'
-import { resolveRollupCoverage, resolveRollupGates } from '../../../usage/rollup-gate'
+import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { myToolProjectSpend } from '../../../usage/me-tool-spend'
 import { resolveCopilotRatePlan } from '../../../governance/copilot-rate-plan'
 import {
@@ -29,6 +29,7 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
   const session = await requireAuth(event)
   const query = await getValidated(event, Query)
 
+  // why(invariant): coverage, gate and spend are read in one snapshot, so a rollup tick landing between them cannot leave a rollup the gate would have refused.
   return await withRequestRls(event, async (tx) => {
     const switches = await previewSwitches(tx)
     if (!switches['ai-budget']) throw createError({ statusCode: 404, statusMessage: 'Not Found' })
@@ -46,7 +47,7 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
     const sameWindow = rangeWindow.startIso === monthWindow.startIso && rangeWindow.endIso === monthWindow.endIso
 
     const coverage = await resolveRollupCoverage(tx, nowIso, teammateId)
-    const gates = await resolveRollupGates(
+    const gates = await resolveClosedWindowGates(
       tx,
       coverage,
       sameWindow ? [monthWindow] : [monthWindow, rangeWindow],
@@ -130,5 +131,5 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
       where_it_went: rows,
       window: { from: range.from, to: range.to, is_month: range.isMonth, month: range.monthStr },
     }
-  })
+  }, { isolationLevel: 'repeatable read' })
 })

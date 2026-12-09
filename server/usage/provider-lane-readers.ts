@@ -237,7 +237,7 @@ export const PROVIDER_LANE_READERS: readonly LaneReader[] = [
     label: 'the pooled GitHub accounts on the finance trust page',
     proof: 'stops-at-floor',
     files: ['server/reporting/finance-trust.ts'],
-    consumers: ['server/api/v1/reports/finance/trust.get.ts'],
+    consumers: ['server/api/v1/reports/finance/trust.get.ts', 'server/governance/recording-readiness.ts'],
     objects: ['provider_usage_fact'],
     floorPath: 'none: the list reads lane rows of unmatched GitHub accounts and is clamped at the floor, so a retired month lists none',
     grain: 'accounts and dollars per enterprise for accounts with no teammate; below the floor the list is empty',

@@ -14,7 +14,11 @@ import {
 import {
   completeCostCentreProjectResiduals,
   completeProjectSpend,
+  pageTotalsFreshness,
+  projectTotalsBasis,
+  projectTotalsFreshness,
   zeroCostCentreResidual,
+  type ProjectAssignedFreshness,
 } from '../../../usage/complete-spend'
 import { resolveReportRange, DATE_REGEX } from '../../../reporting/params'
 import {
@@ -30,6 +34,7 @@ import {
   loadGovernanceSettingResolver,
 } from '../../../utils/governance-settings'
 import { requestClock } from '../../../utils/request-clock'
+import { timePhase } from '../../../observability/request-timing'
 import type { CostCentreCard, CostCentreProject } from '../../../../shared/schemas/cost-centres'
 import { m365IncompleteNote } from '../../../../shared/usage/microsoft-surface'
 
@@ -137,7 +142,8 @@ export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   const query = await getValidated(event, Query)
   const countOnly = query.count === '1'
-  const now = new Date(requestClock(event).now)
+  const clock = requestClock(event)
+  const now = new Date(clock.now)
   const monthWindow = resolveOwnerWindow(query, now)
   const windowDates = ownerWindowDates(monthWindow)
   const effectiveWindow = {
@@ -149,18 +155,18 @@ export default defineEventHandler(async (event) => {
 
   return await withRequestRls(event, async (tx) => {
     if (countOnly) {
-      const rows = await tx.execute<{ n: string }>(sql`
+      const rows = await timePhase('cc-count', () => tx.execute<{ n: string }>(sql`
         SELECT COUNT(*)::text AS n
         FROM cou_owner co
         JOIN org_unit ou ON ou.id = co.org_unit_id
         WHERE co.teammate_id = ${session.teammateId}::uuid
           AND co.revoked_at IS NULL
           AND ou.retired_at IS NULL
-      `)
+      `))
       return { cost_centres: [], total: Number([...rows][0]?.n ?? 0), window: effectiveWindow }
     }
 
-    const cous = await tx.execute<CouRow>(sql`
+    const cous = await timePhase('cc-units', () => tx.execute<CouRow>(sql`
       SELECT ou.id::text AS id, ou.code, ou.display_name, r.code AS region_code,
              ou.region_id::text AS region_id
       FROM cou_owner co
@@ -170,17 +176,17 @@ export default defineEventHandler(async (event) => {
         AND co.revoked_at IS NULL
         AND ou.retired_at IS NULL
       ORDER BY ou.display_name
-    `)
+    `))
     if ([...cous].length === 0) {
       return { cost_centres: [], total: 0, window: effectiveWindow }
     }
 
-    const thresholdFor = await loadGovernanceSettingResolver(tx, GOV_VELOCITY_SPIKE_THRESHOLD)
+    const thresholdFor = await timePhase('cc-gov', () => loadGovernanceSettingResolver(tx, GOV_VELOCITY_SPIKE_THRESHOLD))
 
     const couList = [...cous]
     const couIds = couList.map((c) => c.id)
 
-    const projRows = await tx.execute<ProjectRow>(sql`
+    const projRows = await timePhase('cc-projects', () => tx.execute<ProjectRow>(sql`
       SELECT
         p.cost_owning_unit_id::text AS cou_id,
         p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code,
@@ -192,17 +198,25 @@ export default defineEventHandler(async (event) => {
         sql`, `,
       )}])
       ORDER BY p.code
-    `)
+    `))
     const allProjects = [...projRows]
     const projectIds = allProjects.map((p) => p.id)
     const couById = new Map(couList.map((c) => [c.id, c]))
     const projectCouId = new Map(allProjects.map((p) => [p.id, p.cou_id]))
 
-    const [spendByProject, residualByCou, allocByProject] = await Promise.all([
-      completeProjectSpend(tx, monthWindow, { projectIds }),
-      completeCostCentreProjectResiduals(tx, couIds, monthWindow),
-      fetchProjectAllocations(tx, projectIds),
+    // why(perf): these windows can span a year; settled days come from the daily rollup and today live, past the refresh horizon too (pastHorizon, as the report beside the cards reads the rollup), instead of every owned unit's raw rows.
+    const rollup = await timePhase('cc-basis', () =>
+      projectTotalsBasis(tx, now.toISOString(), monthWindow, { pastHorizon: true }),
+    )
+    const [spendByProject, residualByCou, allocByProject, totalsFresh] = await Promise.all([
+      timePhase('cc-spend', () => completeProjectSpend(tx, monthWindow, { projectIds, rollup })),
+      timePhase('cc-residuals', () => completeCostCentreProjectResiduals(tx, couIds, monthWindow, rollup)),
+      timePhase('cc-alloc', () => fetchProjectAllocations(tx, projectIds)),
+      rollup
+        ? timePhase('cc-fresh', () => projectTotalsFreshness(tx, projectIds, monthWindow, couIds))
+        : Promise.resolve(new Map<string, ProjectAssignedFreshness>()),
     ])
+    const pageFresh = pageTotalsFreshness(totalsFresh.values())
 
     const burnOf = (p: ProjectRow) => spendByProject.get(p.id)?.costUsd ?? 0
     const dormant = (p: ProjectRow) => p.ended && burnOf(p) === 0
@@ -227,7 +241,7 @@ export default defineEventHandler(async (event) => {
 
     const compositionById = new Map<string, ProjectCompositionRow>()
     if (visibleIds.length > 0) {
-      const compRows = await tx.execute<ProjectCompositionRow>(sql`
+      const compRows = await timePhase('cc-composition', () => tx.execute<ProjectCompositionRow>(sql`
         SELECT
           p.id::text AS id,
           (SELECT COUNT(DISTINCT pa.teammate_id) FROM project_assignment pa
@@ -255,18 +269,20 @@ export default defineEventHandler(async (event) => {
           visibleIds.map((id) => sql`${id}::uuid`),
           sql`, `,
         )}])
-      `)
+      `))
       for (const r of compRows) compositionById.set(r.id, r)
     }
 
     const velocityByProject = monthWindow.runsToNow
-      ? await fetchProjectVelocities(tx, visibleIds, (id) => {
-          const cou = couById.get(projectCouId.get(id) ?? '')
-          return thresholdFor(cou?.region_id ?? couList[0]!.region_id)
-        })
+      ? await timePhase('cc-velocity', () =>
+          fetchProjectVelocities(tx, visibleIds, (id) => {
+            const cou = couById.get(projectCouId.get(id) ?? '')
+            return thresholdFor(cou?.region_id ?? couList[0]!.region_id)
+          }, clock.settledThrough),
+        )
       : new Map<string, VelocityState>()
 
-    const memberTotals = await tx.execute<{ cou_id: string; members: string; cross: string }>(sql`
+    const memberTotals = await timePhase('cc-members', () => tx.execute<{ cou_id: string; members: string; cross: string }>(sql`
       SELECT
         p.cost_owning_unit_id::text AS cou_id,
         COUNT(DISTINCT pa.teammate_id)::text AS members,
@@ -288,7 +304,7 @@ export default defineEventHandler(async (event) => {
         sql`, `,
       )}]) AND pa.effective @> now()
       GROUP BY p.cost_owning_unit_id
-    `)
+    `))
     const memberTotalsByCou = new Map([...memberTotals].map((r) => [r.cou_id, r]))
 
     const cards: CostCentreCard[] = couList.map((cou) => {
@@ -363,6 +379,11 @@ export default defineEventHandler(async (event) => {
       }
     })
 
-    return { cost_centres: cards, total: cards.length, window: effectiveWindow }
+    return {
+      cost_centres: cards,
+      total: cards.length,
+      window: effectiveWindow,
+      totals_freshness: pageFresh ? { state: pageFresh.state, as_of: pageFresh.asOf } : null,
+    }
   })
 })

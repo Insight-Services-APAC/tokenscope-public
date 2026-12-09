@@ -331,8 +331,9 @@ describe('MCP route: legacy and modern clients see one surface', () => {
 
       it('lists the same tools as the 1.32 fixture: names, descriptions, argument sets, required', () => {
         const all = surfaces.get(era.label)!.tools.tools.map(toolShape)
-        expect(all.map((x) => x.name)).toContain('request_project')
-        const got = all.filter((x) => x.name !== 'request_project')
+        const NEWER = ['request_project', 'list_untagged', 'accept_suggestions', 'request_budget']
+        for (const n of NEWER) expect(all.map((x) => x.name)).toContain(n)
+        const got = all.filter((x) => !NEWER.includes(x.name))
         const want = FIXTURE.tools.map(toolShape)
         expect(got.map((x) => x.name).sort()).toEqual(want.map((x) => x.name).sort())
         for (const w of want) expect(got.find((x) => x.name === w.name)).toEqual(w)
@@ -361,10 +362,10 @@ describe('MCP route: legacy and modern clients see one surface', () => {
     })
   }
 
-  it('the tag, project and usage prompt texts are byte-identical to the 1.32 fixture on both eras (the setup text changed on purpose)', () => {
+  it('the project and usage prompt texts are byte-identical to the 1.32 fixture on both eras (the setup and tag texts changed on purpose)', () => {
     for (const era of ERAS) {
       const gets = surfaces.get(era.label)!.gets
-      for (const name of ['tag', 'project', 'usage']) {
+      for (const name of ['project', 'usage']) {
         const bare = gets.find((g) => g.name === name && Object.keys(g.arguments).length === 0)!
         expect(bare.result.messages).toEqual(FIXTURE.texts[name])
       }
@@ -403,7 +404,7 @@ describe('MCP route: legacy and modern clients see one surface', () => {
 
   it('a modern client that declares form elicitation can still read every list', async () => {
     const c = await connected(tagToken, { era: 'modern', clientCapabilities: { elicitation: { form: {} } } })
-    expect((await c.listTools()).tools).toHaveLength(FIXTURE.tools.length + 1)
+    expect((await c.listTools()).tools).toHaveLength(FIXTURE.tools.length + 4)
     expect((await c.listPrompts()).prompts).toHaveLength(FIXTURE.prompts.length + 1)
   })
 

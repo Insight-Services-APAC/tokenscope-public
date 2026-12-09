@@ -74,6 +74,9 @@ import {
   lastCompleteMonth,
 } from '../../../reporting/finance'
 import { fetchFinanceChangedSinceRecorded, changedSinceRecordedCsv } from '../../../reporting/finance-recorded'
+import { fetchCostOfPursuitForYear, costOfPursuitToCsv } from '../../../reporting/cost-of-pursuit'
+import { fyStartMonth } from '../../../db/financial-year'
+import { resolveFinancialCalendar } from '../../../../shared/reports/financial-year'
 
 const Query = z.object({
   scope: z.literal('region'),
@@ -113,7 +116,7 @@ const CcQuery = z.object({
 
 const FinanceQuery = z.object({
   scope: z.literal('finance'),
-  report: z.enum(['ledger', 'changed']).default('ledger'),
+  report: z.enum(['ledger', 'changed', 'cost-of-pursuit']).default('ledger'),
   month: z.string().regex(MONTH_REGEX).optional(),
   region: z.string().uuid().optional(),
   format: z.enum(['csv']).default('csv'),
@@ -428,8 +431,20 @@ async function costCentreExport(event: H3Event): Promise<string> {
   return respondCsv(event, csv, filename)
 }
 
+async function costOfPursuitExport(event: H3Event, region: string | null): Promise<string> {
+  const clock = requestClock(event)
+  const csv = await withRequestRls(event, async (tx) => {
+    await requireReportScope(event, tx, 'finance')
+    const fy = resolveFinancialCalendar(clock.today, await fyStartMonth(tx))
+    const table = await fetchCostOfPursuitForYear(tx, fy, clock.settledThrough, region)
+    return costOfPursuitToCsv(table)
+  })
+  return respondCsv(event, csv, `tokenscope-finance-cost-of-pursuit-${clock.today.slice(0, 4)}.csv`)
+}
+
 async function financeExport(event: H3Event): Promise<string> {
   const query = await getValidatedQuery(event, (d) => FinanceQuery.parse(d))
+  if (query.report === 'cost-of-pursuit') return await costOfPursuitExport(event, query.region ?? null)
   const now = new Date(requestClock(event).now)
   const { month, range } = resolveReportMonth(query.month ?? lastCompleteMonth(now), { now })
   const copilotChargeback = copilotChargebackEnabled()

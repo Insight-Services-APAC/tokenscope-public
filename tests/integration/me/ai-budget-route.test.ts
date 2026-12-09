@@ -135,7 +135,10 @@ describe('GET /api/v1/me/ai-budget', () => {
   it('never shows another person spend, and gives a person with none an empty body', async () => {
     await setSwitches(false, true)
     const mine = await call(meId)
-    expect(JSON.stringify(mine)).not.toContain('777')
+    const otherPersonsAmountAsWritten = '777.00'
+    expect(JSON.stringify(mine)).not.toContain(otherPersonsAmountAsWritten)
+    expect(mine.total_usd).toBe('55.00')
+    expect(mine.where_it_went.find((r) => r.project_id === projectId)!.total_usd).toBe('45.00')
     const other = await call(otherId)
     expect(other.total_usd).toBe('777.00')
     const past = await call(meId, { month: '2026-05' })

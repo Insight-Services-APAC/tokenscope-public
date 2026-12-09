@@ -4,6 +4,8 @@ import UiButton from '../ui/Button.vue'
 import UnitForecastChart from './UnitForecastChart.vue'
 import UnitBillableShare from './UnitBillableShare.vue'
 import UnitChangeSplit from './UnitChangeSplit.vue'
+import UnitEndingProjects from './UnitEndingProjects.vue'
+import UnitProjectPath from './UnitProjectPath.vue'
 import {
   CHANGES_HEADING,
   askSummary,
@@ -136,7 +138,9 @@ const remind = () => act('remind', `${base.value}/remind`, undefined, (r: Remind
     <template v-else>
       <p class="text-[17px] leading-snug text-carbon m-0 mb-3" data-testid="unit-opening-sentence">{{ sentence }}</p>
       <p v-for="n in head.notes" :key="n" class="text-[12.5px] text-carbon-2 m-0 mb-2">{{ n }}</p>
+      <UnitEndingProjects :unit-id="unitId" />
       <UnitBillableShare v-if="head.billable" :billable="head.billable" />
+      <UnitProjectPath :unit-id="unitId" />
       <UnitForecastChart :head="head" />
 
       <div class="grid gap-5 md:grid-cols-2 mt-4">

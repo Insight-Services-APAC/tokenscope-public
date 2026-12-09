@@ -7,6 +7,7 @@ import { cutoverPreview, cutoverStatusLabel, type CutoverStatusKey } from '#shar
 import { toolLabel } from '#shared/usage/surface'
 import { unmatchedSourceLabel } from '#shared/governance/unmatched-source'
 import { focusIfLost } from '../../../utils/focus-fallback'
+import { readinessSummary, type RecordingReadiness } from '#shared/reports/recording-readiness'
 import { fmtInstant } from '../../../composables/useFormat'
 import { useViewerZone } from '../../../composables/useViewerZone'
 
@@ -140,6 +141,17 @@ const {
   { server: false, default: () => null, immediate: isOrgWide.value, watch: [periodMonth] },
 )
 const period = computed(() => periodData.value?.delta ?? null)
+const {
+  data: readiness,
+  error: readinessError,
+  pending: readinessPending,
+  refresh: loadReadiness,
+} = useLazyAsyncData(
+  'provider-governance-readiness',
+  () => $fetch<RecordingReadiness>(`/api/v1/admin/reporting-readiness/${periodMonth.value}`),
+  { server: false, default: () => null, immediate: isOrgWide.value, watch: [periodMonth] },
+)
+const readinessChecks = computed(() => (readiness.value?.month === periodMonth.value ? readiness.value.checks : []))
 const periodBusy = ref(false)
 const periodError = ref<string | null>(null)
 
@@ -466,7 +478,7 @@ async function triggerRepull() {
     </UiCard>
 
     <UiCard class="mt-5" data-testid="finance-period-card">
-      <UiEyebrow>Reporting snapshots</UiEyebrow>
+      <UiEyebrow data-testid="period-eyebrow">Reporting snapshots · {{ periodMonthLabel }}</UiEyebrow>
       <p class="text-sm text-carbon-2 mt-1">
         Recording a month writes down what it reads, and who recorded it. It does
         <strong>not</strong> lock anything: the provider corrects its figures and the bill
@@ -522,6 +534,42 @@ async function triggerRepull() {
         </p>
       </div>
 
+      <section class="mt-4 max-w-[680px]" aria-labelledby="ready-to-record-title" data-testid="ready-to-record">
+        <p id="ready-to-record-title" class="text-sm text-carbon">
+          <strong>Ready to record?</strong>
+          <span v-if="readinessChecks.length > 0" data-testid="ready-summary"> {{ readinessSummary(readinessChecks) }}</span>
+        </p>
+        <p
+          v-if="readinessPending && readinessChecks.length === 0 && !readinessError"
+          class="mt-2 text-[12px] text-carbon-3"
+          role="status"
+          aria-busy="true"
+          data-testid="ready-loading"
+        >
+          Checking the month…
+        </p>
+        <div v-if="readinessError" class="mt-2 text-[12px] text-rag-amber" role="alert" data-testid="ready-error">
+          The checks could not be read, so none is shown. You can still record the month.
+          <button type="button" class="underline font-semibold" data-testid="ready-retry" @click="loadReadiness()">Try again</button>
+        </div>
+        <ul v-if="readinessChecks.length > 0" class="mt-2 grid gap-2" data-testid="ready-checks">
+          <li
+            v-for="c in readinessChecks"
+            :key="c.id"
+            class="rounded-lg border px-3 py-2 text-[13px]"
+            :class="c.ok ? 'border-calm-2 bg-white' : 'border-rag-amber bg-[#fff8e6]'"
+            :data-testid="`ready-check-${c.id}`"
+            :data-ok="c.ok ? 'true' : 'false'"
+          >
+            <span :class="c.ok ? 'text-[#1d7a46]' : 'text-[#b45309]'" class="font-bold" aria-hidden="true">{{ c.ok ? '✓' : '!' }}</span>
+            <span class="sr-only">{{ c.ok ? 'Passes: ' : 'Needs attention: ' }}</span>
+            <strong class="ml-1.5">{{ c.title }}</strong>
+            <span v-if="c.detail" class="block text-[12px] text-carbon-3 ml-5">{{ c.detail }}</span>
+            <NuxtLink :to="c.link.href" class="block ml-5 text-[12px] font-semibold text-brand-harmony underline">{{ c.link.text }}</NuxtLink>
+          </li>
+        </ul>
+      </section>
+
       <div class="mt-4 flex flex-wrap items-end gap-2">
         <UiButton
           kind="primary"
@@ -537,6 +585,7 @@ async function triggerRepull() {
           what was reported.
         </p>
       </div>
+      <p class="mt-2 text-[11px] text-carbon-3" data-testid="ready-advice">The checks advise. They never stop you recording.</p>
       <p v-if="periodError" class="text-xs text-rag-red mt-2" data-testid="period-error">{{ periodError }}</p>
     </UiCard>
 

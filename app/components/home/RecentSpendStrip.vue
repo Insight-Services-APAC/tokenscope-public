@@ -3,28 +3,16 @@ import { ref, computed } from 'vue'
 import { fmtUsd, fmtTokens } from '../../composables/useFormat'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import type { PeriodOption } from '../ui/PeriodSwitch.vue'
-import type { RecentUsage } from '#shared/schemas/usage'
+import { RECENT_SPEND_DEFAULT_WINDOW, useRecentSpend } from '../../composables/useRecentSpend'
 
 const WINDOW_OPTIONS: PeriodOption[] = [
   { key: '7', label: 'Last 7 days' },
   { key: '30', label: 'Last 30 days' },
   { key: '90', label: 'Last 90 days' },
 ]
-const windowKey = ref('30')
+const windowKey = ref(RECENT_SPEND_DEFAULT_WINDOW)
 
-const { data, pending, error, refresh } = await useFetch<RecentUsage>('/api/v1/me/home/recent', {
-  query: computed(() => ({ window: windowKey.value })),
-  default: () => ({
-    window_days: 30,
-    total_cost_usd: '0.00',
-    total_tokens: 0,
-    active_days: 0,
-    cost_per_active_day: null,
-    series: [],
-    by_model: [],
-  }),
-  lazy: true,
-})
+const { data, pending, error, refresh } = await useRecentSpend(windowKey)
 
 const windowDays = computed(() => Number(windowKey.value))
 const { settledThrough, today } = useServerClock()

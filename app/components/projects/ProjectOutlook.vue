@@ -12,7 +12,12 @@ const emit = defineEmits<{ retry: []; changed: [] }>()
 
 const usd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 })}`
 const frameWord = computed(() => props.outlook?.frame.since_label ?? '')
-const kindMax = computed(() => Math.max(0, ...(props.outlook?.by_kind ?? []).map((k) => Number(k.cost_usd))))
+// why(invariant): the agents' run cost is one more line in the list, scaled with the kinds of work, so the lines add up to the headline; with no agents or the source off there is no parts block and no line.
+const runLine = computed(() => {
+  const p = props.outlook?.parts?.find((x) => x.part === 'run')
+  return p && Number(p.cost_usd) > 0 ? p : null
+})
+const kindMax = computed(() => Math.max(0, Number(runLine.value?.cost_usd ?? 0), ...(props.outlook?.by_kind ?? []).map((k) => Number(k.cost_usd))))
 const toolMax = computed(() => Math.max(0, ...(props.outlook?.by_tool ?? []).map((t) => Number(t.total_usd))))
 const showRequests = computed(() => !!props.outlook?.requests && props.outlook.requests.items.length > 0)
 const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(2, Math.round((Number(v) / max) * 100)) : 0}%`
@@ -49,7 +54,7 @@ const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(2, Math.round(
 
         <UiCard data-testid="outlook-bought">
           <UiEyebrow>What the money bought</UiEyebrow>
-          <p v-if="outlook.by_kind.length === 0" class="text-[13px] text-carbon-2 mt-2" data-testid="outlook-bought-empty">No spend {{ frameWord }}{{ outlook.frame.closed_month ? "" : " yet" }}.</p>
+          <p v-if="outlook.by_kind.length === 0 && !runLine" class="text-[13px] text-carbon-2 mt-2" data-testid="outlook-bought-empty">No spend {{ frameWord }}{{ outlook.frame.closed_month ? "" : " yet" }}.</p>
           <ul v-else class="list-none p-0 mt-2 space-y-2" data-testid="outlook-kinds">
             <li v-for="k in outlook.by_kind" :key="k.label" :data-testid="`outlook-kind-${k.activity ?? 'none'}`">
               <div class="flex justify-between gap-3 text-sm text-carbon">
@@ -58,6 +63,15 @@ const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(2, Math.round(
               </div>
               <div class="h-[6px] rounded bg-calm-2 mt-1" aria-hidden="true">
                 <div class="h-full rounded bg-brand-harmony" :style="{ width: widthOf(k.cost_usd, kindMax) }" />
+              </div>
+            </li>
+            <li v-if="runLine" data-testid="outlook-kind-agent-run">
+              <div class="flex justify-between gap-3 text-sm text-carbon">
+                <span>{{ runLine.label }}</span>
+                <span class="tabular-nums">{{ usd(runLine.cost_usd) }}</span>
+              </div>
+              <div class="h-[6px] rounded bg-calm-2 mt-1" aria-hidden="true">
+                <div class="h-full rounded" :style="{ width: widthOf(runLine.cost_usd, kindMax), background: 'var(--brand-zeal)' }" />
               </div>
             </li>
           </ul>

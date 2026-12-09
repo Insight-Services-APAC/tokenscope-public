@@ -15,12 +15,13 @@ import { monthLabel, quarterLabel } from './window-labels'
 import { lastCompleteMonth } from './period-presets'
 import M365FinancePanel from '../m365/FinancePanel.vue'
 import FinanceTrust from './finance/FinanceTrust.vue'
+import CostOfPursuit from './finance/CostOfPursuit.vue'
 
 
 
 const rs = useReportState()
 
-const { today } = useServerClock()
+const { today, financial } = useServerClock()
 const financeDefaultMonth = computed(() =>
   today.value ? lastCompleteMonth(today.value) : null,
 )
@@ -140,7 +141,7 @@ const pagedFinancePeople = {
 const windowLabel = computed(() => {
   if (isRange.value) {
     return (
-      quarterLabel(rs.from.value as string, rs.to.value as string) ??
+      (financial.value ? quarterLabel(rs.from.value as string, rs.to.value as string, financial.value.startMonth) : null) ??
       `${rs.from.value} → ${rs.to.value}`
     )
   }
@@ -204,6 +205,8 @@ const exportFilename = computed(() => `tokenscope-finance-ledger-${exportMonth.v
     </header>
 
     <FinanceTrust v-if="!rs.cc.value && !isRange" :query="windowQuery" :enabled="windowResolved" />
+
+    <CostOfPursuit v-if="!rs.cc.value" :region="rs.region.value" />
 
     <ScopeFinanceView
       :report="report ?? null"

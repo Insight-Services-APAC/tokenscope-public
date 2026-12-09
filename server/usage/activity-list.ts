@@ -14,7 +14,7 @@ import {
   type ActivitySessionRow,
 } from '../../shared/schemas/activity'
 import { ownDeviceNames } from '../utils/device-names'
-import { countsTowardsKey, fetchCountsTowards } from './counts-towards'
+import { countsTowardsKey, countsTowardsStatement, fetchCountsTowards, type CountsTowardsPartRow } from './counts-towards'
 import { ladderSharesSql, onLadderSql, unplacedMoneyShareSql } from './ladder'
 import { M365_TOOL, m365RowVisibleSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
@@ -22,6 +22,8 @@ import { m365UnpricedMonthSql } from './m365-lane'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
 import { ABOVE_ARCHIVE, type SessionHistoryGate } from './session-rows'
 import { splitBounds } from './rollup-gate'
+import { shiftUtcDay } from '../../shared/reports/clock'
+import { USAGE_DAY_WINDOW_MINUTES } from '../../shared/schemas/usage-day'
 
 function incompleteOf(r: { unpriced_month?: string | null }): { dollars_incomplete?: string } {
   const note = m365IncompleteNote(r.unpriced_month ? [r.unpriced_month] : [])
@@ -261,13 +263,7 @@ function sessionKeyRowsSql(opts: {
 const BELOW_ARCHIVE = sql`ar.ts_event < (SELECT las.archived_through
       FROM ledger_archive_state las WHERE las.id = 'singleton')`
 
-function keyedLedgerArm(
-  teammateId: string,
-  ids: readonly string[],
-  legacyIds: readonly string[],
-  tool: string | undefined,
-  fromIso: string | null,
-): SQL {
+function sessionKeyMatch(ids: readonly string[], legacyIds: readonly string[]): SQL {
   const idList = sql.join(ids.map((id) => sql`${id}`), sql`, `)
   // why(perf): the legacy arm is written only when a key is legacy; an OR with a cast arm cannot use the session index
   const legacyArm = legacyIds.length
@@ -276,6 +272,17 @@ function keyedLedgerArm(
         sql`, `,
       )}))`
     : sql``
+  return sql`(ar.claude_session_id IN (${idList}) ${legacyArm})`
+}
+
+function keyedLedgerArm(
+  teammateId: string,
+  ids: readonly string[],
+  legacyIds: readonly string[],
+  tool: string | undefined,
+  fromIso: string | null,
+  bounds?: { from: string; to: string },
+): SQL {
   return sql`
     SELECT ar.teammate_id,
            COALESCE(ar.claude_session_id, ar.instance_id::text) AS conv,
@@ -291,9 +298,10 @@ function keyedLedgerArm(
            MAX(ar.instance_id::text) AS instance_id
       FROM attribution_record ar
      WHERE ar.teammate_id = ${teammateId}::uuid
-       AND (ar.claude_session_id IN (${idList}) ${legacyArm})
+       AND ${sessionKeyMatch(ids, legacyIds)}
        ${tool ? sql`AND ar.tool = ${tool}` : sql``}
        ${fromIso ? sql`AND (ar.ts_event >= ${fromIso}::timestamptz OR ${BELOW_ARCHIVE})` : sql``}
+       ${bounds ? sql`AND ar.ts_event >= ${bounds.from}::timestamptz AND ar.ts_event < ${bounds.to}::timestamptz` : sql``}
      GROUP BY ar.teammate_id, COALESCE(ar.claude_session_id, ar.instance_id::text),
               (ar.ts_event AT TIME ZONE 'UTC')::date, ar.tool, ar.project_id,
               NULLIF(ar.project_basis, ''), NULLIF(ar.activity, '')`
@@ -351,6 +359,126 @@ function sessionsStatement(
     ORDER BY s.sort_day DESC, s.sort_rank DESC, s.sort_ts DESC, s.id DESC
     LIMIT ${n}
   `
+}
+
+export interface SessionOnDayPart {
+  project_code: string | null
+  project_display_name: string | null
+  cost_usd: string
+}
+
+export interface SessionOnDayWindow {
+  start_min: number
+  cost_usd: string
+}
+
+export interface SessionOnDay {
+  id: string
+  windows: SessionOnDayWindow[]
+  instance_id: string | null
+  first_at: string
+  last_at: string
+  cost_usd: string
+  projects: SessionOnDayPart[]
+}
+
+const DAY_SESSION_KEY_LIMIT = 1000
+const DAY_CANDIDATE_DAYS = 7
+
+export async function fetchSessionsOnDay(
+  tx: Tx,
+  teammateId: string,
+  day: string,
+  cap: number,
+): Promise<{ sessions: SessionOnDay[]; truncated: boolean }> {
+  const bounds = { from: `${day}T00:00:00.000Z`, to: `${shiftUtcDay(day, 1)}T00:00:00.000Z` }
+  const around = {
+    from: `${shiftUtcDay(day, -DAY_CANDIDATE_DAYS)}T00:00:00.000Z`,
+    to: `${shiftUtcDay(day, DAY_CANDIDATE_DAYS + 1)}T00:00:00.000Z`,
+  }
+  const key = conversationKeyExpr('ar')
+  const onDay = sql`ar.ts_event >= ${bounds.from}::timestamptz AND ar.ts_event < ${bounds.to}::timestamptz`
+  // why(perf): candidates come from a bounded window the time index answers, kept by span overlap before the limit; only they read their whole history by session id
+  const keys = [
+    ...(await tx.execute<{ id: string; legacy: boolean }>(sql`
+      SELECT ${key} AS id, bool_or(ar.claude_session_id IS NULL) AS legacy
+        FROM attribution_record ar
+       WHERE ar.teammate_id = ${teammateId}::uuid
+         AND ar.ts_event >= ${around.from}::timestamptz AND ar.ts_event < ${around.to}::timestamptz
+       GROUP BY ${key}
+      HAVING MIN(ar.ts_event) < ${bounds.to}::timestamptz AND MAX(ar.ts_event) >= ${bounds.from}::timestamptz
+       ORDER BY COALESCE(SUM(ar.cost_usd) FILTER (WHERE ${onDay}), 0) DESC, MAX(ar.ts_event) DESC, ${key} DESC
+       LIMIT ${DAY_SESSION_KEY_LIMIT}`)),
+  ]
+  const keyCapHit = keys.length >= DAY_SESSION_KEY_LIMIT
+  if (!keys.length) return { sessions: [], truncated: false }
+  const ids = keys.map((k) => k.id)
+  const legacyIds = keys.filter((k) => k.legacy).map((k) => k.id)
+  const spans = await tx.execute<{
+    id: string
+    instance_id: string | null
+    first_at: string
+    last_at: string
+    cost_usd: string
+  } & Record<string, unknown>>(sql`
+    SELECT s.conv AS id,
+           MAX(s.instance_id) AS instance_id,
+           to_char(MIN(s.first_event) AT TIME ZONE 'UTC', ${TS_FORMAT}) AS first_at,
+           to_char(MAX(s.last_event) AT TIME ZONE 'UTC', ${TS_FORMAT}) AS last_at,
+           COALESCE(SUM(s.cost_usd) FILTER (WHERE s.day = ${day}::date), 0)::text AS cost_usd
+      FROM (${keyedLedgerArm(teammateId, ids, legacyIds, undefined, null)}) s
+     GROUP BY s.conv
+    HAVING MIN(s.first_event) < ${bounds.to}::timestamptz AND MAX(s.last_event) >= ${bounds.from}::timestamptz`)
+  const ranked = [...spans].sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd) || (a.id < b.id ? 1 : -1))
+  const shown = ranked.slice(0, cap)
+  if (!shown.length) return { sessions: [], truncated: keyCapHit }
+
+  const shownIds = shown.map((r) => r.id)
+  const shownLegacy = shownIds.filter((id) => legacyIds.includes(id))
+  const partRows = await tx.execute<CountsTowardsPartRow>(
+    countsTowardsStatement(teammateId, { sessionIds: shownIds, legacySessionIds: shownLegacy, dayIds: [], bounds }),
+  )
+  const partsOf = new Map<string, Map<string | null, SessionOnDayPart & { usd: number }>>()
+  for (const r of partRows) {
+    const code = r.project_code
+    const held = partsOf.get(r.id) ?? new Map<string | null, SessionOnDayPart & { usd: number }>()
+    const cur = held.get(code) ?? { project_code: code, project_display_name: r.project_display_name, cost_usd: '0', usd: 0 }
+    cur.usd += Number(r.cost)
+    held.set(code, cur)
+    partsOf.set(r.id, held)
+  }
+  // why(perf): one grouped read of the shown sessions over the one day, by the session and time indexes; at most 96 windows each
+  const windowRows = await tx.execute<{ id: string; window_idx: number; cost: string } & Record<string, unknown>>(sql`
+    SELECT ${conversationKeyExpr('ar')} AS id,
+           FLOOR(EXTRACT(EPOCH FROM (ar.ts_event - ${bounds.from}::timestamptz)) / ${sql.raw(String(USAGE_DAY_WINDOW_MINUTES * 60))})::int AS window_idx,
+           SUM(ar.cost_usd)::text AS cost
+      FROM attribution_record ar
+     WHERE ar.teammate_id = ${teammateId}::uuid
+       AND ${sessionKeyMatch(shownIds, shownLegacy)}
+       AND ar.ts_event >= ${bounds.from}::timestamptz AND ar.ts_event < ${bounds.to}::timestamptz
+     GROUP BY 1, 2
+    HAVING SUM(ar.cost_usd) > 0 OR SUM(ar.tokens) > 0
+     ORDER BY 1, 2`)
+  const windowsOf = new Map<string, SessionOnDayWindow[]>()
+  for (const w of windowRows) {
+    const held = windowsOf.get(w.id) ?? []
+    held.push({ start_min: Number(w.window_idx) * USAGE_DAY_WINDOW_MINUTES, cost_usd: w.cost })
+    windowsOf.set(w.id, held)
+  }
+  return {
+    sessions: shown.map((r) => ({
+      id: r.id,
+      windows: windowsOf.get(r.id) ?? [],
+      instance_id: r.instance_id,
+      first_at: r.first_at,
+      last_at: r.last_at,
+      cost_usd: r.cost_usd,
+      projects: [...(partsOf.get(r.id)?.values() ?? [])]
+        .sort((a, b) => b.usd - a.usd || (a.project_code ?? '').localeCompare(b.project_code ?? '', 'en'))
+        .map(({ usd, ...p }) => ({ ...p, cost_usd: String(usd) })),
+    })),
+    truncated: ranked.length > cap || keyCapHit,
+  }
 }
 
 export function mergeBranches(sessions: UnionRow[], days: UnionRow[], n: number, m365: UnionRow[] = []): UnionRow[] {
