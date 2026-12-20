@@ -91,7 +91,7 @@
     "prettier": "^3.10.1",
     "typescript": "^5.7.0",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.3.14"
+    "vue-tsc": "^3.4.1"
   },
   "engines": {
     "node": ">=24",
