@@ -4,6 +4,7 @@ import type { ProjectCloseOutResponse } from '#shared/schemas/project-close-out'
 import { fmtTokens, fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import ExportCsvButton from '../reporting/ExportCsvButton.vue'
+import { codexUsdText } from '../ai-budget/view-state'
 
 const props = defineProps<{ code: string; range?: { from: string; to: string } | null }>()
 
@@ -78,9 +79,9 @@ onBeforeUnmount(() => cleanup?.())
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4" data-testid="close-out-totals">
         <UiCard>
           <UiEyebrow>{{ isStatement ? 'Spend in these dates' : 'Spend over its life' }}</UiEyebrow>
-          <p class="text-[22px] font-extrabold text-carbon tabular-nums" data-testid="close-out-total">{{ fmtUsd(data.spend.total_usd) }}</p>
+          <p class="text-[22px] font-extrabold text-carbon tabular-nums" data-testid="close-out-total">{{ codexUsdText(Number(data.spend.total_usd), data.spend.lower_bound === true) }}</p>
           <p class="text-[12px] text-carbon-3">
-            <template v-if="data.spend.budget_usd">of {{ fmtUsd(data.spend.budget_usd) }} budget<template v-if="data.spend.used_pct !== null"> ({{ data.spend.used_pct }}%)</template></template>
+            <template v-if="data.spend.budget_usd">of {{ fmtUsd(data.spend.budget_usd) }} budget<template v-if="data.spend.used_pct !== null"> ({{ data.spend.lower_bound ? 'at least ' : '' }}{{ data.spend.used_pct }}%)</template></template>
             <template v-else>{{ isStatement ? 'no AI budget is set for these dates' : 'no AI budget was set' }}</template>
           </p>
         </UiCard>
@@ -103,7 +104,7 @@ onBeforeUnmount(() => cleanup?.())
         </UiCard>
       </div>
       <p v-if="Number(data.spend.agent_run_usd) > 0" class="text-[12px] text-carbon-2" data-testid="close-out-agent-run">
-        {{ fmtUsd(data.spend.agent_run_usd) }} of the total is the project's agents' run cost; {{ fmtUsd(data.spend.people_usd) }} is people's usage.
+        {{ fmtUsd(data.spend.agent_run_usd) }} of the total is the project's agents' run cost; {{ codexUsdText(Number(data.spend.people_usd), data.spend.lower_bound === true) }} is people's usage.
       </p>
 
       <div class="grid gap-3 lg:grid-cols-2">

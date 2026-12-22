@@ -309,7 +309,7 @@ async function insertRow(
        unclassified_net_usd, raw_payload)
     VALUES
       (${row.monthStart}::date, ${row.enterpriseId}::uuid, ${row.providerOrgId}::uuid,
-       ${row.costOwningUnitId}::uuid, ${row.agg.seats},
+       ${row.costOwningUnitId}::uuid, ${row.agg.seats === null ? null : String(row.agg.seats)}::numeric,
        ${n6(row.agg.licenseNetUsd)}::numeric, ${n6(row.agg.includedAllowanceUsd)}::numeric,
        ${n6(row.agg.usageGrossUsd)}::numeric, ${n6(row.agg.overageNetUsd)}::numeric,
        ${n6(row.agg.unclassifiedNetUsd)}::numeric, ${JSON.stringify(row.raw)}::jsonb)

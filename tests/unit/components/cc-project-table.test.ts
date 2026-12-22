@@ -5,7 +5,7 @@ import CcProjectTable from '../../../app/components/reporting/cost-centre/CcProj
 import ScopeCostCentreView from '../../../app/components/reporting/ScopeCostCentreView.vue'
 import type { CostCentreCard, CostCentreProject } from '../../../shared/schemas/cost-centres'
 import type { CostCentreReport } from '../../../app/components/reporting/cost-centre/cost-centre-view-types'
-import { BU_LABEL_LOWER_PLURAL } from '#shared/reports/vocabulary'
+import { BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 
 //
 const linkHref = (to: unknown): string => {
@@ -195,7 +195,7 @@ describe('CcProjectTable — one row per PROJECT, with its budget position', () 
     expect(section.text()).toContain('$400')
     expect(section.text()).toContain('July 2026')
     expect(section.text()).toContain('2 projects')
-    expect(section.text()).toContain(`1 from other ${BU_LABEL_LOWER_PLURAL}`)
+    expect(section.text()).toContain(`1 from other ${BU_LABEL_PLURAL}`)
   })
 
   it('reconciles Σ projects to the cost centre’s own burn, naming EVERY term between them', () => {
@@ -204,8 +204,8 @@ describe('CcProjectTable — one row per PROJECT, with its budget position', () 
     expect(equation).toContain(
       'Projects $150.00 + $25.00 chat and agent usage that cannot be put on a project ' +
         '+ $15.00 not broken down yet (from 3 people who have not signed in) ' +
-        "+ $10.00 on another business unit's projects " +
-        "− $25.00 on this business unit's projects, homed elsewhere = $175.00 business unit burn.",
+        "+ $10.00 on another Business Unit's projects " +
+        "− $25.00 on this Business Unit's projects, homed elsewhere = $175.00 Business Unit burn.",
     )
     expect(150 + 25 + 15 + 10 - 25).toBe(175)
     expect(rec.text()).not.toContain('homed here, no project claim')
@@ -215,7 +215,7 @@ describe('CcProjectTable — one row per PROJECT, with its budget position', () 
 
   it('names the off-centre term for what the query actually selects', () => {
     const rec = mountTable().find('[data-testid="cc-projects-reconciliation-ENG"]')
-    expect(rec.text()).toContain("on this business unit's projects, homed elsewhere")
+    expect(rec.text()).toContain("on this Business Unit's projects, homed elsewhere")
     expect(rec.text()).not.toContain('reconciled usage with no emit home')
   })
 
@@ -366,5 +366,24 @@ describe('ScopeCostCentreView — the owner’s projects are the scope’s prima
     expect(w.find('[data-testid="cc-owned-projects"]').exists()).toBe(false)
     expect(w.find('[data-testid="cc-owned-projects-error"]').exists()).toBe(false)
     expect(w.find('[data-testid="cc-owned-projects-pending"]').exists()).toBe(false)
+  })
+})
+
+describe('CcProjectTable: a total that leaves out unpriced usage', () => {
+  const mountWith = (over: Partial<CostCentreProject>) =>
+    mount(CcProjectTable, { props: { cards: [card({ lower_bound: true, mtd_cost_usd: '30.00', allocation_usd: '100.00', utilisation: 0.3, projects: [project(over)] })], windowLabel: 'July' }, global })
+
+  it('reads "at least" for the amount and the share, and is never On track', () => {
+    const w = mountWith({ lower_bound: true, mtd_cost_usd: '30.60', utilisation: 0.306, projected_exhaustion_date: null })
+    const row = w.get('[data-testid="cc-project-PROJ-A"]')
+    expect(row.text()).toContain('at least $30.60')
+    expect(row.text()).toContain('at least 30%')
+    expect(row.text()).toContain('Incomplete')
+    expect(row.text()).not.toContain('On track')
+    expect(w.text()).toContain('at least $30.00')
+  })
+
+  it('over its budget it still says so', () => {
+    expect(mountWith({ lower_bound: true }).get('[data-testid="cc-project-PROJ-A"]').text()).toContain('Over budget')
   })
 })

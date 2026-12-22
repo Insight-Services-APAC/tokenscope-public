@@ -13,7 +13,6 @@ import { audienceMemberIds, countRestOfOrganisation, resolveAudience } from './c
 import {
   fetchAudienceRateLines,
   fetchCampaignUsage,
-  fetchMergedPullRequests,
   fetchPendingAudience,
   fetchPeopleChanged,
   fetchRemainingPotential,
@@ -58,7 +57,6 @@ export async function computeCampaignResult(db: Db, row: CampaignRow, clock: Ser
     guardrail: {
       activePeopleWeeks: { baseline: null, current: null },
       baselineDevelopers: null,
-      mergedPullRequests: { baseline: null, current: null },
     },
   }
   if (!resolved || resolved.ref.members === 0 || windows.shownThrough === null) return buildCampaignResult(facts)
@@ -72,7 +70,7 @@ export async function computeCampaignResult(db: Db, row: CampaignRow, clock: Ser
     ...(current ? [{ key: CURRENT_KEY, range: current }] : []),
   ]
   const leverDay = await latestLeverDay(db, clock.settledThrough)
-  const [catalog, usage, mergedBefore, mergedAfter, remaining] = await Promise.all([
+  const [catalog, usage, remaining] = await Promise.all([
     fetchCatalog(db),
     fetchCampaignUsage(
       db,
@@ -81,8 +79,6 @@ export async function computeCampaignResult(db: Db, row: CampaignRow, clock: Ser
       { from: windows.chart.from, to: windows.shownThrough },
       weeks,
     ),
-    windows.baselineComplete ? fetchMergedPullRequests(db, members, windows.baseline) : Promise.resolve(null),
-    current ? fetchMergedPullRequests(db, members, current) : Promise.resolve(null),
     leverDay ? fetchRemainingPotential(db, members, row.lever, leverDay) : Promise.resolve(null),
   ])
 
@@ -110,7 +106,6 @@ export async function computeCampaignResult(db: Db, row: CampaignRow, clock: Ser
         current: usage.activePeopleWeeks.get(CURRENT_KEY) ?? null,
       },
       baselineDevelopers: usage.activePeople.get(BASELINE_KEY) ?? null,
-      mergedPullRequests: { baseline: mergedBefore, current: mergedAfter },
     },
   })
 }

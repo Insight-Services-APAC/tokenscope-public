@@ -23,6 +23,34 @@ const chart = (changes: ReturnType<typeof ended>[]) =>
     table: [],
   }) as unknown as OutlookChartData
 
+describe('OutlookChart: the used label', () => {
+  const text = (lowerBound?: boolean, usedUsd = '209.99') => mount(OutlookChart, { props: { chart: chart([]), usedUsd, budgetUsd: '1000.00', ...(lowerBound ? { lowerBound } : {}) } }).text()
+  it('a lower bound reads "at least" and is rounded down; a firm total is rounded as before', () => {
+    expect(text(true)).toContain('at least $209 today')
+    expect(text()).toContain('$210 today')
+    expect(text()).not.toContain('at least')
+  })
+
+  it('under a dollar a lower bound keeps its cents, and under a cent it reads Unknown', () => {
+    expect(text(true, '0.40')).toContain('at least $0.40 today')
+    expect(text(true, '0.00')).toContain('Unknown today')
+    expect(text(true, '0.00')).not.toContain('at least')
+  })
+
+  it('the table under the chart states each period the same way', () => {
+    const table = [
+      { label: 'Aug 1', spent_usd: '0.00', pace_usd: '10.00' },
+      { label: 'Aug 2', spent_usd: '209.99', pace_usd: '20.00' },
+    ]
+    const cells = (lowerBound: boolean) =>
+      mount(OutlookChart, { props: { chart: { ...chart([]), table }, usedUsd: '209.99', budgetUsd: '1000.00', lowerBound } })
+        .findAll('tbody tr td:nth-child(2)')
+        .map((c) => c.text())
+    expect(cells(true)).toEqual(['Unknown', 'at least $209'])
+    expect(cells(false)).toEqual(['$0', '$210'])
+  })
+})
+
 const labelSpan = (w: ReturnType<typeof mount>) => {
   const t = w.get('[data-testid="outlook-budget-label"]')
   const right = Number(t.attributes('x'))

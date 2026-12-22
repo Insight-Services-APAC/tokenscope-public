@@ -19,6 +19,8 @@ export interface ProjectAgentsRow {
   kind: AgentKind
   kind_label: string
   foundry_resource: string | null
+  // why(security): the full Azure resource id, sent to platform admins only.
+  foundry_resource_id?: string
   // why(invariant): null for a manual agent and for a Foundry agent none of whose days this month has a USD figure; never a made-up 0.00.
   run_usd: string | null
   no_per_agent_figure: boolean

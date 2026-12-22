@@ -3,9 +3,10 @@ import { computed } from 'vue'
 import type { OutlookBudgetChange, OutlookChart } from '#shared/schemas/project-outlook'
 import { monthShort } from '#shared/format/month-words'
 import { compactUsd } from '../ai-budget/chart-geometry'
+import { codexUsdText } from '../ai-budget/view-state'
 import { buildOutlookGeometry } from './outlook-geometry'
 
-const props = defineProps<{ chart: OutlookChart; usedUsd: string; budgetUsd: string | null }>()
+const props = defineProps<{ chart: OutlookChart; usedUsd: string; budgetUsd: string | null; lowerBound?: boolean }>()
 
 const LAYOUT = { width: 560, height: 280, left: 52, right: 16, top: 18, bottom: 34 }
 const g = computed(() => buildOutlookGeometry(props.chart, LAYOUT))
@@ -13,6 +14,12 @@ const baseY = LAYOUT.height - LAYOUT.bottom
 const todayLabelX = computed(() => (g.value.todayX > LAYOUT.width - 120 ? g.value.todayX - 8 : g.value.todayX + 8))
 const todayAnchor = computed(() => (g.value.todayX > LAYOUT.width - 120 ? 'end' : 'start'))
 const wholeUsd = (v: string | number) => `$${Math.round(Number(v)).toLocaleString('en-US')}`
+// why(invariant): a lower bound is rounded down, never up past what is known, and under a dollar it keeps its cents or reads Unknown, so the label never says "at least $0".
+const spentLabel = (usd: number) => {
+  if (!props.lowerBound) return wholeUsd(usd)
+  return usd < 1 ? codexUsdText(usd, true) : `at least ${wholeUsd(Math.floor(usd))}`
+}
+const usedLabel = computed(() => spentLabel(Number(props.usedUsd)))
 // why(invariant): a budget whose period ended or began was asked for and approved by nobody, so those cells stay empty and the change says what happened instead
 const periodEdge = (c: OutlookBudgetChange) => c.kind === 'ended' || c.kind === 'started'
 const askedWords = (c: OutlookBudgetChange) => (periodEdge(c) ? '' : c.via === 'request' ? (c.asked_by ?? 'not recorded') : 'no request, set directly')
@@ -131,7 +138,7 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
       <path v-if="g.forecastPath" :d="g.forecastPath" fill="none" stroke="var(--color-brand-harmony, currentColor)" stroke-width="3" stroke-dasharray="3 6" data-testid="outlook-forecast" />
       <circle :cx="g.todayDot.x" :cy="g.todayDot.y" r="5" fill="var(--color-brand-harmony, currentColor)" />
       <line :x1="g.todayX" :x2="g.todayX" :y1="LAYOUT.top" :y2="baseY" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="2 3" />
-      <text :x="todayLabelX" :y="LAYOUT.top + 10" :text-anchor="todayAnchor" font-size="12" font-weight="700" fill="currentColor">${{ Math.round(Number(usedUsd)).toLocaleString('en-US') }} {{ chart.labels.today === 'today' ? 'today' : chart.labels.today }}</text>
+      <text :x="todayLabelX" :y="LAYOUT.top + 10" :text-anchor="todayAnchor" font-size="12" font-weight="700" fill="currentColor">{{ usedLabel }} {{ chart.labels.today === 'today' ? 'today' : chart.labels.today }}</text>
       <text :x="g.startX" :y="LAYOUT.height - 12" font-size="11" fill="currentColor" fill-opacity="0.75">{{ chart.labels.start }}</text>
       <text :x="g.endX" :y="LAYOUT.height - 12" text-anchor="end" font-size="11" fill="currentColor" fill-opacity="0.75">{{ chart.labels.end }}</text>
     </svg>
@@ -153,7 +160,7 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
           <tbody>
             <tr v-for="r in chart.table" :key="r.label" class="border-t border-calm-2">
               <th scope="row" class="py-1 pr-3 text-left font-medium">{{ r.label }}</th>
-              <td class="py-1 pr-3 text-right">${{ Number(r.spent_usd).toLocaleString('en-US', { maximumFractionDigits: 0 }) }}</td>
+              <td class="py-1 pr-3 text-right">{{ spentLabel(Number(r.spent_usd)) }}</td>
               <td v-if="chart.budget_usd !== null" class="py-1 text-right">${{ Number(r.pace_usd ?? 0).toLocaleString('en-US', { maximumFractionDigits: 0 }) }}</td>
             </tr>
           </tbody>

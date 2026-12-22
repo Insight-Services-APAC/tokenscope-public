@@ -226,7 +226,7 @@ async function submit() {
                 class="w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
                 data-testid="new-project-cou"
               >
-                <option value="" disabled>Select a {{ BU_LABEL.toLowerCase() }}…</option>
+                <option value="" disabled>Select a {{ BU_LABEL }}…</option>
                 <option v-for="u in couOptions" :key="u.id" :value="u.id">{{ u.display_name }}</option>
               </select>
             </label>

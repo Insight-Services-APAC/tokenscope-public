@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import BrokenDownBar from '../../usage/BrokenDownBar.vue'
 import InfoDot from '../../ui/InfoDot.vue'
 import { fmtPct, fmtUsd } from '../../../composables/useFormat'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import {
   assignUnitPeopleHref,
   noAmountNote,
@@ -36,9 +36,9 @@ const nobodySignedIn = computed(() => hasPeople.value && props.people.peopleSign
       <h3 class="text-sm font-semibold text-carbon-1">{{ unit.displayName }} people: how their usage was broken down</h3>
       <InfoDot :label="`About the usage of ${unit.displayName} people`">
         <span data-testid="cc-people-card-what">
-          The usage of the people who sit in this {{ BU_LABEL_LOWER }} now, wherever it counts, including on
-          another {{ BU_LABEL_LOWER }}'s projects. It is not the burn above, which is usage on the projects
-          this {{ BU_LABEL_LOWER }} leads, and the two are never added.
+          The usage of the people who sit in this {{ BU_LABEL }} now, wherever it counts, including on
+          another {{ BU_LABEL }}'s projects. It is not the burn above, which is usage on the projects
+          this {{ BU_LABEL }} leads, and the two are never added.
         </span>
       </InfoDot>
     </div>

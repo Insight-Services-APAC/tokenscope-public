@@ -870,6 +870,7 @@ vector.
 | `tokens` | BIGINT NOT NULL | every token type |
 | `cache_read_tokens` | BIGINT NOT NULL = 0 | the cache-read part of `tokens` (mig 0235); zero on provider rows |
 | `unpriced_tokens` | BIGINT NOT NULL = 0 | the part of `tokens` no rate priced, counted per event before the sum (mig 0258), so a partly priced cell is still flagged. An event says so itself (`v_resolved_usage.unpriced_tokens`, from the reader's `cost_availability` record); a zero cost is not that record, because OpenAI's reported dollars sit on one token-type row of the event. A Codex provider row has tokens and no cost when unpriced. Rows written before it read zero; readers also treat a row with tokens and no dollars as unpriced. Existing Codex rows are rebuilt once by the `usage-rollup` worker's handoff (`kv_store` `usage-rollup`/`unpriced-tokens-0258`) |
+| `unpriced_records` | INTEGER NOT NULL = 0 | how many records in the cell no rate priced (mig 0264), so an event that raised Codex credits with no tokens still flags its day and month; `unpriced_tokens` cannot count it. Readers treat usage as partly unpriced when either is above zero. Rows written before it read zero; existing Codex days are rebuilt once by the same handoff (`unpriced-records-0264`) |
 | `record_count` | INTEGER NOT NULL | |
 | `refresh_at` | TIMESTAMPTZ NOT NULL = now() | |
 
@@ -1229,7 +1230,7 @@ cost-owning unit via the `provider_org` → CoU map.
 | `provider_enterprise_id` | UUID NOT NULL → provider_enterprise | |
 | `provider_org_id` | UUID → provider_org | NULL = the single explicit unallocated enterprise-residual line |
 | `cost_owning_unit_id` | UUID → org_unit | NULL = unmapped org or residual → visible unallocated bucket |
-| `seats` | INTEGER | |
+| `seats` | NUMERIC | the licence line's quantity as GitHub reports it; a fraction when a seat was held for part of the month (integer before mig 0266, which made the month fail to save); the billed dollars don't come from it, but the `excess-share` and `excess-equal` overage policies divide the included allowance by it to get the per-seat share |
 | `license_net_usd` | NUMERIC(14,6) | "Copilot Enterprise" SKU net (the seat license); NULL = SKU line absent → worker alerts, month unsettled |
 | `included_allowance_usd` | NUMERIC(14,6) | the `included` discount line (pool allowance; context) |
 | `usage_gross_usd` | NUMERIC(14,6) | gross AI-credit consumption (context / unsettled signal) |
@@ -1649,9 +1650,11 @@ sits under:
   refuses (422) caps that sum above the pool: the largest UTC month of its
   period, the baseline plus the pool top-ups in force in that month.
 - `PATCH /allocations/{id}` on a pool baseline moves the caps that share its old
-  range to the new one. A cap row itself is refused there (400).
-- Approving a budget request on a `per_dev_fixed` project raises the
-  requester's cap with the pool's exact range (see
+  range to the new one. A cap row itself is refused there (400). A new amount on
+  a pool that started before this UTC month ends the pool and its caps at this
+  month's start and carries both on in new rows from there.
+- Approving a budget request in a period that is split (it has cap rows) raises
+  the requester's cap with the pool's exact range (see
   [quota_request](#quota_request)).
 
 **A project's budget is its pool rows only.** Every project or Business Unit
@@ -1760,11 +1763,12 @@ status = 'pending'`:
 
 - refuses (409) when the project has ended, the requester is no longer a
   member, or the project has no pool baseline in force ("set a budget first");
-- adds one `top-up` allocation of the approved amount on that pool's period,
-  through the same insert, top-up limit and audit as a manual top-up;
-- on a `per_dev_fixed` project, also raises the requester's cap with the
-  pool's range by the same amount. A requester with no cap gets none: they
-  already draw on the whole pool, which the top-up raised.
+- adds one `top-up` allocation of the approved amount from the start of the
+  current UTC month to the end of that pool (past months are unchanged), through the same insert, top-up limit and audit as a manual top-up;
+- when the pool's period is split (it has cap rows, whatever the project's
+  `allocation_mode` says), also raises the requester's cap with the pool's range by the same amount. A requester the split leaves
+  out gets a cap of that amount. With no split no cap is written: the top-up
+  already raises every member's even share.
 
 Rejecting needs a note and is allowed on an ended project. A decision or
 withdrawal resolves the open `quota-request` items for that request, and a

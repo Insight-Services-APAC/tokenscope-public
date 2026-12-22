@@ -190,8 +190,8 @@ describe('existing routes: today’s gate OR PM of this project (A1)', () => {
 
   it('PATCH /allocations/{id}: the PM edits their pool; another project’s pool is 404', async () => {
     const body = { budget_usd: '1200', effective: '[2026-01-01T00:00:00Z,2099-01-01T00:00:00Z)' }
-    await call(allocationPatch as Handler, as(PM_DEV), { id: poolP }, body, 'PATCH')
-    const [row] = await t.client<{ b: string }[]>`SELECT budget_usd::text AS b FROM allocation WHERE id = ${poolP}::uuid`
+    const out = (await call(allocationPatch as Handler, as(PM_DEV), { id: poolP }, body, 'PATCH')) as { continued_by: string | null }
+    const [row] = await t.client<{ b: string }[]>`SELECT budget_usd::text AS b FROM allocation WHERE id = ${out.continued_by!}::uuid`
     expect(row!.b).toBe('1200.00')
     expect(await status(call(allocationPatch as Handler, as(PM_DEV), { id: poolQ }, body, 'PATCH'))).toBe(404)
     expect(await status(call(allocationPatch as Handler, as(MEMBER), { id: poolP }, body, 'PATCH'))).toBe(404)
@@ -710,8 +710,9 @@ describe('a PM removed while their request waits on the project lock is refused 
     const body = { budget_usd: '5000', effective: '[2026-01-01T00:00:00Z,2099-01-01T00:00:00Z)' }
     const code = await duringRemoval(p.id, MEMBER, () => callPinned(allocationPatch as Handler, as(PM_A), { id: p.pool }, body, 'PATCH'))
     expect(code).toBe(200)
-    const [row] = await t.client<{ b: string }[]>`SELECT budget_usd::text AS b FROM allocation WHERE id = ${p.pool}::uuid`
-    expect(row!.b).toBe('5000.00')
+    const rows = await t.client<{ b: string }[]>`
+      SELECT budget_usd::text AS b FROM allocation WHERE scope_id = ${p.id}::uuid AND allocation_kind = 'baseline' ORDER BY lower(effective)`
+    expect(rows.map((r) => r.b)).toEqual(['1000.00', '5000.00'])
   }, 30_000)
 
   it('control: an admin in scope acts normally after waiting while a PM is removed', async () => {
@@ -731,4 +732,36 @@ describe('a PM removed while their request waits on the project lock is refused 
     const [row] = await t.client<{ end_date: string | null }[]>`SELECT end_date::text AS end_date FROM project WHERE id = ${p.id}::uuid`
     expect(row!.end_date).not.toBeNull()
   }, 30_000)
+})
+
+describe("a project's end date is exclusive: its last day is the day before an end at 00:00 UTC", () => {
+  type Page = { project: { end_date: string | null; last_day: string | null; ended: boolean } }
+  const page = (code: string) => call(projectPageGet as Handler, as(PM_DEV), { code }, undefined, 'GET') as Promise<Page>
+
+  it('the project page ships the last day beside the end it saved', async () => {
+    const id = await mkProject('PMA-LAST')
+    await assign(id, PM_DEV, 'manager')
+    await t.client`UPDATE project SET end_date = '2026-03-01T00:00:00Z' WHERE id = ${id}::uuid`
+    const ended = (await page('PMA-LAST')).project
+    expect(ended).toMatchObject({ last_day: '2026-02-28', ended: true })
+    expect(ended.end_date).toContain('2026-03-01')
+    await t.client`UPDATE project SET end_date = '2026-03-01T12:00:00Z' WHERE id = ${id}::uuid`
+    expect((await page('PMA-LAST')).project.last_day).toBe('2026-03-01')
+    await t.client`UPDATE project SET end_date = NULL WHERE id = ${id}::uuid`
+    expect((await page('PMA-LAST')).project.last_day).toBeNull()
+  })
+
+  it('moving an end of 1 Mar 00:00 later changes 1 Mar, so the archive guard checks 1 Mar', async () => {
+    const id = await mkProject('PMA-ARCH')
+    await assign(id, PM_DEV, 'manager')
+    await t.client`UPDATE project SET end_date = '2026-03-01T00:00:00Z' WHERE id = ${id}::uuid`
+    try {
+      await t.client`UPDATE provider_usage_archive_state SET archived_through = '2026-03-02'::date WHERE id = 'singleton'`
+      expect(await status(call(timelinePatch as Handler, as(PM_DEV), { id }, { end_date: '2026-04-01T00:00:00Z' }, 'PATCH'))).toBe(409)
+      await t.client`UPDATE provider_usage_archive_state SET archived_through = '2026-03-01'::date WHERE id = 'singleton'`
+      expect(await status(call(timelinePatch as Handler, as(PM_DEV), { id }, { end_date: '2026-04-01T00:00:00Z' }, 'PATCH'))).toBe(200)
+    } finally {
+      await t.client`UPDATE provider_usage_archive_state SET archived_through = NULL WHERE id = 'singleton'`
+    }
+  })
 })

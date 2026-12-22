@@ -6,7 +6,7 @@ import type * as schema from '../../drizzle/schema'
 import { runAggregateRollup } from './aggregate-rollup'
 import { runUsageRollup } from './usage-rollup'
 import { advanceCacheReadsHandoff } from '../usage/cache-reads-handoff'
-import { advanceUnpricedTokensHandoff } from '../usage/unpriced-tokens-handoff'
+import { advanceUnpricedRecordsHandoff, advanceUnpricedTokensHandoff } from '../usage/unpriced-tokens-handoff'
 import { runArchiveLedger } from './archive-ledger'
 import { runArchiveProviderLane } from './archive-provider-lane'
 import { runAnalyticsPollReconciledOrgs, sourceForOrg } from './analytics-poller'
@@ -419,6 +419,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     run: async (db) => {
       await advanceCacheReadsHandoff(db)
       await advanceUnpricedTokensHandoff(db)
+      await advanceUnpricedRecordsHandoff(db)
       return runUsageRollup(db)
     },
     recommendedCron: '7,22,37,52 * * * *',

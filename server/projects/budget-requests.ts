@@ -10,6 +10,7 @@ import { recordOverride } from '../db/audit-override'
 import { topupWarnUsd } from '../db/topup-warning'
 import { requireWarningAck } from '../utils/warning-ack'
 import { formatUsd, topupWarning } from '../../shared/override-warnings'
+import { utcMonthStartOf } from '../../shared/reports/clock'
 import { lockProjectRowAt } from './last-manager'
 import type { BudgetRequestRow } from '../../shared/schemas/project-budget'
 
@@ -246,6 +247,8 @@ export async function decideBudgetRequest(
   } & Ctx,
 ): Promise<BudgetRequestRow> {
   const { decision, at } = args
+  // why(invariant): the month comes from the instant the project lock was taken, so an approval that waited over a month's end never adds to the month that closed meanwhile.
+  const amountFrom = utcMonthStartOf(at)
   const project = await projectFacts(tx, args.projectId, at)
 
   const updated =
@@ -283,8 +286,11 @@ export async function decideBudgetRequest(
     if (!(await isCurrentMember(tx, args.projectId, req.requester, at))) {
       throw problem(409, 'Requester is no longer a member', 'The person who asked is no longer on this project. Decline the request instead.')
     }
-    const [pool] = await tx.execute<{ id: string; effective: string }>(sql`
-      SELECT id::text AS id, effective::text AS effective FROM allocation
+    // why(invariant): a budget is an amount a month, so the top-up starts at the first instant of the UTC month of approval and runs to the baseline's end (open stays open): that month and every later one of the baseline gain the amount, and no closed month changes.
+    const [pool] = await tx.execute<{ id: string; effective: string; topup_effective: string }>(sql`
+      SELECT id::text AS id, effective::text AS effective,
+             tstzrange(${amountFrom}::timestamptz, upper(effective), '[)')::text AS topup_effective
+      FROM allocation
       WHERE scope_type = 'project' AND scope_id = ${args.projectId}::uuid
         AND teammate_id IS NULL AND allocation_kind = 'baseline'
         AND effective @> ${at}::timestamptz
@@ -316,11 +322,11 @@ export async function decideBudgetRequest(
       projectId: args.projectId,
       focusedAllocationId: pool.id,
       budgetUsd: amount,
-      effective: pool.effective,
+      effective: pool.topup_effective,
       actorTeammateId: args.deciderId,
       at,
       reason: req.reason,
-      context: { via: args.via, quota_request_id: args.requestId },
+      context: { via: args.via, quota_request_id: args.requestId, amount_from: amountFrom },
       ipAddress: args.ipAddress,
       userAgent: args.userAgent,
     })
@@ -339,14 +345,27 @@ export async function decideBudgetRequest(
       })
     }
 
-    if (project.allocation_mode === 'per_dev_fixed') {
+    // why(invariant): a person's cap is one amount for its whole period, checked against the pool's largest month, so it is raised in place; only the pool has a history by month. The period's own cap rows say whether it is split: the project's mode is one flag for all its periods, set by the last save on any of them.
+    const raised = await tx.execute(sql`
+      UPDATE allocation
+      SET budget_usd = budget_usd + ${amount}::numeric, audit_event_id = ${decisionEvt.id}::uuid
+      WHERE scope_type = 'project' AND scope_id = ${args.projectId}::uuid
+        AND teammate_id = ${req.requester}::uuid
+        AND allocation_kind = 'baseline'
+        AND effective = ${pool.effective}::tstzrange
+      RETURNING id
+    `)
+    // why(invariant): someone a split in force leaves out has no part of the budget, so the amount approved for them becomes their part; with no split in the period the top-up already raises everyone's even share.
+    if ([...raised].length === 0) {
       await tx.execute(sql`
-        UPDATE allocation
-        SET budget_usd = budget_usd + ${amount}::numeric, audit_event_id = ${decisionEvt.id}::uuid
-        WHERE scope_type = 'project' AND scope_id = ${args.projectId}::uuid
-          AND teammate_id = ${req.requester}::uuid
-          AND allocation_kind = 'baseline'
-          AND effective = ${pool.effective}::tstzrange
+        INSERT INTO allocation
+          (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, created_by, audit_event_id, created_event_id, source)
+        SELECT 'project', ${args.projectId}::uuid, ${req.requester}::uuid, ${amount}::numeric,
+               ${pool.effective}::tstzrange, 'baseline', ${args.deciderId}::uuid, ${decisionEvt.id}::uuid, ${decisionEvt.id}::uuid, 'manual'
+         WHERE EXISTS (
+           SELECT 1 FROM allocation c
+            WHERE c.scope_type = 'project' AND c.scope_id = ${args.projectId}::uuid AND c.teammate_id IS NOT NULL
+              AND c.allocation_kind = 'baseline' AND c.effective = ${pool.effective}::tstzrange)
       `)
     }
 
@@ -381,6 +400,7 @@ export async function decideBudgetRequest(
     decision: decision.kind === 'approve' ? 'approved' : 'rejected',
     amount_usd: req.amount_usd,
     approved_amount_usd: req.approved_amount_usd,
+    ...(decision.kind === 'approve' ? { from_month: amountFrom.slice(0, 7) } : {}),
     note: decision.note ?? null,
     relatedEntityKind: 'project',
     relatedEntityId: args.projectId,

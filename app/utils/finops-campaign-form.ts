@@ -5,6 +5,7 @@ import {
   type CampaignAudience,
   type CampaignClock,
   type CampaignMeasure,
+  type CampaignOptionsBody,
   type CampaignSummary,
   type CheckpointDay,
   type ShownAudience,
@@ -51,6 +52,30 @@ export function emptyForm(clock?: CampaignClock): CampaignFormState {
     audienceKind: 'organisation',
     audienceId: '',
   }
+}
+
+export type CampaignSeed = { kind: 'region' | 'project'; id: string }
+
+export function campaignSeedLink(seed: CampaignSeed | null): string {
+  return seed ? `/finops/campaigns/new?${seed.kind}=${encodeURIComponent(seed.id)}` : '/finops/campaigns/new'
+}
+
+// why(invariant): an audience asked for in the link but not on offer (an ended project) keeps its kind with nothing chosen, so the form asks for one and never falls back to the whole organisation.
+export function seededForm(
+  options: Pick<CampaignOptionsBody, 'clock' | 'regions' | 'projects'>,
+  query: Record<string, unknown>,
+): { form: CampaignFormState; notOffered: CampaignSeed['kind'] | null } {
+  const form = emptyForm(options.clock)
+  for (const kind of ['project', 'region'] as const) {
+    const id = query[kind]
+    if (typeof id !== 'string' || !id) continue
+    const offered = (kind === 'project' ? options.projects : options.regions).some((o) => o.id === id)
+    return {
+      form: { ...form, audienceKind: kind, audienceId: offered ? id : '' },
+      notOffered: offered ? null : kind,
+    }
+  }
+  return { form, notOffered: null }
 }
 
 function audienceId(a: ShownAudience): string {
@@ -147,7 +172,7 @@ export function formErrors(f: CampaignFormState, initial?: CampaignFormState): F
         ? `The decision date must be on or after the target's checkpoint, day ${f.targetByDay}: on or after ${earliest}.`
         : `The decision date must be at least ${MIN_DECISION_DAYS} days after the start, on or after ${earliest}.`
   }
-  if (!buildAudience(f.audienceKind, f.audienceId) && !(initial && sameAudience(f, initial)))
+  if (!buildAudience(f.audienceKind, f.audienceId) && !(initial && f.audienceKind === 'group' && sameAudience(f, initial)))
     e.audienceId = 'Choose who the campaign is for.'
   return e
 }

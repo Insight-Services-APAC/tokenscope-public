@@ -2,6 +2,7 @@ import { createError, defineEventHandler, getRouterParam } from 'h3'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../auth/rbac'
 import { resolveReportGrants } from '../../../../../auth/report-scope'
+import { isPlatformAdmin } from '../../../../../../shared/auth/roles'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { batchedReads } from '../../../../../db/batched-reads'
 import { resolveProjectReportsAdmission } from '../../../../../reporting/project-depth'
@@ -40,6 +41,7 @@ export default defineEventHandler(async (event): Promise<ProjectAgentsResponse> 
       },
       clock,
       query.month ?? null,
+      isPlatformAdmin(session.role),
     )
     if (!out) throw createError({ statusCode: 404, statusMessage: 'No agents are linked to this project' })
     return out

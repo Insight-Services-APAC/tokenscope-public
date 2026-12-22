@@ -167,6 +167,7 @@ export const usageRollupDaily = pgTable(
     tokens: bigint('tokens', { mode: 'bigint' }).notNull(),
     cacheReadTokens: bigint('cache_read_tokens', { mode: 'bigint' }).notNull().default(sql`0`),
     unpricedTokens: bigint('unpriced_tokens', { mode: 'bigint' }).notNull().default(sql`0`),
+    unpricedRecords: integer('unpriced_records').notNull().default(0),
     credits: numeric('credits', { precision: 20, scale: 4 }).notNull().default('0'),
     recordCount: integer('record_count').notNull(),
     refreshAt: timestamp('refresh_at', { withTimezone: true }).notNull().defaultNow(),

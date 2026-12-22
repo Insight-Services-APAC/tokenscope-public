@@ -65,7 +65,7 @@ export async function spendByActivity(tx: SpendTx, q: SpendQuery): Promise<Spend
       key: dflt,
       label: dfltLabel ?? dflt,
       dims: { activity: dflt },
-      usd: 0, tokens: 0, interactions: 0, measured: false, unpricedTokens: 0, gaps: [], sources: [],
+      usd: 0, tokens: 0, interactions: 0, measured: false, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: [],
     }
     if (!rows.includes(target)) rows.push(target)
     // why(invariant): only the money moves; tokens and interactions stay with the row they were counted on, so the window's totals do not change.

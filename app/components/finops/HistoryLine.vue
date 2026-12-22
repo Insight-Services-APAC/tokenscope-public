@@ -12,7 +12,13 @@ const MIN_LINE_POINTS = 3
 
 const drawn = computed(() => props.points.length >= MIN_LINE_POINTS)
 const max = computed(() => Math.max(1, ...props.points.map((p) => p.high)))
-const x = (i: number) => (props.points.length <= 1 ? W : (i / (props.points.length - 1)) * W)
+const dayMs = (day: string) => Date.parse(`${day}T00:00:00Z`)
+// why(invariant): placed by date, not by position, so weekly points followed by nightly ones keep their true spacing.
+const x = (i: number) => {
+  const from = dayMs(props.points[0]!.day)
+  const span = dayMs(props.points[props.points.length - 1]!.day) - from
+  return span > 0 ? ((dayMs(props.points[i]!.day) - from) / span) * W : W
+}
 const y = (v: number) => H - (v / max.value) * (H - 4) - 2
 
 const band = computed(() => {
@@ -35,7 +41,7 @@ const summary = computed(() => {
 </script>
 
 <template>
-  <figure class="m-0" data-testid="finops-history">
+  <figure class="m-0 max-w-[260px]" data-testid="finops-history">
     <svg :viewBox="`0 0 ${W} ${H}`" :width="W" :height="H" role="img" :aria-label="summary" class="max-w-full">
       <template v-if="drawn">
         <polygon :points="band" class="fill-brand-harmony/15" />

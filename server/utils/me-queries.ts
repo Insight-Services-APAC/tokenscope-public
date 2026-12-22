@@ -28,7 +28,7 @@ import { M365_TOOL, m365RowVisibleSql, hasAmountSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 import { rollupLive, liveOf } from '../usage/m365-lane'
 import { notQuarantinedSql } from '../usage/session-economics'
-import { projectMonthBudget, utcMonthStartOf } from '../projects/pool-month'
+import { personalBudgetShare, type BudgetShare } from '../projects/personal-share'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -39,7 +39,8 @@ interface BucketRow extends Record<string, unknown> {
   display_name: string
   cost_usd: string
   tokens: string
-  allocation_total_usd: string
+  allocation_total_usd: string | null
+  budget_share: BudgetShare
   allocation_mode: string
   is_active_now: boolean
   source: 'assigned' | 'contributed' | 'both'
@@ -54,6 +55,7 @@ export interface UsageBucket {
   cost_usd: string
   tokens: number
   allocation_total_usd: string
+  budget_share?: BudgetShare
   allocation_mode?: string
   is_active_now: boolean
   source: 'assigned' | 'contributed' | 'both'
@@ -108,6 +110,7 @@ export interface UsageSummary {
   assigned_cost_usd?: string
   total_tokens: number
   total_allocation_usd: string
+  quota_is_guide: boolean
   base_allowance_usd: string
   total_quota_usd: string
   buckets: UsageBucket[]
@@ -273,33 +276,8 @@ export async function getMyUsage(
           p.display_name AS display_name,
           COALESCE(pu.cost_usd, 0)::text AS cost_usd,
           COALESCE(pu.tokens, 0)::text AS tokens,
-          COALESCE(
-            (SELECT SUM(al.budget_usd)::text
-               FROM allocation al
-              WHERE al.scope_type = 'project'
-                AND al.scope_id = p.id
-                AND al.allocation_kind IN ('baseline', 'top-up')
-                AND al.effective @> ${nowIso}::timestamptz
-                AND al.teammate_id = ${teammateId}::uuid),
-            CASE WHEN EXISTS (
-              SELECT 1 FROM allocation al
-               WHERE al.scope_type = 'project'
-                 AND al.scope_id = p.id
-                 AND al.allocation_kind = 'baseline'
-                 AND al.teammate_id IS NULL
-                 AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)'))
-            THEN ${projectMonthBudget(sql`p.id`, utcMonthStartOf(sql`${monthStartIso}::timestamptz`))}::text
-            END,
-            (SELECT SUM(al.budget_usd)::text
-               FROM allocation al
-              WHERE al.scope_type = 'project'
-                AND al.scope_id = p.id
-                AND al.allocation_kind IN ('baseline', 'top-up')
-                AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)')
-                AND al.teammate_id = ${teammateId}::uuid),
-            ${projectMonthBudget(sql`p.id`, utcMonthStartOf(sql`${monthStartIso}::timestamptz`))}::text,
-            '0'
-          ) AS allocation_total_usd,
+          bs.usd::text AS allocation_total_usd,
+          bs.basis AS budget_share,
           p.allocation_mode AS allocation_mode,
           EXISTS (
             SELECT 1
@@ -323,6 +301,7 @@ export async function getMyUsage(
         FROM project p
         JOIN candidate c ON c.project_id = p.id
         LEFT JOIN project_usage pu ON pu.project_id = p.id
+        CROSS JOIN LATERAL (${personalBudgetShare({ projectId: sql`p.id`, teammateId, nowIso, monthStartIso, monthEndIso })}) bs
         ORDER BY p.code
       `,
     ))
@@ -345,11 +324,15 @@ export async function getMyUsage(
   let totalTokens = BigInt(0)
   let totalAllocation = 0
   let assignedCost = 0
+  let quotaIsGuide = false
   for (const r of rows) {
     totalCost += Number(r.cost_usd)
     totalTokens += BigInt(r.tokens)
     if (r.assigned_only === true) assignedCost += Number(r.cost_usd)
-    else totalAllocation += Number(r.allocation_total_usd)
+    else {
+      totalAllocation += Number(r.allocation_total_usd ?? 0)
+      if (r.budget_share === 'even' || r.budget_share === 'unset') quotaIsGuide = true
+    }
   }
 
   const lastEventAt = [...freshRows][0]?.last_event_at ?? null
@@ -368,6 +351,7 @@ export async function getMyUsage(
     ...(assignedCost > 0 ? { assigned_cost_usd: assignedCost.toFixed(2) } : {}),
     total_tokens: Number(totalTokens),
     total_allocation_usd: totalAllocation.toFixed(2),
+    quota_is_guide: quotaIsGuide,
     base_allowance_usd: baseAllowance.toFixed(2),
     total_quota_usd: totalQuotaUsd.toFixed(2),
     buckets: [...rows].map((r) => ({
@@ -375,8 +359,8 @@ export async function getMyUsage(
       display_name: r.display_name == null ? r.display_name : cleanDisplayText(r.display_name, PROJECT_NAME_MAX),
       cost_usd: Number(r.cost_usd).toFixed(2),
       tokens: Number(r.tokens),
-      allocation_total_usd: r.assigned_only === true ? '0.00' : Number(r.allocation_total_usd).toFixed(2),
-      ...(r.assigned_only === true ? {} : { allocation_mode: r.allocation_mode }),
+      allocation_total_usd: r.assigned_only === true ? '0.00' : Number(r.allocation_total_usd ?? 0).toFixed(2),
+      ...(r.assigned_only === true ? {} : { budget_share: r.budget_share, allocation_mode: r.allocation_mode }),
       is_active_now: r.is_active_now,
       source: r.source,
       ended: r.ended,

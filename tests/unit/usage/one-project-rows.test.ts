@@ -101,7 +101,7 @@ describe('one project, with what assignments placed read from the rollup', () =>
         .map((c) => c.trim().replace(/^.* AS /, '').replace(`${alias}.`, ''))
     const live = names(selected('own', 'FROM v_resolved_usage'), 'own')
     expect(names(selected('rd', 'FROM usage_rollup_daily'), 'rd')).toEqual(live)
-    expect(live).toHaveLength(16)
+    expect(live).toHaveLength(17)
     expect(live).toEqual(expect.arrayContaining(['teammate_id', 'project_id', 'ts_event', 'cost_usd', 'basis', 'assignment_id', 'day_grain']))
   })
 
@@ -201,7 +201,7 @@ describe('one project, with the member gate', () => {
         .map((c) => c.trim().replace(/^.* AS /, '').replace(`${alias}.`, ''))
     }
     const live = arm('own', 'FROM v_resolved_usage')
-    expect(live).toHaveLength(16)
+    expect(live).toHaveLength(17)
     expect(arm('ro', 'FROM usage_rollup_daily')).toEqual(live)
     expect(arm('rd', 'FROM usage_rollup_daily')).toEqual(live)
   })
@@ -250,16 +250,31 @@ describe('the Copilot surface split of a project reads the same source as the pa
     const page = recordingDb()
     await surfaces(page.db, ONE_PROJECT_PAGE)
     const { flat } = render(page.queries[0]!)
-    expect(flat).toContain('v.teammate_id = ANY (ARRAY(SELECT DISTINCT teammate_id FROM d))')
-    expect(flat).not.toContain('IN (SELECT teammate_id FROM d)')
+    expect(flat).toContain('v.teammate_id = ANY (ARRAY(SELECT DISTINCT l.teammate_id FROM lane l WHERE l.has_cli))')
+    expect(flat).not.toContain('IN (SELECT')
+  })
+
+  it('asks the database for one total row when only the totals are shown, from the same cut as the person-days', async () => {
+    const scope = { projectIds: [P], read: ONE_PROJECT_PAGE }
+    const days = recordingDb()
+    await spendBySurface(days.db, { scope, window: WINDOW })
+    const totals = recordingDb()
+    await spendBySurface(totals.db, { scope, window: WINDOW }, { totalsOnly: true })
+    const [byDay, total] = [days, totals].map((r) => render(r.queries[0]!).flat)
+    const cutOf = (flat: string) => flat.slice(0, flat.indexOf(') SELECT', flat.indexOf('cut AS (')))
+    expect(cutOf(total!).length).toBeGreaterThan(1000)
+    expect(cutOf(total!)).toBe(cutOf(byDay!))
+    expect(byDay!.trim()).toMatch(/FROM cut c GROUP BY c\.teammate_id, c\.day, c\.activity$/)
+    expect(total!.trim()).toMatch(/FROM cut c$/)
   })
 
   it('leaves the split out when live review money exceeds the lane total it is read beside', async () => {
     const stale = recordingDb([
-      { kind: 'lane', teammate_id: 't', day: '2026-09-02', activity: '', a: '1', b: '2', flag: null },
-      { kind: 'review', teammate_id: 't', day: '2026-09-02', activity: '', a: '3', b: null, flag: null },
+      { teammate_id: 't', day: '2026-09-02', activity: '', agent: '2', app_day: '0', stale: '1', review: '0', interactive: '0' },
     ])
-    expect(surfaceLines((await surfaces(stale.db, ONE_PROJECT_PAGE)).rows)).toBeNull()
+    const { rows } = await surfaces(stale.db, ONE_PROJECT_PAGE)
+    expect(rows.find((r) => r.key === 'unsplit')!.gaps).toEqual([{ reason: 'stale-rollup', usd: 1 }])
+    expect(surfaceLines(rows)).toBeNull()
   })
 
   it('rounds the priced parts and gives the remainder to interactive so the parts add to the total', () => {

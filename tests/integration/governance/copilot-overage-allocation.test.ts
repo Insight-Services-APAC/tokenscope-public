@@ -72,7 +72,7 @@ async function seedBill(overageNetUsd: number, opts?: { includedAllowanceUsd?: n
     providerEnterpriseId: entId,
     providerOrgId: null,
     costOwningUnitId: null,
-    seats: opts?.seats ?? null,
+    seats: opts?.seats === undefined ? null : String(opts.seats),
     licenseNetUsd: null,
     includedAllowanceUsd: opts?.includedAllowanceUsd != null ? opts.includedAllowanceUsd.toFixed(6) : null,
     usageGrossUsd: null,
@@ -299,6 +299,22 @@ describe('copilot-overage-allocation', () => {
     expect(result.recipients[0]!.costOwningUnitId).toBe(couA)
     expect(result.recipients[0]!.allocatedUsd).toBe(70)
     expect(await sumAllocated()).toBe(70)
+  })
+
+  it('excess-share with a fractional seat quantity divides the allowance by the quantity as reported, never by a rounded one', async () => {
+    await t.client`UPDATE provider_enterprise SET overage_allocation_policy = 'excess-share' WHERE id = ${entId}::uuid`
+    const tmA = await mkTeammate(couA)
+    const tmB = await mkTeammate(couB)
+    await seedUsage(tmA, couA, 120)
+    await seedUsage(tmB, couB, 60)
+    await seedBill(50, { includedAllowanceUsd: 100, seats: 2.5 })
+
+    const result = await t.db.transaction((tx) =>
+      persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: ENT, month: MONTH, actorSystem: 'test' }),
+    )
+    const byUnit = new Map(result.recipients.map((r) => [r.costOwningUnitId, r.allocatedUsd]))
+    expect(byUnit).toEqual(new Map([[couA, 40], [couB, 10]]))
+    expect(await sumAllocated()).toBe(50)
   })
 
   it('(C) excess-equal: equal weight across everyone over the per-seat share, regardless of HOW FAR over', async () => {

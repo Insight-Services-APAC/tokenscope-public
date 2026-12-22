@@ -2,6 +2,7 @@ import { createError, type H3Event } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { requireRegionScope, requireRegionScopeOrNotFound } from '../auth/rbac'
+import { projectLastDaySql } from '../projects/end-date'
 import type { AgentKind } from '../../shared/agent-cost/types'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -143,7 +144,7 @@ export async function loadLinkableProject(
 ): Promise<{ id: string; code: string; name: string; regionId: string }> {
   const [p] = await tx.execute<{ id: string; code: string; name: string; region_id: string; ended: boolean }>(sql`
     SELECT id::text AS id, code, display_name AS name, region_id::text AS region_id,
-           (end_date IS NOT NULL AND end_date::date < ${fromDay}::date) AS ended
+           (end_date IS NOT NULL AND ${projectLastDaySql(sql`end_date`)} < ${fromDay}::date) AS ended
       FROM project WHERE id = ${projectId}::uuid`)
   if (!p) problem(404, 'Project not found', 'No project matches that id.')
   await requireRegionScope(event, p.region_id)

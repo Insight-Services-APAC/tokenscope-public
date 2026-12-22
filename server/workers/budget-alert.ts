@@ -81,8 +81,9 @@ export async function runBudgetAlert(
     if (usedUsd <= capUsd) {
       if (usedUsd >= capUsd * BUDGET_NEARLY_USED_AT) {
         const usedPct = usedUsd / capUsd
+        const atLeast = spendByProject.get(r.project_id)?.unpricedLeftOut ? 'at least ' : ''
         const nearly = await reportCondition(db, 'budget-nearly-used', subject, {
-          line: `${r.display_name} has used ${Math.floor(usedPct * 100)}% of its ${utcMonthName(now)} budget`,
+          line: `${r.display_name} has used ${atLeast}${Math.floor(usedPct * 100)}% of its ${utcMonthName(now)} budget`,
           project: r.project_code,
           projectName: r.display_name,
           usedUsd,

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { fmtUsd } from '../../composables/useFormat'
+import { useServerClock } from '../../composables/useServerClock'
+import { monthYearWords } from '#shared/format/month-words'
 
 const props = defineProps<{
   category: string
@@ -23,6 +25,13 @@ const reason = computed(() => text('reason'))
 const decision = computed(() => text('decision'))
 const note = computed(() => text('note'))
 const toAdmins = computed(() => text('routing_scope') !== null)
+// why(invariant): an approved request is added from the UTC month it is approved in: for a waiting request that is the server's month today, for a decided one the month the approval recorded; unknown shows no month.
+const { today } = useServerClock()
+const approveFrom = computed(() => (today.value ? monthYearWords(today.value) : null))
+const approvedFrom = computed(() => {
+  const m = text('from_month')
+  return m ? monthYearWords(m) : null
+})
 const projectHref = computed(() =>
   projectCode.value ? `/projects/${encodeURIComponent(projectCode.value)}#manage` : null,
 )
@@ -40,6 +49,9 @@ const projectHref = computed(() =>
       <p v-if="reason" class="mt-2 text-sm text-carbon-2 leading-relaxed whitespace-pre-line" data-testid="budget-request-reason">
         “{{ reason }}”
       </p>
+      <p v-if="approveFrom" class="mt-2 text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-from">
+        Approved now, it is added from {{ approveFrom }}; earlier months keep the budget they had.
+      </p>
       <p class="mt-3 text-[12px] text-carbon-3 leading-relaxed">
         Approve it, with this amount or another, or decline it with a note, under Manage at the top of
         the project's page. Every pending request stays listed there, whatever happens to this message.
@@ -56,7 +68,7 @@ const projectHref = computed(() =>
         Your budget request
       </div>
       <p v-if="decision === 'approved'" class="text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-decision">
-        Approved: {{ projectName }}'s budget went up by <strong>{{ usd(approvedAmount) }} a month</strong>
+        Approved: {{ projectName }}'s budget went up by <strong>{{ usd(approvedAmount) }} a month</strong><template v-if="approvedFrom"> from {{ approvedFrom }}</template>
         <span v-if="approvedAmount !== amount"> (you asked for {{ usd(amount) }})</span>.
       </p>
       <p v-else class="text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-decision">

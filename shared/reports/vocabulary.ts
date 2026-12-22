@@ -10,10 +10,6 @@ export const BU_LABEL = 'Business Unit'
 
 export const BU_LABEL_PLURAL = `${BU_LABEL}s`
 
-export const BU_LABEL_LOWER = BU_LABEL.toLowerCase()
-
-export const BU_LABEL_LOWER_PLURAL = BU_LABEL_PLURAL.toLowerCase()
-
 export const NO_PROJECT_ROW_KEY = '__no_project'
 export const NO_PROJECT_ROW_LABEL = 'Not on a project'
 export const NO_PROJECT_ROW_NOTE = 'Chat and agent usage that cannot be put on a project'

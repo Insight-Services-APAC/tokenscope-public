@@ -5,6 +5,7 @@ import type * as schema from '../../drizzle/schema'
 import { allocation } from '../../drizzle/schema'
 import { recordAuditEvent } from '../db/audit'
 import { advisoryXactLock } from '../db/advisory-lock'
+import { carriedOnBy } from './carried-budget'
 import { translatePgConstraintError } from '../utils/pg-constraint-error'
 import { MAX_LIVE_TOPUPS_PER_PROJECT, TOPUP_CAP_RECENT_DAYS } from '../utils/allocation-validation'
 
@@ -28,6 +29,7 @@ export async function appendProjectTopup(
   input: AppendTopupInput,
 ): Promise<{ id: string; auditEventId: string }> {
   await tx.execute(advisoryXactLock('allocationTopup', input.projectId))
+  // why(invariant): a top-up whose amount was changed is one top-up held as two rows, so the ended row a later one carries on is not counted again.
   const [held] = await tx.execute<{ n: number }>(sql`
     SELECT COUNT(*)::int AS n FROM allocation a
     JOIN audit_event ae ON ae.id = a.audit_event_id
@@ -35,6 +37,9 @@ export async function appendProjectTopup(
       AND a.allocation_kind = 'top-up'
       AND (upper(a.effective) > ${input.at}::timestamptz
            OR ae.ts_recorded > now() - make_interval(days => ${TOPUP_CAP_RECENT_DAYS}))
+      AND NOT EXISTS (
+        SELECT 1 FROM allocation c JOIN audit_event e ON e.id = c.created_event_id
+         WHERE ${carriedOnBy('a', 'c', 'e')})
   `)
   if ((held?.n ?? 0) >= MAX_LIVE_TOPUPS_PER_PROJECT) {
     throw createError({

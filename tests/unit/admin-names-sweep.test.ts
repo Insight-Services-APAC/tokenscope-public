@@ -234,7 +234,7 @@ describe('844 (b) changed pages render names, not codes', () => {
     expect(text).toContain('Unplaced')
     expectNoCodesOrDashes(text, false)
     const tabCount = Number(w.get('[data-testid="tab-cost-centres"]').text().match(/(\d+)\s*$/)![1])
-    expect(text).toContain(`Org units ${tabCount} across 1 business unit`)
+    expect(text).toContain(`Org units ${tabCount} across 1 Business Unit`)
   })
 
   it('Projects: name first with the code small beneath, no empty WBS column, one actions menu, no "can\'t delete" text', async () => {

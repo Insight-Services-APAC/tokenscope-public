@@ -6,6 +6,13 @@ export function monthShort(month1: number): string | undefined {
   return MONTH_SHORT[month1 - 1]
 }
 
+// why(invariant): a UTC month 'YYYY-MM' (or a day or instant in it) as "Dec 2026"; null for anything else, so a caller shows no month rather than a wrong one.
+export function monthYearWords(monthOrDay: string): string | null {
+  const m = /^(\d{4})-(\d{2})(?:$|-)/.exec(monthOrDay)
+  const word = m ? monthShort(Number(m[2])) : undefined
+  return m && word ? `${word} ${m[1]}` : null
+}
+
 export function formatMonthWords(
   locale: string,
   options: Intl.DateTimeFormatOptions & { month: 'short' },

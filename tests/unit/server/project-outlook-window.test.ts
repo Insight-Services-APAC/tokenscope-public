@@ -30,7 +30,7 @@ vi.mock('../../../server/usage/project-outlook-reads', () => ({
     seen.budgetSpan.push(span)
     return { budgetUsd: 1000, approvalMonths: 1 }
   },
-  fetchProjectOlderSpend: async () => ({ daily: new Map(), tools: [], kinds: [], dollarsIncomplete: null, unpricedMonths: [] }),
+  fetchProjectOlderSpend: async () => ({ daily: new Map(), tools: [], kinds: [], dollarsIncomplete: null, unpricedMonths: [], lowerBound: false }),
 }))
 const floor = { archivedThrough: null, windowReachesBelow: false }
 vi.mock('../../../server/usage/spend', async (importOriginal) => ({
@@ -38,7 +38,7 @@ vi.mock('../../../server/usage/spend', async (importOriginal) => ({
   spendDaily: async (_tx: unknown, q: { window: unknown }) => {
     seen.dailyWindow.push(q.window)
     return {
-      rows: [...seen.daily].map(([day, usd]) => ({ key: day, label: day, dims: { day }, usd, tokens: 0, interactions: 0, measured: true, unpricedTokens: 0, gaps: [], sources: [] })),
+      rows: [...seen.daily].map(([day, usd]) => ({ key: day, label: day, dims: { day }, usd, tokens: 0, interactions: 0, measured: true, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: [] })),
       floor,
     }
   },

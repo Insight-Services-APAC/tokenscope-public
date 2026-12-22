@@ -11,6 +11,9 @@ import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiEr
 import { fmtInstant } from '../../composables/useFormat'
 import { projectState, regionWords } from '../../components/allocator/project-state'
 import { useViewerZone } from '../../composables/useViewerZone'
+import { useServerClock } from '../../composables/useServerClock'
+import { monthYearWords } from '#shared/format/month-words'
+import { utcMonthStartInstant } from '#shared/reports/clock'
 
 const { timeZone: viewerZone } = useViewerZone()
 
@@ -52,6 +55,8 @@ interface AllocDetail {
   topups: TopupRow[]
   per_dev_caps: PerDevCap[]
   pool_total_usd: number | null
+  month_budget_usd?: number | null
+  continued_by?: { id: string; from_day: string | null } | null
   topup_warn_usd: number
   audit: Array<{
     id: string
@@ -115,6 +120,8 @@ watch(
 
 const consumptionTotalUsd = computed(() => {
   if (!data.value?.focused) return 0
+  // why(invariant): the spend beside it is this month's, so the budget is this month's too; with none this month the budget being edited stands in.
+  if (data.value.month_budget_usd != null) return data.value.month_budget_usd
   let total = Number(data.value.focused.budget_usd)
   for (const s of data.value.siblings) {
     if (s.allocation_kind !== 'burst') total += Number(s.budget_usd)
@@ -131,6 +138,7 @@ const {
 } = await useFetch<{
   total_cost_usd: string
   reconciled_cost_usd: string
+  lower_bound?: true
 }>(
   () =>
     projectIdForConsumption.value
@@ -171,6 +179,26 @@ const crumbs = computed<Crumb[]>(() => {
   return list
 })
 
+// why(invariant): the server applies a new amount on a project budget that covers a month before this UTC one, by its stored or its new From, from this month's start, and refuses dates that end before it or start after this month, so nothing is promised for those; unknown today shows nothing.
+const { today: serverToday } = useServerClock()
+const amountFromWords = computed(() => {
+  const f = data.value?.focused
+  const today = serverToday.value
+  if (!f || !today || f.scope_type !== 'project' || !f.effective_from) return null
+  if (f.allocation_kind !== 'baseline' && f.allocation_kind !== 'top-up') return null
+  // why(invariant): a budget another row carries on has only closed months, so a new amount belongs on that row and none is promised here.
+  if (data.value?.continued_by) return null
+  const month = today.slice(0, 7)
+  if (!fromIso.value || !toIso.value || toIso.value <= `${month}-01` || fromIso.value.slice(0, 7) > month) return null
+  const coversClosedMonth = f.effective_from < utcMonthStartInstant(today) || fromIso.value.slice(0, 7) < month
+  return coversClosedMonth ? monthYearWords(today) : null
+})
+const carriedOn = computed(() => {
+  const next = data.value?.continued_by
+  if (!next) return null
+  return { to: `/allocations/${encodeURIComponent(next.id)}`, from: next.from_day ? monthYearWords(next.from_day) : null }
+})
+
 const savedFlash = ref(false)
 const saveError = ref<string | null>(null)
 const saving = ref(false)
@@ -188,14 +216,16 @@ async function save() {
   saving.value = true
   saveError.value = null
   try {
-    await $fetch(`/api/v1/allocations/${encodeURIComponent(id.value)}`, {
+    const saved = await $fetch<{ continued_by: string | null }>(`/api/v1/allocations/${encodeURIComponent(id.value)}`, {
       method: 'PATCH',
       body: {
         budget_usd: budgetUsd.value,
         effective: `[${fromIso.value}T00:00:00Z,${toIso.value}T00:00:00Z)`,
       },
     })
-    await refresh()
+    // why(invariant): a new amount on a running budget is carried by a new row from this month, so the editor moves to that row instead of showing the old one ending at the month start.
+    if (saved.continued_by && saved.continued_by !== id.value) await navigateTo(`/allocations/${encodeURIComponent(saved.continued_by)}`)
+    else await refresh()
     savedFlash.value = true
     setTimeout(() => {
       savedFlash.value = false
@@ -463,6 +493,15 @@ function humaniseEventType(eventType: string): string {
       Save failed: {{ saveError }}
     </div>
 
+    <div
+      v-if="carriedOn"
+      class="mb-5 px-4 py-3 rounded-md bg-brand-harmony-sheer border border-calm-2 text-sm text-carbon-2"
+      data-testid="alloc-carried-on"
+    >
+      This is an earlier amount of this budget, kept for the months it covered. The budget carries on with a changed amount<template v-if="carriedOn.from"> from {{ carriedOn.from }}</template>.
+      <NuxtLink :to="carriedOn.to" class="font-bold text-brand-harmony underline" data-testid="alloc-carried-on-link">Open the latest amount</NuxtLink>
+    </div>
+
     <div class="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-6">
       <div class="space-y-5">
         <UiCard>
@@ -504,6 +543,9 @@ function humaniseEventType(eventType: string): string {
               >
             </label>
           </div>
+          <p v-if="amountFromWords" class="text-[12px] text-carbon-3 mt-3" data-testid="alloc-amount-from">
+            A new amount takes effect from {{ amountFromWords }}; earlier months keep the amount they had.
+          </p>
         </UiCard>
 
         <UiCard>
@@ -691,6 +733,7 @@ function humaniseEventType(eventType: string): string {
           :used-usd="consumptionUsedUsd"
           :total-usd="consumptionTotalUsd"
           :reconciled-usd="consumptionReconciledUsd"
+          :lower-bound="consumption?.lower_bound === true"
         />
 
         <UiCard data-testid="project-metadata">

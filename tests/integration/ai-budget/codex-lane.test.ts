@@ -20,10 +20,10 @@ let regionId = ''
 let unitId = ''
 const savedOffer = process.env.NUXT_PREVIEW_FEATURES
 
-async function codex(d: string, model: string, usd: number, tokens: number, provenance = 'otel', unpriced = 0) {
+async function codex(d: string, model: string, usd: number, tokens: number, provenance = 'otel', unpriced = 0, unpricedRecords = 0) {
   await t.client`
-    INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, usage_provenance, basis, cost_usd, tokens, unpriced_tokens, record_count)
-    SELECT ${d}::date, tm.id, tm.region_id, tm.org_unit_id, ${unitId}::uuid, 'codex', ${model}, ${provenance}, 'own-tag', ${usd}, ${tokens}, ${unpriced}, 1
+    INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, usage_provenance, basis, cost_usd, tokens, unpriced_tokens, unpriced_records, record_count)
+    SELECT ${d}::date, tm.id, tm.region_id, tm.org_unit_id, ${unitId}::uuid, 'codex', ${model}, ${provenance}, 'own-tag', ${usd}, ${tokens}, ${unpriced}, ${unpricedRecords}, 1
       FROM teammate tm WHERE tm.id = ${PLATFORM}::uuid`
 }
 
@@ -46,6 +46,8 @@ beforeAll(async () => {
   await codex('2026-11-20', 'gpt-5', 99, 100)
   await codex('2025-06-10', 'gpt-5-mini', 0, 800)
   await codex('2024-07-08', 'gpt-5', 5, 1000, 'otel', 300)
+  await codex('2023-05-04', 'gpt-5', 5, 1000, 'otel', 0, 1)
+  await codex('2022-09-12', 'gpt-5', 0, 0, 'otel', 0, 1)
 }, 180_000)
 
 afterAll(async () => {
@@ -81,6 +83,18 @@ describe('OpenAI Codex in the company AI budget', () => {
     const s = (await summaryGet(ev({ year: '2024' }))) as AiBudgetSummary
     expect(s.spent.codex_indicative_usd).toBeCloseTo(5, 2)
     expect(s.codex!.unpriced_months).toEqual(['2024-07'])
+  })
+
+  it('summary: a priced cell holding a record with no rate and no tokens (credits only) still flags its month', async () => {
+    const s = (await summaryGet(ev({ year: '2023' }))) as AiBudgetSummary
+    expect(s.spent.codex_indicative_usd).toBeCloseTo(5, 2)
+    expect(s.codex!.unpriced_months).toEqual(['2023-05'])
+  })
+
+  it('summary: a year whose only Codex usage is a credits-only record reports unknown spend, never $0', async () => {
+    const s = (await summaryGet(ev({ year: '2022' }))) as AiBudgetSummary
+    expect(s.codex!.unpriced_months).toEqual(['2022-09'])
+    expect(s.codex!.indicative_usd).toBeNull()
   })
 
   it('summary: a year with only unpriced Codex usage reports unknown spend, never $0', async () => {

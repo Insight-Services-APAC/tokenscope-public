@@ -18,7 +18,7 @@ import CcOverSoftCap from './CcOverSoftCap.vue'
 import CcPeopleBreakdownCard from './CcPeopleBreakdownCard.vue'
 import TierExposureCard from '../TierExposureCard.vue'
 import { fmtUsd } from '../../../composables/useFormat'
-import { BUDGET_LABEL, BUDGET_LABEL_PLURAL, BU_LABEL_LOWER, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
+import { BUDGET_LABEL, BUDGET_LABEL_PLURAL, BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { SPLIT_AXES, SPLIT_AXIS_LABELS, splitAxisGapReason, type SplitAxis } from '#shared/reports/split-axes'
 import type { ChargebackCoverage, DriverRow, OverSoftCapGroup, OverSoftCapRow } from '#shared/reports/types'
 import type { CostCentreDrill } from './cost-centre-view-types'
@@ -140,10 +140,10 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
     </nav>
 
     <p class="text-[11px] text-carbon-3 italic" data-testid="cc-drill-lane-note">
-      Burn = usage <span class="font-semibold not-italic">homed to this {{ BU_LABEL_LOWER }}</span> —
+      Burn = usage <span class="font-semibold not-italic">homed to this {{ BU_LABEL }}</span> —
       <span class="font-semibold not-italic">not</span> a person's total usage.
       <span v-if="chargebackLens" data-testid="cc-drill-lane-mismatch">
-        The headline above is what this {{ BU_LABEL_LOWER }} is
+        The headline above is what this {{ BU_LABEL }} is
         <span class="font-semibold not-italic">charged</span>; the tables below
         stay on <span class="font-semibold not-italic">attributed usage</span>,
         because there is no chargeback breakdown of who drove a charge. They do not
@@ -174,10 +174,10 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
       </span>
       <span v-if="hasAllocation" class="text-[12px] text-carbon-2">
         of <span class="font-semibold tabular-nums">{{ fmtUsd(drill.allocationUsd) }}</span>
-        allocated — <span class="italic">derived</span>, the roll-up of this {{ BU_LABEL_LOWER }}'s
+        allocated — <span class="italic">derived</span>, the roll-up of this {{ BU_LABEL }}'s
         {{ BUDGET_LABEL_PLURAL.toLowerCase() }}
       </span>
-      <span v-else class="text-[12px] text-carbon-3">no budget set for this {{ BU_LABEL_LOWER }}</span>
+      <span v-else class="text-[12px] text-carbon-3">no budget set for this {{ BU_LABEL }}</span>
       <span v-if="zeroBurnTagged" class="text-[11px] text-carbon-3 italic" data-testid="cc-drill-no-tagged">
         no tagged usage — burn counts only project-tagged usage
       </span>
@@ -208,7 +208,7 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
         <div class="text-sm font-semibold text-carbon-1">Burn by vendor</div>
         <InfoDot label="About burn by vendor">
           This is the attributed-usage burn, never the billed chargeback figure. Copilot
-          pooled usage carries no {{ BU_LABEL_LOWER }}, so it is outside this burn — a
+          pooled usage carries no {{ BU_LABEL }}, so it is outside this burn — a
           reader can see that money elsewhere and cannot find it here.
           <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
         </InfoDot>
@@ -239,9 +239,9 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
           <div class="text-sm font-semibold text-carbon-1">{{ BUDGET_LABEL_PLURAL }}</div>
           <InfoDot :label="`About ${BUDGET_LABEL_PLURAL.toLowerCase()}`">
             <span data-testid="cc-hero-budgets-note">
-              Every {{ BUDGET_LABEL.toLowerCase() }} this {{ BU_LABEL_LOWER }} owns that carried spend,
+              Every {{ BUDGET_LABEL.toLowerCase() }} this {{ BU_LABEL }} owns that carried spend,
               against its own allocation — each budget's spend, for the budgets
-              <span class="font-semibold">this {{ BU_LABEL_LOWER }} owns</span>.
+              <span class="font-semibold">this {{ BU_LABEL }} owns</span>.
             </span>
             <span class="mt-1.5 block" data-testid="cc-drill-project-axis-note">
               {{ BUDGET_LABEL_PLURAL }} total {{ fmtUsd(drill.budgets.headlineUsd) }} on their own
@@ -276,8 +276,8 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
           <div class="text-sm font-semibold text-carbon-1">People</div>
           <InfoDot label="About people">
             <span data-testid="cc-hero-people-note">
-              Everyone whose spend homed to this {{ BU_LABEL_LOWER }} — each person's spend
-              <span class="font-semibold">homed to this {{ BU_LABEL_LOWER }}</span>, not their total usage.
+              Everyone whose spend homed to this {{ BU_LABEL }} — each person's spend
+              <span class="font-semibold">homed to this {{ BU_LABEL }}</span>, not their total usage.
             </span>
           </InfoDot>
         </div>
@@ -320,7 +320,7 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
         :headline-usd="split.headlineUsd"
         :axis="splitAxis"
         :axis-options="SPLIT_OPTIONS"
-        :sumback-label="`this ${BU_LABEL_LOWER}'s burn`"
+        :sumback-label="`this ${BU_LABEL}'s burn`"
         :denominator-label="split.denominatorLabel"
         :value-column-label="windowLabel"
         :axis-note="split.axisNote"

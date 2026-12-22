@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CostCentreScope } from '#shared/reports/types'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = defineProps<{
   scope?: CostCentreScope | null
@@ -76,7 +76,7 @@ const groups = computed<OptionGroup[] | null>(() => {
     <b v-else-if="label" class="text-[15px] text-carbon" data-testid="cc-scope-label">{{ label }}</b>
 
     <span v-else class="text-[13px] text-carbon-3 italic" data-testid="cc-scope-none">
-      No {{ BU_LABEL_LOWER }} in your scope
+      No {{ BU_LABEL }} in your scope
     </span>
 
     <span v-if="regionCode" class="text-[11px] uppercase tracking-[0.6px] text-carbon-3">

@@ -75,9 +75,7 @@ const ResultBody: z.ZodType<CampaignResult> = z.object({
   guardrail: z.object({
     window: Range.nullable(),
     activeDevelopersPerWeek: BeforeAfter,
-    mergedPullRequestsPerWeek: BeforeAfter.nullable(),
     baselineDevelopers: Figure,
-    baselineMergedPullRequests: Figure,
   }),
 })
 

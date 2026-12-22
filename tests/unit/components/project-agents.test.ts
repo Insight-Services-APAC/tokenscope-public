@@ -94,3 +94,17 @@ describe('ProjectAgents with a missing USD figure', () => {
     expect(row.text()).toContain('Some days have no USD figure')
   })
 })
+
+describe('ProjectAgents resource name', () => {
+  const full = '/subscriptions/9a1e0000-0000-4000-8000-000000000001/resourcegroups/rg/providers/microsoft.cognitiveservices/accounts/acct-one'
+  const rows = section.this_month.agents.map((a) => (a.id === FOUNDRY ? { ...a, foundry_resource_id: full } : a))
+  const line = (agents: typeof section) =>
+    mount(ProjectAgents, { props: { agents }, global: { stubs: STUBS } }).get(`[data-testid="agent-row-${FOUNDRY}"] th span`)
+
+  it('shows the name, with the full id only as the tooltip when one was sent', () => {
+    const admin = line({ ...section, this_month: { ...section.this_month, agents: rows } })
+    expect(admin.text()).toBe('Foundry, acct-one')
+    expect(admin.attributes('title')).toBe(full)
+    expect(line(section).attributes('title')).toBeUndefined()
+  })
+})

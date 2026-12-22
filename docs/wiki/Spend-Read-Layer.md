@@ -24,13 +24,13 @@ Each returns rows plus the archive-floor disclosure.
 |---|---|---|
 | `spendModelMix` | money by model; a row with no model stays one row per reason | one project, a person or a clamp |
 | `spendModelSeries` | money by day and model | several windows in one read |
-| `spendBySurface` | Copilot CLI / IDE, code review and coding agent; a day that cannot be split returns as `unsplit` | one project or a person |
+| `spendBySurface` | Copilot CLI / IDE, code review and coding agent; a day that cannot be split returns as `unsplit`; with `totalsOnly` the database adds the person-days up and only the totals come back | one project or a person |
 | `spendDaily` | money per day, partial for a day after the settled day | many projects in one read |
 | `spendByProject` | money per project; money on no project is its own row | many projects |
 | `spendByActivity` | money by kind of work, with the source's default applied | one project or a person |
 | `tierExposure` | money, tokens and interactions by model tier and, for Anthropic, context window; the archive floor and its disclosure; the reason a row has no model | one finance scope and window, one snapshot |
 | `spendByToolBasis` | money by tool and how it reached the project (tagged by session, own default project, and the others) | one project |
-| `spendModelSeriesWithTaggedDays` | the series of two windows and the days that hold tagged money, in one scan when the bounds allow | one project |
+| `spendModelSeriesWithTaggedDays` | the series of two windows, the money by model over the first and the days of the second that hold tagged money, in one scan when the bounds allow | one project |
 
 The Region report's Top models card reads `spendModelMix` with a clamp scope, so Copilot money is named by canonical model on a billed day. A day whose model split TokenScope does not hold stays one row with the reason `provider-day-grain`. The tier card's copy (unit, whether money is banded, the day-grain note) comes from the capability table (`exposureKind`, `exposureUnit`, `exposureNote`), never from a provider name. Billed copy for a source nothing can be billed for (every connected GitHub organisation NFR) comes from `notChargeableNote` through `server/billed/github-chargeability.ts`: "No chargeable Copilot organisation is connected, so there is no billed Copilot amount." It replaces "no bill received yet" and "N days not settled yet"; no billed figure changes.
 

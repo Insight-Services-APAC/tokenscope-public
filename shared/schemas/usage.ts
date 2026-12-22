@@ -145,6 +145,8 @@ export const ProjectCard = z.object({
   spark: z.array(ProjectSparkDay),
   ended_before_period: z.boolean().optional(),
   dollars_incomplete: z.string().optional(),
+  // why(invariant): present when the month's total leaves out usage with no price: mtd_cost_usd is then a floor, read as "at least".
+  lower_bound: z.literal(true).optional(),
   // why(invariant): the three agent fields appear only when the agent run cost source is on and they say something, so with it off the card is unchanged.
   agent_incomplete: z.literal(true).optional(),
   filling_estimate_usd: z.string().optional(),

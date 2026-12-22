@@ -5,6 +5,7 @@ import { resolveServerClock, utcDayOfMonth } from '../../../shared/reports/clock
 import { getMyUsage } from '../../utils/me-queries'
 import { resolveRollupGate } from '../../usage/rollup-gate'
 import { loadMyProjectCards } from '../../usage/my-project-cards'
+import { UNPRICED_USAGE_NOTE } from '../../../shared/usage/openai-surface'
 import { momPaceWindow } from '../../reporting/params'
 import { monthRangeUtc, monthKeyUtc, monthStartIso } from '../../utils/period'
 
@@ -71,7 +72,7 @@ export async function loadReaderFigures(tx: Tx, teammateId: string, now: Date): 
         name: c.display_name,
         spentUsd: Number(c.mtd_cost_usd),
         budgetUsd: budget > 0 ? budget : null,
-        incomplete: c.dollars_incomplete ?? null,
+        incomplete: c.dollars_incomplete ?? (c.lower_bound ? UNPRICED_USAGE_NOTE : null),
         exhaustsOn: c.projected_exhaustion_date ?? null,
       })
     }

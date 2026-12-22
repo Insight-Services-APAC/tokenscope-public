@@ -45,6 +45,7 @@ export default defineEventHandler(async (event) => {
           ...(claudeQuota ? { quotaUsageUsd: claudeQuota.usd, quotaAssignedUsd: claudeQuota.assignedUsd } : {}),
           baseAllowanceUsd: usage.base_allowance_usd,
           allocationUsd: usage.total_allocation_usd,
+          quotaIsGuide: usage.quota_is_guide,
           quotaUsd: usage.total_quota_usd,
           assignedUsageUsd: usage.assigned_cost_usd,
           now,

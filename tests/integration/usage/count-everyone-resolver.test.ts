@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach } from 'vitest'
 import postgres from 'postgres'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { sql, type SQL } from 'drizzle-orm'
+import { ladderEndedProjectSql, ladderSharesSql, unplacedMoneyShareSql } from '../../../server/usage/ladder'
+import { projectLastDaySql } from '../../../server/projects/end-date'
 
 let t: TestDb
 let region = ''
@@ -790,6 +796,92 @@ describe('the preview switch: off means assignments and defaults place nothing',
     expect(await resolved(person.n2)).toEqual(frozen)
     expect(await resolved(person.n1)).toEqual({ 'PA/assigned': 30 })
     await expectCountedOnce()
+  })
+})
+
+describe("a project's last day: the day before its exclusive end", () => {
+  async function addProjectEnding(code: string, endIso: string): Promise<string> {
+    const [r] = await t.client<{ id: string }[]>`
+      INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id, end_date)
+      VALUES (${code}, ${'h-' + code}, ${code}, 'internal', ${region}::uuid, ${unit.fin}::uuid, ${endIso}::timestamptz)
+      RETURNING id::text AS id`
+    return r.id
+  }
+  const one = async <T extends Record<string, unknown>>(q: SQL): Promise<T> => [...(await t.db.execute<T>(q))][0]!
+  const ladderOn = async (p: string, day: string) => {
+    const who = sql`${p}::uuid`
+    const tool = sql`'claude-code'::text`
+    const d = sql`${day}::date`
+    const shares = [...(await t.db.execute<{ code: string; live: boolean; ended: boolean }>(sql`SELECT s.code, s.live, s.ended FROM ${ladderSharesSql(who, tool, d)} s`))]
+    const { share } = await one<{ share: string }>(sql`SELECT ${unplacedMoneyShareSql(who, tool, d, sql`NULL::text`)}::text AS share`)
+    const { code } = await one<{ code: string | null }>(sql`SELECT ${ladderEndedProjectSql(who, tool, d)} AS code`)
+    return { shares, unplaced: Number(share), endedProject: code }
+  }
+
+  it('project_last_day: 1 Mar 00:00 UTC is 28 Feb; any later instant of 1 Mar is 1 Mar; an open end is NULL', async () => {
+    const cases: [string | null, string | null][] = [
+      ['2026-03-01T00:00:00Z', '2026-02-28'],
+      ['2028-03-01T00:00:00Z', '2028-02-29'],
+      ['2026-03-01T10:00:00+10:00', '2026-02-28'],
+      ['2026-03-01T00:00:00.000001Z', '2026-03-01'],
+      ['2026-03-01T12:00:00Z', '2026-03-01'],
+      ['2026-02-28T23:59:59.999999Z', '2026-02-28'],
+      [null, null],
+    ]
+    for (const [end, last] of cases) {
+      const { d } = await one<{ d: string | null }>(sql`SELECT ${projectLastDaySql(sql`${end}::timestamptz`)}::text AS d`)
+      expect([end, d]).toEqual([end, last])
+    }
+  })
+
+  it('an assignment on a project ending at 00:00 keeps the day before and leaves the end day itself; the ladder reads the same', async () => {
+    const p = await addProjectEnding('PLD', `${D[1]}T00:00:00Z`)
+    await assign({ shares: [[p, 100]], people: [person.n2], from: D[0] })
+    expect(await resolved(person.n2)).toEqual({ 'PLD/assigned': 10, '-/none': 20 })
+    const before = await ladderOn(person.n2, D[0])
+    expect(before).toEqual({ shares: [{ code: 'PLD', live: true, ended: true }], unplaced: 0, endedProject: 'PLD' })
+    const endDay = await ladderOn(person.n2, D[1])
+    expect(endDay).toEqual({ shares: [{ code: 'PLD', live: false, ended: true }], unplaced: 1, endedProject: null })
+    const { frozen } = await one<{ frozen: string }>(sql`SELECT project_ended_day(${p}::uuid)::text AS frozen`)
+    expect(frozen).toBe(D[0])
+    await expectCountedOnce()
+  })
+
+  it('leaving freezes the share through its last day only', async () => {
+    const p = await addProjectEnding('PLD2', `${D[1]}T00:00:00Z`)
+    const a = await assign({ shares: [[p, 60], [proj.A, 40]], people: [person.n1], from: D[0] })
+    expect(await resolved(person.n1)).toEqual({ 'PLD2/assigned': 6, 'PA/assigned': 12, '-/none': 12 })
+    await leave(a, person.n1)
+    expect(await resolved(person.n1)).toEqual({ 'PLD2/assigned': 6, '-/none': 24 })
+    await expectCountedOnce()
+  })
+
+  it('the migration gives the end day a frozen share held to what comes next for that person', async () => {
+    const p = await addProjectEnding('PLD5', `${D[1]}T00:00:00Z`)
+    const a = await assign({ shares: [[p, 100]], units: [unit.ops], from: D[0] })
+    await leave(a, person.n2)
+    await assign({ shares: [[proj.A, 100]], people: [person.n2], from: D[1] })
+    await t.client`UPDATE usage_effective SET period = daterange(${D[2]}::date, upper(period))
+      WHERE teammate_id = ${person.n2}::uuid AND shares @> jsonb_build_array(jsonb_build_object('p', ${proj.A}::text))`
+    await t.client`UPDATE usage_effective SET period = daterange(${D[0]}::date, ${D[2]}::date)
+      WHERE teammate_id = ${person.n2}::uuid AND shares @> jsonb_build_array(jsonb_build_object('p', ${p}::text))`
+    expect(await resolved(person.n2)).toEqual({ 'PLD5/assigned': 10, '-/none': 10, 'PA/assigned': 10 })
+    const file = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../drizzle/migrations/0265_project_last_day.sql'), 'utf8')
+    await t.client.unsafe(file.slice(file.indexOf('SELECT usage_resolve_people(')))
+    expect(await resolved(person.n2)).toEqual({ 'PLD5/assigned': 10, 'PA/assigned': 20 })
+    await expectCountedOnce()
+  })
+
+  it("the migration asks the rollup to rebuild the end day of each project ending at 00:00, for the people its shares name", async () => {
+    const p = await addProjectEnding('PLD3', `${D[1]}T00:00:00Z`)
+    const q = await addProjectEnding('PLD4', `${D[1]}T12:00:00Z`)
+    await assign({ shares: [[p, 50], [q, 50]], people: [person.n2], from: D[0] })
+    await t.client`DELETE FROM usage_rollup_rebuild`
+    const file = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../drizzle/migrations/0265_project_last_day.sql'), 'utf8')
+    await t.client.unsafe(file.slice(file.indexOf("SELECT request_rollup_rebuild('project-last-day:'")))
+    const asked = await t.client<{ k: string; people: string[]; first_day: string; last_day: string }[]>`
+      SELECT dedupe_key AS k, people::text[] AS people, first_day::text AS first_day, last_day::text AS last_day FROM usage_rollup_rebuild ORDER BY 1`
+    expect(asked).toEqual([{ k: `project-last-day:${p}`, people: [person.n2], first_day: D[1], last_day: D[1] }])
   })
 })
 

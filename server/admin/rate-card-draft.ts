@@ -1,6 +1,6 @@
 import { createError } from 'h3'
 import { z } from 'zod'
-import { EffectiveRangeSchema, parseBound } from '../utils/allocation-validation'
+import { OpenEndRangeSchema, parseBound } from '../utils/allocation-validation'
 import { RATE_CARD_MAX_LINES } from '../../shared/admin/rate-card-lines'
 
 export const RateCardLineSchema = z.object({
@@ -32,7 +32,7 @@ export const RateCardBody = z.object({
     .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
     .nullable()
     .optional(),
-  effective: EffectiveRangeSchema.refine((v: string) => {
+  effective: OpenEndRangeSchema.refine((v: string) => {
     const m = /^\[([^,]+),([^)]*)\)$/.exec(v)
     if (!m) return true
     const midnightUtc = (s: string) => {

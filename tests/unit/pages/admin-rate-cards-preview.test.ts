@@ -116,3 +116,51 @@ describe('rate card preview requests', () => {
     expect(stub.text()).toBe('idle|222')
   })
 })
+
+async function filledDraft() {
+  vi.useFakeTimers()
+  const w = mountPage()
+  await flushPromises()
+  await w.get('[data-testid="rate-card-new"]').trigger('click')
+  await flushPromises()
+  await w.get('[data-testid="rc-scope-key"]').setValue('acme:tool')
+  await w.get('[data-testid="rc-from"]').setValue('2027-01-01')
+  await w.get('[data-testid="rc-line-unit-0"]').setValue('input')
+  await w.get('[data-testid="rc-line-cost-0"]').setValue('3')
+  return w
+}
+
+describe('rate card end date', () => {
+  const submit = (w: VueWrapper) => w.get('[data-testid="rc-submit"]')
+  const sent = () => (pending.at(-1)!.body as unknown as { effective: string }).effective
+
+  it('is optional: a blank end previews and creates a card with no end', async () => {
+    const w = await filledDraft()
+    expect(w.text()).toContain('Effective to (optional')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(sent()).toBe('[2027-01-01T00:00:00Z,)')
+    await submit(w).trigger('click')
+    expect(pending).toHaveLength(2)
+    expect(sent()).toBe('[2027-01-01T00:00:00Z,)')
+  })
+
+  it('still refuses an end on or before the start', async () => {
+    const w = await filledDraft()
+    await w.get('[data-testid="rc-to"]').setValue('2027-01-01')
+    expect(submit(w).attributes('disabled')).toBeDefined()
+  })
+
+  it('does not read a half-typed end date as no end', async () => {
+    const w = await filledDraft()
+    Object.defineProperty(w.get('[data-testid="rc-to"]').element, 'validity', { value: { badInput: true } })
+    await submit(w).trigger('click')
+    await flushPromises()
+    expect(pending).toHaveLength(0)
+    expect(w.get('[data-testid="rate-card-create-error"]').text()).toContain('clear it for no end date')
+  })
+
+  it('names the organisation-wide tier', async () => {
+    const w = await filledDraft()
+    expect(w.get('[data-testid="rc-region"] option').text()).toBe('All regions (organisation card)')
+  })
+})

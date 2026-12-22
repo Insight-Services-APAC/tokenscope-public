@@ -23,6 +23,7 @@ import {
   ONE_PROJECT_PAGE,
   completeOneProjectSpend,
   projectAssignedFreshness,
+  projectTotalUsd,
 } from '../../../../usage/complete-spend'
 import { fetchProjectAllocation } from '../../../../usage/consumption'
 import { archivedThroughOnce, spendModelMix, toModelRows } from '../../../../usage/spend'
@@ -187,8 +188,10 @@ export default defineEventHandler(async (event) => {
         )
 
         const agentTotal = agentTotals.get(admission.project.id)
-        const windowCostUsd = spend.costUsd + (agentTotal?.costUsd ?? 0)
+        const windowCostUsd = projectTotalUsd(spend, agentTotal?.costUsd ?? 0)
         const incomplete = combinedIncompleteNote(m365IncompleteNote(spend.m365?.unpricedMonths), agentTotal?.incomplete ?? [])
+        // why(invariant): a rate of a lower bound is one too, so it is rounded down here; the page can't undo a cent rounded up.
+        const burnPerDayUsd = projectTotalUsd({ ...spend, costUsd: windowCostUsd / elapsedDays })
         return {
           project: projectBlock,
           admitted_by: grants.project,
@@ -198,8 +201,9 @@ export default defineEventHandler(async (event) => {
           budget: {
             window_cost_usd: windowCostUsd.toFixed(2),
             allocation_usd: allocation.toFixed(2),
-            burn_per_day_usd: incomplete ? null : (windowCostUsd / elapsedDays).toFixed(2),
+            burn_per_day_usd: incomplete ? null : burnPerDayUsd.toFixed(2),
             ...(incomplete ? { dollars_incomplete: incomplete } : {}),
+            ...(spend.unpricedLeftOut ? { lower_bound: true as const } : {}),
             // why(invariant): window_cost_usd stays the budget total; the agents' part rides beside it so the placement bar gives it its own segment. Absent when the source is off or nothing is linked.
             ...(agentTotal ? { agent_cost_usd: agentTotal.costUsd.toFixed(2) } : {}),
           },

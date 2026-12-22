@@ -151,7 +151,7 @@ const STUBS = {
   UiEmptyState: true,
   UiFetchErrorBanner: true,
   UiFreshness,
-  UiPbar: { props: ['pct'], template: '<div data-testid="pbar" :data-pct="pct" />' },
+  UiPbar: { props: ['pct', 'guide'], template: '<div data-testid="pbar" :data-pct="pct" :data-guide="String(!!guide)" />' },
   UiToolPill: true,
   NuxtLink: passThrough('link'),
   Icon: true,
@@ -266,7 +266,7 @@ describe('dashboard — the budgeted card', () => {
     })
     expect(w.find('[data-testid="hero-primary-figure"]').text()).toContain('$822.20')
     expect(w.find('[data-testid="hero-no-budget-spend"]').text()).toBe(
-      'plus $23.10 on projects with no budget set',
+      'plus $23.10 on projects with no budget set for you',
     )
     expect(822.2 + 23.1).toBeCloseTo(845.3, 2)
     expect(w.find('[data-testid="month-band-total"]').text()).toBe('$990.25')
@@ -299,6 +299,40 @@ describe('dashboard — the budgeted card', () => {
     expect(w.find('[data-testid="hero-budgeted-share"]').text()).toBe(
       '27% of allocated · day 14 of 31',
     )
+  })
+
+  it('an even share is named as one, with no pace verdict; an amount a manager set keeps its verdict', async () => {
+    const w = await mountPage((f) => {
+      f.buckets = [
+        bucket('even', 'Shared one', '900.00', '300.00', { budget_share: 'even' }),
+        bucket('set', 'Split one', '900.00', '300.00', { budget_share: 'set' }),
+        bucket('left-out', 'Left out', '5.00', '0.00', { budget_share: 'unset' }),
+        bucket('zero', 'Set to nothing', '5.00', '0.00', { budget_share: 'set' }),
+      ] as unknown as typeof f.buckets
+      ;(f as Deep).quota_is_guide = true
+    })
+    const list = w.find('[data-testid="project-bucket-list"]').text()
+    expect(list).toContain('/ $300.00 even share')
+    expect(list).toContain('no share set for you')
+    expect(list).toContain('/ $0.00')
+    expect(list).not.toContain('no budget')
+    expect(w.find('[data-testid="pace-even"]').exists()).toBe(false)
+    expect(w.find('[data-testid="pace-projection-even"]').exists()).toBe(false)
+    expect(w.find('[data-testid="pace-set"]').exists()).toBe(true)
+    expect(w.find('[data-testid="hero-budgeted-share"]').text()).toContain('of your share')
+    expect(w.findAll('[data-testid="pbar"]').map((b) => b.attributes('data-guide')), 'the headline, then the even and the set row').toEqual(['true', 'true', 'false'])
+    expect(w.find('[data-testid="hero-primary-figure"]').text(), 'a $0 share is a share').toContain('$1,805.00')
+    expect(w.find('[data-testid="hero-no-budget-spend"]').text()).toContain('$5.00')
+  })
+
+  it('a person whose only share was set to $0 reads their spend against it, not "no budget allocated"', async () => {
+    const w = await mountPage((f) => {
+      f.buckets = [bucket('zero', 'Set to nothing', '5.00', '0.00', { budget_share: 'set' })] as unknown as typeof f.buckets
+      ;(f as Deep).total_allocation_usd = '0.00'
+    })
+    expect(w.find('[data-testid="hero-primary-figure"]').text().replace(/\s+/g, ' ')).toBe('$5.00 / $0.00')
+    expect(w.text()).not.toContain('no budget allocated')
+    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
   })
 
   it('projects the month end from the figure above it', async () => {
@@ -451,7 +485,7 @@ describe('dashboard — one lens, and no lens control', () => {
 
   it('the lists under the hero still name their lens', async () => {
     const w = await mountPage()
-    expect(w.text()).toContain('Attributed usage against allocated budgets')
+    expect(w.text()).toContain('Attributed usage against your share of each budget')
     expect(w.text()).toContain('Attributed usage categorised with an activity')
   })
 })

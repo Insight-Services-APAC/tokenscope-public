@@ -5,6 +5,7 @@ import type { SuggestionsResponse, WorklistResponse } from '../../shared/schemas
 import { WORKLIST_BULK_MAX_ITEMS, WORKLIST_LIST_LIMIT } from '../../shared/schemas/worklist'
 import { groupSuggested, suggestionLookup, type SuggestionGroup } from '../../shared/usage/suggestion-groups'
 import { suggestionReason } from '../../shared/usage/project-suggestion'
+import { UNPRICED_USAGE_NOTE } from '../../shared/usage/openai-surface'
 import { COPILOT_SURFACE_LABELS, type CopilotSurface } from '../../shared/usage/copilot-surface'
 import { loadUntaggedWorklist } from '../usage/untagged-worklist'
 import { suggestProjects } from '../usage/project-suggestions'
@@ -276,7 +277,7 @@ export async function askForBudget(
         budget_usd: card.allocation_usd,
         projected_exhaustion_date: card.projected_exhaustion_date,
         ended: card.ended,
-        ...(card.dollars_incomplete ? { amounts_incomplete: card.dollars_incomplete } : {}),
+        ...(card.dollars_incomplete || card.lower_bound ? { amounts_incomplete: card.dollars_incomplete ?? UNPRICED_USAGE_NOTE } : {}),
       },
     }
   }

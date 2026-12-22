@@ -167,9 +167,7 @@ export interface CheckpointResult {
 export interface Guardrail {
   window: DayRange | null
   activeDevelopersPerWeek: BeforeAfter
-  mergedPullRequestsPerWeek: BeforeAfter | null
   baselineDevelopers: number | null
-  baselineMergedPullRequests: number | null
 }
 
 export interface AudienceRef {

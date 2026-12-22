@@ -36,7 +36,7 @@ import type { ProviderState, OverSoftCapGroup, OverSoftCapRow } from '#shared/re
 import type { CostCentreCard as PnlCostCentreCard } from '#shared/schemas/cost-centres'
 import type { CostCentreReport, CostCentreDrill, CostCentreTrend } from './cost-centre/cost-centre-view-types'
 import type { SplitAxis } from '#shared/reports/split-axes'
-import { BU_LABEL, BU_LABEL_LOWER, BU_LABEL_LOWER_PLURAL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
+import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import UsageLateLine from './UsageLateLine.vue'
 import AssignedFreshnessNote from '../projects/AssignedFreshnessNote.vue'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
@@ -302,8 +302,8 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
       <UiFetchErrorBanner v-else-if="gridError" :error="error" />
       <ReportEmpty
         v-else-if="gridEmpty"
-        :headline="`No ${BU_LABEL_LOWER_PLURAL} in your scope for this period.`"
-        :sub="`When you own a ${BU_LABEL_LOWER} — or one sits in your org — its burn and budget risk appear here.`"
+        :headline="`No ${BU_LABEL_PLURAL} in your scope for this period.`"
+        :sub="`When you own a ${BU_LABEL} — or one sits in your org — its burn and budget risk appear here.`"
       />
       <div v-else-if="gridData && report" data-testid="cc-grid-data" class="space-y-6">
         <UsageLateLine :freshness="report.meta.usageFreshness" />
@@ -317,16 +317,16 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
             v-if="isChargeback"
             label="Total chargeback"
             :value="fmtUsd(totalChargeUsd)"
-            :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL_LOWER : BU_LABEL_LOWER_PLURAL}`"
-            :hint="`Cost-of-record cross-charged to these ${BU_LABEL_LOWER_PLURAL}`"
+            :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL : BU_LABEL_PLURAL}`"
+            :hint="`Cost-of-record cross-charged to these ${BU_LABEL_PLURAL}`"
             data-testid="cc-summary-primary"
           />
           <CcKpiTile
             v-else
             label="Total burn"
             :value="fmtUsd(summary.totalBurnUsd)"
-            :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL_LOWER : BU_LABEL_LOWER_PLURAL}`"
-            :hint="`Usage tagged to a ${BU_LABEL_LOWER}'s budgets`"
+            :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL : BU_LABEL_PLURAL}`"
+            :hint="`Usage tagged to a ${BU_LABEL}'s budgets`"
             data-testid="cc-summary-primary"
           />
           <CcKpiTile
@@ -370,7 +370,7 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
           </template>
         </div>
         <p class="text-[11px] text-carbon-3 italic" data-testid="cc-unattributed-gap-note">
-          Spend with no teammate reaches no {{ BU_LABEL_LOWER }}, so these totals do not sum to the
+          Spend with no teammate reaches no {{ BU_LABEL }}, so these totals do not sum to the
           whole-company figure.
         </p>
         <p
@@ -386,16 +386,16 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
         <slot v-if="isChargeback" name="chargeback-aside" />
 
         <div v-if="ownedErr" class="space-y-2" data-testid="cc-owned-projects-error">
-          <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_LOWER_PLURAL }}</h3>
+          <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_PLURAL }}</h3>
           <UiFetchErrorBanner :error="ownedError" />
         </div>
         <div v-else-if="ownedLoading" class="space-y-2" data-testid="cc-owned-projects-pending">
-          <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_LOWER_PLURAL }}</h3>
+          <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_PLURAL }}</h3>
           <ReportSkeleton :kpis="0" :rows="3" />
         </div>
         <div v-else-if="showOwnedProjects" class="space-y-2" data-testid="cc-owned-projects">
           <div class="flex items-baseline justify-between gap-3 flex-wrap">
-            <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_LOWER_PLURAL }}</h3>
+            <h3 class="text-sm font-semibold text-carbon-1">Projects in my {{ BU_LABEL_PLURAL }}</h3>
             <p class="text-[11px] text-carbon-3">Budget vs burn · select a project for its team</p>
           </div>
           <p v-if="ownedFreshness" class="-mt-1" data-testid="cc-owned-totals-freshness">

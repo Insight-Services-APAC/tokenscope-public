@@ -275,15 +275,30 @@ export async function reconcileUnaccountedUsage(
         withTokens: true,
         withModel: true,
       }) : sql`SELECT NULL::uuid AS teammate_id, NULL::date AS day, NULL::text AS tool, NULL::text AS model, 0::numeric AS otel_usd, 0::bigint AS otel_tokens WHERE FALSE`}),
+      -- why(perf): the provider's and telemetry's cells are stacked and paired by a window, never joined: the planner puts api_model at 1 or 2 rows, and at 1 it chose a nested loop that aggregated the day's telemetry again for every provider row
+      -- why(invariant): this is a left join from api_model: otel_model has at most one row a cell, so MAX reads that row, and the telemetry rows are dropped once they have been read
+      paired AS (
+        SELECT c.id, c.model, c.r_usd, c.r_tok, c.api_usd, c.api_tokens,
+               MAX(c.otel_usd) OVER cell AS otel_usd,
+               MAX(c.otel_tokens) OVER cell AS otel_tokens
+        FROM (
+          SELECT a.id, a.teammate_id, a.day, a.tool, a.model, a.r_usd, a.r_tok, a.api_usd, a.api_tokens,
+                 NULL::numeric AS otel_usd, NULL::numeric AS otel_tokens
+          FROM api_model a
+          UNION ALL
+          SELECT NULL::uuid, o.teammate_id, o.day, o.tool, o.model, NULL::numeric, NULL::bigint, NULL::numeric, NULL::numeric,
+                 o.otel_usd, o.otel_tokens
+          FROM otel_model o
+        ) c
+        WINDOW cell AS (PARTITION BY c.teammate_id, c.day, c.tool, c.model)
+      ),
       floored AS (
-        SELECT a.id, a.model,
-               a.r_usd, a.r_tok,
-               GREATEST(0, COALESCE(a.api_usd, 0) - COALESCE(o.otel_usd, 0)) AS f_usd,
-               GREATEST(0, COALESCE(a.api_tokens, 0) - COALESCE(o.otel_tokens, 0)) AS f_tok
-        FROM api_model a
-        LEFT JOIN otel_model o
-          ON o.teammate_id = a.teammate_id AND o.day = a.day AND o.tool = a.tool
-         AND o.model = a.model
+        SELECT id, model,
+               r_usd, r_tok,
+               GREATEST(0, COALESCE(api_usd, 0) - COALESCE(otel_usd, 0)) AS f_usd,
+               GREATEST(0, COALESCE(api_tokens, 0) - COALESCE(otel_tokens, 0)) AS f_tok
+        FROM paired
+        WHERE id IS NOT NULL
       ),
       alloc AS (
         SELECT id, model,
@@ -299,11 +314,17 @@ export async function reconcileUnaccountedUsage(
         SELECT id, model, cost_usd, tokens FROM alloc WHERE cost_usd > 0 OR tokens > 0
       ),
       gone AS (
+        -- why(perf): EXCEPT is one hash or one sort whatever the estimate; NOT EXISTS looped over every pair when wanted was guessed small, and NOT IN does when it is guessed too big to hash
         DELETE FROM unaccounted_usage_model m
-         USING parent p
-         WHERE m.unaccounted_usage_id = p.id
-           -- why(perf): NOT IN over a list the planner thinks is small is a hashed lookup; NOT EXISTS against the same misjudged list became a loop over every pair. Neither column is ever NULL, so the two mean the same
-           AND (m.unaccounted_usage_id, m.model) NOT IN (SELECT w.id, w.model FROM wanted w)
+         USING (
+           SELECT s.unaccounted_usage_id, s.model
+             FROM unaccounted_usage_model s
+             JOIN parent p ON p.id = s.unaccounted_usage_id
+           EXCEPT
+           SELECT w.id, w.model FROM wanted w
+         ) stale
+         WHERE m.unaccounted_usage_id = stale.unaccounted_usage_id
+           AND m.model = stale.model
         RETURNING m.unaccounted_usage_id AS id
       ),
       put AS (

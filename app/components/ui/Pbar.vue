@@ -1,16 +1,19 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { ragOf } from '../../composables/useRagState'
 
 const props = withDefaults(
   defineProps<{
     pct: number
     size?: 'sm' | 'lg' | 'xl'
+    guide?: boolean
   }>(),
-  { size: 'sm' },
+  { size: 'sm', guide: false },
 )
 
-const sev = ragOf(props.pct)
-const widthPct = Math.min(100, Math.max(0, props.pct * 100))
+// why(invariant): a share that is only a guide is not a limit, so its bar never takes a warning colour
+const sev = computed(() => (props.guide ? 'green' : ragOf(props.pct)))
+const widthPct = computed(() => Math.min(100, Math.max(0, props.pct * 100)))
 </script>
 
 <template>

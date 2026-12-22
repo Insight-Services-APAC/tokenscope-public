@@ -3,7 +3,7 @@ import { allocateHierarchy, gapNote, notChargeableNote, toCents, toDriverRows, t
 import type { SpendRow } from '../../../server/usage/spend/types'
 
 const row = (key: string, usd: number, extra: Partial<SpendRow> = {}): SpendRow => ({
-  key, label: key, dims: {}, usd, tokens: 0, interactions: 0, measured: true, unpricedTokens: 0, gaps: [], sources: [], ...extra,
+  key, label: key, dims: {}, usd, tokens: 0, interactions: 0, measured: true, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: [], ...extra,
 })
 
 describe('toCents', () => {

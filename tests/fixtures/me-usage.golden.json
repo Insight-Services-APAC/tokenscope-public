@@ -12,12 +12,13 @@
         "is_projection": true
       },
       "quota": {
-        "total_usd": "1600.00",
+        "total_usd": "100.00",
         "base_allowance_usd": "100.00",
-        "allocation_usd": "1500.00",
+        "allocation_usd": "0.00",
         "projection": {
-          "state": "not-at-this-pace"
-        }
+          "state": "shared"
+        },
+        "quota_is_guide": true
       }
     },
     "disclosure": {
@@ -58,16 +59,17 @@
     "month": {
       "spend_usd": "368.00",
       "tokens": 702000,
-      "quota_usd": "1600.00",
+      "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
-      "allocation_usd": "1500.00",
+      "allocation_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
         "days_in_month": 31,
         "method": "linear-mtd",
         "is_projection": true
-      }
+      },
+      "quota_is_guide": true
     },
     "window_days": 30,
     "series": [
@@ -149,35 +151,38 @@
           "is_active_now": false,
           "source": "assigned",
           "ended": false,
-          "tools": []
+          "tools": [],
+          "budget_share": "no-budget"
         },
         {
           "project_code": "PROJ-DELIVERYX",
           "display_name": "Delivery X",
           "cost_usd": "250.00",
           "tokens": 500000,
-          "allocation_total_usd": "1000.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         },
         {
           "project_code": "PROJ-SCHOLARSHIP",
           "display_name": "Scholarship",
           "cost_usd": "118.00",
           "tokens": 202000,
-          "allocation_total_usd": "500.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         }
       ],
       "tagged_spend": [],
@@ -481,16 +486,17 @@
     "month": {
       "spend_usd": "368.00",
       "tokens": 702000,
-      "quota_usd": "1600.00",
+      "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
-      "allocation_usd": "1500.00",
+      "allocation_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
         "days_in_month": 31,
         "method": "linear-mtd",
         "is_projection": true
-      }
+      },
+      "quota_is_guide": true
     },
     "window_days": 30,
     "series": [
@@ -572,35 +578,38 @@
           "is_active_now": false,
           "source": "assigned",
           "ended": false,
-          "tools": []
+          "tools": [],
+          "budget_share": "no-budget"
         },
         {
           "project_code": "PROJ-DELIVERYX",
           "display_name": "Delivery X",
           "cost_usd": "250.00",
           "tokens": 500000,
-          "allocation_total_usd": "1000.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         },
         {
           "project_code": "PROJ-SCHOLARSHIP",
           "display_name": "Scholarship",
           "cost_usd": "118.00",
           "tokens": 202000,
-          "allocation_total_usd": "500.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         }
       ],
       "tagged_spend": [],
@@ -862,12 +871,13 @@
         "is_projection": true
       },
       "quota": {
-        "total_usd": "1600.00",
+        "total_usd": "100.00",
         "base_allowance_usd": "100.00",
-        "allocation_usd": "1500.00",
+        "allocation_usd": "0.00",
         "projection": {
-          "state": "not-at-this-pace"
-        }
+          "state": "shared"
+        },
+        "quota_is_guide": true
       }
     },
     "disclosure": {
@@ -908,16 +918,17 @@
     "month": {
       "spend_usd": "368.00",
       "tokens": 702000,
-      "quota_usd": "1600.00",
+      "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
-      "allocation_usd": "1500.00",
+      "allocation_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
         "days_in_month": 31,
         "method": "linear-mtd",
         "is_projection": true
-      }
+      },
+      "quota_is_guide": true
     },
     "window_days": 30,
     "series": [
@@ -999,35 +1010,38 @@
           "is_active_now": false,
           "source": "assigned",
           "ended": false,
-          "tools": []
+          "tools": [],
+          "budget_share": "no-budget"
         },
         {
           "project_code": "PROJ-DELIVERYX",
           "display_name": "Delivery X",
           "cost_usd": "250.00",
           "tokens": 500000,
-          "allocation_total_usd": "1000.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         },
         {
           "project_code": "PROJ-SCHOLARSHIP",
           "display_name": "Scholarship",
           "cost_usd": "118.00",
           "tokens": 202000,
-          "allocation_total_usd": "500.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         }
       ],
       "tagged_spend": [],
@@ -1324,12 +1338,13 @@
         "is_projection": true
       },
       "quota": {
-        "total_usd": "1600.00",
+        "total_usd": "100.00",
         "base_allowance_usd": "100.00",
-        "allocation_usd": "1500.00",
+        "allocation_usd": "0.00",
         "projection": {
-          "state": "not-at-this-pace"
-        }
+          "state": "shared"
+        },
+        "quota_is_guide": true
       }
     },
     "disclosure": {
@@ -1370,16 +1385,17 @@
     "month": {
       "spend_usd": "368.00",
       "tokens": 702000,
-      "quota_usd": "1600.00",
+      "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
-      "allocation_usd": "1500.00",
+      "allocation_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
         "days_in_month": 31,
         "method": "linear-mtd",
         "is_projection": true
-      }
+      },
+      "quota_is_guide": true
     },
     "window_days": 30,
     "series": [
@@ -1461,35 +1477,38 @@
           "is_active_now": false,
           "source": "assigned",
           "ended": false,
-          "tools": []
+          "tools": [],
+          "budget_share": "no-budget"
         },
         {
           "project_code": "PROJ-DELIVERYX",
           "display_name": "Delivery X",
           "cost_usd": "250.00",
           "tokens": 500000,
-          "allocation_total_usd": "1000.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         },
         {
           "project_code": "PROJ-SCHOLARSHIP",
           "display_name": "Scholarship",
           "cost_usd": "118.00",
           "tokens": 202000,
-          "allocation_total_usd": "500.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         }
       ],
       "tagged_spend": [],
@@ -1752,12 +1771,13 @@
         "is_projection": true
       },
       "quota": {
-        "total_usd": "1600.00",
+        "total_usd": "100.00",
         "base_allowance_usd": "100.00",
-        "allocation_usd": "1500.00",
+        "allocation_usd": "0.00",
         "projection": {
-          "state": "not-at-this-pace"
-        }
+          "state": "shared"
+        },
+        "quota_is_guide": true
       }
     },
     "disclosure": {
@@ -1798,16 +1818,17 @@
     "month": {
       "spend_usd": "368.00",
       "tokens": 702000,
-      "quota_usd": "1600.00",
+      "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
-      "allocation_usd": "1500.00",
+      "allocation_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
         "days_in_month": 31,
         "method": "linear-mtd",
         "is_projection": true
-      }
+      },
+      "quota_is_guide": true
     },
     "window_days": 30,
     "series": [
@@ -1889,35 +1910,38 @@
           "is_active_now": false,
           "source": "assigned",
           "ended": false,
-          "tools": []
+          "tools": [],
+          "budget_share": "no-budget"
         },
         {
           "project_code": "PROJ-DELIVERYX",
           "display_name": "Delivery X",
           "cost_usd": "250.00",
           "tokens": 500000,
-          "allocation_total_usd": "1000.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         },
         {
           "project_code": "PROJ-SCHOLARSHIP",
           "display_name": "Scholarship",
           "cost_usd": "118.00",
           "tokens": 202000,
-          "allocation_total_usd": "500.00",
+          "allocation_total_usd": "0.00",
           "allocation_mode": "shared_pool",
           "is_active_now": false,
           "source": "contributed",
           "ended": false,
           "tools": [
             "claude-code"
-          ]
+          ],
+          "budget_share": "unset"
         }
       ],
       "tagged_spend": [],

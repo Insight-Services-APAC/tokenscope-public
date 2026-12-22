@@ -3,7 +3,7 @@ import { foldGroups, type RawGroup } from '../../../server/usage/spend/core'
 
 const g = (o: Partial<RawGroup>): RawGroup => ({
   dims: {}, model: null, modelLabel: null, qualifier: null, provenance: null, reason: null,
-  usd: 0, tokens: 0, interactions: 0, unpriced: 0, tools: [], agg: {}, ...o,
+  usd: 0, tokens: 0, interactions: 0, unpriced: 0, unpricedRecords: 0, tools: [], agg: {}, ...o,
 })
 const fold = (raw: RawGroup[]) => foldGroups(raw, () => ({ key: 'k', label: 'k' }))[0]!
 

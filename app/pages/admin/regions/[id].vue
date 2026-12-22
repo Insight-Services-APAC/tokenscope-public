@@ -5,6 +5,7 @@ import { useResultToast } from '../../../composables/useResultToast'
 import { fmtInstant } from '../../../composables/useFormat'
 import { formatMonthWords } from '#shared/format/month-words'
 import { lifecycleWarnings } from '#shared/override-warnings'
+import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { warningFromError } from '../../../utils/warning-from-error'
 import { computed, ref, watch, type ComponentPublicInstance } from 'vue'
 import { consola } from 'consola'
@@ -31,7 +32,6 @@ import {
 } from '#shared/people/people-kind'
 import { blankIfEmpty, regionName, unitName } from '#shared/admin/names'
 import { regionAttributeLabel } from '#shared/placement/region-attributes'
-import { BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { useViewerZone } from '../../../composables/useViewerZone'
 
 const { timeZone: viewerZone } = useViewerZone()
@@ -592,7 +592,7 @@ async function refreshAfterPlacement() {
     <AdminResultToast :toast="toast" testid="region-detail-toast" @dismiss="dismissToast" />
 
     <div class="grid grid-cols-1 md:grid-cols-4 gap-5 mb-8" data-testid="admin-kpi-row">
-      <UiKpi accent="harmony" label="Org units" :value="String(region.counts.org_units ?? 0)" :sub="`across ${region.counts.bus ?? 0} business ${region.counts.bus === 1 ? 'unit' : 'units'}`" />
+      <UiKpi accent="harmony" label="Org units" :value="String(region.counts.org_units ?? 0)" :sub="`across ${region.counts.bus ?? 0} ${region.counts.bus === 1 ? BU_LABEL : BU_LABEL_PLURAL}`" />
       <UiKpi accent="vision" label="Teammates" :value="String(region.counts.teammates ?? 0)" sub="in this region" />
       <UiKpi accent="hunger" label="Projects" :value="String(region.counts.projects ?? 0)" :sub="`${region.counts.projects_onboarded ?? 0} onboarded · ${Math.max(0, (region.counts.projects ?? 0) - (region.counts.projects_onboarded ?? 0))} catalogue`" />
       <UiKpi accent="zeal" label="Connector status" :value="region.connector.status === 'configured' ? region.connector.label : 'None'" :sub="region.connector.status === 'configured' ? 'connected' : 'set up by hand'" />

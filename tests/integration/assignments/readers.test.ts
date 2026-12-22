@@ -575,10 +575,14 @@ describe('the project pages read assigned usage from the daily rollup', () => {
 
   it('the burn card\'s tagged days from the series scan are the tagged-days read, day for day, and the series is the pair\'s', async () => {
     const a = { startIso: `${D2}T00:00:00.000Z`, endIso: WINDOW.endIso }
+    const fromD1 = { startIso: `${D1}T00:00:00.000Z`, endIso: WINDOW.endIso }
     for (const opts of [ONE_PROJECT_PAGE, {}]) {
-      for (const [page, burn] of [[a, WINDOW], [WINDOW, a]] as const) {
-        const [sa, sb, tagged] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, opts)
+      // why(invariant): the project has 189.42 in the whole window, 50 of it from D1 on and nothing on D2, so a merged read that lost or doubled the money of the shorter window fails here.
+      for (const [page, burn, usd] of [[a, WINDOW, '0.00'], [fromD1, WINDOW, '50.00'], [WINDOW, a, '189.42'], [WINDOW, fromD1, '189.42']] as const) {
+        const [sa, sb, tagged, mix] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, opts)
         const [pa, pb] = await projectModelSeriesPair(t.db, P, page, burn, opts)
+        expect(cents(mix.reduce((sum, m) => sum + Number(m.cost_usd), 0))).toBe(usd)
+        expect(mix).toEqual(await projectModelMix(t.db, P, page, opts))
         expect(sa).toEqual(pa)
         expect(sb).toEqual(pb)
         expect([...tagged].sort()).toEqual([...(await projectTaggedDays(t.db, P, burn, opts))].sort())
@@ -606,8 +610,10 @@ describe('the project pages read assigned usage from the daily rollup', () => {
       expect([...(await projectTaggedDays(t.db, P, late, {}))]).toContain(D2)
       expect([...(await projectTaggedDays(t.db, P, late, gated))]).not.toContain(D2)
       for (const [page, burn] of [[early, late], [late, early]] as const) {
-        const [sa, sb, tagged] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, gated)
+        const [sa, sb, tagged, mix] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, gated)
         const [pa, pb] = await projectModelSeriesPair(t.db, P, page, burn, gated)
+        // why(invariant): the money by model is what its own window reads alone, under the same gate, so it adds up to the page's total even while a late tag is not in the rollup yet.
+        expect(mix).toEqual(await projectModelMix(t.db, P, page, gated))
         expect(sa).toEqual(pa)
         expect(sb).toEqual(pb)
         expect([...tagged].sort()).toEqual([...(await projectTaggedDays(t.db, P, burn, gated))].sort())

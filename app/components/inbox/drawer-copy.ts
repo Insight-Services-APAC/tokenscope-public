@@ -176,7 +176,7 @@ export function drawerCopy(
           },
           {
             heading: 'What it means',
-            text: 'Usage recorded after that day, and after any grace period your admins set, is not charged to this project. TokenScope will ask you to re-tag it.',
+            text: 'Usage recorded from then on, after any grace period your admins set, is not charged to this project. TokenScope will ask you to re-tag it.',
           },
           {
             heading: 'What to do',

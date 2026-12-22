@@ -13,7 +13,7 @@ import AdminDataTable from '../../components/admin/AdminDataTable.vue'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { rateCardBasis, rateCardDay, rateCardPeriod, rateCardScopeLabel, rateCardStatus } from '../../utils/rate-card-words'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface CardRow extends Record<string, unknown> {
@@ -202,6 +202,7 @@ watch(newRegionId, () => {
 })
 const newFrom = ref('')
 const newTo = ref('')
+const toInput = ref<HTMLInputElement | null>(null)
 const newBasis = ref<'list' | 'negotiated' | 'invoice-derived'>('list')
 const newNote = ref('')
 const newLines = ref<LineDraft[]>([{ unit: '', qty: '1000000', cost: '', model: '' }])
@@ -256,7 +257,7 @@ function lineValid(l: LineDraft): boolean {
 const draftValid = computed(() => {
   if (!/^[a-z0-9-]+:[a-z0-9-]+$/.test(newScopeKey.value)) return false
   if (!isOrgWide.value && !newRegionId.value) return false
-  if (!newFrom.value || !newTo.value || newFrom.value >= newTo.value) return false
+  if (!newFrom.value || (newTo.value && newFrom.value >= newTo.value)) return false
   if (newLines.value.length < 1 || newLines.value.length > RATE_CARD_MAX_LINES) return false
   return newLines.value.every(lineValid)
 })
@@ -267,7 +268,7 @@ function draftBody() {
     scope_key: newScopeKey.value,
     region_id: newRegionId.value || null,
     cou_id: newCouId.value || null,
-    effective: `[${newFrom.value}T00:00:00Z,${newTo.value}T00:00:00Z)`,
+    effective: `[${newFrom.value}T00:00:00Z,${newTo.value ? `${newTo.value}T00:00:00Z` : ''})`,
     basis: newBasis.value,
     provenance: {
       source: 'admin-ui',
@@ -338,6 +339,11 @@ onBeforeUnmount(clearPreview)
 
 async function createCard() {
   if (!canSubmit.value) return
+  // why(invariant): a half-typed date reads as blank, which would create a card with no end that cannot be edited.
+  if (toInput.value?.validity?.badInput) {
+    createErrorMsg.value = 'Finish the "Effective to" date, or clear it for no end date.'
+    return
+  }
   saving.value = true
   createErrorMsg.value = null
   try {
@@ -362,7 +368,7 @@ async function createCard() {
     <UiPageHead
       eyebrow="Data"
       title="Rate cards"
-:sub="`The prices that usage is costed from, by tool, region or ${BU_LABEL_LOWER}, and period. A card is never edited or deleted: add a new card, or retire a wrong one.`"
+:sub="`The prices that usage is costed from, by tool, region or ${BU_LABEL}, and period. A card is never edited or deleted: add a new card, or retire a wrong one.`"
     >
       <template #actions>
         <UiButton kind="primary" size="sm" data-testid="rate-card-new" @click="showCreate = true">
@@ -403,7 +409,7 @@ async function createCard() {
               <span
                 v-if="asCard(row).cou_id"
                 class="ml-1.5 text-carbon-2"
-                :title="`Prices only the people in this ${BU_LABEL_LOWER}, before the region's card.`"
+                :title="`Prices only the people in this ${BU_LABEL}, before the region's card.`"
                 :data-testid="`rate-card-bu-${asCard(row).id}`"
               >{{ unitLabel(asCard(row)) }}</span>
             </td>
@@ -537,7 +543,7 @@ async function createCard() {
                 class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony disabled:bg-calm/30"
                 data-testid="rc-region"
               >
-                <option v-if="isOrgWide" value="">Global (all regions)</option>
+                <option v-if="isOrgWide" value="">All regions (organisation card)</option>
                 <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ r.display_name }}</option>
               </select>
               <UiAuxFetchError
@@ -564,12 +570,12 @@ async function createCard() {
               </select>
               <UiAuxFetchError
                 :error="unitsError"
-                :label="`${BU_LABEL_LOWER}s`"
+                :label="`${BU_LABEL}s`"
                 testid="rc-bu-error"
                 @retry="refreshUnits"
               />
               <p class="text-[11px] text-carbon-3 mt-1">
-                A {{ BU_LABEL_LOWER }} card prices the people in that {{ BU_LABEL_LOWER }} before the region's card.
+                A {{ BU_LABEL }} card prices the people in that {{ BU_LABEL }} before the region's card.
               </p>
             </div>
             <div>
@@ -583,14 +589,17 @@ async function createCard() {
               >
             </div>
             <div>
-              <label for="rc-to" class="text-[12px] font-semibold text-carbon">Effective to (the day it stops, not included)</label>
+              <label for="rc-to" class="text-[12px] font-semibold text-carbon">Effective to (optional; the day it stops, not included)</label>
               <input
                 id="rc-to"
+                ref="toInput"
                 v-model="newTo"
+                aria-describedby="rc-to-help"
                 type="date"
                 class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
                 data-testid="rc-to"
               >
+              <p id="rc-to-help" class="text-[11px] text-carbon-3 mt-1">Leave blank for no end date.</p>
             </div>
             <div>
               <label for="rc-basis" class="text-[12px] font-semibold text-carbon">Price type</label>

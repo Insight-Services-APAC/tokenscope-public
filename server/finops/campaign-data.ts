@@ -149,38 +149,6 @@ export async function fetchCampaignUsage(
   return { audience, rest: withRest ? rest : null, activePeopleWeeks, activePeople }
 }
 
-export const MERGED_PULL_REQUESTS_PATH = ['record', 'pull_requests', 'total_merged'] as const
-
-// why(provider): GitHub's per-user daily Copilot report gives merged pull requests as pull_requests.total_merged, only when the user's client telemetry is present; the App-mode ledger keeps the whole record under raw.record, possibly as an array when one person holds two logins.
-// why(invariant): the field is read only where a row carries it as a number, and a window where no row carries it is unknown (null), never zero.
-export async function fetchMergedPullRequests(db: Db, members: SQL, range: DayRange): Promise<number | null> {
-  const [row] = [
-    ...(await db.execute<{ rows_with: number; merged: string }>(sql`
-      WITH latest AS (
-        SELECT DISTINCT ON (r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id) r.raw
-          FROM reconciliation_record r
-         WHERE r.provider = 'github'
-           AND r.scope = 'teammate'
-           AND r.teammate_id IN (${members})
-           AND r.status NOT IN ('rejected', 'superseded')
-           AND r.period_date >= ${range.from}::date
-           AND r.period_date <= ${range.to}::date
-         ORDER BY r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id,
-                  CASE r.status WHEN 'applied' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END,
-                  r.computed_at DESC
-      ), field AS (
-        SELECT e.env #> ${sql.param([...MERGED_PULL_REQUESTS_PATH])}::text[] AS v
-          FROM latest l
-          CROSS JOIN LATERAL jsonb_array_elements(
-            CASE jsonb_typeof(l.raw) WHEN 'array' THEN l.raw ELSE jsonb_build_array(l.raw) END) AS e(env)
-      )
-      SELECT count(*) FILTER (WHERE jsonb_typeof(v) = 'number')::int AS rows_with,
-             COALESCE(sum((v #>> '{}')::numeric) FILTER (WHERE jsonb_typeof(v) = 'number'), 0)::text AS merged
-        FROM field`)),
-  ]
-  return row && row.rows_with > 0 ? Number(row.merged) : null
-}
-
 const LEVER_LOW: Record<DollarLever, SQL> = {
   R1: sql.raw('f.r1_low_usd'),
   R2: sql.raw('f.r2_low_usd'),

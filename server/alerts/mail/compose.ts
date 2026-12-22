@@ -52,6 +52,7 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const dayLabel = (iso: string) => `${Number(iso.slice(8, 10))} ${MONTHS[Number(iso.slice(5, 7)) - 1]}`
 
 function projectLine(p: FigureProject): string {
+  if (p.incomplete && !(p.spentUsd > 0)) return `${p.name}: spend not known yet, ${p.budgetUsd === null ? 'no budget set' : `against a budget of ${money(p.budgetUsd)}`} (${p.incomplete}).`
   const spent = `${p.incomplete ? 'at least ' : ''}${money(p.spentUsd)}`
   if (p.budgetUsd === null) return `${p.name}: ${spent} spent, no budget set.`
   const head = `${p.name}: ${spent} of ${money(p.budgetUsd)}`

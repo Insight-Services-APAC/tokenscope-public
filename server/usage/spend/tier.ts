@@ -77,6 +77,7 @@ async function codexRows(tx: SpendTx, src: CodexSource, from: string, to: string
       interactions: 0,
       measured: !unplaced,
       unpricedTokens: r.unpriced ? tokens : 0,
+      unpricedRecords: 0,
       gaps: [],
       sources: exposureSourcesOf(OPENAI_LANE),
       provider: OPENAI_LANE,
@@ -98,7 +99,7 @@ function foldFacts(facts: readonly FactRow[], band: (model: string | null) => st
     if (!row) {
       row = {
         key, label: model ?? 'No model', dims: { day: f.day, model }, usd: 0, tokens: 0, interactions: 0,
-        measured: model !== null, unpricedTokens: 0, gaps: [], sources: exposureSourcesOf(f.provider),
+        measured: model !== null, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: exposureSourcesOf(f.provider),
         provider: f.provider, tier: band(model), contextWindow: f.context_window,
         tokensMeasured: false, interactionsMeasured: false,
       }

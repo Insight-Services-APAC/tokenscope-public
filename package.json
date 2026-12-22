@@ -1,6 +1,6 @@
 {
   "name": "tokenscope",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "private": true,
   "type": "module",
   "description": "TokenScope — Usage-Based Token Attribution Platform (Insight). Slogan: Trust the developer. Track every token. Let the budget do the teaching.",
@@ -57,8 +57,8 @@
   "dependencies": {
     "@azure/identity": "^4.14.1",
     "@azure/monitor-query": "^1.3.3",
-    "@modelcontextprotocol/core": "^2.4.0",
-    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/core": "^2.5.0",
+    "@modelcontextprotocol/server": "^2.5.0",
     "@nuxt/ui": "^4.13.1",
     "consola": "^3.4.2",
     "drizzle-orm": "^0.45.4",
@@ -80,7 +80,7 @@
     "@playwright/cli": "^0.1.25",
     "@playwright/test": "^1.65.2",
     "@testcontainers/postgresql": "^12.2.2",
-    "@types/node": "^24.19.2",
+    "@types/node": "^24.19.5",
     "@types/nodemailer": "^8.0.2",
     "@vitejs/plugin-vue": "^6.1.0",
     "@vue/test-utils": "^2.6.0",
@@ -88,10 +88,10 @@
     "eslint": "^10.16.0",
     "happy-dom": "^21.0.4",
     "playwright-chromium": "^1.65.2",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "typescript": "^5.7.0",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.3.14"
+    "vue-tsc": "^3.4.1"
   },
   "engines": {
     "node": ">=24",
@@ -109,7 +109,7 @@
     "@unhead/vue": "^3.5.4",
     "cross-spawn": "^7.1.0",
     "tar": "^8.0.2",
-    "ws": "^8.23.1",
+    "ws": "^8.23.4",
     "vite": "^8.4.2"
   }
 }

@@ -48,10 +48,11 @@ describe('probeTcp', () => {
     expect(r.errorClass).toBe('refused')
   })
 
-  it('an unroutable address → unreachable (timeout or network error), bounded by the timeout', async () => {
+  it('an unroutable address → unreachable (timeout, network error, or a firewall that rejects), bounded by the timeout', async () => {
     const r = await probeTcp('192.0.2.1', 9, 300)
     expect(r.ok).toBe(false)
-    expect(['timeout', 'other', 'dns']).toContain(r.errorClass)
+    expect(['timeout', 'other', 'dns', 'refused']).toContain(r.errorClass)
+    expect(r.latencyMs).toBeLessThan(2000)
   })
 })
 

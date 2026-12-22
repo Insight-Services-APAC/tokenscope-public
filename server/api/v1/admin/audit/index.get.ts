@@ -6,6 +6,8 @@ import { isRealUtcDay } from '../../../../../shared/schemas/activity'
 import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'
 import { auditRegionScopeClause } from '../../../../utils/audit-scope'
+import { isPlatformAdmin } from '../../../../../shared/auth/roles'
+import { shortResourceIds } from '../../../../../shared/agent-cost/types'
 import {
   AUDIT_AREAS,
   AUTOMATIC_EVENT_TYPES,
@@ -177,7 +179,7 @@ export default defineEventHandler(async (event) => {
       impersonatorOid: r.impersonator_oid,
       subjectKind: r.subject_kind,
       subjectId: r.subject_id,
-      payload: redactAuditPayload(r.payload),
+      payload: isPlatformAdmin(session.role) ? redactAuditPayload(r.payload) : shortResourceIds(redactAuditPayload(r.payload)),
       tsRecorded: r.ts_recorded,
     })),
     total: totalCapped ? cap! : total,

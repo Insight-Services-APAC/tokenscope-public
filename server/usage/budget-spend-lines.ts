@@ -2,6 +2,7 @@ import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { conversationKeysMatchSql } from '../db/conversation-key'
 import { laneOwnOnProjectSql } from './ladder'
+import { projectLastDaySql } from '../projects/end-date'
 import { allocateCents } from '../../shared/usage/allocate-cents'
 import { PROVIDER_CAPABILITIES, sourcesOfTool } from '../../shared/usage/provider-capabilities'
 import { SURFACE_SPLIT_TOOLS, placementBasisLateral, spendBySurface, type SurfacePersonDay } from './spend'
@@ -88,7 +89,7 @@ function budgetRowsSql(projectId: string, bound: SQL, restrict: SQL, win: { star
                  FROM jsonb_array_elements(e.shares) s
                  LEFT JOIN project pr ON pr.id = (s->>'p')::uuid
                 CROSS JOIN LATERAL (
-                  SELECT COALESCE((ar.ts_event AT TIME ZONE 'UTC')::date > (pr.end_date AT TIME ZONE 'UTC')::date, false) AS ended
+                  SELECT COALESCE((ar.ts_event AT TIME ZONE 'UTC')::date > ${projectLastDaySql(sql`pr.end_date`)}, false) AS ended
                 ) x
                UNION ALL
                SELECT NULL::uuid, 100 - t.total, 'none', NULL::uuid

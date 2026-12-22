@@ -44,16 +44,16 @@ function reviewMoneySql(q: SpendQuery, byActivity: boolean): SQL {
   const day = sql`(uu.day::timestamp AT TIME ZONE 'UTC') >= ${w.startIso}::timestamptz AND (uu.day::timestamp AT TIME ZONE 'UTC') < ${w.endIso}::timestamptz`
   if (q.scope.teammateId) {
     return sql`
-      SELECT uu.teammate_id::text AS teammate_id, uu.day::text AS day, ${act} AS activity, SUM(uu.cost_usd)::text AS review_usd
+      SELECT uu.teammate_id, uu.day, ${act} AS activity, SUM(uu.cost_usd) AS review_usd
         FROM unaccounted_usage uu
        WHERE uu.teammate_id = ${q.scope.teammateId}::uuid AND uu.tool = ${CLI} AND uu.surface = ${REVIEW_SURFACE} AND ${day}
        GROUP BY 1, 2, 3`
   }
   const projectId = q.scope.projectIds![0]!
   return sql`
-      SELECT uu.teammate_id::text AS teammate_id, uu.day::text AS day, ${act} AS activity,
+      SELECT uu.teammate_id, uu.day, ${act} AS activity,
              SUM(CASE WHEN uu.project_id = ${projectId}::uuid THEN uu.cost_usd
-                      ELSE uu.cost_usd * COALESCE(sh.pct, 0) / 100 END)::text AS review_usd
+                      ELSE uu.cost_usd * COALESCE(sh.pct, 0) / 100 END) AS review_usd
         FROM unaccounted_usage uu
         LEFT JOIN LATERAL (
           SELECT SUM(s.pct) AS pct
@@ -65,12 +65,27 @@ function reviewMoneySql(q: SpendQuery, byActivity: boolean): SQL {
        GROUP BY 1, 2, 3`
 }
 
+interface SurfaceCut extends Record<string, unknown> {
+  teammate_id: string
+  day: string
+  activity: string
+  agent: string
+  app_day: string
+  stale: string
+  review: string
+  interactive: string
+}
+
+// why(perf): a large project's month is 18,000 person-days, and rendering them all as JSON was the largest single part of the read; a caller that shows only the totals (`totalsOnly`) gets them added up by the database, one row, from the same cut.
+export async function spendBySurface(tx: SpendTx, q: SpendQuery, opts: { totalsOnly: true }): Promise<SpendResult>
+export async function spendBySurface(tx: SpendTx, q: SpendQuery, opts?: { byActivity?: boolean }): Promise<SpendResult & { personDays: SurfacePersonDay[] }>
 export async function spendBySurface(
   tx: SpendTx,
   q: SpendQuery,
-  opts: { byActivity?: boolean } = {},
+  opts: { byActivity?: boolean; totalsOnly?: boolean } = {},
 ): Promise<SpendResult & { personDays: SurfacePersonDay[] }> {
   const byActivity = opts.byActivity === true
+  const totalsOnly = opts.totalsOnly === true
   const actCol = byActivity ? sql`COALESCE(u.activity, '')` : sql`''::text`
   if (!q.scope.teammateId && q.scope.projectIds?.length !== 1) {
     throw new Error('spendBySurface reads one project or one person')
@@ -78,20 +93,19 @@ export async function spendBySurface(
   const src = resolveSource(q.scope, q.window)
   const people = q.scope.people
   const w = q.window
-  // why(perf): the lane's days, the review money and the unsplit flags answer one question and share their person-days, so they are one statement: three rows of a `kind` column, not three round trips.
-  const [cut, floor] = await Promise.all([
-    tx.execute<{ kind: 'lane' | 'review' | 'flag'; teammate_id: string; day: string; activity: string; a: string | null; b: string | null; flag: boolean | null }>(sql`
+  // why(perf): the lane's days, the review money and the unsplit flags answer one question and share their person-days, so they are one statement. They meet by UNION ALL and GROUP BY, not by joins: Postgres guesses one review row, and a nested loop over a large project's person-days could follow from that guess.
+  const [cuts, floor] = await Promise.all([
+    tx.execute<SurfaceCut>(sql`
       WITH lane AS (
         SELECT u.teammate_id, (u.ts_event AT TIME ZONE 'UTC')::date AS day, ${actCol} AS activity,
-               COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${CLI}), 0)::text AS cli_usd,
-               COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${AGENT}), 0)::text AS agent_usd,
+               COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${CLI}), 0) AS cli_usd,
+               COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${AGENT}), 0) AS agent_usd,
                bool_or(u.tool = ${CLI}) AS has_cli
           FROM ${src.rows} u${people ? sql` JOIN teammate t ON t.id = u.teammate_id` : sql``}
          WHERE ${src.where} AND u.tool IN (${CLI}, ${AGENT})${people ? sql` AND ${people}` : sql``}
          GROUP BY 1, 2, 3
       ),
       review AS (${reviewMoneySql(q, byActivity)}),
-      d AS MATERIALIZED (SELECT DISTINCT l.teammate_id, l.day FROM lane l WHERE l.has_cli),
       -- why(provider): any App label says the person's money is not priced per surface; priced money on another surface with no review row of its own says the same. Asked per person-day so only those days drop out.
       w AS (
         SELECT v.teammate_id, v.day,
@@ -99,56 +113,64 @@ export async function spendBySurface(
                bool_or(v.surface <> ${INTERACTIVE_SURFACE} AND v.usage_usd > 0) AS priced_other
           FROM v_copilot_surface_daily v
          WHERE v.tool = ${CLI}
-           AND v.teammate_id = ANY (ARRAY(SELECT DISTINCT teammate_id FROM d))
+           AND v.teammate_id = ANY (ARRAY(SELECT DISTINCT l.teammate_id FROM lane l WHERE l.has_cli))
            AND v.day >= (${w.startIso}::timestamptz AT TIME ZONE 'UTC')::date
            AND v.day <= ((${w.endIso}::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date
          GROUP BY v.teammate_id, v.day
+      ),
+      cell AS (
+        SELECT p.teammate_id, p.day, p.activity,
+               SUM(p.cli_usd) AS cli_usd, SUM(p.agent_usd) AS agent_usd, SUM(p.review_usd) AS review_usd,
+               -- why(invariant): the flag is the person-day's, so it reaches every kind of work of that day.
+               bool_or(bool_or(p.unsplit)) OVER (PARTITION BY p.teammate_id, p.day) AS unsplit
+          FROM (
+            SELECT l.teammate_id, l.day, l.activity, l.cli_usd, l.agent_usd, 0::numeric AS review_usd, FALSE AS unsplit FROM lane l
+            UNION ALL
+            SELECT r.teammate_id, r.day, r.activity, 0, 0, r.review_usd, FALSE FROM review r
+            UNION ALL
+            SELECT w.teammate_id, w.day, ''::text, 0, 0, 0,
+                   (w.app_labels OR (w.priced_other AND NOT EXISTS (
+                      SELECT 1 FROM unaccounted_usage uu
+                       WHERE uu.teammate_id = w.teammate_id AND uu.day = w.day AND uu.tool = ${CLI}
+                         AND uu.surface = ${REVIEW_SURFACE}))) IS TRUE
+              FROM w
+          ) p
+         GROUP BY p.teammate_id, p.day, p.activity
+      ),
+      cut AS (
+        SELECT c.teammate_id, c.day, c.activity, c.cli_usd, c.agent_usd, c.review_usd,
+               -- why(invariant): review is read live while the lane may come from the rollup, so after a retag and before the rollup refreshes review can exceed the lane; that day is left unsplit rather than guessed (more than half a cent over; exactly half a cent is rounding). A day with no CLI money has nothing to split, whatever its review says.
+               CASE WHEN c.cli_usd = 0 THEN 'none' WHEN c.unsplit THEN 'app'
+                    WHEN c.review_usd > c.cli_usd + 0.005 THEN 'stale' ELSE 'split' END AS how
+          FROM cell c
+         WHERE c.cli_usd <> 0 OR c.agent_usd <> 0
       )
-      SELECT 'lane' AS kind, teammate_id::text, day::text, activity, cli_usd AS a, agent_usd AS b, NULL::boolean AS flag FROM lane
-      UNION ALL
-      SELECT 'review', teammate_id, day, activity, review_usd, NULL, NULL FROM review
-      UNION ALL
-      SELECT 'flag', d.teammate_id::text, d.day::text, '',  NULL, NULL,
-             (w.app_labels OR (w.priced_other AND NOT EXISTS (
-                SELECT 1 FROM unaccounted_usage uu
-                 WHERE uu.teammate_id = d.teammate_id AND uu.day = d.day AND uu.tool = ${CLI}
-                   AND uu.surface = ${REVIEW_SURFACE})))
-        FROM d JOIN w ON w.teammate_id = d.teammate_id AND w.day = d.day`),
+      SELECT ${totalsOnly ? sql`''::text AS teammate_id, ''::text AS day, ''::text AS activity` : sql`c.teammate_id::text AS teammate_id, c.day::text AS day, c.activity`},
+             COALESCE(SUM(c.agent_usd), 0)::text AS agent,
+             COALESCE(SUM(c.cli_usd) FILTER (WHERE c.how = 'app'), 0)::text AS app_day,
+             COALESCE(SUM(c.cli_usd) FILTER (WHERE c.how = 'stale'), 0)::text AS stale,
+             COALESCE(SUM(LEAST(c.review_usd, c.cli_usd)) FILTER (WHERE c.how = 'split'), 0)::text AS review,
+             COALESCE(SUM(c.cli_usd - LEAST(c.review_usd, c.cli_usd)) FILTER (WHERE c.how = 'split'), 0)::text AS interactive
+        FROM cut c${totalsOnly ? sql`` : sql` GROUP BY c.teammate_id, c.day, c.activity`}`),
     readFloor(tx, q.window, q.archivedThrough),
   ])
-  const lane = cut.filter((r) => r.kind === 'lane').map((r) => ({ ...r, cli_usd: r.a!, agent_usd: r.b! }))
-  const review = cut.filter((r) => r.kind === 'review').map((r) => ({ ...r, review_usd: r.a! }))
-  const flags = cut.filter((r) => r.kind === 'flag').map((r) => ({ ...r, unsplit: r.flag === true }))
-  const reviewBy = new Map([...review].map((r) => [`${r.teammate_id}|${r.day}|${r.activity}`, num(r.review_usd)]))
-  const unsplitDays = new Set([...flags].filter((r) => r.unsplit).map((r) => `${r.teammate_id}|${r.day}`))
   const totals = new Map<SurfaceKey, { usd: number; reasons: Map<string, number> }>()
-  const add = (k: SurfaceKey, usd: number, reason?: string) => {
-    const t = totals.get(k) ?? { usd: 0, reasons: new Map() }
+  const personDays: SurfacePersonDay[] = []
+  const put = (r: SurfaceCut, surface: SurfaceKey, usd: number, reason?: string) => {
+    if (usd === 0) return
+    const t = totals.get(surface) ?? { usd: 0, reasons: new Map() }
     t.usd += usd
     if (reason) t.reasons.set(reason, (t.reasons.get(reason) ?? 0) + usd)
-    totals.set(k, t)
+    totals.set(surface, t)
+    if (!totalsOnly) personDays.push({ teammateId: r.teammate_id, day: r.day, activity: r.activity, surface, usd })
   }
-  const personDays: SurfacePersonDay[] = []
-  const put = (r: { teammate_id: string; day: string; activity: string }, surface: SurfaceKey, usd: number, reason?: string) => {
-    if (usd === 0) return
-    add(surface, usd, reason)
-    personDays.push({ teammateId: r.teammate_id, day: r.day, activity: r.activity, surface, usd })
-  }
-  const keyOf = (r: { teammate_id: string; day: string; activity: string }) => `${r.teammate_id}|${r.day}|${r.activity}`
-  for (const r of [...lane].sort((a, b) => keyOf(a).localeCompare(keyOf(b)))) {
-    const k = `${r.teammate_id}|${r.day}`
-    const cli = num(r.cli_usd)
-    const rev = reviewBy.get(keyOf(r)) ?? 0
-    put(r, AGENT_SURFACE, num(r.agent_usd))
-    if (cli === 0) continue
-    if (unsplitDays.has(k)) put(r, UNSPLIT_KEY, cli, UNSPLIT_APP_DAY)
-    // why(invariant): review is read live while the lane may come from the rollup, so after a retag and before the rollup refreshes review can exceed the lane; that day is left unsplit rather than guessed.
-    else if (rev > cli + 0.005) put(r, UNSPLIT_KEY, cli, UNSPLIT_STALE)
-    else {
-      const used = Math.min(rev, cli)
-      put(r, REVIEW_SURFACE as CopilotSurface, used)
-      put(r, INTERACTIVE_SURFACE, cli - used)
-    }
+  const keyOf = (r: SurfaceCut) => `${r.teammate_id}|${r.day}|${r.activity}`
+  for (const r of [...cuts].sort((a, b) => keyOf(a).localeCompare(keyOf(b)))) {
+    put(r, AGENT_SURFACE, num(r.agent))
+    put(r, UNSPLIT_KEY, num(r.app_day), UNSPLIT_APP_DAY)
+    put(r, UNSPLIT_KEY, num(r.stale), UNSPLIT_STALE)
+    put(r, REVIEW_SURFACE as CopilotSurface, num(r.review))
+    put(r, INTERACTIVE_SURFACE, num(r.interactive))
   }
   const order: SurfaceKey[] = [INTERACTIVE_SURFACE, REVIEW_SURFACE as CopilotSurface, AGENT_SURFACE, UNSPLIT_KEY]
   const rows: SpendRow[] = order
@@ -165,6 +187,7 @@ export async function spendBySurface(
         interactions: 0,
         measured: isSplit,
         unpricedTokens: 0,
+        unpricedRecords: 0,
         gaps: [...t.reasons].map(([reason, usd]) => ({ reason, usd })).sort((a, b) => a.reason.localeCompare(b.reason)),
         sources: isSplit ? [CAP_KEY[k]] : [CAP_KEY[INTERACTIVE_SURFACE], CAP_KEY[REVIEW_SURFACE as CopilotSurface]],
       }

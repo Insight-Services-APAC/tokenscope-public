@@ -23,8 +23,8 @@ const STUBS = {
   AllocatorModeToggle: true,
   DevChipPicker: true,
   TopupLog: true,
-  ConsumptionCard: true,
-  NuxtLink: { props: ['to'], template: '<a><slot /></a>' },
+  ConsumptionCard: { name: 'ConsumptionCard', props: ['totalUsd'], template: '<div data-testid="card-total">{{ totalUsd }}</div>' },
+  NuxtLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
 }
 
 function stubCommon() {
@@ -104,6 +104,86 @@ describe('/allocations/{id}: not found, refused and failed are different answers
     expect(refresh).toHaveBeenCalled()
     expect(w.text()).toContain('Loading budget')
     expect(w.find('[data-testid="alloc-failed"]').exists()).toBe(false)
+  })
+})
+
+describe('/allocations/{id}: a budget whose amount was changed since', () => {
+  const NEXT = '9a1e0000-0000-4000-8000-0000000000d2'
+  const detail = (over: Record<string, unknown>) => ({
+    focused: {
+      id: ALLOC_ID, scope_type: 'project', scope_id: '9a1e0000-0000-4000-8000-0000000000e1', budget_usd: '1000.00',
+      effective: '[2026-07-01,2026-12-01)', effective_from: '2026-07-01T00:00:00Z', effective_to: '2026-12-01T00:00:00Z',
+      allocation_kind: 'baseline', allocation_mode: 'shared_pool', source: 'manual', is_pinned: false,
+      project_id: null, project_code: 'FALCON', project_display_name: 'Project Falcon',
+      region_code: 'apac', cou_code: 'cto', cou_display_name: 'CTO Office',
+    },
+    siblings: [
+      { id: 's1', budget_usd: '100.00', effective: '', allocation_kind: 'top-up' },
+      { id: 's2', budget_usd: '150.00', effective: '', allocation_kind: 'top-up' },
+    ],
+    devs: [], topups: [], per_dev_caps: [], audit: [], pool_total_usd: 1000, topup_warn_usd: 1000,
+    ...over,
+  })
+
+  it('leads the reader of the earlier row to the latest one, naming its month', async () => {
+    stubCommon()
+    stubFetch({ data: detail({ continued_by: { id: NEXT, from_day: '2026-12-01' }, month_budget_usd: 1650 }) })
+    const w = await mountPage(AllocationPage)
+    expect(w.find('[data-testid="alloc-carried-on"]').text()).toContain('from Dec 2026')
+    expect(w.find('[data-testid="alloc-carried-on-link"]').attributes('href')).toBe(`/allocations/${NEXT}`)
+    expect(w.find('[data-testid="alloc-amount-from"]').exists()).toBe(false)
+    expect(w.find('[data-testid="card-total"]').text()).toBe('1650')
+  })
+
+  it('says nothing on a budget no other row carries on, and with no budget this month the edited one stands in', async () => {
+    stubCommon()
+    stubFetch({ data: detail({ continued_by: null, month_budget_usd: null, siblings: [] }) })
+    const w = await mountPage(AllocationPage)
+    expect(w.find('[data-testid="alloc-carried-on"]').exists()).toBe(false)
+    expect(w.find('[data-testid="card-total"]').text()).toBe('1000')
+  })
+})
+
+describe('/allocations/{id}: the month a new amount starts is promised only where the server applies it', () => {
+  const page = async (from: string, to: string) => {
+    stubCommon()
+    const focused = {
+      id: ALLOC_ID, scope_type: 'project', scope_id: '9a1e0000-0000-4000-8000-0000000000e1', budget_usd: '1000.00',
+      effective: '', effective_from: from, effective_to: to, allocation_kind: 'baseline', allocation_mode: 'shared_pool',
+      source: 'manual', is_pinned: false, project_id: null, project_code: 'FALCON', project_display_name: 'Project Falcon',
+      region_code: 'apac', cou_code: 'cto', cou_display_name: 'CTO Office',
+    }
+    const answer = { focused, siblings: [], devs: [], topups: [], per_dev_caps: [], audit: [], pool_total_usd: 1000, topup_warn_usd: 1000, continued_by: null, month_budget_usd: null }
+    vi.stubGlobal('useFetch', (url: unknown, opts?: { default?: () => unknown }) => ({
+      data: ref(url === '/api/v1/clock' ? { today: '2026-12-10' } : String(typeof url === 'function' ? url() : url).includes('/allocations/') ? answer : (opts?.default?.() ?? null)),
+      error: ref(null), pending: ref(false), refresh: vi.fn(), execute: vi.fn(),
+    }))
+    return await mountPage(AllocationPage)
+  }
+  const shown = (w: Awaited<ReturnType<typeof page>>) => w.find('[data-testid="alloc-amount-from"]').exists()
+
+  it('a running budget names this month, also when From is moved into it; a later From or an end by the month start promises nothing', async () => {
+    const w = await page('2026-07-01T00:00:00Z', '2027-06-01T00:00:00Z')
+    expect(w.find('[data-testid="alloc-amount-from"]').text()).toContain('from Dec 2026')
+    const [from, to] = w.findAll('input[type="date"]')
+    await from!.setValue('2026-12-01')
+    expect(shown(w)).toBe(true)
+    await from!.setValue('2027-01-01')
+    expect(shown(w)).toBe(false)
+    await from!.setValue('2026-07-01')
+    await to!.setValue('2026-12-01')
+    expect(shown(w)).toBe(false)
+  })
+
+  it('a budget that ended before this month, or starts in it, promises nothing', async () => {
+    expect(shown(await page('2026-03-01T00:00:00Z', '2026-06-01T00:00:00Z'))).toBe(false)
+    expect(shown(await page('2026-12-01T00:00:00Z', '2027-06-01T00:00:00Z'))).toBe(false)
+  })
+
+  it('a budget from this month names it once From is moved back, as the months before keep the old amount', async () => {
+    const w = await page('2026-12-01T00:00:00Z', '2027-06-01T00:00:00Z')
+    await w.findAll('input[type="date"]')[0]!.setValue('2026-10-01')
+    expect(w.find('[data-testid="alloc-amount-from"]').text()).toContain('from Dec 2026')
   })
 })
 

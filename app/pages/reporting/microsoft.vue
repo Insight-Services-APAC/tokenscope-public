@@ -8,7 +8,7 @@ import EstimatedBadge from '../../components/m365/EstimatedBadge.vue'
 import { useM365 } from '../../composables/useM365'
 import { formatUsd } from '../../utils/money'
 import { formatCredits } from '../../components/m365/types'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import type { MicrosoftPageBody } from '#shared/reports/microsoft-page'
 
 const { data: caps } = await useFetch<{ features?: string[] } | null>('/api/v1/me/capabilities', {
@@ -72,15 +72,15 @@ function download(url: string, filename: string) {
         </UiCard>
 
         <UiCard class="mb-6" data-testid="microsoft-seats">
-          <h2 class="text-sm font-semibold text-carbon-1 mb-1">Copilot seats by {{ BU_LABEL_LOWER }}</h2>
+          <h2 class="text-sm font-semibold text-carbon-1 mb-1">Copilot seats by {{ BU_LABEL }}</h2>
           <p v-if="!data.seats" class="text-xs text-carbon-3">Seat counts appear after the next complete directory read, which includes each person's licences.</p>
           <template v-else>
             <p class="text-xs text-carbon-3 mb-3">
-              Microsoft shows how many licensed people were active. We add the seat price and the {{ BU_LABEL_LOWER }}.
+              Microsoft shows how many licensed people were active. We add the seat price and the {{ BU_LABEL }}.
               <template v-if="data.seats.reportRefreshDate"> Use in the 28 days to {{ data.seats.reportRefreshDate }}.</template>
             </p>
             <p v-if="data.seats.namesHidden" class="text-xs text-carbon-3 mb-3" data-testid="microsoft-names-hidden">
-              Your tenant hides names in usage reports, so idle seats are a company estimate (seats minus people the report shows active) and there is no split by {{ BU_LABEL_LOWER }} or list of names.
+              Your tenant hides names in usage reports, so idle seats are a company estimate (seats minus people the report shows active) and there is no split by {{ BU_LABEL }} or list of names.
             </p>
             <ul v-if="data.seats.units.length" class="space-y-2" data-testid="microsoft-seat-units">
               <li v-for="u in data.seats.units" :key="u.orgUnitId ?? 'none'">

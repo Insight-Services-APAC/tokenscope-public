@@ -198,8 +198,14 @@ describe('GET /me/usage on the spend layer: the daily chart and the totals besid
   })
 
   it('leaves the headline This month figure alone', () => {
-    expect(month.month.spend_usd).toBe('1.00')
-    expect(month.where_it_went.total_usd).toBe('1.00')
+    // why(invariant): the fixture days are relative to today, so which of them fall in this UTC month moves with the date; the headline is every lane's money on those days, each billed day once
+    const money: Array<[string, number]> = [
+      [D.billed, 27], [D.fallback, 10], [D.otel, 3], [D.claudeApi, 6], [D.otelCopilot, 2], [d(1), 1],
+    ]
+    const monthStart = `${TODAY.toISOString().slice(0, 7)}-01`
+    const expected = money.filter(([day]) => day >= monthStart).reduce((a, [, usd]) => a + usd, 0).toFixed(2)
+    expect(month.month.spend_usd).toBe(expected)
+    expect(month.where_it_went.total_usd).toBe(expected)
   })
 })
 

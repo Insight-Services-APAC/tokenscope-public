@@ -31,7 +31,27 @@ const DEV_PERSONAS = [
   { key: 'admin', label: 'Admin', sub: 'Lena Park' },
   { key: 'finance', label: 'Finance', sub: 'Mara Holloway' },
   { key: 'cc-owner', label: 'Business Unit owner', sub: 'Owen Cole' },
-] as const
+]
+
+interface PersonaList { current: string | null; readers: Array<{ key: string; label: string; sub: string }> }
+const servedPersonas = ref<PersonaList | null>(null)
+const personasAsked = ref(false)
+const personas = computed(() => servedPersonas.value?.readers ?? (personasAsked.value ? DEV_PERSONAS : []))
+
+let personasRequest: Promise<void> | null = null
+function loadPersonas() {
+  if (!demoCapable.value) return
+  personasRequest ??= $fetch<PersonaList>('/api/v1/auth/personas')
+    .catch(() => null)
+    .then((list) => {
+      servedPersonas.value = list
+      personasAsked.value = true
+    })
+}
+onMounted(loadPersonas)
+watch(menuOpen, (open) => {
+  if (open) loadPersonas()
+})
 
 const switching = ref<string | null>(null)
 
@@ -39,6 +59,11 @@ async function switchPersona(persona: string) {
   if (switching.value) return
   switching.value = persona
   try {
+    if (servedPersonas.value) {
+      await $fetch('/api/v1/auth/dev-login', { method: 'POST', body: { persona } })
+      window.location.assign('/')
+      return
+    }
     const result = await devLogin(persona)
     menuOpen.value = false
     if (result?.landing) await router.push(result.landing)
@@ -302,7 +327,7 @@ const navLinks = computed(() => {
               Switch persona
             </div>
             <button
-              v-for="p in DEV_PERSONAS"
+              v-for="p in personas"
               :key="p.key"
               type="button"
               role="menuitem"
@@ -316,7 +341,7 @@ const navLinks = computed(() => {
                 <div class="text-[11px] text-carbon-3">{{ p.sub }}</div>
               </div>
               <span
-                v-if="isImpersonating && (session?.role === p.key || (p.key === 'finance' && session?.role === 'platform-admin'))"
+                v-if="servedPersonas ? servedPersonas.current === p.key : isImpersonating && (session?.role === p.key || (p.key === 'finance' && session?.role === 'platform-admin'))"
                 class="text-[10px] font-bold uppercase tracking-wider text-brand-harmony"
               >Current</span>
               <span

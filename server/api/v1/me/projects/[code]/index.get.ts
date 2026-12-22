@@ -27,6 +27,7 @@ import {
   completeProjectPeople,
   completeProjectSpendByMember,
   projectAssignedFreshness,
+  projectTotalUsd,
   type ProjectMemberSpend,
   type SpendWindow,
 } from '../../../../../usage/complete-spend'
@@ -34,7 +35,6 @@ import {
   archivedThroughOnce,
   spendByActivity,
   spendBySurface,
-  spendModelMix,
   spendModelSeriesWithTaggedDays,
   surfaceLines,
   toKindRows,
@@ -188,6 +188,7 @@ export default defineEventHandler(async (event) => {
       wbs_code: project.wbs_code,
       pursuit_outcome: project.pursuit_outcome,
       end_date: project.end_date,
+      last_day: project.last_day,
       ended: project.ended,
     }
     const windowBlock = {
@@ -285,7 +286,7 @@ export default defineEventHandler(async (event) => {
     if (settledCompare) {
       for (const read of [settledCompare.prev, settledCompare.curMembers, settledCompare.curUntagged, settledCompare.curSettled]) read?.catch(() => undefined)
     }
-    // why(perf): the burn card's tagged days come out of the series' own scan of the trailing window, not a second scan of it.
+    // why(perf): the burn card's tagged days and the money by model come out of the series' own scan, not a second and a third scan of the same rows.
     // why(invariant): every spend card of the page reads through one scope and one clock, so the model bars, the activity mix and the surfaces answer for the same rows as the total beside them.
     const archivedThrough = archivedThroughOnce(tx)
     const spendQuery = (w: SpendWindow): SpendQuery => ({ scope: { projectIds: [project.id], read: page }, window: w, clock, archivedThrough })
@@ -321,7 +322,7 @@ export default defineEventHandler(async (event) => {
       // why(invariant): the budget is the chosen period's, its UTC months added up, as the spend beside it is the period's.
       timePhase('mp-allocation', () => fetchProjectAllocation(tx, project.id, window)),
       seriesPair.then((s) => toSeriesRows(s.series[0].rows)),
-      timePhase('mp-model-mix', async () => toModelRows((await spendModelMix(tx, spendQuery(window))).rows)),
+      seriesPair.then((s) => toModelRows(s.mix.rows)),
       timePhase('mp-people', () => completeProjectPeople(tx, project.id, window, page)),
       timePhase('mp-activity', async () => toKindRows((await spendByActivity(tx, spendQuery(window))).rows)),
       timePhase('mp-untagged', () => fetchUntaggedPressure(tx, project.id, window)),
@@ -340,7 +341,7 @@ export default defineEventHandler(async (event) => {
       timePhase('mp-agents', () => fetchAgentTotalsForProjects(tx, [project.id], win.startIso.slice(0, 10), agentThrough(win.endIso), clock.settledThrough)),
       namedMembersVisible && win.isMonth ? loadTeamChange(tx, project.id, win, clock.settledThrough, page, memberSpend) : Promise.resolve(null),
       timePhase('mp-copilot-repos', () => fetchProjectCopilotByRepository(tx, project.id, window, clock.settledThrough)),
-      timePhase('mp-copilot-surfaces', async () => surfaceLines((await spendBySurface(tx, spendQuery(window))).rows)),
+      timePhase('mp-copilot-surfaces', async () => surfaceLines((await spendBySurface(tx, spendQuery(window), { totalsOnly: true })).rows)),
     ])
     const members = people.members
     const viewer = viewerFrom(viewerRead)
@@ -352,7 +353,7 @@ export default defineEventHandler(async (event) => {
     const agentChart = agentTotal
       ? projectAgentChart(agentTotal, { fromDay: win.startIso.slice(0, 10), throughDay: agentThrough(win.endIso), today: clock.today })
       : null
-    const windowUsd = spend.costUsd + (agentTotal?.costUsd ?? 0)
+    const windowUsd = projectTotalUsd(spend, agentTotal?.costUsd ?? 0)
     const m365Incomplete = combinedIncompleteNote(m365IncompleteNote(spend.m365?.unpricedMonths), agentTotal?.incomplete ?? [])
     const assignedMembers = Number([...assignedRows][0]?.n ?? 0)
 
@@ -438,6 +439,7 @@ export default defineEventHandler(async (event) => {
         allocation_usd: allocation.toFixed(2),
         ...(m365Incomplete ? { dollars_incomplete: m365Incomplete } : {}),
         ...((agentTotal?.incomplete.length ?? 0) > 0 ? { agent_incomplete: true } : {}),
+        ...(spend.unpricedLeftOut ? { lower_bound: true as const } : {}),
         // why(invariant): window_cost_usd stays the budget total; the agents' part rides beside it so the placement bar gives agent charges their own segment instead of calling them the people's own placing.
         ...(agentChart ? { agent_cost_usd: agentChart.cost_usd } : {}),
       },

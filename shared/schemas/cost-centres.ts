@@ -21,6 +21,7 @@ export const CostCentreCard = z.object({
   allocation_usd: z.string(),
   utilisation: z.number().nullable(),
   dollars_incomplete: z.string().optional(),
+  lower_bound: z.literal(true).optional(),
   reconciliation: z.object({
     burn_usd: z.string(),
     ingest_only_usd: z.string(),

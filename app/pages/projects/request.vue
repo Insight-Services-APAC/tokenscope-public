@@ -208,7 +208,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
           <label class="text-xs">
             <span :class="labelClass">{{ BU_LABEL }}</span>
             <select v-model="couId" :class="inputClass" class="bg-white" data-testid="project-request-cou">
-              <option value="" disabled>Select a {{ BU_LABEL.toLowerCase() }}…</option>
+              <option value="" disabled>Select a {{ BU_LABEL }}…</option>
               <option v-for="u in couOptions" :key="u.id" :value="u.id">{{ u.display_name }}</option>
             </select>
           </label>

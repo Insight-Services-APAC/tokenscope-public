@@ -124,6 +124,7 @@ const cellsSelect = (predicate: ReturnType<typeof sql>): ReturnType<typeof sql> 
          COALESCE(SUM(u.tokens), 0) AS tokens,
          COALESCE(SUM(u.tokens) FILTER (WHERE u.token_type = 'cache-read'), 0) AS cache_read_tokens,
          COALESCE(SUM(u.unpriced_tokens), 0) AS unpriced_tokens,
+         COALESCE(SUM(u.unpriced_records), 0) AS unpriced_records,
          COALESCE(SUM(u.credits), 0) AS credits,
          COUNT(*) FILTER (WHERE u.share_rank = 1) AS record_count
   FROM v_resolved_usage u
@@ -211,12 +212,12 @@ async function restateSessionsForPeople(
 
 const upsertFromCells = (cells: ReturnType<typeof sql>): ReturnType<typeof sql> => sql`
   WITH cells AS (${cells}), inserted AS (
-    INSERT INTO usage_rollup_daily (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, credits, record_count, refresh_at, sessions_at)
-    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, credits, record_count, now(), now()
+    INSERT INTO usage_rollup_daily (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, unpriced_records, credits, record_count, refresh_at, sessions_at)
+    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, unpriced_records, credits, record_count, now(), now()
     FROM cells
     ON CONFLICT ${GRAIN_ARBITER}
     DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
-                  unpriced_tokens = EXCLUDED.unpriced_tokens,
+                  unpriced_tokens = EXCLUDED.unpriced_tokens, unpriced_records = EXCLUDED.unpriced_records,
                   credits = EXCLUDED.credits, record_count = EXCLUDED.record_count, refresh_at = now(), sessions_at = now()
     RETURNING 1
   )
@@ -246,16 +247,16 @@ const rebuildSliceSql = (opts: {
     RETURNING 1
   ),
   put AS (
-    INSERT INTO usage_rollup_daily (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, credits, record_count, refresh_at, sessions_at)
-    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, credits, record_count, now(), now()
+    INSERT INTO usage_rollup_daily AS was (${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, unpriced_records, credits, record_count, refresh_at, sessions_at)
+    SELECT ${GRAIN_COLUMNS}, cost_usd, tokens, cache_read_tokens, unpriced_tokens, unpriced_records, credits, record_count, now(), now()
     FROM cells
     ON CONFLICT ${GRAIN_ARBITER}
     DO UPDATE SET cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
-                  unpriced_tokens = EXCLUDED.unpriced_tokens,
+                  unpriced_tokens = EXCLUDED.unpriced_tokens, unpriced_records = EXCLUDED.unpriced_records,
                   credits = EXCLUDED.credits, record_count = EXCLUDED.record_count, refresh_at = now(), sessions_at = now()
-    WHERE (usage_rollup_daily.cost_usd, usage_rollup_daily.tokens, usage_rollup_daily.cache_read_tokens, usage_rollup_daily.unpriced_tokens,
-           usage_rollup_daily.credits, usage_rollup_daily.record_count)
-      IS DISTINCT FROM (EXCLUDED.cost_usd, EXCLUDED.tokens, EXCLUDED.cache_read_tokens, EXCLUDED.unpriced_tokens, EXCLUDED.credits, EXCLUDED.record_count)
+    WHERE (was.cost_usd, was.tokens, was.cache_read_tokens, was.unpriced_tokens, was.unpriced_records,
+           was.credits, was.record_count)
+      IS DISTINCT FROM (EXCLUDED.cost_usd, EXCLUDED.tokens, EXCLUDED.cache_read_tokens, EXCLUDED.unpriced_tokens, EXCLUDED.unpriced_records, EXCLUDED.credits, EXCLUDED.record_count)
     RETURNING 1
   ),
   s_cells AS MATERIALIZED (${opts.sessionCells}),

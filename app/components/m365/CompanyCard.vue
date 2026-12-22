@@ -8,7 +8,7 @@ import { useM365 } from '../../composables/useM365'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { formatUsd } from '../../utils/money'
 import { showMoreLabel } from '../../utils/people-paging'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import { formatCredits, type M365SummaryBody, type M365SeatUnit } from './types'
 
 const IDLE_URL: string = '/api/v1/m365/seats/idle'
@@ -71,7 +71,7 @@ const showIdle = () => loadIdle()
       <h3 class="text-sm font-semibold text-carbon-1">Microsoft 365 Copilot</h3>
       <PreviewBadge />
     </div>
-    <p class="text-[11px] text-carbon-3 italic mb-3">Whole company, not split by person yet, so it is not in the {{ BU_LABEL_LOWER }} or region totals here.</p>
+    <p class="text-[11px] text-carbon-3 italic mb-3">Whole company, not split by person yet, so it is not in the {{ BU_LABEL }} or region totals here.</p>
 
     <p v-if="data.stale" class="text-xs text-rag-red mb-2" role="status">Microsoft changed a Copilot report: these are the last good figures.</p>
 
@@ -98,13 +98,13 @@ const showIdle = () => loadIdle()
           <span v-if="data.seats.reportRefreshDate" class="text-[11px] text-carbon-3"> · no use in the 28 days to {{ data.seats.reportRefreshDate }}</span>
         </dd>
         <dd v-if="data.seats.idleMonthlyUsd !== null" class="text-[11px]">Idle seats cost {{ formatUsd(data.seats.idleMonthlyUsd) }} a month <EstimatedBadge /> (indicative, never charged)</dd>
-        <dd v-if="data.seats.namesHidden" class="text-[11px] text-carbon-3">Your tenant hides names in usage reports, so the idle count is a company estimate: seats minus the people the report shows active in its last 28 days. Someone whose licence was removed in that time still counts as active, so it can read low. There is no split by {{ BU_LABEL_LOWER }}.</dd>
+        <dd v-if="data.seats.namesHidden" class="text-[11px] text-carbon-3">Your tenant hides names in usage reports, so the idle count is a company estimate: seats minus the people the report shows active in its last 28 days. Someone whose licence was removed in that time still counts as active, so it can read low. There is no split by {{ BU_LABEL }}.</dd>
       </div>
     </dl>
 
     <template v-if="seatsRead && !seatsRead.absent.value && seatsRead.ready.value && seatsRead.data.value && seatsRead.data.value.units.length">
       <table class="w-full text-sm mt-4" data-testid="m365-seat-units">
-        <caption class="text-left text-[11px] font-bold uppercase tracking-wide text-carbon-3 mb-1">Copilot seats by {{ BU_LABEL_LOWER }}</caption>
+        <caption class="text-left text-[11px] font-bold uppercase tracking-wide text-carbon-3 mb-1">Copilot seats by {{ BU_LABEL }}</caption>
         <thead>
           <tr class="text-left text-[11px] text-carbon-3">
             <th scope="col" class="py-1 pr-2 font-normal">{{ BU_LABEL }}</th>

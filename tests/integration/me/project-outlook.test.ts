@@ -288,8 +288,8 @@ describe('project outlook route', () => {
     expect(boss.viewer.can_decide).toBe(true)
     expect(boss.requests?.items.map((r) => r.reason)).toEqual(['Cutover week', 'Extra research'])
     expect(boss.requests?.total_usd).toBe('500.00')
-    expect(boss.requests?.leaves_usd).toBe('5350.00')
-    expect(boss.requests?.leaves_line).toBe('Approving all requests as asked adds $500 a month and leaves $5,350 to spend to the end.')
+    expect(boss.requests?.leaves_usd).toBe('4850.00')
+    expect(boss.requests?.leaves_line).toBe('Approving all requests as asked adds $500 a month and leaves $4,850 to spend to the end.')
     expect(boss.sentence.endsWith('2 requests wait for you.')).toBe(true)
   })
 
@@ -452,9 +452,11 @@ describe('the frame budget reads every project budget as an amount a month', () 
     expect(await usdOf('2026-05-01', '2026-05-31')).toBe(0)
   })
 
-  it('counts the frame months the baseline in force at approval covers: 7 of Mar to Dec, none of a frame before it', async () => {
+  it('counts the frame months from the month of approval on that the baseline in force at approval covers: 5 of Mar to Dec (Aug to Dec), none of a frame before it', async () => {
     const at = '2026-08-11T12:00:00.000Z'
-    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-12-31' }, at)).approvalMonths).toBe(7)
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-12-31' }, at)).approvalMonths).toBe(5)
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-07-31' }, at)).approvalMonths).toBe(0)
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-08-01', toDay: '2026-08-31' }, '2026-08-01T00:00:00.000Z')).approvalMonths).toBe(1)
     expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-05-31' }, at)).approvalMonths).toBe(0)
     expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-12-31' }, '2026-05-15T00:00:00.000Z')).approvalMonths).toBe(0)
   })

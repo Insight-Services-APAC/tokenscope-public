@@ -66,7 +66,7 @@
     "server/reconciliation/github-health.ts": 2,
     "server/reconciliation/github-unresolved.ts": 3,
     "server/reconciliation/placement-store.ts": 1,
-    "server/usage/complete-spend.ts": 884,
+    "server/usage/complete-spend.ts": 883,
     "server/workers/provider-fact.ts": 164,
     "server/workers/provider-transform-github.ts": 253,
     "server/workers/provider-transform.ts": 395,

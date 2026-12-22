@@ -4,7 +4,7 @@ import ScopeKpiTile from '../reporting/ScopeKpiTile.vue'
 import { fmtUsd, fmtPct, fmtUtcDay } from '../../composables/useFormat'
 import type { RunRate } from '#shared/schemas/usage'
 import type { SpendLens } from '#shared/usage/lens'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 export interface MeHeroTileWire {
   key: 'attributed' | 'chargeable' | 'budgeted' | 'quota' | 'active_days'
@@ -36,12 +36,14 @@ export interface MeHeroQuota {
   total_usd: string
   base_allowance_usd: string
   allocation_usd: string
+  quota_is_guide?: true
   projection:
     | { state: 'no-quota' }
     | { state: 'no-spend' }
     | { state: 'exhausted'; over_usd: string }
     | { state: 'projected'; date: string }
     | { state: 'not-at-this-pace' }
+    | { state: 'shared' }
   counted?: { usd: string; assigned_usd: string; run_rate: RunRate }
   basis?: 'claude'
 }
@@ -91,7 +93,7 @@ const quotaView = computed<TileView & { warn?: { kind: 'exhausted' | 'projected'
       ...base,
       label: 'Quota',
       deltaEmpty:
-        'your quota (allowance + allocations) measures attributed usage, so it is not shown in the chargeback lens. Switch to Usage to see it.',
+        'your quota (allowance + your share of project budgets) measures attributed usage, so it is not shown in the chargeback lens. Switch to Usage to see it.',
     }
   }
   if (wire?.quota_basis === 'custom-range') {
@@ -116,8 +118,8 @@ const quotaView = computed<TileView & { warn?: { kind: 'exhausted' | 'projected'
     : `${fmtUsd(q.counted?.usd ?? props.mtdUsd ?? '0')}`
   const leftOut = q.counted && (!claude || Number(q.counted.assigned_usd) > 0) ? ` · leaves out ${fmtUsd(q.counted.assigned_usd)} on assigned projects` : ''
   const sub = (rr.is_projection
-    ? `of your ${fmtUsd(q.total_usd)} ${word}: ${fmtUsd(q.base_allowance_usd)} allowance + ${fmtUsd(q.allocation_usd)} project allocations · linear run-rate, day ${rr.days_elapsed} of ${rr.days_in_month}`
-    : `so far, of your ${fmtUsd(q.total_usd)} ${word}: ${fmtUsd(q.base_allowance_usd)} allowance + ${fmtUsd(q.allocation_usd)} project allocations · day ${rr.days_elapsed} of ${rr.days_in_month}`) + leftOut
+    ? `of your ${fmtUsd(q.total_usd)} ${word}: ${fmtUsd(q.base_allowance_usd)} allowance + ${fmtUsd(q.allocation_usd)} your share of project budgets · linear run-rate, day ${rr.days_elapsed} of ${rr.days_in_month}`
+    : `so far, of your ${fmtUsd(q.total_usd)} ${word}: ${fmtUsd(q.base_allowance_usd)} allowance + ${fmtUsd(q.allocation_usd)} your share of project budgets · day ${rr.days_elapsed} of ${rr.days_in_month}`) + leftOut
   const p = q.projection
   const warn =
     p.state === 'exhausted'
@@ -153,7 +155,7 @@ const views = computed<Array<TileView & { warn?: { kind: string; text: string } 
           key: t.key,
           label: 'Chargeable',
           value: fmtUsd(t.value_usd ?? '0'),
-          sub: `reaches a ${BU_LABEL_LOWER} · not an invoice`,
+          sub: `reaches a ${BU_LABEL} · not an invoice`,
           lead: true,
           spark: t.spark,
           ...moneyDelta(),

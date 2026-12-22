@@ -304,7 +304,7 @@ describe('deciding: who', () => {
 })
 
 describe('approving: exact amounts through the real readers (A7)', () => {
-  it('shared pool: a different amount, $40 of $50 asked — project total and personal figure both rise by exactly $40', async () => {
+  it('shared pool: a different amount, $40 of $50 asked — project total and the personal share rises by their part of it', async () => {
     const [req] = (await list(PM, S)).pending!
     const before = await readers(S, 'BR-S', MEMBER)
     const pmBefore = await menuCount(PM, 'my-projects')
@@ -312,7 +312,7 @@ describe('approving: exact amounts through the real readers (A7)', () => {
     expect(out).toMatchObject({ status: 'approved', approved_amount_usd: '40.00' })
     const after = await readers(S, 'BR-S', MEMBER)
     expect(after.projectTotal - before.projectTotal).toBeCloseTo(40, 2)
-    expect(after.personal - before.personal).toBeCloseTo(40, 2)
+    expect(after.personal - before.personal).toBeCloseTo(20, 2)
 
     const [link] = await t.client<{ kind: string; budget: string; teammate: string | null }[]>`
       SELECT a.allocation_kind AS kind, a.budget_usd::text AS budget, a.teammate_id::text AS teammate
@@ -396,7 +396,7 @@ describe('approving: exact amounts through the real readers (A7)', () => {
     expect((await capRanges()).map((r) => r.same)).toEqual([true])
   })
 
-  it('per-developer, uncapped requester: no cap is created; their figure (the pool) rises by exactly $15', async () => {
+  it('per-developer, requester left out of the split: the amount approved becomes their part, on top of nothing', async () => {
     const req = await file(MEMBER2, D, { amount_usd: '15', reason: 'Spike' })
     const before = await readers(D, 'BR-D', MEMBER2)
     await approve(PM, D, req.id)
@@ -405,6 +405,34 @@ describe('approving: exact amounts through the real readers (A7)', () => {
     expect(after.personal - before.personal).toBeCloseTo(15, 2)
     const [n] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM allocation WHERE scope_id = ${D}::uuid AND teammate_id = ${MEMBER2}::uuid`
+    expect(n!.n).toBe(1)
+  })
+
+  it('a split in force counts even when a save on another period left the project marked shared', async () => {
+    const id = await mkProject('BR-MIX')
+    await assign(id, PM, 'manager')
+    await assign(id, MEMBER, 'member')
+    await assign(id, MEMBER2, 'member')
+    await mkAllocation(id, 100)
+    await mkAllocation(id, 60, MEMBER)
+    for (const [who, start] of [[MEMBER, 60], [MEMBER2, 0]] as const) {
+      expect((await readers(id, 'BR-MIX', who)).personal).toBeCloseTo(start, 2)
+      const req = await file(who, id, { amount_usd: '20', reason: 'Spike' })
+      await approve(PM, id, req.id)
+      expect((await readers(id, 'BR-MIX', who)).personal).toBeCloseTo(start + 20, 2)
+    }
+  })
+
+  it('per-developer with no split in the period: no part is written, the even share rises', async () => {
+    const id = await mkProject('BR-NS', { mode: 'per_dev_fixed' })
+    await assign(id, PM, 'manager')
+    await assign(id, MEMBER2, 'member')
+    await mkAllocation(id, 100)
+    const req = await file(MEMBER2, id, { amount_usd: '30', reason: 'Spike' })
+    await approve(PM, id, req.id)
+    expect((await readers(id, 'BR-NS', MEMBER2)).personal).toBeCloseTo(65, 2)
+    const [n] = await t.client<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n FROM allocation WHERE scope_id = ${id}::uuid AND teammate_id IS NOT NULL`
     expect(n!.n).toBe(0)
   })
 
@@ -604,6 +632,56 @@ describe('personal figure across a mid-month change of pool period', () => {
     await row(id, 800, P2, null)
     await row(id, 200, P2, MEMBER2)
     expect(await personal(MEMBER2, 'BR-G2')).toBeCloseTo(200, 2)
+  })
+})
+
+describe("a person's part of a project budget", () => {
+  const NOW = new Date('2026-10-20T12:00:00Z')
+  const bucketOf = async (who: string, code: string) => {
+    const usage = await getMyUsage(t.db, who, NOW)
+    const b = usage.buckets.find((x) => x.project_code === code)
+    return { usage, usd: b?.allocation_total_usd, share: b?.budget_share }
+  }
+
+  it('an unsplit budget is an even share between the current members, never the whole of it each', async () => {
+    const id = await mkProject('BR-S1')
+    await assign(id, MEMBER, 'member')
+    await assign(id, MEMBER2, 'member')
+    await assign(id, PM, 'manager')
+    await mkAllocation(id, 9000)
+    const mine = await bucketOf(MEMBER, 'BR-S1')
+    expect(mine).toMatchObject({ usd: '3000.00', share: 'even' })
+    expect(mine.usage.quota_is_guide).toBe(true)
+    expect((await bucketOf(MEMBER2, 'BR-S1')).usd).toBe('3000.00')
+    expect((await fetchProjectAllocation(t.db, id, calendarMonthWindow(NOW)))).toBe(9000)
+  })
+
+  it('someone who left no longer dilutes the share', async () => {
+    const id = await mkProject('BR-S2')
+    await assign(id, MEMBER2, 'member')
+    await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective, role)
+      VALUES (${id}::uuid, ${PM}::uuid, '[2026-01-01T00:00:00Z,2026-10-10T00:00:00Z)', 'member')`
+    await mkAllocation(id, 1000)
+    expect(await bucketOf(MEMBER2, 'BR-S2')).toMatchObject({ usd: '1000.00', share: 'even' })
+    expect(await bucketOf(PM, 'BR-S2')).toMatchObject({ usd: '0.00', share: 'unset' })
+  })
+
+  it('a split gives each person the amount set, and nobody left out the whole budget', async () => {
+    const id = await mkProject('BR-S3', { mode: 'per_dev_fixed' })
+    await assign(id, MEMBER, 'member')
+    await assign(id, MEMBER2, 'member')
+    await mkAllocation(id, 9000)
+    await mkAllocation(id, 6500, MEMBER)
+    expect(await bucketOf(MEMBER, 'BR-S3')).toMatchObject({ usd: '6500.00', share: 'set' })
+    expect(await bucketOf(MEMBER2, 'BR-S3')).toMatchObject({ usd: '0.00', share: 'unset' })
+    await t.client`UPDATE project_assignment SET effective = '[2026-01-01T00:00:00Z,2026-10-10T00:00:00Z)' WHERE project_id = ${id}::uuid AND teammate_id = ${MEMBER}::uuid`
+    expect(await bucketOf(MEMBER, 'BR-S3'), 'left, with the cap still on file').toMatchObject({ usd: '0.00', share: 'unset' })
+  })
+
+  it('a project with no budget says so, not a missing share', async () => {
+    const id = await mkProject('BR-S4')
+    await assign(id, MEMBER2, 'member')
+    expect(await bucketOf(MEMBER2, 'BR-S4')).toMatchObject({ usd: '0.00', share: 'no-budget' })
   })
 })
 

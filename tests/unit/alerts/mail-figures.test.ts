@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 
 import { loadReaderFigures } from '../../../server/alerts/mail/figures'
+import { loadMyProjectCards } from '../../../server/usage/my-project-cards'
 
 const getMyUsage = vi.fn()
 vi.mock('../../../server/utils/me-queries', () => ({ getMyUsage: (...a: unknown[]) => getMyUsage(...a) }))
@@ -36,5 +37,14 @@ describe('reader figures for a summary mail', () => {
     expect(getMyUsage).not.toHaveBeenCalled()
     expect(f.spendUsd).toBe(0)
     expect(f.lastMonthUsd).toBeNull()
+  })
+
+  it('marks a managed project whose total leaves out unpriced usage, so its line says "at least"', async () => {
+    getMyUsage.mockResolvedValue(usage('1.00', '0.00', '0.00'))
+    const card = { id: 'p1', code: 'A', display_name: 'A', ended: false, mtd_cost_usd: '30.08', allocation_usd: '100.00', projected_exhaustion_date: null }
+    vi.mocked(loadMyProjectCards).mockResolvedValue({ projects: [{ ...card, lower_bound: true }, { ...card, id: 'p2', code: 'B' }] } as never)
+    const managing = { execute: vi.fn(async () => [{ id: 'p1' }, { id: 'p2' }]) } as never
+    const f = await loadReaderFigures(managing, '9a1e0000-0000-4000-8000-000000000001', new Date('2026-11-19T10:00:00Z'))
+    expect(f.projects.map((p) => p.incomplete)).toEqual(['some usage has no price yet', null])
   })
 })

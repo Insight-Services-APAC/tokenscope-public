@@ -39,6 +39,14 @@ describe('FinOps history line', () => {
     expect(w.find('svg').attributes('aria-label')).toBe('From $2,500 to $5,000 a month on 15 Dec 2026 to $4,000 to $8,000 on 17 Dec 2026.')
   })
 
+  it('places points by date, so weekly points take seven times the room of nightly ones', () => {
+    const w = view([point('2026-12-01', 100), point('2026-12-08', 100), point('2026-12-09', 100)])
+    const xs = w.find('polyline').attributes('points')!.split(' ').map((p) => Number(p.split(',')[0]))
+    expect(xs[0]).toBe(0)
+    expect(xs[1]).toBeCloseTo(210, 5)
+    expect(xs[2]).toBe(240)
+  })
+
   it('reads the start day as a UTC day, never shifted by the local zone', () => {
     const w = view([point('2026-01-01', 100)])
     expect(w.find('[data-testid="finops-history-start"]').text()).toBe('History starts 1 Jan 2026')

@@ -103,6 +103,7 @@ import { INGEST_ONLY_USAGE_TOOLS } from '../../shared/usage/surface'
 import { laneListSql } from '../../shared/usage/vendor'
 import type { M365Disclosure } from '../../shared/usage/microsoft-surface'
 import { m365CreditsSql, m365DisclosureOf, rollupLive, liveOf } from './m365-lane'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -169,6 +170,8 @@ export interface ProjectSpendTotals {
    * show it as incomplete (m365IncompleteNote), never as the smaller number.
    */
   m365?: M365Disclosure
+  // why(invariant): present when any member's usage in the figure had no price (unpriced tokens, or a record with no tokens and no rate): the total leaves it out, so read against a budget it is a lower bound.
+  unpricedLeftOut?: true
 }
 
 /**
@@ -532,6 +535,11 @@ export interface OneProjectReadOptions {
   exact?: boolean
 }
 
+// why(invariant): the one rule for where a window's own part is read: from the rollup for the proven members, or all live when the window starts before the span the gate proved. A read that answers for a second window asks it for both.
+export function ownPartFromRollup(own: ProjectOwnGate | null | undefined, startDay: string): boolean {
+  return !!own && own.members.length > 0 && startDay >= own.spanStart
+}
+
 /** The option of the two project pages and the team export: see {@link ProjectAssignedSource}. */
 export const ONE_PROJECT_PAGE: OneProjectReadOptions = { assigned: 'rollup' }
 
@@ -573,7 +581,7 @@ export function oneProjectRowsSql(
    * day; the live arm leaves out exactly those rows of exactly those people. A window
    * starting before the span the gate proved reads live.
    */
-  const ownTo = own && own.members.length > 0 && startDay >= own.spanStart
+  const ownTo = own && ownPartFromRollup(own, startDay)
     ? (lastWholeDay < own.settledThrough ? lastWholeDay : own.settledThrough)
     : null
   const split = ownTo !== null && ownTo >= startDay ? { to: ownTo, members: own!.members } : null
@@ -592,7 +600,7 @@ export function oneProjectRowsSql(
       SELECT own.teammate_id, own.project_id, own.tool, own.ts_event, own.cost_usd, own.tokens,
              own.model, own.usage_provenance, own.model_gap_reason, own.activity,
              own.basis, own.assignment_id, own.credits,
-             own.unpriced_tokens, (own.share_rank = 1)::int AS interactions, FALSE AS day_grain
+             own.unpriced_tokens, own.unpriced_records, (own.share_rank = 1)::int AS interactions, FALSE AS day_grain
         FROM ${LANE} own
        WHERE ${laneOwnOnProjectSql(projectId, sql`own`)}
          AND own.ts_event >= ${window.startIso}::timestamptz AND own.ts_event < ${window.endIso}::timestamptz${
@@ -610,7 +618,7 @@ export function oneProjectRowsSql(
              ro.cost_usd, ro.tokens,
              ro.model, ro.usage_provenance, ro.model_gap_reason, ro.activity,
              ro.basis, ro.assignment_id, ro.credits,
-             ro.unpriced_tokens, ro.record_count AS interactions, TRUE AS day_grain
+             ro.unpriced_tokens, ro.unpriced_records, ro.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} ro
        WHERE ro.project_id = ${projectId}::uuid
          AND ro.basis <> 'assigned'
@@ -625,7 +633,7 @@ export function oneProjectRowsSql(
              rf.cost_usd, rf.tokens,
              rf.model, rf.usage_provenance, rf.model_gap_reason, rf.activity,
              rf.basis, rf.assignment_id, rf.credits,
-             rf.unpriced_tokens, rf.record_count AS interactions, TRUE AS day_grain
+             rf.unpriced_tokens, rf.unpriced_records, rf.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} rf
        WHERE rf.project_id = ${projectId}::uuid
          AND rf.basis <> 'assigned'
@@ -640,7 +648,7 @@ export function oneProjectRowsSql(
              rd.cost_usd, rd.tokens,
              rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
              rd.basis, rd.assignment_id, rd.credits,
-             rd.unpriced_tokens, rd.record_count AS interactions, TRUE AS day_grain
+             rd.unpriced_tokens, rd.unpriced_records, rd.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} rd
        WHERE rd.project_id = ${projectId}::uuid
          AND rd.basis = 'assigned'
@@ -877,7 +885,7 @@ export function projectsRowsSql(
       SELECT rd.teammate_id, rd.project_id, rd.tool, (rd.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              rd.cost_usd, rd.tokens, rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
              rd.basis, rd.assignment_id, rd.credits,
-             rd.unpriced_tokens, rd.record_count AS interactions
+             rd.unpriced_tokens, rd.unpriced_records, rd.record_count AS interactions
         FROM ${rollupLive} rd
        WHERE rd.project_id = ANY(${uuidList(ids)})
          AND rd.day >= ${bounds.rollupFrom}::date AND rd.day <= ${bounds.rollupTo}::date
@@ -898,7 +906,7 @@ function liveProjectArm(
       SELECT lv.teammate_id, lv.project_id, lv.tool, lv.ts_event,
              lv.cost_usd, lv.tokens, lv.model, lv.usage_provenance, lv.model_gap_reason, lv.activity,
              lv.basis, lv.assignment_id, lv.credits,
-             lv.unpriced_tokens, (lv.share_rank = 1)::int AS interactions
+             lv.unpriced_tokens, lv.unpriced_records, (lv.share_rank = 1)::int AS interactions
         FROM ${from} lv
        WHERE ${laneOnProjectsSql(ids, sql`lv`)}${who}
          AND lv.ts_event >= ${liveFrom}::timestamptz AND lv.ts_event < ${endIso}::timestamptz`
@@ -1108,6 +1116,7 @@ async function projectSpendTotals(
     m365_credits: string | null
     m365_unpriced_credits: string | null
     m365_unpriced_months: string[] | null
+    unpriced: boolean
   }>(sql`
     -- The Microsoft credit price once per month of the window, not once per row
     -- (issue 741): public.m365_credit_usd depends on the day's month only, and per row
@@ -1127,24 +1136,30 @@ async function projectSpendTotals(
     -- 741): the people counts below need no finer grain and the price test depends on
     -- the month only, so every figure is the same as over the rows, money to the cent.
     -- Counting distinct people over the 67,000 raw rows sorted them all.
-    , g AS (
+    , cell AS (
       -- why(perf): byte order skips locale comparisons; under a deterministic database collation it forms the same groups
-      SELECT u.project_id, mm.month, mm.unpriced, u.teammate_id,
+      SELECT u.project_id, date_trunc('month', (u.ts_event AT TIME ZONE 'UTC'))::date AS month, u.teammate_id,
              u.basis COLLATE "C" AS basis, u.usage_provenance COLLATE "C" AS usage_provenance,
-             -- IS TRUE: a NULL comparison is "not from another unit", as FILTER reads it.
-             (${assignedFromOtherUnit(sql`spend_p.cost_owning_unit_id`)}) IS TRUE AS other_unit,
              SUM(${m365CreditsSql()}) AS credits,
              -- Only credits above zero can be unpriced (m365UnpricedCreditsSql).
              SUM(${m365CreditsSql()}) FILTER (WHERE u.credits > 0) AS pos_credits,
              SUM(u.cost_usd) AS cost_usd,
-             SUM(u.tokens) AS tokens
+             SUM(u.tokens) AS tokens,
+             SUM(u.unpriced_tokens) AS unpriced_tokens,
+             SUM(u.unpriced_records) AS unpriced_records
         FROM ${src.rows} u
-        ${ASSIGNED_HOME_JOIN}
-        -- The project's leading unit from one join, not a lookup per row.
-        LEFT JOIN spend_project spend_p ON spend_p.id = u.project_id
-        LEFT JOIN m365_month mm ON mm.month = date_trunc('month', (u.ts_event AT TIME ZONE 'UTC'))::date
        WHERE ${src.where}
-       GROUP BY 1, 2, 3, 4, 5, 6, 7
+       GROUP BY 1, 2, 3, 4, 5
+    ),
+    -- why(perf): the person's unit, the project's leading unit and the month's price each depend only on columns the cells are grouped by and each join finds at most one row, so they join the cells: joined to the rows, their row estimates made Postgres sort every row twice instead of hashing.
+    g AS (
+      SELECT u.*, mm.unpriced,
+             -- IS TRUE: a NULL comparison is "not from another unit", as FILTER reads it.
+             (${assignedFromOtherUnit(sql`spend_p.cost_owning_unit_id`)}) IS TRUE AS other_unit
+        FROM cell u
+        ${ASSIGNED_HOME_JOIN}
+        LEFT JOIN spend_project spend_p ON spend_p.id = u.project_id
+        LEFT JOIN m365_month mm ON mm.month = u.month
     )
     SELECT g.project_id::text AS project_id,
            COALESCE(SUM(g.credits), 0)::text AS m365_credits,
@@ -1158,7 +1173,8 @@ async function projectSpendTotals(
            COALESCE(SUM(g.cost_usd) FILTER (WHERE g.usage_provenance = 'api-reconciled'), 0)::text AS reconciled_usd,
            COALESCE(SUM(g.cost_usd) FILTER (WHERE g.basis = 'assigned'), 0)::text AS assigned_usd,
            (COUNT(DISTINCT g.teammate_id) FILTER (WHERE g.basis = 'assigned'))::int AS assigned_people,
-           (COUNT(DISTINCT g.teammate_id) FILTER (WHERE g.other_unit))::int AS assigned_other_people
+           (COUNT(DISTINCT g.teammate_id) FILTER (WHERE g.other_unit))::int AS assigned_other_people,
+           COALESCE(bool_or(g.unpriced_tokens > 0 OR g.unpriced_records > 0), FALSE) AS unpriced
       FROM g
      GROUP BY g.project_id
   `)
@@ -1174,6 +1190,7 @@ async function projectSpendTotals(
         assignedPeople: Number(r.assigned_people ?? 0),
         assignedOtherUnitPeople: Number(r.assigned_other_people ?? 0),
         ...optM365(m365DisclosureOf(r)),
+        ...(r.unpriced ? { unpricedLeftOut: true as const } : {}),
       },
     ]),
   )
@@ -1182,6 +1199,12 @@ async function projectSpendTotals(
 /** `{ m365 }` when there is a disclosure, else nothing: no key in a body without Microsoft. */
 function optM365(d: M365Disclosure | undefined): { m365?: M365Disclosure } {
   return d ? { m365: d } : {}
+}
+
+// why(invariant): a total that leaves out unpriced usage is a lower bound, floored to the cent once here (with anything added to it) so rounding never lifts it; any other total is as it was.
+export function projectTotalUsd(t: Pick<ProjectSpendTotals, 'costUsd' | 'unpricedLeftOut'> | undefined, addedUsd = 0): number {
+  const usd = (t?.costUsd ?? 0) + addedUsd
+  return t?.unpricedLeftOut ? codexLowerBoundUsd(usd) : usd
 }
 
 /** One row of the PROJECT AXIS — a project, the untagged bucket, or the remainder. */
@@ -1687,14 +1710,14 @@ export function projectModelRowsSql(
   return {
     rows: sql`(
       SELECT l.teammate_id, l.ts_event, l.cost_usd, l.tokens, l.model, l.usage_provenance, l.model_gap_reason,
-             l.tool, l.unpriced_tokens, (l.share_rank = 1)::int AS interactions
+             l.tool, l.unpriced_tokens, l.unpriced_records, (l.share_rank = 1)::int AS interactions
         FROM ${LANE} l
        WHERE ${laneOnProjectsSql([projectId], sql`l`)}
          AND l.ts_event >= ${window.startIso}::timestamptz AND l.ts_event < ${window.endIso}::timestamptz
          AND l.ts_event >= ${floorTs}
       UNION ALL
       SELECT r.teammate_id, (r.day::timestamp AT TIME ZONE 'UTC'), r.cost_usd, r.tokens, r.model, r.usage_provenance, r.model_gap_reason,
-             r.tool, r.unpriced_tokens, r.record_count
+             r.tool, r.unpriced_tokens, r.unpriced_records, r.record_count
         FROM ${rollupLive} r
        WHERE r.project_id = ${projectId}::uuid
          AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
@@ -1718,7 +1741,7 @@ export function teammateRowsSql(
   const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
   const archivedArm = sql`
         SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
-               r.unpriced_tokens, r.record_count AS interactions,
+               r.unpriced_tokens, r.unpriced_records, r.record_count AS interactions,
                (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
           FROM ${rollupLive} r
          WHERE r.teammate_id = ${teammateId}::uuid
@@ -1728,14 +1751,14 @@ export function teammateRowsSql(
   const rows = gate && mb
     ? sql`(
         ${settledArm(mb, sql`SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
-               r.unpriced_tokens, r.record_count AS interactions,
+               r.unpriced_tokens, r.unpriced_records, r.record_count AS interactions,
                (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
           FROM ${rollupLive} r
          WHERE r.day >= ${mb.rollupFrom}::date
            AND r.day <= ${mb.rollupTo}::date
            AND r.day >= ${PROVIDER_ARCHIVE_FLOOR_SQL}`)}
         SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
-               v.unpriced_tokens, (v.share_rank = 1)::int AS interactions, v.ts_event
+               v.unpriced_tokens, v.unpriced_records, (v.share_rank = 1)::int AS interactions, v.ts_event
           FROM ${liveRows(gate, teammateId, mb.liveFrom, window.endIso)} v
          WHERE v.ts_event >= ${mb.liveFrom}::timestamptz
            AND v.ts_event <  ${window.endIso}::timestamptz
@@ -1744,7 +1767,7 @@ export function teammateRowsSql(
       )`
     : sql`(
         SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
-               v.unpriced_tokens, (v.share_rank = 1)::int AS interactions, v.ts_event
+               v.unpriced_tokens, v.unpriced_records, (v.share_rank = 1)::int AS interactions, v.ts_event
           FROM ${LANE} v
          WHERE v.teammate_id = ${teammateId}::uuid
            AND v.ts_event >= ${floorTs}

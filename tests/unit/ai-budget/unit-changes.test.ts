@@ -32,7 +32,7 @@ function forecast(over: Partial<UnitForecast> = {}, base: (number | null)[] = [1
 const facts = (over: Partial<UnitChangeFacts> = {}): UnitChangeFacts => ({
   unitName: 'Germany',
   frontierProjects: [{ name: 'Kestrel', managers: ['Mira Chen'] }, { name: 'Harbour', managers: ['Jo Park'] }],
-  ending: [{ projectId: HARBOUR, name: 'Harbour', endDate: '2027-01-31', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }],
+  ending: [{ projectId: HARBOUR, name: 'Harbour', lastDay: '2027-01-31', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }],
   limit: null,
   ...over,
 })
@@ -86,7 +86,7 @@ describe('composeChanges: what each change is worth', () => {
     expect(o.who).toBe('Kestrel has no manager named; the Business Unit owner raises it with the teams.')
   })
 
-  it('removes a project spend only in the months that start after its end date', () => {
+  it('removes a project spend only in the months that start after its last day', () => {
     const r = compose([`end:${HARBOUR}`])
     expect(withs(r)).toEqual([1500, 1500, 1200, 1200])
     const o = r.offers.find((x) => x.kind === 'project-end')!
@@ -94,14 +94,14 @@ describe('composeChanges: what each change is worth', () => {
   })
 
   it('a model share is worked out on the frontier spend a project end has not already removed', () => {
-    const ending = [{ projectId: HARBOUR, name: 'Harbour', endDate: '2027-01-31', monthlyUsd: 300, frontierSavingMonthlyUsd: 80 }]
+    const ending = [{ projectId: HARBOUR, name: 'Harbour', lastDay: '2027-01-31', monthlyUsd: 300, frontierSavingMonthlyUsd: 80 }]
     const r = compose(['model:50', `end:${HARBOUR}`], forecast(), facts({ ending }))
     expect(withs(r)).toEqual([1440, 1440, 1180, 1180])
   })
 
   it('a project end takes its own models with it: ending the project holding all the priced work leaves no model-share cut', () => {
     const cells = (model: string, usd: number) => ({ tool: 'claude-code', model, usd: String(usd) })
-    const row = (frontier: { tool: string; model: string; usd: string }[]) => [{ id: HARBOUR, name: 'Harbour', end_date: '2027-01-31', usd: '900', frontier_cells: frontier }]
+    const row = (frontier: { tool: string; model: string; usd: string }[]) => [{ id: HARBOUR, name: 'Harbour', last_day: '2027-01-31', usd: '900', frontier_cells: frontier }]
     const gaps = { [OPUS]: 0.4 }
     const mixed = forecast()
     mixed.modelMix = { ...mixed.modelMix!, frontierUsd: 300, frontierMonthlyUsd: 100, pricedFrontierUsd: 150, cheaperModelPriceRatio: 0.6, frontierGaps: gaps }
@@ -116,13 +116,19 @@ describe('composeChanges: what each change is worth', () => {
     expect(withs(compose(['model:50', `end:${HARBOUR}`], mixed, facts({ ending: holdsUnpriced })))).toEqual([1490, 1490, 1190, 1190])
   })
 
-  it('a project ending on the first day of a month still spends that month', () => {
-    const r = compose([`end:${HARBOUR}`], forecast(), facts({ ending: [{ projectId: HARBOUR, name: 'Harbour', endDate: '2027-02-01', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }] }))
+  it('a project whose last day is the first of a month still spends that month', () => {
+    const r = compose([`end:${HARBOUR}`], forecast(), facts({ ending: [{ projectId: HARBOUR, name: 'Harbour', lastDay: '2027-02-01', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }] }))
     expect(withs(r)).toEqual([1500, 1500, 1500, 1200])
   })
 
+  it('a project ending at 1 Mar 00:00 has 28 Feb as its last day: labelled so, its spend gone from March', () => {
+    const r = compose([`end:${HARBOUR}`], forecast(), facts({ ending: [{ projectId: HARBOUR, name: 'Harbour', lastDay: '2027-02-28', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }] }))
+    expect(withs(r)).toEqual([1500, 1500, 1500, 1200])
+    expect(r.offers.find((x) => x.kind === 'project-end')).toMatchObject({ title: 'Harbour ends on 28 Feb 2027', fromMonth: '2027-03' })
+  })
+
   it('a project that ends after the last forecast month is not offered', () => {
-    const o = compose([], forecast(), facts({ ending: [{ projectId: HARBOUR, name: 'Harbour', endDate: '2027-03-15', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }] })).offers
+    const o = compose([], forecast(), facts({ ending: [{ projectId: HARBOUR, name: 'Harbour', lastDay: '2027-03-15', monthlyUsd: 300, frontierSavingMonthlyUsd: 0 }] })).offers
     expect(o.some((x) => x.kind === 'project-end')).toBe(false)
   })
 

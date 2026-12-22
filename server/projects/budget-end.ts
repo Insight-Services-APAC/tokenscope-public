@@ -4,7 +4,9 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { recordAuditEvent } from '../db/audit'
 import { activeProjectPredicate } from '../db/project-predicates'
+import { projectLastDaySql } from './end-date'
 import { clearCondition } from '../alerts'
+import { carriedOnBy, MAX_CARRY_STEPS } from '../allocations/carried-budget'
 import { budgetEndsWithNothingAfter, coverEndOf, renewalTerms, renewalUntilDay, BUDGET_END_WARN_DAYS, type BudgetEndState } from '../../shared/projects/budget-end'
 import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
 import { lastDayOf } from '../../shared/budgets/period-words'
@@ -36,8 +38,7 @@ const ISO = (col: string) => sql.raw(`to_char(${col} AT TIME ZONE 'UTC', 'YYYY-M
 const SELECT_ROWS = (clock: ServerClock) => sql`
   SELECT p.id::text AS id, p.code, p.display_name, p.type, p.region_id::text AS region_id,
          (NOT ${activeProjectPredicate('p', clock.now)}) AS ended,
-         CASE WHEN p.end_date IS NULL THEN NULL
-              ELSE ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text END AS project_last_day,
+         ${projectLastDaySql(sql`p.end_date`)}::text AS project_last_day,
          CASE WHEN p.end_date IS NULL THEN NULL ELSE ${ISO('p.end_date')} END AS project_end_ts,
          COALESCE(b.open_ended, false) AS open_ended,
          b.last_day::text AS last_budget_day,
@@ -156,18 +157,32 @@ export async function loadBudgetEndAlert(tx: Tx, projectId: string, clock: Serve
   if (!row) return null
   const state = stateOfRow(row, clock.today)
   if (!state) return null
-  // why(invariant): the last budget is the baseline that ends last; its amount is its own monthly budget, and its months run from its own start (or the project's creation when it has none) to the UTC day of its exact end (at least one day), so a period that starts and ends at noon is as many months as one at midnight and one inside a single day still renews.
+  // why(invariant): the last budget is the baseline that ends last; its amount is its own monthly budget, and its months run from the start of the row it was first carried on from when its amount was changed along the way, else its own start (or the project's creation when it has none), to the UTC day of its exact end (at least one day), so a period that starts and ends at noon is as many months as one at midnight and one inside a single day still renews.
   const last = [
     ...(await tx.execute<{ monthly: string; from_day: string; until_day: string }>(sql`
-      SELECT b.budget_usd::text AS monthly,
-             (COALESCE(lower(b.effective), p.created_at) AT TIME ZONE 'UTC')::date::text AS from_day,
-             (upper(b.effective) AT TIME ZONE 'UTC')::date::text AS until_day
-        FROM allocation b
-        JOIN project p ON p.id = b.scope_id
-       WHERE b.scope_type = 'project' AND b.scope_id = ${projectId}::uuid
-         AND b.teammate_id IS NULL AND b.allocation_kind = 'baseline' AND NOT upper_inf(b.effective)
-       ORDER BY upper(b.effective) DESC
-       LIMIT 1`)),
+      WITH RECURSIVE last AS (
+        SELECT b.id, b.budget_usd, b.effective
+          FROM allocation b
+         WHERE b.scope_type = 'project' AND b.scope_id = ${projectId}::uuid
+           AND b.teammate_id IS NULL AND b.allocation_kind = 'baseline' AND NOT upper_inf(b.effective)
+         ORDER BY upper(b.effective) DESC
+         LIMIT 1
+      ), walk AS (
+        SELECT l.id, l.effective, 0 AS step FROM last l
+        UNION ALL
+        SELECT prev.id, prev.effective, w.step + 1
+          FROM walk w
+          JOIN allocation next ON next.id = w.id AND next.scope_type = 'project'
+          JOIN audit_event e ON e.id = next.created_event_id
+          JOIN allocation prev ON ${carriedOnBy('prev', 'next', 'e')}
+         WHERE w.step < ${MAX_CARRY_STEPS}
+      )
+      SELECT l.budget_usd::text AS monthly,
+             (COALESCE(lower(f.effective), p.created_at) AT TIME ZONE 'UTC')::date::text AS from_day,
+             (upper(l.effective) AT TIME ZONE 'UTC')::date::text AS until_day
+        FROM last l
+        CROSS JOIN LATERAL (SELECT w.effective FROM walk w ORDER BY w.step DESC LIMIT 1) f
+        JOIN project p ON p.id = ${projectId}::uuid`)),
   ][0]
   if (!last) return null
   const recent = await recentAverage(tx, projectId, clock.settledThrough)

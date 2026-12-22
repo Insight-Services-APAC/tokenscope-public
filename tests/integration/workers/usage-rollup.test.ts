@@ -407,6 +407,29 @@ describe('usage-rollup', () => {
         FROM usage_rollup_daily WHERE teammate_id = ${tmB}::uuid AND day = '2026-06-03'::date AND tool = 'codex'`
     expect([cell!.usd, cell!.tokens, cell!.unpriced]).toEqual(['3.00', '940', '250'])
   })
+
+  it('counts an unpriced record with no tokens in a cell that also holds priced usage, so the day stays flagged', async () => {
+    const priced = ['input', 600, 3, '11:00:00', null] as const
+    const creditsOnly = ['input', 0, 0, '11:05:00', { cost_availability: 'rate-unavailable', openai_credit_micros: 25_000 }] as const
+    for (const [type, tokens, usd, at, meta] of [priced, creditsOnly]) {
+      await t.client`INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+           tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, metadata)
+        VALUES (${instB}::uuid, ${tmB}::uuid, ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid,
+                'codex', 'gpt-5', ${type}, ${tokens}, ${usd}, 'tier-1', 'estimated',
+                ${`2026-06-04T${at}Z`}::timestamptz, 'conv-credits-only', ${meta === null ? null : JSON.stringify(meta)}::jsonb)`
+    }
+    await runUsageRollup(t.db)
+    const [cell] = await t.client<{ usd: string; tokens: string; unpriced: string; records: string }[]>`
+      SELECT SUM(cost_usd)::numeric(14, 2)::text AS usd, SUM(tokens)::text AS tokens,
+             SUM(unpriced_tokens)::text AS unpriced, SUM(unpriced_records)::text AS records
+        FROM usage_rollup_daily WHERE teammate_id = ${tmB}::uuid AND day = '2026-06-04'::date AND tool = 'codex'`
+    expect([cell!.usd, cell!.tokens, cell!.unpriced, cell!.records]).toEqual(['3.00', '600', '0', '1'])
+    const [view] = await t.client<{ records: string }[]>`
+      SELECT SUM(unpriced_records)::text AS records FROM v_usage_rollup_current
+       WHERE teammate_id = ${tmB}::uuid AND day = '2026-06-04'::date AND tool = 'codex'`
+    expect(view!.records).toBe('1')
+  })
 })
 
 describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () => {

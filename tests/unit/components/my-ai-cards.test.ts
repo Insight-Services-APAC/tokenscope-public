@@ -74,6 +74,18 @@ describe('My usage: your AI, this month', () => {
     expect(w.get('[data-testid="my-ai-left-github-copilot"]').text()).toContain('$18.00 left')
   })
 
+  it('a quota holding an even share is called a guide, and going over it is not drawn as a breach', () => {
+    const over = { total_usd: '120.00', base_allowance_usd: '100.00', allocation_usd: '20.00' }
+    const shared = view({ quota: { ...over, quota_is_guide: true } }).find('[data-testid="my-ai-left-claude"]')
+    expect(shared.text()).toContain('$22.60 over your $120.00')
+    expect(shared.text()).toContain('$20.00 your share of project budgets')
+    expect(shared.find('[data-testid="my-ai-even-share"]').text()).toMatch(/^A guide, not a limit: .*no share set for you counts as nothing\.$/)
+    expect(shared.find('.text-rag-red').exists()).toBe(false)
+    const set = view({ quota: over }).find('[data-testid="my-ai-left-claude"]')
+    expect(set.find('.text-rag-red').exists()).toBe(true)
+    expect(set.find('[data-testid="my-ai-even-share"]').exists()).toBe(false)
+  })
+
   it('no quota means spend only for Claude', () => {
     const w = view({ quota: null })
     expect(w.find('[data-testid="my-ai-left-claude"]').exists()).toBe(false)

@@ -72,6 +72,19 @@ export interface HistoryPoint {
   high: number
 }
 
+export interface MeasuredSavings {
+  campaigns: number
+  largest: { campaignId: string; name: string; day: number; usdPerMonth: number }
+}
+
+export interface ProjectCampaign {
+  id: string
+  name: string
+  startDay: string
+  dayIndex: number | null
+  audience: string
+}
+
 export interface OpportunitiesBody {
   clock: FinopsClock
   scope: FinopsScope
@@ -81,6 +94,7 @@ export interface OpportunitiesBody {
   peoplePending: number
   headline: UsdRange
   history: HistoryPoint[]
+  measured: MeasuredSavings | null
   kpis: FinopsKpis
   practiceLevers: PracticeLeverRow[]
   licenceLevers: LicenceLeverRow[]
@@ -106,6 +120,7 @@ export interface ProjectOpportunitiesBody {
   combined: UsdRange | null
   totals: Record<ProjectLeverColumn, UsdRange> | null
   members: ProjectMemberRow[] | null
+  campaigns: ProjectCampaign[]
 }
 
 export interface FrontierPricing {

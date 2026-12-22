@@ -97,8 +97,7 @@ vi.mock('../../../server/usage/complete-spend', async (importOriginal) => ({
 const floor = { archivedThrough: null, windowReachesBelow: false }
 vi.mock('../../../server/usage/spend', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../server/usage/spend')>()),
-  spendModelMix: async () => ({ rows: [], floor, totalUsd: 0 }),
-  spendModelSeriesWithTaggedDays: async () => ({ series: [{ rows: [], floor }, { rows: [], floor }], taggedDays: new Set() }),
+  spendModelSeriesWithTaggedDays: async () => ({ series: [{ rows: [], floor }, { rows: [], floor }], taggedDays: new Set(), mix: { rows: [], floor, totalUsd: 0 } }),
   spendByActivity: async () => ({ rows: [], floor }),
   spendBySurface: async () => ({ rows: [], floor, personDays: [] }),
 }))

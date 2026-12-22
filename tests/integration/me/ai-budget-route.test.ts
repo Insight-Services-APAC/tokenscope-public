@@ -71,6 +71,19 @@ async function emitCodex(who: 'me' | 'other', tsIso: string, usd: number, unpric
             ${unpriced ? JSON.stringify({ cost_availability: 'rate-unavailable' }) : null}::jsonb)`
 }
 
+// why(invariant): the reader's row for a Codex event that raised credits with no new tokens and no USD price: cost 0, tokens 0, no rate.
+async function emitCodexCreditsOnly(who: 'me' | 'other', tsIso: string) {
+  const teammateId = who === 'me' ? meId : otherId
+  const instanceId = who === 'me' ? meInstance : otherInstance
+  await t.client`INSERT INTO attribution_record
+      (instance_id, teammate_id, region_id, org_unit_id, project_id, tool, model, token_type,
+       tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, metadata)
+    VALUES (${instanceId}::uuid, ${teammateId}::uuid, ${regionId}::uuid, ${orgUnitId}::uuid,
+            NULL, 'codex', 'gpt-5', 'input', 0, 0, 'tier-1', 'estimated',
+            ${tsIso}::timestamptz, ${`codex-credits-${who}-${tsIso}`},
+            ${JSON.stringify({ cost_availability: 'rate-unavailable', openai_credit_micros: 25_000 })}::jsonb)`
+}
+
 beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
@@ -233,6 +246,30 @@ describe('GET /api/v1/me/ai-budget', () => {
     }
   })
 
+  it('flags the Codex card when its only unpriced usage raised credits with no tokens', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.089, false)
+    await emitCodexCreditsOnly('me', '2026-06-08T11:00:00Z')
+    try {
+      await setSwitches(false, true)
+      const body = await call(meId)
+      expect(body.tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: true })
+      const noProject = body.where_it_went.find((r) => r.project_id === null)!
+      expect(noProject.by_tool.find((x) => x.tool === 'codex')).toEqual({ tool: 'codex', usd: '0.08', unpriced: true })
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
+  it('a month whose only Codex usage is a credits-only row reads as unpriced, not as a priced $0', async () => {
+    await emitCodexCreditsOnly('me', '2026-06-08T11:00:00Z')
+    try {
+      await setSwitches(false, true)
+      expect((await call(meId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.00', unpriced: true })
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
   it('a fully priced Codex month is not flagged', async () => {
     await emitCodex('me', '2026-06-08T10:00:00Z', 0.08, false)
     try {
@@ -336,6 +373,22 @@ describe('GET /api/v1/me/ai-budget: Codex on settled days, read through the roll
     await emitCodex('me', '2026-06-08T11:00:00Z', 0, true)
     try {
       await openRollup()
+      await setSwitches(false, true)
+      expect((await call(meId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: true })
+    } finally {
+      await closeRollup()
+    }
+  })
+
+  it('flags the card from a settled day whose only unpriced usage raised credits with no tokens, summed into a priced cell', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.08, false)
+    await emitCodexCreditsOnly('me', '2026-06-08T11:00:00Z')
+    try {
+      await openRollup()
+      const [cell] = await t.client<{ n: number; unpriced: string; records: string }[]>`
+        SELECT count(*)::int AS n, SUM(unpriced_tokens)::text AS unpriced, SUM(unpriced_records)::text AS records
+          FROM usage_rollup_daily WHERE teammate_id = ${meId}::uuid AND tool = 'codex' AND day = '2026-06-08'::date`
+      expect(cell, 'one priced cell holds both rows, so only the record count can flag it').toEqual({ n: 1, unpriced: '0', records: '1' })
       await setSwitches(false, true)
       expect((await call(meId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: true })
     } finally {

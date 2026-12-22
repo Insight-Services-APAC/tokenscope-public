@@ -6,6 +6,8 @@ const reads = vi.hoisted(() => ({
   outlookRanges: [] as ({ from: string; to: string } | null)[],
   membership: null as unknown,
   admin: null as unknown,
+  lowerBound: false,
+  usd: 420,
 }))
 
 vi.mock('../../../server/usage/consumption', () => ({
@@ -23,14 +25,14 @@ vi.mock('../../../server/usage/complete-spend', () => ({
   ONE_PROJECT_PAGE: { assigned: 'rollup' },
   completeOneProjectSpend: vi.fn(async (_tx: unknown, _id: string, w: { startIso: string; endIso: string }) => {
     reads.windows.push(w)
-    return { costUsd: 420, tokens: 900, assignedUsd: 0, assignedPeople: 0 }
+    return { costUsd: reads.usd, tokens: 900, assignedUsd: 0, assignedPeople: 0 }
   }),
   completeProjectPeople: vi.fn(async () => ({
     members: [{ displayName: 'Ana', email: 'ana@x.test', costUsd: 420, tokens: 900, activeDays: 5 }],
   })),
 }))
 const spendRow = (key: string, label: string, dims: Record<string, string | null>) => ({
-  key, label, dims, usd: 420, tokens: 900, interactions: 0, measured: true, unpricedTokens: 0, gaps: [], sources: [],
+  key, label, dims, usd: 420, tokens: 900, interactions: 0, measured: true, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: [],
 })
 const floor = { archivedThrough: null, windowReachesBelow: false }
 vi.mock('../../../server/usage/spend', async (importOriginal) => ({
@@ -46,10 +48,11 @@ vi.mock('../../../server/projects/outlook-load', () => ({
     return {
       frame: { kind: 'project', from, to, today: '2026-08-11', since_label: '', days_total: 1, days_gone: 1, last_spend_day: '2026-06-20' },
       sentence: 'outlook sentence',
-      used_usd: '420.00',
+      used_usd: reads.usd === 420 ? '420.00' : '0.00',
       budget_usd: '1000.00',
-      used_pct: 42,
+      used_pct: reads.usd === 420 ? 42 : null,
       parts: null,
+      ...(reads.lowerBound ? { lower_bound: true } : {}),
     }
   }),
 }))
@@ -78,6 +81,8 @@ beforeEach(() => {
   reads.outlookRanges = []
   reads.membership = null
   reads.admin = null
+  reads.lowerBound = false
+  reads.usd = 420
 })
 
 describe('statement range', () => {
@@ -124,6 +129,34 @@ describe('who may read a statement', () => {
     await expect(requireCloseOutProject(tx, session(), 'ATLAS')).rejects.toMatchObject({ statusCode: 404 })
     reads.membership = project({ ended: true, end_date: '2026-06-30' })
     expect((await requireCloseOutProject(tx, session(), 'ATLAS')).ended).toBe(true)
+  })
+})
+
+describe('a statement whose total leaves out unpriced usage', () => {
+  const range = resolveStatementRange({ from: '2026-08-01', to: '2026-08-05' }, CLOCK)
+  it('reads "at least" for the amount and the share, and carries the flag', async () => {
+    reads.lowerBound = true
+    const s = await loadStatement(tx, project() as never, CLOCK, range)
+    expect(s.spend.lower_bound).toBe(true)
+    expect(s.spend.sentence).toContain('spent at least $420 ')
+    expect(s.spend.sentence).toContain('at least 42% of the $1,000 AI budget')
+    reads.lowerBound = false
+    const firm = await loadStatement(tx, project() as never, CLOCK, range)
+    expect(firm.spend).not.toHaveProperty('lower_bound')
+    expect(firm.spend.sentence).not.toContain('at least')
+  })
+
+  it('with under one known cent says the spend is not known, keeps the budget, and leaves the CSV cells empty', async () => {
+    reads.lowerBound = true
+    reads.usd = 0.009
+    const s = await loadStatement(tx, project() as never, CLOCK, range)
+    expect(s.spend).toMatchObject({ lower_bound: true, people_usd: '0.00', budget_usd: '1000.00', used_pct: null })
+    expect(s.spend.sentence).toContain('is not known yet: it has usage with no price. Its AI budget for that time is $1,000.')
+    expect(s.spend.sentence).not.toMatch(/at least|No AI budget/)
+    const csv = closeOutCsv(s)
+    expect(csv).toMatch(/^summary,Total spend,,,/m)
+    expect(csv).toMatch(/^summary,People spend,,,/m)
+    expect(csv).toContain('Total spend is not known yet: some usage has no price yet')
   })
 })
 

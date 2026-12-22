@@ -10,6 +10,7 @@ import {
   billedTotal,
   microsoftSigned,
 } from '../../../server/billed/billed-unit-reader'
+import { billedMonthly } from '../../../server/billed/billed-series'
 import { billedSettled } from '../../../server/billed/billed-settled'
 import { isChargeableRow } from '../../../server/billed/billed-classes'
 
@@ -204,6 +205,15 @@ describe('provider corrections and moves', () => {
     expect(a.billedUsd + g.billedUsd).toBeCloseTo(check.chargebackUsd, 6)
     expect(a.billedUsd).toBeCloseTo(146, 6)
     expect(g.seatUsd).toBeCloseTo(260, 6)
+  })
+
+  it('a fractional licence quantity reaches the per-unit and monthly readers unrounded', async () => {
+    await t.client`UPDATE copilot_pool_bill SET seats = 5.483871 WHERE provider_org_id = ${ORG}::uuid`
+    await run()
+    const unit = (await billedByUnit(tx, MAY, ALL)).find((r) => r.costClass === 'seat' && r.unitId === BU_A)
+    expect(unit!.seats).toBe(5.483871)
+    const month = (await billedMonthly(tx, MAY)).find((r) => r.costClass === 'seat')
+    expect(month!.seats).toBe(5.483871)
   })
 
   it('a person who moves takes their past bill to the new Business Unit', async () => {

@@ -314,7 +314,7 @@ export const probeProjects: LaneProbe = async (db, month, known, size = DEFAULT_
       cells.push(cellOf(id, month, `project-series-tagged|${name}`, [exactDays(series[0].rows), exactDays(series[1].rows), taggedDays]))
       const members = await completeProjectSpendByMember(db, id, win, opts)
       cells.push(cellOf(id, month, `project-members|${name}`, members, members.reduce((a, m) => a + m.costUsd, 0)))
-      cells.push(cellOf(id, month, `project-copilot-surfaces|${name}`, surfaceLines((await spendBySurface(db, query)).rows)))
+      cells.push(cellOf(id, month, `project-copilot-surfaces|${name}`, surfaceLines((await spendBySurface(db, query, { totalsOnly: true })).rows)))
     }
   }
   for (const id of projects) {

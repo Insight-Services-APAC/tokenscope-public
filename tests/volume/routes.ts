@@ -104,8 +104,8 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   home: { requests: 5, statements: 22, reads: 40 },
   'me/activity: export': { requests: 1, statements: 42, reads: 42 },
   'me/project team: export': { requests: 1, statements: 5, reads: 5 },
-  // why(perf): the project page loads its detail and its outlook; each is held to the 12-statement ceiling, so the page is held to both at once until CI measures the real counts.
-  'my project': { requests: 2, statements: 24, reads: 45 },
+  // why(perf): the project page loads its detail and its outlook; each is held to the 12-statement ceiling, so the page is held to both at once. Its reads are counted: CI measured 24 and 12, and the detail's money by model now comes out of the day series' read, one less.
+  'my project': { requests: 2, statements: 24, reads: 35 },
   // why(perf): the recap is held to the 12-statement ceiling; its reads include the disowned-session ledger read that keeps the habit cells equal to the totals.
   'me/recap': { requests: 1, statements: 12, reads: 13 },
   // why(perf): measured by CI: 6 statements and 16 reads for the close-out and the same for its export.
@@ -119,6 +119,7 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'admin/placement-check': { requests: 1, statements: 8, reads: 8 },
   // why(perf): the FinOps page and its export are held to the 12-statement route ceiling each until CI measures their real counts.
   'finops: opportunities': { requests: 1, statements: 12, reads: 12 },
+  'finops: money by work': { requests: 1, statements: 12, reads: 12 },
   'finops: export': { requests: 1, statements: 12, reads: 12 },
   // why(perf): the campaign list and the campaign form are held to the 12-statement route ceiling each until CI measures their real counts.
   'finops: campaigns': { requests: 1, statements: 12, reads: 12 },
@@ -836,6 +837,15 @@ export const GATE_ROUTES: GateRoute[] = [
     page: 'finops: opportunities',
     file: 'server/api/v1/finops/opportunities.get.ts',
     load: () => import('../../server/api/v1/finops/opportunities.get'),
+    request: (fx) => ({ session: admin(fx) }),
+  },
+  {
+    id: 'finops/money-by-work',
+    finopsSnapshot: true,
+    family: 'finance',
+    page: 'finops: money by work',
+    file: 'server/api/v1/finops/money-by-work.get.ts',
+    load: () => import('../../server/api/v1/finops/money-by-work.get'),
     request: (fx) => ({ session: admin(fx) }),
   },
   {

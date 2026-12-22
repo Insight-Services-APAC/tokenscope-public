@@ -92,6 +92,35 @@ describe('/projects: an incomplete agent total states no budget status', () => {
   })
 })
 
+describe('/projects: a total that leaves out unpriced usage reads as a lower bound', () => {
+  it('reads "at least" for amount and share, with no projection and no Healthy pill', async () => {
+    const w = await mountPage([card({ lower_bound: true, mtd_cost_usd: '61.00' })])
+    const line = w.find('[data-testid="spend-line-ACME-1"]').text()
+    expect(line).toBe('at least $61.00 of $200.00 · at least 30% used')
+    expect(w.find('[data-testid="pace-ACME-1"]').text()).toBe('Incomplete')
+  })
+
+  it('over its budget it still reads over, and last month never reads Within budget', async () => {
+    const over = await mountPage([card({ lower_bound: true, mtd_cost_usd: '250.00' })])
+    expect(over.find('[data-testid="pace-ACME-1"]').text()).toBe('Over')
+    const last = await mountPage([card({ lower_bound: true })], { period: 'last' }, LAST)
+    expect(last.find('[data-testid="pace-ACME-1"]').text()).toBe('Incomplete')
+  })
+
+  it('no pace is read from a lower bound: only known spend over the budget says Over, never the estimate for days still filling', async () => {
+    const pace = await mountPage([card({ lower_bound: true, mtd_cost_usd: '190.00', filling_estimate_usd: '20.00' })])
+    expect(pace.find('[data-testid="pace-ACME-1"]').text()).toBe('Incomplete')
+    const noBudget = await mountPage([card({ lower_bound: true, mtd_cost_usd: '0.00', allocation_usd: '0.00' })])
+    expect(noBudget.find('[data-testid="pace-ACME-1"]').text()).toBe('No budget set')
+  })
+
+  it('a floor of $0 reads Unknown, never $0.00 or 0%', async () => {
+    const w = await mountPage([card({ lower_bound: true, mtd_cost_usd: '0.00' })])
+    expect(w.find('[data-testid="spend-line-ACME-1"]').text()).toBe('Unknown of $200.00 · Unknown share')
+    expect(w.find('[data-testid="pace-ACME-1"]').text()).toBe('Incomplete')
+  })
+})
+
 describe('/projects: agent days still filling count at the estimate in pace and projection', () => {
   it('$80 spent and a $20 estimate against $200 is on pace to exceed, and the line shows the actual spend', async () => {
     const without = await mountPage([card({ mtd_cost_usd: '80.00' })])

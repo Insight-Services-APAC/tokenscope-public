@@ -1,9 +1,10 @@
 import { sql, type SQL } from 'drizzle-orm'
+import { projectLastDaySql } from '../projects/end-date'
 
 function unplacedShareSql(teammate: SQL, tool: SQL, day: SQL): SQL {
   return sql`(
     SELECT (100 - COALESCE(SUM((sh->>'pct')::numeric) FILTER (
-              WHERE NOT COALESCE(${day} > (pr.end_date AT TIME ZONE 'UTC')::date, FALSE)), 0)) / 100
+              WHERE NOT COALESCE(${day} > ${projectLastDaySql(sql`pr.end_date`)}, FALSE)), 0)) / 100
       FROM usage_effective ef
      CROSS JOIN LATERAL jsonb_array_elements(ef.shares) sh
       LEFT JOIN project pr ON pr.id = (sh->>'p')::uuid
@@ -35,7 +36,7 @@ export function ladderEndedProjectSql(teammate: SQL, tool: SQL, day: SQL): SQL {
                           THEN ${tool} ELSE '*' END
        AND ef.period @> ${day}
        AND pr.end_date IS NOT NULL AND pr.end_date <= now()
-       AND ${day} <= (pr.end_date AT TIME ZONE 'UTC')::date)`
+       AND ${day} <= ${projectLastDaySql(sql`pr.end_date`)})`
 }
 
 export function frozenRemainderSql(teammate: SQL, tool: SQL, day: SQL, share: SQL): SQL {
@@ -48,7 +49,7 @@ export function ladderSharesSql(teammate: SQL, tool: SQL, day: SQL): SQL {
            (sh->>'pct')::numeric AS pct,
            sh->>'b' AS basis,
            sh->>'act' AS activity,
-           NOT COALESCE(${day} > (pr.end_date AT TIME ZONE 'UTC')::date, FALSE) AS live,
+           NOT COALESCE(${day} > ${projectLastDaySql(sql`pr.end_date`)}, FALSE) AS live,
            COALESCE(pr.end_date <= now(), FALSE) AS ended
       FROM usage_effective ef
      CROSS JOIN LATERAL jsonb_array_elements(ef.shares) sh

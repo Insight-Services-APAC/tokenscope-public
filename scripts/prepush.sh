@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BASE="${BASE:-origin/main}"
-# why(perf): agents share one host, so every step runs alone under a 3 GB heap and lint reads only the changed files.
-export NODE_OPTIONS="--max-old-space-size=3072"
+# why(perf): agents share one host, so every step runs alone under a 3.5 GB heap, inside the 5 GB one agent may use, and lint reads only the changed files.
+export NODE_OPTIONS="--max-old-space-size=3584"
 # why(invariant): the PowerShell client tests need pwsh; a host without it skips them by their own documented switch, and CI runs them with pwsh.
 [ -n "${TOKENSCOPE_PWSH:-}" ] || command -v pwsh >/dev/null 2>&1 || export TOKENSCOPE_SKIP_PWSH=1
 step() { printf '\n== %s\n' "$1"; }

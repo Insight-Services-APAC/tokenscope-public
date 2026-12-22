@@ -1,4 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { requestClock } from '../../../utils/request-clock'
+import { utcMonthStartOf } from '../../../../shared/reports/clock'
+import { closedMonthsOnly, continueFromMonth, readAmountChange, startsInLaterMonth } from '../../../allocations/amount-change'
+import { reachesIntoSiblingAmount, siblingAmountConflict } from '../../../allocations/carried-budget'
 import { defineEventHandler, createError, readValidatedBody, getHeader } from 'h3'
 import { sql, eq, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
@@ -45,6 +49,8 @@ export default defineEventHandler(async (event) => {
       WHERE id = ${id}::uuid AND scope_type = 'project'
     `)
     const pmAt = scope ? await lockProjectRowAt(tx, scope.project_id, at) : at
+    // why(invariant): the month comes from the instant the lock was taken, so a save that waited over a month's end never changes the month that closed meanwhile.
+    const monthStart = utcMonthStartOf(pmAt)
 
     const selectBefore = (predicate: SQL) =>
       tx.execute<{
@@ -111,6 +117,22 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    const poolRow = beforeRow.scope_type === 'project' && (beforeRow.allocation_kind === 'baseline' || beforeRow.allocation_kind === 'top-up')
+    if (poolRow && (await reachesIntoSiblingAmount(tx, { id, effective: body.effective }))) throw siblingAmountConflict()
+
+    const change = await readAmountChange(tx, {
+      id,
+      scopeType: beforeRow.scope_type,
+      poolRow,
+      budgetUsd: body.budget_usd,
+      effective: body.effective,
+      monthStart,
+    })
+    if (change.plan === 'closed') throw closedMonthsOnly()
+    if (change.plan === 'later') throw startsInLaterMonth()
+    const carriedId = change.plan === 'split' ? randomUUID() : null
+
+    // why(invariant): on a split the event's before and after are the old row's own states, as the budget line replays each row from its events; the new amount and the row carrying it are in the context, so the change is still one event.
     const evt = await recordAuditEvent(tx, {
       eventType: 'allocation-updated',
       actorTeammateId: session.teammateId,
@@ -121,26 +143,46 @@ export default defineEventHandler(async (event) => {
           budget_usd: beforeRow.budget_usd,
           effective: beforeRow.effective,
         },
-        after: {
-          budget_usd: body.budget_usd,
-          effective: body.effective,
+        after: carriedId
+          ? { budget_usd: beforeRow.budget_usd, effective: change.kept }
+          : { budget_usd: body.budget_usd, effective: body.effective },
+        context: {
+          scope_type: beforeRow.scope_type,
+          scope_id: beforeRow.scope_id,
+          via,
+          ...(carriedId
+            ? { amount_from: monthStart, continued_by: { allocation_id: carriedId, budget_usd: body.budget_usd, effective: change.carried } }
+            : {}),
         },
-        context: { scope_type: beforeRow.scope_type, scope_id: beforeRow.scope_id, via },
       },
       ipAddress: ip,
       userAgent: ua,
     })
 
     try {
-      await tx
-        .update(allocation)
-        .set({
+      if (carriedId) {
+        await continueFromMonth(tx, {
+          id,
+          scopeId: beforeRow.scope_id,
+          kind: beforeRow.allocation_kind,
+          beforeEffective: beforeRow.effective,
           budgetUsd: body.budget_usd,
-          effective: body.effective,
+          read: change,
+          actorTeammateId: session.teammateId,
           auditEventId: evt.id,
+          carriedId,
         })
-        .where(eq(allocation.id, id))
-      if (beforeRow.scope_type === 'project' && beforeRow.allocation_kind === 'baseline') {
+      } else {
+        await tx
+          .update(allocation)
+          .set({
+            budgetUsd: body.budget_usd,
+            effective: body.effective,
+            auditEventId: evt.id,
+          })
+          .where(eq(allocation.id, id))
+      }
+      if (!carriedId && beforeRow.scope_type === 'project' && beforeRow.allocation_kind === 'baseline') {
         await tx.execute(sql`
           UPDATE allocation
           SET effective = ${body.effective}::tstzrange, audit_event_id = ${evt.id}::uuid
@@ -164,6 +206,8 @@ export default defineEventHandler(async (event) => {
       id,
       audit_event_id: evt.id,
       saved_at: new Date().toISOString(),
+      continued_by: carriedId,
+      amount_from: carriedId ? monthStart : null,
     }
   })
 })

@@ -57,8 +57,15 @@ updates:
       interval: weekly
     # The base images are pinned by digest, so a retagged upstream image
     # only reaches a build through one of these reviewed PRs. Same 7-day
-    # cooldown as above. A Node major bump here follows the @types/node rule
-    # in the npm block: take it only as a runtime move to an LTS line.
+    # cooldown as above.
+    #
+    # Node majors are ignored here, unlike in the npm block. Offered a newer
+    # major, Dependabot proposes only that one and never the refreshed image of
+    # the major we run, so Node's 9 December 2026 security release stayed
+    # hidden behind a bump to 25. A runtime move edits these files by hand.
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
     cooldown:
       default-days: 7
     groups:

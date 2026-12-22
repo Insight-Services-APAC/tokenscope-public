@@ -9,7 +9,7 @@ import cardsHandler from '../../../server/api/v1/reports/cost-centres/index.get'
 import drillHandler from '../../../server/api/v1/reports/cost-centres/[ccId].get'
 import exportHandler from '../../../server/api/v1/reports/export.get'
 import trendHandler from '../../../server/api/v1/reports/cost-centres/[ccId]/trend.get'
-import { BU_LABEL_LOWER } from '../../../shared/reports/vocabulary'
+import { BU_LABEL } from '../../../shared/reports/vocabulary'
 
 let t: TestDb
 let regionA = ''
@@ -393,7 +393,7 @@ describe('GET /reports/cost-centres/[ccId] — burn drivers sum-back = headline 
       const sum = d.rows.reduce((a, r) => a + r.usd, 0)
       expect(sum).toBeCloseTo(d.headlineUsd, 6)
       expect(d.headlineUsd).toBe(140)
-      expect(d.denominatorLabel).toBe(`${BU_LABEL_LOWER} burn`)
+      expect(d.denominatorLabel).toBe(`${BU_LABEL} burn`)
       const shareSum = d.rows.reduce((a, r) => a + r.sharePct, 0)
       expect(shareSum).toBeCloseTo(1, 6)
     })
@@ -443,7 +443,7 @@ describe('the PROJECT drill axis is clamped on the PROJECT’s cost centre, not 
     const d = await projectDrill()
     expect(d.rows.reduce((a, r) => a + r.usd, 0)).toBeCloseTo(d.headlineUsd, 6)
     expect(d.rows.reduce((a, r) => a + r.sharePct, 0)).toBeCloseTo(1, 6)
-    expect(d.denominatorLabel).toBe(`this ${BU_LABEL_LOWER}'s projects, and burn on none`)
+    expect(d.denominatorLabel).toBe(`this ${BU_LABEL}'s projects, and burn on none`)
     expect(d.headlineUsd).not.toBe(d.burnUsd)
   })
 

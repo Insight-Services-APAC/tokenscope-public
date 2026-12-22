@@ -13,7 +13,6 @@ import {
 } from '../../../server/finops/campaign-audience'
 import {
   fetchAudienceRateLines,
-  fetchMergedPullRequests,
   fetchRemainingPotential,
 } from '../../../server/finops/campaign-data'
 import { AUDIENCE_NOT_FOUND, MONTH_PER_WINDOW } from '../../../server/finops/campaign-measures'
@@ -188,19 +187,6 @@ beforeAll(async () => {
     INSERT INTO finops_lever_run (day, completed_at, people, history) VALUES ('2026-12-19', now(), 3, '{}'::jsonb);
   `)
 
-  const ledger = (who: string, region: string, unit: string, ent: string, day: string, status: string, raw: unknown) =>
-    t.client`
-      INSERT INTO reconciliation_record (teammate_id, provider, enterprise_ref, period_date, category, scope, region_id, org_unit_id,
-        actual_qty, actual_unit_type, actual_usd, otel_attributed_usd, delta_usd, spend_class, disposition, status, raw)
-      VALUES (${who}::uuid, 'github', ${ent}, ${day}::date, 'copilot_interactive', 'teammate', ${region}::uuid, ${unit}::uuid,
-        100, 'ai-credits', 4, 0, 0, 'indicative', 'untagged', ${status}, ${JSON.stringify(raw)}::jsonb)`
-  const merged = (n: number) => ({ login: 'x', record: { pull_requests: { total_merged: n } } })
-  await ledger(A[0]!, REGION_A, UNIT_A, 'ent-cc', '2026-10-01', 'proposed', merged(4))
-  await ledger(A[0]!, REGION_A, UNIT_A, 'ent-cc-old', '2026-10-01', 'superseded', merged(100))
-  await ledger(A[1]!, REGION_A, UNIT_A, 'ent-cc', '2026-10-02', 'proposed', [merged(2), merged(1)])
-  await ledger(B[0]!, REGION_B, UNIT_B, 'ent-cc', '2026-10-03', 'proposed', merged(50))
-  await ledger(A[0]!, REGION_A, UNIT_A, 'ent-cc', '2026-12-15', 'proposed', { login: 'x', record: { used_cli: true } })
-
   await t.client.unsafe(`
     INSERT INTO finops_campaign (id, name, ask, owner_teammate_id, lever, measure, target_value, target_day, start_day, decision_day,
                                  audience_kind, audience_unit_id, audience_region_id, archived_at, archived_by, created_by) VALUES
@@ -319,19 +305,6 @@ describe('rate lines on a date, for a region or the organisation', () => {
   })
 })
 
-describe('merged pull requests from the stored GitHub daily record', () => {
-  it('sums pull_requests.total_merged over the audience, skipping superseded rows and reading array-wrapped records', async () => {
-    const members = audienceMemberIds(UNIT, DAY_30_REACHED.now)
-    expect(await fetchMergedPullRequests(t.db, members, { from: '2026-09-15', to: '2026-11-09' })).toBe(7)
-  })
-
-  it('is null, not zero, when no row in the window carries the field', async () => {
-    const members = audienceMemberIds(UNIT, DAY_30_REACHED.now)
-    expect(await fetchMergedPullRequests(t.db, members, { from: '2026-12-06', to: '2026-12-19' })).toBeNull()
-    expect(await fetchMergedPullRequests(t.db, members, { from: '2026-07-01', to: '2026-07-14' })).toBeNull()
-  })
-})
-
 describe('computeCampaignResult', () => {
   it('measures the unit against its own baseline, with the rest of the organisation for reference', async () => {
     const r = await computeCampaignResult(t.db, row(UNIT), DAY_30_REACHED)
@@ -352,8 +325,6 @@ describe('computeCampaignResult', () => {
     expect(r.remainingPotential).toEqual({ range: { low: 7, high: 14 }, leverDay: '2026-12-19' })
     expect(r.guardrail.activeDevelopersPerWeek).toEqual({ before: 5, after: 5 })
     expect(r.guardrail.baselineDevelopers).toBe(5)
-    expect(r.guardrail.baselineMergedPullRequests).toBe(7)
-    expect(r.guardrail.mergedPullRequestsPerWeek).toEqual({ before: 7 / 8, after: null })
   })
 
   const gapOn = (lines: RateLineLite[]) => {
@@ -482,7 +453,6 @@ describe('computeCampaignResult', () => {
       expect(r.baseline.primary).toEqual({ audience: null, rest: null })
       expect(r.checkpoints[0]).toMatchObject({ reached: true, primary: null, avoidedUsdPerMonth: null, peopleChanged: null })
       expect(r.remainingPotential).toBeNull()
-      expect(r.guardrail.mergedPullRequestsPerWeek).toBeNull()
     }
     expect((await computeCampaignResult(t.db, row({ kind: 'unit', unitId: id(999) }), DAY_30_REACHED)).audience.name).toBe(AUDIENCE_NOT_FOUND)
   })

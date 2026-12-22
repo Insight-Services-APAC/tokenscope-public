@@ -249,6 +249,9 @@ export const billsCreditsPerRequest = (tool: string | null | undefined): boolean
 export const repricesFromRateCard = (tool: string | null | undefined): boolean =>
   capsOfTool(tool).some((c) => c.sessionCost === 'measured' && c.family === 'claude')
 
+// why(invariant): a session can cost a fraction of a cent (a few cheap requests); two decimals would print it as $0.00, which reads as free.
+export const sessionCostText = (usd: number): string => (usd !== 0 && Math.abs(usd) < 0.005 ? usd.toFixed(6) : usd.toFixed(2))
+
 // why(invariant): a session of a credit-billed source that carried no credits costs nothing on its own; the money sits on the person-day, so the cost cell says so instead of $0.00.
 export function sessionCostNote(tool: string | null | undefined, costUsd: number): string | null {
   if (costUsd !== 0) return null

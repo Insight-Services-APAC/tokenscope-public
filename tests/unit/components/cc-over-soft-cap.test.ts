@@ -5,7 +5,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import CcOverSoftCap from '../../../app/components/reporting/cost-centre/CcOverSoftCap.vue'
 import type { OverSoftCap, OverSoftCapGroup, OverSoftCapRow, PeoplePageMeta } from '#shared/reports/types'
 import { withServerFigures, type OverSoftCapFixture } from '../helpers/over-soft-cap-fixture'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const row = (o: Partial<OverSoftCapRow> & { teammate: string }): OverSoftCapRow => ({
   teammateId: `id-${o.teammate}`,
@@ -95,7 +95,7 @@ describe('CcOverSoftCap — who is over the cap', () => {
 
   it('names its OWN denominator — the placed roster, explicitly not the burn', () => {
     const d = norm(mountCard(withOver).find('[data-testid="cc-osc-denominator"]').text())
-    expect(d).toContain(`6 people placed in this ${BU_LABEL_LOWER}`)
+    expect(d).toContain(`6 people placed in this ${BU_LABEL}`)
     expect(d).toContain('$9,000.00')
     expect(d).toContain('not the burn above')
     expect(d).toContain('The base allowance is the same for every teammate and set by an admin.')

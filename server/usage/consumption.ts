@@ -8,6 +8,7 @@ import { classifyQuerySource } from '../../shared/usage/query-source'
 import type { InsightCell } from './insights'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import { poolRowsOfWindow } from '../projects/pool-month'
+import { projectLastDaySql } from '../projects/end-date'
 import type { IsoWindow } from '../utils/period'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -348,6 +349,7 @@ export interface MemberProject extends Record<string, unknown> {
   wbs_code: string | null
   pursuit_outcome: string | null
   end_date: string | null
+  last_day: string | null
   ended: boolean
   region_id: string
   access: 'member' | 'cou-owner' | 'admin'
@@ -362,6 +364,7 @@ export async function requireProjectMembership(
   const rows = await tx.execute<MemberProject>(sql`
     SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code, p.pursuit_outcome,
            p.end_date::text AS end_date,
+           ${projectLastDaySql(sql`p.end_date`)}::text AS last_day,
            (NOT ${activeProjectPredicate('p')}) AS ended,
            p.region_id::text AS region_id,
            CASE WHEN EXISTS (
@@ -396,6 +399,7 @@ export async function findProjectForAdmin(tx: Tx, code: string): Promise<MemberP
   const rows = await tx.execute<MemberProject>(sql`
     SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code, p.pursuit_outcome,
            p.end_date::text AS end_date,
+           ${projectLastDaySql(sql`p.end_date`)}::text AS last_day,
            (NOT ${activeProjectPredicate('p')}) AS ended,
            p.region_id::text AS region_id,
            'admin' AS access

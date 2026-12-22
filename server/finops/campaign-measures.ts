@@ -211,7 +211,6 @@ export interface CheckpointFacts {
 export interface GuardrailFacts {
   activePeopleWeeks: { baseline: number | null; current: number | null }
   baselineDevelopers: number | null
-  mergedPullRequests: { baseline: number | null; current: number | null }
 }
 
 export interface CampaignFacts {
@@ -269,9 +268,7 @@ function unknownResult(f: CampaignFacts, windows: CampaignWindows): CampaignResu
     guardrail: {
       window: null,
       activeDevelopersPerWeek: { before: null, after: null },
-      mergedPullRequestsPerWeek: null,
       baselineDevelopers: null,
-      baselineMergedPullRequests: null,
     },
   }
 }
@@ -354,14 +351,10 @@ export function buildCampaignResult(f: CampaignFacts): CampaignResult {
   const secondCurrent = second ? currentReading(second) : null
   const activeBefore = windows.baselineComplete ? perWeek(f.guardrail.activePeopleWeeks.baseline, windows.baseline) : null
   const activeAfter = current ? perWeek(f.guardrail.activePeopleWeeks.current, current) : null
-  const mergedBefore = windows.baselineComplete ? perWeek(f.guardrail.mergedPullRequests.baseline, windows.baseline) : null
-  const mergedAfter = current ? perWeek(f.guardrail.mergedPullRequests.current, current) : null
   const guardrail: Guardrail = {
     window: current,
     activeDevelopersPerWeek: { before: activeBefore, after: activeAfter },
-    mergedPullRequestsPerWeek: mergedBefore === null && mergedAfter === null ? null : { before: mergedBefore, after: mergedAfter },
     baselineDevelopers: windows.baselineComplete ? f.guardrail.baselineDevelopers : null,
-    baselineMergedPullRequests: windows.baselineComplete ? f.guardrail.mergedPullRequests.baseline : null,
   }
 
   return {

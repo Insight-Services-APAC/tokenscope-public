@@ -61,6 +61,7 @@ export interface MeProjectChargebackResponse {
     wbs_code: string | null
     pursuit_outcome?: string | null
     end_date: string | null
+    last_day: string | null
     ended: boolean
   }
   window: ProjectChargebackWindow

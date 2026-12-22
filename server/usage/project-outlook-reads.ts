@@ -6,6 +6,8 @@ import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
 import { buildBudgetHistory, type BudgetState, type BudgetWho, type PoolAllocationHistory } from '../projects/budget-replay'
 import { activityKey, activityLabel } from './activity-key'
 import { poolRowsOfMonth, utcMonthsOfDays } from '../projects/pool-month'
+import { projectLastDaySql } from '../projects/end-date'
+import { utcMonthStartInstant } from '../../shared/reports/clock'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -19,7 +21,7 @@ export interface ProjectOutlookFactsRow {
 export async function fetchProjectOutlookFacts(db: AnyDb, projectId: string, nowIso: string): Promise<ProjectOutlookFactsRow> {
   const [row] = await db.execute<{ created_day: string; end_day: string | null; first_spend_day: string | null; ended: boolean }>(sql`
     SELECT (p.created_at AT TIME ZONE 'UTC')::date::text AS created_day,
-           ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text AS end_day,
+           ${projectLastDaySql(sql`p.end_date`)}::text AS end_day,
            (SELECT MIN(r.day)::text FROM usage_rollup_daily r WHERE r.project_id = p.id) AS first_spend_day,
            (p.end_date IS NOT NULL AND p.end_date <= ${nowIso}::timestamptz) AS ended
       FROM project p
@@ -34,9 +36,10 @@ export interface ProjectFrameBudget {
 }
 
 // why(invariant): a budget is an amount a month: the frame's budget adds each UTC calendar month's (poolRowsOfMonth: the baseline set last touching that month plus its top-ups), so a one-month top-up counts only in its month and a month frame is the one-month case.
-// why(invariant): approvalMonths is how many of those months the baseline in force at approvalAt overlaps, read with the predicate approval uses (budget-requests.ts), because an approved request becomes a top-up over that baseline's range.
+// why(invariant): approvalMonths is how many of those months, from the UTC month of approvalAt on, the baseline in force at approvalAt overlaps, read with the predicate and month start approval uses (budget-requests.ts), because an approved request becomes a top-up from that month to that baseline's end.
 // why(perf): one statement for both figures, so the outlook's batched read gains no read.
 export async function fetchProjectFrameBudget(db: AnyDb, projectId: string, span: { fromDay: string; toDay: string }, approvalAt: string): Promise<ProjectFrameBudget> {
+  const approvalFrom = utcMonthStartInstant(approvalAt.slice(0, 10))
   const [row] = await db.execute<{ usd: string; approval_months: number }>(sql`
     WITH m AS (
       SELECT ms, tstzrange(ms AT TIME ZONE 'UTC', (ms + interval '1 month') AT TIME ZONE 'UTC', '[)') AS r
@@ -48,7 +51,8 @@ export async function fetchProjectFrameBudget(db: AnyDb, projectId: string, span
                      WHERE b.scope_type = 'project' AND b.scope_id = ${projectId}::uuid
                        AND b.teammate_id IS NULL AND b.allocation_kind = 'baseline'
                        AND b.effective @> ${approvalAt}::timestamptz
-                     LIMIT 1) base ON base.effective && m.r)::int AS approval_months
+                     LIMIT 1) base ON base.effective && m.r
+             WHERE m.ms >= (${approvalFrom}::timestamptz AT TIME ZONE 'UTC'))::int AS approval_months
   `)
   return { budgetUsd: Number(row?.usd ?? 0), approvalMonths: Number(row?.approval_months ?? 0) }
 }
@@ -126,6 +130,7 @@ export interface OlderProjectSpend {
   kinds: { activity: string | null; costUsd: number }[]
   dollarsIncomplete: string | null
   unpricedMonths: string[]
+  lowerBound: boolean
 }
 
 // why(perf): days before the refresh horizon come from the daily rollup in one statement, and days before denseFrom collapse to one row per month so a long project stays bounded.
@@ -136,10 +141,11 @@ export async function fetchProjectOlderSpend(
   beforeDay: string,
   denseFrom: string,
 ): Promise<OlderProjectSpend> {
-  const rows = await db.execute<M365AggregateRow & { day: string; tool: string; basis: string; activity: string | null; cost_usd: string }>(sql`
+  const rows = await db.execute<M365AggregateRow & { day: string; tool: string; basis: string; activity: string | null; cost_usd: string; unpriced: string }>(sql`
     SELECT g.*, ${activityLabel(sql`g.k`)} AS activity FROM (
     SELECT (CASE WHEN u.day >= ${denseFrom}::date THEN u.day ELSE GREATEST(date_trunc('month', u.day::timestamp)::date, ${fromDay}::date) END)::text AS day, u.tool, u.basis, ${activityKey(sql`u.activity`)} AS k,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
+           (COALESCE(SUM(u.unpriced_tokens), 0) + COALESCE(SUM(u.unpriced_records), 0))::text AS unpriced,
            ${m365Aggregates(sql`u.day`)}
       FROM ${rollupLive} u
      WHERE u.project_id = ${projectId}::uuid
@@ -152,7 +158,9 @@ export async function fetchProjectOlderSpend(
   const tools = new Map<string, { tool: string; basis: string; costUsd: number }>()
   const kinds = new Map<string, { activity: string | null; costUsd: number }>()
   const months = new Set<string>()
+  let lowerBound = false
   for (const r of list) {
+    if (Number(r.unpriced) > 0) lowerBound = true
     const usd = Number(r.cost_usd)
     daily.set(r.day, (daily.get(r.day) ?? 0) + usd)
     const t = tools.get(`${r.tool}|${r.basis}`) ?? { tool: r.tool, basis: r.basis, costUsd: 0 }
@@ -163,5 +171,5 @@ export async function fetchProjectOlderSpend(
     kinds.set(r.activity ?? '', k)
     for (const m of m365DisclosureOf(r)?.unpricedMonths ?? []) months.add(m)
   }
-  return { daily, tools: [...tools.values()], kinds: [...kinds.values()], dollarsIncomplete: m365IncompleteNote([...months].sort()), unpricedMonths: [...months].sort() }
+  return { daily, tools: [...tools.values()], kinds: [...kinds.values()], dollarsIncomplete: m365IncompleteNote([...months].sort()), unpricedMonths: [...months].sort(), lowerBound }
 }

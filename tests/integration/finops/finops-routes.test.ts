@@ -3,7 +3,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
 import type { Session } from '../../../server/utils/auth'
-import { resolveServerClock } from '../../../shared/reports/clock'
+import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { leverWindow, runFinopsLevers, snapshotPerson } from '../../../server/finops/snapshot'
 import { fetchCatalog } from '../../../server/usage/insights'
 import { FOCUS_COLUMNS } from '../../../server/finops/focus-csv'
@@ -11,6 +11,7 @@ import opportunitiesHandler from '../../../server/api/v1/finops/opportunities.ge
 import exportHandler from '../../../server/api/v1/finops/export.get'
 import projectHandler from '../../../server/api/v1/finops/projects/[id].get'
 import personHandler from '../../../server/api/v1/finops/people/[id].get'
+import { detailBody } from '../../unit/finops/campaign-ui-fixture'
 import type {
   OpportunitiesBody,
   PersonOpportunitiesBody,
@@ -582,5 +583,81 @@ describe('Opportunities with named people on', () => {
     await expect(call(personHandler, finops(), { params: { id: 'nope' } })).rejects.toMatchObject({
       statusCode: 400,
     })
+  })
+})
+
+describe('campaigns on the FinOps pages', () => {
+  const add = async (
+    name: string,
+    audience: { kind: string; region?: string; unit?: string; project?: string },
+    over: { start?: string; decision?: string; archived?: boolean } = {},
+  ) => {
+    const start = over.start ?? shiftUtcDay(day, -40)
+    const [row] = await t.client<{ id: string }[]>`
+      INSERT INTO finops_campaign (name, ask, owner_teammate_id, lever, measure, target_value, target_day, start_day, decision_day,
+                                   audience_kind, audience_region_id, audience_unit_id, audience_project_id, archived_at, archived_by, created_by)
+      VALUES (${name}, 'Ask', ${ids.fin!}::uuid, 'R1', 'frontier-share', 0.5, 90, ${start}::date, ${over.decision ?? shiftUtcDay(start, 90)}::date,
+              ${audience.kind}, ${audience.region ?? null}::uuid, ${audience.unit ?? null}::uuid, ${audience.project ?? null}::uuid,
+              ${over.archived ? new Date().toISOString() : null}::timestamptz, ${over.archived ? ids.fin! : null}::uuid, ${ids.fin!}::uuid)
+      RETURNING id::text AS id`
+    return row!.id
+  }
+  const measure = (id: string, avoided: number) => {
+    const result = detailBody().result
+    result.checkpoints[0]!.avoidedUsdPerMonth = avoided
+    return t.client`INSERT INTO finops_campaign_result (campaign_id, computed_through, body)
+      VALUES (${id}::uuid, ${day}::date, ${JSON.stringify(result)}::text::jsonb)`
+  }
+  const unit = async (code: string) =>
+    (await t.client<{ id: string }[]>`SELECT id::text AS id FROM org_unit WHERE code = ${code} AND region_id = ${regionId}::uuid`)[0]!.id
+  let orgCampaign = ''
+
+  beforeAll(async () => {
+    orgCampaign = await add('Everyone', { kind: 'organisation' })
+    await add('Its unit', { kind: 'unit', unit: await unit('big') }, { start: shiftUtcDay(day, -30) })
+    await add('Its region', { kind: 'region', region: regionId }, { start: shiftUtcDay(day, -20) })
+    await add('Itself, not started', { kind: 'project', project: bigProject }, { start: shiftUtcDay(day, 10) })
+    await add('Another unit', { kind: 'unit', unit: await unit('small') })
+    await add('Another region', { kind: 'region', region: otherRegionId })
+    await add('Another project', { kind: 'project', project: smallProject })
+    await t.client`INSERT INTO org_unit (region_id, path, code, display_name, unit_type, is_cost_owning_unit)
+      VALUES (${otherRegionId}::uuid, 'big'::ltree, 'big', 'Same path elsewhere', 'bu', true)`
+    const [twin] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM org_unit WHERE region_id = ${otherRegionId}::uuid AND code = 'big'`
+    await add('Same path in another region', { kind: 'unit', unit: twin!.id })
+    await add('Decided', { kind: 'organisation' }, { start: shiftUtcDay(day, -120) })
+    const archived = await add('Archived', { kind: 'organisation' }, { archived: true })
+    await measure(orgCampaign, 4123)
+    await measure(archived, 99_999)
+  })
+
+  it('lists the undecided campaigns that cover where the project sits, latest start first', async () => {
+    const body = await call<ProjectOpportunitiesBody>(projectHandler, finops(), { params: { id: bigProject } })
+    expect(body.campaigns.map((c) => [c.name, c.audience, c.dayIndex])).toEqual([
+      ['Itself, not started', 'This project', null],
+      ['Its region', 'FinOps Region', 20],
+      ['Its unit', 'Unit big', 30],
+      ['Everyone', 'Whole organisation', 40],
+    ])
+  })
+
+  it('leaves out a campaign whose Business Unit has been retired', async () => {
+    const id = await unit('big')
+    await t.client`UPDATE org_unit SET retired_at = now() - interval '1 day' WHERE id = ${id}::uuid`
+    try {
+      const body = await call<ProjectOpportunitiesBody>(projectHandler, finops(), { params: { id: bigProject } })
+      expect(body.campaigns.map((c) => c.name)).toEqual(['Itself, not started', 'Its region', 'Everyone'])
+    } finally {
+      await t.client`UPDATE org_unit SET retired_at = NULL WHERE id = ${id}::uuid`
+    }
+  })
+
+  it("quotes a campaign's measured saving for the organisation, leaves archived ones out, and none for a region", async () => {
+    const org = await call<OpportunitiesBody>(opportunitiesHandler, finops())
+    expect(org.measured).toEqual({
+      campaigns: 1,
+      largest: { campaignId: orgCampaign, name: 'Everyone', day: 30, usdPerMonth: 4123 },
+    })
+    const region = await call<OpportunitiesBody>(opportunitiesHandler, finops(), { query: { region: regionId } })
+    expect(region.measured).toBeNull()
   })
 })

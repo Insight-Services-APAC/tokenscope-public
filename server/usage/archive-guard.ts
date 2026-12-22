@@ -2,6 +2,7 @@ import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { conversationKeysMatchSql } from '../db/conversation-key'
+import { projectLastDaySql } from '../projects/end-date'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -71,15 +72,16 @@ export async function sessionDays(tx: Tx, teammateId: string, keys: readonly str
 
 const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10)
 
-// why(invariant): the end day itself stays included, so a change from one end to another moves only the days after the earlier end, up to the later one (an open end counts as no limit); the first of those days is the one checked, and an unchanged end checks nothing.
+// why(invariant): end_date is exclusive, so a change from one end to another moves only the days after the earlier end's last day, up to the later one's (an open end counts as no limit); the first of those days is the one checked, and an unchanged last day checks nothing.
 export async function assertEndDateChangeNotArchived(tx: Tx, projectId: string, newEnd: string | null): Promise<void> {
   const floor = await lockArchiveFloor(tx)
   const [row] = [
-    ...(await tx.execute<{ day: string | null }>(sql`
-      SELECT (end_date AT TIME ZONE 'UTC')::date::text AS day FROM project WHERE id = ${projectId}::uuid`)),
+    ...(await tx.execute<{ old: string | null; next: string | null }>(sql`
+      SELECT (SELECT ${projectLastDaySql(sql`end_date`)} FROM project WHERE id = ${projectId}::uuid)::text AS old,
+             ${projectLastDaySql(sql`${newEnd}::timestamptz`)}::text AS next`)),
   ]
-  const old = row?.day ?? null
-  const next = newEnd === null ? null : new Date(newEnd).toISOString().slice(0, 10)
+  const old = row?.old ?? null
+  const next = row?.next ?? null
   if (old === next || floor === null) return
   const lo = old === null ? next! : next === null ? old : old < next ? old : next
   await assertDaysNotArchived(tx, [nextDay(lo)])

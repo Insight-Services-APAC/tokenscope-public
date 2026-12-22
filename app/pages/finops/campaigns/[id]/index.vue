@@ -62,8 +62,8 @@ const remainingUnknown = computed(() => {
 })
 const verdict = computed(() => (r.value ? guardrailVerdict(r.value.guardrail) : null))
 const verdictClass = computed(() => {
-  if (verdict.value === 'held' || verdict.value === 'developers-held') return 'text-rag-green'
-  if (verdict.value === 'fell' || verdict.value === 'developers-fell') return 'text-rag-amber'
+  if (verdict.value === 'held') return 'text-rag-green'
+  if (verdict.value === 'fell') return 'text-rag-amber'
   return 'text-carbon'
 })
 const noteDefault = computed(() => {
@@ -197,7 +197,7 @@ async function setArchived(archive: boolean) {
                 {{ guardrailText(r.guardrail) }}
                 <b v-if="verdict" data-testid="campaign-guardrail-verdict">{{ GUARDRAIL_VERDICT_TEXT[verdict] }}</b>
               </template>
-              <template v-else>active developers and merged pull requests, once a day after the start is settled.</template>
+              <template v-else>active developers, once a day after the start is settled.</template>
             </div>
             <div v-if="remaining" class="mt-3 pt-3 border-t border-calm-2 text-sm" data-testid="campaign-remaining">
               <p class="m-0"><b>Still to gain on {{ c.lever }}:</b> {{ formatRange(remaining.range) }} a month</p>

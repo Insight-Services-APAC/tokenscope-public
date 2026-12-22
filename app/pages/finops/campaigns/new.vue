@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { CampaignOptionsBody } from '#shared/finops/campaigns'
 import { mutationErrorDetail } from '../../../composables/useApiError'
-import { emptyForm, toInput, type CampaignFormState } from '../../../utils/finops-campaign-form'
+import { seededForm, toInput, type CampaignFormState } from '../../../utils/finops-campaign-form'
 
 definePageMeta({ layout: 'finops', middleware: 'finops' })
 useHead({ title: 'New campaign | FinOps' })
@@ -11,6 +11,9 @@ const { data: options, error, pending, refresh } = await useFetch<CampaignOption
   key: 'finops-campaign-options',
   retry: false,
 })
+
+const route = useRoute()
+const seeded = computed(() => (options.value ? seededForm(options.value, route.query) : null))
 
 const crumbs = [
   { label: 'FinOps', to: '/finops' },
@@ -47,10 +50,13 @@ async function create(form: CampaignFormState) {
     <UiPageHead eyebrow="FinOps" title="New campaign" sub="One practice, one audience, measured against the 8 weeks before the start." />
     <UiFetchErrorBanner v-if="error" :error="error" label="the campaign choices" class="mb-4" @retry="refresh" />
     <p v-else-if="pending && !options" class="text-sm text-carbon-2" role="status">Loading…</p>
+    <template v-else-if="options && seeded">
+    <UiWarning v-if="seeded.notOffered" class="mb-5" data-testid="campaign-seed-not-offered">
+      The {{ seeded.notOffered }} you came from cannot be a campaign's audience: it has ended or no longer exists. Choose who the campaign is for.
+    </UiWarning>
     <FinopsCampaignForm
-      v-else-if="options"
       :options="options"
-      :initial="emptyForm(options.clock)"
+      :initial="seeded.form"
       :locked="false"
       submit-label="Create campaign"
       :saving="saving"
@@ -58,5 +64,6 @@ async function create(form: CampaignFormState) {
       cancel-to="/finops/campaigns"
       @submit="create"
     />
+    </template>
   </div>
 </template>

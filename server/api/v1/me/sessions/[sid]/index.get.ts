@@ -23,6 +23,7 @@ import {
   pivotByModel,
   repricesFromRateCard,
   sessionCostNote,
+  sessionCostText,
   sessionLaneView,
 } from '../../../../../usage/breakdowns'
 
@@ -177,7 +178,7 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       record_count: Number(header.record_count),
       span_count: Number(header.span_count),
       tokens: Number(header.tokens),
-      cost_usd: Number(header.cost_usd).toFixed(2),
+      cost_usd: sessionCostText(Number(header.cost_usd)),
       cost_note: sessionCostNote(header.tool, Number(header.cost_usd)),
       priced_per_lane: lanes.priced_per_lane,
       lane_pricing: lanes.lane_pricing,

@@ -157,8 +157,8 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
-// why(invariant): later migrations append columns (0241: the work columns; 0258: unpriced tokens); the proof compares the columns the old definition had.
-const APPENDED_SINCE = ['work_item', 'use_case', 'work_source', 'unpriced_tokens']
+// why(invariant): later migrations append columns (0241: the work columns; 0258: unpriced tokens; 0264: unpriced records); the proof compares the columns the old definition had.
+const APPENDED_SINCE = ['work_item', 'use_case', 'work_source', 'unpriced_tokens', 'unpriced_records']
 
 const columnsOf = (rel: string) =>
   t.client.unsafe<{ attname: string; type: string }[]>(

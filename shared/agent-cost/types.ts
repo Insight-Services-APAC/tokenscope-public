@@ -59,8 +59,18 @@ export function partOfKind(label: string | null | undefined, mapping: readonly A
   return mapping.find((m) => m.label.trim().toLowerCase() === key)?.part ?? 'not-given'
 }
 
+// why(security): only the last path segment leaves the server for non-admins; an id that ends at a subscription or resource group has no name to give.
 export function foundryAccountName(resource: string | null | undefined): string | null {
-  if (!resource) return null
-  const tail = resource.split('/').filter(Boolean).pop()
-  return tail && tail.length > 0 ? tail : resource
+  const parts = (resource ?? '').split('/').map((p) => p.trim()).filter(Boolean)
+  const tail = parts.at(-1)
+  if (!tail) return null
+  const parent = parts.at(-2)?.toLowerCase()
+  return parent === 'subscriptions' || parent === 'resourcegroups' ? null : tail
+}
+
+// why(security): agent link events record the full resource id; a reader who is not a platform admin gets the name only.
+export function shortResourceIds(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || !('foundryResource' in payload)) return payload
+  const { foundryResource } = payload
+  return { ...payload, foundryResource: typeof foundryResource === 'string' ? foundryAccountName(foundryResource) : null }
 }

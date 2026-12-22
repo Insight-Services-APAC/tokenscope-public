@@ -227,6 +227,21 @@ describe('spend lines: a person own default', () => {
     const p = await page(adminSess())
     expect(Number(body.total_usd)).toBeCloseTo(p.contribution.named.reduce((a, r) => a + Number(r.cost_usd), 0), 2)
   })
+
+  it("leaves the share off on the budget's end day itself: an end at 8 May 00:00 has 7 May as its last day", async () => {
+    try {
+      await t.client`UPDATE project SET end_date = '2026-05-08T00:00:00Z' WHERE id = ${ids.projDeliveryx}::uuid`
+      resetReportCache()
+      expect(sessionsOf(await lines(adminSess())).find((x) => x.teammate_id === danaId)).toBeUndefined()
+      await t.client`UPDATE project SET end_date = '2026-05-08T00:00:00.000001Z' WHERE id = ${ids.projDeliveryx}::uuid`
+      resetReportCache()
+      expect(sessionsOf(await lines(adminSess())).find((x) => x.teammate_id === danaId)!.cost_usd).toBe('60.01')
+    } finally {
+      await t.client`UPDATE project SET end_date = NULL WHERE id = ${ids.projDeliveryx}::uuid`
+      await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${'project-end:' + ids.projDeliveryx}`
+      resetReportCache()
+    }
+  })
 })
 
 describe('spend lines: the member endpoint', () => {

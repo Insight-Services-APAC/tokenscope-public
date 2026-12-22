@@ -74,12 +74,12 @@ export async function billedByUnit(
     grain: 'day' | 'month'
     usd: string
     credits: string
-    seats: number | null
+    seats: string | null
     complete: boolean
   }>(sql`
     SELECT b.cost_owning_unit_id::text AS unit_id, b.tool, b.cost_class, b.grain,
            SUM(b.amount_usd)::text AS usd, SUM(b.credits)::text AS credits,
-           SUM(b.seats)::int AS seats, bool_and(b.complete) AS complete
+           SUM(b.seats)::text AS seats, bool_and(b.complete) AS complete
       FROM billed_unit_daily b
      WHERE ${windowPredicate(window)}
        AND ${scopePredicate(scope)}
@@ -95,7 +95,7 @@ export async function billedByUnit(
     grain: r.grain,
     amountUsd: Number(r.usd),
     credits: Number(r.credits),
-    seats: r.seats,
+    seats: r.seats === null ? null : Number(r.seats),
     complete: r.complete,
   }))
 }

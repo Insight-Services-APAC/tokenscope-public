@@ -19,6 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>()
 
 const detail = ref<SessionDetail | null>(null)
+const fmtSessionUsd = (usd: string): string => (Number(usd) > 0 && Number(usd) < 0.005 ? 'under $0.01' : fmtUsd(usd))
 const pending = ref(false)
 const error = ref<string | null>(null)
 const dialogEl = ref<HTMLElement | null>(null)
@@ -223,7 +224,7 @@ const hitPct = computed(() => {
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="session-detail-summary">
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Cost</div>
-            <div class="text-lg font-bold text-carbon mt-0.5" style="font-variant-numeric: tabular-nums"><span v-if="detail.cost_note" class="text-sm" data-testid="session-detail-cost-day">priced at the day</span><template v-else>{{ detail.codex_pricing === 'rate-unavailable' ? 'not priced yet' : fmtUsd(detail.cost_usd) }}</template></div>
+            <div class="text-lg font-bold text-carbon mt-0.5" style="font-variant-numeric: tabular-nums"><span v-if="detail.cost_note" class="text-sm" data-testid="session-detail-cost-day">priced at the day</span><template v-else>{{ detail.codex_pricing === 'rate-unavailable' ? 'not priced yet' : fmtSessionUsd(detail.cost_usd) }}</template></div>
           </div>
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Tokens</div>

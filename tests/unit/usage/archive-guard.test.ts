@@ -40,7 +40,7 @@ const withFloor = (floor: string | null) =>
     if (t.includes('FROM unaccounted_usage')) return [{ day: '2025-06-10' }]
     if (t.includes('FROM m365_session')) return [{ day: '2025-06-11' }]
     if (t.includes('FROM attribution_record')) return [{ day: '2025-06-12' }]
-    if (t.includes('FROM project WHERE id')) return [{ day: '2025-08-01' }]
+    if (t.includes('FROM project WHERE id')) return [{ old: '2025-08-01', next: null }]
     return []
   })
 
@@ -79,16 +79,21 @@ describe('the archived-day guard', () => {
   })
 
   it('refuses an end-date change that reaches below the floor, whichever side is earlier', async () => {
-    const old = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: FLOOR }] : [{ day: '2025-06-15' }]))
-    await expect(assertEndDateChangeNotArchived(old.tx, 'p', '2025-09-01T00:00:00Z')).rejects.toMatchObject({ statusCode: 409 })
-    const next = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: FLOOR }] : [{ day: '2025-09-15' }]))
-    await expect(assertEndDateChangeNotArchived(next.tx, 'p', '2025-06-01T00:00:00Z')).rejects.toMatchObject({ statusCode: 409 })
-    const lastDay = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: FLOOR }] : [{ day: '2025-06-30' }]))
-    await expect(assertEndDateChangeNotArchived(lastDay.tx, 'p', '2025-08-01T00:00:00Z')).resolves.toBeUndefined()
-    const same = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: FLOOR }] : [{ day: '2025-06-15' }]))
-    await expect(assertEndDateChangeNotArchived(same.tx, 'p', '2025-06-15T12:00:00Z')).resolves.toBeUndefined()
-    const open = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: FLOOR }] : [{ day: '2025-09-15' }]))
-    await expect(assertEndDateChangeNotArchived(open.tx, 'p', null)).resolves.toBeUndefined()
+    const lastDays = (old: string | null, next: string | null, floor = FLOOR) =>
+      fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor }] : [{ old, next }])).tx
+    await expect(assertEndDateChangeNotArchived(lastDays('2025-06-15', '2025-08-31'), 'p', '2025-09-01T00:00:00Z')).rejects.toMatchObject({ statusCode: 409 })
+    await expect(assertEndDateChangeNotArchived(lastDays('2025-09-15', '2025-05-31'), 'p', '2025-06-01T00:00:00Z')).rejects.toMatchObject({ statusCode: 409 })
+    await expect(assertEndDateChangeNotArchived(lastDays('2025-06-30', '2025-07-31'), 'p', '2025-08-01T00:00:00Z')).resolves.toBeUndefined()
+    await expect(assertEndDateChangeNotArchived(lastDays('2025-06-15', '2025-06-15'), 'p', '2025-06-15T12:00:00Z')).resolves.toBeUndefined()
+    await expect(assertEndDateChangeNotArchived(lastDays('2025-09-15', null), 'p', null)).resolves.toBeUndefined()
+  })
+
+  it('checks the day after the earlier last day: an end at 1 Mar 00:00 has 28 Feb as its last day, so 1 Mar is the first day that moves', async () => {
+    const { tx, seen } = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: '2026-03-02' }] : [{ old: '2026-02-28', next: '2026-03-31' }]))
+    await expect(assertEndDateChangeNotArchived(tx, 'p', '2026-04-01T00:00:00Z')).rejects.toMatchObject({ statusCode: 409, data: { detail: expect.stringContaining('(2026-03-01)') } })
+    expect(seen.find((s) => /project_last_day/.test(s.text))!.text).toMatch(/project_last_day\(end_date\).*project_last_day\(\$\d+::timestamptz\)/s)
+    const atFloor = fakeTx((t) => (t.includes('FROM provider_usage_archive_state') ? [{ floor: '2026-03-01' }] : [{ old: '2026-02-28', next: '2026-03-31' }]))
+    await expect(assertEndDateChangeNotArchived(atFloor.tx, 'p', '2026-04-01T00:00:00Z')).resolves.toBeUndefined()
   })
 })
 

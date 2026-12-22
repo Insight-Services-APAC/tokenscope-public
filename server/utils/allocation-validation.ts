@@ -19,6 +19,7 @@ export const TopUpBudgetUsdSchema = BudgetUsdSchema.refine(
 )
 
 const RANGE_RE = /^\[([^,]+),([^)]+)\)$/
+const OPEN_RANGE_RE = /^\[([^,]+),([^)]*)\)$/
 
 export function parseBound(raw: string): Date | null {
   const cleaned = raw.trim().replace(/^"+|"+$/g, '')
@@ -28,22 +29,26 @@ export function parseBound(raw: string): Date | null {
   return Number.isNaN(d.getTime()) ? null : d
 }
 
-export const EffectiveRangeSchema = z.string().superRefine((value, ctx) => {
-  const m = RANGE_RE.exec(value)
+const rangeSchema = (re: RegExp) => z.string().superRefine((value, ctx) => {
+  const m = re.exec(value)
   if (!m) {
     ctx.addIssue({ code: 'custom', message: 'effective must be a tstzrange like [from,to)' })
     return
   }
   const lower = parseBound(m[1]!)
-  const upper = parseBound(m[2]!)
-  if (!lower || !upper) {
+  const open = m[2] === ''
+  const upper = open ? null : parseBound(m[2]!)
+  if (!lower || (!open && !upper)) {
     ctx.addIssue({ code: 'custom', message: 'effective bounds must be parseable timestamps' })
     return
   }
-  if (lower.getTime() >= upper.getTime()) {
+  if (upper && lower.getTime() >= upper.getTime()) {
     ctx.addIssue({ code: 'custom', message: 'effective lower bound must be before the upper bound' })
   }
 })
+
+export const EffectiveRangeSchema = rangeSchema(RANGE_RE)
+export const OpenEndRangeSchema = rangeSchema(OPEN_RANGE_RE)
 
 export function parseTstzrangeText(text: string | null | undefined): {
   from: string | null

@@ -242,7 +242,7 @@ describe('legacy scalar / API compatibility + overageAllocationPolicy', () => {
       providerEnterpriseId: entId,
       providerOrgId: null,
       costOwningUnitId: null,
-      seats: 2,
+      seats: '2',
       licenseNetUsd: null,
       includedAllowanceUsd: '100',
       usageGrossUsd: null,

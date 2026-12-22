@@ -64,32 +64,23 @@ describe('campaign wording', () => {
 describe('guardrail', () => {
   const g = () => detailBody().result.guardrail
 
-  it('holds when work stays within 5% of the baseline', () => {
-    expect(guardrailVerdict(g())).toBe('held')
+  it('holds while active developers stay within 5% of the baseline, and falls below that', () => {
+    const v = g()
+    expect(guardrailVerdict(v)).toBe('held')
+    v.activeDevelopersPerWeek = { before: 100, after: 95 }
+    expect(guardrailVerdict(v)).toBe('held')
+    v.activeDevelopersPerWeek = { before: 100, after: 94 }
+    expect(guardrailVerdict(v)).toBe('fell')
   })
 
-  it('falls when either count drops by more than 5%', () => {
-    const fell = g()
-    fell.mergedPullRequestsPerWeek = { before: 410, after: 380 }
-    expect(guardrailVerdict(fell)).toBe('fell')
+  it('speaks of active developers only, never of work or pull requests it did not measure', () => {
+    for (const text of [guardrailText(g()), ...Object.values(GUARDRAIL_VERDICT_TEXT)]) expect(text).not.toMatch(/\bwork\b|pull request/i)
   })
 
-  it('judges on active developers alone when GitHub gives no merged pull requests, and says so rather than "work"', () => {
-    const noPrs = g()
-    noPrs.mergedPullRequestsPerWeek = null
-    expect(guardrailVerdict(noPrs)).toBe('developers-held')
-    expect(guardrailText(noPrs)).toBe("active developers 182 to 184, merged pull requests not given by GitHub's daily report here.")
-    expect(GUARDRAIL_VERDICT_TEXT['developers-held']).toBe('Active developers did not fall; merged pull requests are not in the verdict.')
-    expect(GUARDRAIL_VERDICT_TEXT[guardrailVerdict(noPrs)!]).not.toContain('Work')
-    noPrs.activeDevelopersPerWeek = { before: 182, after: 150 }
-    expect(guardrailVerdict(noPrs)).toBe('developers-fell')
-    expect(GUARDRAIL_VERDICT_TEXT['developers-fell']).toMatch(/^Active developers fell: .*Merged pull requests are not in the verdict\.$/)
-  })
-
-  it('judges on active developers alone when only one side of merged pull requests is known', () => {
+  it('gives no verdict when one side of active developers is not known', () => {
     const half = g()
-    half.mergedPullRequestsPerWeek = { before: null, after: 2 }
-    expect(guardrailVerdict(half)).toBe('developers-held')
+    half.activeDevelopersPerWeek = { before: 182, after: null }
+    expect(guardrailVerdict(half)).toBeNull()
   })
 
   it('gives no verdict, never "too small", when the baseline developer count is not known', () => {
@@ -104,31 +95,20 @@ describe('guardrail', () => {
     expect(guardrailVerdict(none)).toBeNull()
   })
 
-  it('is too small to judge under 5 active developers in the baseline, even when work fell', () => {
+  it('is too small to judge under 5 active developers in the baseline, even when they fell', () => {
     const small = g()
     small.baselineDevelopers = 4
-    small.mergedPullRequestsPerWeek = { before: 410, after: 100 }
+    small.activeDevelopersPerWeek = { before: 4, after: 1 }
     expect(guardrailVerdict(small)).toBe('too-small')
     small.baselineDevelopers = 5
     expect(guardrailVerdict(small)).toBe('fell')
-  })
-
-  it('is too small to judge under 20 merged pull requests in the baseline, but not when GitHub gives none', () => {
-    const few = g()
-    few.baselineMergedPullRequests = 19
-    expect(guardrailVerdict(few)).toBe('too-small')
-    few.baselineMergedPullRequests = 20
-    expect(guardrailVerdict(few)).toBe('held')
-    few.baselineMergedPullRequests = null
-    few.mergedPullRequestsPerWeek = null
-    expect(guardrailVerdict(few)).toBe('developers-held')
   })
 
   it('keeps the numbers beside the too-small sentence', () => {
     const small = g()
     small.baselineDevelopers = 3
     expect(`${guardrailText(small)} ${GUARDRAIL_VERDICT_TEXT[guardrailVerdict(small)!]}`).toBe(
-      'active developers 182 to 184, merged pull requests 410 to 402 a week. Too small to judge: the 8 weeks before had fewer than 5 active developers or fewer than 20 merged pull requests.',
+      'active developers 182 to 184 a week. Too small to judge: the 8 weeks before had fewer than 5 active developers.',
     )
   })
 })
@@ -168,18 +148,17 @@ describe('campaign chart helpers', () => {
     expect(valueScale('frontier-share', [null, null])).toMatchObject({ min: 0, max: 1 })
   })
 
-  it('breaks a line where a day has no value, never drawing it as zero', () => {
-    const pts = [
-      { day: '2026-12-01', audience: 0.5, rest: null },
-      { day: '2026-12-02', audience: null, rest: null },
-      { day: '2026-12-03', audience: 0.4, rest: null },
-      { day: '2026-12-04', audience: 0.3, rest: null },
-    ]
-    const runs = polylineRuns(pts, 'audience', (d) => Number(d.slice(8)), (v) => v * 10)
-    expect(runs).toEqual(['1.0,5.0', '3.0,4.0 4.0,3.0'])
+  it('runs the line across a weekend and a holiday beside it, never drawing an idle day as zero', () => {
+    const pts = [0.5, null, null, null, 0.4, 0.3].map((audience, i) => ({ day: `2026-12-0${i + 4}`, audience, rest: null }))
+    expect(polylineRuns(pts, 'audience', (d) => Number(d.slice(8)), (v) => v * 10)).toEqual(['4.0,5.0 8.0,4.0 9.0,3.0'])
     expect(polylineRuns(pts, 'rest', () => 0, () => 0)).toEqual([])
-    expect(lastKnown(pts, 'audience')).toEqual({ day: '2026-12-04', value: 0.3 })
+    expect(lastKnown(pts, 'audience')).toEqual({ day: '2026-12-09', value: 0.3 })
     expect(lastKnown(pts, 'rest')).toBeNull()
+  })
+
+  it('breaks the line where usage stopped for longer than that', () => {
+    const pts = [null, 0.5, null, null, null, null, 0.4, 0.3, null].map((audience, i) => ({ day: `2026-12-0${i + 1}`, audience, rest: null }))
+    expect(polylineRuns(pts, 'audience', (d) => Number(d.slice(8)), (v) => v * 10)).toEqual(['2.0,5.0', '7.0,4.0 8.0,3.0'])
   })
 
   it('pushes two end labels apart when they would overlap, keeping their order', () => {

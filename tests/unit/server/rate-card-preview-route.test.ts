@@ -32,6 +32,8 @@ vi.mock('../../../server/db/request-rls', () => ({
 }))
 
 const { default: handler } = await import('../../../server/api/v1/admin/rate-cards/preview.post')
+const { RateCardBody } = await import('../../../server/admin/rate-card-draft')
+const { EffectiveRangeSchema } = await import('../../../server/utils/allocation-validation')
 
 const clock = { now: '2026-12-08T10:00:00.000Z', today: '2026-12-08', settledThrough: '2026-12-07' }
 const call = () => handler({ node: { req: { headers: {} } }, headers: new Headers(), context: { serverClock: clock } } as never)
@@ -60,6 +62,11 @@ describe('rate card preview route', () => {
     expect(log.some((t) => /FROM spend_rollup_daily/.test(t))).toBe(true)
     expect(log.some((t) => /attribution_record/.test(t))).toBe(false)
     expect(log.some((t) => /^(INSERT|UPDATE|DELETE)/i.test(t))).toBe(false)
+  })
+
+  it('takes a draft with no end date', async () => {
+    body = draft({ effective: '[2027-01-01T00:00:00Z,)' })
+    expect(await call()).toMatchObject({ estimate: true })
   })
 
   it('costs usage under the card in force and under the draft', async () => {
@@ -101,5 +108,17 @@ describe('rate card preview route', () => {
     })
     await expect(call()).rejects.toMatchObject({ statusCode: 400 })
     expect(log).toEqual([])
+  })
+})
+
+describe('rate card effective range', () => {
+  it('allows an open end, and only an exactly blank one', () => {
+    const ok = (effective: string) => RateCardBody.shape.effective.safeParse(effective).success
+    expect(ok('[2027-01-01T00:00:00Z,)')).toBe(true)
+    expect(ok('[2027-01-01,2027-02-01)')).toBe(true)
+    for (const bad of ['[,)', '[,2027-01-01)', '[2027-01-01, )', '[2027-01-01,soon)', '[2027-01-01T01:00:00Z,)', '[2027-02-01,2027-01-01)']) {
+      expect(ok(bad), bad).toBe(false)
+    }
+    expect(EffectiveRangeSchema.safeParse('[2027-01-01,)').success).toBe(false)
   })
 })

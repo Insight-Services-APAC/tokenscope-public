@@ -20,6 +20,7 @@ const CLAUDE_NO_RATES = 'conv-801-claude-no-rates'
 const CLAUDE_BEFORE_CARD = 'conv-801-claude-before-card'
 const COPILOT = 'conv-801-copilot'
 const COPILOT_NO_CREDITS = 'conv-spend-copilot-no-credits'
+const COPILOT_SUBCENT = 'conv-spend-copilot-subcent'
 const REGION_CARD = 'conv-801-region-card'
 const SPANS_CARD_END = 'conv-801-spans-card-end'
 const RETIRED_CARD = 'conv-801-retired-card'
@@ -218,6 +219,19 @@ beforeAll(async () => {
       costBasis: 'telemetry-only',
       sourceRunId: 'req_copilot_no_credits',
     })),
+    {
+      ...base,
+      claudeSessionId: COPILOT_SUBCENT,
+      tool: 'copilot-cli',
+      model: 'mai-code-2-flash',
+      tokenType: 'input',
+      tokens: 175_857n,
+      costUsd: '0.003600',
+      creditQty: '0.360000',
+      fidelityTier: 'tier-2',
+      costBasis: 'telemetry-only',
+      sourceRunId: 'req_copilot_subcent',
+    },
   ])
 }, 90_000)
 
@@ -327,6 +341,12 @@ describe('GET /api/v1/me/sessions/:sid lane pricing reason (issue 801)', () => {
     expect(d.cost_note).toBe(PROVIDER_CAPABILITIES['copilot-interactive'].copy.sessionCostNote)
     expect(d.cost_note).toContain('priced at the day')
     expect(d.lane_pricing).toBe('credits')
+  })
+
+  it('a session that cost a fraction of a cent ships its cost to six places, the stored precision, not 0.00, and no day note', async () => {
+    const d = await get(COPILOT_SUBCENT)
+    expect(d.cost_usd).toBe('0.003600')
+    expect(d.cost_note).toBeNull()
   })
 
   it('a session with credits, and a Claude session, carry no cost note', async () => {

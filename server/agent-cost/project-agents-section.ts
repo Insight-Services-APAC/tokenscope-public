@@ -5,7 +5,7 @@ import {
   type ProjectAgentsMonth,
   type ProjectAgentsResponse,
 } from '../../shared/agent-cost/project-section'
-import { partOfKind, type AgentCostIncomplete, type AgentPartMappingRow } from '../../shared/agent-cost/types'
+import { foundryAccountName, partOfKind, type AgentCostIncomplete, type AgentPartMappingRow } from '../../shared/agent-cost/types'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
 import { usdWords } from '../projects/outlook'
 import type { ProjectAgentCostResult } from './project-agent-cost'
@@ -39,6 +39,7 @@ export interface AgentSectionInput {
   agent: ProjectAgentCostResult
   budgets: ReadonlyMap<string, number>
   focusMonth?: string | null
+  fullResourceIds?: boolean
 }
 
 // why(invariant): the panel follows the page's month only for a real month that has begun; anything else (none, a range, a future month) is this month, as before.
@@ -131,7 +132,8 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
       name: g.name,
       kind: g.kind,
       kind_label: agentKindWords(g.kind),
-      foundry_resource: g.foundryResource,
+      foundry_resource: foundryAccountName(g.foundryResource),
+      ...(a.fullResourceIds && g.foundryResource ? { foundry_resource_id: g.foundryResource } : {}),
       run_usd: manual || gap === 'all' ? null : money(perAgentNow.get(g.id) ?? 0),
       no_per_agent_figure: manual,
       usd_gap: gap,

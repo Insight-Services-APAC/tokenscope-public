@@ -9,7 +9,7 @@ import { PROJECT_AXIS_ROW_CAP } from '../../../server/usage/complete-spend'
 import meHandler from '../../../server/api/v1/me/cost-centres.get'
 import drillHandler from '../../../server/api/v1/reports/cost-centres/[ccId].get'
 import regionDrivers from '../../../server/api/v1/reports/region/drivers.get'
-import { BU_LABEL_LOWER } from '../../../shared/reports/vocabulary'
+import { BU_LABEL } from '../../../shared/reports/vocabulary'
 
 let t: TestDb
 let regionId = ''
@@ -154,7 +154,7 @@ describe('the same project shows the SAME total on both surfaces of the scope', 
       SELECT COALESCE(SUM(cost_usd), 0)::text AS usd FROM v_complete_usage
        WHERE cost_owning_unit_id = ${ccP}::uuid AND ts_event >= ${monthStartIso}::timestamptz`
     expect(Number(base!.usd)).toBe(TOTAL_CONFIRMED + PROVISIONAL_USD)
-    expect(drill.denominatorLabel).toBe(`this ${BU_LABEL_LOWER}'s projects, and burn on none`)
+    expect(drill.denominatorLabel).toBe(`this ${BU_LABEL}'s projects, and burn on none`)
   })
 
   it('a SCOPE-TOTAL axis does not count it either — one answer on every surface', async () => {

@@ -6,6 +6,7 @@ import { githubSurfaceAdapter } from '../../shared/usage/github-surface'
 import { M365_COPILOT_TOOL, MICROSOFT_LANE_LABEL } from '../../shared/usage/microsoft-surface'
 import { toolLabel } from '../../shared/usage/surface'
 import { AI_TOOL_LABEL } from '../../shared/usage/me-ai-budget'
+import { codexLowerBoundPct, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import {
   OUTLOOK_BASES,
   OUTLOOK_BASIS_LABEL,
@@ -53,6 +54,8 @@ export interface OutlookReads {
   dollarsIncomplete: string | null
   agentIncomplete?: boolean
   incompleteReasons?: string[]
+  // why(invariant): some of the spend had no price, so the total is a lower bound: stated as "at least", with no forecast.
+  lowerBound?: boolean
   // why(invariant): an approved request becomes a top-up over the range of the baseline in force at approval, so it adds its amount only in the frame months that range overlaps; left out, the frame's own months (a baseline that covers the frame).
   approvalMonths?: number
   agent?: {
@@ -148,6 +151,14 @@ export function usdWords(n: number): string {
 
 const money = (n: number): string => n.toFixed(2)
 
+// why(invariant): a lower bound is stated rounded down at the precision usdWords shows (whole dollars from $100, cents below), so the words never claim more than is known.
+export const atLeastWords = (n: number): string => `at least ${usdWords(n >= 100 ? Math.floor(n) : codexLowerBoundUsd(n))}`
+
+// why(invariant): with under one known cent, "at least $0" and "at least 0%" would read as a figure, so the spend is said not to be known, as the Codex card says Unknown.
+export function unknownSpendSentence(name: string, when: string, budgetUsd: number): string {
+  return `${name}'s AI spend ${when} is not known yet: it has usage with no price. ${budgetUsd > 0 ? `Its AI budget for that time is ${usdWords(budgetUsd)}.` : 'No AI budget is set for that time.'}`
+}
+
 function requestsClause(count: number): string {
   return count === 1 ? '1 request waits for you.' : `${count} requests wait for you.`
 }
@@ -170,26 +181,29 @@ function sentenceOf(a: {
   waiting: number
   sinceLabel: string
   endLabel: string
+  atLeast: boolean
 }): string {
   const { name, frame, used, budget } = a
   const parts: string[] = []
+  const usedW = a.atLeast ? atLeastWords(used) : usdWords(used)
+  const pct = `${a.atLeast ? 'at least ' : ''}${a.usedPct}%`
   if (frame.closedMonth) {
     const month = monthName(frame.closedMonth)
     parts.push(
       budget > 0
-        ? `${name} used ${a.usedPct}% of ${month}'s AI budget (${usdWords(used)} of ${usdWords(budget)}).`
-        : `${name} spent ${usdWords(used)} ${a.sinceLabel}. No AI budget was set for it.`,
+        ? `${name} used ${pct} of ${month}'s AI budget (${usedW} of ${usdWords(budget)}).`
+        : `${name} spent ${usedW} ${a.sinceLabel}. No AI budget was set for it.`,
     )
   } else if (!(budget > 0)) {
     parts.push(
       frame.kind === 'month'
-        ? `${name} has spent ${usdWords(used)} this month. No AI budget is set for it.`
-        : `${name} has spent ${usdWords(used)} ${a.sinceLabel}. No AI budget is set for it.`,
+        ? `${name} has spent ${usedW} this month. No AI budget is set for it.`
+        : `${name} has spent ${usedW} ${a.sinceLabel}. No AI budget is set for it.`,
     )
   } else if (a.ended) {
-    parts.push(`${name} ended on ${a.endLabel} having used ${a.usedPct}% of its AI budget (${usdWords(used)} of ${usdWords(budget)}).`)
+    parts.push(`${name} ended on ${a.endLabel} having used ${pct} of its AI budget (${usedW} of ${usdWords(budget)}).`)
   } else if (frame.kind === 'month') {
-    parts.push(`${name} has used ${a.usedPct}% of this month's AI budget with ${a.timeGonePct}% of the month gone.`)
+    parts.push(`${name} has used ${pct} of this month's AI budget with ${a.timeGonePct}% of the month gone.`)
     if (a.forecast !== null) {
       parts.push(
         a.forecast > budget
@@ -198,7 +212,7 @@ function sentenceOf(a: {
       )
     }
   } else {
-    parts.push(`${name} has used ${a.usedPct}% of its AI budget with ${a.timeGonePct}% of its time gone.`)
+    parts.push(`${name} has used ${pct} of its AI budget with ${a.timeGonePct}% of its time gone.`)
     if (a.forecast !== null) {
       parts.push(
         a.forecast > budget
@@ -233,6 +247,7 @@ export function buildOutlook(args: {
   const hasBudget = budget > 0
   // why(invariant): rule D11, the same gate Summary and the budget-alert worker apply: any known gap in the dollars (an unpriced Microsoft 365 month or an agent run cost gap) states no budget status, forecast or verdict.
   const incomplete = !!reads.agentIncomplete || !!reads.dollarsIncomplete
+  const lowerBound = !incomplete && !!reads.lowerBound
 
   const agentDaily = reads.agent?.daily ?? new Map<string, number>()
   const stillFilling = new Set(reads.agent?.stillFilling ?? [])
@@ -246,10 +261,11 @@ export function buildOutlook(args: {
     cum.push(cum[k]! + (reads.daily.get(day) ?? 0) + (agentDaily.get(day) ?? 0))
   }
   const used = cum[daysGone] ?? 0
+  const spendUnknown = lowerBound && codexLowerBoundUsd(used) === 0
 
   let forecast: number | null = null
   const remaining = daysTotal - daysGone
-  if (!incomplete && !facts.ended && !closedMonth && settledDays >= 1 && remaining > 0) {
+  if (!incomplete && !lowerBound && !facts.ended && !closedMonth && settledDays >= 1 && remaining > 0) {
     const n = Math.min(PACE_DAYS, settledDays)
     // why(invariant): the people's pace and the agents' pace are worked out apart, the agents' from their own delivered days; elapsed days still filling are estimated at the agents' pace, so they count as neither zero nor missing.
     const agentRate = agentPace(reads.agent, agentDaily, frame.from, shiftUtcDay(frame.from, settledDays - 1))
@@ -261,7 +277,7 @@ export function buildOutlook(args: {
 
   const ended = closedMonth ? false : facts.ended
   const timeGonePct = ended || daysGone >= daysTotal ? 100 : Math.round((daysGone / daysTotal) * 100)
-  const usedPct = hasBudget && !incomplete ? Math.round((used / budget) * 100) : null
+  const usedPct = hasBudget && !incomplete && !spendUnknown ? (lowerBound ? codexLowerBoundPct(used, budget) : Math.round((used / budget) * 100)) : null
   const sinceLabel = closedMonth ? `in ${monthName(closedMonth)} ${closedMonth.slice(0, 4)}` : frame.kind === 'month' ? 'this month' : `since ${dayWords(frame.from)}`
   const endLabel = dayWords(frame.to)
 
@@ -272,7 +288,7 @@ export function buildOutlook(args: {
   const paceAt = (x: number) => (hasBudget && !incomplete ? (budget * x) / daysTotal : null)
   const table = marks.map((x) => ({
     label: dayWords(shiftUtcDay(frame.from, x - 1)),
-    spent_usd: money(cum[x] ?? 0),
+    spent_usd: money(lowerBound ? codexLowerBoundUsd(cum[x] ?? 0) : (cum[x] ?? 0)),
     pace_usd: paceAt(x) === null ? null : money(paceAt(x)!),
   }))
 
@@ -288,7 +304,9 @@ export function buildOutlook(args: {
   const waiting = pending?.length ?? 0
   const sentence = incomplete
     ? incompleteSentenceOf(name, sinceLabel, used, waiting, ended)
-    : sentenceOf({ name, frame, ended, used, budget, usedPct, timeGonePct, forecast, waiting, sinceLabel, endLabel })
+    : spendUnknown
+      ? [unknownSpendSentence(name, sinceLabel, budget), ...(waiting > 0 && !ended ? [requestsClause(waiting)] : [])].join(' ')
+      : sentenceOf({ name, frame, ended, used, budget, usedPct, timeGonePct, forecast, waiting, sinceLabel, endLabel, atLeast: lowerBound })
   const chart: OutlookChart = {
     frame_kind: frame.kind,
     days_total: daysTotal,
@@ -307,7 +325,7 @@ export function buildOutlook(args: {
     },
     aria_label: incomplete
       ? `${name}: AI spend ${sinceLabel} is at least ${usdWords(used)}, and the total is incomplete.`
-      : `${name}: AI spend ${sinceLabel} is ${usdWords(used)} with ${timeGonePct}% of the ${frame.kind === 'month' ? 'month' : 'time'} gone${
+      : `${name}: AI spend ${sinceLabel} is ${spendUnknown ? 'not known yet' : lowerBound ? atLeastWords(used) : usdWords(used)} with ${timeGonePct}% of the ${frame.kind === 'month' ? 'month' : 'time'} gone${
       hasBudget || budgetSteps ? `, against a ${budgetWords} budget${budgetChanges.length > 0 ? ` that changed ${budgetChanges.length === 1 ? 'once' : `${budgetChanges.length} times`}` : ''}` : ', with no budget set'
     }${forecast !== null ? `, forecast ${usdWords(forecast)} at the end` : ''}.`,
     table,
@@ -339,9 +357,9 @@ export function buildOutlook(args: {
     .map(({ total, ...row }) => ({ ...row, total_usd: money(total) }))
 
   const requestTotal = (pending ?? []).reduce((a, r) => a + Number(r.amount_usd), 0)
-  // why(invariant): a request is an amount a month and an approved one becomes a top-up over the range of the baseline in force now, so it adds that amount in each frame month that range overlaps; with none, approving does not help this frame and nothing is claimed.
+  // why(invariant): a request is an amount a month and an approved one becomes a top-up from this UTC month to the end of the baseline in force now, so it adds that amount in each frame month from this one on that the baseline overlaps; with none, approving does not help this frame and nothing is claimed.
   const approvalMonths = reads.approvalMonths ?? frame.months.length
-  const leaves = hasBudget && !incomplete && approvalMonths > 0 ? budget + requestTotal * approvalMonths - used : null
+  const leaves = hasBudget && !incomplete && !lowerBound && approvalMonths > 0 ? budget + requestTotal * approvalMonths - used : null
   const requests =
     pending === null
       ? null
@@ -368,17 +386,18 @@ export function buildOutlook(args: {
       ...(args.rangeNote ? { range_note: rangeNoteOf(frame) } : {}),
     },
     sentence,
-    used_usd: money(used),
+    used_usd: money(lowerBound ? codexLowerBoundUsd(used) : used),
     budget_usd: hasBudget ? money(budget) : null,
     used_pct: usedPct,
     time_gone_pct: timeGonePct,
     forecast_end_usd: forecast === null ? null : money(forecast),
-    budget_request_prefill: prefillOf({ incomplete, ended, budget, used, forecast, daysGone, daysTotal, kind: frame.kind, months: approvalMonths, frameMonths: frame.months.length }),
+    budget_request_prefill: prefillOf({ incomplete: incomplete || lowerBound, ended, budget, used, forecast, daysGone, daysTotal, kind: frame.kind, months: approvalMonths, frameMonths: frame.months.length }),
     chart,
     by_kind,
     by_tool,
     ...(reads.dollarsIncomplete ? { dollars_incomplete: reads.dollarsIncomplete } : {}),
     ...(reads.incompleteReasons && reads.incompleteReasons.length > 0 ? { incomplete_reasons: reads.incompleteReasons } : {}),
+    ...(lowerBound ? { lower_bound: true as const } : {}),
     ...(parts ? { agents_linked: reads.agent!.linked, parts } : {}),
     ...(stillFilling.size > 0 ? { agent_still_filling: [...stillFilling].sort() } : {}),
     viewer: { can_decide: pending !== null },
@@ -497,7 +516,7 @@ const PREFILL_STEP_USD = 50
 const PREFILL_MAX_USD = 9_999_999
 
 // why(invariant): the figures are the ones the sentence states (same rounding through usdWords); none while the total is incomplete or no overshoot is forecast, so the form opens empty as before.
-// why(invariant): a request is an amount a month added in each frame month the baseline in force now overlaps, so the overshoot is spread over those months before rounding up; with none, a request does not reach this frame and no amount is suggested.
+// why(invariant): a request is an amount a month added in each frame month from this one on that the baseline in force now overlaps, so the overshoot is spread over those months before rounding up; with none, a request does not reach this frame and no amount is suggested.
 function prefillOf(a: { incomplete: boolean; ended: boolean; budget: number; used: number; forecast: number | null; daysGone: number; daysTotal: number; kind: 'project' | 'month'; months: number; frameMonths: number }): BudgetRequestPrefill | null {
   if (a.incomplete || a.ended || a.forecast === null || !(a.budget > 0) || !(a.months > 0)) return null
   const overCents = Math.round(Number(a.forecast.toFixed(2)) * 100) - Math.round(Number(a.budget.toFixed(2)) * 100)
@@ -509,7 +528,7 @@ function prefillOf(a: { incomplete: boolean; ended: boolean; budget: number; use
   const end = a.kind === 'month' ? 'the month' : 'the project'
   const spread =
     months !== a.frameMonths
-      ? ` The budget in force now covers ${months} of its ${a.frameMonths} months, so that is ${usdWords(amount)} a month.`
+      ? ` Approved now, a request adds to ${months} of its ${a.frameMonths} months (from this month to the end of the budget in force), so that is ${usdWords(amount)} a month.`
       : months > 1
         ? ` Over its ${months} months that is ${usdWords(amount)} a month.`
         : ''

@@ -38,6 +38,7 @@ import { unusedSeats } from '../governance/unused-seats'
 import { livePrices, priceFor } from '../m365/prices'
 import { seatReadState, seatUnits } from '../m365/seats'
 import { GOV_FINOPS_NAMED_PEOPLE, resolveGovernanceSetting } from '../utils/governance-settings'
+import { measuredSavings } from './campaign-links'
 import { leverWindow, pendingPersonIds } from './snapshot'
 
 type Db = PostgresJsDatabase<typeof schema>
@@ -622,6 +623,9 @@ export async function opportunities(
     : { rows: [], hidden: 0 }
   const hist = screen ? await history(db, leverDay, regionId) : []
 
+  // why(invariant): a campaign's saving is measured over its whole audience, so it is quoted for the organisation only, never cut down to a region.
+  const measured = screen && regionId === null ? await measuredSavings(db) : null
+
   const practiceHigh = people.reduce((a, r) => a + n(r.combined_high_usd), 0)
   const licenceHigh = licence.byUnit.reduce((a, l) => a + l.high, 0)
   const body: OpportunitiesBody = {
@@ -633,6 +637,7 @@ export async function opportunities(
     peoplePending,
     headline: rangeFromHigh(practiceHigh + licenceHigh),
     history: hist,
+    measured,
     kpis: kpisOf(people),
     practiceLevers: practiceLeverRows(people),
     licenceLevers: licence.rows,

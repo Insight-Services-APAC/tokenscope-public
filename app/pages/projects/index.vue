@@ -21,6 +21,7 @@ import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
 import { closeOnFillingDay } from '../../utils/spark-filling'
 import TotalsFreshnessChip from '../../components/projects/TotalsFreshnessChip.vue'
+import { codexUsdText, lowerBoundPctText } from '../../components/ai-budget/view-state'
 
 const { session, ensure } = useSession()
 await ensure()
@@ -68,17 +69,21 @@ const monthEndLabel = computed(() => (todayUtc.value ? fmtUtcDay(utcMonthEnd(tod
 
 // why(invariant): an agent total with a gap is a lower bound, so no pace, percentage or projection is stated from it (the member page words it the same way); the Microsoft note alone leaves them as they were.
 const agentGap = (p: ProjectCard) => p.agent_incomplete === true
+// why(invariant): a total that leaves out usage with no price is a floor: it can show a project over its budget, never under it, on a pace or not started, and no projection is made from it.
+const lowerBound = (p: ProjectCard) => p.lower_bound === true
 // why(invariant): agent days still filling count at the outlook's own estimate in pace and projection, as on the project's own page; the figure shown stays the actual spend, and last month has nothing filling.
 const paceSpend = (p: ProjectCard) => Number(p.mtd_cost_usd) + (isLastMonth.value ? 0 : Number(p.filling_estimate_usd ?? 0))
 function paceOf(p: ProjectCard): BudgetPace | 'incomplete' {
   if (agentGap(p) && Number(p.allocation_usd) > 0) return 'incomplete'
+  if (lowerBound(p) && Number(p.allocation_usd) > 0) return Number(p.mtd_cost_usd) > Number(p.allocation_usd) ? 'over' : 'incomplete'
   return budgetPace(paceSpend(p), Number(p.allocation_usd), dayOfMonth.value, daysInMonth.value)
 }
 function spendLine(p: ProjectCard): string {
   const spend = Number(p.mtd_cost_usd)
   const alloc = Number(p.allocation_usd)
-  if (!(alloc > 0)) return `${fmtUsd(p.mtd_cost_usd)} · no budget set`
+  if (!(alloc > 0)) return `${lowerBound(p) ? codexUsdText(spend, true) : fmtUsd(p.mtd_cost_usd)} · no budget set`
   if (agentGap(p)) return `${fmtUsd(p.mtd_cost_usd)} of ${fmtUsd(alloc)} · incomplete, so no budget status is shown`
+  if (lowerBound(p)) return `${codexUsdText(spend, true)} of ${fmtUsd(alloc)} · ${lowerBoundPctText(spend, alloc)}${spend > 0 ? ' used' : ''}`
   const used = Math.round((spend / alloc) * 100)
   if (isLastMonth.value) return `${fmtUsd(p.mtd_cost_usd)} of ${fmtUsd(alloc)} · ${used}% used`
   const day = dayOfMonth.value
@@ -107,7 +112,8 @@ function factOf(p: ProjectCard): FactPace {
   const alloc = Number(p.allocation_usd)
   if (!(alloc > 0)) return 'none'
   if (agentGap(p)) return 'incomplete'
-  return Number(p.mtd_cost_usd) > alloc ? 'over' : 'within'
+  if (Number(p.mtd_cost_usd) > alloc) return 'over'
+  return lowerBound(p) ? 'incomplete' : 'within'
 }
 const FACT_RANK: Record<FactPace, number> = { over: 0, within: 1, none: 2, incomplete: 2 }
 const FACT_LABEL: Record<FactPace, string> = { over: 'Over', within: 'Within budget', none: 'No budget', incomplete: 'Incomplete' }
@@ -319,7 +325,7 @@ const neverRolledUp = computed(() => data.value?.page_freshness?.projects_never_
 
           <div class="mt-3">
             <ChartsUtilBar
-              v-if="!agentGap(p)"
+              v-if="!agentGap(p) && !lowerBound(p)"
               :used="Number(p.mtd_cost_usd)"
               :total="Number(p.allocation_usd) > 0 ? Number(p.allocation_usd) : null"
             />

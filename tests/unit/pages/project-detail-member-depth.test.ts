@@ -760,7 +760,7 @@ describe('/projects/[code] — the server render reads the member outlook in set
     const outlookRefresh = vi.fn()
     const base = payload()
     const w = await mountPage(
-      { ...base, ...(ended ? { window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' } } : {}), project: { ...(base.project as Payload), ended, end_date: ended ? '2026-07-31' : null } },
+      { ...base, ...(ended ? { window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' } } : {}), project: { ...(base.project as Payload), ended, end_date: ended ? '2026-08-01 00:00:00+00' : null, last_day: ended ? '2026-07-31' : null } },
       { '/outlook': { data: null, error: null, refresh: outlookRefresh }, '/close-out': { data: null, error: null } },
     )
     expect(outlookRefresh).not.toHaveBeenCalled()
@@ -822,7 +822,7 @@ describe('/projects/[code] — the server render reads the assignments card in s
 describe('/projects/[code] — an ended project shows its close-out, not the current month (issue 986)', () => {
   const endedPayload = () => {
     const base = payload()
-    return { ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-07-31' } }
+    return { ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01 00:00:00+00', last_day: '2026-07-31' } }
   }
   const closeOutLoading = { '/close-out': { data: null, error: null } }
 
@@ -852,7 +852,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
 
   it('a project that began after its recorded end has no days inside its dates: it says so and asks for no window', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-02 00:00:00+00', last_day: '2026-08-01' } }, closeOutLoading)
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-12-03', to: '2026-12-03', lastSpendDay: null })
     await flushPromises()
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
@@ -870,7 +870,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
 
   it('a month asked for that overlaps the dates is clipped to them, not replaced by the last month with spend', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-02 00:00:00+00', last_day: '2026-08-01' } }, closeOutLoading)
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })
     await flushPromises()
     reportMonth!.value = '2026-06'
@@ -882,7 +882,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
     const closeOutRefresh = vi.fn(async () => {})
     const base = payload()
     const w = await mountPage(
-      { ...base, window: { ...(base.window as Payload), from: '2026-09-01', to: '2026-09-30', month: '2026-09' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-09-30' } },
+      { ...base, window: { ...(base.window as Payload), from: '2026-09-01', to: '2026-09-30', month: '2026-09' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-10-01 00:00:00+00', last_day: '2026-09-30' } },
       { '/close-out': { data: null, error: null, refresh: closeOutRefresh } },
     )
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-09-30', lastSpendDay: '2026-09-20' })
@@ -891,7 +891,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
     expect(reportPatch).not.toHaveBeenCalled()
     const p = projectPayload!.value as Payload
-    projectPayload!.value = { ...p, project: { ...(p.project as Payload), end_date: '2026-08-31' } }
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), end_date: '2026-09-01 00:00:00+00', last_day: '2026-08-31' } }
     await flushPromises()
     expect(reportPatch).toHaveBeenLastCalledWith({ month: '2026-08', from: null, to: null })
     expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
@@ -917,9 +917,9 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-03', to: '2026-07-31', lastSpendDay: '2026-07-20' })
     await flushPromises()
     const p = projectPayload!.value as Payload
-    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: false, end_date: null } }
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: false, end_date: null, last_day: null } }
     await flushPromises()
-    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: true, end_date: '2026-07-31' } }
+    projectPayload!.value = { ...p, project: { ...(p.project as Payload), ended: true, end_date: '2026-08-01 00:00:00+00', last_day: '2026-07-31' } }
     await flushPromises()
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
     expect(reportPatch).not.toHaveBeenCalled()
@@ -928,7 +928,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
 
   it('opens on the last month with spend inside the dates, not the end month a day of which falls inside them', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    const w = await mountPage({ ...base, window: { ...(base.window as Payload), from: '2026-07-01', to: '2026-07-31', month: '2026-07' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-02 00:00:00+00', last_day: '2026-08-01' } }, closeOutLoading)
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })
     await flushPromises()
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
@@ -938,16 +938,27 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
 
   it('with no spend at all, opens on the days of the end month inside the dates', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-02 00:00:00+00', last_day: '2026-08-01' } }, closeOutLoading)
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: null })
     await flushPromises()
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
     expect(reportPatch).toHaveBeenCalledWith({ month: null, from: '2026-08-01', to: '2026-08-01' })
   })
 
+  it('an end at 1 Mar 00:00 UTC bounds the view at 28 Feb, its last day: 1 Mar is never offered', async () => {
+    const base = payload()
+    const w = await mountPage({ ...base, window: { ...(base.window as Payload), from: '2026-02-01', to: '2026-02-28', month: '2026-02' }, project: { ...(base.project as Payload), ended: true, end_date: '2026-03-01 00:00:00+00', last_day: '2026-02-28' } }, closeOutLoading)
+    w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-01-10', to: '2026-02-28', lastSpendDay: null })
+    await flushPromises()
+    reportMonth!.value = '2026-03'
+    await w.find('[data-testid="ended-month-toggle"]').trigger('click')
+    expect(reportPatch).toHaveBeenLastCalledWith({ month: '2026-02', from: null, to: null })
+    expect(w.find('[data-testid="date-range-control"]').attributes('data-bounds')).toBe('2026-01-10..2026-02-28')
+  })
+
   it('shows no figure of the current month while the bounded read is still on its way, only a loading line', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-07-31' } }, closeOutLoading)
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01 00:00:00+00', last_day: '2026-07-31' } }, closeOutLoading)
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
     expect(w.find('[data-testid="project-month-view"]').exists()).toBe(false)
     expect(w.find('[data-testid="tile-untagged-pressure"]').exists()).toBe(false)
@@ -956,7 +967,7 @@ describe('/projects/[code] — an ended project shows its close-out, not the cur
 
   it('opened before the close-out loads, it picks the last month with spend once the close-out names it', async () => {
     const base = payload()
-    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-01' } }, closeOutLoading)
+    const w = await mountPage({ ...base, project: { ...(base.project as Payload), ended: true, end_date: '2026-08-02 00:00:00+00', last_day: '2026-08-01' } }, closeOutLoading)
     await w.find('[data-testid="ended-month-toggle"]').trigger('click')
     expect(reportPatch).not.toHaveBeenCalled()
     w.findComponent({ name: 'ProjectCloseOut' }).vm.$emit('window', { from: '2026-06-22', to: '2026-08-01', lastSpendDay: '2026-07-28' })

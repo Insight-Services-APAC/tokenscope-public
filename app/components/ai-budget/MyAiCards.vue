@@ -20,6 +20,7 @@ interface Quota {
   total_usd: string
   base_allowance_usd: string
   allocation_usd: string
+  quota_is_guide?: boolean
 }
 interface BalanceService {
   serviceId: string
@@ -119,6 +120,7 @@ interface CardView {
   unpriced: boolean
   unknown: boolean
   left: LeftFigure | null
+  quota: Quota | null
 }
 const cards = computed<CardView[]>(() =>
   (data.value?.tools ?? [])
@@ -128,7 +130,9 @@ const cards = computed<CardView[]>(() =>
       figure: toolAmountText({ usd: t.spend_usd, unpriced: t.unpriced }),
       unpriced: t.unpriced === true,
       unknown: t.unpriced === true && codexLowerBoundUsd(Number(t.spend_usd)) === 0,
-      left: t.tool === 'claude' ? claudeLeft.value : t.tool === 'github-copilot' ? copilotLeft.value : null,
+      ...(t.tool === 'claude'
+        ? { left: claudeLeft.value, quota: props.quota ?? null }
+        : { left: t.tool === 'github-copilot' ? copilotLeft.value : null, quota: null }),
     })),
 )
 
@@ -169,13 +173,14 @@ const hasAnyUsage = computed(() => (data.value?.tools.length ?? 0) > 0 || showM3
           <template v-if="c.left">
             <p class="mt-3 text-[13px] text-carbon" :data-testid="`my-ai-left-${c.tool}`">
               <template v-if="c.left.overUsd > 0">
-                <span class="font-semibold text-rag-red">{{ fmtUsd(c.left.overUsd) }} over</span> your {{ fmtUsd(c.left.limitUsd) }}
+                <span class="font-semibold" :class="c.quota?.quota_is_guide ? '' : 'text-rag-red'">{{ fmtUsd(c.left.overUsd) }} over</span> your {{ fmtUsd(c.left.limitUsd) }}
               </template>
               <template v-else>
                 <span class="font-semibold">{{ fmtUsd(c.left.leftUsd) }} left</span> of your {{ fmtUsd(c.left.limitUsd) }}
               </template>
-              <template v-if="c.tool === 'claude' && quota">
-                quota ({{ fmtUsd(quota.base_allowance_usd) }} allowance + {{ fmtUsd(quota.allocation_usd) }} project allocations)
+              <template v-if="c.quota">
+                quota ({{ fmtUsd(c.quota.base_allowance_usd) }} allowance + {{ fmtUsd(c.quota.allocation_usd) }} your share of project budgets)
+                <span v-if="c.quota.quota_is_guide" class="block text-[11.5px] text-carbon-3 mt-1" data-testid="my-ai-even-share">A guide, not a limit: a budget nobody has split counts as an even share between its members, and one with no share set for you counts as nothing.</span>
               </template>
               <template v-else>included allowance</template>
             </p>

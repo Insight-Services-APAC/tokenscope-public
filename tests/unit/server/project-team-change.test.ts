@@ -86,6 +86,12 @@ describe('closeOutCsv', () => {
     expect(lines).toContain('untagged,Members session usage in these dates on no project (not provider-reported days or Microsoft 365),,12.50,10,,2,')
   })
 
+  it('says when the total is a lower bound, and not otherwise', () => {
+    const csv = closeOutCsv({ ...base, spend: { ...base.spend, lower_bound: true } })
+    expect(csv).toContain('Total spend is a lower bound: some usage has no price yet')
+    expect(closeOutCsv(base)).not.toContain('lower bound')
+  })
+
   it('shows the display name for a model and keeps the raw id in its own column', () => {
     const csv = closeOutCsv({ ...base, by_model: [{ key: 'k', label: 'claude-opus-5-5', cost_usd: '300.00', tokens: 900, gap_reason: null }] })
     expect(csv.split('\n')).toContain('model,Opus 5.5,,300.00,900,,,claude-opus-5-5')

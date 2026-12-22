@@ -139,7 +139,6 @@ function facts(over: Partial<CampaignFacts> & { usage: CampaignFacts['usage'] })
     guardrail: {
       activePeopleWeeks: { baseline: 40, current: 20 },
       baselineDevelopers: 7,
-      mergedPullRequests: { baseline: 16, current: 6 },
     },
     ...over,
   }
@@ -336,19 +335,8 @@ describe('reference line and guardrail', () => {
     expect(r.series.primary.points[0]!.rest).not.toBeNull()
   })
 
-  it('gives merged pull requests per week, and null (not zero) where the report does not carry them', () => {
-    const r = buildCampaignResult(facts({ usage }))
-    expect(r.guardrail.mergedPullRequestsPerWeek).toEqual({ before: 2, after: 3 })
-    expect(r.guardrail.baselineMergedPullRequests).toBe(16)
-    const none = buildCampaignResult(facts({ usage, guardrail: { activePeopleWeeks: { baseline: 32, current: 8 }, baselineDevelopers: 4, mergedPullRequests: { baseline: null, current: null } } }))
-    expect(none.guardrail.mergedPullRequestsPerWeek).toBeNull()
-    expect(none.guardrail.baselineMergedPullRequests).toBeNull()
-    const half = buildCampaignResult(facts({ usage, guardrail: { activePeopleWeeks: { baseline: 32, current: 8 }, baselineDevelopers: 4, mergedPullRequests: { baseline: null, current: 4 } } }))
-    expect(half.guardrail.mergedPullRequestsPerWeek).toEqual({ before: null, after: 2 })
-  })
-
   it('carries the baseline developer count, so a small audience reads below 5 and the page can call it too small to judge', () => {
-    const small = buildCampaignResult(facts({ usage, guardrail: { activePeopleWeeks: { baseline: 24, current: 6 }, baselineDevelopers: 3, mergedPullRequests: { baseline: 2, current: 1 } } }))
+    const small = buildCampaignResult(facts({ usage, guardrail: { activePeopleWeeks: { baseline: 24, current: 6 }, baselineDevelopers: 3 } }))
     expect(small.guardrail.baselineDevelopers).toBe(3)
     expect(small.guardrail.baselineDevelopers).toBeLessThan(5)
     expect(buildCampaignResult(facts({ usage })).guardrail.baselineDevelopers).toBe(7)
@@ -358,7 +346,7 @@ describe('reference line and guardrail', () => {
     const early = resolveServerClock(new Date('2026-11-05T03:00:00Z'))
     expect(buildCampaignResult(facts({ usage, clock: early })).guardrail.baselineDevelopers).toBeNull()
     const unread = buildCampaignResult(
-      facts({ usage, guardrail: { activePeopleWeeks: { baseline: null, current: null }, baselineDevelopers: null, mergedPullRequests: { baseline: null, current: null } } }),
+      facts({ usage, guardrail: { activePeopleWeeks: { baseline: null, current: null }, baselineDevelopers: null } }),
     )
     expect(unread.guardrail.baselineDevelopers).toBeNull()
   })
@@ -390,9 +378,7 @@ describe('fail closed: an audience that is gone or empty is unknown, never zero'
       expect(r.guardrail).toEqual({
         window: null,
         activeDevelopersPerWeek: { before: null, after: null },
-        mergedPullRequestsPerWeek: null,
         baselineDevelopers: null,
-        baselineMergedPullRequests: null,
       })
       for (const c of r.checkpoints) {
         expect(c.reached).toBe(true)

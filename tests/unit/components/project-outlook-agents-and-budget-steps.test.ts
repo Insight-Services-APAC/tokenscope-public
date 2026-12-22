@@ -63,6 +63,16 @@ describe('What the money bought with agents', () => {
     expect(w.find('[data-testid="outlook-kind-agent-run"]').exists()).toBe(true)
   })
 
+  it('a part whose usage has no price reads Unknown, and an empty list never says there was no spend', () => {
+    const unpriced = { lowerBound: true, daily: new Map<string, number>() }
+    const rows = mountIt(outlook({ ...unpriced, kinds: [{ activity: null, costUsd: 0 }], tools: [{ tool: 'codex', basis: 'own-tag', costUsd: 0 }] }))
+    expect(rows.find('[data-testid="outlook-kind-none"]').text()).toContain('Unknown')
+    expect(rows.find('[data-testid="outlook-tool-codex"]').text()).toContain('Unknown')
+    const empty = mountIt(outlook({ ...unpriced, kinds: [], tools: [] }))
+    expect(empty.find('[data-testid="outlook-bought-empty"]').text()).toContain('has no price yet')
+    expect(empty.text()).not.toMatch(/No spend|at least/)
+  })
+
   it('is unchanged for a project with no agents', () => {
     const w = mountIt(outlook())
     expect(w.find('[data-testid="outlook-kind-agent-run"]').exists()).toBe(false)

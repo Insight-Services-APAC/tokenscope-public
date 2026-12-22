@@ -30,6 +30,7 @@ interface Bucket {
   cost_usd: string
   tokens: number
   allocation_total_usd: string
+  budget_share?: 'set' | 'even' | 'unset' | 'no-budget'
   is_active_now: boolean
   source: 'assigned' | 'contributed' | 'both'
   assigned_only?: true
@@ -76,12 +77,14 @@ interface Headline {
     total_usd: string
     base_allowance_usd: string
     allocation_usd: string
+    quota_is_guide?: true
     projection:
       | { state: 'no-quota' }
       | { state: 'no-spend' }
       | { state: 'exhausted'; over_usd: string }
       | { state: 'projected'; date: string }
       | { state: 'not-at-this-pace' }
+      | { state: 'shared' }
   } | null
 }
 
@@ -90,6 +93,7 @@ interface UsageResponse {
   total_cost_usd: string
   total_tokens: number
   total_allocation_usd: string
+  quota_is_guide?: boolean
   base_allowance_usd: string
   total_quota_usd: string
   buckets: Bucket[]
@@ -454,7 +458,7 @@ const sortedBuckets = computed<Array<Bucket & { pct: number; pace: BudgetPace; p
       const pct = alloc > 0 ? used / alloc : 0
       const pace = budgetPace(used, alloc, daysElapsed.value, daysInMonth.value)
       const paceProjection =
-        pace === 'pace-over' ? projectedMonthEnd(used, daysElapsed.value, daysInMonth.value) : null
+        pace === 'pace-over' && b.budget_share !== 'even' ? projectedMonthEnd(used, daysElapsed.value, daysInMonth.value) : null
       return { ...b, pct, pace, paceProjection }
     })
     .sort(
@@ -465,6 +469,14 @@ const sortedBuckets = computed<Array<Bucket & { pct: number; pace: BudgetPace; p
     )
 })
 
+const hasShare = (b: Bucket): boolean =>
+  Number(b.allocation_total_usd) > 0 || b.budget_share === 'set' || b.budget_share === 'even'
+
+const bucketBudgetText = (b: Bucket): string => {
+  if (hasShare(b)) return `/ ${fmtUsd(b.allocation_total_usd)}${b.budget_share === 'even' ? ' even share' : ''}`
+  return b.budget_share === 'unset' ? 'no share set for you' : 'no budget'
+}
+
 const totals = computed(() => {
   const u = usage.value
   const projectSpend = Number(u?.total_cost_usd ?? 0)
@@ -474,14 +486,15 @@ const totals = computed(() => {
 })
 
 const budgetedBuckets = computed(() =>
-  (usage.value?.buckets ?? []).filter((b) => Number(b.allocation_total_usd) > 0),
+  (usage.value?.buckets ?? []).filter(hasShare),
 )
+const hasBudgets = computed(() => budgetedBuckets.value.length > 0)
 const budgetedSpend = computed(() =>
   budgetedBuckets.value.reduce((acc, b) => acc + Number(b.cost_usd), 0),
 )
 const noBudgetSpend = computed(() =>
   (usage.value?.buckets ?? [])
-    .filter((b) => !(Number(b.allocation_total_usd) > 0) && !b.assigned_only)
+    .filter((b) => !hasShare(b) && !b.assigned_only)
     .reduce((acc, b) => acc + Number(b.cost_usd), 0),
 )
 const assignedSpend = computed(() =>
@@ -670,33 +683,33 @@ const softCapTickPct = computed(() =>
       <div data-testid="hero-figures">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div class="md:border-r md:border-brand-harmony/10 md:pr-6">
-            <div class="text-[11px] font-bold uppercase tracking-wide text-carbon-3">{{ totals.allocations > 0 ? 'Budgeted' : 'On projects' }} · {{ budgetedBuckets.length }} {{ budgetedBuckets.length === 1 ? 'budget' : 'budgets' }}</div>
+            <div class="text-[11px] font-bold uppercase tracking-wide text-carbon-3">{{ hasBudgets ? 'Budgeted' : 'On projects' }} · {{ budgetedBuckets.length }} {{ budgetedBuckets.length === 1 ? 'budget' : 'budgets' }}</div>
             <div
               class="text-[40px] font-bold tracking-[-1.5px] text-carbon mt-1 leading-[1]"
               style="font-variant-numeric: tabular-nums"
               data-testid="hero-primary-figure"
               data-mtd-scalar="usage"
             >
-              {{ fmtUsd(totals.allocations > 0 ? budgetedSpend : noBudgetSpend) }}
-              <span v-if="totals.allocations > 0" class="text-xl text-carbon-3 font-medium">/ {{ fmtUsd(totals.allocations) }}</span>
+              {{ fmtUsd(hasBudgets ? budgetedSpend : noBudgetSpend) }}
+              <span v-if="hasBudgets" class="text-xl text-carbon-3 font-medium">/ {{ fmtUsd(totals.allocations) }}</span>
               <span v-else class="text-base text-carbon-3 font-medium align-middle"> · no budget allocated</span>
             </div>
-            <UiPbar v-if="totals.allocations > 0" :pct="budgetedPct" size="lg" class="mt-3" />
-            <div v-else class="h-2 mt-3 rounded-full bg-calm/40" title="No allocation on these projects yet" />
+            <UiPbar v-if="totals.allocations > 0" :pct="budgetedPct" :guide="usage?.quota_is_guide" size="lg" class="mt-3" />
+            <div v-else class="h-2 mt-3 rounded-full bg-calm/40" :title="hasBudgets ? undefined : 'No allocation on these projects yet'" />
             <div class="text-[11px] text-carbon-3 mt-1.5" style="font-variant-numeric: tabular-nums" data-testid="hero-budgeted-share">
-              <template v-if="totals.allocations > 0">{{ Math.round(budgetedPct * 100) }}% of allocated · </template>day {{ daysElapsed }} of {{ daysInMonth }}
+              <template v-if="totals.allocations > 0">{{ Math.round(budgetedPct * 100) }}% of {{ usage?.quota_is_guide ? 'your share' : 'allocated' }} · </template>day {{ daysElapsed }} of {{ daysInMonth }}
             </div>
             <div class="text-[11px] text-carbon-3 mt-1" style="font-variant-numeric: tabular-nums" data-testid="hero-projection">
               <template v-if="monthEndProjection !== null">≈{{ fmtUsd(monthEndProjection) }} by month end</template>
               <template v-else>too early to project</template>
             </div>
             <div
-              v-if="noBudgetSpend > 0 && totals.allocations > 0"
+              v-if="noBudgetSpend > 0 && hasBudgets"
               class="text-[11px] text-carbon-3 mt-1"
               style="font-variant-numeric: tabular-nums"
               data-testid="hero-no-budget-spend"
             >
-              plus {{ fmtUsd(noBudgetSpend) }} on projects with no budget set
+              plus {{ fmtUsd(noBudgetSpend) }} on projects with no budget set for you
             </div>
             <div
               v-if="assignedSpend > 0"
@@ -792,7 +805,7 @@ const softCapTickPct = computed(() =>
           <div>
             <div class="text-lg font-bold text-carbon">Your budgeted spend</div>
             <div class="text-xs text-carbon-3 mt-1">
-              Attributed usage against allocated budgets, highest % first.
+              Attributed usage against your share of each budget, highest % first. An even share is a guide, not a limit.
             </div>
           </div>
           <NuxtLink to="/inbox" class="text-xs text-brand-harmony font-bold hover:underline shrink-0">
@@ -862,17 +875,17 @@ const softCapTickPct = computed(() =>
               <div class="text-right shrink-0" style="font-variant-numeric: tabular-nums">
                 <div class="text-sm font-bold text-carbon">{{ fmtUsd(bucket.cost_usd) }}</div>
                 <div v-if="bucket.assigned_only" class="text-[11px] text-carbon-3" :data-testid="`bucket-assigned-${bucket.project_code}`">assigned</div>
-                <div v-else class="text-[11px] text-carbon-3">{{ Number(bucket.allocation_total_usd) > 0 ? '/ ' + fmtUsd(bucket.allocation_total_usd) : 'no budget' }}</div>
+                <div v-else class="text-[11px] text-carbon-3">{{ bucketBudgetText(bucket) }}</div>
               </div>
             </div>
             <div class="flex items-center gap-2 mt-2">
               <template v-if="bucket.pace !== 'no-budget'">
-                <UiPbar :pct="bucket.pct" size="lg" class="flex-1" />
-                <UiBadge :kind="budgetPaceKind(bucket.pace)" :data-testid="`pace-${bucket.project_code}`">
+                <UiPbar :pct="bucket.pct" :guide="bucket.budget_share === 'even'" size="lg" class="flex-1" />
+                <UiBadge v-if="bucket.budget_share !== 'even'" :kind="budgetPaceKind(bucket.pace)" :data-testid="`pace-${bucket.project_code}`">
                   {{ budgetPaceLabel(bucket.pace) }}
                 </UiBadge>
               </template>
-              <span v-else-if="!bucket.assigned_only" class="flex-1 text-right text-[11px] text-carbon-3">no budget set</span>
+              <span v-else-if="!bucket.assigned_only && (!bucket.budget_share || bucket.budget_share === 'no-budget')" class="flex-1 text-right text-[11px] text-carbon-3">no budget set</span>
             </div>
             <div
               v-if="bucket.pace === 'pace-over' && bucket.paceProjection !== null"

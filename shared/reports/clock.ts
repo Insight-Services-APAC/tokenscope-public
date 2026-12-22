@@ -48,3 +48,13 @@ export function utcWeekStart(day: string): string {
 export function utcMonthEnd(day: string): string {
   return `${utcMonthOf(day)}-${String(utcDaysInMonth(day)).padStart(2, '0')}`
 }
+
+// why(invariant): the first instant of the UTC month holding a day, from which a budget change made that day takes effect; a day that is not a real UTC day throws rather than cut a range at a wrong month.
+export function utcMonthStartOf(instant: string): string {
+  return utcMonthStartInstant(utcDay(Date.parse(instant)))
+}
+
+export function utcMonthStartInstant(day: string): string {
+  dayMs(day)
+  return `${utcMonthOf(day)}-01T00:00:00.000Z`
+}

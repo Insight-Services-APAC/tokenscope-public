@@ -43,6 +43,7 @@ export interface ProjectCloseOutResponse {
     used_pct: number | null
     sentence: string
     dollars_incomplete?: string
+    lower_bound?: true
   }
   people: { contributors: number; assigned_people: number; sessions: number }
   untagged: { conversations: number; cost_usd: string; tokens: number }

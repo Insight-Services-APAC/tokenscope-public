@@ -148,14 +148,14 @@ export function chartDays(
   return out
 }
 
-// why(invariant): Codex tokens with no rate are unpriced: a month holding any is flagged, and one holding only those is unknown, never $0. Days before `today` only: today is still filling.
+// why(invariant): Codex usage with no rate is unpriced, by its tokens or, with none, by its record: a month holding any is flagged, and one holding only those is unknown, never $0. Days before `today` only: today is still filling.
 export async function loadCodexUsage(db: Db, args: { year: number; today: string }): Promise<CodexUsage> {
   const from = `${args.year}-01-01`
   const to = args.today < `${args.year + 1}-01-01` ? args.today : `${args.year + 1}-01-01`
   const rows = from < to
     ? await db.execute<{ day: string; usd: string; unpriced: string }>(sql`
         SELECT u.day::text AS day, COALESCE(SUM(u.cost_usd), 0)::text AS usd,
-               COALESCE(SUM(${rollupUnpricedTokens('u')}), 0)::text AS unpriced
+               (COALESCE(SUM(${rollupUnpricedTokens('u')}), 0) + COALESCE(SUM(u.unpriced_records), 0))::text AS unpriced
           FROM ${rollupFrom(wholeCompanyUsage, 'u')}
          WHERE u.tool = ${CODEX_TOOL} AND u.day >= ${from}::date AND u.day < ${to}::date
          GROUP BY u.day`)

@@ -11,6 +11,12 @@ const props = defineProps<{
 const emit = defineEmits<{ retry: []; changed: [] }>()
 
 const usd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+// why(invariant): in a total that leaves out usage with no price, a part at $0.00 is that usage, so it reads Unknown and never as a free one.
+const partUsd = (v: string) => (props.outlook?.lower_bound && Number(v) === 0 ? 'Unknown' : usd(v))
+const noSpendWords = computed(() => {
+  if (props.outlook?.lower_bound) return `The usage ${frameWord.value} has no price yet.`
+  return `No spend ${frameWord.value}${props.outlook?.frame.closed_month ? '' : ' yet'}.`
+})
 const frameWord = computed(() => props.outlook?.frame.since_label ?? '')
 // why(invariant): the agents' run cost is one more line in the list, scaled with the kinds of work, so the lines add up to the headline; with no agents or the source off there is no parts block and no line.
 const runLine = computed(() => {
@@ -48,18 +54,18 @@ const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(2, Math.round(
         <UiCard class="lg:col-span-1" data-testid="outlook-chart-card">
           <UiEyebrow>Budget against time</UiEyebrow>
           <div class="mt-2">
-            <OutlookChart :chart="outlook.chart" :used-usd="outlook.used_usd" :budget-usd="outlook.budget_usd" />
+            <OutlookChart :chart="outlook.chart" :used-usd="outlook.used_usd" :budget-usd="outlook.budget_usd" :lower-bound="outlook.lower_bound === true" />
           </div>
         </UiCard>
 
         <UiCard data-testid="outlook-bought">
           <UiEyebrow>What the money bought</UiEyebrow>
-          <p v-if="outlook.by_kind.length === 0 && !runLine" class="text-[13px] text-carbon-2 mt-2" data-testid="outlook-bought-empty">No spend {{ frameWord }}{{ outlook.frame.closed_month ? "" : " yet" }}.</p>
+          <p v-if="outlook.by_kind.length === 0 && !runLine" class="text-[13px] text-carbon-2 mt-2" data-testid="outlook-bought-empty">{{ noSpendWords }}</p>
           <ul v-else class="list-none p-0 mt-2 space-y-2" data-testid="outlook-kinds">
             <li v-for="k in outlook.by_kind" :key="k.label" :data-testid="`outlook-kind-${k.activity ?? 'none'}`">
               <div class="flex justify-between gap-3 text-sm text-carbon">
                 <span :class="k.activity === null ? 'italic text-carbon-2' : ''">{{ k.label }}</span>
-                <span class="tabular-nums">{{ usd(k.cost_usd) }}</span>
+                <span class="tabular-nums">{{ partUsd(k.cost_usd) }}</span>
               </div>
               <div class="h-[6px] rounded bg-calm-2 mt-1" aria-hidden="true">
                 <div class="h-full rounded bg-brand-harmony" :style="{ width: widthOf(k.cost_usd, kindMax) }" />
@@ -81,31 +87,31 @@ const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(2, Math.round(
             <ul class="list-none p-0 mt-2 space-y-1" data-testid="outlook-parts">
               <li v-for="p in outlook.parts" :key="p.part" class="flex justify-between gap-3 text-sm text-carbon" :data-testid="`outlook-part-${p.part}`">
                 <span>{{ p.label }}</span>
-                <span class="tabular-nums">{{ usd(p.cost_usd) }}</span>
+                <span class="tabular-nums">{{ partUsd(p.cost_usd) }}</span>
               </li>
             </ul>
           </template>
 
           <UiEyebrow class="mt-5 block">By tool, and how it got here</UiEyebrow>
-          <p v-if="outlook.by_tool.length === 0" class="text-[13px] text-carbon-2 mt-2">No spend {{ frameWord }}{{ outlook.frame.closed_month ? "" : " yet" }}.</p>
+          <p v-if="outlook.by_tool.length === 0" class="text-[13px] text-carbon-2 mt-2">{{ noSpendWords }}</p>
           <ul v-else class="list-none p-0 mt-2 space-y-2" data-testid="outlook-tools">
             <li v-for="t in outlook.by_tool" :key="t.tool" :data-testid="`outlook-tool-${t.tool}`">
               <div class="flex justify-between gap-3 text-sm text-carbon">
                 <span>{{ t.label }}</span>
-                <span class="tabular-nums">{{ usd(t.total_usd) }}</span>
+                <span class="tabular-nums">{{ partUsd(t.total_usd) }}</span>
               </div>
               <div class="h-[6px] rounded bg-calm-2 mt-1" aria-hidden="true">
                 <div class="h-full rounded bg-brand-harmony" :style="{ width: widthOf(t.total_usd, toolMax) }" />
               </div>
               <p class="text-[12px] text-carbon-2 mt-0.5">
-                <span v-for="(b, i) in t.bases" :key="b.basis">{{ i > 0 ? ' · ' : '' }}{{ b.label }} {{ usd(b.cost_usd) }}</span>
+                <span v-for="(b, i) in t.bases" :key="b.basis">{{ i > 0 ? ' · ' : '' }}{{ b.label }} {{ partUsd(b.cost_usd) }}</span>
               </p>
             </li>
           </ul>
         </UiCard>
 
         <UiCard v-if="showRequests && outlook.requests" data-testid="outlook-requests-card">
-          <OutlookRequests :project-id="outlook.project.id" :ended="outlook.project.ended" :requests="outlook.requests" @changed="emit('changed')" />
+          <OutlookRequests :project-id="outlook.project.id" :ended="outlook.project.ended" :requests="outlook.requests" :today="outlook.frame.today" @changed="emit('changed')" />
         </UiCard>
         <UiCard v-else-if="outlook.viewer.can_decide" data-testid="outlook-requests-none">
           <UiEyebrow>Requests waiting for you</UiEyebrow>

@@ -4,7 +4,7 @@ import { fmtUsd, fmtPct } from '../../../composables/useFormat'
 import { costCentreBudgetState, type CostCentreBudgetState } from '#shared/reports/types'
 import type { ReportLane } from '../../../composables/useReportState'
 import type { CostCentreCard } from './cost-centre-view-types'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = withDefaults(
   defineProps<{
@@ -104,8 +104,8 @@ const LEGEND: { state: BudgetState; label: string }[] = [
       <div class="min-w-0">
         <h3 class="text-sm font-semibold text-carbon-1">Budget tracker</h3>
         <p class="text-[11px] text-carbon-3 mt-0.5">
-          <template v-if="isChargeback">Chargeback per {{ BU_LABEL_LOWER }} — select one to drill in.</template>
-          <template v-else>Ranked by burn · select a {{ BU_LABEL_LOWER }} to drill in.</template>
+          <template v-if="isChargeback">Chargeback per {{ BU_LABEL }} — select one to drill in.</template>
+          <template v-else>Ranked by burn · select a {{ BU_LABEL }} to drill in.</template>
         </p>
         <p
           v-if="isChargeback"

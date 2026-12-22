@@ -22,12 +22,12 @@ export async function billedMonthly(db: Db, window: BilledWindow): Promise<Bille
     provider: 'anthropic' | 'github'
     cost_class: BilledCostClass
     usd: string
-    seats: number | null
+    seats: string | null
     complete: boolean
   }>(sql`
     SELECT to_char(date_trunc('month', b.day), 'YYYY-MM') AS month,
            CASE WHEN ${providerPredicate('github', sql`b.tool`)} THEN 'github' ELSE 'anthropic' END AS provider,
-           b.cost_class, SUM(b.amount_usd)::text AS usd, MAX(b.seats)::int AS seats, bool_and(b.complete) AS complete
+           b.cost_class, SUM(b.amount_usd)::text AS usd, MAX(b.seats)::text AS seats, bool_and(b.complete) AS complete
       FROM billed_unit_daily b
      WHERE b.day >= ${window.from}::date AND b.day < ${window.to}::date
        AND b.cost_class IN ('metered', 'seat', 'unclassified')
@@ -39,7 +39,7 @@ export async function billedMonthly(db: Db, window: BilledWindow): Promise<Bille
     provider: r.provider,
     costClass: r.cost_class,
     usd: Number(r.usd),
-    seats: r.seats,
+    seats: r.seats === null ? null : Number(r.seats),
     complete: r.complete,
   }))
 }

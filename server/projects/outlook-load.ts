@@ -8,6 +8,7 @@ import {
   spendByActivity,
   spendByToolBasis,
   spendDaily,
+  leavesOutUnpriced,
   spendDefaultActivityMove,
   toKindRows,
   type SpendQuery,
@@ -115,7 +116,12 @@ export async function loadProjectOutlook(
   }
   const agentWin = agentCheckWindow(frame.from, frame.through, clock.settledThrough)
   const [recentDaily, recentTools, recentKinds, older, frameBudget, budgetHistory, pending, agentRead] = await Promise.all([
-    hasRecent ? timePhase('mpo-daily', async () => dayTotals((await spendDaily(tx, spendQuery(window))).rows)) : none,
+    hasRecent
+      ? timePhase('mpo-daily', async () => {
+          const rows = (await spendDaily(tx, spendQuery(window))).rows
+          return { totals: dayTotals(rows), lowerBound: rows.some(leavesOutUnpriced) }
+        })
+      : none,
     hasRecent ? timePhase('mpo-tools', () => spendByToolBasis(tx, spendQuery(window))) : none,
     hasRecent ? timePhase('mpo-kinds', async () => toKindRows((await spendByActivity(tx, spendQuery(window))).rows)) : none,
     frame.from < olderBefore ? timePhase('mpo-older', olderRead) : none,
@@ -130,7 +136,7 @@ export async function loadProjectOutlook(
   const mapping = agentSection ? await timePhase('mpo-mapping', () => loadPartMapping(tx, project.region_id)) : []
 
   const daily = new Map(older?.daily ?? [])
-  for (const [d, v] of recentDaily ?? []) daily.set(d, (daily.get(d) ?? 0) + v)
+  for (const [d, v] of recentDaily?.totals ?? []) daily.set(d, (daily.get(d) ?? 0) + v)
   const kinds = new Map<string, { activity: string | null; costUsd: number }>()
   for (const k of [...(older?.kinds ?? []), ...(recentKinds ?? [])]) {
     const cur = kinds.get(k.activity ?? '') ?? { activity: k.activity, costUsd: 0 }
@@ -161,6 +167,7 @@ export async function loadProjectOutlook(
       // why(invariant): any dollar gap, a Microsoft unpriced month included, withholds status and forecast (rule D11); the note is the one Summary shows.
       dollarsIncomplete: agentIncomplete.length > 0 ? combinedIncompleteNote(m365Note, agentIncomplete) : m365Note,
       agentIncomplete: agentIncomplete.length > 0,
+      lowerBound: recentDaily?.lowerBound === true || older?.lowerBound === true,
       ...(agentIncomplete.length > 0 ? { incompleteReasons: [...(m365Note ? [m365Note] : []), ...agentIncompleteWords(agentIncomplete)] } : {}),
       ...(agentSection
         ? {

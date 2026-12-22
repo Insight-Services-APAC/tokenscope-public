@@ -53,6 +53,7 @@ type QuotaProjection =
   | { state: 'exhausted'; over_usd: string }
   | { state: 'projected'; date: string }
   | { state: 'not-at-this-pace' }
+  | { state: 'shared' }
 
 interface Headline {
   lane: SpendLens
@@ -63,6 +64,7 @@ interface Headline {
     total_usd: string
     base_allowance_usd: string
     allocation_usd: string
+    quota_is_guide?: true
     projection: QuotaProjection
     counted?: { usd: string; assigned_usd: string; run_rate: RunRate }
     basis?: 'claude'
@@ -96,6 +98,7 @@ interface WhereItWentRow {
   display_name: string
   mine_usd: string
   project_total_usd?: string
+  project_total_lower_bound?: true
   is_member: boolean
   allocation_usd?: string | null
   totals_freshness?: AssignedFreshness
@@ -145,6 +148,7 @@ interface ConsumptionResp {
     quota_usd: string
     base_allowance_usd: string
     allocation_usd: string
+    quota_is_guide?: boolean
     run_rate: RunRate
   }
   window_days: number
@@ -237,7 +241,7 @@ const refreshUsage = () => Promise.all([refresh(), ai.on.value ? ai.read() : Pro
 useRefreshOnVisible(refreshUsage)
 const aiQuota = computed(() => {
   const m = data.value?.month
-  return m ? { total_usd: m.quota_usd, base_allowance_usd: m.base_allowance_usd, allocation_usd: m.allocation_usd } : null
+  return m ? { total_usd: m.quota_usd, base_allowance_usd: m.base_allowance_usd, allocation_usd: m.allocation_usd, quota_is_guide: m.quota_is_guide } : null
 })
 const AI_COLOUR: Record<AiToolClass, string> = {
   codex: 'var(--lane-openai)',
@@ -254,6 +258,8 @@ const aiRows = computed(() => {
 const splitFor = (projectId: string | null) => (ai.on.value ? (aiRows.value.get(projectId ?? '')?.by_tool ?? []) : [])
 const splitTotalFor = (projectId: string | null) => (ai.on.value ? (aiRows.value.get(projectId ?? '')?.total_usd ?? null) : null)
 const rowUnpriced = (projectId: string | null) => splitHasUnpriced(splitFor(projectId))
+// why(invariant): the project total is a lower bound when anyone's usage in it has no price (the server's flag), or the viewer's own split says theirs has none.
+const rowLowerBound = (r: WhereItWentRow) => r.project_total_lower_bound === true || rowUnpriced(r.project_id)
 
 const headline = computed(() => data.value?.headline ?? null)
 const quota = computed(() => headline.value?.quota ?? null)
@@ -1108,9 +1114,9 @@ async function onAssignmentsChanged() {
                 v-if="!r.assigned"
                 :usd="Number(r.project_total_usd)"
                 :budget-usd="rowBudgetUsd(r)"
-                :projected-usd="rowUnpriced(r.project_id) ? null : rowProjection(r)"
+                :projected-usd="rowLowerBound(r) ? null : rowProjection(r)"
                 :month-end="monthEndLabel"
-                :lower-bound="rowUnpriced(r.project_id)"
+                :lower-bound="rowLowerBound(r)"
               />
             </span>
             <ul v-if="splitFor(r.project_id).length" class="w-full flex flex-wrap gap-x-3 text-[11.5px] text-carbon-2" data-testid="where-tools">

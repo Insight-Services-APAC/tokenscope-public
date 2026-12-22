@@ -221,7 +221,7 @@
     },
     "server/finops/campaign-data.ts": {
       "class": "to-migrate",
-      "count": 2
+      "count": 1
     },
     "server/finops/detail.ts": {
       "class": "to-migrate",
@@ -639,6 +639,13 @@
         "w": 2
       }
     },
+    "server/usage/spend/work-kind.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "rows": 2
+      }
+    },
     "server/usage/spend/tier.ts": {
       "class": "module",
       "reason": "the spend read layer itself",
@@ -659,7 +666,7 @@
         "released": 1,
         "row": 2,
         "rows": 1,
-        "surfaceScope": 12,
+        "surfaceScope": 13,
         "upserted": 8
       }
     },
@@ -948,7 +955,7 @@
         "gone": 1,
         "lane": 1,
         "probe": 1,
-        "rebuildSliceSql": 9,
+        "rebuildSliceSql": 3,
         "registerTools": 1,
         "rows": 2,
         "sessionCellsSelect": 1,

@@ -99,7 +99,7 @@ async function rebuildBillMonth(tx: Db, start: string): Promise<void> {
 
   await tx.execute(sql`
     WITH seats AS (
-      SELECT cost_owning_unit_id, SUM(seats)::int AS seats
+      SELECT cost_owning_unit_id, SUM(seats) AS seats
         FROM copilot_pool_bill WHERE month = ${start}::date GROUP BY cost_owning_unit_id
     )
     INSERT INTO billed_unit_daily (day, grain, tool, cost_class, region_id, cost_owning_unit_id, amount_usd, seats)

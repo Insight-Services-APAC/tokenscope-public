@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
+import { codexUsdText, lowerBoundPctText } from '../../ai-budget/view-state'
 import { costCentreBudgetState, type CostCentreBudgetState } from '#shared/reports/types'
 import type {
   CostCentreCard as PnlCostCentreCard,
@@ -13,7 +14,7 @@ import {
   type DrillFrame,
   type DrillGrants,
 } from '../drill-contract'
-import { BU_LABEL_LOWER, BU_LABEL_LOWER_PLURAL, notBrokenDownNote } from '#shared/reports/vocabulary'
+import { BU_LABEL, BU_LABEL_PLURAL, notBrokenDownNote } from '#shared/reports/vocabulary'
 import { assignedPartNote } from '#shared/reports/unit-people'
 
 const props = withDefaults(
@@ -43,6 +44,8 @@ const STATUS_LABEL: Record<BudgetState, string> = {
   'not-started': 'Not started',
   none: 'No budget set',
 }
+// why(invariant): a total that leaves out usage with no price can show it is near or over its budget, never that it is on track.
+const boundedState = (state: BudgetState, lowerBound: boolean): BudgetState => (lowerBound && (state === 'ok' || state === 'not-started') ? 'none' : state)
 const BAR_CLASS: Record<BudgetState, string> = {
   over: 'bg-rag-red',
   warn: 'bg-rag-amber',
@@ -76,6 +79,7 @@ interface ProjectVm {
   project: CostCentreProject
   burnUsd: number
   allocationUsd: number
+  burnLabel: string
   state: BudgetState
   statusLabel: string
   hasAlloc: boolean
@@ -93,7 +97,8 @@ interface CentreVm {
   card: PnlCostCentreCard
   burnUsd: number
   allocationUsd: number
-  utilisation: number | null
+  burnLabel: string
+  utilLabel: string
   state: BudgetState
   hasAlloc: boolean
   fillPct: number
@@ -143,7 +148,8 @@ const centres = computed<CentreVm[]>(() =>
   props.cards.map((card) => {
     const burnUsd = Number(card.mtd_cost_usd)
     const allocationUsd = Number(card.allocation_usd)
-    const state = costCentreBudgetState(card.utilisation)
+    const lowerBound = card.lower_bound === true
+    const state = boundedState(costCentreBudgetState(card.utilisation), lowerBound)
     const hasAlloc = allocationUsd > 0 && card.utilisation != null
     const r = card.reconciliation
     const residualTerms = (
@@ -159,8 +165,8 @@ const centres = computed<CentreVm[]>(() =>
           sign: '+',
         },
         { label: 'homed here, no project claim', usd: Number(r.untagged_usd), sign: '+' },
-        { label: `on another ${BU_LABEL_LOWER}'s projects`, usd: Number(r.foreign_project_usd), sign: '+' },
-        { label: `on this ${BU_LABEL_LOWER}'s projects, homed elsewhere`, usd: Number(r.off_centre_usd), sign: '−' },
+        { label: `on another ${BU_LABEL}'s projects`, usd: Number(r.foreign_project_usd), sign: '+' },
+        { label: `on this ${BU_LABEL}'s projects, homed elsewhere`, usd: Number(r.off_centre_usd), sign: '−' },
       ] as { label: string; usd: number; sign: '+' | '−' }[]
     ).filter((t) => t.usd !== 0)
 
@@ -168,7 +174,8 @@ const centres = computed<CentreVm[]>(() =>
       card,
       burnUsd,
       allocationUsd,
-      utilisation: card.utilisation,
+      burnLabel: codexUsdText(burnUsd, lowerBound),
+      utilLabel: !hasAlloc ? '' : lowerBound ? lowerBoundPctText(burnUsd, allocationUsd) : fmtPct(card.utilisation),
       state,
       hasAlloc,
       fillPct: hasAlloc ? Math.min((card.utilisation ?? 0) * 100, 100) : 0,
@@ -181,7 +188,8 @@ const centres = computed<CentreVm[]>(() =>
         .map((project) => {
           const pBurn = Number(project.mtd_cost_usd)
           const pAlloc = Number(project.allocation_usd)
-          const pState = costCentreBudgetState(project.utilisation)
+          const pLowerBound = project.lower_bound === true
+          const pState = boundedState(costCentreBudgetState(project.utilisation), pLowerBound)
           const pHasAlloc = pAlloc > 0 && project.utilisation != null
           const velocity = project.velocity
           const delta = velocity?.delta_pct ?? null
@@ -190,10 +198,11 @@ const centres = computed<CentreVm[]>(() =>
             burnUsd: pBurn,
             allocationUsd: pAlloc,
             state: pState,
-            statusLabel: STATUS_LABEL[pState],
+            burnLabel: codexUsdText(pBurn, pLowerBound),
+            statusLabel: pLowerBound && pHasAlloc && pState === 'none' ? 'Incomplete' : STATUS_LABEL[pState],
             hasAlloc: pHasAlloc,
             fillPct: pHasAlloc ? Math.min((project.utilisation ?? 0) * 100, 100) : 0,
-            utilLabel: pHasAlloc ? fmtPct(project.utilisation) : '',
+            utilLabel: !pHasAlloc ? '' : pLowerBound ? lowerBoundPctText(pBurn, pAlloc) : fmtPct(project.utilisation),
             runRate:
               velocity && (Number(velocity.current_week_usd) > 0 || delta != null)
                 ? fmtUsd(Number(velocity.current_week_usd))
@@ -232,7 +241,7 @@ const centres = computed<CentreVm[]>(() =>
             {{ cc.card.member_count }} member{{ cc.card.member_count === 1 ? '' : 's' }}<template
               v-if="cc.card.cross_cou_member_count > 0"
             >
-              ({{ cc.card.cross_cou_member_count }} from other {{ BU_LABEL_LOWER_PLURAL }})</template>
+              ({{ cc.card.cross_cou_member_count }} from other {{ BU_LABEL_PLURAL }})</template>
             · {{ windowLabel }}
           </p>
         </div>
@@ -241,12 +250,12 @@ const centres = computed<CentreVm[]>(() =>
             <span
               class="text-[18px] font-bold tabular-nums text-carbon leading-none"
               :data-testid="`cc-projects-rollup-${cc.card.code}`"
-            >{{ fmtUsd(cc.burnUsd) }}</span>
+            >{{ cc.burnLabel }}</span>
             <span
               v-if="cc.hasAlloc"
               class="text-[11px] font-semibold tabular-nums"
               :class="TEXT_CLASS[cc.state]"
-            >{{ fmtPct(cc.utilisation) }}</span>
+            >{{ cc.utilLabel }}</span>
           </div>
           <div v-if="cc.hasAlloc" class="h-2 rounded-full bg-calm-1 overflow-hidden" role="presentation">
             <div class="h-full rounded-full" :class="BAR_CLASS[cc.state]" :style="{ width: `${cc.fillPct}%` }" />
@@ -255,7 +264,7 @@ const centres = computed<CentreVm[]>(() =>
           <div class="mt-1 text-[11px] text-carbon-3">
             <template v-if="cc.card.dollars_incomplete">No budget status: Microsoft 365 Copilot {{ cc.card.dollars_incomplete }}</template>
             <template v-else-if="cc.hasAlloc">of {{ fmtUsd(cc.allocationUsd) }} allocated across its projects</template>
-            <template v-else>No project budgets set in this {{ BU_LABEL_LOWER }} yet</template>
+            <template v-else>No project budgets set in this {{ BU_LABEL }} yet</template>
           </div>
         </div>
       </header>
@@ -289,7 +298,7 @@ const centres = computed<CentreVm[]>(() =>
             <div class="md:text-right">
               <div class="md:hidden text-[10px] font-bold uppercase tracking-[1px] text-carbon-3 mb-0.5">Burn</div>
               <div class="text-[16px] font-bold tabular-nums text-carbon leading-none">
-                {{ fmtUsd(row.burnUsd) }}
+                {{ row.burnLabel }}
               </div>
               <div
                 v-if="row.assigned"
@@ -364,7 +373,7 @@ const centres = computed<CentreVm[]>(() =>
         class="px-4 sm:px-5 py-4 text-[12px] text-carbon-3"
         :data-testid="`cc-projects-empty-${cc.card.code}`"
       >
-        No projects have this {{ BU_LABEL_LOWER }} as their lead yet — until one does, its spend has no budget to sit against.
+        No projects have this {{ BU_LABEL }} as their lead yet — until one does, its spend has no budget to sit against.
       </p>
 
       <p
@@ -383,10 +392,10 @@ const centres = computed<CentreVm[]>(() =>
           Projects {{ fmtUsd(cc.burnUsd) }}<template v-for="t in cc.residualTerms" :key="t.label">
             {{ ' ' }}{{ t.sign }} {{ fmtUsd(t.usd) }} <span class="italic">{{ t.label }}</span>
           </template>
-          = {{ fmtUsd(cc.ccBurnUsd) }} {{ BU_LABEL_LOWER }} burn.
+          = {{ fmtUsd(cc.ccBurnUsd) }} {{ BU_LABEL }} burn.
         </div>
         <div v-if="cc.memberUntaggedUsd !== 0">
-          {{ fmtUsd(cc.memberUntaggedUsd) }} spent by this {{ BU_LABEL_LOWER }}'s people has no project and no cost
+          {{ fmtUsd(cc.memberUntaggedUsd) }} spent by this {{ BU_LABEL }}'s people has no project and no cost
           home — never added to the burn.
         </div>
       </footer>

@@ -42,16 +42,8 @@ describe('campaignSummaryText', () => {
     expect(text).toContain(
       'Second measure, AI cost per active developer day: Cloud Platforms $13.90 to $10.60; The rest of the organisation $11.80 to $11.40.',
     )
-    expect(text).toContain('Guardrail: active developers 182 to 184, merged pull requests 410 to 402 a week.')
+    expect(text).toContain('Guardrail: active developers 182 to 184 a week. Active developers did not fall.')
     expect(text.endsWith(`${REFERENCE_FOOTNOTE}\n${MEMBERSHIP_NOTE}`)).toBe(true)
-  })
-
-  it('says merged pull requests are not given when GitHub does not report them, never zero', () => {
-    const body = detailBody()
-    body.result.guardrail.mergedPullRequestsPerWeek = null
-    const text = campaignSummaryText(body)
-    expect(text).toContain("merged pull requests not given by GitHub's daily report here")
-    expect(text).not.toMatch(/merged pull requests 0/)
   })
 
   it('names no reference for a whole-organisation audience', () => {
@@ -70,10 +62,10 @@ describe('campaignSummaryText', () => {
   })
 
   it('ends the guardrail with its verdict, too small to judge before held or fell', () => {
-    expect(campaignSummaryText(detailBody())).toContain('a week. Work did not fall.')
+    expect(campaignSummaryText(detailBody())).toContain('182 to 184 a week. Active developers did not fall.')
     const small = detailBody()
     small.result.guardrail.baselineDevelopers = 4
-    expect(campaignSummaryText(small)).toContain('a week. Too small to judge:')
+    expect(campaignSummaryText(small)).toContain('182 to 184 a week. Too small to judge:')
   })
 
   it('gives the reason in place of figures when the result is not known, never zeros', () => {

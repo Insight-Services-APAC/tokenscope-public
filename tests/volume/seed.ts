@@ -23,6 +23,10 @@ export interface VolumeSeedParams {
   // why(invariant): people work on several projects a day. Default 1 (one project each, the gate's shape). From 2 on, a person who is not heavy has 2 + n % (value - 1) projects, all in their own Business Unit.
   projectsPerPerson?: number
   usdScale?: number
+  // why(invariant): per-person dollars, for a company whose people are not alike. Each is a SQL expression over the person number `n` (a CASE on it), the multiplier on the day's base amount: `claude` for Claude (usage, provider days and the rest of the day), `copilot` for GitHub Copilot. Given, the 10x of every fiftieth and heavy person and usdScale are not applied, and a day's base is between 2 and 4 (not 0.5 and 5.5), so a person's month holds near its factor: the expressions say it all. Default none: the gate's own amounts.
+  usdFactors?: { claude: string; copilot: string }
+  // why(invariant): every person with no device has Claude, on the chat app. Default false: six in ten, half of them on Claude Code with no device, as the gate expects.
+  everyoneHasClaude?: boolean
   // why(invariant): the share of sessions with no project falls as the plugin rolls out. Default none: seven in ten tagged on every day, as the gate expects. Days on or before fromDay are untaggedFromPct untagged, days on or after toDay untaggedToPct, linear between.
   untaggedRamp?: UntaggedRamp
 }
@@ -161,6 +165,8 @@ export function resolveVolumeParams(p: VolumeSeedParams) {
     heavyProjects,
     projectsPerPerson,
     usdScale: int('usdScale', p.usdScale ?? 1, 1, 20),
+    usdFactors: p.usdFactors ?? null,
+    everyoneHasClaude: p.everyoneHasClaude ?? false,
     untaggedRamp: ramp ?? null,
     operatorRows,
     operatorLongRows,
@@ -175,8 +181,10 @@ export type ResolvedVolumeParams = ReturnType<typeof resolveVolumeParams>
 const dayExpr = (r: ResolvedVolumeParams) => `(DATE '${r.anchorDay}' - d)`
 const activeExpr = (r: ResolvedVolumeParams) =>
   `((p.operator OR ((p.n * 31 + d * 17) % 100) < 60) AND ${r.weekends === 'anchor' ? '(d % 7) < 5' : `EXTRACT(ISODOW FROM ${dayExpr(r)}) < 6`})`
-const baseUsd = (r: ResolvedVolumeParams) =>
-  `((0.5 + ((p.n * 13 + d * 7) % 500) / 100.0) * CASE WHEN p.n % 50 = 0 OR p.n <= ${r.heavy} THEN 10 ELSE 1 END${r.usdScale === 1 ? '' : ` * ${r.usdScale}`})`
+const baseUsd = (r: ResolvedVolumeParams, factor: 'usd_factor' | 'copilot_factor' = 'usd_factor') =>
+  r.usdFactors
+    ? `((2 + ((p.n * 13 + d * 7) % 100) / 50.0) * p.${factor})`
+    : `((0.5 + ((p.n * 13 + d * 7) % 500) / 100.0) * CASE WHEN p.n % 50 = 0 OR p.n <= ${r.heavy} THEN 10 ELSE 1 END${r.usdScale === 1 ? '' : ` * ${r.usdScale}`})`
 const WRITTEN = `(now() - interval '1 hour')`
 const SESSION_AT_FOR = (r: ResolvedVolumeParams) =>
   `((${dayExpr(r)})::timestamp AT TIME ZONE 'UTC'
@@ -191,6 +199,7 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
   const r = resolveVolumeParams(params)
   const B = r.businessUnits
   const BASE_USD = baseUsd(r)
+  const BASE_COPILOT = baseUsd(r, 'copilot_factor')
   const pad3 = (e: string) => `lpad((${e})::text, 3, '0')`
   // why(invariant): with projectsPerPerson > 1 a person who is not heavy has 2 or 3 projects, as many projects apart in code order as there are Business Units, so a day's sessions stay in one.
   const multi = r.projectsPerPerson > 1
@@ -252,8 +261,9 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
                -- Claude: everyone with a device (Claude Code), and six in ten of the
                -- rest, half on Claude Code with no device and half on the chat app.
                CASE WHEN n <= ${r.lastDeviceN} THEN 'claude-code'
-                    WHEN n % 10 < 6 THEN CASE WHEN n % 2 = 0 THEN 'claude-code' ELSE 'claude-ai' END
+                    WHEN ${r.everyoneHasClaude ? 'true' : 'n % 10 < 6'} THEN ${r.everyoneHasClaude ? `'claude-ai'` : `CASE WHEN n % 2 = 0 THEN 'claude-code' ELSE 'claude-ai' END`}
                     END AS claude_tool,
+               ${r.usdFactors ? `(${r.usdFactors.claude})::numeric AS usd_factor, (${r.usdFactors.copilot})::numeric AS copilot_factor,` : ''}
                (n % 10 >= 3) AS copilot,
                (n % 10 = 9) AS copilot_agent,
                (n <= ${r.heavy}) AS heavy,
@@ -596,8 +606,8 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
            actual_usd, otel_attributed_usd, delta_usd, spend_class, disposition, status, computed_at)
         SELECT p.teammate_id, 'github', 'vol-enterprise', ${dayExpr(r)}, c.category, 'teammate',
                p.region_id, p.unit_id, p.cou_id,
-               round((${BASE_USD} * c.share * 25)::numeric, 6), 'ai-credits',
-               round((${BASE_USD} * c.share)::numeric, 6), 0, round((${BASE_USD} * c.share)::numeric, 6),
+               round((${BASE_COPILOT} * c.share * 25)::numeric, 6), 'ai-credits',
+               round((${BASE_COPILOT} * c.share)::numeric, 6), 0, round((${BASE_COPILOT} * c.share)::numeric, 6),
                'billed', 'untagged', 'proposed', ${WRITTEN}
           FROM volume_seed_person p
          CROSS JOIN generate_series(${r.dayOffset}, ${r.dayOffset + r.days - 1}) d
@@ -615,7 +625,7 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
         SELECT 'copilot-consumption:vol-enterprise', 'github', p.teammate_id,
                'p' || lpad(p.n::text, 6, '0') || '@volume.test', ${dayExpr(r)}, c.tool,
                f.model, f.cost_type, p.region_id, p.unit_id, p.cou_id,
-               CASE WHEN f.cost_type IS NOT NULL THEN round((${BASE_USD} * c.share)::numeric, 6) END,
+               CASE WHEN f.cost_type IS NOT NULL THEN round((${BASE_COPILOT} * c.share)::numeric, 6) END,
                CASE WHEN f.cost_type IS NULL THEN 20 END,
                ${WRITTEN}
           FROM volume_seed_person p
@@ -656,7 +666,7 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
         INSERT INTO unaccounted_usage
           (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source, computed_at, model_gap_reason)
         SELECT p.teammate_id, p.region_id, p.unit_id, ${dayExpr(r)}, 'copilot-cli',
-               round((${BASE_USD} * 0.5)::numeric, 6), 0, 'api-reconciled', ${WRITTEN}, 'provider-day-grain'
+               round((${BASE_COPILOT} * 0.5)::numeric, 6), 0, 'api-reconciled', ${WRITTEN}, 'provider-day-grain'
           FROM volume_seed_person p
          CROSS JOIN generate_series(${r.dayOffset}, ${r.dayOffset + r.days - 1}) d
          WHERE p.copilot AND p.class IN ('user', 'enrolled') AND ${activeExpr(r)}`,
@@ -668,7 +678,7 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
         INSERT INTO unaccounted_usage
           (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source, computed_at, model_gap_reason)
         SELECT p.teammate_id, p.region_id, p.unit_id, ${dayExpr(r)}, 'copilot-agent', 'coding-agent',
-               round((${BASE_USD} * 0.3)::numeric, 6), 0, 'api-reconciled', ${WRITTEN}, 'provider-day-grain'
+               round((${BASE_COPILOT} * 0.3)::numeric, 6), 0, 'api-reconciled', ${WRITTEN}, 'provider-day-grain'
           FROM volume_seed_person p
          CROSS JOIN generate_series(${r.dayOffset}, ${r.dayOffset + r.days - 1}) d
          WHERE p.copilot AND p.copilot_agent AND p.class IN ('user', 'enrolled') AND ${activeExpr(r)}`,

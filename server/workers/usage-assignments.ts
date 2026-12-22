@@ -11,6 +11,7 @@ import {
 import { assignmentRecipients } from '../assignments/authority'
 import { assignmentLine, confirmKey, lapseAssignment } from '../assignments/service'
 import { END_NOTICE_DAYS } from '../../shared/schemas/usage-assignment'
+import { projectLastDaySql } from '../projects/end-date'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -125,7 +126,7 @@ function endingSql(today: string, only: string | null): SQL {
        SELECT d.day, d.project FROM (
          SELECT a.to_day AS day, NULL::text AS project WHERE a.to_day IS NOT NULL
          UNION ALL
-         SELECT (p.end_date AT TIME ZONE 'UTC')::date, p.display_name
+         SELECT ${projectLastDaySql(sql`p.end_date`)}, p.display_name
            FROM usage_assignment_share s JOIN project p ON p.id = s.project_id
           WHERE s.assignment_id = a.id AND p.end_date IS NOT NULL
        ) d

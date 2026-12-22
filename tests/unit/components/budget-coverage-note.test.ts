@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import BudgetCoverageNote from '../../../app/components/reporting/BudgetCoverageNote.vue'
 import type { UsageBudgetCoverage } from '#shared/reports/types'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const lowAdoption: UsageBudgetCoverage = {
   scopeLabel: 'APAC',
@@ -181,7 +181,7 @@ describe('BudgetCoverageNote', () => {
   it('states the consequence of the money it CANNOT show, in one line', () => {
     const line = norm(mountNote(lowAdoption).find('[data-testid="budget-coverage-unmatched"]').text())
     expect(line).toBe(
-      `Provider spend never matched to a teammate is outside this total, so it reaches no ${BU_LABEL_LOWER}.`,
+      `Provider spend never matched to a teammate is outside this total, so it reaches no ${BU_LABEL}.`,
     )
   })
 

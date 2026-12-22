@@ -316,15 +316,15 @@ describe('copilot-pool-bill Wave-0 invariants', () => {
 
     const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub({ usageItems: midMonthItems }) })
     expect(res.orgRowsWritten).toBe(1)
-    const [row] = await t.client<{ license: string; overage: string; included: string; gross: string; seats: number }[]>`
+    const [row] = await t.client<{ license: string; overage: string; included: string; gross: string; seats: string }[]>`
       SELECT license_net_usd::text AS license, overage_net_usd::text AS overage,
-             included_allowance_usd::text AS included, usage_gross_usd::text AS gross, seats
+             included_allowance_usd::text AS included, usage_gross_usd::text AS gross, seats::text AS seats
       FROM copilot_pool_bill WHERE provider_org_id = ${orgAcme}::uuid`
     expect(Number(row!.license)).toBe(4400)
     expect(Number(row!.overage)).toBe(300)
     expect(Number(row!.included)).toBe(500)
     expect(Number(row!.gross)).toBe(1000)
-    expect(row!.seats).toBe(60)
+    expect(Number(row!.seats)).toBe(60)
   })
 
   it('(5) source=copilot-overage rows are deleted; v_teammate_usage_daily is unaffected', async () => {
@@ -555,6 +555,28 @@ describe('copilot-pool-bill Wave-0 invariants', () => {
        WHERE kind = 'copilot-bill-unclassified' AND facts->>'kind' = 'unclassified-spend' AND cleared_at IS NOT NULL`
     expect(Number(closed)).toBe(1)
     expect((await countsFor(regionAdminId, 'admin'))['admin-providers']).toBeUndefined()
+  })
+
+  it('a seat held for part of the month: the fractional quantity is stored as GitHub reports it and the month saves whole, dollars exact', async () => {
+    const report: GithubBillingUsageReport = {
+      usageItems: [
+        item('acme', LICENSE, { net: 486.870968, quantity: 12.483871 }),
+        item('acme', CREDITS, { gross: 90, discount: 60, net: 30 }),
+        item('beta', LICENSE, { net: 39, quantity: 1 }),
+      ],
+    }
+    const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub(report) })
+    expect(res.failureReasons).toBe('')
+    expect(res.enterprisesErrored).toBe(0)
+    expect(res.monthsProcessed).toBe(1)
+    expect(res.overageAllocationsComputed).toBe(1)
+    const rows = await t.client<{ org: string; seats: string; license: string; overage: string }[]>`
+      SELECT po.external_org_id AS org, b.seats::text AS seats, b.license_net_usd::text AS license, b.overage_net_usd::text AS overage
+        FROM copilot_pool_bill b JOIN provider_org po ON po.id = b.provider_org_id ORDER BY 1`
+    expect([...rows]).toEqual([
+      { org: 'acme', seats: '12.483871', license: '486.870968', overage: '30.000000' },
+      { org: 'beta', seats: '1', license: '39.000000', overage: '0.000000' },
+    ])
   })
 
   it('(8) MEDIUM-1a: an ABSENT net money field THROWS at parse → the month is isolated, not a silent $0', async () => {

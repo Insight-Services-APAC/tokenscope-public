@@ -23,6 +23,7 @@ function asRow(f: Fixture, catalog: CatalogEntry[]): TierExposureRow {
     key: JSON.stringify(f), label: f.model ?? 'No model', dims: { day: f.day, model: f.model },
     usd, tokens: f.unpriced ? 0 : Number(f.tokens), interactions: Number(f.interactions), measured: f.model !== null && !f.unpriced,
     unpricedTokens: f.unpriced ? Number(f.tokens) : 0,
+    unpricedRecords: 0,
     gaps: f.model === null && usd !== 0 ? [{ reason: f.provider === 'github' ? 'provider-day-grain' : 'unmodelled-provider-cost', usd }] : [],
     sources: exposureSourcesOf(f.provider), provider: f.provider,
     tier: f.model ? bandForModel(f.model, resolveTier(f.model, catalog)) : 'no-model',

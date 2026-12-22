@@ -12,7 +12,7 @@ import {
   NO_PROJECT_ROW_KEY,
   NO_PROJECT_ROW_LABEL,
 } from '../../../server/reporting/cost-centres'
-import { BU_LABEL_LOWER, NOT_BROKEN_DOWN_ROW_KEY } from '../../../shared/reports/vocabulary'
+import { BU_LABEL, NOT_BROKEN_DOWN_ROW_KEY } from '../../../shared/reports/vocabulary'
 import { UNTAGGED_KEY, UNTAGGED_LABEL } from '../../../server/reporting/engine/budget-axis'
 
 let t: TestDb
@@ -178,7 +178,7 @@ describe('D25 — the project row carries BOTH operands, and they differ', () =>
     const { budgets } = await heroes()
     const atlas = budgets.rows.find((r) => r.label === 'Atlas')!
     expect(atlas.scopeShareUsd).toBeCloseTo(OURS, 6)
-    expect(atlas.scopeShareLabel).toBe(`this ${BU_LABEL_LOWER}`)
+    expect(atlas.scopeShareLabel).toBe(`this ${BU_LABEL}`)
     expect(atlas.scopeShareUsd).toBeLessThan(atlas.usd)
     expect(atlas.usd - atlas.scopeShareUsd!).toBeCloseTo(THEIRS, 6)
   })

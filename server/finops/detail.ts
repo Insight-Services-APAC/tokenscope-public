@@ -19,6 +19,7 @@ import type {
   ProjectOpportunitiesBody,
 } from '../../shared/finops/opportunities'
 import type { ServerClock } from '../../shared/reports/clock'
+import { campaignsOverProject } from './campaign-links'
 import { finopsClock, latestLeverDay, namedPeopleOn } from './opportunities'
 import { leverWindow, pendingPersonIds, PROJECT_SPEND_ROW } from './snapshot'
 
@@ -108,6 +109,7 @@ export async function projectOpportunities(
       ]
     : []
   const peoplePending = leverDay ? await projectPeoplePending(db, leverDay, meta.id) : 0
+  const campaigns = await campaignsOverProject(db, meta.id, clock)
   const spendUsd = rows.reduce((a, r) => a + Number(r.spend_usd), 0)
   const project = {
     id: meta.id,
@@ -128,6 +130,7 @@ export async function projectOpportunities(
       combined: null,
       totals: null,
       members: null,
+      campaigns,
     }
   }
   const totals = {} as Record<ProjectLeverColumn, UsdRange>
@@ -159,6 +162,7 @@ export async function projectOpportunities(
     combined: rangeFromHigh(rows.reduce((a, r) => a + Number(r.combined_high_usd), 0)),
     totals,
     members,
+    campaigns,
   }
 }
 

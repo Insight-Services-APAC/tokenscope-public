@@ -534,6 +534,19 @@ describe('/usage Where it went: a row with unpriced Codex usage (issue 1188)', (
     expect(row.find('[data-testid="budget-state-pace"]').exists()).toBe(false)
   })
 
+  it('a project total that leaves out another member\'s unpriced usage reads "at least" while my own amount stays firm', async () => {
+    const data = codexRows()
+    const mine = data.where_it_went.rows.find((r) => r.code === 'ACME-1')! as Record<string, unknown>
+    Object.assign(mine, { project_total_usd: '50.00', allocation_usd: '200.00', project_total_lower_bound: true })
+    const w = await mountPage(data, aiBody)
+    const row = w.find('[data-testid="where-row-ACME-1"]')
+    expect(row.find('[data-testid="where-amount-ACME-1"]').text()).toBe('$228.40')
+    const consumed = row.find('[data-testid="budget-state-consumed"]')
+    expect(consumed.text()).toBe('at least 25%')
+    expect(consumed.classes()).not.toContain('text-rag-green')
+    expect(row.find('[data-testid="budget-state-pace"]').exists()).toBe(false)
+  })
+
   it('a row with every tool priced keeps its firm figure, colour and pace', async () => {
     const w = await mountPage(codexRows(), aiBody)
     const row = w.find('[data-testid="where-row-ACME-1"]')

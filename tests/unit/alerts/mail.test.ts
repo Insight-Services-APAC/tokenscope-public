@@ -213,6 +213,14 @@ describe('the emails', () => {
       expect(m.html).toContain('&lt;b&gt;x&lt;/b&gt;')
     })
 
+    it('an incomplete total with nothing known says so, never "at least $0.00"', () => {
+      const one = (budgetUsd: number | null) =>
+        composeSummary({ ...base, figures: { ...figures, projects: [{ code: 'E', name: 'Elm', spentUsd: 0, budgetUsd, incomplete: 'some usage has no price yet', exhaustsOn: null }] } }).text
+      expect(one(100)).toContain('Elm: spend not known yet, against a budget of $100.00 (some usage has no price yet).')
+      expect(one(null)).toContain('Elm: spend not known yet, no budget set (some usage has no price yet).')
+      expect(one(100)).not.toContain('at least')
+    })
+
     it('without figures the mail is exactly what it was', () => {
       const plain = composeSummary(base)
       expect(composeSummary({ ...base, figures: null })).toEqual(plain)

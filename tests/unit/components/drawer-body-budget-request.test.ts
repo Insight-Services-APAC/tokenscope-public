@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import DrawerBodyBudgetRequest from '../../../app/components/inbox/DrawerBodyBudgetRequest.vue'
+
+const clock = vi.hoisted(() => ({ today: '2026-12-10' as string | null }))
+vi.mock('../../../app/composables/useServerClock', async () => {
+  const { computed } = await import('vue')
+  return { useServerClock: () => ({ today: computed(() => clock.today) }) }
+})
 
 const stubs = { UiButton: { props: ['to'], template: '<a :href="to" data-testid="budget-request-open-project"><slot /></a>' } }
 const request = {
@@ -41,5 +47,23 @@ describe('DrawerBodyBudgetRequest', () => {
     expect(text).toContain('went up by $40.00 a month')
     expect(text).toContain('you asked for $50.00')
     expect(w.text()).not.toMatch(/quota/i)
+  })
+
+  it('a waiting request says the month an approval now adds it from, the server month; none when the clock is unknown', () => {
+    clock.today = '2026-12-10'
+    const w = mount(DrawerBodyBudgetRequest, { props: { category: 'quota-request', body: request }, global: { stubs } })
+    expect(w.find('[data-testid="budget-request-from"]').text()).toContain('added from Dec 2026')
+    clock.today = null
+    const unknown = mount(DrawerBodyBudgetRequest, { props: { category: 'quota-request', body: request }, global: { stubs } })
+    expect(unknown.find('[data-testid="budget-request-from"]').exists()).toBe(false)
+    clock.today = '2026-12-10'
+  })
+
+  it('an approved decision says the month the amount was added from', () => {
+    const w = mount(DrawerBodyBudgetRequest, {
+      props: { category: 'quota-request-decided', body: { ...request, decision: 'approved', approved_amount_usd: '50', from_month: '2026-12' } },
+      global: { stubs },
+    })
+    expect(w.find('[data-testid="budget-request-decision"]').text()).toContain('went up by $50.00 a month from Dec 2026')
   })
 })

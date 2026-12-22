@@ -321,6 +321,25 @@ describe('what each change is worth', () => {
     expect(JSON.stringify(r.offers)).not.toContain('Other unit project')
   })
 
+  it("reads the end date as exclusive: an end at 1 Mar 00:00 has 28 Feb as its last day, and an end at today's 00:00 has passed", async () => {
+    try {
+      await t.client`UPDATE project SET end_date = '2027-03-01T00:00:00Z' WHERE id = ${P_HARBOUR}::uuid`
+      const r = await platform({ unit: unit.A, changes: `end:${P_HARBOUR}` })
+      const ends = r.offers.filter((o) => o.kind === 'project-end')
+      expect(ends.map((o) => [o.title, o.fromMonth])).toEqual([['Harbour ends on 28 Feb 2027', '2027-03']])
+      const f = await forecastOf(unit.A)
+      const w = r.series.slice(4).map((s) => s.withChangesUsd)
+      expect(w.slice(0, 3)).toEqual(f.months.next.slice(0, 3).map((m) => m.baseForecastUsd))
+      expect(w[3]).toBeCloseTo(f.months.next[3]!.baseForecastUsd! - 150, 2)
+
+      await t.client`UPDATE project SET end_date = '2026-11-20T00:00:00Z' WHERE id = ${P_HARBOUR}::uuid`
+      const gone = await platform({ unit: unit.A })
+      expect(gone.offers.filter((o) => o.kind === 'project-end')).toEqual([])
+    } finally {
+      await t.client`UPDATE project SET end_date = '2027-01-31T12:00:00Z' WHERE id = ${P_HARBOUR}::uuid`
+    }
+  })
+
   it('adds N people at the unit typical spend per active person, for the tool chosen', async () => {
     const f = await forecastOf(unit.A)
     const typical = (tool: string) => f.typicalPerActivePersonUsd.find((x) => x.tool === tool)!.medianUsd

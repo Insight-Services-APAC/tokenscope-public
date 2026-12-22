@@ -36,6 +36,7 @@ import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNo
 import ProjectAssignmentsCard from '../../components/projects/ProjectAssignmentsCard.vue'
 import type { EarlyProjectAssignments, ProjectAssignmentsResp } from '../../components/projects/project-assignments'
 import { closeOnFillingDay } from '../../utils/spark-filling'
+import { codexUsdText, lowerBoundPctText } from '../../components/ai-budget/view-state'
 import BrokenDownBar, { type BrokenDownSegment } from '../../components/usage/BrokenDownBar.vue'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 import { focusTarget } from '../../composables/useModalA11y'
@@ -81,6 +82,7 @@ interface ProjectResp {
     wbs_code: string | null
     pursuit_outcome?: string | null
     end_date: string | null
+    last_day?: string | null
     ended: boolean
   }
   viewer: {
@@ -103,6 +105,7 @@ interface ProjectResp {
     allocation_usd: string
     dollars_incomplete?: string
     agent_incomplete?: boolean
+    lower_bound?: true
     agent_cost_usd?: string
   }
   // why(invariant): present only when the agent run cost source is on and the project has linked agents.
@@ -435,6 +438,7 @@ interface ProjectReportsResp {
     allocation_usd: string
     burn_per_day_usd: string | null
     dollars_incomplete?: string
+    lower_bound?: true
     agent_cost_usd?: string
   }
   mix: { by_model: ProjectModelRow[] }
@@ -595,7 +599,7 @@ const reportsWindowWord = computed(() => {
 const reportsPace = computed(() => {
   const d = reportsData.value
   if (!d?.window.is_month) return null
-  if (d.budget.dollars_incomplete) return null
+  if (d.budget.dollars_incomplete || d.budget.lower_bound) return null
   return budgetPace(
     Number(d.budget.window_cost_usd),
     Number(d.budget.allocation_usd),
@@ -617,11 +621,11 @@ function forgetCloseOut() {
   closeOutFailed.value = false
 }
 watch(() => payload.value?.project.ended === true, (ended) => { if (!ended) forgetCloseOut() })
-// why(invariant): the project's dates are the close-out's start and the recorded end; until the close-out has said where the project starts there are no bounds, so no month is picked or shown.
+// why(invariant): the project's dates are the close-out's start and its last day (the server's, the day before the exclusive end); until the close-out has said where the project starts there are no bounds, so no month is picked or shown.
 const endedBounds = computed<PeriodBounds | null>(() => {
-  const end = payload.value?.project.ended ? payload.value.project.end_date : null
+  const last = payload.value?.project.ended ? payload.value.project.last_day : null
   const start = closeOutWindow.value?.from
-  return end && start ? { from: start, to: end.slice(0, 10) } : null
+  return last && start ? { from: start, to: last } : null
 })
 const noDaysInside = computed(() => !!endedBounds.value?.from && endedBounds.value.from > endedBounds.value.to)
 const usableBounds = computed(() => (noDaysInside.value ? null : endedBounds.value))
@@ -744,13 +748,16 @@ const windowNoun = computed(() => {
   return 'in this window'
 })
 const spendUsd = computed(() => Number(data.value?.budget.window_cost_usd ?? 0))
+// why(invariant): a total that leaves out usage with no price is a lower bound: it reads "at least", and no pace is stated from it.
+const lowerBound = computed(() => data.value?.budget.lower_bound === true)
+const spendText = computed(() => codexUsdText(spendUsd.value, lowerBound.value))
 const allocationUsd = computed(() => Number(data.value?.budget.allocation_usd ?? 0))
 // why(invariant): agent days still filling count in the pace badge at the outlook's own estimate (the agents' delivered pace), so a filling day is valued as the outlook values it, never as zero; the KPI figure itself stays the actual spend.
 const fillingEstimateUsd = computed(() => Number(data.value?.agent?.filling_estimate_usd ?? 0))
 const pace = computed(() => {
   const w = data.value?.window
   if (!w?.is_month) return null
-  if (data.value?.budget.dollars_incomplete) return null
+  if (data.value?.budget.dollars_incomplete || lowerBound.value) return null
   return budgetPace(spendUsd.value + fillingEstimateUsd.value, allocationUsd.value, w.days_elapsed, w.days_in_window)
 })
 // why(invariant): an agent run cost gap makes the total a lower bound, so no budget percentage or pace is stated from it; the Microsoft note alone leaves them as they were.
@@ -764,6 +771,7 @@ const leadSub = computed(() => {
   if (!(allocationUsd.value > 0)) return 'no budget set'
   if (!w.is_month) return `of ${fmtUsd(allocationUsd.value)} a month. Pace is shown for whole months only.`
   if (agentGap.value) return `of ${fmtUsd(allocationUsd.value)}. The total is incomplete, so no budget status is shown.`
+  if (lowerBound.value) return `${lowerBoundPctText(spendUsd.value, allocationUsd.value)} of ${fmtUsd(allocationUsd.value)}`
   return `${usedPct.value}% of ${fmtUsd(allocationUsd.value)}`
 })
 
@@ -1156,7 +1164,7 @@ const memberIngestOnlyTools = computed(
               class="text-[22px] font-extrabold text-carbon tracking-[-0.02em]"
               style="font-variant-numeric: tabular-nums"
               data-testid="project-hero-total"
-            >{{ fmtUsd(data.budget.window_cost_usd) }}</span>
+            >{{ spendText }}</span>
             <span
               v-if="data.budget.dollars_incomplete"
               class="text-[12px] font-semibold text-rag-amber"
@@ -1199,7 +1207,7 @@ const memberIngestOnlyTools = computed(
           <div class="kpi-row">
             <ScopeKpiTile
               label="Spend vs budget"
-              :value="fmtUsd(data.budget.window_cost_usd)"
+              :value="spendText"
               :sub="leadSub"
               :delta-label="spendDelta.label"
               :delta-trend="spendDelta.trend"
@@ -1241,7 +1249,7 @@ const memberIngestOnlyTools = computed(
 
             <ScopeKpiTile
               label="Burn / day"
-              :value="fmtUsd(burnPerDay)"
+              :value="codexUsdText(burnPerDay, lowerBound)"
               :sub="`mean over ${data.window.days_elapsed} elapsed day${data.window.days_elapsed === 1 ? '' : 's'}`"
               :delta-empty="BURN_DELTA_WITHHELD"
               :spark="dailyTotals.data"
@@ -1744,7 +1752,7 @@ const memberIngestOnlyTools = computed(
         <section class="flex items-baseline gap-4 flex-wrap" data-testid="project-reports-band">
           <span class="text-[13px] font-semibold text-carbon-2">{{ reportsWindowWord }}</span>
           <span class="text-[26px] font-bold text-carbon-1 tabular-nums">
-            {{ fmtUsd(Number(reportsData.budget.window_cost_usd)) }}
+            {{ codexUsdText(Number(reportsData.budget.window_cost_usd), reportsData.budget.lower_bound === true) }}
           </span>
           <span
             v-if="reportsData.budget.dollars_incomplete"
@@ -1768,7 +1776,7 @@ const memberIngestOnlyTools = computed(
               review-and-extend.
             </p>
             <p class="text-[13px] text-carbon-2 mt-2 tabular-nums">
-              {{ fmtUsd(Number(reportsData.budget.window_cost_usd)) }}
+              {{ codexUsdText(Number(reportsData.budget.window_cost_usd), reportsData.budget.lower_bound === true) }}
               <template v-if="Number(reportsData.budget.allocation_usd) > 0">
                 of {{ fmtUsd(Number(reportsData.budget.allocation_usd)) }}
               </template>
@@ -1806,7 +1814,7 @@ const memberIngestOnlyTools = computed(
               data-testid="project-reports-burn-incomplete"
             >{{ reportsData.budget.dollars_incomplete }}</p>
             <p v-else class="text-[22px] font-bold text-carbon-1 tabular-nums mt-2">
-              {{ fmtUsd(Number(reportsData.budget.burn_per_day_usd)) }}
+              {{ codexUsdText(Number(reportsData.budget.burn_per_day_usd), reportsData.budget.lower_bound === true) }}
             </p>
             <p class="text-[11px] text-carbon-3">
               mean over {{ reportsData.window.days_elapsed }} elapsed

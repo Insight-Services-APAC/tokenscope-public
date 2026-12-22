@@ -8,7 +8,7 @@ import { orgSubtreeScopePredicate } from '../../../../auth/org-subtree-scope'
 import { withRequestRls } from '../../../../db/request-rls'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
 import { monthToDateWindow } from '../../../../utils/period'
-import { completeOneProjectSpend } from '../../../../usage/complete-spend'
+import { completeOneProjectSpend, projectTotalUsd } from '../../../../usage/complete-spend'
 import { m365IncompleteNote } from '../../../../../shared/usage/microsoft-surface'
 
 export default defineEventHandler(async (event) => {
@@ -63,9 +63,10 @@ export default defineEventHandler(async (event) => {
     const spend = await completeOneProjectSpend(tx, id, window)
     return {
       project_id: id,
-      total_cost_usd: spend.costUsd.toFixed(2),
+      total_cost_usd: projectTotalUsd(spend).toFixed(2),
       total_tokens: spend.tokens,
       reconciled_cost_usd: spend.reconciledUsd.toFixed(2),
+      ...(spend.unpricedLeftOut ? { lower_bound: true as const } : {}),
       ...(m365IncompleteNote(spend.m365?.unpricedMonths)
         ? { dollars_incomplete: m365IncompleteNote(spend.m365?.unpricedMonths) }
         : {}),

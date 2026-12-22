@@ -25,14 +25,12 @@ export const PROJECT_AUDIENCE_NOTE = "members' spend, not only this project's ta
 export const MEASURE_SOURCE_NOTE =
   'Measures come from per-request usage, so usage a provider reports only as a total, such as Copilot credits, is not in them.'
 export const CACHE_REUSE_NOTE = 'Context read from cache is worked out the same way as a practice trial on My usage.'
-export const MERGED_PRS_UNKNOWN = "not given by GitHub's daily report here"
 export const NO_REFERENCE_WHOLE_ORG = 'No reference: the audience is the whole organisation'
 export const NO_REFERENCE_SMALL = 'No reference: fewer than 5 people are outside the audience'
 export const AHEAD_NOTE = 'Measured the same way once the day is settled.'
 export const RESULT_UNKNOWN_FALLBACK = 'The result of this campaign is not known just now.'
 export const GUARDRAIL_TOLERANCE = 0.05
 export const GUARDRAIL_MIN_DEVELOPERS = 5
-export const GUARDRAIL_MIN_MERGED_PRS = 20
 
 export const MEASURE_SHORT: Record<CampaignMeasure, string> = {
   'frontier-share': 'Frontier model share',
@@ -101,42 +99,30 @@ export function peopleChangedText(pc: PeopleChanged): string {
 const round = (v: number | null) => (v === null ? 'no data' : String(Math.round(v)))
 
 export function guardrailText(g: Guardrail): string {
-  const devs = `active developers ${round(g.activeDevelopersPerWeek.before)} to ${round(g.activeDevelopersPerWeek.after)}`
-  const prs = g.mergedPullRequestsPerWeek
-    ? `merged pull requests ${round(g.mergedPullRequestsPerWeek.before)} to ${round(g.mergedPullRequestsPerWeek.after)} a week`
-    : `merged pull requests ${MERGED_PRS_UNKNOWN}`
-  return `${devs}, ${prs}.`
+  return `active developers ${round(g.activeDevelopersPerWeek.before)} to ${round(g.activeDevelopersPerWeek.after)} a week.`
 }
 
 const held = (v: BeforeAfter) => v.before !== null && v.after !== null && v.after >= v.before * (1 - GUARDRAIL_TOLERANCE)
 
-export type GuardrailVerdict = 'held' | 'fell' | 'developers-held' | 'developers-fell' | 'too-small'
+export type GuardrailVerdict = 'held' | 'fell' | 'too-small'
 
-export function tooSmallToJudge(g: Pick<Guardrail, 'baselineDevelopers' | 'baselineMergedPullRequests'>): boolean {
-  return (
-    (g.baselineDevelopers !== null && g.baselineDevelopers < GUARDRAIL_MIN_DEVELOPERS) ||
-    (g.baselineMergedPullRequests !== null && g.baselineMergedPullRequests < GUARDRAIL_MIN_MERGED_PRS)
-  )
+export function tooSmallToJudge(g: Pick<Guardrail, 'baselineDevelopers'>): boolean {
+  return g.baselineDevelopers !== null && g.baselineDevelopers < GUARDRAIL_MIN_DEVELOPERS
 }
 
-const known = (v: BeforeAfter | null): v is BeforeAfter => v !== null && v.before !== null && v.after !== null
-
-// why(invariant): without both sides of merged pull requests the verdict is about active developers alone and says so, never "work".
+// why(provider): pull requests are not judged here: GitHub's per-person report leaves out merges on days the person did not use Copilot, so its count can fall while the work holds.
 export function guardrailVerdict(g: Guardrail): GuardrailVerdict | null {
   if (!g.window || g.baselineDevelopers === null) return null
   if (tooSmallToJudge(g)) return 'too-small'
-  if (!known(g.activeDevelopersPerWeek)) return null
-  const developersHeld = held(g.activeDevelopersPerWeek)
-  if (!known(g.mergedPullRequestsPerWeek)) return developersHeld ? 'developers-held' : 'developers-fell'
-  return developersHeld && held(g.mergedPullRequestsPerWeek) ? 'held' : 'fell'
+  const { before, after } = g.activeDevelopersPerWeek
+  if (before === null || after === null) return null
+  return held(g.activeDevelopersPerWeek) ? 'held' : 'fell'
 }
 
 export const GUARDRAIL_VERDICT_TEXT: Record<GuardrailVerdict, string> = {
-  held: 'Work did not fall.',
-  fell: 'Work fell: weigh this before judging the saving.',
-  'developers-held': 'Active developers did not fall; merged pull requests are not in the verdict.',
-  'developers-fell': 'Active developers fell: weigh this before judging the saving. Merged pull requests are not in the verdict.',
-  'too-small': `Too small to judge: the 8 weeks before had fewer than ${GUARDRAIL_MIN_DEVELOPERS} active developers or fewer than ${GUARDRAIL_MIN_MERGED_PRS} merged pull requests.`,
+  held: 'Active developers did not fall.',
+  fell: 'Active developers fell: weigh this before judging the saving.',
+  'too-small': `Too small to judge: the 8 weeks before had fewer than ${GUARDRAIL_MIN_DEVELOPERS} active developers.`,
 }
 
 export function checkpointHeadline(cp: Pick<CheckpointResult, 'day' | 'date' | 'reached'>): string {

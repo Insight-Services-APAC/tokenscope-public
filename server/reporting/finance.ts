@@ -473,7 +473,7 @@ export async function fetchCopilotPool(
     unclassified: string | null
     included: string | null
     usage_gross: string | null
-    seats: number | null
+    seats: string | null
     unsettled: boolean
   }>(sql`
     SELECT b.provider_org_id::text AS org_id,
@@ -481,7 +481,7 @@ export async function fetchCopilotPool(
            SUM(b.license_net_usd)::text AS license, SUM(b.overage_net_usd)::text AS overage,
            SUM(b.unclassified_net_usd)::text AS unclassified,
            SUM(b.included_allowance_usd)::text AS included, SUM(b.usage_gross_usd)::text AS usage_gross,
-           COALESCE(SUM(b.seats), 0)::int AS seats,
+           COALESCE(SUM(b.seats), 0)::text AS seats,
            bool_or(b.license_net_usd IS NULL AND COALESCE(b.usage_gross_usd, 0) > 0) AS unsettled
     FROM copilot_pool_bill b LEFT JOIN provider_org po ON po.id = b.provider_org_id
     WHERE b.cost_owning_unit_id = ${couId}::uuid

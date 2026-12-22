@@ -50,6 +50,9 @@ export function valueScale(measure: CampaignMeasure, values: (number | null)[]):
   return { min, max, ticks }
 }
 
+// why(invariant): a day with no usage has no share, and most teams do not work weekends; the line runs across a weekend and a holiday beside it, and breaks where usage really stopped.
+const BRIDGED_IDLE_DAYS = 3
+
 export function polylineRuns(
   points: SeriesPoint[],
   key: 'audience' | 'rest',
@@ -58,13 +61,15 @@ export function polylineRuns(
 ): string[] {
   const runs: string[][] = []
   let current: string[] = []
+  let lastDay: string | null = null
   for (const p of points) {
     const v = p[key]
-    if (v === null) {
-      if (current.length) runs.push(current)
+    if (v === null) continue
+    if (lastDay !== null && daysBetween(lastDay, p.day) - 1 > BRIDGED_IDLE_DAYS) {
+      runs.push(current)
       current = []
-      continue
     }
+    lastDay = p.day
     current.push(`${x(p.day).toFixed(1)},${y(v).toFixed(1)}`)
   }
   if (current.length) runs.push(current)

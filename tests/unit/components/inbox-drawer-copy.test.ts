@@ -93,6 +93,7 @@ describe('a missing field reads "not recorded on this alert", never blank or $0.
   it('the project-ending body shows the end date as a UTC day', () => {
     const copy = drawerCopy({ category: 'project-ending-soon', body: { project: 'HERON', endDate: '2026-11-30 00:00:00+00', daysRemaining: 5 } }, 'UTC')!
     expect(copy.sections[0]!.text).toBe('Project HERON ends on 30 Nov 2026 (UTC), 5 days from when this alert was sent.')
+    expect(copy.sections[1]!.text).toContain('Usage recorded from then on')
   })
 
   it('"Usage not recorded" says what its producer measures: provider spend no session accounts for, never "untagged" or "lost"', () => {

@@ -27,6 +27,7 @@ export type QuotaProjection =
   | { state: 'exhausted'; over_usd: string }
   | { state: 'projected'; date: string }
   | { state: 'not-at-this-pace' }
+  | { state: 'shared' }
 
 export function quotaProjection(
   mtdUsd: number,

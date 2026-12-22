@@ -17,6 +17,8 @@ export type SourceKey =
   | 'm365-copilot'
 
 export type MoneyGrain = 'session' | 'person-day' | 'enterprise-day' | 'month'
+// why(provider): what the money bought, told from the tool and surface alone, never from a person's activity tag.
+export type WorkKind = 'coding' | 'review' | 'agents' | 'knowledge'
 export type ModelMoney = 'yes' | 'no' | 'when-billed'
 export type TokenGrain = 'per-model' | 'day-total' | 'none'
 export type SessionCost = 'measured' | 'credits-per-request' | 'none'
@@ -34,6 +36,7 @@ export interface CapabilityCopy {
 export interface ProviderCapability {
   key: SourceKey
   label: string
+  work: WorkKind
   family: ProviderFamily
   tools: readonly string[]
   surface: string | null
@@ -64,6 +67,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'claude-code': {
     key: 'claude-code',
     label: 'Claude Code',
+    work: 'coding',
     family: 'claude',
     tools: [CLAUDE_CODE_TOOL],
     surface: null,
@@ -81,6 +85,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'claude-other': {
     key: 'claude-other',
     label: 'Claude (chat, Cowork, Office, Chrome, Design, Slack)',
+    work: 'knowledge',
     family: 'claude',
     tools: NON_CODE_CLAUDE_TOOLS,
     surface: null,
@@ -98,6 +103,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'copilot-interactive': {
     key: 'copilot-interactive',
     label: 'Copilot CLI / IDE',
+    work: 'coding',
     family: 'copilot',
     tools: [COPILOT_CLI_TOOL, COPILOT_APP_TOOL],
     surface: 'interactive',
@@ -115,6 +121,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'copilot-code-review': {
     key: 'copilot-code-review',
     label: 'Copilot code review',
+    work: 'review',
     family: 'copilot',
     tools: [COPILOT_CLI_TOOL],
     surface: 'code-review',
@@ -132,6 +139,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'copilot-coding-agent': {
     key: 'copilot-coding-agent',
     label: 'Copilot coding agent',
+    work: 'agents',
     family: 'copilot',
     tools: [COPILOT_AGENT_TOOL],
     surface: 'coding-agent',
@@ -149,6 +157,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   codex: {
     key: 'codex',
     label: 'OpenAI Codex',
+    work: 'coding',
     family: 'codex',
     tools: [CODEX_TOOL],
     surface: null,
@@ -170,6 +179,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
   'm365-copilot': {
     key: 'm365-copilot',
     label: 'Microsoft 365 Copilot',
+    work: 'knowledge',
     family: 'm365',
     tools: [M365_COPILOT_TOOL],
     surface: null,
@@ -197,6 +207,12 @@ export function sourcesOfTool(tool: string | null, surface?: string | null): Sou
   if (surface == null || candidates.length <= 1) return candidates
   const exact = candidates.filter((k) => PROVIDER_CAPABILITIES[k].surface === surface)
   return exact.length > 0 ? exact : candidates
+}
+
+// why(invariant): a tool the table does not know, or a tool with several surfaces and none given, has no kind of work; it is shown as not split, never guessed.
+export function workKindOf(tool: string | null, surface?: string | null): WorkKind | null {
+  const kinds = new Set(sourcesOfTool(tool, surface).map((k) => PROVIDER_CAPABILITIES[k].work))
+  return kinds.size === 1 ? [...kinds][0]! : null
 }
 
 export function isChargeableIn(key: SourceKey, mode: CopilotOrgMode | null): boolean {

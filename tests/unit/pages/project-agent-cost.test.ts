@@ -48,8 +48,8 @@ const STUBS = {
   ProjectOutlook: defineComponent({ name: 'ProjectOutlook', emits: ['changed', 'retry'], props: ['outlook', 'state'], template: '<div data-testid="outlook" />' }),
   BrokenDownBar: { props: ['segments', 'total'], template: '<div data-testid="placed" :data-segments="JSON.stringify(segments)" />' },
   ScopeKpiTile: {
-    props: ['label', 'spark', 'sparkPartial', 'note'],
-    template: '<div :data-testid="`tile-${label}`" :data-spark="(spark || []).join(\',\')" :data-spark-partial="String(sparkPartial)" :data-note="note"><slot name="sub-badge" /></div>',
+    props: ['label', 'spark', 'sparkPartial', 'note', 'value', 'sub'],
+    template: '<div :data-testid="`tile-${label}`" :data-value="value" :data-sub="sub" :data-spark="(spark || []).join(\',\')" :data-spark-partial="String(sparkPartial)" :data-note="note"><slot name="sub-badge" /></div>',
   },
 }
 
@@ -155,5 +155,22 @@ describe('a budget change with agents linked', () => {
     b.w.findComponent({ name: 'ProjectOutlook' }).vm.$emit('changed')
     await flushPromises()
     expect(b.refreshes.agents).not.toHaveBeenCalled()
+  })
+})
+
+describe('the budget figure when the project total leaves out unpriced usage', () => {
+  const tileOf = (w: Awaited<ReturnType<typeof mountPage>>['w']) =>
+    w.findAll('[data-sub]').find((x) => x.attributes('data-sub')!.includes('of $1000.00') || x.attributes('data-sub')!.includes('of $1,000.00'))!
+
+  it('reads "at least" for the amount and the share', async () => {
+    const { w } = await mountPage(payload({ budget: { window_cost_usd: '406.00', allocation_usd: '1000.00', lower_bound: true } }))
+    expect(tileOf(w).attributes('data-value')).toBe('at least $406.00')
+    expect(tileOf(w).attributes('data-sub')).toMatch(/^at least 40% of /)
+  })
+
+  it('stays firm without the flag', async () => {
+    const { w } = await mountPage(payload())
+    expect(tileOf(w).attributes('data-value')).toBe('$400.00')
+    expect(tileOf(w).attributes('data-sub')).toMatch(/^40% of /)
   })
 })

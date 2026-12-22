@@ -4,7 +4,7 @@ import type { BudgetRequestRow } from '#shared/schemas/project-budget'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { fmtInstant } from '../../composables/useFormat'
 import { warningFromError } from '../../utils/warning-from-error'
-import { formatMonthWords } from '#shared/format/month-words'
+import { formatMonthWords, monthYearWords } from '#shared/format/month-words'
 import { useViewerZone } from '../../composables/useViewerZone'
 import ProjectStatement from './ProjectStatement.vue'
 import ProjectRepositories from './ProjectRepositories.vue'
@@ -177,6 +177,8 @@ watch(endDay, () => {
 })
 const fmtDay = (day: string) =>
   formatMonthWords('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }, new Date(`${day}T00:00:00Z`))
+// why(invariant): an approved request is added from the UTC month it is approved in, the server's today, so the approver sees where it starts; unknown today shows no month.
+const requestFromWords = computed(() => (props.todayUtc ? monthYearWords(props.todayUtc) : null))
 
 interface Member {
   teammate_id: string
@@ -586,6 +588,9 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'reposi
             <span class="text-[11px] text-carbon-3">· {{ fmtInstant(r.created_at, viewerZone) }}</span>
           </div>
           <p class="text-[12px] text-carbon-2 mt-1 whitespace-pre-line">“{{ r.reason }}”</p>
+          <p v-if="requestFromWords && !ended" class="text-[11px] text-carbon-3 mt-1" :data-testid="`manage-request-from-${r.id}`">
+            Approved now, it is added from {{ requestFromWords }}; earlier months keep the budget they had.
+          </p>
           <UiWarning v-if="requestWarning[r.id]" class="mt-2" :data-testid="`manage-request-warning-${r.id}`">{{ requestWarning[r.id] }}</UiWarning>
           <div class="mt-2 flex items-end gap-2 flex-wrap">
             <label class="text-[11px] text-carbon-3">

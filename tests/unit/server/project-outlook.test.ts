@@ -28,6 +28,7 @@ function reads(over: Partial<OutlookReads> & { daily?: Record<string, number>; b
     kinds: over.kinds ?? [],
     tools: over.tools ?? [],
     dollarsIncomplete: over.dollarsIncomplete ?? null,
+    ...(over.lowerBound !== undefined ? { lowerBound: over.lowerBound } : {}),
   }
 }
 
@@ -94,6 +95,40 @@ describe('buildOutlook', () => {
     expect(build(reads({ daily: { '2026-07-01': 100, '2026-07-02': 100 } }), '2026-07-03').budget_request_prefill).toBeNull()
   })
 
+  it('a total that leaves out unpriced usage reads "at least", rounded down, with no forecast, prefill or leaves line', () => {
+    const daily = { '2026-07-01': 100, '2026-07-02': 109.999 }
+    const o = build(reads({ daily, budget: 1000, lowerBound: true }), '2026-07-03', [request(1, '100')])
+    expect(o).toMatchObject({ lower_bound: true, used_usd: '209.99', used_pct: 20, forecast_end_usd: null, budget_request_prefill: null })
+    expect(o.sentence).toContain('Atlas migration has used at least 20% of its AI budget')
+    expect(o.sentence).not.toContain('At this pace')
+    expect(o.chart.forecast).toBeNull()
+    expect(o.chart.aria_label).toContain('is at least $209')
+    const firm = build(reads({ daily, budget: 1000 }), '2026-07-03')
+    expect(firm).not.toHaveProperty('lower_bound')
+    expect(firm).toMatchObject({ used_usd: '210.00', used_pct: 21 })
+    expect(firm.forecast_end_usd).not.toBeNull()
+    const noBudget = build(reads({ daily, lowerBound: true }), '2026-07-03')
+    expect(noBudget.sentence).toContain('has spent at least $209')
+  })
+
+  it('with under one known cent the spend and its share are not known, never "at least $0" or "at least 0%"', () => {
+    for (const daily of [{}, { '2026-07-01': 0.009 }]) {
+      const o = build(reads({ daily, budget: 1000, lowerBound: true }), '2026-07-03', [request(1, '100')])
+      expect(o).toMatchObject({ lower_bound: true, used_usd: '0.00', used_pct: null, budget_usd: '1000.00' })
+      expect(o.sentence).toBe("Atlas migration's AI spend since Jul 1, 2026 is not known yet: it has usage with no price. Its AI budget for that time is $1,000. 1 request waits for you.")
+      expect(o.chart.aria_label).toContain('is not known yet')
+      expect(`${o.sentence} ${o.chart.aria_label}`).not.toContain('at least')
+    }
+    expect(build(reads({ lowerBound: true }), '2026-07-03').sentence).toContain('No AI budget is set for that time.')
+    expect(build(reads({ daily: { '2026-07-01': 0.01 }, budget: 1000, lowerBound: true }), '2026-07-03')).toMatchObject({ used_usd: '0.01', used_pct: 0 })
+  })
+
+  it('an incomplete total keeps its own wording when it also leaves out unpriced usage', () => {
+    const o = build(reads({ daily: { '2026-07-01': 100 }, budget: 1000, lowerBound: true, dollarsIncomplete: 'dollars incomplete: no credit price for 2026-07' }), '2026-07-03')
+    expect(o.used_pct).toBeNull()
+    expect(o).not.toHaveProperty('lower_bound')
+  })
+
   it('leaves the request clause out for a manager with none waiting and for a viewer who cannot decide', () => {
     const r = reads({ daily: { '2026-07-01': 10 }, budget: 1000 })
     expect(build(r, '2026-07-03', []).sentence).not.toContain('wait')
@@ -122,17 +157,17 @@ describe('buildOutlook', () => {
     expect(o.budget_request_prefill?.reason).toBe('Spent $600 of the $3,000 budget by day 3 of 92. At this pace the project ends at $27,300, $24,300 over. Over its 3 months that is $8,100 a month.')
   })
 
-  it('adds a request only in the frame months the baseline in force now covers, and spreads the prefill over those months', () => {
-    // why(invariant): created 1 Mar with a baseline from 16 Jun to 1 Jan, the frame is Mar to Dec (10 months) and the baseline covers Jun to Dec (7), so $100 a month adds $700.
+  it('adds a request only in the frame months from this one on that the baseline in force now covers, and spreads the prefill over those months', () => {
+    // why(invariant): created 1 Mar with a baseline from 16 Jun to 1 Jan and approved on 11 Aug, the frame is Mar to Dec (10 months) and the top-up covers Aug to Dec (5), so $100 a month adds $500.
     const facts = { createdDay: '2026-03-01', endDay: '2026-12-31', firstSpendDay: null, ended: false }
-    const r = { ...reads({ daily: { '2026-08-09': 3500, '2026-08-10': 3500 }, budget: 7000 }), approvalMonths: 7 }
+    const r = { ...reads({ daily: { '2026-08-09': 3500, '2026-08-10': 3500 }, budget: 7000 }), approvalMonths: 5 }
     const o = build(r, '2026-08-11', [request(1, '100.00')], facts)
-    expect(o.requests?.leaves_usd).toBe('700.00')
-    expect(o.requests?.leaves_line).toBe('Approving the request as asked adds $100 a month and leaves $700 to spend to the end.')
+    expect(o.requests?.leaves_usd).toBe('500.00')
+    expect(o.requests?.leaves_line).toBe('Approving the request as asked adds $100 a month and leaves $500 to spend to the end.')
     expect(o.forecast_end_usd).toBe('78000.00')
-    expect(o.budget_request_prefill?.amount_usd).toBe('10150')
+    expect(o.budget_request_prefill?.amount_usd).toBe('14200')
     expect(o.budget_request_prefill?.reason).toBe(
-      'Spent $7,000 of the $7,000 budget by day 164 of 306. At this pace the project ends at $78,000, $71,000 over. The budget in force now covers 7 of its 10 months, so that is $10,150 a month.',
+      'Spent $7,000 of the $7,000 budget by day 164 of 306. At this pace the project ends at $78,000, $71,000 over. Approved now, a request adds to 5 of its 10 months (from this month to the end of the budget in force), so that is $14,200 a month.',
     )
   })
 

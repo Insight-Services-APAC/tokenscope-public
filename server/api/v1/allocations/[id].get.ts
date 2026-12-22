@@ -9,6 +9,9 @@ import { parseTstzrangeText } from '../../../utils/allocation-validation'
 import { endedProjectExpr } from '../../../db/project-predicates'
 import { topupWarnUsd } from '../../../db/topup-warning'
 import { projectPoolCents } from '../../../allocations/pool-total'
+import { carriedTo } from '../../../allocations/carried-budget'
+import { projectMonthBudget, utcMonthStartOf } from '../../../projects/pool-month'
+import { requestClock } from '../../../utils/request-clock'
 
 interface FocusedRow extends Record<string, unknown> {
   id: string
@@ -77,6 +80,7 @@ export default defineEventHandler(async (event) => {
     session.role === 'manager' ||
     session.role === 'admin'
   const id = requireUuidParam(event, 'id', 'allocation id')
+  const { now } = requestClock(event)
 
   return await withRequestRls(event, async (tx) => {
     // why(security): the PM arm runs in one query for every caller, so the id costs one round-trip whether it exists or not.
@@ -227,6 +231,13 @@ export default defineEventHandler(async (event) => {
       ? (await projectPoolCents(tx, focusedRow.scope_id, focusedRow.effective, focusedRow.budget_usd)) / 100
       : null
     const topupWarnAboveUsd = await topupWarnUsd(tx)
+    const isProject = focusedRow.scope_type === 'project'
+    const continuedBy = isProject ? await carriedTo(tx, { id, projectId: focusedRow.scope_id }) : null
+    // why(invariant): the page sets this month's spend against it, so it is this UTC month's budget by the one month rule; rows added up would count a budget twice once a change of amount has cut it in two.
+    const [month] = isProject
+      ? await tx.execute<{ usd: string | null }>(sql`
+          SELECT ${projectMonthBudget(sql`${focusedRow.scope_id}::uuid`, utcMonthStartOf(sql`${now}::timestamptz`))}::text AS usd`)
+      : []
 
     return {
       focused: {
@@ -259,6 +270,8 @@ export default defineEventHandler(async (event) => {
       }),
       per_dev_caps: [...perDevCaps],
       pool_total_usd: poolTotalUsd,
+      month_budget_usd: month?.usd == null ? null : Number(month.usd),
+      continued_by: continuedBy,
       topup_warn_usd: topupWarnAboveUsd,
       audit: [...audit],
     }

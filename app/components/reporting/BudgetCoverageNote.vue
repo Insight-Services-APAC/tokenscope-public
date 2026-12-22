@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { fmtUsd, fmtSharePct } from '../../composables/useFormat'
 import type { UsageBudgetCoverage } from '#shared/reports/types'
-import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = defineProps<{
   coverage: UsageBudgetCoverage
@@ -85,7 +85,7 @@ const drawn = computed(() =>
       </div>
 
       <p class="text-[11px] leading-snug text-carbon-3" data-testid="budget-coverage-unmatched">
-        Provider spend never matched to a teammate is outside this total, so it reaches no {{ BU_LABEL_LOWER }}.
+        Provider spend never matched to a teammate is outside this total, so it reaches no {{ BU_LABEL }}.
       </p>
     </template>
 

@@ -284,8 +284,8 @@ describe('My usage: "Where it went"', () => {
     const { headline, hero_tiles: hero } = await usage('dev')
     expect(headline.mtd_usd).toBe('80.00')
     const q = headline.quota
-    expect(q.allocation_usd).toBe('3300.00')
-    expect(Number(q.total_usd) - Number(q.base_allowance_usd)).toBeCloseTo(3300, 2)
+    expect(q.allocation_usd).toBe('1000.00')
+    expect(Number(q.total_usd) - Number(q.base_allowance_usd)).toBeCloseTo(1000, 2)
     expect(q.counted).toMatchObject({ usd: '40.00', assigned_usd: '40.00' })
     const budgeted = hero.tiles.find((x) => x.key === 'budgeted')!
     expect(budgeted).toMatchObject({
@@ -314,8 +314,8 @@ describe('Home', () => {
   it('the other buckets keep their budgets and are not marked', async () => {
     const a = await home('dev')
     expect(bucketOf(a, 'M')).toMatchObject({ cost_usd: '25.00', allocation_total_usd: '1000.00' })
-    expect(bucketOf(a, 'F')).toMatchObject({ cost_usd: '10.00', allocation_total_usd: '2000.00' })
-    expect(bucketOf(a, 'L')).toMatchObject({ cost_usd: '5.00', allocation_total_usd: '300.00' })
+    expect(bucketOf(a, 'F')).toMatchObject({ cost_usd: '10.00', allocation_total_usd: '0.00', budget_share: 'unset' })
+    expect(bucketOf(a, 'L')).toMatchObject({ cost_usd: '5.00', allocation_total_usd: '0.00', budget_share: 'unset' })
     for (const code of ['M', 'F', 'L'])
       expect('assigned_only' in bucketOf(a, code)!, code).toBe(false)
   })
@@ -324,8 +324,8 @@ describe('Home', () => {
     const a = await home('dev')
     expect(a.total_cost_usd).toBe('80.00')
     expect(a.assigned_cost_usd).toBe('40.00')
-    expect(a.total_allocation_usd).toBe('3300.00')
-    expect(Number(a.total_quota_usd) - Number(a.base_allowance_usd)).toBeCloseTo(3300, 2)
+    expect(a.total_allocation_usd).toBe('1000.00')
+    expect(Number(a.total_quota_usd) - Number(a.base_allowance_usd)).toBeCloseTo(1000, 2)
     expect(a.headline.mtd_usd).toBe('80.00')
     expect(a.headline.quota.counted).toMatchObject({ usd: '40.00', assigned_usd: '40.00' })
   })

@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { activeProjectPredicate } from '../db/project-predicates'
+import { projectLastDaySql } from '../projects/end-date'
 import type { ProjectCard } from '../../shared/schemas/usage'
 import {
   fetchProjectAllocation,
@@ -12,6 +13,7 @@ import {
   completeProjectSpend,
   completeTeammateProjectSpend,
   pageTotalsFreshness,
+  projectTotalUsd,
   projectTotalsBasis,
   projectTotalsFreshness,
   type ProjectAssignedFreshness,
@@ -44,6 +46,7 @@ interface MembershipRow extends Record<string, unknown> {
   type: string
   wbs_code: string | null
   end_date: string | null
+  last_day: string | null
   ended: boolean
   member_count: string
   region_id: string
@@ -70,6 +73,7 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
   const memberships = await tx.execute<MembershipRow>(sql`
     SELECT p.id::text AS id, p.code, p.display_name, p.type, p.wbs_code,
            p.end_date::text AS end_date,
+           ${projectLastDaySql(sql`p.end_date`)}::text AS last_day,
            p.region_id::text AS region_id,
            (NOT ${activeProjectPredicate('p')}) AS ended,
            (SELECT COUNT(DISTINCT pa2.teammate_id) FROM project_assignment pa2
@@ -136,7 +140,8 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
     memberProjects.map(async (m) => {
       const spend = spendByProject.get(m.id)
       const agents = agentTotals.get(m.id)
-      const mtd = (spend?.costUsd ?? 0) + (agents?.costUsd ?? 0)
+      const mtd = projectTotalUsd(spend, agents?.costUsd ?? 0)
+      const lowerBound = spend?.unpricedLeftOut === true
       // why(invariant): the two newest agent days are not delivered yet and are not incomplete by design, so the pace estimates them as the outlook does (agentFillingEstimateUsd) instead of dividing part of the agents' cost by every elapsed day.
       const fillingUsd = agents
         ? agentFillingEstimateUsd({
@@ -165,10 +170,11 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
         wbs_code: m.wbs_code,
         end_date: m.end_date,
         ended: m.ended,
-        ended_before_period: m.ended && (!isLast || m.end_date === null || m.end_date.slice(0, 10) < firstDay),
+        ended_before_period: m.ended && (!isLast || m.last_day === null || m.last_day < firstDay),
         member_count: Number(m.member_count),
         mtd_cost_usd: mtd.toFixed(2),
         ...(incomplete ? { dollars_incomplete: incomplete } : {}),
+        ...(lowerBound ? { lower_bound: true as const } : {}),
         ...(agentIncomplete ? { agent_incomplete: true } : {}),
         ...(fillingUsd > 0 ? { filling_estimate_usd: fillingUsd.toFixed(2) } : {}),
         ...(fillingDays.length > 0 ? { agent_still_filling: fillingDays } : {}),
@@ -176,7 +182,7 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
         assigned_people: spend?.assignedPeople ?? 0,
         allocation_usd: allocation.toFixed(2),
         utilisation: allocation > 0 && !incomplete ? Number((mtd / allocation).toFixed(4)) : null,
-        projected_exhaustion_date: isLast || incomplete ? null : exhaustionDate(mtd + fillingUsd, allocation, now),
+        projected_exhaustion_date: isLast || incomplete || lowerBound ? null : exhaustionDate(mtd + fillingUsd, allocation, now),
         velocity,
         mine_mtd_usd: (mineByProject.get(m.id) ?? 0).toFixed(2),
         spark: sparkOf(sparkByProject.get(m.id) ?? [], agents?.daily),

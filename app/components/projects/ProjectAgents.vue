@@ -32,7 +32,7 @@ defineProps<{ agents: ProjectAgentsResponse }>()
             <tr v-for="a in agents.this_month.agents" :key="a.id" :data-testid="`agent-row-${a.id}`">
               <th scope="row" class="text-left font-normal py-1">
                 {{ a.name }}
-                <span class="block text-[12px] text-carbon-2">{{ a.kind_label }}{{ a.foundry_resource ? `, ${a.foundry_resource}` : '' }}</span>
+                <span class="block text-[12px] text-carbon-2" :title="a.foundry_resource_id">{{ a.kind_label }}{{ a.foundry_resource ? `, ${a.foundry_resource}` : '' }}</span>
               </th>
               <td class="text-right tabular-nums align-top py-1">
                 <span v-if="a.no_per_agent_figure" class="italic text-carbon-2" data-testid="agent-no-figure">No per-agent figure</span>

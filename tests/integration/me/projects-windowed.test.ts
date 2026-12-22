@@ -539,6 +539,20 @@ describe('/me/projects/summary?period=last (#595)', () => {
     expect(Number(s.projects[0]!.allocation_usd)).toBe(75)
   })
 
+  it('folds a project whose last day came before the month: an end at 1 Jun 00:00 ended on 31 May, before June', async () => {
+    const folded = async (end: string) => {
+      await t.db.execute(sql`UPDATE project SET end_date = ${end}::timestamptz WHERE id = ${projectId}::uuid`)
+      const s = await last(devId, '2026-07-10T12:00:00Z')
+      return (s.projects[0] as unknown as { ended: boolean; ended_before_period?: boolean }).ended_before_period
+    }
+    try {
+      expect(await folded('2026-06-01T00:00:00Z')).toBe(true)
+      expect(await folded('2026-06-02T00:00:00Z')).toBe(false)
+    } finally {
+      await t.db.execute(sql`UPDATE project SET end_date = NULL WHERE id = ${projectId}::uuid`)
+    }
+  })
+
   it('refuses a period it does not serve', async () => {
     await expect(
       summaryHandler(ev(devId, '/x?period=q3') as unknown as Parameters<typeof summaryHandler>[0]),

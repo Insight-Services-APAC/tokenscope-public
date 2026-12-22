@@ -14,7 +14,7 @@ import {
 import { fetchDrivers } from '../../../server/reporting/engine/drivers'
 import { wholeCompanyUsage } from '../../../server/reporting/engine/scope'
 import { PROJECT_AXIS_ROW_CAP, PROJECT_AXIS_REMAINDER_KEY } from '../../../server/usage/complete-spend'
-import { BU_LABEL_LOWER } from '../../../shared/reports/vocabulary'
+import { BU_LABEL } from '../../../shared/reports/vocabulary'
 
 let t: TestDb
 let regionId = ''
@@ -155,7 +155,7 @@ describe('the BUDGETS hero is the population, not a ranked page of it', () => {
     expect(budgets.rows.reduce((a, r) => a + r.usd, 0)).toBeCloseTo(budgets.headlineUsd, 6)
     expect(budgets.headlineUsd).toBe(TOTAL_PROJECT_SPEND)
     expect(budgets.rows.reduce((a, r) => a + r.sharePct, 0)).toBeCloseTo(1, 6)
-    expect(budgets.denominatorLabel).toBe(`this ${BU_LABEL_LOWER}'s projects, and burn on none`)
+    expect(budgets.denominatorLabel).toBe(`this ${BU_LABEL}'s projects, and burn on none`)
   })
 
   it('carries each budget’s own allocation — a number, or an explicit null', async () => {
@@ -184,7 +184,7 @@ describe('the PEOPLE hero is the population too, on its own denominator', () => 
     expect(people.rows.map((r) => r.label).sort()).toEqual(['ada', 'grace', 'lin'])
     expect(people.rows.reduce((a, r) => a + r.usd, 0)).toBeCloseTo(burn.burnUsd, 6)
     expect(people.headlineUsd).toBe(burn.burnUsd)
-    expect(people.denominatorLabel).toBe(`${BU_LABEL_LOWER} burn`)
+    expect(people.denominatorLabel).toBe(`${BU_LABEL} burn`)
   })
 
   it('does NOT share a denominator with the budgets hero — they differ by construction', async () => {

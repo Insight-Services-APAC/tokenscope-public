@@ -1,9 +1,9 @@
 import { BUDGET_TOOL_KEYS, type BudgetToolKey } from '#shared/schemas/ai-budget'
-import { fmtUsd } from '../../composables/useFormat'
+import { fmtPct, fmtUsd } from '../../composables/useFormat'
 import { AI_BUDGET_VIEWS, type AiBudgetView } from '#shared/alerts/budget-links'
 import type { AiBudgetAudienceKind } from '#shared/auth/report-visibility'
 import type { BudgetStatus, FigureClass } from '#shared/ai-budget/types'
-import { codexLowerBoundUsd } from '#shared/usage/openai-surface'
+import { codexLowerBoundPct, codexLowerBoundUsd } from '#shared/usage/openai-surface'
 
 export interface AiBudgetSelection {
   view: AiBudgetView
@@ -102,6 +102,10 @@ export function codexUsdText(usd: number | null, unpriced: boolean): string {
   if (!unpriced) return fmtUsd(usd)
   const floor = codexLowerBoundUsd(usd)
   return floor === 0 ? 'Unknown' : `at least ${fmtUsd(floor)}`
+}
+
+export function lowerBoundPctText(usd: number, budgetUsd: number): string {
+  return codexLowerBoundUsd(usd) === 0 ? 'Unknown share' : `at least ${fmtPct(codexLowerBoundPct(usd, budgetUsd) / 100)}`
 }
 
 export function toolAmountText(entry: { usd: string; unpriced?: boolean }): string {

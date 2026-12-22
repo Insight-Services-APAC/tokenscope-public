@@ -44,6 +44,11 @@ describe('the renewal the page offers', () => {
     })
   })
 
+  it('a yearly budget raised in November renews for twelve months at the new amount, its period running from the first row', () => {
+    const r = renewalFrom({ ...row, project_end_ts: null }, { ...state, projectLastDay: null }, { monthlyUsd: 1500, fromDay: '2026-01-01', untilDay: '2027-01-01' }, null, TODAY)
+    expect(r).toMatchObject({ monthly_usd: '1500.00', total_usd: '18000.00', months: 12, until: '2028-01-01T00:00:00.000000Z', last_day: '2027-12-31' })
+  })
+
   it('with no project end, renews a three month budget for three months at the same monthly rate', () => {
     const r = renewalFrom({ ...row, project_end_ts: null }, { ...state, projectLastDay: null }, { monthlyUsd: 2000, fromDay: '2026-10-01', untilDay: '2027-01-01' }, null, TODAY)
     expect(r).toMatchObject({ monthly_usd: '2000.00', total_usd: '6000.00', months: 3, until: '2027-04-01T00:00:00.000000Z', last_day: '2027-03-31' })

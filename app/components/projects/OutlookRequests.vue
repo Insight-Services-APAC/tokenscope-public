@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { OutlookRequests } from '#shared/schemas/project-outlook'
 import type { BudgetRequestRow } from '#shared/schemas/project-budget'
+import { monthYearWords } from '#shared/format/month-words'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { warningFromError } from '../../utils/warning-from-error'
 
-const props = defineProps<{ projectId: string; ended: boolean; requests: OutlookRequests }>()
+const props = defineProps<{ projectId: string; ended: boolean; requests: OutlookRequests; today?: string | null }>()
+// why(invariant): an approved request is added from the UTC month it is approved in, which is the server's today, so the approver sees where it starts.
+const fromWords = computed(() => (props.today ? monthYearWords(props.today) : null))
 const emit = defineEmits<{ changed: [] }>()
 
 const declining = ref<string | null>(null)
@@ -57,6 +60,9 @@ async function decide(r: BudgetRequestRow, kind: 'approve' | 'reject') {
           </div>
           <span class="text-sm font-semibold tabular-nums text-carbon whitespace-nowrap">+{{ usd(r.amount_usd) }} a month</span>
         </div>
+        <p v-if="fromWords && !ended" class="text-[11px] text-carbon-3 mt-1" :data-testid="`outlook-request-from-${r.id}`">
+          Approved now, it is added from {{ fromWords }}; earlier months keep the budget they had.
+        </p>
         <UiWarning v-if="warning[r.id]" class="mt-2" :data-testid="`outlook-request-warning-${r.id}`">{{ warning[r.id] }}</UiWarning>
         <div v-if="declining === r.id" class="mt-2">
           <label class="block text-[11px] text-carbon-3">

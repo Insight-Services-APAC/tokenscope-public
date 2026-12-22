@@ -29,7 +29,7 @@ export interface SpendSource {
   interactions: SQL
 }
 
-const COLS = `u.teammate_id, u.project_id, u.tool, u.activity, u.basis, u.model, u.usage_provenance, u.model_gap_reason, u.tokens, u.cost_usd, u.unpriced_tokens`
+const COLS = `u.teammate_id, u.project_id, u.tool, u.activity, u.basis, u.model, u.usage_provenance, u.model_gap_reason, u.tokens, u.cost_usd, u.unpriced_tokens, u.unpriced_records`
 
 // why(invariant): a region or Business Unit read takes the report's own clamp, applied inside every arm so the settled rollup, the live lane and the archived days all answer to it.
 function clampRowsSql(scope: UsageScope, window: SpendWindow, gate: RollupGate | null): SQL {
@@ -110,9 +110,12 @@ export interface RawGroup {
   tokens: number
   interactions: number
   unpriced: number
+  unpricedRecords: number
   tools: string[]
   agg: Record<string, string | null>
   outer: Record<string, string | null>
+  // why(invariant): true on a group of the read's second answer (`across`), whose dimensions are null; a caller that asks for it separates the two before folding, or the money counts twice.
+  across?: boolean
 }
 
 export async function readGroups(
@@ -121,30 +124,49 @@ export async function readGroups(
   dims: Record<string, SQL>,
   purpose: 'plain' | 'model' = 'plain',
   extraWhere: SQL = sql`TRUE`,
-  aggs: Record<string, SQL> = {},
+  // why(invariant): each is a condition on a row, true for a group when any of its rows meets it.
+  flags: Record<string, SQL> = {},
   outer: Record<string, SQL> = {},
+  // why(perf): a condition on the groups (alias `f`, dimensions as `f.d_<name>`): the ones it holds for come back a second time without the dimensions, so a read by day and model also answers by model from the same scan.
+  across: SQL | null = null,
 ): Promise<RawGroup[]> {
   const src = resolveSource(q.scope, q.window, purpose)
   const names = Object.keys(dims)
   const dimCols = names.map((n) => sql`${dims[n]!} AS ${sql.raw(`d_${n}`)}`)
-  const aggNames = Object.keys(aggs)
-  const aggCols = aggNames.map((n) => sql`, (${aggs[n]!})::text AS ${sql.raw(`a_${n}`)}`)
-  const groupBy = [...names.map((_, i) => sql.raw(String(i + 1))), ...[1, 2, 3].map((k) => sql.raw(String(names.length + k)))]
+  const flagNames = Object.keys(flags)
+  const flagCols = flagNames.map((n) => sql`, bool_or(${flags[n]!}) AS ${sql.raw(`a_${n}`)}`)
+  const ordinals = (n: number): SQL => sql.raw(Array.from({ length: n }, (_, i) => String(i + 1)).join(', '))
   const people = q.scope.people
   const outerNames = Object.keys(outer)
+  const regrouped = (second: boolean): SQL => sql`
+    SELECT ${sql.raw([...names.map((n) => (second ? `NULL::text AS d_${n}` : `f.d_${n}`)), 'f.model', 'f.usage_provenance', 'f.gap_reason'].join(', '))},
+           COALESCE(SUM(f.usd), 0)::text AS usd,
+           COALESCE(SUM(f.tokens), 0)::text AS tokens,
+           COALESCE(SUM(f.interactions), 0)::text AS interactions,
+           COALESCE(SUM(f.unpriced), 0)::text AS unpriced,
+           COALESCE(SUM(f.unpriced_records), 0)::text AS unpriced_records,
+           array_agg(DISTINCT f.tool) AS tools${sql.raw(flagNames.map((n) => `, bool_or(f.a_${n})::text AS a_${n}`).join(''))},
+           ${sql.raw(second ? 'TRUE' : 'FALSE')} AS across
+      FROM fine f${second ? sql` WHERE ${across!}` : sql``}
+     GROUP BY ${ordinals(names.length + 3)}`
+  // why(perf): the rows are summed by tool as well first, with no DISTINCT, because a DISTINCT aggregate makes Postgres sort every row by every key (79,000 for a large project's month) where a plain sum can hash them; the distinct tools are then taken over the few groups left. A sum of sums is the same exact numeric.
   const grouped = sql`
-    SELECT ${sql.join([...dimCols, sql`u.model`, sql`u.usage_provenance`, sql`u.model_gap_reason AS gap_reason`], sql`, `)},
-           COALESCE(SUM(u.cost_usd), 0)::text AS usd,
-           COALESCE(SUM(u.tokens), 0)::text AS tokens,
-           COALESCE(SUM(${src.interactions}), 0)::text AS interactions,
-           COALESCE(SUM(u.unpriced_tokens), 0)::text AS unpriced,
-           array_agg(DISTINCT u.tool) AS tools${sql.join(aggCols, sql``)}
-      FROM ${src.rows} u${people ? sql` JOIN teammate t ON t.id = u.teammate_id` : sql``}
-     WHERE ${src.where} AND ${extraWhere}${people ? sql` AND ${people}` : sql``}
-     GROUP BY ${sql.join(groupBy, sql`, `)}
+    WITH fine AS (
+      SELECT ${sql.join([...dimCols, sql`u.model`, sql`u.usage_provenance`, sql`u.model_gap_reason AS gap_reason`, sql`u.tool`], sql`, `)},
+             SUM(u.cost_usd) AS usd,
+             SUM(u.tokens) AS tokens,
+             SUM(${src.interactions}) AS interactions,
+             SUM(u.unpriced_tokens) AS unpriced,
+             SUM(u.unpriced_records) AS unpriced_records${sql.join(flagCols, sql``)}
+        FROM ${src.rows} u${people ? sql` JOIN teammate t ON t.id = u.teammate_id` : sql``}
+       WHERE ${src.where} AND ${extraWhere}${people ? sql` AND ${people}` : sql``}
+       GROUP BY ${ordinals(names.length + 4)}
+    )${regrouped(false)}${across ? sql`
+    UNION ALL${regrouped(true)}` : sql``}
+    ORDER BY across, ${ordinals(names.length + 3)}
   `
   // why(perf): a value the caller computes once per group (a label) or once per read (a total beside the groups) rides in the groups' own statement, as outer columns, so it is not a statement of its own.
-  const rows = await tx.execute<Record<string, string | string[] | null>>(
+  const rows = await tx.execute<Record<string, string | string[] | boolean | null>>(
     outerNames.length === 0
       ? grouped
       : // bounded-by: the caller's outer columns, a handful named in code
@@ -164,9 +186,11 @@ export async function readGroups(
     tokens: num(r.tokens),
     interactions: num(r.interactions),
     unpriced: num(r.unpriced),
+    unpricedRecords: num(r.unpriced_records),
     tools: (r.tools as string[] | null) ?? [],
-    agg: Object.fromEntries(aggNames.map((n) => [n, (r[`a_${n}`] as string | null) ?? null])),
+    agg: Object.fromEntries(flagNames.map((n) => [n, (r[`a_${n}`] as string | null) ?? null])),
     outer: Object.fromEntries(outerNames.map((n) => [n, (r[`o_${n}`] as string | null) ?? null])),
+    ...(r.across === true ? { across: true } : {}),
     }
   })
 }
@@ -183,13 +207,14 @@ export function foldGroups(
     const p = pick(g)
     let row = out.get(p.key)
     if (!row) {
-      row = { key: p.key, label: p.label, dims: p.dims ?? {}, usd: 0, tokens: 0, interactions: 0, measured: false, unpricedTokens: 0, gaps: [], sources: [] }
+      row = { key: p.key, label: p.label, dims: p.dims ?? {}, usd: 0, tokens: 0, interactions: 0, measured: false, unpricedTokens: 0, unpricedRecords: 0, gaps: [], sources: [] }
       out.set(p.key, row)
     }
     row.usd += g.usd
     row.tokens += g.tokens
     row.interactions += g.interactions
     row.unpricedTokens += g.unpriced
+    row.unpricedRecords += g.unpricedRecords
     if (g.model) row.measured = true
     if (g.provenance) {
       row.provenances ??= {}
@@ -227,10 +252,13 @@ export function archivedThroughOnce(tx: SpendTx): PromiseLike<string | null> {
   return { then: (ok, fail) => (read ??= readArchivedThrough(tx)).then(ok, fail) }
 }
 
-export async function readFloor(tx: SpendTx, window: SpendWindow, known?: PromiseLike<string | null>): Promise<FloorDisclosure> {
-  const archivedThrough = await (known ?? readArchivedThrough(tx))
+export function floorOf(archivedThrough: string | null, window: SpendWindow): FloorDisclosure {
   const startDay = new Date(window.startIso).toISOString().slice(0, 10)
   return { archivedThrough, windowReachesBelow: archivedThrough !== null && startDay < archivedThrough }
+}
+
+export async function readFloor(tx: SpendTx, window: SpendWindow, known?: PromiseLike<string | null>): Promise<FloorDisclosure> {
+  return floorOf(await (known ?? readArchivedThrough(tx)), window)
 }
 
 export const isPartialDay = (day: string, clock: SpendClock | undefined): boolean =>
@@ -238,6 +266,11 @@ export const isPartialDay = (day: string, clock: SpendClock | undefined): boolea
 
 export function sumGaps(gaps: readonly SpendGap[]): number {
   return gaps.reduce((a, g) => a + g.usd, 0)
+}
+
+// why(invariant): usage with no price is there when it left tokens or only a record (a credit rise with no tokens and no rate), so either count flags it.
+export function leavesOutUnpriced(r: { unpricedTokens: number; unpricedRecords: number }): boolean {
+  return r.unpricedTokens > 0 || r.unpricedRecords > 0
 }
 
 export type { SourceKey }

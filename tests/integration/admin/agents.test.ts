@@ -25,6 +25,7 @@ let projA: string
 let projA2: string
 let projB: string
 let projEnded: string
+let projEndsAtMidnight: string
 
 const FOUNDRY = '9a1e0000-0000-4000-8000-0000000000b1'
 const FOUNDRY_B = '9a1e0000-0000-4000-8000-0000000000b2'
@@ -65,6 +66,7 @@ beforeAll(async () => {
   projA2 = await mk('AG-A-2', regionA, ouA)
   projB = await mk('AG-B-1', regionB, ouB)
   projEnded = await mk('AG-A-OLD', regionA, ouA, new Date('2020-01-01T00:00:00Z'))
+  projEndsAtMidnight = await mk('AG-A-MID', regionA, ouA, new Date(`${day(-1)}T00:00:00Z`))
 
   const [admin] = await t.db
     .insert(schema.teammate)
@@ -288,6 +290,12 @@ describe('POST link and move', () => {
     await expect(link(FOUNDRY, { projectId: projA, fromDay: day(3) })).rejects.toMatchObject({ statusCode: 422 })
     await expect(link(FOUNDRY, { projectId: projEnded, fromDay: day(-1) })).rejects.toMatchObject({ statusCode: 422 })
     await expect(link(FOUNDRY, { projectId: projA, fromDay: '2026-02-31' })).rejects.toMatchObject({ statusCode: 400 })
+  })
+
+  it("reads a project's end as exclusive: an end at yesterday's 00:00 makes the day before it the last day a link may start", async () => {
+    await expect(link(FOUNDRY, { projectId: projEndsAtMidnight, fromDay: day(-1) })).rejects.toMatchObject({ statusCode: 422 })
+    await link(FOUNDRY, { projectId: projEndsAtMidnight, fromDay: day(-2) })
+    expect((await links(FOUNDRY)).map((l) => l.project_id)).toEqual([projEndsAtMidnight])
   })
 
   it('404s for an unknown agent or project and 400s a bad body', async () => {

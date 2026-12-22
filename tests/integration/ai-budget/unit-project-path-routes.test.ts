@@ -106,7 +106,7 @@ describe('projects ending in the next 30 days', () => {
   it('lists the unit projects ending by day 30 only, with the mean of the last three settled months and the people', async () => {
     const r = (await endingGet(ev('admin', id.unitA))) as UnitEnding
     expect(r.projects.map((p) => p.projectId)).toEqual([id.projEnding])
-    expect(r.projects[0]).toMatchObject({ endsOn: '2026-12-31', usageMonthlyUsd: 120, people: 2 })
+    expect(r.projects[0]).toMatchObject({ endsOn: '2026-12-30', usageMonthlyUsd: 120, people: 2 })
     expect(r.totalMonthlyUsd).toBe(120)
     expect(r.totalPeople).toBe(2)
   })
@@ -114,6 +114,19 @@ describe('projects ending in the next 30 days', () => {
   it('what follows counts only people placed on another running project of the unit past the end day', async () => {
     const r = (await endingGet(ev('admin', id.unitA))) as UnitEnding
     expect(r.projects[0]).toMatchObject({ followPeople: 1, followName: 'Project UPPFOL', followOthers: 0 })
+  })
+
+  it('an end at 31 Dec 00:00 has 30 Dec as its last day: what follows is read on 31 Dec, the first day after it', async () => {
+    const shares = JSON.stringify([{ p: id.projFollow, pct: 100, src: id.projFollow, b: 'own-default' }])
+    try {
+      await t.client`
+        INSERT INTO usage_effective (teammate_id, tool, period, basis, source_id, shares)
+        VALUES (${id.p2}::uuid, '*', daterange('2026-12-31', '2027-01-01', '[)'), 'own-default', gen_random_uuid(), ${shares}::jsonb)`
+      const r = (await endingGet(ev('admin', id.unitA))) as UnitEnding
+      expect(r.projects[0]).toMatchObject({ endsOn: '2026-12-30', followPeople: 2, followName: 'Project UPPFOL' })
+    } finally {
+      await t.client`DELETE FROM usage_effective WHERE teammate_id = ${id.p2}::uuid AND period = daterange('2026-12-31', '2027-01-01', '[)')`
+    }
   })
 
   it('is scoped: an owner of another unit gets 403 and a project of another unit is not listed', async () => {

@@ -37,6 +37,7 @@ import { copilotEngagement } from '../../../usage/copilot-engagement'
 import {
   completeProjectSpend,
   pageTotalsFreshness,
+  projectTotalUsd,
   projectTotalsBasis,
   projectTotalsFreshness,
   type ProjectAssignedFreshness,
@@ -265,6 +266,7 @@ export default defineEventHandler(async (event) => {
           ...(claudeQuota ? { quotaUsageUsd: claudeQuota.usd, quotaAssignedUsd: claudeQuota.assignedUsd } : {}),
           baseAllowanceUsd: usage.base_allowance_usd,
           allocationUsd: usage.total_allocation_usd,
+          quotaIsGuide: usage.quota_is_guide,
           quotaUsd: usage.total_quota_usd,
           assignedUsageUsd: usage.assigned_cost_usd,
           now,
@@ -388,6 +390,7 @@ export default defineEventHandler(async (event) => {
         quota_usd: usage.total_quota_usd,
         base_allowance_usd: usage.base_allowance_usd,
         allocation_usd: usage.total_allocation_usd,
+        quota_is_guide: usage.quota_is_guide,
         run_rate: runRate(Number(usage.total_cost_usd), now),
       },
       window_days: window,
@@ -441,7 +444,8 @@ export default defineEventHandler(async (event) => {
             code: p.code,
             display_name: p.displayName,
             mine_usd: p.mineUsd.toFixed(2),
-            project_total_usd: (projectTotals.get(p.projectId)?.costUsd ?? 0).toFixed(2),
+            project_total_usd: projectTotalUsd(projectTotals.get(p.projectId)).toFixed(2),
+            ...(projectTotals.get(p.projectId)?.unpricedLeftOut ? { project_total_lower_bound: true as const } : {}),
             ...(() => {
               const f = totalsFresh.get(p.projectId)
               return f && f.state !== 'current' ? { totals_freshness: wireFresh(f) } : {}

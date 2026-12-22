@@ -7,7 +7,7 @@ import { monthLabel } from './window-labels'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
 import type { ReportLane } from '../../composables/useReportState'
 import type { ScopeHeroReport } from './scope-hero-types'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = defineProps<{
   report: ScopeHeroReport
@@ -106,12 +106,12 @@ const noChargeableOrg = computed(() => (copilotBilledInPeriod.value ? null : (co
 
 const chargeableSub = computed(() =>
   noChargeableOrg.value
-    ? `reaches a ${BU_LABEL_LOWER} · Anthropic only, no chargeable organisation connected`
+    ? `reaches a ${BU_LABEL} · Anthropic only, no chargeable organisation connected`
     : copilot.value.pending
-    ? `reaches a ${BU_LABEL_LOWER} · Anthropic only, Copilot pending`
+    ? `reaches a ${BU_LABEL} · Anthropic only, Copilot pending`
     : copilotUnavailable.value
-      ? `reaches a ${BU_LABEL_LOWER} · Anthropic only for a partial-month range`
-      : `reaches a ${BU_LABEL_LOWER}`,
+      ? `reaches a ${BU_LABEL} · Anthropic only for a partial-month range`
+      : `reaches a ${BU_LABEL}`,
 )
 </script>
 

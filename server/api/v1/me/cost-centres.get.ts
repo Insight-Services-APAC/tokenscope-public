@@ -15,6 +15,7 @@ import {
   completeCostCentreProjectResiduals,
   completeProjectSpend,
   pageTotalsFreshness,
+  projectTotalUsd,
   projectTotalsBasis,
   projectTotalsFreshness,
   zeroCostCentreResidual,
@@ -311,7 +312,8 @@ export default defineEventHandler(async (event) => {
       const ccProjects = allProjects.filter((p) => p.cou_id === cou.id)
       const projects: CostCentreProject[] = (visibleByCou.get(cou.id) ?? []).map((m) => {
         const spend = spendByProject.get(m.id)
-        const mtd = spend?.costUsd ?? 0
+        const mtd = projectTotalUsd(spend)
+        const lowerBound = spend?.unpricedLeftOut === true
         const incomplete = m365IncompleteNote(spend?.m365?.unpricedMonths)
         const allocation = allocByProject.get(m.id) ?? 0
         const comp = compositionById.get(m.id)
@@ -328,12 +330,13 @@ export default defineEventHandler(async (event) => {
           managers: comp?.managers ?? [],
           mtd_cost_usd: mtd.toFixed(2),
           ...(incomplete ? { dollars_incomplete: incomplete } : {}),
+          ...(lowerBound ? { lower_bound: true as const } : {}),
           assigned_usd: (spend?.assignedUsd ?? 0).toFixed(2),
           assigned_people: spend?.assignedPeople ?? 0,
           assigned_other_unit_people: spend?.assignedOtherUnitPeople ?? 0,
           allocation_usd: allocation.toFixed(2),
           utilisation: allocation > 0 && !incomplete ? Number((mtd / allocation).toFixed(4)) : null,
-          projected_exhaustion_date: monthWindow.isMonthToDate && !incomplete
+          projected_exhaustion_date: monthWindow.isMonthToDate && !incomplete && !lowerBound
             ? exhaustionDate(mtd, allocation, now)
             : null,
           velocity: monthWindow.runsToNow ? (velocityByProject.get(m.id) ?? ZERO_VELOCITY) : null,
@@ -341,7 +344,11 @@ export default defineEventHandler(async (event) => {
       })
 
       const omitted = omittedByCou.get(cou.id) ?? { count: 0, costUsd: 0, dormant: 0 }
-      const mtdTotal = ccProjects.reduce((s, p) => s + (spendByProject.get(p.id)?.costUsd ?? 0), 0)
+      const centreLowerBound = ccProjects.some((p) => spendByProject.get(p.id)?.unpricedLeftOut === true)
+      const mtdTotal = projectTotalUsd({
+        costUsd: ccProjects.reduce((s, p) => s + (spendByProject.get(p.id)?.costUsd ?? 0), 0),
+        ...(centreLowerBound ? { unpricedLeftOut: true as const } : {}),
+      })
       const allocTotal = ccProjects.reduce((s, p) => s + (allocByProject.get(p.id) ?? 0), 0)
       const unpricedMonths = [...new Set(ccProjects.flatMap((p) => spendByProject.get(p.id)?.m365?.unpricedMonths ?? []))].sort()
       const centreIncomplete = m365IncompleteNote(unpricedMonths)
@@ -360,6 +367,7 @@ export default defineEventHandler(async (event) => {
         allocation_usd: allocTotal.toFixed(2),
         utilisation: allocTotal > 0 && !centreIncomplete ? Number((mtdTotal / allocTotal).toFixed(4)) : null,
         ...(centreIncomplete ? { dollars_incomplete: centreIncomplete } : {}),
+        ...(centreLowerBound ? { lower_bound: true as const } : {}),
         reconciliation: {
           burn_usd: residual.burnUsd.toFixed(2),
           ingest_only_usd: residual.ingestOnlyUsd.toFixed(2),

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import { codexUsdText, rowAmountText, toolAmountText } from '../../../app/components/ai-budget/view-state'
-import { codexLowerBoundUsd } from '../../../shared/usage/openai-surface'
+import { codexUsdText, lowerBoundPctText, rowAmountText, toolAmountText } from '../../../app/components/ai-budget/view-state'
+import { codexLowerBoundPct, codexLowerBoundUsd } from '../../../shared/usage/openai-surface'
 import { codexMonth, codexOf } from '../../../server/ai-budget/summary'
 import type { ForecastContext } from '../../../server/ai-budget/forecast-loader'
 
@@ -20,6 +20,15 @@ describe('a Codex lower bound is rounded down to the cent, never up', () => {
     expect(codexUsdText(0, true)).toBe('Unknown')
     expect(codexUsdText(null, false)).toBe('Unknown')
     expect(codexUsdText(0.006, false)).toBe('$0.01')
+  })
+
+  it('a share of a budget is floored too, and is unknown when under a cent is priced', () => {
+    expect(codexLowerBoundPct(29.99, 100)).toBe(29)
+    expect(codexLowerBoundPct(29, 100)).toBe(29)
+    expect(codexLowerBoundPct(0.57, 1)).toBe(57)
+    expect(lowerBoundPctText(106, 1000)).toBe('at least 10%')
+    expect(lowerBoundPctText(1200, 1000)).toBe('at least 120%')
+    expect(lowerBoundPctText(0.006, 1000)).toBe('Unknown share')
   })
 
   it('a Where it went tool entry with unpriced usage never reads $0.00', () => {

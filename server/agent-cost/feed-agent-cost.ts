@@ -1,6 +1,7 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { fetchProjectAgentCostBatch, type ProjectAgentCostResult } from './project-agent-cost'
 import { agentCheckWindow, dropDeliveryGap } from './project-agent-totals'
+import { foundryAccountName } from '../../shared/agent-cost/types'
 import type { FeedAgentCost, FeedAgentCoverage } from '../../shared/system-access/types'
 
 type Exec = Pick<PostgresJsDatabase<Record<string, unknown>>, 'execute'>
@@ -19,7 +20,7 @@ export function toFeedAgentCost(r: ProjectAgentCostResult): FeedAgentCost | null
       day: d.day,
       kind: 'agent-run-cost',
       agent: a.name,
-      foundry_resource: a.foundryResource,
+      foundry_resource: foundryAccountName(a.foundryResource),
       kind_of_work: null,
       cost_usd: d.costUsd === null ? null : d.costUsd.toFixed(6),
       incomplete: d.costUsd === null,

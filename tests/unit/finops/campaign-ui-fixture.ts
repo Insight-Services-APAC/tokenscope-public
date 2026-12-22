@@ -74,9 +74,7 @@ export function detailBody(): CampaignDetailBody & { result: CampaignResult } {
       guardrail: {
         window: { from: '2026-11-30', to: '2026-12-13' },
         activeDevelopersPerWeek: { before: 182, after: 184 },
-        mergedPullRequestsPerWeek: { before: 410, after: 402 },
         baselineDevelopers: 190,
-        baselineMergedPullRequests: 3280,
       },
     },
     resultUnknown: null,

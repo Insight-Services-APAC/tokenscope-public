@@ -40,7 +40,7 @@ const ownership = [
 const structure = [
   { id: 'org-unit', term: 'Org unit', body: 'Any box in a region’s organisation tree.' },
   { id: 'cost-owning-unit', term: 'Business Unit', body: 'An org unit marked as a Business Unit: the thing spend is charged to. A project is charged to the nearest Business Unit above it. You mark them on the tree. It is not a finance code, although a Business Unit can carry its finance code as an optional tag.' },
-  { id: 'unit-levels', term: 'Unit types', body: 'Each org unit has a type that names its level, from broad (business unit) to narrow (team), with practices in between. The type is only a label: what makes a unit carry spend is being marked as a Business Unit, and a practice can be one too. Units that are not marked roll up to the nearest Business Unit above them.' },
+  { id: 'unit-levels', term: 'Unit types', body: 'Each org unit has a type that names its level, from broad (Business Unit) to narrow (team), with practices in between. The type is only a label: what makes a unit carry spend is being marked as a Business Unit, and a practice can be one too. Units that are not marked roll up to the nearest Business Unit above them.' },
   { id: 'unassigned', term: 'Unassigned vs Unplaced', body: '“Unassigned” is the company-wide fallback for spend with no home. “Unplaced” is a region’s holding area for teammates who are not yet placed in its tree. They cover different things.' },
 ]
 

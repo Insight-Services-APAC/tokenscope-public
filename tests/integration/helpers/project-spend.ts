@@ -30,7 +30,7 @@ export const projectTaggedDays = (tx: SpendTx, id: string, w: SpendWindow, read?
 
 export const projectSeriesPairAndTaggedDays = async (tx: SpendTx, id: string, a: SpendWindow, b: SpendWindow, read?: OneProjectReadOptions) => {
   const r = await spendModelSeriesWithTaggedDays(tx, query(id, a, read), a, b)
-  return [toSeriesRows(r.series[0].rows), toSeriesRows(r.series[1].rows), r.taggedDays] as const
+  return [toSeriesRows(r.series[0].rows), toSeriesRows(r.series[1].rows), r.taggedDays, toModelRows(r.mix.rows)] as const
 }
 
 export const projectSpendByActivity = async (tx: SpendTx, id: string, w: SpendWindow, read?: OneProjectReadOptions) =>

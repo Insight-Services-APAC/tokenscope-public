@@ -180,6 +180,24 @@ describe('create — transactionality + versioning + overlap tiers', () => {
     expect(await lineCount('acme:tool-a')).toBe(linesBefore)
   })
 
+  it('a blank end is stored and listed as no end, and no second live card may overlap it', async () => {
+    const make = (effective: string) => createPost(ev({
+      method: 'POST',
+      body: { scope_key: 'acme:tool-open', region_id: null, effective, basis: 'list', provenance: { source: 'test' }, lines: LINES },
+      session: finops(),
+    }))
+    const first = (await make('[2026-01-01T00:00:00Z,)')) as CreateResult
+    const [row] = await t.client<{ open: boolean }[]>`SELECT upper_inf(effective) AS open FROM rate_card WHERE id = ${first.id}::uuid`
+    expect(row!.open).toBe(true)
+    for (const clash of ['[2027-01-01T00:00:00Z,)', '[2025-01-01T00:00:00Z,)', '[2027-01-01,2027-02-01)']) {
+      await expect(make(clash), clash).rejects.toMatchObject({ statusCode: 409 })
+    }
+    expect(await cardCount('acme:tool-open')).toBe(1)
+    await make('[2025-01-01,2026-01-01)')
+    const listed = (await listGet(ev({ session: finops() }))) as unknown as { rate_cards: { id: string; effective_to: string | null }[] }
+    expect(listed.rate_cards.find((c) => c.id === first.id)!.effective_to).toBeNull()
+  })
+
   it('duplicate (unit, model) lines → 400, no card persisted (NULL models would slip past the DB UNIQUE)', async () => {
     await expect(
       createPost(ev({

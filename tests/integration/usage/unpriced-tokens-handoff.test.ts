@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
-import { advanceUnpricedTokensHandoff, UNPRICED_TOKENS_HANDOFF_KEY } from '../../../server/usage/unpriced-tokens-handoff'
+import {
+  advanceUnpricedRecordsHandoff,
+  advanceUnpricedTokensHandoff,
+  UNPRICED_RECORDS_HANDOFF_KEY,
+  UNPRICED_TOKENS_HANDOFF_KEY,
+} from '../../../server/usage/unpriced-tokens-handoff'
 
 let t: TestDb
 let teammateId = ''
@@ -61,5 +66,24 @@ describe('the Codex rebuild of migration 0258 (unpriced tokens apart)', () => {
     await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${UNPRICED_TOKENS_HANDOFF_KEY}`
     expect(await advanceUnpricedTokensHandoff(t.db as never)).toBe('done')
     expect(await advanceUnpricedTokensHandoff(t.db as never)).toBe('done')
+  })
+})
+
+describe('the Codex rebuild of migration 0264 (unpriced records), on its own key', () => {
+  const queuedRecords = async () =>
+    (await t.client<{ tool: string | null; reason: string }[]>`
+      SELECT tool, reason FROM usage_rollup_rebuild WHERE dedupe_key = ${UNPRICED_RECORDS_HANDOFF_KEY}`)[0] ?? null
+
+  it('arms, then queues one rebuild of Codex days apart from the 0258 one, and is done once it drains', async () => {
+    expect(await advanceUnpricedRecordsHandoff(t.db as never)).toBe('armed')
+    expect(await queuedRecords()).toBeNull()
+    await t.client`UPDATE kv_store SET updated_at = now() - make_interval(mins => 16) WHERE mount = 'usage-rollup' AND key = ${UNPRICED_RECORDS_HANDOFF_KEY}`
+    expect(await advanceUnpricedRecordsHandoff(t.db as never)).toBe('rebuild')
+    expect(await queuedRecords()).toEqual({ tool: 'codex', reason: '0264: unpriced records in the rollup' })
+    await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${UNPRICED_RECORDS_HANDOFF_KEY}`
+    expect(await advanceUnpricedRecordsHandoff(t.db as never)).toBe('done')
+    const [tokens] = await t.client<{ value: string }[]>`
+      SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = ${UNPRICED_TOKENS_HANDOFF_KEY}`
+    expect(tokens!.value, 'the 0258 handoff keeps its own state').toBe('done')
   })
 })

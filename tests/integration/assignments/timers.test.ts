@@ -410,6 +410,18 @@ describe('the end notice', () => {
     expect((await run()).endNotices).toBe(0)
   })
 
+  it("names the project's last day, the day before an end at 00:00 UTC", async () => {
+    await addProject('M', 'a', unit.fin!)
+    await addPerson('f16', 'a', unit.fin!, 'developer', false)
+    await t.client`UPDATE project SET end_date = ${day(5) + 'T00:00:00Z'}::timestamptz WHERE id = ${proj.M}::uuid`
+    const a = await create(mgr(), { shares: [{ projectId: proj.M!, pct: 100 }], people: [who.f16!], fromDay: day(-10) })
+    expect((await run()).endNotices).toBe(1)
+    expect(await lines('assignment-ending', 'mgr', a.id)).toEqual([
+      `Stops counting towards Project M on ${day(4)}, when that project ends: Project M, from ${day(-10)}`,
+    ])
+    expect((await row(a.id))!.end_notice_day).toBe(day(4))
+  })
+
   it('is not sent for an end someone just chose', async () => {
     const a = await create(mgr(), { shares: [{ projectId: proj.R!, pct: 100 }], people: [who.f12!], fromDay: day(-10), toDay: day(30) })
     await call(endPost, { method: 'POST', session: mgr(), params: { id: a.id }, body: {} })

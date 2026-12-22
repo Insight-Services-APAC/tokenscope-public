@@ -21,6 +21,7 @@ export interface MeQuota {
   total_usd: string
   base_allowance_usd: string
   allocation_usd: string
+  quota_is_guide?: true
   projection: QuotaProjection
   counted?: { usd: string; assigned_usd: string; run_rate: RunRate }
   basis?: 'claude'
@@ -371,6 +372,8 @@ export async function buildMeHeadline(
     quotaAssignedUsd?: string
     baseAllowanceUsd: string
     allocationUsd: string
+    // why(invariant): an even share of a shared budget is no limit (a colleague may use less), and spend on a budget with no part for this person has nothing to be measured against, so a quota with either is never called exhausted or running out.
+    quotaIsGuide?: boolean
     quotaUsd: string
     assignedUsageUsd?: string
     now?: Date
@@ -391,6 +394,9 @@ export async function buildMeHeadline(
   }
 
   const mtd = Number(args.attributedUsageUsd)
+  const guide = args.quotaIsGuide ? { quota_is_guide: true as const } : {}
+  const projectionOf = (usd: number): QuotaProjection =>
+    args.quotaIsGuide ? { state: 'shared' } : quotaProjection(usd, Number(args.quotaUsd), now)
   if (args.quotaUsageUsd !== undefined) {
     const claudeAssigned = Math.max(0, Number(args.quotaAssignedUsd ?? 0))
     const claudeCounted = Math.max(0, Number(args.quotaUsageUsd) - claudeAssigned)
@@ -403,7 +409,8 @@ export async function buildMeHeadline(
         total_usd: args.quotaUsd,
         base_allowance_usd: args.baseAllowanceUsd,
         allocation_usd: args.allocationUsd,
-        projection: quotaProjection(claudeCounted, Number(args.quotaUsd), now),
+        ...guide,
+        projection: projectionOf(claudeCounted),
         counted: { usd: claudeCounted.toFixed(2), assigned_usd: claudeAssigned.toFixed(2), run_rate: runRate(claudeCounted, now) },
         basis: 'claude',
       },
@@ -420,7 +427,8 @@ export async function buildMeHeadline(
       total_usd: args.quotaUsd,
       base_allowance_usd: args.baseAllowanceUsd,
       allocation_usd: args.allocationUsd,
-      projection: quotaProjection(counted, Number(args.quotaUsd), now),
+      ...guide,
+      projection: projectionOf(counted),
       ...(assigned > 0
         ? { counted: { usd: counted.toFixed(2), assigned_usd: assigned.toFixed(2), run_rate: runRate(counted, now) } }
         : {}),

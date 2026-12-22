@@ -79,7 +79,7 @@ describe('consumption perf gate', () => {
 
   it('the project page model axis reads the §A lane, not the OTel-only aggregate (07 D7)', () => {
     const src = norm(stripComments(read('server/api/v1/me/projects/[code]/index.get.ts')))
-    expect(src).toContain('spendmodelmix(')
+    expect(src, 'the money by model is the mix the seam read gives').toContain('seriespair.then((s) => tomodelrows(s.mix.rows))')
     expect(src).toContain('spendmodelserieswithtaggeddays(')
     expect(src).toContain('by_model: modelmix')
     expect(src, 'the aggregate model series must not be wired back in').not.toContain(

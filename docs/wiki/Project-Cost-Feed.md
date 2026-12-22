@@ -140,7 +140,7 @@ Reading it:
   window. `rows` has one row per agent per day from the day the agent was linked to the project
   (and to the day it was unlinked), up to the last settled day; each has `day`, `kind`
   (`agent-run-cost`), `agent`, `foundry_resource`, `kind_of_work` (`null`), `cost_usd` and
-  `incomplete`. A day Azure gave no US dollar figure for is a row with `cost_usd: null` and
+  `incomplete`. `foundry_resource` is the Foundry resource's own name, never its Azure resource id. A day Azure gave no US dollar figure for is a row with `cost_usd: null` and
   `incomplete: true`, never `0`. `incomplete` lists why the project's agent cost is a lower bound:
   `manual-agent` (an agent with no per-agent figure, such as a Copilot Studio or Microsoft 365
   agent, is linked and gives no rows), `not-delivered` (days Azure has not yet delivered: they are

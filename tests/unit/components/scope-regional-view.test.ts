@@ -12,7 +12,7 @@ import {
   type ConcentrationStats,
 } from '../../../shared/reports/concentration'
 import type { ActiveTrend, Seasonality } from '../../../shared/reports/types'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import { PLACEMENT_NOTE } from '../../../app/components/reporting/lane-captions'
 
 const global = regionalViewGlobal
@@ -256,7 +256,7 @@ describe('ScopeRegionalView — the Copilot chargeback chip', () => {
     const w = mount(ScopeRegionalView, { props: { ...baseProps, report, pending: false }, global })
     expect(w.find('[data-testid="scope-copilot-pending"]').exists()).toBe(false)
     expect(w.find('[data-testid="copilot-chargeback-chip"]').exists()).toBe(false)
-    expect(w.find('[data-testid="scope-kpi-chargeable"]').text().toLowerCase()).toContain(`reaches a ${BU_LABEL_LOWER}`)
+    expect(w.find('[data-testid="scope-kpi-chargeable"]').text()).toContain(`reaches a ${BU_LABEL}`)
   })
 })
 

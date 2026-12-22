@@ -5,6 +5,7 @@ import { completeProjectSpend } from '../usage/complete-spend'
 import { fetchAgentTotalsForProjects } from '../agent-cost/project-agent-totals'
 import { agentCostOn } from '../agent-cost/config'
 import { shiftUtcDay } from '../../shared/reports/clock'
+import { projectLastDaySql } from './end-date'
 
 type Tx = PostgresJsDatabase<typeof schema>
 
@@ -68,7 +69,7 @@ export async function suggestMonthlyBudget(
       SELECT p.id::text AS id,
              p.end_date AS end_ts,
              (p.created_at AT TIME ZONE 'UTC')::date::text AS created_day,
-             ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text AS end_day,
+             ${projectLastDaySql(sql`p.end_date`)}::text AS end_day,
              (SELECT MIN(r.day)::text FROM usage_rollup_daily r WHERE r.project_id = p.id) AS first_spend_day,
              ${
                agentCostOn()
@@ -83,7 +84,7 @@ export async function suggestMonthlyBudget(
        WHERE p.region_id = ${scope.regionId}::uuid
          AND p.type = ${scope.type}
          AND p.end_date IS NOT NULL
-         AND ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date <= ${settledThrough}::date
+         AND ${projectLastDaySql(sql`p.end_date`)} <= ${settledThrough}::date
         ) x
        WHERE x.end_day::date
              - LEAST(x.created_day::date,

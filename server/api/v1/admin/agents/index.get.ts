@@ -5,7 +5,7 @@ import { withRequestRls } from '../../../../db/request-rls'
 import { requestClock } from '../../../../utils/request-clock'
 import { requireAgentCostOn } from '../../../../agent-cost/gate'
 import { isPlatformAdmin } from '../../../../../shared/auth/roles'
-import type { AgentKind, AgentLinkHistoryView, AgentListRow } from '../../../../../shared/agent-cost/types'
+import { foundryAccountName, type AgentKind, type AgentLinkHistoryView, type AgentListRow } from '../../../../../shared/agent-cost/types'
 import type { AgentListResponse } from '../../../../../shared/schemas/agent-cost'
 
 const LIMIT = 1000
@@ -80,7 +80,7 @@ export default defineEventHandler(async (event): Promise<AgentListResponse> => {
       id: r.id,
       kind: r.kind,
       name: r.name,
-      foundryResource: r.foundry_resource,
+      foundryResource: all ? r.foundry_resource : foundryAccountName(r.foundry_resource),
       firstSeen: r.first_seen,
       lastSeen: r.last_seen,
       costToDateUsd: r.cost === null ? null : Number(r.cost),

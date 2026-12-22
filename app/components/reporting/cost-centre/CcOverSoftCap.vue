@@ -12,7 +12,7 @@ import { fmtUsd, fmtPct } from '../../../composables/useFormat'
 import { showMoreLabel } from '../../../utils/people-paging'
 import type { OverSoftCap, OverSoftCapGroup, OverSoftCapRow, PeoplePageMeta } from '#shared/reports/types'
 import type { PagedPeopleOf } from '../../../composables/usePagedPeople'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const props = withDefaults(
   defineProps<{
@@ -185,7 +185,7 @@ const showExport = computed(() => Boolean(props.exportParams && props.exportFile
 
       <p class="text-[11px] text-carbon-3 mt-1.5" data-testid="cc-osc-denominator">
         The base allowance is the same for every teammate and set by an admin. Measured over
-        <span class="font-semibold">{{ people(d.rosterCount) }} placed in this {{ BU_LABEL_LOWER }}</span>,
+        <span class="font-semibold">{{ people(d.rosterCount) }} placed in this {{ BU_LABEL }}</span>,
         whose own spend this period totals
         <span class="font-semibold tabular-nums">{{ fmtUsd(d.rosterUsd) }}</span> — not the burn
         above.

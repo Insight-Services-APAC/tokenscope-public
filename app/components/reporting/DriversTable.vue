@@ -20,7 +20,7 @@ import {
 } from '#shared/reports/types'
 import { consumptionNote } from '#shared/reports/provider-measure'
 import type { DrillTarget } from './drill-contract'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import { assignedPartNote } from '#shared/reports/unit-people'
 import { PROJECT_TYPE_LABELS, projectCountNote } from '#shared/reports/split-axes'
 
@@ -579,7 +579,7 @@ function typeLabel(r: DriverRow): string {
               v-if="r.scopeShareUsd === 0"
               class="block text-[11px] font-normal text-carbon-3 italic"
               :data-testid="`drivers-scope-share-none-${r.key}`"
-            >none of it counts toward this {{ BU_LABEL_LOWER }} — usage tagged to a project counts toward that project's {{ BU_LABEL_LOWER }}</span>
+            >none of it counts toward this {{ BU_LABEL }} — usage tagged to a project counts toward that project's {{ BU_LABEL }}</span>
           </td>
           <td
             v-if="hasBudget"

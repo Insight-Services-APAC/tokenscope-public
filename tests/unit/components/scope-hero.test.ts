@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ScopeHero from '../../../app/components/reporting/ScopeHero.vue'
 import type { AcrossReport } from '../../../app/components/reporting/across-report-types'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const global = {
   stubs: { ClientOnly: { template: '<div><slot /></div>' }, VChart: true },
@@ -169,7 +169,7 @@ describe('ScopeHero — four tiles: no Tokens, no avg-per-user, no standalone Mo
     expect(tile(w, 'genuine').text()).toContain('every provider, tagged or not')
     expect(tile(w, 'genuine').text()).not.toContain('will be charged')
     expect(tile(w, 'genuine').text()).not.toContain('not an invoice')
-    expect(tile(w, 'chargeable').text()).toContain(`reaches a ${BU_LABEL_LOWER}`)
+    expect(tile(w, 'chargeable').text()).toContain(`reaches a ${BU_LABEL}`)
   })
 })
 

@@ -18,7 +18,8 @@ import { csvEscape } from '../utils/csv-escape'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import { OUTLOOK_NO_KIND_LABEL, type ProjectOutlookResponse } from '../../shared/schemas/project-outlook'
 import { formatMonthWords } from '../../shared/format/month-words'
-import { usdWords } from './outlook'
+import { atLeastWords, unknownSpendSentence, usdWords } from './outlook'
+import { UNPRICED_USAGE_NOTE, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import type { StatementRange } from './statement-range'
 import { modelDisplay } from '../../shared/format/model-display'
 import { BILLED_NO_MODEL_KEY, PROVIDER_USAGE_MODEL_KEY, UNATTRIBUTED_MODEL_KEY } from '../../shared/reports/model-attribution'
@@ -93,11 +94,14 @@ export async function loadStatement(tx: Reads, project: MemberProject, clock: Ou
   const outlook = await timePhase('mco-outlook', () => loadProjectOutlook(tx, project, clock, null, { from: range.from, to: range.to }))
   const name = project.display_name || project.code
   const span = `from ${dayWords(range.from)} to ${dayWords(range.to)}`
+  const spent = outlook.lower_bound ? atLeastWords(Number(outlook.used_usd)) : usdWords(Number(outlook.used_usd))
   const sentence = outlook.dollars_incomplete
     ? `${name} spent at least ${usdWords(Number(outlook.used_usd))} ${span}. The total is incomplete, so no budget status is shown.`
-    : outlook.budget_usd && outlook.used_pct !== null
-      ? `${name} spent ${usdWords(Number(outlook.used_usd))} ${span}, ${outlook.used_pct}% of the ${usdWords(Number(outlook.budget_usd))} AI budget for the months these dates touch.`
-      : `${name} spent ${usdWords(Number(outlook.used_usd))} ${span}. No AI budget is set for the months these dates touch.`
+    : outlook.lower_bound && Number(outlook.used_usd) === 0
+      ? unknownSpendSentence(name, span, Number(outlook.budget_usd ?? 0))
+      : outlook.budget_usd && outlook.used_pct !== null
+        ? `${name} spent ${spent} ${span}, ${outlook.lower_bound ? 'at least ' : ''}${outlook.used_pct}% of the ${usdWords(Number(outlook.budget_usd))} AI budget for the months these dates touch.`
+        : `${name} spent ${spent} ${span}. No AI budget is set for the months these dates touch.`
   const out = await statementOver(tx, project, clock, outlook, sentence)
   return { ...out, window: { ...out.window, settled_through: range.settledThrough, left_out_day: range.leftOutDay } }
 }
@@ -131,13 +135,14 @@ async function statementOver(tx: Reads, project: MemberProject, clock: OutlookCl
     window: { from, to, days: Math.round((Date.parse(window.endIso) - Date.parse(window.startIso)) / DAY_MS), last_spend_day: outlook.frame.last_spend_day ?? null },
     spend: {
       total_usd: outlook.used_usd,
-      people_usd: money(spend.costUsd),
+      people_usd: money(outlook.lower_bound ? codexLowerBoundUsd(spend.costUsd) : spend.costUsd),
       agent_run_usd: agentRun,
       tokens: spend.tokens,
       budget_usd: outlook.budget_usd,
       used_pct: outlook.used_pct,
       sentence,
       ...(outlook.dollars_incomplete ? { dollars_incomplete: outlook.dollars_incomplete } : {}),
+      ...(outlook.lower_bound ? { lower_bound: true as const } : {}),
     },
     people: { contributors: people.members.length, assigned_people: spend.assignedPeople, sessions },
     untagged,
@@ -166,6 +171,8 @@ function modelIdCell(m: ProjectCloseOutResponse['by_model'][number]): string {
 
 export function closeOutCsv(c: ProjectCloseOutResponse): string {
   const line = (cells: (string | number)[]): string => [...cells, ...Array(Math.max(0, 8 - cells.length)).fill('')].map((v) => csvEscape(String(v))).join(',')
+  // why(invariant): a lower bound of $0.00 is not a figure, so the cell stays empty and the note under it says why.
+  const known = (usd: string): string => (c.spend.lower_bound && Number(usd) === 0 ? '' : usd)
   const rows: string[] = [
     CLOSE_OUT_CSV_HEADER,
     line(['project', c.project.display_name, '', '', '', '', '']),
@@ -174,11 +181,12 @@ export function closeOutCsv(c: ProjectCloseOutResponse): string {
     line(['project', `WBS code ${c.project.wbs_code ?? ''}`, '', '', '', '', '']),
     line(['project', `Dates ${c.window.from} to ${c.window.to}`, '', '', '', '', c.window.days]),
     ...(c.window.left_out_day ? [line(['summary', `Settled days only: ${c.window.left_out_day} is still filling and is left out`, '', '', '', '', ''])] : []),
-    line(['summary', 'Total spend', '', c.spend.total_usd, c.spend.tokens, '', '']),
-    line(['summary', 'People spend', '', c.spend.people_usd, '', '', '']),
+    line(['summary', 'Total spend', '', known(c.spend.total_usd), c.spend.tokens, '', '']),
+    line(['summary', 'People spend', '', known(c.spend.people_usd), '', '', '']),
     line(['summary', 'Agent run cost', '', c.spend.agent_run_usd, '', '', '']),
     line(['summary', 'Budget', '', c.spend.budget_usd ?? '', '', c.spend.used_pct ?? '', '']),
     ...(c.spend.dollars_incomplete ? [line(['summary', c.spend.dollars_incomplete, '', '', '', '', ''])] : []),
+    ...(c.spend.lower_bound ? [line(['summary', `Total spend is ${known(c.spend.total_usd) === '' ? 'not known yet' : 'a lower bound'}: ${UNPRICED_USAGE_NOTE}`, '', '', '', '', ''])] : []),
     line(['summary', 'People with their own usage', '', '', '', '', c.people.contributors]),
     line(['summary', 'People whose usage an assignment placed', '', '', '', '', c.people.assigned_people]),
     line(['summary', 'Sessions tagged to the project, all tools', '', '', '', '', c.people.sessions]),

@@ -53,6 +53,7 @@ const named = (rows: SpendRow[]) => Object.fromEntries(rows.filter((r) => r.dims
 const gapUsd = (rows: SpendRow[]) =>
   Object.fromEntries(rows.filter((r) => !r.dims.model).flatMap((r) => r.gaps.map((g) => [g.reason, g.usd])))
 const cents = (n: number): number => Math.round(n * 100)
+const shown = (rs: SpendRow[]) => rs.map((r) => [r.key, r.usd.toFixed(6), r.gaps.map((g) => [g.reason, g.usd.toFixed(6)])])
 
 async function person(key: string): Promise<string> {
   const [r] = await t.db.insert(schema.teammate).values({ entraOid: `oid-sp-${key}`, email: `${key}@sp.test`, regionId, orgUnitId }).returning()
@@ -272,6 +273,50 @@ describe('spendBySurface keeps the guards and returns the unsplit remainder', ()
     expect(Object.fromEntries(lines!.map((l) => [l.surface, cents(Number(l.cost_usd))]))).toEqual({ interactive: 800, 'code-review': 300, 'coding-agent': 400 })
     expect(Object.fromEntries(rows.map((r) => [r.key, r.usd]))).toEqual({ interactive: 8, 'code-review': 3, 'coding-agent': 4 })
   })
+  it('the totals added up by the database are the person-days added up, for every project and person', async () => {
+    const scopes = [...Object.values(proj).map((id) => ({ projectIds: [id] })), ...Object.values(tm).map((id) => ({ teammateId: id }))]
+    let split = 0
+    for (const scope of scopes) {
+      const days = await spendBySurface(t.db, q(scope))
+      const totals = await spendBySurface(t.db, q(scope), { totalsOnly: true })
+      expect(shown(totals.rows)).toEqual(shown(days.rows))
+      expect(totals.floor).toEqual(days.floor)
+      split += totals.rows.length
+    }
+    expect(split).toBeGreaterThan(6)
+  })
+  it('splits each person of a project on their own: one unsplit day leaves the money of another person on that day split', async () => {
+    const [x, y] = [await person('x'), await person('y')]
+    await recon(x, D.billed, 'copilot_interactive', '5')
+    await recon(x, D.billed, 'copilot_code_review', '1')
+    await recon(x, D.billed, 'copilot_coding_agent', '2')
+    await fill('x-interactive', x, D.billed, 'copilot-cli', 'interactive', '5', { projectId: proj.p3 })
+    await fill('x-review', x, D.billed, 'copilot-cli', 'code-review', '1', { projectId: proj.p3 })
+    await fill('x-agent', x, D.billed, 'copilot-agent', 'coding-agent', '2', { projectId: proj.p3 })
+    await recon(y, D.billed, 'copilot_interactive', '10', {
+      raw: [{ record: { used_cli: true, used_copilot_code_review_active: true } }], surfaces: ['interactive', 'code-review'],
+    })
+    await fill('y-label', y, D.billed, 'copilot-cli', 'interactive', '10', { projectId: proj.p3, reason: 'provider-day-grain' })
+    try {
+      const days = await spendBySurface(t.db, q({ projectIds: [proj.p3] }))
+      const totals = await spendBySurface(t.db, q({ projectIds: [proj.p3] }), { totalsOnly: true })
+      const want = { interactive: 13, 'code-review': 4, 'coding-agent': 6, unsplit: 10 }
+      for (const { rows } of [days, totals]) expect(Object.fromEntries(rows.map((r) => [r.key, r.usd]))).toEqual(want)
+      expect(days.personDays.filter((p) => p.surface === 'unsplit').map((p) => p.teammateId)).toEqual([y])
+    } finally {
+      await t.client`DELETE FROM unaccounted_usage WHERE teammate_id IN (${x}::uuid, ${y}::uuid)`
+      await t.client`DELETE FROM reconciliation_record WHERE teammate_id IN (${x}::uuid, ${y}::uuid)`
+    }
+  })
+  it('an unsplit day is unsplit for every kind of work on it', async () => {
+    await t.client`UPDATE unaccounted_usage SET activity = 'Design' WHERE id = ${uu.fallback}::uuid`
+    try {
+      const { personDays } = await spendBySurface(t.db, P1(), { byActivity: true })
+      expect(personDays.filter((p) => p.day === D.fallback)).toEqual([{ teammateId: tm.a, day: D.fallback, activity: 'Design', surface: 'unsplit', usd: 10 }])
+    } finally {
+      await t.client`UPDATE unaccounted_usage SET activity = NULL WHERE id = ${uu.fallback}::uuid`
+    }
+  })
   it('a person reads their own surfaces', async () => {
     const { rows } = await spendBySurface(t.db, q({ teammateId: tm.a }))
     expect(Object.fromEntries(rows.map((r) => [r.key, r.usd]))).toEqual({ interactive: 26, 'code-review': 7, 'coding-agent': 9, unsplit: 10 })
@@ -465,6 +510,8 @@ describe('a stale rollup', () => {
       expect(m['code-review']).toBeUndefined()
       expect(m.unsplit).toBeCloseTo(0.2 * 27 + 10, 6)
       expect(rows.find((r) => r.key === 'unsplit')!.gaps.map((g) => g.reason).sort()).toEqual(['app-priced-day', 'stale-rollup'])
+      const totals = await spendBySurface(t.db, q({ teammateId: tm.a, gate: { settledThrough: d(1), todayUtc: d(0) } }), { totalsOnly: true })
+      expect(shown(totals.rows)).toEqual(shown(rows))
     } finally {
       await t.client`UPDATE usage_rollup_daily SET cost_usd = cost_usd / 0.2 WHERE teammate_id = ${tm.a}::uuid AND day = ${D.billed}::date AND tool = 'copilot-cli'`
     }

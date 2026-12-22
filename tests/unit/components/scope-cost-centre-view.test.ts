@@ -9,7 +9,7 @@ import type {
 import type { OverSoftCap } from '#shared/reports/types'
 import type { UnitPeopleUsage } from '#shared/reports/unit-people'
 import { withServerFigures, type OverSoftCapFixture } from '../helpers/over-soft-cap-fixture'
-import { BU_LABEL_LOWER } from '#shared/reports/vocabulary'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 
 const global = {
   stubs: {
@@ -472,7 +472,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     expect(note).toContain('not meant to match it')
     expect(note).not.toContain('A budget is homed by the cost centre that owns it')
     const lane = w.find('[data-testid="cc-drill-lane-note"]').text().replace(/\s+/g, ' ')
-    expect(lane).toContain(`homed to this ${BU_LABEL_LOWER}`)
+    expect(lane).toContain(`homed to this ${BU_LABEL}`)
     expect(lane).toContain("not a person's total usage")
     expect(lane).not.toContain('Money lands here two ways')
     expect(lane).not.toContain('Finance tab')
@@ -484,14 +484,14 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
       props: { ...baseProps, report: makeReport(), drill: makeDrill(), isDrill: true, pending: false },
     })
     const peopleNote = w.find('[data-testid="cc-hero-people-note"]').text().replace(/\s+/g, ' ')
-    expect(peopleNote).toContain(`homed to this ${BU_LABEL_LOWER}`)
+    expect(peopleNote).toContain(`homed to this ${BU_LABEL}`)
     expect(peopleNote).toContain('not their total usage')
-    expect(peopleNote).not.toContain(`spend on this ${BU_LABEL_LOWER}'s budgets`)
+    expect(peopleNote).not.toContain(`spend on this ${BU_LABEL}'s budgets`)
     expect(peopleNote).not.toContain('no session to tag')
 
     const budgetsNote = w.find('[data-testid="cc-hero-budgets-note"]').text().replace(/\s+/g, ' ')
-    expect(budgetsNote).toContain(`for the budgets this ${BU_LABEL_LOWER} owns`)
-    expect(budgetsNote).not.toContain(`homed to this ${BU_LABEL_LOWER}`)
+    expect(budgetsNote).toContain(`for the budgets this ${BU_LABEL} owns`)
+    expect(budgetsNote).not.toContain(`homed to this ${BU_LABEL}`)
   })
 })
 

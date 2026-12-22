@@ -49,6 +49,7 @@ export interface SpendRow {
   interactions: number
   measured: boolean
   unpricedTokens: number
+  unpricedRecords: number
   gaps: SpendGap[]
   sources: SourceKey[]
   qualifiers?: string[]

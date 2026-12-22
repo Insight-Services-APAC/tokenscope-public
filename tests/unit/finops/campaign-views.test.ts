@@ -80,9 +80,7 @@ const result = (members: number, kind: CampaignAudience['kind'] = 'organisation'
     guardrail: {
       window: { from: '2026-12-04', to: '2026-12-17' },
       activeDevelopersPerWeek: { before: 30, after: 31 },
-      mergedPullRequestsPerWeek: null,
       baselineDevelopers: 34,
-      baselineMergedPullRequests: null,
     },
   })
 

@@ -174,6 +174,15 @@ describe('SessionDetailDrawer', () => {
     expect(wrapper.find('[data-testid="session-detail-cost-note"]').text()).toBe(note)
   })
 
+  it('a session that cost a fraction of a cent reads under $0.01, not $0.00', async () => {
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ ...CREDIT_DETAIL, cost_usd: '0.0036', cost_note: null }))
+    const wrapper = mount(SessionDetailDrawer, { props: { sessionId: 'conv-copilot-1' }, global })
+    await flushPromises()
+    const summary = wrapper.find('[data-testid="session-detail-summary"]').text()
+    expect(summary).toContain('under $0.01')
+    expect(summary).not.toContain('$0.00')
+  })
+
   it('a session with credits keeps its dollar cost and shows no note', async () => {
     vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ ...CREDIT_DETAIL, cost_note: null }))
     const wrapper = mount(SessionDetailDrawer, { props: { sessionId: 'conv-copilot-1' }, global })

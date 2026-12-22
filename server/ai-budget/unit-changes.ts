@@ -24,6 +24,7 @@ import {
 import type { UnitForecast } from '../../shared/ai-budget/unit-forecast'
 import { monthShort } from '../../shared/format/month-words'
 import type { ServerClock } from '../../shared/reports/clock'
+import { projectLastDaySql } from '../projects/end-date'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import { providerPredicate } from '../billed/billed-classes'
 import { rollupLive } from '../usage/m365-lane'
@@ -51,7 +52,7 @@ export interface FrontierProject {
 export interface EndingProject {
   projectId: string
   name: string
-  endDate: string
+  lastDay: string
   monthlyUsd: number
   frontierSavingMonthlyUsd: number
 }
@@ -72,7 +73,7 @@ export interface UnitChangeFacts {
 export interface FactsRow {
   unit_name: string | null
   frontier: { name: string; managers: string[] }[] | null
-  ending: { id: string; name: string; end_date: string; usd: string; frontier_cells: { tool: string; model: string; usd: string }[] }[] | null
+  ending: { id: string; name: string; last_day: string; usd: string; frontier_cells: { tool: string; model: string; usd: string }[] }[] | null
   limit: { total: number; unpriced: boolean; caps: { cap: string; people: number; worth: string }[] } | null
 }
 
@@ -131,12 +132,12 @@ async function readFacts(
          AND r.tool <> ${M365_COPILOT_TOOL} AND r.project_id IS NOT NULL
        GROUP BY r.project_id
     ), ending AS (
-      SELECT p.id::text AS id, p.display_name AS name, (p.end_date AT TIME ZONE 'UTC')::date::text AS end_date, s.usd,
+      SELECT p.id::text AS id, p.display_name AS name, ${projectLastDaySql(sql`p.end_date`)}::text AS last_day, s.usd,
              COALESCE((SELECT jsonb_agg(jsonb_build_object('tool', fc.tool, 'model', fc.model, 'usd', fc.usd::text))
                          FROM frontier_cells fc WHERE fc.project_id = s.project_id), '[]'::jsonb) AS frontier_cells
         FROM spend s JOIN project p ON p.id = s.project_id
-       WHERE (p.end_date AT TIME ZONE 'UTC')::date >= ${clock.today}::date
-         AND (p.end_date AT TIME ZONE 'UTC')::date < ${a.endBefore}::date AND s.usd > 0
+       WHERE ${projectLastDaySql(sql`p.end_date`)} >= ${clock.today}::date
+         AND ${projectLastDaySql(sql`p.end_date`)} < ${a.endBefore}::date AND s.usd > 0
        ORDER BY s.usd DESC, p.id
        LIMIT ${MAX_ENDING}
     )${limitCtes}
@@ -146,7 +147,7 @@ async function readFacts(
                       WHERE pa.project_id = f.project_id AND pa.role = 'manager' AND pa.effective @> ${clock.now}::timestamptz ORDER BY 1)
                   ) ORDER BY f.usd DESC, f.project_id), '[]'::jsonb)
               FROM frontier f JOIN project p ON p.id = f.project_id) AS frontier,
-           (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'end_date', e.end_date, 'usd', e.usd::text, 'frontier_cells', e.frontier_cells) ORDER BY e.usd DESC, e.id), '[]'::jsonb) FROM ending e) AS ending,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'last_day', e.last_day, 'usd', e.usd::text, 'frontier_cells', e.frontier_cells) ORDER BY e.usd DESC, e.id), '[]'::jsonb) FROM ending e) AS ending,
            ${limitCol} AS "limit"`)
   return [...rows][0] ?? null
 }
@@ -155,7 +156,7 @@ export function endingProjects(rows: NonNullable<FactsRow['ending']>, gaps: Read
   return rows.map((e) => ({
     projectId: e.id,
     name: e.name,
-    endDate: e.end_date,
+    lastDay: e.last_day,
     monthlyUsd: round2(Number(e.usd) / MIX_MONTHS),
     frontierSavingMonthlyUsd: round2(frontierSaving(e.frontier_cells.map((c) => ({ tool: c.tool, model: c.model, cost_usd: Number(c.usd) })), gaps) / MIX_MONTHS),
   }))
@@ -176,13 +177,13 @@ interface Effect {
   modelShare?: number
 }
 
-function monthStartAfter(endDate: string, months: string[]): string | null {
-  return months.find((m) => `${m}-01` > endDate) ?? null
+function monthStartAfter(lastDay: string, months: string[]): string | null {
+  return months.find((m) => `${m}-01` > lastDay) ?? null
 }
 
-function endLabel(endDate: string, today: string): string {
-  const d = `${Number(endDate.slice(8, 10))} ${monthWord(endDate.slice(0, 7))}`
-  return endDate.slice(0, 4) === today.slice(0, 4) ? d : `${d} ${endDate.slice(0, 4)}`
+function endLabel(lastDay: string, today: string): string {
+  const d = `${Number(lastDay.slice(8, 10))} ${monthWord(lastDay.slice(0, 7))}`
+  return lastDay.slice(0, 4) === today.slice(0, 4) ? d : `${d} ${lastDay.slice(0, 4)}`
 }
 
 function choicesOf(applied: ReadonlySet<string>, list: Omit<UnitChangeChoice, 'on'>[]): UnitChangeChoice[] {
@@ -258,15 +259,15 @@ export function composeChanges(args: {
   }
 
   for (const p of facts.ending) {
-    const from = monthStartAfter(p.endDate, nextMonths)
+    const from = monthStartAfter(p.lastDay, nextMonths)
     if (from === null) continue
     const value = `end:${p.projectId}`
     known.add(value)
     offers.push({
       key: value,
       kind: 'project-end',
-      title: `${p.name} ends on ${endLabel(p.endDate, today)}`,
-      detail: `Its people spent about ${whole(p.monthlyUsd)} a month here over the last ${MIX_MONTHS} complete months, at the usage rate. That spend stops after the end date.`,
+      title: `${p.name} ends on ${endLabel(p.lastDay, today)}`,
+      detail: `Its people spent about ${whole(p.monthlyUsd)} a month here over the last ${MIX_MONTHS} complete months, at the usage rate. That spend stops after its last day.`,
       who: "Already in the project's dates.",
       fromMonth: from,
       inBars: true,

@@ -20,6 +20,7 @@ import { ccRollupClamp, ccRollupFrom } from '../reporting/cost-centres'
 import { addMonths } from './forecast-loader'
 import { rollupLive } from '../usage/m365-lane'
 import { placedInUnit, unitPeopleNoProject } from './usage-lane'
+import { projectLastDaySql } from '../projects/end-date'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -93,10 +94,10 @@ export async function loadUnitEnding(tx: Tx, args: { unitId: string; clock: Serv
   const months = settledMonths(clock, ENDING_MONTHS)
   const winFrom = `${months[0]}-01`
   const winTo = `${addMonths(months[months.length - 1]!, 1)}-01`
-  const ending = sql`SELECT p.id, p.display_name, (p.end_date AT TIME ZONE 'UTC')::date AS ends_on
+  const ending = sql`SELECT p.id, p.display_name, ${projectLastDaySql(sql`p.end_date`)} AS ends_on
       FROM project p
      WHERE p.cost_owning_unit_id = ${unitId}::uuid AND p.end_date IS NOT NULL
-       AND (p.end_date AT TIME ZONE 'UTC')::date BETWEEN ${clock.today}::date AND ${to}::date`
+       AND ${projectLastDaySql(sql`p.end_date`)} BETWEEN ${clock.today}::date AND ${to}::date`
   const [usage, follows] = await Promise.all([
     tx.execute<{ project_id: string; name: string; ends_on: string; teammate_id: string | null; usd: string }>(sql`
       WITH ending AS (${ending})
@@ -121,7 +122,7 @@ export async function loadUnitEnding(tx: Tx, args: { unitId: string; clock: Serv
         CROSS JOIN LATERAL jsonb_array_elements(ef.shares) s
         JOIN project q ON q.id = (s->>'p')::uuid
          AND q.id <> pe.project_id AND q.cost_owning_unit_id = ${unitId}::uuid
-         AND (q.end_date IS NULL OR (q.end_date AT TIME ZONE 'UTC')::date > pe.ends_on)`),
+         AND (q.end_date IS NULL OR ${projectLastDaySql(sql`q.end_date`)} > pe.ends_on)`),
   ])
   const folded = foldEnding(
     [...usage].map((r) => ({ projectId: r.project_id, name: r.name, endsOn: r.ends_on, teammateId: r.teammate_id, usd: Number(r.usd) })),

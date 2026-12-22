@@ -71,7 +71,7 @@ import { clampedFinance } from './engine/scope'
 import { fetchTierExposure } from './engine/tier-exposure'
 import type { TierExposure } from '../../shared/reports/tier-exposure'
 import {
-  BU_LABEL_LOWER,
+  BU_LABEL,
   NO_PROJECT_ROW_KEY,
   NO_PROJECT_ROW_LABEL,
   NO_PROJECT_ROW_NOTE,
@@ -750,7 +750,7 @@ async function fetchCostCentrePeople(
       dims: teammateDrillDims(factsByKey.get(p.key) ?? NO_TEAMMATE_DRILL_FACTS),
     }
   })
-  return { rows, headlineUsd, denominatorLabel: `${BU_LABEL_LOWER} burn`, people: meta }
+  return { rows, headlineUsd, denominatorLabel: `${BU_LABEL} burn`, people: meta }
 }
 
 export interface CostCentreBurnDriversResult {
@@ -772,7 +772,7 @@ async function fetchCostCentreSplit(
   return {
     rows: split.rows,
     headlineUsd: split.headlineUsd,
-    denominatorLabel: `${BU_LABEL_LOWER} burn`,
+    denominatorLabel: `${BU_LABEL} burn`,
     ...(split.axisNote ? { axisNote: split.axisNote } : {}),
   }
 }
@@ -863,7 +863,7 @@ export async function fetchCostCentreBurnDrivers(
           sharePct: share(r.costUsd),
           budgetUsd: budgets.get(r.projectId) ?? null,
           scopeShareUsd: ccShare.get(r.projectId) ?? 0,
-          scopeShareLabel: `this ${BU_LABEL_LOWER}`,
+          scopeShareLabel: `this ${BU_LABEL}`,
           ...(r.assignedUsd > 0 || r.assignedPeople > 0
             ? {
                 assignedUsd: r.assignedUsd,
@@ -881,7 +881,7 @@ export async function fetchCostCentreBurnDrivers(
     return {
       rows,
       headlineUsd: total,
-      denominatorLabel: `this ${BU_LABEL_LOWER}'s projects, and burn on none`,
+      denominatorLabel: `this ${BU_LABEL}'s projects, and burn on none`,
     }
   }
 
@@ -927,7 +927,7 @@ export async function fetchCostCentreBurnDrivers(
           provenanceBreakdown: driverProvenanceBreakdown(byProvenance),
         }
       })
-    return { rows, headlineUsd: burnUsd, denominatorLabel: `${BU_LABEL_LOWER} burn` }
+    return { rows, headlineUsd: burnUsd, denominatorLabel: `${BU_LABEL} burn` }
   }
 
   interface Raw extends Record<string, unknown> {
@@ -986,7 +986,7 @@ export async function fetchCostCentreBurnDrivers(
       ...(r.provMap.size ? { provenanceBreakdown: driverProvenanceBreakdown(r.provMap) } : {}),
     }
   })
-  return { rows, headlineUsd: burnUsd, denominatorLabel: `${BU_LABEL_LOWER} burn` }
+  return { rows, headlineUsd: burnUsd, denominatorLabel: `${BU_LABEL} burn` }
 }
 
 export async function costCentreRosterScope(_tx: Tx, ccId: string): Promise<UsageScope> {

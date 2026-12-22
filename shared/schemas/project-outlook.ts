@@ -100,6 +100,8 @@ export interface ProjectOutlookResponse {
   by_tool: OutlookToolRow[]
   dollars_incomplete?: string
   incomplete_reasons?: string[]
+  // why(invariant): present when the spend leaves out usage with no price: used_usd and used_pct are floors and the sentence says "at least".
+  lower_bound?: true
   agents_linked?: number
   agent_still_filling?: string[]
   parts?: CostPartRow[]
