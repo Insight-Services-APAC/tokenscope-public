@@ -19,6 +19,7 @@ export interface WorkScanRow {
   tool: string | null
   model: string | null
   cost_usd: number
+  unpriced?: boolean
 }
 
 export interface WorkItemFacts {
@@ -156,6 +157,7 @@ export function vendorGroup(vendor: string): 'claude' | 'copilot' | 'openai' | '
 
 interface ItemAcc {
   cost: number
+  unpriced: boolean
   rework: number
   release: number
   inferred: number
@@ -181,9 +183,10 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   let inferred = 0
   const vendor = { claude: 0, copilot: 0, openai: 0, other: 0 }
   for (const r of rows) {
-    const cur = items.get(r.work_item) ?? { cost: 0, rework: 0, release: 0, inferred: 0, byActivity: new Map<string, number>() }
+    const cur = items.get(r.work_item) ?? { cost: 0, unpriced: false, rework: 0, release: 0, inferred: 0, byActivity: new Map<string, number>() }
     const activity = r.activity ?? 'untagged'
     cur.cost += r.cost_usd
+    if (r.unpriced) cur.unpriced = true
     cur.byActivity.set(activity, (cur.byActivity.get(activity) ?? 0) + r.cost_usd)
     if (isReworkActivity(r.activity)) cur.rework += r.cost_usd
     if (isReleaseActivity(r.activity)) cur.release += r.cost_usd
@@ -210,12 +213,14 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
     return acc.release > 0 || f?.released_stretch === true || f?.marked_delivered === true
   }
   const deliveredCosts: number[] = []
+  let deliveredUnpriced = false
   let started = 0
   let startedDelivered = 0
   let startedNotDeliveredUsd = 0
   for (const [item, acc] of items) {
     const delivered = deliveredOf(item, acc)
     if (delivered) deliveredCosts.push(acc.cost)
+    if (delivered && acc.unpriced) deliveredUnpriced = true
     const first = facts.get(item)?.first_from
     const firstMs = first ? Date.parse(first) : Number.NaN
     if (firstMs >= Date.parse(window.startIso) && firstMs < Date.parse(window.endIso)) {
@@ -246,7 +251,8 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   }
 
   const reworkShare = shareOf(rework, total)
-  const median = medianOf(deliveredCosts)
+  // why(invariant): an item with usage that has no price cost an unknown amount more, so the middle of the costs is not known.
+  const median = deliveredUnpriced ? null : medianOf(deliveredCosts)
   const activities = [...input.activityOrder]
   for (const acc of items.values()) for (const a of acc.byActivity.keys()) if (!activities.includes(a)) activities.push(a)
 

@@ -5,6 +5,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import type { SessionDetail } from '../../../shared/schemas/usage'
+import { toolSessions } from '../../../server/usage/session-economics'
 import sessionDetail from '../../../server/api/v1/me/sessions/[sid]/index.get'
 
 let t: TestDb
@@ -84,6 +85,14 @@ beforeAll(async () => {
     row(COPILOT, '2026-08-20', 'input', 9, 'copilot-cli'),
     ...COPILOT_OTHERS.map((c, i) => row(c.conv, `2026-08-1${i}`, 'input', c.usd, 'copilot-cli')),
     ...CODEX.map((c, i) => row(c, `2026-08-2${i + 1}`, 'input', 7 + i, 'codex')),
+    ...[1, 2, 3, 4].map((n) => row(`conv-typ-day-${n}`, `2026-03-1${n}`, 'input', n, 'copilot-cli')),
+    row('conv-typ-day-0', '2026-03-10', 'input', 0, 'copilot-cli'),
+    ...[1, 2, 3, 4].map((n) => row(`conv-typ-free-${n}`, `2026-02-1${n}`, 'input', n)),
+    row('conv-typ-free-0', '2026-02-10', 'input', 0),
+    ...[1, 2, 3, 4, 5].map((n) => row(`conv-typ-mix-${n}`, `2025-12-1${n}`, 'input', n, 'codex')),
+    { ...row('conv-typ-mix-1', '2025-12-11', 'output', 0, 'codex'), metadata: { cost_availability: 'rate-unavailable' } },
+    ...[1, 2, 3, 4, 5].map((n) => row(`conv-typ-whole-${n}`, `2025-11-1${n}`, 'input', n, 'codex')),
+    ...[2, 3, 4, 4, 4].map((n, i) => row(`conv-typ-tiny-${i}`, `2026-01-1${i}`, 'input', n / 1000)),
     { ...row('legacy', '2026-04-10', 'input', 2), claudeSessionId: null, sourceRunId: 'req_legacy' },
     row('conv-typ-span', '2026-05-31', 'input', 1),
     row('conv-typ-span', '2026-06-01', 'input', 50),
@@ -168,6 +177,27 @@ describe('session detail: typical block', () => {
     const d = (await sessionDetail(ev(INSTANCE))) as SessionDetail
     expect(d).toMatchObject({ session_id: INSTANCE, record_count: 1, cost_usd: '2.00', tool: 'claude-code' })
     await expect(sessionDetail(ev('9a1e0000-0000-4000-8000-0000000000d2'))).rejects.toMatchObject({ statusCode: 404 })
+  })
+
+  it('says nothing about a typical session when one of them has no price of its own', async () => {
+    expect(((await sessionDetail(ev('conv-typ-day-4'))) as SessionDetail).typical).toBeUndefined()
+    const free = (await sessionDetail(ev('conv-typ-free-4'))) as SessionDetail
+    expect(free.typical).toMatchObject({ sessions: 5, median_usd: '2.00' })
+  })
+
+  it('a session with a price for only part of it is not whole, though its sum is above $0', async () => {
+    expect(((await sessionDetail(ev('conv-typ-mix-4'))) as SessionDetail).typical).toBeUndefined()
+    expect(((await sessionDetail(ev('conv-typ-whole-4'))) as SessionDetail).typical).toMatchObject({ sessions: 5, median_usd: '3.00' })
+  })
+
+  it('never states a median of a fraction of a cent as $0.00', async () => {
+    expect(((await sessionDetail(ev('conv-typ-tiny-1'))) as SessionDetail).typical!.median_usd).toBe('0.004000')
+  })
+
+  it("an opened tool's median follows the same rule, and still counts the sessions", async () => {
+    const window = (month: string, next: string) => ({ startIso: `${month}-01T00:00:00.000Z`, endIso: `${next}-01T00:00:00.000Z` })
+    expect(await toolSessions(t.db, devId, ['copilot-cli'], window('2026-03', '2026-04'))).toMatchObject({ sessions: 5, medianUsd: null })
+    expect(await toolSessions(t.db, devId, ['copilot-cli'], window('2026-08', '2026-09'))).toMatchObject({ sessions: 5, medianUsd: 3 })
   })
 
   it('compares a Copilot session on cost only', async () => {

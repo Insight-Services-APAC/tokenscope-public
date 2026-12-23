@@ -5,7 +5,7 @@ import { assertM365RunStillValid, m365RunStart, M365TenantChangedError, type M36
 import { clearCondition, reportCondition } from '../alerts/engine'
 import { WORKER_GRAPH_RETRIES } from '../azure/directory'
 import * as m365 from '../azure/m365-cost'
-import { answeredState, daysToPull, expiredMissingDays, isSettled, missingState, rowsHash, type DayState, type HeldDay } from '../m365/days'
+import { answeredState, daysToPull, M365_FAILURES_IN_A_ROW_STOP, expiredMissingDays, isSettled, missingState, rowsHash, type DayState, type HeldDay } from '../m365/days'
 import { prepaidRunout, RUNOUT_ALERT_DAYS, runoutAlertKey } from '../m365/runout'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
@@ -14,10 +14,10 @@ export const M365_PULL_BUDGET_MS = 150_000
 
 export interface M365PullResult {
   skipped?: 'switch-off' | 'not-connected' | 'waiting-retry-after'
-  days: { asked: number; written: number; unchanged: number; missing: number }
+  days: { asked: number; written: number; unchanged: number; missing: number; failed: number }
   funding: 'ok' | 'unchanged' | M365ReadProblem | 'not-read'
   balance: 'ok' | 'already-taken' | M365ReadProblem | 'not-read'
-  stoppedBy?: 'throttled' | 'deadline'
+  stoppedBy?: 'throttled' | 'deadline' | 'failures in a row'
 }
 type M365ReadProblem = 'missing' | 'denied' | 'throttled' | 'failed' | 'schema'
 
@@ -33,7 +33,7 @@ class Throttled extends Error {}
 
 export async function runM365CreditsPull(db: Db, opts: M365PullOptions = {}): Promise<M365PullResult> {
   const now = opts.now ?? Date.now
-  const result: M365PullResult = { days: { asked: 0, written: 0, unchanged: 0, missing: 0 }, funding: 'not-read', balance: 'not-read' }
+  const result: M365PullResult = { days: { asked: 0, written: 0, unchanged: 0, missing: 0, failed: 0 }, funding: 'not-read', balance: 'not-read' }
   const start = await m365RunStart(db)
   if ('skipped' in start) return { ...result, skipped: start.skipped }
   const { token, tenant } = start
@@ -93,10 +93,12 @@ async function pullDays(
   const backfill = tenant.backfill_from && tenant.backfill_to ? { from: tenant.backfill_from, to: tenant.backfill_to } : null
   const days = daysToPull(today, [...held.values()], now(), backfill)
 
+  let failedInARow = 0
+  let failure: string | null = null
   for (const day of days) {
     if (now() >= deadline) {
       result.stoppedBy = 'deadline'
-      return
+      break
     }
     result.days.asked++
     const out = await m365.serviceUsage(day, call)
@@ -113,9 +115,13 @@ async function pullDays(
       return
     }
     if (out.kind === 'failed') {
-      await readStatus(db, token, 'service', { permission: 'error', error: out.detail })
-      return
+      result.days.failed++
+      failure = `${day}: ${out.detail}`
+      if (++failedInARow < M365_FAILURES_IN_A_ROW_STOP) continue
+      result.stoppedBy = 'failures in a row'
+      break
     }
+    failedInARow = 0
     const h = held.get(day)
     if (out.kind === 'missing') {
       result.days.missing++
@@ -164,7 +170,9 @@ async function pullDays(
     else result.days.unchanged++
     held.set(day, { day, state: next.state, firstMissingAt: null, pullHash: hash, agreeCount: next.agreeCount })
   }
-  await readGood(db, token, 'service')
+  // why(invariant): the read's status keeps the day that failed, so an admin sees it although the other days arrived. A run that stopped part-way counts as good for the days it got, or a first pull would hide what it saved.
+  if (days.length === 0 || result.days.asked > result.days.failed) await readGood(db, token, 'service')
+  if (failure) await readStatus(db, token, 'service', { permission: 'error', error: failure })
   if (tenant.backfill_from && tenant.backfill_to) {
     const pending = daysToPull(today, [...held.values()], now(), { from: tenant.backfill_from, to: tenant.backfill_to }).filter(
       (d) => d >= tenant.backfill_from! && d <= tenant.backfill_to! && !held.has(d),

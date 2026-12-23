@@ -539,15 +539,55 @@ describe('a route that stops the run (issues 720 item 7, 723)', () => {
     await t.client`DELETE FROM alert_mail_outbox WHERE teammate_id = ${relayId}::uuid`
   })
 
-  it('"not now" (SMTP 452) keeps the mail, uses up no try, and the overflow goes on the next runs', async () => {
+  const notNow = () => Object.assign(new MailRefusal('temporary', 'SMTP 450 at RCPT TO', 'smtp'), { oneRecipient: true })
+  const refusing = (bad: (subject: string) => boolean) => {
+    const all = route(99)
+    return { ...all, route: { ...all.route, send: async (m: OutgoingMail) => { if (bad(m.subject)) throw notNow(); return all.route.send(m) } } }
+  }
+
+  it('one address refused for now is set aside for an hour with its tries kept, and everybody else gets their mail', async () => {
+    await seed(3)
+    const first = await runAlertMail(t.db, { now: QUIET, status: refusing((s) => s === 'Relay 0') })
+    expect(first).toMatchObject({ sent: 2, failed: 0, setAside: 1, deferred: 0 })
+    expect(first.stoppedBy).toBeUndefined()
+    expect((await pending()).map((p) => [p.attempts, p.claimed_until])).toEqual([[0, null]])
+    expect(await runAlertMail(t.db, { now: QUIET, status: route(99) })).toMatchObject({ sent: 0 })
+    await t.client`UPDATE alert_mail_outbox SET retry_after = now() - interval '1 minute' WHERE teammate_id = ${relayId}::uuid AND sent_at IS NULL`
+    expect(await runAlertMail(t.db, { now: QUIET, status: route(99) })).toMatchObject({ sent: 1, setAside: 0 })
+  })
+
+  it('five refused in a row are read as the relay: the run stops, and the next one starts behind them', async () => {
+    await seed(8)
+    const first = await runAlertMail(t.db, { now: QUIET, status: refusing(() => true) })
+    expect(first).toMatchObject({ sent: 0, setAside: 5, deferred: 3, stoppedBy: { reason: 'temporary', detail: 'SMTP 450 at RCPT TO' } })
+    expect(await runAlertMail(t.db, { now: QUIET, status: route(99) })).toMatchObject({ sent: 3 })
+    expect(toRelay().map((m) => m.subject)).toEqual(['Relay 5', 'Relay 6', 'Relay 7'])
+  })
+
+  it('an access check that breaks for one mail uses up none of its tries; when it breaks for all the run fails', async () => {
+    const breakCheck = (subject: string) =>
+      t.client`UPDATE alert_mail_outbox SET summary_things = ARRAY['not-an-id'] WHERE teammate_id = ${relayId}::uuid AND subject LIKE ${subject}`
+    await seed(3)
+    await breakCheck('Relay 0')
+    expect(await runAlertMail(t.db, { now: QUIET, status: route(99) })).toMatchObject({ sent: 2, failed: 0, setAside: 1 })
+    expect((await pending()).map((p) => [p.attempts, p.claimed_until])).toEqual([[0, null]])
+
+    await t.client`DELETE FROM alert_mail_outbox WHERE teammate_id = ${relayId}::uuid`
+    await seed(2)
+    await breakCheck('Relay %')
+    await expect(runAlertMail(t.db, { now: QUIET, status: route(99) })).rejects.toThrow()
+    expect((await pending()).map((p) => p.attempts)).toEqual([0, 0])
+  })
+
+  it('"not now" from the relay (SMTP 421) keeps the mail, uses up no try, and the overflow goes on the next runs', async () => {
     await seed(5)
-    const first = await runAlertMail(t.db, { now: QUIET, status: route(2, new MailRefusal('temporary', 'SMTP 452 at RCPT TO', 'smtp')) })
-    expect(first).toMatchObject({ sent: 2, failed: 0, deferred: 3, stoppedBy: { reason: 'temporary', detail: 'SMTP 452 at RCPT TO', route: 'smtp' } })
+    const first = await runAlertMail(t.db, { now: QUIET, status: route(2, new MailRefusal('temporary', 'SMTP 421 at MAIL FROM', 'smtp')) })
+    expect(first).toMatchObject({ sent: 2, failed: 0, deferred: 3, stoppedBy: { reason: 'temporary', detail: 'SMTP 421 at MAIL FROM', route: 'smtp' } })
     expect(toRelay().map((m) => m.subject)).toEqual(['Relay 0', 'Relay 1'])
     const waiting = await pending()
     expect(waiting).toHaveLength(3)
     expect(waiting.map((r) => [r.attempts, r.claimed_until])).toEqual([[0, null], [0, null], [0, null]])
-    expect(waiting[0]!.last_error).toContain('SMTP 452')
+    expect(waiting[0]!.last_error).toContain('SMTP 421')
 
     const second = await runAlertMail(t.db, { now: QUIET, status: route(1, new MailRefusal('temporary', 'SMTP 421', 'smtp')) })
     expect(second).toMatchObject({ sent: 1, deferred: 2 })
@@ -657,6 +697,40 @@ describe('a route that stops the run (issues 720 item 7, 723)', () => {
     } finally {
       for (const k of Object.keys(SMTP_ENV)) Reflect.deleteProperty(process.env, k)
       await t.client`DELETE FROM worker_run WHERE worker_name = 'alert-mail'`
+    }
+  })
+})
+
+describe('one person whose mail cannot be written', () => {
+  const due = (): Date => new Date(`${new Date().toISOString().slice(0, 10)}T21:30:00Z`)
+  const mk = async (oid: string) => {
+    const [row] = await t.client<{ id: string }[]>`
+      INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id, signed_in_at)
+      VALUES (${oid}, ${`${oid}@mail.test`}, ${oid}, 'manager', ${ids.region}::uuid, ${ids.unit}::uuid, now()) RETURNING id::text AS id`
+    await t.client`
+      INSERT INTO project_assignment (project_id, teammate_id, effective, role)
+      VALUES (${ids.proj}::uuid, ${row!.id}::uuid, tstzrange(now() - interval '1 day', NULL), 'manager')`
+    await t.client`
+      INSERT INTO alert_mail_preference (teammate_id, summary, summary_since) VALUES (${row!.id}::uuid, 'daily', now() - interval '2 days')`
+    return row!.id
+  }
+
+  it('is skipped and counted, and the others get theirs; when nobody\'s can be written the run fails', async () => {
+    await t.client`DELETE FROM alert_mail_preference`
+    await reportCondition(t.db, 'over-budget', { key: 'one-bad-person', projectId: ids.proj, regionId: ids.region }, { line: 'One bad person' })
+    const good1 = await mk('ml-good-1')
+    const bad = await mk('ml-bad')
+    const good2 = await mk('ml-good-2')
+    await t.client.unsafe(`
+      CREATE FUNCTION ml_refuse() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'refused for the test'; END $f$;
+      CREATE TRIGGER ml_refuse BEFORE INSERT ON alert_mail_outbox FOR EACH ROW WHEN (NEW.teammate_id = '${bad}'::uuid) EXECUTE FUNCTION ml_refuse()`)
+    try {
+      expect(await runAlertMail(t.db, { now: due(), status: status() })).toMatchObject({ people: 3, peopleSkipped: 1, queuedSummaries: 2, sent: 2 })
+      expect(sent.map((m) => m.to).sort()).toEqual(['ml-good-1@mail.test', 'ml-good-2@mail.test'])
+      await t.client`DELETE FROM alert_mail_preference WHERE teammate_id IN (${good1}::uuid, ${good2}::uuid)`
+      await expect(runAlertMail(t.db, { now: due(), status: status() })).rejects.toThrow('no alert mail could be written for 1 people; 0 already waiting were sent, 0 set aside')
+    } finally {
+      await t.client.unsafe('DROP TRIGGER ml_refuse ON alert_mail_outbox; DROP FUNCTION ml_refuse()')
     }
   })
 })

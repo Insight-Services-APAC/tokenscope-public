@@ -1207,6 +1207,41 @@ describe('Copilot CLI money path — nano_aiu → cost_usd via joiner', () => {
     expect(outputRow.rate_card_id).toBeNull()
   })
 
+  it('stores fresh input: the cache tokens come off, the credits stay on the input row, and the sent count is kept', async () => {
+    const TS_FRESH = '2026-06-07T10:03:00Z'
+    const nanoAiu = 2025000000
+    const base = { model: MODEL_COP, tsEvent: TS_FRESH, claudeSessionId: CONV_COP, projectCodeHash: 'h-afl-aii', nanoAiu }
+    const call = (sourceRunId: string, input: number, read: number, write: number) => [
+      { ...base, sourceRunId, tokenType: 'input', tokens: input },
+      { ...base, sourceRunId, tokenType: 'output', tokens: 669 },
+      { ...base, sourceRunId, tokenType: 'cache-read', tokens: read },
+      { ...base, sourceRunId, tokenType: 'cache-write', tokens: write },
+    ]
+    const reader = new StubReader(
+      new Map([[INST_COP, [...call('cop-fresh-1', 47010, 34880, 12124), ...call('cop-fresh-2', 47004, 34880, 12124)]]]),
+    ) as unknown as TelemetryReader
+    expect((await runReadJoiner(t.db, reader, { sessionIds: [INST_COP] })).attributionRowsWritten).toBe(8)
+    expect((await runReadJoiner(t.db, reader, { sessionIds: [INST_COP] })).attributionRowsWritten).toBe(0)
+
+    const rows = await t.client<{ run: string; token_type: string; tokens: number; cost: number; sent: number | null }[]>`
+      SELECT source_run_id AS run, token_type, tokens::int AS tokens, cost_usd::float8 AS cost,
+             (metadata->>'input_tokens_reported')::int AS sent
+        FROM attribution_record
+       WHERE instance_id = ${INST_COP}::uuid AND ts_event = ${TS_FRESH}::timestamptz
+       ORDER BY source_run_id, token_type`
+    expect(rows.map((r) => [r.run, r.token_type, r.tokens, r.sent])).toEqual([
+      ['cop-fresh-1', 'cache-read', 34880, null],
+      ['cop-fresh-1', 'cache-write', 12124, null],
+      ['cop-fresh-1', 'input', 6, 47010],
+      ['cop-fresh-1', 'output', 669, null],
+      ['cop-fresh-2', 'cache-read', 34880, null],
+      ['cop-fresh-2', 'cache-write', 12124, null],
+      ['cop-fresh-2', 'input', 0, 47004],
+      ['cop-fresh-2', 'output', 669, null],
+    ])
+    for (const r of rows) expect(r.cost).toBeCloseTo(r.token_type === 'input' ? 0.02025 : 0, 6)
+  })
+
   it('re-forward the same Copilot span → exactly one row set (dedup)', async () => {
     const TS2 = '2026-06-07T10:01:00Z'
     const nanoAiu = 5000000000

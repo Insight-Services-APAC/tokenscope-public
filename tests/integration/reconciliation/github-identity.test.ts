@@ -76,7 +76,7 @@ describe('syncGithubIdentities (DB path)', () => {
       },
     )
     const res = await syncGithubIdentities(t.db, deps(client))
-    expect(res).toEqual({ provider: 'github', upserts: 1 })
+    expect(res).toEqual({ provider: 'github', upserts: 1, failed: [], noCredential: 0 })
 
     const rows = await mapRows()
     expect(rows).toHaveLength(1)
@@ -114,6 +114,13 @@ describe('syncGithubIdentities (DB path)', () => {
     const rows = await mapRows()
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ identifier: 'no-teammate', teammate_id: prov!.id, source: 'directory-sync' })
+  })
+
+  it('an enterprise that cannot be read is named in the result', async () => {
+    const down = { listSeats: async () => { throw Object.assign(new Error('for nobody@example.com'), { code: 'ECONNRESET' }) }, listSamlIdentities: async () => [] } as unknown as GithubDirectoryClient
+    const res = await syncGithubIdentities(t.db, deps(down))
+    expect(res).toMatchObject({ upserts: 0, noCredential: 0 })
+    expect(res.failed, 'the class of the failure, never its text').toEqual([`${ENT}: code ECONNRESET`])
   })
 
   it('leaves an admin-manual mapping alone on sync', async () => {

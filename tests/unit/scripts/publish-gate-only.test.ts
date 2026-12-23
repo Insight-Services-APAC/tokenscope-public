@@ -36,7 +36,7 @@ describe.skipIf(PUBLIC_SNAPSHOT)('publish.sh --gate-only', () => {
   beforeEach(async () => {
     repo = mkdtempSync(join(tmpdir(), 'publish-gate-only-'))
     await exec('git', ['init', '-q', repo])
-    for (const f of ['publish.sh', 'leak-gate.sh', 'gate-patterns.txt', 'allow-patterns.txt']) {
+    for (const f of ['publish.sh', 'agent-guard.sh', 'leak-gate.sh', 'gate-patterns.txt', 'allow-patterns.txt']) {
       cpSync(join(ROOT, 'tools/publish', f), join(repo, 'tools/publish', f))
     }
     cpSync(join(ROOT, 'scripts/check-docs-references.mjs'), join(repo, 'scripts/check-docs-references.mjs'))

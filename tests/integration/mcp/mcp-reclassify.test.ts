@@ -3,6 +3,10 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { connectDirect } from '../../helpers/mcp-rpc'
 import type { BearerTeammate } from '../../../server/auth/oauth-bearer'
+import { applySessionWork, loadSessionWork } from '../../../server/work/join'
+import { setWorkTx } from '../../../server/work/set-work'
+import { tagSessionTx } from '../../../server/utils/tag-session'
+import type { SetWorkBody, WorkSource } from '../../../shared/work/stretch'
 
 let t: TestDb
 
@@ -340,9 +344,13 @@ describe('reclassify_sessions: activity', () => {
     expect(out.groups[0]).toMatchObject({ applied: 1, skipped: [] })
     const rows = await t.client<{ activity: string }[]>`SELECT activity FROM attribution_record WHERE claude_session_id = 'rc-long'`
     expect(rows.map((r) => r.activity)).toEqual(['Shared-Coding', 'Shared-Coding'])
-    const later = await t.client<{ activity: string; work_item: string | null }[]>`
-      SELECT activity, work_item FROM work_stretch WHERE claude_session_id = 'rc-long' AND ts_from > now() - interval '3 hours'`
-    expect(later).toEqual([{ activity: 'Shared-Coding', work_item: 'repo#9' }])
+    const later = await t.client<{ activity: string; work_item: string | null; source: string }[]>`
+      SELECT activity, work_item, source FROM work_stretch WHERE claude_session_id = 'rc-long' AND ts_from > now() - interval '3 hours'
+       ORDER BY ts_from, created_at`
+    expect(later).toEqual([
+      { activity: 'Shared-Coding', work_item: 'repo#9', source: 'person' },
+      { activity: 'Review', work_item: 'repo#9', source: 'person' },
+    ])
   })
 
   it('refuses a session that ended more than 7 days ago, and an unknown activity', async () => {
@@ -384,6 +392,180 @@ describe('reclassify_sessions: activity', () => {
     } finally {
       await t.client.unsafe(`UPDATE project SET activity_preset_id = NULL WHERE id = '${P_B}'`)
     }
+  })
+})
+
+interface Placed {
+  claudeSessionId: string
+  tsEvent: Date
+  activity: string | null
+  useCase?: string | null
+  workItem?: string | null
+  workSource?: string | null
+}
+
+describe('reclassify_sessions: what the session does next', () => {
+  const HOUR = 3_600_000
+  const PERSON = { activity: 'Shared-Coding', workSource: 'person' }
+
+  const reclassify = async (session: string, extra: Record<string, unknown> = {}) => {
+    const c = await connect(ME, FORMS)
+    const out = body(await c.callTool({
+      name: 'reclassify_sessions',
+      arguments: { groups: [{ reason: 'it was coding', activity: 'shared-coding', session_ids: [session], ...extra }] },
+    }))
+    expect(out.groups[0]).toMatchObject({ applied: 1, skipped: [] })
+  }
+  // why(invariant): the joiner's own placement, so these assert what a new row is labelled, not only what the stretch table holds
+  const usageAt = async (session: string, msFromNow: number): Promise<Placed> => {
+    const values: Placed = { claudeSessionId: session, tsEvent: new Date(Date.now() + msFromNow), activity: null }
+    applySessionWork([{ values }], await loadSessionWork(t.db as never, ME, [session]))
+    return values
+  }
+  const usedAgain = (session: string) => usageAt(session, 60_000)
+  const label = (session: string, source: WorkSource, activity: string) =>
+    t.db.transaction((tx) =>
+      setWorkTx(tx as never, { teammateId: ME, regionId: R1 }, { session_id: session, activity, source } as SetWorkBody, { actorSystem: 'test-work', now: new Date() }),
+    )
+  const earlier = (session: string, source: WorkSource, activity: string, useCase: string | null, item: string | null, ago = '2 hours') =>
+    t.client`
+      INSERT INTO work_stretch (teammate_id, claude_session_id, activity, use_case, work_item, source, ts_from)
+      VALUES (${ME}::uuid, ${session}, ${activity}, ${useCase}, ${item}, ${source}, now() - ${ago}::interval)`
+  const ledger = (session: string) =>
+    t.client<{ activity: string | null; use_case: string | null; work_source: string | null }[]>`
+      SELECT activity, use_case, work_source FROM attribution_record WHERE claude_session_id = ${session} ORDER BY ts_event`
+  const ownTag = async (session: string) =>
+    [...(await t.client<{ activity: string | null; project_id: string | null }[]>`
+      SELECT activity, project_id::text AS project_id FROM session_assignment WHERE claude_session_id = ${session}`)]
+
+  beforeAll(async () => {
+    await t.client.unsafe(`
+      UPDATE governance_setting SET value_numeric = 1 WHERE key IN ('work.detection_source', 'work.assistant_source') AND scope_type = 'platform';
+      UPDATE governance_setting SET value_numeric = 0 WHERE key = 'work.detection_on_from'`)
+  })
+
+  it('with no earlier label, new usage is not given one, and each automatic label sent afterwards applies', async () => {
+    const S = 'rc-next-none'
+    await row(S, ME, INST, P_A, '3.000000', '3 hours')
+    await reclassify(S)
+    expect(await usedAgain(S)).toMatchObject({ activity: null, useCase: null, workItem: null })
+    expect(await ownTag(S)).toEqual([])
+    for (const source of ['detection', 'assistant', 'orchestrator'] as const) {
+      expect(await label(S, source, 'Review')).toMatchObject({ applied: true })
+      expect(await usedAgain(S)).toMatchObject({ activity: 'Review', workSource: source })
+    }
+    expect([...(await ledger(S))]).toEqual([{ activity: 'Shared-Coding', use_case: null, work_source: 'person' }])
+  })
+
+  it("with no earlier label, the folder's default activity comes back for new usage, and automatic labels still replace it", async () => {
+    const S = 'rc-next-folder'
+    await row(S, ME, INST, P_A, '3.000000', '3 hours', 'Design')
+    await row(S, ME, INST, P_A, '3.000000', '1 hour', 'Testing')
+    await reclassify(S)
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Testing', useCase: null, workItem: null, workSource: 'detection' })
+    expect(await usageAt(S, -HOUR)).toMatchObject(PERSON)
+    await reclassify(S, { activity: 'design' })
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Testing', workSource: 'detection' })
+    for (const r of await ledger(S)) expect(r).toEqual({ activity: 'Design', use_case: null, work_source: 'person' })
+    expect(await label(S, 'detection', 'Review')).toMatchObject({ applied: true })
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Review', workSource: 'detection' })
+  })
+
+  it.each(['detection', 'orchestrator'] as const)('an earlier %s label is back in force for new usage, and a later one replaces it', async (source) => {
+    const S = `rc-next-${source}`
+    await row(S, ME, INST, P_A, '3.000000', '3 hours')
+    await row(S, ME, INST, P_A, '3.000000', '1 hour', 'Review')
+    await earlier(S, source, 'Review', 'PR review', 'repo#7')
+    await reclassify(S)
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Review', useCase: 'PR review', workItem: 'repo#7', workSource: source })
+    expect(await label(S, source, 'Design')).toMatchObject({ applied: true })
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Design', workSource: source })
+    for (const r of await ledger(S)) expect(r).toEqual({ activity: 'Shared-Coding', use_case: null, work_source: 'person' })
+  })
+
+  it("the person's own choice from /tokenscope:activity carries on, and still overrules automatic labels", async () => {
+    const S = 'rc-next-person'
+    await row(S, ME, INST, P_A, '3.000000', '1 hour', 'Design')
+    await earlier(S, 'person', 'Design', null, 'repo#8')
+    await reclassify(S)
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Design', workItem: 'repo#8', workSource: 'person' })
+    expect(await label(S, 'orchestrator', 'Review')).toMatchObject({ applied: false, reason: 'overruled' })
+    expect(await usageAt(S, -HOUR)).toMatchObject(PERSON)
+  })
+
+  it('a tag set with tag_session before stays the tag of new usage, and the past keeps the reclassified one', async () => {
+    const S = 'rc-next-tagged'
+    await row(S, ME, INST, P_A, '3.000000', '1 hour')
+    await t.db.transaction((tx) =>
+      tagSessionTx(tx as never, ME, S, { setProject: false, projectVal: null, setActivity: true, activityVal: 'Design' }, { actorSystem: 'test-tag' }),
+    )
+    await reclassify(S)
+    expect(await ownTag(S)).toEqual([{ activity: 'Design', project_id: null }])
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Design' })
+    expect((await ledger(S))[0]).toMatchObject({ activity: 'Shared-Coding', work_source: 'person' })
+    // why(invariant): the row showed the tag, not a folder default, so clearing the tag later must leave nothing of it behind
+    await t.db.transaction((tx) =>
+      tagSessionTx(tx as never, ME, S, { setProject: false, projectVal: null, setActivity: true, activityVal: null }, { actorSystem: 'test-tag' }),
+    )
+    expect(await usedAgain(S)).toMatchObject({ activity: null })
+  })
+
+  it('a group that also moves the budget keeps the budget as the choice for new usage, not the activity', async () => {
+    const S = 'rc-next-budget'
+    await row(S, ME, INST, null, '3.000000', '1 hour')
+    await reclassify(S, { project_id: P_B })
+    expect(await ownTag(S)).toEqual([{ activity: null, project_id: P_B }])
+    expect(await usedAgain(S)).toMatchObject({ activity: null })
+  })
+
+  it('reclassified twice: the second covers the time since the first, and the earlier label comes back again', async () => {
+    const S = 'rc-next-twice'
+    await row(S, ME, INST, P_A, '3.000000', '3 hours')
+    await earlier(S, 'orchestrator', 'Review', null, 'repo#7')
+    await reclassify(S)
+    await reclassify(S, { activity: 'design' })
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Review', workItem: 'repo#7', workSource: 'orchestrator' })
+    expect(await usageAt(S, -HOUR)).toMatchObject({ activity: 'Design', workSource: 'person' })
+    expect(await label(S, 'orchestrator', 'Testing')).toMatchObject({ applied: true })
+  })
+
+  it('an earlier Release label comes back as unlabelled, so its work item no longer reads as delivered', async () => {
+    const S = 'rc-next-release'
+    await row(S, ME, INST, P_A, '3.000000', '1 hour', 'Release')
+    await earlier(S, 'orchestrator', 'Release', 'deploy', 'repo#99')
+    await reclassify(S)
+    expect(await usedAgain(S)).toMatchObject({ activity: null, useCase: null, workItem: 'repo#99' })
+    const released = await t.client`SELECT 1 FROM work_stretch WHERE work_item = 'repo#99' AND lower(activity) = 'release'`
+    expect(released).toHaveLength(0)
+  })
+
+  it("a row that arrives late from before the reclassify takes the person's tag, even one older than every row and label known then", async () => {
+    const S = 'rc-next-late'
+    await row(S, ME, INST, P_A, '3.000000', '3 hours')
+    await earlier(S, 'detection', 'Review', null, 'repo#7')
+    await reclassify(S)
+    expect(await usageAt(S, -HOUR)).toMatchObject({ ...PERSON, workItem: 'repo#7' })
+    expect(await usageAt(S, -2.5 * HOUR)).toMatchObject({ ...PERSON, workItem: null })
+    expect(await usageAt(S, -5 * HOUR)).toMatchObject({ ...PERSON, workItem: null })
+  })
+
+  it('a label set before the first request is covered too, and comes back', async () => {
+    const S = 'rc-next-early'
+    await earlier(S, 'orchestrator', 'Review', null, 'repo#7', '4 hours')
+    await row(S, ME, INST, P_A, '3.000000', '3 hours')
+    await reclassify(S)
+    expect(await usageAt(S, -3.5 * HOUR)).toMatchObject({ ...PERSON, workItem: 'repo#7' })
+    expect(await usedAgain(S)).toMatchObject({ activity: 'Review', workItem: 'repo#7', workSource: 'orchestrator' })
+  })
+
+  it('list_recent_sessions shows the past under the reclassified tag', async () => {
+    const S = 'rc-next-list'
+    await row(S, ME, INST, P_A, '3.000000', '1 hour', 'Review')
+    await reclassify(S)
+    const c = await connect(ME, FORMS)
+    const out = body(await c.callTool({ name: 'list_recent_sessions', arguments: {} }))
+    const mine = out.sessions.find((x: { session_id: string }) => x.session_id === S)
+    expect(mine.activities.map((a: { activity: string | null }) => a.activity)).toEqual(['Shared-Coding'])
   })
 })
 

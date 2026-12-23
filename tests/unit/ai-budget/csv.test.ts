@@ -40,6 +40,13 @@ describe('summaryToCsv: spent_usd says what it leaves out (issue 849)', () => {
     expect(csv).toContain('no OpenAI bill is connected')
   })
 
+  it('does not say that no bill is connected once a bill with no prices is read', () => {
+    const csv = summaryToCsv({ ...summary(false), codex: { indicative_usd: 4.5, unpriced_months: [], bill_unpriced: true, note: 'n' } } as AiBudgetSummary)
+    expect(csv).toContain('it has no prices yet, and it is not in spent_usd or the forecast')
+    expect(csv).not.toContain('no OpenAI bill is connected')
+    expect(csv).toContain('openai_codex_indicative_usd,spent_usd')
+  })
+
   it('says a month with unpriced Codex usage is a lower bound and names it, without changing the columns', () => {
     const s = { ...summary(false), codex: { indicative_usd: 4.5, unpriced_months: ['2026-01'], note: 'n' } } as AiBudgetSummary
     const lines = summaryToCsv(s).split('\n')

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { fmtUsd, fmtUtcWeekdayDay } from '../../composables/useFormat'
+import { codexLowerBoundUsd } from '#shared/usage/openai-surface'
 import { CHART_PALETTE } from '../../composables/useChartScale'
+import { chartFont, useChartWidth } from '../../composables/useChartWidth'
 import {
   activeMinutes,
   busiestStretch,
@@ -16,6 +18,8 @@ import {
 } from '#shared/usage/day-lanes'
 import type { UsageDayProjectPart, UsageDayResponse, UsageDaySession } from '#shared/schemas/usage-day'
 import { allocateCents } from '#shared/usage/allocate-cents'
+import { floorAmount, toolAmount } from './tool-amount'
+import { useRefreshOnVisible } from '../../composables/useRefreshOnVisible'
 
 const props = defineProps<{ day: string; stillFilling?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -26,22 +30,29 @@ const loading = ref(true)
 const asTable = ref(false)
 const heading = ref<HTMLElement | null>(null)
 
-async function load() {
-  loading.value = true
-  failed.value = false
+// why(invariant): a quiet read, when the person comes back to the tab, keeps the day on screen until the new one is here, and also when it fails.
+async function load(quiet = false) {
+  if (!quiet) {
+    loading.value = true
+    failed.value = false
+  }
   const wanted = props.day
   try {
     const res = await $fetch<UsageDayResponse>('/api/v1/me/usage/day', { query: { day: wanted } })
-    if (wanted === props.day) data.value = res
-  } catch {
     if (wanted === props.day) {
+      data.value = res
+      failed.value = false
+    }
+  } catch {
+    if (wanted === props.day && !quiet) {
       data.value = null
       failed.value = true
     }
   } finally {
-    if (wanted === props.day) loading.value = false
+    if (wanted === props.day && !quiet) loading.value = false
   }
 }
+useRefreshOnVisible(() => (loading.value ? undefined : load(true)))
 
 onMounted(async () => {
   await load()
@@ -60,6 +71,12 @@ const dayLabel = computed(() => fmtUtcWeekdayDay(props.day))
 const filling = computed(() => data.value?.still_filling ?? props.stillFilling ?? false)
 
 const sessions = computed(() => data.value?.sessions ?? [])
+const incomplete = computed(() => sessions.value.some((s) => s.incomplete))
+// why(invariant): the day is what the chart shows; the part no listed session holds is stated, so the panel adds up to the point the person chose.
+const restUsd = computed(() => Number(data.value?.rest_usd ?? 0))
+const dayText = computed(() => floorAmount(data.value?.day_usd ?? '0', data.value?.day_incomplete === true))
+const restText = computed(() => floorAmount(restUsd.value.toFixed(2), data.value?.day_incomplete === true))
+const costText = (s: UsageDaySession) => (s.under_cent ? toolAmount({ usd: s.cost_usd, under_cent: true }) : floorAmount(s.cost_usd, s.incomplete === true))
 const byId = computed(() => new Map(sessions.value.map((s) => [s.session_id, s])))
 const partName = (p: UsageDayProjectPart) => p.project_display_name ?? p.project_code ?? NO_PROJECT_LABEL
 const biggest = (s: UsageDaySession) =>
@@ -72,9 +89,11 @@ const nameOf = (s: UsageDaySession) => {
   const top = biggest(s)
   return top ? partName(top) : NO_USAGE_LABEL
 }
+// why(invariant): the server says a session leaves out usage with no price, not which part of it, so each of its parts is a floor too.
+const partFloor = (usd: number) => codexLowerBoundUsd(usd)
 const projectCell = (s: UsageDaySession) =>
   s.projects.length > 1
-    ? `Several projects: ${[...s.projects].sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd)).map((p) => `${partName(p)} ${fmtUsd(Number(p.cost_usd))}`).join(', ')}`
+    ? `Several projects: ${[...s.projects].sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd)).map((p) => `${partName(p)} ${s.incomplete ? floorAmount(partFloor(Number(p.cost_usd)), true) : fmtUsd(Number(p.cost_usd))}`).join(', ')}`
     : nameOf(s)
 
 const lanes = computed(() =>
@@ -98,37 +117,45 @@ const lead = computed(() =>
 const leadText = computed(() => lead.value.map((p) => p.text).join(''))
 
 const projects = computed(() => {
-  const m = new Map<string | null, { key: string | null; name: string; usd: number }>()
+  const m = new Map<string | null, { key: string | null; name: string; usd: number; floor: boolean }>()
   for (const s of sessions.value) {
     for (const part of s.projects) {
       const key = part.project_code
-      const cur = m.get(key) ?? { key, name: partName(part), usd: 0 }
+      const cur = m.get(key) ?? { key, name: partName(part), usd: 0, floor: false }
       cur.usd += Number(part.cost_usd)
+      cur.floor ||= s.incomplete === true
       m.set(key, cur)
     }
   }
   const named = [...m.values()].filter((p) => p.key !== null).sort((a, b) => b.usd - a.usd)
   const none = m.get(null)
-  return [
+  const all = [
     ...named.map((p, i) => ({ ...p, colour: CHART_PALETTE[i % (CHART_PALETTE.length - 1)]! })),
     ...(none ? [{ ...none, name: NO_PROJECT_LABEL, colour: 'var(--carbon-3)' }] : []),
   ]
+  // why(invariant): the shown cents are shared out from the sessions' total, so the projects add up to it. With a price missing each is rounded down on its own, as the total is.
+  const cents = incomplete.value ? all.map((p) => partFloor(p.usd)) : allocateCents(all.map((p) => p.usd), Number(data.value?.total_usd ?? 0))
+  return all.map((p, i) => ({ ...p, usd: cents[i]! }))
 })
 const colourOf = (key: string | null) =>
   projects.value.find((p) => p.key === key)?.colour ?? 'var(--carbon-3)'
 
-const W = 720
+const panel = ref<HTMLElement | null>(null)
+const W = useChartWidth(panel)
 const PAD = { left: 8, right: 8, top: 4, bottom: 18 }
 const LANE_H = 16
 const LANE_GAP = 6
-const innerW = W - PAD.left - PAD.right
+const innerW = computed(() => W.value - PAD.left - PAD.right)
 const bodyH = computed(() => Math.max(1, laneCount.value) * (LANE_H + LANE_GAP) - LANE_GAP)
 const svgH = computed(() => PAD.top + bodyH.value + PAD.bottom)
-const px = (min: number) => PAD.left + (min / MINUTES_PER_DAY) * innerW
+const px = (min: number) => PAD.left + (min / MINUTES_PER_DAY) * innerW.value
 const HOURS = [0, 6, 12, 18, 24]
 
 // why(invariant): the marks' shown cents are shared out from the session's day cost, so they add up to the figure the session shows
-const markCosts = (s: UsageDaySession) => allocateCents(s.windows.map((w) => Number(w.cost_usd)), Number(s.cost_usd))
+const markCosts = (s: UsageDaySession): string[] =>
+  s.incomplete
+    ? s.windows.map((w) => floorAmount(partFloor(Number(w.cost_usd)), true))
+    : allocateCents(s.windows.map((w) => Number(w.cost_usd)), Number(s.cost_usd)).map((usd) => fmtUsd(usd))
 const bars = computed(() =>
   lanes.value.map((l) => {
     const s = byId.value.get(l.id)!
@@ -138,15 +165,15 @@ const bars = computed(() =>
       width: Math.max(3, px(l.endMin) - px(l.startMin)),
       y: PAD.top + l.lane * (LANE_H + LANE_GAP),
       colour: colourOf(l.projectKey),
-      marks: markCosts(s).map((usd, i) => {
+      marks: markCosts(s).map((cost, i) => {
         const w = s.windows[i]!
         return {
           x: px(w.start_min),
           width: px(w.start_min + WINDOW_MINUTES) - px(w.start_min),
-          title: `${fmtMinute(w.start_min)} to ${fmtMinute(w.start_min + WINDOW_MINUTES)} UTC, ${fmtUsd(usd)}`,
+          title: `${fmtMinute(w.start_min)} to ${fmtMinute(w.start_min + WINDOW_MINUTES)} UTC, ${cost}`,
         }
       }),
-      title: `${shortId(l.id)}, ${projectCell(s)},${fmtMinute(l.startMin)} to ${fmtMinute(l.endMin)} UTC, ${fmtUsd(Number(s.cost_usd))}`,
+      title: `${shortId(l.id)}, ${projectCell(s)},${fmtMinute(l.startMin)} to ${fmtMinute(l.endMin)} UTC, ${costText(s)}`,
     }
   }),
 )
@@ -178,6 +205,7 @@ const chartLabel = computed(() => {
 
 <template>
   <section
+    ref="panel"
     class="mt-4 pt-3 border-t border-calm-2"
     aria-labelledby="day-panel-heading"
     data-testid="day-panel"
@@ -211,6 +239,15 @@ const chartLabel = computed(() => {
         <template v-for="(p, i) in lead" :key="i"><b v-if="p.strong">{{ p.text }}</b><template v-else>{{ p.text }}</template></template>
       </p>
 
+      <p v-if="restUsd > 0" class="text-[13px] text-carbon-2 mt-1" data-testid="day-rest">
+        <template v-if="data.truncated">{{ dayText }} on this day: {{ restText }} of it is in sessions not shown here or in a provider's own record.</template>
+        <template v-else-if="!lanes.length">{{ dayText }} on this day, all from a provider's own record and not from a session on a device.</template>
+        <template v-else>{{ dayText }} on this day: {{ floorAmount(data.total_usd, incomplete) }} in {{ lanes.length === 1 ? 'this session' : 'these sessions' }} and {{ restText }} from a provider's own record, not from a session on a device.</template>
+      </p>
+      <p v-else-if="data.day_incomplete && !incomplete" class="text-[13px] text-carbon-2 mt-1" data-testid="day-unpriced">
+        Some usage on this day, from a provider's own record, has no price yet and is not in this amount.
+      </p>
+
       <template v-if="lanes.length">
         <svg
           v-if="!asTable"
@@ -228,7 +265,7 @@ const chartLabel = computed(() => {
             <text
               :x="px(h * 60)" :y="svgH - 4"
               :text-anchor="h === 0 ? 'start' : h === 24 ? 'end' : 'middle'"
-              class="fill-carbon-3" font-size="9"
+              class="fill-carbon-3" :font-size="chartFont(W)"
             >{{ String(h).padStart(2, '0') }}</text>
           </g>
           <rect
@@ -256,7 +293,7 @@ const chartLabel = computed(() => {
         <div v-if="!asTable" class="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1" data-testid="day-legend">
           <span v-for="p in projects" :key="p.key ?? ''" class="inline-flex items-center gap-1.5 text-[11px] text-carbon-2">
             <span class="inline-block w-2.5 h-2.5 rounded-sm" :style="{ background: p.colour }" aria-hidden="true" />
-            {{ p.name }} {{ fmtUsd(p.usd) }}
+            {{ p.name }} {{ floorAmount(p.usd, p.floor) }}
           </span>
           <span v-if="box" class="text-[11px] text-carbon-3">dashed box: the busiest stretch</span>
         </div>
@@ -287,19 +324,19 @@ const chartLabel = computed(() => {
                     <details data-testid="day-table-windows">
                       <summary class="cursor-pointer">{{ fmtActive(activeMinutes(windowsOf(r.s))) }}</summary>
                       <ul class="list-none p-0 m-0 mt-1 text-[11px] text-carbon-2">
-                        <li v-for="(usd, i) in markCosts(r.s)" :key="r.s.windows[i]!.start_min">{{ fmtMinute(r.s.windows[i]!.start_min) }} to {{ fmtMinute(r.s.windows[i]!.start_min + WINDOW_MINUTES) }} UTC, {{ fmtUsd(usd) }}</li>
+                        <li v-for="(cost, i) in markCosts(r.s)" :key="r.s.windows[i]!.start_min">{{ fmtMinute(r.s.windows[i]!.start_min) }} to {{ fmtMinute(r.s.windows[i]!.start_min + WINDOW_MINUTES) }} UTC, {{ cost }}</li>
                       </ul>
                     </details>
                   </template>
                   <template v-else>–</template>
                 </td>
-                <td class="px-2 py-1 text-right tabular-nums">{{ fmtUsd(Number(r.s.cost_usd)) }}</td>
+                <td class="px-2 py-1 text-right tabular-nums">{{ costText(r.s) }}</td>
               </tr>
             </tbody>
             <tfoot>
               <tr class="border-t border-calm-2 font-semibold">
-                <th scope="row" colspan="5" class="text-left px-2 py-1">Total</th>
-                <td class="px-2 py-1 text-right tabular-nums" data-testid="day-table-total">{{ fmtUsd(Number(data.total_usd)) }}</td>
+                <th scope="row" colspan="5" class="text-left px-2 py-1">{{ restUsd > 0 ? 'These sessions' : 'Total' }}</th>
+                <td class="px-2 py-1 text-right tabular-nums" data-testid="day-table-total">{{ floorAmount(data.total_usd, incomplete) }}</td>
               </tr>
             </tfoot>
           </table>
@@ -308,6 +345,9 @@ const chartLabel = computed(() => {
           </p>
         </div>
 
+        <p v-if="incomplete" class="text-[11px] text-carbon-3 mt-1" data-testid="day-incomplete">
+          Some of this day's usage has no price yet, so it isn't in these amounts.
+        </p>
         <p v-if="data.truncated" class="text-[11px] text-carbon-3 mt-1" data-testid="day-truncated">
           Showing the costliest sessions of this day only.
         </p>

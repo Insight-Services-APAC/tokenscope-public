@@ -12,6 +12,7 @@ import {
   resolveGovernanceSettings,
 } from '../utils/governance-settings'
 import { describeError } from '../utils/redact-probe-error'
+import { failureClass } from './copilot-pool-bill'
 import {
   GITHUB_USAGE_PULL_REACH_DAYS,
   githubUsageSource,
@@ -27,6 +28,8 @@ export interface ReconcileSyncResult {
   scopesSkippedNoAdapter: number
   scopesSkippedNoCredential: number
   scopesErrored: number
+  partsFailed: number
+  firstPartFailure?: string
   rowsWritten: number
   copilotFlatRows: number
   copilotOverageRows: number
@@ -95,6 +98,7 @@ export async function runReconciliationSync(
     scopesSkippedNoAdapter: 0,
     scopesSkippedNoCredential: 0,
     scopesErrored: 0,
+    partsFailed: 0,
     rowsWritten: 0,
     copilotFlatRows: 0,
     copilotOverageRows: 0,
@@ -260,6 +264,8 @@ export async function runReconciliationSync(
         result.copilotSeatOrgsUnavailable += bill.seatOrgsUnavailable
         if (bill.seatRosterIncomplete) result.copilotSeatRosterIncomplete += 1
       } catch (err) {
+        result.partsFailed += 1
+        result.firstPartFailure ??= `Copilot seat bill of ${e.external_id}: ${failureClass(err)}`
         console.warn(`[reconciliation-sync] copilot bill writer ${e.external_id} failed: ${describeError(err)}`)
       }
     } catch (err) {

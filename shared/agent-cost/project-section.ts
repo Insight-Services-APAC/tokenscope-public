@@ -11,6 +11,8 @@ export interface ProjectAgentsMonth {
   budget_usd: string | null
   partial: boolean
   partial_reason: 'filling' | 'undelivered' | null
+  // why(invariant): true when some of the month's usage has no price, so its amounts are the least it cost.
+  lower_bound: boolean
 }
 
 export interface ProjectAgentsRow {
@@ -37,7 +39,7 @@ export interface ProjectAgentsResponse {
   incomplete: string[]
   still_filling_days: string[]
   months: ProjectAgentsMonth[]
-  this_month: { label: string; agents: ProjectAgentsRow[]; people_usd: string; total_usd: string | null }
+  this_month: { label: string; agents: ProjectAgentsRow[]; people_usd: string; people_lower_bound: boolean; total_usd: string | null }
   first_day_label: string | null
   notes: string[]
 }

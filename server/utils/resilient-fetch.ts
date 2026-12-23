@@ -1,3 +1,5 @@
+import { readCapped } from './read-capped'
+
 export interface ResilientFetchOptions {
   timeoutMs?: number
   retries?: number
@@ -33,6 +35,7 @@ const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_RETRIES = 2
 const DEFAULT_BACKOFF_MS = 1_000
 const MAX_WAIT_MS = 30_000
+const MAX_DRAIN_BYTES = 64 * 1024
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -114,7 +117,8 @@ export async function resilientFetch(
       break
     }
     // why(perf): drain the body so undici can reuse the keep-alive connection.
-    if (res) await res.arrayBuffer().catch(() => undefined)
+    // why(security): only up to a limit, as a refused answer can be of any size; past it the connection is dropped.
+    if (res) await readCapped(res, MAX_DRAIN_BYTES).catch(() => undefined)
     await sleep(waitMs, signal)
   }
   throw lastError instanceof Error

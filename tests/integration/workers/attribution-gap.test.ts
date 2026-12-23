@@ -220,7 +220,7 @@ describe('runAttributionGap — alerting lifecycle', () => {
     expect(String(item.body.hint)).toMatch(/Attribution gaps/)
     expect(String(item.body.hint)).toMatch(/204/)
     expect(item.subject).toMatch(
-      new RegExp(`^dev\\.ag@insight\\.com's device .+ · ${id.slice(0, 8)} is sending usage that is not reaching reports \\(\\d+ days? behind\\)$`),
+      new RegExp(`^${'dev.ag@example.com'.replaceAll('.', '\\.')}'s device .+ · ${id.slice(0, 8)} is sending usage that is not reaching reports \\(\\d+ days? behind\\)$`),
     )
     expect(item.body.href).toBe(`/admin/instances?q=dev.ag%40example.com&region=${REGION}`)
     expect(String(item.body.last_bearer_at)).toMatch(/^\d{4}-\d{2}-\d{2}/)

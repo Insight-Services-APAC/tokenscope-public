@@ -4,6 +4,7 @@ export const AB_DECOMPOSITION_TERMS = [
   'licenceLanes',
   'copilotAgentUsage',
   'copilotUsageGap',
+  'openaiGap',
   'quarantine',
   'floor',
   'chargebackExemptUsage',

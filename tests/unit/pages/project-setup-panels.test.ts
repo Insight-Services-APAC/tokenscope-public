@@ -3,13 +3,14 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { defineComponent, ref, toValue, type MaybeRefOrGetter, type Ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
+import { fmtUtcDay } from '../../../app/composables/useFormat'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
 
 type Payload = Record<string, unknown>
 
 const payload = (over: Payload = {}): Payload => ({
   project: {
-    id: 'p1',
+    id: '9a1e0000-0000-4000-8000-000000000001',
     code: 'ACME-1',
     display_name: 'Acme Platform',
     type: 'billable',
@@ -28,50 +29,6 @@ const payload = (over: Payload = {}): Payload => ({
   },
   budget: { window_cost_usd: '400.00', allocation_usd: '1000.00' },
   velocity: { current_week_usd: '10.00', trailing_mean_usd: '10.00', delta_pct: 0, is_flagged: false },
-  series_by_model: [
-    { day: '2026-08-01', model: 'claude-fable-5', cost_usd: '40.00' },
-    { day: '2026-08-02', model: 'claude-fable-5', cost_usd: '40.00' },
-  ],
-  burn: {
-    window_days: 30,
-    from: '2026-07-12',
-    settled_to: '2026-08-09',
-    to: '2026-08-10',
-    series_by_model: [
-      { day: '2026-07-28', model: 'claude-fable-5', cost_usd: '12.00' },
-      { day: '2026-08-02', model: 'claude-fable-5', cost_usd: '40.00' },
-    ],
-    advisory_cost_usd: '0.00',
-    advisory_basis: 'otel-aggregate-all-identities',
-  },
-  mix: {
-    by_model: [
-      { key: 'claude-fable-5', label: 'claude-fable-5', cost_usd: '300.00', tokens: 100, gap_reason: null },
-      {
-        key: '__null_model:awaiting-provider-detail',
-        label: 'Awaiting provider detail',
-        cost_usd: '100.00',
-        tokens: 0,
-        gap_reason: 'awaiting-provider-detail',
-      },
-    ],
-    by_activity: [
-      { activity: 'feature-dev', cost_usd: '250.00', tokens: 10 },
-      { activity: null, cost_usd: '150.00', tokens: 5 },
-    ],
-  },
-  hero: {
-    active_members: 4,
-    assigned_members: 5,
-    deltas: {
-      basis: 'vs last month',
-      empty_reason: null,
-      spend_pct: 0.18,
-      burn_pct: 0.06,
-      active_members_abs: 1,
-      untagged_pct: -0.12,
-    },
-  },
   lane_coverage: {
     otel_usd: '300.00',
     reconciled_usd: '100.00',
@@ -84,7 +41,7 @@ const payload = (over: Payload = {}): Payload => ({
     assigned: [], assigned_usd: '0.00', assigned_people: 0,
     members: [
       {
-        teammate_id: 't1',
+        teammate_id: '9a1e0000-0000-4000-8000-000000000101',
         display_name: 'Priya Iyer',
         email: 'priya@x.test',
         cost_usd: '300.00',
@@ -94,7 +51,7 @@ const payload = (over: Payload = {}): Payload => ({
         last_event: '2026-08-10T10:00:00Z',
       },
       {
-        teammate_id: 't2',
+        teammate_id: '9a1e0000-0000-4000-8000-000000000102',
         display_name: 'Ben Ali',
         email: 'ben@x.test',
         cost_usd: '100.00',
@@ -105,10 +62,8 @@ const payload = (over: Payload = {}): Payload => ({
       },
     ],
     member_count: 2,
-    concentration_top2_share: 1,
   },
   untagged_pressure: { conversations: 3, cost_usd: '42.00', tokens: 0 },
-  page_freshness: { aggregate_minutes_ago: 14 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
   coverage: null,
   ...over,
@@ -116,7 +71,6 @@ const payload = (over: Payload = {}): Payload => ({
 
 const STUBS = {
   ProjectAssignmentsCard: true,
-  UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
   UiEyebrow: { template: '<div><slot /></div>' },
@@ -135,15 +89,6 @@ const STUBS = {
     props: ['requestsState'],
     template: '<div data-testid="budget-request-card" :data-requests-state="requestsState" />',
   },
-  ChartRankedBar: {
-    props: ['rows'],
-    template: '<div data-testid="ranked-bars">{{ rows.map((r) => r.label).join(",") }}</div>',
-  },
-  ChartsStackedBars: {
-    props: ['rows', 'keyOrder', 'labelFor', 'windowDays', 'endDay', 'partialDay'],
-    template:
-      '<div data-testid="stacked-bars-stub" :data-window-days="windowDays" :data-end-day="endDay" :data-partial-day="partialDay" />',
-  },
 }
 
 const TODAY = '2026-08-10T12:00:00Z'
@@ -152,7 +97,6 @@ const fmtUsd = (v: string | number) => `$${Number(v).toFixed(2)}`
 const fmtPct = (v: number) => `${Math.round(v * 100)}%`
 const fmtTokens = (v: number) => String(v)
 const fmtTimeAgo = () => 'just now'
-const fmtUtcDay = (day: string | null | undefined) => day ?? ''
 
 const routerReplace = vi.fn()
 let projectPayload: Ref<Payload> | null = null
@@ -173,11 +117,12 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
   vi.stubGlobal('fmtUtcDay', fmtUtcDay)
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {}, hash }))
   vi.stubGlobal('useRouter', () => ({ replace: routerReplace }))
-  vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: 't1' }), ensure: async () => {} }))
+  vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: '9a1e0000-0000-4000-8000-000000000101' }), ensure: async () => {} }))
   vi.stubGlobal('useReportState', () => ({
     month: (reportMonth ??= ref<string | null>(null)),
     from: ref<string | null>(null),
     to: ref<string | null>(null),
+    src: ref<string | null>(null),
     patch: (reportPatch ??= vi.fn()),
   }))
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
@@ -231,7 +176,7 @@ const SETUP = {
   },
 }
 
-const manager = () => payload({ viewer: { role: 'manager', access: 'member', budget_allocation_id: 'a1', can_manage: true } })
+const manager = () => payload({ viewer: { role: 'manager', access: 'member', budget_allocation_id: '9a1e0000-0000-4000-8000-0000000000b1', can_manage: true } })
 
 describe('/projects/[code] budget end alert and getting started strip', () => {
   it('a manager sees both panels, and the setup route is read for them', async () => {

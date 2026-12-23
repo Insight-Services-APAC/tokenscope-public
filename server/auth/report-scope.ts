@@ -7,7 +7,7 @@ import { requireAuth, type Session } from '../utils/auth'
 import { getDb } from '../db'
 import { withRlsContext, rlsRoleFor } from '../db/rls'
 import { recordAuditEvent } from '../db/audit'
-import { isOrgWideRole } from '../../shared/auth/roles'
+import { isOrgWideRole, type Role } from '../../shared/auth/roles'
 import {
   effectiveReportGrants,
   regionScopeGrant,
@@ -19,14 +19,14 @@ import { clientAddress } from '../utils/client-address'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-export type ReportScopeName = 'region' | 'cost-centre' | 'finance'
+export type ReportScopeName = 'region' | 'cost-centre' | 'finance' | 'finops'
 
 export interface ReportScopeOpts {
   width?: 'all-regions' | 'region'
 }
 
 function isUnclampedRequest(scope: ReportScopeName, opts?: ReportScopeOpts): boolean {
-  return scope === 'finance' || (scope === 'region' && opts?.width === 'all-regions')
+  return scope === 'finance' || scope === 'finops' || (scope === 'region' && opts?.width === 'all-regions')
 }
 
 const PERMISSIONS_CTX_KEY = '__tokenscope_report_access_permissions'
@@ -135,14 +135,17 @@ export function costCentreScopeOpts(
   }
 }
 
+// why(rbac): the one place that says who opens each scope; a page with its own rule adds a scope name and a case here.
 function scopePermitted(
   scope: ReportScopeName,
-  grants: ReportScopeGrants,
+  { grants }: { role: Role; grants: ReportScopeGrants },
   opts?: ReportScopeOpts,
 ): boolean {
   switch (scope) {
     case 'finance':
       return grants.finance === true
+    case 'finops':
+      return grants.finops === true
     case 'region': {
       const rg = regionScopeGrant(grants)
       return opts?.width === 'all-regions' ? rg.allRegions : rg.tab
@@ -161,7 +164,7 @@ export async function requireReportScope(
   const session = await requireAuth(event)
   const { grants, ownsCostCentre, permissions } = await resolveReportAccess(event, tx, session)
 
-  if (!scopePermitted(scope, grants, opts)) {
+  if (!scopePermitted(scope, { role: session.role, grants }, opts)) {
     if (isUnclampedRequest(scope, opts)) {
       try {
         // why(security): the deny audit is written on a separate connection so it survives the 403 rollback.
@@ -214,7 +217,9 @@ export async function requireReportScope(
             ? "The whole-company ('All regions') width of the 'region' report scope requires an active 'operational' report access grant, which you do not hold."
             : scope === 'finance'
               ? "The 'finance' report scope requires an active 'finance' report access grant, which you do not hold."
-              : `Your report access does not include the '${scope}' scope.`,
+              : scope === 'finops'
+                ? "The FinOps area requires an active 'finops' report access grant, which you do not hold."
+                : `Your report access does not include the '${scope}' scope.`,
       },
     })
   }

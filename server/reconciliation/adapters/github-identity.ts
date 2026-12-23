@@ -2,6 +2,8 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../../drizzle/schema'
 import { recordAuditEvent } from '../../db/audit'
+import { describeError } from '../../utils/redact-probe-error'
+import { failureClass } from '../../workers/copilot-pool-bill'
 import { restoreRemovedByEmail } from '../../identity/removed-person'
 import { resolveEnterpriseCredential, type ResolvedCredential } from '../credentials'
 import { provisionAndPlace } from '../placement-service'
@@ -192,7 +194,7 @@ async function syncOneEnterprise(
 export async function syncGithubIdentities(
   db: Db,
   deps: GithubIdentityDeps = {},
-): Promise<{ provider: 'github'; upserts: number }> {
+): ReturnType<IdentityResolver> {
   const clientFor =
     deps.clientFor ??
     ((slug: string, credential: ResolvedCredential): GithubDirectoryClient =>
@@ -217,14 +219,17 @@ export async function syncGithubIdentities(
   `)
 
   let totalUpserts = 0
+  let noCredential = 0
+  const failed: string[] = []
   for (const ent of ents) {
-    const credential = await resolveEnterpriseCredential(db, { provider: 'github', externalId: ent.external_id })
-    if (!credential) {
-      console.warn(`[github-identity] no credential for enterprise ${ent.external_id} — skipped`)
-      continue
-    }
     let counts: SyncCounts
     try {
+      const credential = await resolveEnterpriseCredential(db, { provider: 'github', externalId: ent.external_id })
+      if (!credential) {
+        console.warn(`[github-identity] no credential for enterprise ${ent.external_id} — skipped`)
+        noCredential += 1
+        continue
+      }
       const client = clientFor(ent.external_id, credential)
       counts = await syncOneEnterprise(
         db,
@@ -236,7 +241,8 @@ export async function syncGithubIdentities(
         provisionSeatHolder,
       )
     } catch (err) {
-      console.warn(`[github-identity] enterprise ${ent.external_id} sync failed: ${String(err)}`)
+      console.warn(`[github-identity] enterprise ${ent.external_id} sync failed: ${describeError(err)}`)
+      failed.push(`${ent.external_id}: ${failureClass(err)}`)
       continue
     }
     totalUpserts += counts.upserts
@@ -250,11 +256,11 @@ export async function syncGithubIdentities(
         payload: { after: { ...counts }, context: { enterpriseSlug: ent.external_id } },
       })
     } catch (err) {
-      console.warn(`[github-identity] audit write failed for enterprise ${ent.external_id}: ${String(err)}`)
+      console.warn(`[github-identity] audit write failed for enterprise ${ent.external_id}: ${describeError(err)}`)
     }
   }
 
-  return { provider: 'github', upserts: totalUpserts }
+  return { provider: 'github', upserts: totalUpserts, failed, noCredential }
 }
 
 export function createGithubIdentityResolver(deps: GithubIdentityDeps = {}): IdentityResolver {

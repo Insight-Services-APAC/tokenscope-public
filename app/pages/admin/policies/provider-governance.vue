@@ -10,6 +10,7 @@ import { focusIfLost } from '../../../utils/focus-fallback'
 import { readinessSummary, type RecordingReadiness } from '#shared/reports/recording-readiness'
 import { fmtInstant } from '../../../composables/useFormat'
 import { useViewerZone } from '../../../composables/useViewerZone'
+import { chargeText } from '../../../components/reporting/charge-text'
 
 const { timeZone: viewerZone } = useViewerZone()
 
@@ -121,9 +122,9 @@ interface SnapshotDelta {
   periodMonth: string
   closedAt: string
   snapshotVersion: number
-  snapshot: { attributedUsd: number; chargeableUsd: number; exemptUsd: number }
-  current: { attributedUsd: number; chargeableUsd: number; exemptUsd: number }
-  deltaUsd: { attributed: number; chargeable: number; exempt: number } | null
+  snapshot: { attributedUsd: number; chargeableUsd: number | null; chargeableIncomplete?: true; exemptUsd: number }
+  current: { attributedUsd: number; chargeableUsd: number | null; chargeableIncomplete?: true; exemptUsd: number }
+  deltaUsd: { attributed: number; chargeable: number | null; exempt: number } | null
   incomparableReason: string | null
   chargeableUnchanged: boolean
   attributedMoved: boolean
@@ -517,18 +518,20 @@ async function triggerRepull() {
         <p v-else>
           Recorded {{ fmtInstant(period.closedAt, viewerZone) }}:
           attributed {{ money(period.snapshot.attributedUsd) }} ·
-          chargeable {{ money(period.snapshot.chargeableUsd) }}
+          chargeable {{ chargeText(period.snapshot.chargeableUsd, period.snapshot.chargeableIncomplete) }}
         </p>
         <p v-if="period.incomparableReason" class="mt-1 text-rag-amber">
           Not comparable ({{ incomparableReasonLabel(period.incomparableReason) }}). The month now reads
-          {{ money(period.current.chargeableUsd) }} chargeable, but because it is counted a
+          {{ chargeText(period.current.chargeableUsd, period.current.chargeableIncomplete) }} chargeable, but because it is counted a
           different way we cannot tell how much of the difference is money moving.
         </p>
         <p v-else-if="period.chargeableUnchanged && !period.attributedMoved" class="mt-1 text-carbon-3">
           Unchanged since it was recorded.
         </p>
         <p v-else class="mt-1 text-rag-amber">
-          Moved since recording: chargeable {{ money(period.deltaUsd?.chargeable ?? 0) }},
+          Moved since recording:
+          <template v-if="period.deltaUsd?.chargeable == null">chargeable now reads {{ chargeText(period.current.chargeableUsd, period.current.chargeableIncomplete) }} (the difference isn't known, because OpenAI gave no price for some of it),</template>
+          <template v-else>chargeable {{ money(period.deltaUsd.chargeable) }},</template>
           exempt {{ money(period.deltaUsd?.exempt ?? 0) }},
           attributed {{ money(period.deltaUsd?.attributed ?? 0) }}.
         </p>

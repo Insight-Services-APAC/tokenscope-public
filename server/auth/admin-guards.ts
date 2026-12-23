@@ -1,6 +1,6 @@
 import type { Session } from '../utils/auth'
 import type { Role } from '../../shared/auth/roles'
-import { isRetiredRole, isUngrantableRole } from '../../shared/auth/roles'
+import { SELECTABLE_ROLES, isPlatformAdmin, isRetiredRole } from '../../shared/auth/roles'
 
 export interface RoleChangeTarget {
   id: string
@@ -50,20 +50,15 @@ export function evaluateRevokeSessions(
   return { allowed: true }
 }
 
-// why(rbac): FinOps reads the whole organisation, so only an Admin may grant it or change its holder, as with Admin itself.
-function isOrgWideGrant(role: Role): boolean {
-  return role === 'platform-admin' || role === 'finops'
-}
-
 export function canModifyHolderOf(callerRole: Role, currentRole: Role): boolean {
   if (isRetiredRole(currentRole)) return callerRole === 'platform-admin'
-  if (isOrgWideGrant(currentRole)) return callerRole === 'platform-admin'
+  if (isPlatformAdmin(currentRole)) return callerRole === 'platform-admin'
   return true
 }
 
 export function canAssignRole(callerRole: Role, targetRole: Role): boolean {
-  // why(rbac): a retired or ungrantable role is assignable by nobody, platform-admin included, or a region admin could mint it.
-  if (isUngrantableRole(targetRole)) return false
-  if (isOrgWideGrant(targetRole)) return callerRole === 'platform-admin'
+  // why(rbac): a retired, ungrantable or unknown role is assignable by nobody, platform-admin included, or a region admin could mint it.
+  if (!SELECTABLE_ROLES.includes(targetRole)) return false
+  if (isPlatformAdmin(targetRole)) return callerRole === 'platform-admin'
   return true
 }

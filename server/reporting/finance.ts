@@ -1,4 +1,4 @@
-import { sql, type SQL } from 'drizzle-orm'
+import { sql } from 'drizzle-orm'
 import { createError } from 'h3'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { csvEscape, csvMetaLine } from '../utils/csv-escape'
@@ -7,16 +7,22 @@ import {
   VENDOR_LANES,
   VENDOR_LABELS,
   chargeToVendor,
+  vendorProvider,
   laneListSql,
   type Vendor,
 } from '../../shared/usage/vendor'
 import {
   GITHUB_ALL_CHARGEBACK_LANES,
   GITHUB_CHARGEABLE_LANES,
-  GITHUB_FIREWALL_EXCLUSIONS,
   GITHUB_USAGE_VIEW_TOOLS,
 } from '../../shared/usage/github-surface'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
+import { OPENAI_LANE } from '../../shared/usage/openai-surface'
 import type { UsageWindow } from './params'
+import { billRowsSql, spendBilled } from '../usage/spend/billed'
+import { openaiUnreadSql } from '../usage/spend/openai-unread'
+import { addCharges, chargeCsv, chargeGap, chargeOf, incompleteFlag, knownCharge, UNKNOWN_CHARGE, type Charge } from '../usage/spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
 import {
   TEAMMATE_DRILL_FACTS_AGG,
   teammateDrillFacts,
@@ -35,7 +41,6 @@ import { connectedTenant } from '../m365/tenant'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-const GITHUB_LANE_SET: ReadonlySet<string> = new Set(GITHUB_FIREWALL_EXCLUSIONS)
 const GITHUB_CHARGEABLE_LANE_SET: ReadonlySet<string> = new Set(GITHUB_CHARGEABLE_LANES)
 
 export const HOMING_NOTE =
@@ -58,6 +63,10 @@ export interface FinanceBillProvider {
   unsettled: boolean
 }
 
+export interface FinanceBillLane extends FinanceCouLane {
+  usd: number
+}
+
 export interface FinanceBillCheck {
   chargebackUsd: number
   billUsd: number
@@ -65,10 +74,21 @@ export interface FinanceBillCheck {
   matched: boolean
   unsettled: boolean
   copilotChargebackUsd: number
-  copilotLanes: FinanceCouLane[]
-  anthropicLanes: FinanceCouLane[]
+  copilotLanes: FinanceBillLane[]
+  anthropicLanes: FinanceBillLane[]
   providers: FinanceBillProvider[]
   microsoft?: FinanceMicrosoftRow
+  openai?: FinanceOpenAiBill
+}
+
+// why(provider): what TokenScope reads from OpenAI is priced usage and not its invoice, so it is outside the check on both sides. null is unknown (OpenAI gave no price), and a figure that is not complete is a lower bound or a part.
+export interface FinanceOpenAiBill {
+  readUsd: number | null
+  readComplete: boolean
+  chargedUsd: number | null
+  chargedComplete: boolean
+  // why(provider): the days of the window OpenAI's bill was not read in full for, there only when there are any; both amounts are then at least.
+  unreadDays?: string[]
 }
 
 export interface FinanceMicrosoftRow {
@@ -119,60 +139,73 @@ export async function fetchFinanceMicrosoft(tx: Tx, start: string, end: string):
 export async function fetchFinanceBillCheck(
   tx: Tx,
   range: UsageWindow,
-  opts: { microsoft?: boolean } = {},
+  // why(invariant): today is the server's day; it decides which days should have been read by now.
+  opts: { microsoft?: boolean; today: string },
 ): Promise<FinanceBillCheck> {
   const start = monthStartDate(range)
   const end = nextMonthDate(range)
 
+  const month = { from: start, to: end, months: true }
+  const charged = billRowsSql({ basis: 'charged', window: month, groupBy: ['provider'] })
   const [cb] = [
-    ...(await tx.execute<{ total: string; copilot: string; m365_on: boolean }>(sql`
-      SELECT COALESCE(SUM(charge_usd), 0)::text AS total,
-             COALESCE(SUM(charge_usd) FILTER (WHERE tool IN (${laneListSql(GITHUB_ALL_CHARGEBACK_LANES)})), 0)::text AS copilot,
+    ...(await tx.execute<{
+      total: string
+      copilot: string
+      openai: string | null
+      openai_priced: boolean | null
+      openai_unpriced: string | null
+      openai_unread: { day: string; charged: boolean; gap: boolean }[] | null
+      m365_on: boolean
+    }>(sql`
+      SELECT COALESCE(SUM(c.usd) FILTER (WHERE c.provider <> ${OPENAI_BILL_PROVIDER}), 0)::text AS total,
+             COALESCE(SUM(c.usd) FILTER (WHERE c.provider = 'github'), 0)::text AS copilot,
+             SUM(c.usd) FILTER (WHERE c.provider = ${OPENAI_BILL_PROVIDER})::text AS openai,
+             bool_and(c.priced) FILTER (WHERE c.provider = ${OPENAI_BILL_PROVIDER}) AS openai_priced,
+             SUM(c.unpriced) FILTER (WHERE c.provider = ${OPENAI_BILL_PROVIDER})::text AS openai_unpriced,
+             (SELECT jsonb_agg(d ORDER BY d.day)
+                FROM (SELECT x.day, bool_or(x.charged) AS charged, bool_or(x.workspace_gap) AS gap
+                        FROM (${openaiUnreadSql({ from: start, to: end, today: opts.today })}) x GROUP BY x.day) d) AS openai_unread,
              public.m365_usage_visible() AS m365_on
-      FROM v_finance_chargeback_month
-      WHERE period_month >= ${start}::date AND period_month < ${end}::date`)),
+      FROM (${charged}) c`)),
   ]
 
-  const laneRows = await tx.execute<{ tool: string; usd: string }>(sql`
-    SELECT tool, COALESCE(SUM(charge_usd), 0)::text AS usd
-    FROM v_finance_chargeback_month
-    WHERE tool IN (${laneListSql(GITHUB_ALL_CHARGEBACK_LANES)})
-      AND period_month >= ${start}::date AND period_month < ${end}::date
-    GROUP BY tool`)
-  const usdByLane = new Map([...laneRows].map((r) => [r.tool, Number(r.usd)]))
-  const copilotLanes: FinanceCouLane[] = GITHUB_ALL_CHARGEBACK_LANES.map((lane) => ({
+  const laneRows = await spendBilled(tx, { basis: 'charged', window: month, provider: ['github', 'anthropic'], groupBy: ['provider', 'product'] })
+  const usdByLane = new Map(laneRows.filter((r) => r.provider === 'github').map((r) => [r.product, r.usd]))
+  const copilotLanes: FinanceBillLane[] = GITHUB_ALL_CHARGEBACK_LANES.map((lane) => ({
     lane,
     label: VENDOR_LABELS[lane],
     usd: usdByLane.get(lane) ?? 0,
   }))
 
-  const anthropicLaneRows = await tx.execute<{ tool: string | null; usd: string }>(sql`
-    SELECT tool, COALESCE(SUM(charge_usd), 0)::text AS usd
-    FROM v_finance_chargeback_month
-    WHERE (tool NOT IN (${laneListSql(GITHUB_FIREWALL_EXCLUSIONS)}) OR tool IS NULL)
-      AND period_month >= ${start}::date AND period_month < ${end}::date
-    GROUP BY tool`)
   const anthropicByLane = new Map<Vendor, number>()
-  for (const r of anthropicLaneRows) {
-    const lane = chargeToVendor(r.tool)
-    anthropicByLane.set(lane, (anthropicByLane.get(lane) ?? 0) + Number(r.usd))
+  for (const r of laneRows.filter((l) => l.provider === 'anthropic')) {
+    const lane = chargeToVendor(r.product ?? null)
+    anthropicByLane.set(lane, (anthropicByLane.get(lane) ?? 0) + r.usd)
   }
-  const anthropicLanes: FinanceCouLane[] = VENDOR_LANES.filter(
+  const anthropicLanes: FinanceBillLane[] = VENDOR_LANES.filter(
     (lane) => (anthropicByLane.get(lane) ?? 0) !== 0,
   ).map((lane) => ({ lane, label: VENDOR_LABELS[lane], usd: anthropicByLane.get(lane) ?? 0 }))
 
-  const billRows = await tx.execute<{ provider: string; bill: string; unsettled: boolean }>(sql`
-    SELECT provider, COALESCE(SUM(bill_usd), 0)::text AS bill, bool_or(unsettled) AS unsettled
-    FROM v_finance_bill_totals_month
-    WHERE period_month >= ${start}::date AND period_month < ${end}::date
-    GROUP BY provider
-    ORDER BY provider`)
-
-  const providers: FinanceBillProvider[] = [...billRows].map((r) => ({
-    provider: r.provider,
-    billUsd: Number(r.bill),
-    unsettled: Boolean(r.unsettled),
-  }))
+  const billRows = await spendBilled(tx, { basis: 'billed', window: month, groupBy: ['provider'] })
+  const openaiRead = billRows.find((r) => r.provider === OPENAI_BILL_PROVIDER)
+  // why(invariant): a month with a read and nothing charged charges 0; one whose known part is 0 and not all of it is unknown.
+  const unreadDays = cb?.openai_unread ?? []
+  const openaiOf = (usd: string | number | null | undefined, priced: boolean | null | undefined, unpriced: string | number | null | undefined, unread: boolean) =>
+    addCharges(chargeOf(usd, priced, unpriced), unread ? { usd: null, complete: false } : undefined)
+  const read = openaiOf(openaiRead?.usd, openaiRead?.priced, openaiRead?.unpriced, unreadDays.length > 0)
+  const chargedPart = openaiOf(cb?.openai, cb?.openai_priced, cb?.openai_unpriced, unreadDays.some((d) => d.charged))
+  // why(provider): a month a workspace should have read and did not has a bill of unknown size; one before the first read has none to show.
+  const openai: FinanceOpenAiBill | undefined = !openaiRead && !unreadDays.some((d) => d.gap) ? undefined : {
+    readUsd: read.usd,
+    readComplete: read.complete,
+    chargedUsd: chargedPart.usd,
+    chargedComplete: chargedPart.complete,
+    ...(unreadDays.length > 0 ? { unreadDays: unreadDays.map((d) => d.day) } : {}),
+  }
+  const providers: FinanceBillProvider[] = billRows
+    .filter((r) => r !== openaiRead)
+    .map((r) => ({ provider: r.provider!, billUsd: r.usd, unsettled: !r.complete }))
+    .sort((a, b) => a.provider.localeCompare(b.provider))
   const microsoft = opts.microsoft !== false && cb?.m365_on && (await connectedTenant(tx)) !== null ? await fetchFinanceMicrosoft(tx, start, end) : undefined
   const chargebackUsd = Number(cb?.total ?? 0)
   const copilotChargebackUsd = Number(cb?.copilot ?? 0)
@@ -190,13 +223,14 @@ export async function fetchFinanceBillCheck(
     anthropicLanes,
     providers,
     ...(microsoft ? { microsoft } : {}),
+    ...(openai ? { openai } : {}),
   }
 }
 
 export interface FinanceCouLane {
   lane: Vendor
   label: string
-  usd: number
+  usd: number | null
 }
 
 export interface FinanceCouRow {
@@ -207,8 +241,14 @@ export interface FinanceCouRow {
   anthropicUsd: number
   copilotUsd: number
   copilotPending: boolean
-  chargeableUsd: number
+  // why(invariant): null when nothing in it has a price; openaiComplete false says it is not all of it.
+  chargeableUsd: number | null
   lanes: FinanceCouLane[]
+  // why(provider): present only while some OpenAI amount is charged in the result, so the rows still add up to Chargeable.
+  openaiUsd?: number | null
+  openaiComplete?: boolean
+  // why(invariant): beside openaiComplete false: the amount can also fall, because it is what is left after people with no price.
+  openaiMayFall?: true
 }
 
 export type FinanceChargeRow = {
@@ -217,7 +257,9 @@ export type FinanceChargeRow = {
   display_name: string | null
   region_code: string | null
   tool: string | null
-  charge: string
+  charge: string | null
+  complete?: boolean
+  unpriced?: string | number
 }
 
 export async function fetchFinanceCous(
@@ -230,14 +272,12 @@ export async function fetchFinanceCous(
   const region = opts.region ?? null
   const rows = await tx.execute<FinanceChargeRow>(sql`
     SELECT c.cost_owning_unit_id::text AS cou_id, ou.code, ou.display_name, r.code AS region_code,
-           c.tool AS tool,
-           COALESCE(SUM(c.charge_usd), 0)::text AS charge
-    FROM v_finance_chargeback_month c
+           c.product AS tool,
+           SUM(c.usd)::text AS charge, bool_and(c.priced) AS complete, SUM(c.unpriced)::text AS unpriced
+    FROM (${billRowsSql({ basis: 'charged', window: { from: start, to: end, months: true }, scope: { regionId: region }, groupBy: ['unit', 'region', 'product'] })}) c
     LEFT JOIN org_unit ou ON ou.id = c.cost_owning_unit_id
     LEFT JOIN region r ON r.id = c.region_id
-    WHERE c.period_month >= ${start}::date AND c.period_month < ${end}::date
-      AND (${region}::uuid IS NULL OR c.region_id = ${region}::uuid)
-    GROUP BY c.cost_owning_unit_id, ou.code, ou.display_name, r.code, c.tool`)
+    GROUP BY c.cost_owning_unit_id, ou.code, ou.display_name, r.code, c.product`)
   return couRowsFromCharges([...rows], opts.copilotChargeback)
 }
 
@@ -248,8 +288,10 @@ export function couRowsFromCharges(rows: FinanceChargeRow[], copilotChargeback: 
     code: string | null
     displayName: string
     regionCode: string | null
-    byLane: Map<Vendor, number>
+    byLane: Map<Vendor, Charge>
   }
+  const openaiLane = (lane: Vendor): boolean => vendorProvider(lane) === OPENAI_LANE
+  const hasOpenai = rows.some((r) => openaiLane(chargeToVendor(r.tool)))
   const byCou = new Map<string, Agg>()
   for (const r of rows) {
     const key = r.cou_id ?? ''
@@ -260,10 +302,10 @@ export function couRowsFromCharges(rows: FinanceChargeRow[], copilotChargeback: 
         code: r.code,
         displayName: r.display_name ?? UNALLOCATED_LABEL,
         regionCode: r.region_code,
-        byLane: new Map<Vendor, number>(),
+        byLane: new Map<Vendor, Charge>(),
       } satisfies Agg)
     const lane = chargeToVendor(r.tool)
-    agg.byLane.set(lane, (agg.byLane.get(lane) ?? 0) + Number(r.charge))
+    agg.byLane.set(lane, addCharges(agg.byLane.get(lane), chargeOf(r.charge, r.complete, r.unpriced)))
     byCou.set(key, agg)
   }
 
@@ -272,8 +314,12 @@ export function couRowsFromCharges(rows: FinanceChargeRow[], copilotChargeback: 
       let copilotUsd = 0
       let copilotChargeableUsd = 0
       let anthropicUsd = 0
-      for (const [lane, usd] of agg.byLane) {
-        if (GITHUB_LANE_SET.has(lane)) {
+      let openai = knownCharge(0)
+      for (const [lane, charge] of agg.byLane) {
+        const usd = charge.usd ?? 0
+        if (openaiLane(lane)) {
+          openai = addCharges(openai, charge)
+        } else if (vendorProvider(lane) === 'github') {
           copilotUsd += usd
           if (GITHUB_CHARGEABLE_LANE_SET.has(lane)) copilotChargeableUsd += usd
         } else {
@@ -281,8 +327,8 @@ export function couRowsFromCharges(rows: FinanceChargeRow[], copilotChargeback: 
         }
       }
       const lanes: FinanceCouLane[] = VENDOR_LANES.filter(
-        (lane) => (agg.byLane.get(lane) ?? 0) !== 0,
-      ).map((lane) => ({ lane, label: VENDOR_LABELS[lane], usd: agg.byLane.get(lane) ?? 0 }))
+        (lane) => (agg.byLane.get(lane) ?? knownCharge(0)).usd !== 0,
+      ).map((lane) => ({ lane, label: VENDOR_LABELS[lane], usd: agg.byLane.get(lane)!.usd }))
       return {
         couId: agg.couId,
         code: agg.code,
@@ -291,17 +337,20 @@ export function couRowsFromCharges(rows: FinanceChargeRow[], copilotChargeback: 
         anthropicUsd,
         copilotUsd,
         copilotPending: !copilotChargeback,
-        chargeableUsd: anthropicUsd + (copilotChargeback ? copilotChargeableUsd : 0),
+        chargeableUsd: addCharges(knownCharge(anthropicUsd), openai, knownCharge(copilotChargeback ? copilotChargeableUsd : 0)).usd,
         lanes,
+        ...(hasOpenai ? { openaiUsd: openai.usd, openaiComplete: openai.complete, ...(chargeGap(openai) === 'may-fall' ? { openaiMayFall: true as const } : {}) } : {}),
       }
     })
-    .sort((a, b) => b.anthropicUsd + b.copilotUsd - (a.anthropicUsd + a.copilotUsd))
+    .sort((a, b) => b.anthropicUsd + b.copilotUsd + (b.openaiUsd ?? 0) - (a.anthropicUsd + a.copilotUsd + (a.openaiUsd ?? 0)))
 }
 
 export interface FinanceExemptGap {
   indicativeUsageUsd: number
-  chargebackUsd: number
-  gapUsd: number
+  // why(invariant): null, with the gap, when nothing charged has a price; chargeIncomplete says the charge is only the priced part, so the gap is at most what is shown.
+  chargebackUsd: number | null
+  gapUsd: number | null
+  chargeIncomplete?: ChargeGap
   copilotChargebackUsd: number
 }
 
@@ -320,20 +369,19 @@ export async function fetchFinanceExemptGap(
     )),
   ]
   const [cb] = [
-    ...(await tx.execute<{ total: string; copilot: string }>(sql`
-      SELECT COALESCE(SUM(charge_usd), 0)::text AS total,
-             COALESCE(SUM(charge_usd) FILTER (WHERE tool IN (${laneListSql(GITHUB_ALL_CHARGEBACK_LANES)})), 0)::text AS copilot
-      FROM v_finance_chargeback_month
-      WHERE period_month >= ${start}::date AND period_month < ${end}::date
-        AND (${region}::uuid IS NULL OR region_id = ${region}::uuid)`)),
+    ...(await tx.execute<{ total: string | null; priced: boolean | null; unpriced: string | null; copilot: string }>(sql`
+      SELECT SUM(c.usd)::text AS total, bool_and(c.priced) AS priced, SUM(c.unpriced)::text AS unpriced,
+             COALESCE(SUM(c.usd) FILTER (WHERE c.provider = 'github'), 0)::text AS copilot
+      FROM (${billRowsSql({ basis: 'charged', window: { from: start, to: end, months: true }, scope: { regionId: region }, groupBy: ['provider'] })}) c`)),
   ]
   const indicativeUsageUsd = Number(usage?.usd ?? 0)
-  const chargebackUsd = Number(cb?.total ?? 0)
+  const chargeback = chargeOf(cb?.total, cb?.priced, cb?.unpriced)
   const copilotChargebackUsd = Number(cb?.copilot ?? 0)
   return {
     indicativeUsageUsd,
-    chargebackUsd,
-    gapUsd: indicativeUsageUsd - chargebackUsd,
+    chargebackUsd: chargeback.usd,
+    gapUsd: chargeback.usd === null ? null : indicativeUsageUsd - chargeback.usd,
+    ...incompleteFlag(chargeback),
     copilotChargebackUsd,
   }
 }
@@ -386,29 +434,33 @@ export async function fetchAnthropicCharges(
 ): Promise<{ charges: AnthropicCharge[]; totalUsd: number; people: PeoplePageMeta }> {
   const start = monthStartDate(range)
   const end = nextMonthDate(range)
-  const where: SQL = sql`b.cost_owning_unit_id = ${couId}::uuid
-      AND (b.tool NOT IN (${laneListSql(GITHUB_FIREWALL_EXCLUSIONS)}) OR b.tool IS NULL)
-      AND b.period_date >= ${start}::date AND b.period_date < ${end}::date`
+  // why(invariant): the person-billed Anthropic lines of this one Business Unit, one row per person and product.
+  const charged = billRowsSql({
+    basis: 'charged',
+    provider: 'anthropic',
+    window: { from: start, to: end },
+    scope: { unitIds: [couId] },
+    groupBy: ['person', 'product'],
+  })
 
   const page = await fetchPeoplePage(
     tx,
     sql`
       SELECT b.teammate_id::text AS key, COALESCE(t.display_name, t.email) AS label,
              concat_ws(' ', t.display_name, t.email) AS search,
-             COALESCE(SUM(b.bill_usd), 0) AS usd
-      FROM v_finance_bill_chargeback b JOIN teammate t ON t.id = b.teammate_id
-      WHERE ${where}
+             COALESCE(SUM(b.usd), 0) AS usd
+      FROM (${charged}) b JOIN teammate t ON t.id = b.teammate_id
       GROUP BY b.teammate_id, t.display_name, t.email`,
     people,
   )
   const keys = page.rows.map((r) => r.key)
   const laneRows = keys.length
     ? await tx.execute<{ teammate_id: string; tool: string | null; value: string }>(sql`
-        SELECT b.teammate_id::text AS teammate_id, b.tool AS tool,
-               COALESCE(SUM(b.bill_usd), 0)::text AS value
-        FROM v_finance_bill_chargeback b
-        WHERE ${where} AND b.teammate_id = ANY(${sql.param(keys)}::uuid[])
-        GROUP BY b.teammate_id, b.tool`)
+        SELECT b.teammate_id::text AS teammate_id, b.product AS tool,
+               COALESCE(SUM(b.usd), 0)::text AS value
+        FROM (${charged}) b
+        WHERE b.teammate_id = ANY(${sql.param(keys)}::uuid[])
+        GROUP BY b.teammate_id, b.product`)
     : []
   const byTeammate = new Map<string, Map<Vendor, number>>()
   for (const r of laneRows) {
@@ -430,6 +482,23 @@ export async function fetchAnthropicCharges(
     return { teammateId: p.key, label: p.label ?? 'Unknown', chargeUsd, lanes }
   })
   return { charges, totalUsd: page.meta.totalUsd, people: page.meta }
+}
+
+export async function fetchOpenAiUnitCharge(
+  tx: Tx,
+  couId: string,
+  range: UsageWindow,
+): Promise<{ chargeUsd: number | null; complete: boolean } | undefined> {
+  const [row] = await spendBilled(tx, {
+    basis: 'charged',
+    provider: OPENAI_BILL_PROVIDER,
+    window: { from: monthStartDate(range), to: nextMonthDate(range) },
+    scope: { unitIds: [couId] },
+    groupBy: ['provider'],
+  })
+  if (!row) return undefined
+  const c = chargeOf(row.usd, row.priced, row.unpriced)
+  return { chargeUsd: c.usd, complete: c.complete }
 }
 
 export interface CopilotPooledLine {
@@ -681,6 +750,13 @@ export async function fetchUnitFinanceCodes(tx: Tx, couIds: ReadonlyArray<string
   return new Map([...rows].map((r) => [r.id, r.finance_code]))
 }
 
+function openaiCsvLine(o: FinanceOpenAiBill): string {
+  const said = (v: number | null, complete: boolean): string =>
+    v === null ? 'unknown' : `${complete ? '' : 'at least '}${usd(v)}`
+  const unread = o.unreadDays?.length ? ` · days not read in full=${o.unreadDays.join(' ')}` : ''
+  return `# OpenAI, outside the check above (read from OpenAI, not compared with an invoice) · read=${said(o.readUsd, o.readComplete)} · charged=${said(o.chargedUsd, o.chargedComplete)}${unread}`
+}
+
 export function financeLedgerToCsv(
   cous: FinanceCouRow[],
   meta: {
@@ -694,6 +770,7 @@ export function financeLedgerToCsv(
 ): string {
   const lines: string[] = [
     csvMetaLine(`# tokenscope finance ledger · month=${meta.month} · as_of=${meta.asOfDate ?? 'n/a'} · reconciliation=${meta.check.matched ? 'matched' : 'UNSETTLED'} · chargeback=${usd(meta.check.chargebackUsd)} · bill=${usd(meta.check.billUsd)}`),
+    ...(meta.check.openai ? [csvMetaLine(openaiCsvLine(meta.check.openai))] : []),
     'cost_centre,region,provider,month,charge_usd,chargeback_pending,settling_state,lane,finance_code',
   ]
   for (const c of cous) {
@@ -704,9 +781,14 @@ export function financeLedgerToCsv(
         [csvEscape(c.displayName), csvEscape(region), 'anthropic', meta.month, usd(c.anthropicUsd), 'false', meta.anthropicState, '', financeCode].join(','),
       )
     }
+    if (c.openaiUsd !== undefined && c.openaiUsd !== 0) {
+      lines.push(
+        [csvEscape(c.displayName), csvEscape(region), OPENAI_BILL_PROVIDER, meta.month, chargeCsv(c.openaiUsd), 'false', c.openaiUsd === null ? UNKNOWN_CHARGE : c.openaiMayFall ? 'incomplete' : c.openaiComplete === false ? 'at-least' : 'not-invoiced', '', financeCode].join(','),
+      )
+    }
     for (const laneId of GITHUB_ALL_CHARGEBACK_LANES) {
       const lane = c.lanes.find((l) => l.lane === laneId)
-      if (!lane || lane.usd === 0) continue
+      if (!lane || !lane.usd) continue
       const pending = !GITHUB_CHARGEABLE_LANE_SET.has(laneId) ? true : c.copilotPending
       lines.push(
         [csvEscape(c.displayName), csvEscape(region), 'github', meta.month, usd(lane.usd), String(pending), meta.githubState, laneId, financeCode].join(','),

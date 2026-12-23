@@ -42,6 +42,8 @@ import m365PeopleSettingsPost from '../../../server/api/v1/m365/people-settings.
 import m365Seats from '../../../server/api/v1/m365/seats.get'
 import m365SeatsIdle from '../../../server/api/v1/m365/seats/idle.get'
 import m365Microsoft from '../../../server/api/v1/m365/microsoft.get'
+import m365MicrosoftCredits from '../../../server/api/v1/m365/microsoft/credits.get'
+import m365MicrosoftExport from '../../../server/api/v1/m365/microsoft/export.get'
 import m365MicrosoftIdle from '../../../server/api/v1/m365/microsoft/idle-seats/export.get'
 import m365MicrosoftLimits from '../../../server/api/v1/m365/microsoft/limits/export.get'
 import m365Diagnostics from '../../../server/api/v1/admin/diagnostics/m365.get'
@@ -294,6 +296,8 @@ const NEW_ROUTES: Array<[string, RouteCall]> = [
   ['GET m365/seats', (s) => m365Seats(routeEvent({ method: 'GET', session: s }))],
   ['GET m365/seats/idle', (s) => m365SeatsIdle(routeEvent({ method: 'GET', session: s }))],
   ['GET m365/microsoft', (s) => m365Microsoft(routeEvent({ method: 'GET', session: s }))],
+  ['GET m365/microsoft/credits', (s) => m365MicrosoftCredits(routeEvent({ method: 'GET', session: s }))],
+  ['GET m365/microsoft/export', (s) => m365MicrosoftExport(routeEvent({ method: 'GET', session: s }))],
   ['GET m365/microsoft/idle-seats/export', (s) => m365MicrosoftIdle(routeEvent({ method: 'GET', session: s }))],
   ['GET m365/microsoft/limits/export', (s) => m365MicrosoftLimits(routeEvent({ method: 'GET', session: s }))],
   ['GET admin/diagnostics/m365', (s) => m365Diagnostics(routeEvent({ method: 'GET', session: s }))],
@@ -332,6 +336,7 @@ async function fillM365() {
   await t.client`INSERT INTO m365_seat_read (read_at, report_refresh_date, rows, active_28d, licences_read_at) VALUES (now(), '2026-07-01', 3, 2, now())`
   await t.client`INSERT INTO m365_seat_activity (upn, last_activity_date) VALUES ('oid-pv-dev@x.test', '2026-06-30')`
   await t.client`INSERT INTO m365_seat_unit (org_unit_id, region_id, seats, idle) SELECT org_unit_id, region_id, 3, 1 FROM teammate WHERE id = ${devId}::uuid`
+  await t.client`INSERT INTO m365_seat_unit_day (day, tenant_id, org_unit_id, region_id, seats, idle) SELECT DATE '2026-07-01', ${T_ID}::text, org_unit_id, region_id, 3, 1 FROM teammate WHERE id = ${devId}::uuid`
   await reportCondition(t.db as never, 'm365-overage', { key: 'm365-overage:2026-07' }, {
     line: 'Microsoft 365 Copilot credits went into paid overage in 2026-07', href: '/reporting?scope=finance', month: '2026-07', detectedOn: '2026-07-02', credits: 200,
   })
@@ -364,7 +369,7 @@ async function emptyM365People() {
 
 async function emptyM365() {
   await t.client`DELETE FROM alert_condition WHERE kind LIKE 'm365-%'`
-  for (const tbl of ['m365_seat_unit', 'm365_seat_activity', 'm365_seat_read', 'm365_read_status', 'm365_price', 'm365_balance_snapshot', 'm365_funding_month', 'm365_service_usage', 'm365_service_day', 'm365_tenant']) {
+  for (const tbl of ['m365_seat_unit_day', 'm365_seat_unit', 'm365_seat_activity', 'm365_seat_read', 'm365_read_status', 'm365_price', 'm365_balance_snapshot', 'm365_funding_month', 'm365_service_usage', 'm365_service_day', 'm365_tenant']) {
     await t.client.unsafe(`DELETE FROM ${tbl}`)
   }
 }

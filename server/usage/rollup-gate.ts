@@ -192,6 +192,7 @@ export async function resolveClosedWindowGates(
   })
 }
 
+// why(perf): the days written to are read once and kept (MATERIALIZED), whatever the number of windows; without it Postgres folds them into the per-window lookup and reads the person's records again for each (3 x 113,000 rows for a busy day on My usage).
 async function resolveGates(
   tx: Tx,
   coverage: RollupCoverage | null,
@@ -247,7 +248,7 @@ async function resolveGates(
           teammateId,
           days: { from: sql`${scanFrom}::date`, toInclusive: sql`${scanTo}::date` },
         })}
-      ), cand AS (SELECT day, tool, MAX(w) AS w FROM writes GROUP BY day, tool)
+      ), cand AS MATERIALIZED (SELECT day, tool, MAX(w) AS w FROM writes GROUP BY day, tool)
       SELECT a.i, (
         SELECT MIN(c.day)::text FROM cand c
          WHERE c.day >= a.start_day AND c.day <= a.through_day

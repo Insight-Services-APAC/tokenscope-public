@@ -7,7 +7,8 @@ import { isMcpAuthed, probeMcpAuth } from './claude-credentials.mjs'
 import { desktopEnvVerdict, desktopRestartAdvice, isTrustedDesktopSession, readDesktopEnv, sessionDesktopAttrs } from './desktop-env.mjs'
 import { resolveClaudeConfigDir } from './claude-config-dir.mjs'
 import { realHome } from './real-home.mjs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { attrsInstance, bearerInstance } from './device-store.mjs'
 import { refreshLanded } from './landed-check.mjs'
 import { readLandedCache } from './statusline.mjs'
@@ -16,6 +17,7 @@ import { findTokenscopeFile, parseTokenscope, isSafeProjectCode, readFolderActiv
 import { resolveRepoRoot } from './tag-repo.mjs'
 import { readSessionActivity } from './session-activity.mjs'
 import { parseSourceFlags, workSourcesStatus } from './work-status.mjs'
+import { detectionRan, helperReport, withDetectionRan } from './hooks-ran.mjs'
 
 export function workReport({ set = null, tokenscopeCode = null, settingsHash = null, folderActivity = null }) {
   let project = { code: null, source: null }
@@ -33,6 +35,16 @@ function settingsJsonHash(root) {
     const attrs = JSON.parse(readFileSync(join(root, '.claude', 'settings.json'), 'utf8'))?.env?.OTEL_RESOURCE_ATTRIBUTES
     return (typeof attrs === 'string' && /(?:^|,)project\.code_hash=([0-9a-f]{64})(?=,|$)/.exec(attrs)?.[1]) || null
   } catch {
+    // absent-ok: no committed settings file, or one that does not parse, tags nothing
+    return null
+  }
+}
+
+function helperCommand(settingsFile) {
+  try {
+    return JSON.parse(readFileSync(settingsFile, 'utf8'))?.otelHeadersHelper ?? null
+  } catch {
+    // absent-ok: an unreadable settings file already shows as a device that is not set up
     return null
   }
 }
@@ -250,6 +262,9 @@ async function main() {
       )
     : null
   const configDir = resolveClaudeConfigDir({ home: realHome() })
+  const settingsFile = join(configDir.dir, 'settings.json')
+  const workSources = await workSourcesStatus({ ...sourceArgs, argv: [] }).catch(() => null)
+  const helper = helperReport(helperCommand(settingsFile), dirname(fileURLToPath(import.meta.url)))
 
   console.log(
     JSON.stringify(
@@ -262,14 +277,15 @@ async function main() {
         device: deviceBlock(installEnv),
         project,
         work: folderWork(process.cwd(), sessionArg(), storeDir),
-        work_sources: await workSourcesStatus({ ...sourceArgs, argv: [] }).catch(() => null),
+        work_sources: withDetectionRan(workSources, detectionRan({ configDir: configDir.dir, stateDir: storeDir, sessionId: sessionArg() })),
+        ...(helper ? { helper } : {}),
         last_landed: lastLanded,
         last_failure: sentinel,
         ...(otherLaneFailure
           ? { copilot_lane_failure: { ...otherLaneFailure, fix: 'Run TokenScope setup in a Copilot CLI session.' } }
           : {}),
         mcp_authed: mcpAuthed,
-        settings_file: join(configDir.dir, 'settings.json'),
+        settings_file: settingsFile,
         ...(configDir.refused
           ? { config_dir_refused: `CLAUDE_CONFIG_DIR is set but was not used (${configDir.refused.reason}).` }
           : {}),

@@ -11,17 +11,15 @@ export const CHROME_READS: readonly EarlyRead[] = [
 ]
 
 export const HOME_READS: readonly EarlyRead[] = [
-  { url: '/api/v1/connect/config' },
   { url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } },
   { url: '/api/v1/me/assignments' },
   { url: '/api/v1/me/default-project' },
-  { url: '/api/v1/me/sessions/suggestions' },
+  { url: '/api/v1/me/reporting-lines', query: { axis: 'manager' } },
 ]
 
 export const USAGE_READS: readonly EarlyRead[] = [
   { url: '/api/v1/me/assignments' },
   { url: '/api/v1/me/default-project' },
-  { url: '/api/v1/me/sessions/suggestions' },
 ]
 
 export const USAGE_WINDOW_READS: readonly EarlyRead[] = [
@@ -32,7 +30,6 @@ export const AI_BUDGET_READ: EarlyRead = { url: '/api/v1/me/ai-budget' }
 
 export const M365_MY_USAGE_READ: EarlyRead = { url: '/api/v1/me/m365' }
 export const M365_BALANCE_READ: EarlyRead = { url: '/api/v1/me/m365/balance' }
-export const M365_SUMMARY_READ: EarlyRead = { url: '/api/v1/m365/summary' }
 
 const WINDOW_PARAMS = ['month', 'from', 'to'] as const
 
@@ -45,7 +42,7 @@ export interface EarlyContext {
 function usageReads(ctx: EarlyContext): EarlyRead[] {
   const params = new URLSearchParams(ctx.search ?? '')
   const m365 = ctx.features?.includes('m365-copilot') === true
-  // why(invariant): the activity card reads Microsoft 365 usage with no window whatever the page shows; the usage card asks the same only on the default window.
+  // why(invariant): the tool table and the card it mounts ask for the same Microsoft 365 read with the page's window, so it starts early only on the default one.
   if (WINDOW_PARAMS.some((p) => params.has(p))) {
     return m365 ? [...USAGE_READS, M365_BALANCE_READ, M365_MY_USAGE_READ] : [...USAGE_READS]
   }
@@ -53,11 +50,6 @@ function usageReads(ctx: EarlyContext): EarlyRead[] {
   if (ctx.features?.includes('ai-budget')) reads.push(AI_BUDGET_READ)
   if (m365) reads.push(M365_BALANCE_READ, { ...M365_MY_USAGE_READ, takers: 2 })
   return reads
-}
-
-function homeReads(ctx: EarlyContext): EarlyRead[] {
-  if (!ctx.features?.includes('m365-copilot')) return [...HOME_READS]
-  return [...HOME_READS, M365_SUMMARY_READ, M365_MY_USAGE_READ]
 }
 
 export const EARLY_FETCH_TTL_MS = 10_000
@@ -99,7 +91,7 @@ export function earlyReadsFor(path: string, signedIn: boolean, ctx: EarlyContext
   if (!signedIn) return []
   const bare = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
   if (LAYOUTLESS_PATHS.includes(bare)) return []
-  if (bare === '/') return [...CHROME_READS, ...homeReads(ctx)]
+  if (bare === '/') return [...CHROME_READS, ...HOME_READS]
   if (bare === '/usage') return [...CHROME_READS, ...usageReads(ctx)]
   return CHROME_READS
 }

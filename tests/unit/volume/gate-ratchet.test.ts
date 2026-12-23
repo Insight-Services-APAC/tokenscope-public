@@ -284,6 +284,7 @@ describe('volume seeder', () => {
       'server/api/v1/me/sessions/suggestions.get.ts',
       'server/api/v1/me/sessions/untagged.get.ts',
       'server/api/v1/me/usage.get.ts',
+      'server/api/v1/me/usage/tool.get.ts',
     ])
     for (const r of TODAY_HEAVY_GATE_ROUTES) {
       expect(r.timeCeilingMs, r.id).toBeGreaterThan(0)

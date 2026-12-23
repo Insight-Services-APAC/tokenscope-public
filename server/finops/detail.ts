@@ -3,7 +3,6 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import {
   DOLLAR_LEVERS,
-  FINOPS_MIN_GROUP,
   LEVER_NAMES,
   PROJECT_LEVER_COLUMNS,
   rangeFromHigh,
@@ -12,6 +11,7 @@ import {
   type ProjectLeverColumn,
   type UsdRange,
 } from '../../shared/finops/levers'
+import { aboutThePerson } from '../../shared/finops/opportunities'
 import type {
   PersonFinding,
   PersonOpportunitiesBody,
@@ -20,7 +20,7 @@ import type {
 } from '../../shared/finops/opportunities'
 import type { ServerClock } from '../../shared/reports/clock'
 import { campaignsOverProject } from './campaign-links'
-import { finopsClock, latestLeverDay, namedPeopleOn } from './opportunities'
+import { finopsClock, latestLeverDay } from './opportunities'
 import { leverWindow, pendingPersonIds, PROJECT_SPEND_ROW } from './snapshot'
 
 type Db = PostgresJsDatabase<typeof schema>
@@ -91,10 +91,7 @@ export async function projectOpportunities(
   clock: ServerClock,
   meta: ProjectMeta,
 ): Promise<ProjectOpportunitiesBody> {
-  const [namedPeople, leverDay] = await Promise.all([
-    namedPeopleOn(db),
-    latestLeverDay(db, clock.settledThrough),
-  ])
+  const leverDay = await latestLeverDay(db, clock.settledThrough)
   const rows = leverDay
     ? [
         ...(await db.execute<MemberLeverRow>(sql`
@@ -119,20 +116,6 @@ export async function projectOpportunities(
     members: rows.length,
     spendUsd,
   }
-  const suppressed = !namedPeople && rows.length < FINOPS_MIN_GROUP
-  if (suppressed) {
-    return {
-      clock: finopsClock(clock, leverDay),
-      namedPeople,
-      project: { ...project, spendUsd: 0 },
-      peoplePending,
-      suppressed,
-      combined: null,
-      totals: null,
-      members: null,
-      campaigns,
-    }
-  }
   const totals = {} as Record<ProjectLeverColumn, UsdRange>
   for (const col of PROJECT_LEVER_COLUMNS) {
     const sum = rows.reduce(
@@ -141,24 +124,20 @@ export async function projectOpportunities(
     )
     totals[col.key] = rangeFromHigh(sum)
   }
-  const members: ProjectMemberRow[] | null = namedPeople
-    ? rows
-        .map((r) => ({
-          teammateId: r.teammate_id,
-          name: r.name,
-          spendUsd: Number(r.spend_usd),
-          levers: memberColumns(r),
-          combinedHigh: Number(r.combined_high_usd),
-        }))
-        .sort((a, b) => b.combinedHigh - a.combinedHigh || a.name.localeCompare(b.name))
-        .map(({ combinedHigh: _c, ...m }) => m)
-    : null
+  const members: ProjectMemberRow[] = rows
+    .map((r) => ({
+      teammateId: r.teammate_id,
+      name: r.name,
+      spendUsd: Number(r.spend_usd),
+      levers: memberColumns(r),
+      combinedHigh: Number(r.combined_high_usd),
+    }))
+    .sort((a, b) => b.combinedHigh - a.combinedHigh || a.name.localeCompare(b.name))
+    .map(({ combinedHigh: _c, ...m }) => m)
   return {
     clock: finopsClock(clock, leverDay),
-    namedPeople,
     project,
     peoplePending,
-    suppressed,
     combined: rangeFromHigh(rows.reduce((a, r) => a + Number(r.combined_high_usd), 0)),
     totals,
     members,
@@ -224,6 +203,6 @@ export async function personOpportunities(
       range: rangeFromHigh(row ? high(row, lever) : 0),
     })),
     practiceLevers: (row?.practice_levers ?? []) as PracticeLever[],
-    findings: row?.findings ?? [],
+    findings: (row?.findings ?? []).map((f) => ({ ...f, headline: aboutThePerson(f.headline) })),
   }
 }

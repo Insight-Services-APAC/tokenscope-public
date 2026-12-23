@@ -218,6 +218,70 @@ describe('the people pull', () => {
     expect(await q(`SELECT credits::float AS c FROM unaccounted_usage WHERE tool = 'm365-copilot'`)).toEqual([{ c: 50 }])
   }, 60_000)
 
+  it('one failing day is passed over, counted and named; the older days still arrive', async () => {
+    const older = new Date(Date.parse(DAY) - 86_400_000).toISOString().slice(0, 10)
+    vi.mocked(graph.userUsage).mockImplementation(async (day) =>
+      day === DAY ? { kind: 'failed' as const, detail: 'HTTP 500' } : ok(day === older ? [person('oid-bo', 10)] : []))
+    const r = await runM365PeoplePull(t.db as never, { roster: R })
+    expect(r.days.failed).toBe(1)
+    expect(await q(`SELECT day::text AS day FROM m365_person_day`)).toEqual([{ day: older }])
+    expect(await q(`SELECT permission, last_error, last_good_at IS NOT NULL AS good FROM m365_read_status WHERE read = 'people'`)).toEqual([
+      { permission: 'error', last_error: `${DAY}: HTTP 500`, good: true },
+    ])
+    answer([person('oid-anna', 3000)])
+    await runM365PeoplePull(t.db as never, { roster: R })
+    expect(await q(`SELECT permission, last_error FROM m365_read_status WHERE read = 'people'`)).toEqual([{ permission: 'granted', last_error: null }])
+  }, 60_000)
+
+  it('five failing days in a row stop the days', async () => {
+    vi.mocked(graph.userUsage).mockImplementation(async () => ({ kind: 'failed' as const, detail: 'HTTP 503' }))
+    const r = await runM365PeoplePull(t.db as never, { roster: R })
+    expect(r).toMatchObject({ days: { asked: 5, failed: 5, written: 0 }, stoppedBy: 'failures in a row' })
+    expect(await q(`SELECT last_good_at IS NOT NULL AS good FROM m365_read_status WHERE read = 'people'`)).toEqual([{ good: false }])
+  }, 60_000)
+
+  it.each(['failures in a row', 'deadline'] as const)('a first pull that stops part-way (%s) still counts as good for the days it got', async (stoppedBy) => {
+    let clock = Date.now()
+    let asked = 0
+    vi.mocked(graph.userUsage).mockImplementation(async () => {
+      asked++
+      if (asked <= 2) return ok([person('oid-anna', 10)])
+      if (stoppedBy === 'deadline') clock += 86_400_000
+      return { kind: 'failed' as const, detail: 'HTTP 503' }
+    })
+    const r = await runM365PeoplePull(t.db as never, { roster: R, now: () => clock })
+    expect(r.stoppedBy).toBe(stoppedBy)
+    expect(r.days).toMatchObject({ written: 2, failed: stoppedBy === 'deadline' ? 1 : 5 })
+    const [status] = await q(`SELECT permission, last_error, last_good_at IS NOT NULL AS good FROM m365_read_status WHERE read = 'people'`)
+    expect(status).toMatchObject({ permission: 'error', good: true })
+    expect(status!.last_error).toContain('HTTP 503')
+  }, 60_000)
+
+  it('one person whose sessions cannot be read does not hold up the next', async () => {
+    await t.client`UPDATE teammate SET signed_in_at = now() WHERE id = ${BO}::uuid`
+    answer([person('oid-anna', 4000), person('oid-bo', 3000)])
+    vi.mocked(graph.userSessions).mockImplementation(async (oid) => (oid === 'oid-anna' ? { kind: 'failed' as const, detail: 'HTTP 500' } : ok([session('s-bo', 2600)])))
+    const r = await runM365PeoplePull(t.db as never, { roster: R })
+    expect(r.sessions).toMatchObject({ read: 1, failed: 1, pending: 1 })
+    expect(await q(`SELECT ms_row_id FROM m365_session`)).toEqual([{ ms_row_id: 's-bo' }])
+    expect(await q(`SELECT permission, last_error FROM m365_read_status WHERE read = 'sessions'`)).toEqual([
+      { permission: 'error', last_error: `one person on ${DAY}: HTTP 500` },
+    ])
+  }, 60_000)
+
+  it('six heavy days of one person who cannot be read do not stop the others', async () => {
+    await t.client`UPDATE teammate SET signed_in_at = now() WHERE id = ${BO}::uuid`
+    vi.mocked(graph.userUsage).mockImplementation(async (day) => {
+      const age = Math.round((Date.parse(DAY) - Date.parse(day)) / 86_400_000)
+      return ok(age >= 0 && age < 6 ? [person('oid-anna', 4000), ...(age === 0 ? [person('oid-bo', 3000)] : [])] : [])
+    })
+    vi.mocked(graph.userSessions).mockImplementation(async (oid) => (oid === 'oid-anna' ? { kind: 'failed' as const, detail: 'HTTP 500' } : ok([session('s-bo', 2600)])))
+    const r = await runM365PeoplePull(t.db as never, { roster: R })
+    expect(r.stoppedBy).toBeUndefined()
+    expect(r.sessions).toMatchObject({ read: 1, failed: 1, pending: 6 })
+    expect(vi.mocked(graph.userSessions).mock.calls.filter(([oid]) => oid === 'oid-anna')).toHaveLength(1)
+  }, 60_000)
+
   it('the switch turned off during the run leaves nothing written', async () => {
     vi.mocked(graph.userUsage).mockImplementation(async (day) => {
       await t.client`UPDATE preview_feature_setting SET m365_copilot = false`
@@ -270,6 +334,23 @@ describe('the limits read', () => {
     expect(await q(`SELECT count(*)::int AS n FROM m365_policy`)).toEqual([{ n: 2 }])
     expect(await q(`SELECT 1 FROM m365_policy_member`)).toEqual([])
     expect(await q(`SELECT policies, groups FROM m365_policy_read`)).toEqual([{ policies: 'ok', groups: 'denied' }])
+  }, 60_000)
+
+  it('one policy whose group cannot be read keeps its members, and the others are read', async () => {
+    const policy = (id: string) => ({ '@odata.type': '#microsoft.graph.selectedGroupsSpendingPolicy' as const, id, displayName: id, status: 'enabled', periodLimit: 10_000, perUserLimit: limited })
+    vi.mocked(graph.spendingPolicies).mockImplementation(async () => ok([policy('p1'), policy('p3')]))
+    vi.mocked(graph.policyGroups).mockImplementation(async (id) => ok([{ id: `g-${id}` }]))
+    vi.mocked(graph.groupUserIds).mockImplementation(async (id) => ok([{ id: id === 'g-p1' ? 'oid-anna' : 'oid-stranger' }]))
+    await runM365PeoplePull(t.db as never, { roster: R })
+    await t.client`UPDATE m365_policy_read SET read_at = now() - interval '2 days'`
+    vi.mocked(graph.groupUserIds).mockImplementation(async (id) => (id === 'g-p1' ? { kind: 'failed' as const, detail: 'HTTP 500' } : ok([{ id: 'oid-anna' }])))
+    const r = await runM365PeoplePull(t.db as never, { roster: R })
+    expect(r.limits).toBe('partial')
+    expect(await q(`SELECT policy_id, teammate_id::text AS id FROM m365_policy_member ORDER BY 1`)).toEqual([
+      { policy_id: 'p1', id: ANNA },
+      { policy_id: 'p3', id: ANNA },
+    ])
+    expect(await q(`SELECT permission FROM m365_read_status WHERE read = 'policy_groups'`)).toEqual([{ permission: 'error' }])
   }, 60_000)
 
   it('a refused policy read keeps what was there and says so', async () => {

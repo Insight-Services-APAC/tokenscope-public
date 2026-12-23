@@ -15,6 +15,7 @@ export const LOCK_NAMESPACE = {
   // why(invariant): one Copilot enterprise-day's rows are replaced in one transaction, taken after the reconciliation_record table lock and alone (docs/design/copilot-day-correction.md).
   copilotDay: 11,
   openAiDay: 12,
+  rateCard: 13,
 } as const
 
 export type LockNamespace = keyof typeof LOCK_NAMESPACE

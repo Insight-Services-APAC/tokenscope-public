@@ -293,6 +293,12 @@ function busiestNodes(root: PlanNode, top = 4): string[] {
 
 const SLOW_ROUTE_MS = 4000
 
+export function listLength(body: unknown, key: string): number {
+  const list = (body as Record<string, unknown> | null | undefined)?.[key]
+  if (!Array.isArray(list)) throw new Error(`the answer has no list called ${key}`)
+  return list.length
+}
+
 export function largestList(body: unknown): number {
   if (typeof body === 'string') {
     const lines = body.split('\n').filter((l) => l.trim().length > 0).length
@@ -395,7 +401,7 @@ export async function runGateRoute(
   }
   result.ms = Math.round(performance.now() - t0)
   const sent = capture.drain()
-  result.largestList = largestList(body)
+  result.largestList = typeof route.peopleList === 'string' ? listLength(body, route.peopleList) : largestList(body)
   result.bytes = Buffer.byteLength(typeof body === 'string' ? body : (JSON.stringify(body) ?? ''), 'utf8')
 
   const seq = new Set<string>()

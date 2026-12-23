@@ -59,6 +59,24 @@ export default defineEventHandler(async (event) => {
 
     if (cur.provider === 'openai') {
       await tx.execute(sql`SELECT id FROM provider_enterprise WHERE id = ${id}::uuid FOR UPDATE`)
+      // why(invariant): the bill rows go with the workspace, so one whose bill was ever charged stays, or past months would lose money. The row lock above is the one the bill writer and the charging switch take.
+      const [bill] = await tx.execute<{ charged: boolean }>(sql`
+        SELECT p.openai_charged <> '{}'::datemultirange
+               OR EXISTS (SELECT 1 FROM openai_workspace_bill_day b WHERE b.connection_id = p.id AND b.charged) AS charged
+          FROM provider_enterprise p WHERE p.id = ${id}::uuid`)
+      if (bill?.charged) {
+        throw createError({
+          statusCode: 409,
+          statusMessage: 'Workspace has charged costs',
+          data: {
+            type: 'https://tokenscope.example.com/errors/conflict',
+            title: 'Workspace has charged costs',
+            status: 409,
+            detail:
+              'Business Units have been charged for this workspace, and deleting it would take those costs out of past months. Edit it and set Usage source to "Local usage only" instead: that stops the reading and keeps the history.',
+          },
+        })
+      }
     }
     const openAiDays = cur.provider === 'openai' ? await storedOpenAiDays(tx, id) : []
     let deleted: Awaited<ReturnType<typeof tx.execute<{ id: string }>>>

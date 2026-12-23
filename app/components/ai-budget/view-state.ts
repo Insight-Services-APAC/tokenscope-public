@@ -3,6 +3,7 @@ import { fmtPct, fmtUsd } from '../../composables/useFormat'
 import { AI_BUDGET_VIEWS, type AiBudgetView } from '#shared/alerts/budget-links'
 import type { AiBudgetAudienceKind } from '#shared/auth/report-visibility'
 import type { BudgetStatus, FigureClass } from '#shared/ai-budget/types'
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import { codexLowerBoundPct, codexLowerBoundUsd } from '#shared/usage/openai-surface'
 
 export interface AiBudgetSelection {
@@ -102,6 +103,14 @@ export function codexUsdText(usd: number | null, unpriced: boolean): string {
   if (!unpriced) return fmtUsd(usd)
   const floor = codexLowerBoundUsd(usd)
   return floor === 0 ? 'Unknown' : `at least ${fmtUsd(floor)}`
+}
+
+// why(invariant): billed spend in whole dollars: Unknown when OpenAI priced none of it, "at least" and rounded down when it priced only part. One that may also fall is "(incomplete)".
+export function spendText(usd: number | null | undefined, incomplete?: ChargeGap | boolean): string {
+  if (!incomplete) return fmtUsd(usd, { whole: true })
+  if (incomplete === 'may-fall' && usd != null) return `${fmtUsd(usd, { whole: true })} (incomplete)`
+  if (usd === null || usd === undefined || usd < 1) return codexUsdText(usd ?? null, true)
+  return `at least ${fmtUsd(Math.floor(usd), { whole: true })}`
 }
 
 export function lowerBoundPctText(usd: number, budgetUsd: number): string {

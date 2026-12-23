@@ -154,9 +154,16 @@ every MCP client supports tools + prompts, so this is the cross-client surface.
   (membership, ended budget, archive floor, ownership), and a session that
   cannot change is skipped with its reason while the rest of the group applies.
   A group's activity relabels the whole of a session used in the last 7 days,
-  from its first row, as the person's own word, and outranks every other source;
+  from its first row up to the moment it is applied, as the person's own word, and
+  outranks every other source there. It never labels later work: from that moment
+  the label that was in force before comes back with its own source, or the folder's
+  default activity (the person's own `.claude/settings.local.json`) as a detected label when there was none (a Release label
+  comes back as unlabelled, so the work item does not read as delivered), and the
+  session's own tag from `tag_session` or Home is not changed.
   `set_work` with source `person` reaches back 7 days too, and the other sources
-  keep 24 hours. Each applied group writes one `sessions-reclassified` audit
+  keep 24 hours, but never before the session's last change. A reclassify is such
+  a change, so to give part of a session another activity, reclassify first and
+  label what follows; the time before the reclassify is one activity. Each applied group writes one `sessions-reclassified` audit
   event (reason, session ids, budget, activity, the amounts that left each
   budget), and `session-tagged` events carry `previous_project_id`.
 - **MCP skills** (clients that support MCP skills, Claude Code among them): `setup`,
@@ -254,6 +261,13 @@ this. A per-repo `project.code_hash` cannot ride a user-wide variable, so Deskto
 sessions arrive untagged and are tagged per session. Managed settings with the same two keys are Claude
 Code's documented organisation-wide route; it is not verified for TokenScope, and
 Claude Code issue [#16870](https://github.com/anthropics/claude-code/issues/16870) reports managed `extraKnownMarketplaces` being ignored.
+
+**Only managed hooks allowed.** With `allowManagedHooksOnly` in managed settings, Claude
+Code skips this plugin's hooks unless the same managed settings force-enable it
+(`"enabledPlugins": { "tokenscope@tokenscope": true }`). A connected device keeps sending
+usage, but a device that should connect with an enrolment secret never does, the kind of
+work is not detected and a repo's `.tokenscope` tag is not set up. The plugin's README
+lists what stops ("When only managed hooks may run"), and `/tokenscope:status` says so.
 
 **Fallback: install from Git.** `/plugin marketplace add <owner>/<repo>`, where
 `<owner>/<repo>` is the repository that carries your deployment's plugin (see

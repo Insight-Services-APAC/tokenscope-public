@@ -59,7 +59,12 @@ export function classifySmtpError(e: unknown): MailRefusal {
   const first = command.split(/[\s:]/)[0] ?? ''
   const verb = VERBS[first] ?? first
   const detail = reply ? `SMTP ${reply}${verb ? ` at ${verb}` : ''}` : code || 'unknown error'
-  if (reply !== null && reply >= 400 && reply < 500) return new MailRefusal('temporary', detail, 'smtp')
+  if (reply !== null && reply >= 400 && reply < 500) {
+    const later = new MailRefusal('temporary', detail, 'smtp')
+    // why(provider): 421 closes the connection whatever the command (RFC 5321 4.2.1), so it is never about one recipient.
+    later.oneRecipient = verb === 'RCPT TO' && reply !== 421
+    return later
+  }
   if (code === 'EAUTH' || reply === 535 || reply === 534 || reply === 530 || command.startsWith('AUTH')) {
     return new MailRefusal('auth', detail, 'smtp')
   }

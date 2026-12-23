@@ -18,7 +18,7 @@ export interface AdapterScope {
 
 export type AdapterFactory = (db: Db, scope: AdapterScope) => Adapter
 
-export type IdentityResolver = (db: Db) => Promise<{ provider: ReconcileProvider; upserts: number }>
+export type IdentityResolver = (db: Db) => Promise<{ provider: ReconcileProvider; upserts: number; failed: string[]; noCredential: number }>
 
 export const ADAPTER_FACTORIES: Partial<Record<ReconcileProvider, AdapterFactory>> = {
   anthropic: createAnthropicAdapter,

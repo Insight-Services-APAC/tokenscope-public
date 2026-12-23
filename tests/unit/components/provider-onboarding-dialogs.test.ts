@@ -295,6 +295,88 @@ describe('ProviderEnterpriseDialog — OpenAI coverage setup', () => {
     const [, args] = fetchMock.mock.calls[0]!
     expect(args.body).not.toHaveProperty('provider')
   })
+
+  const openCharging = async (over: Record<string, unknown>) => {
+    const fetchMock = vi.fn().mockResolvedValue({ id: existing.id })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(ProviderEnterpriseDialog, {
+      props: { open: true, target: { ...existing, ...over }, chargingMonthStart: '2027-01-01' },
+    })
+    await flushPromises()
+    const charge = () => wrapper.get<HTMLInputElement>('[data-testid="pe-openai-charge"]')
+    const note = () => wrapper.get('[data-testid="pe-openai-charge-note"]').text()
+    const save = async () => {
+      await wrapper.get('[data-testid="pe-submit"]').trigger('click')
+      await flushPromises()
+      return fetchMock.mock.calls[0]?.[1].body as Record<string, unknown>
+    }
+    return { wrapper, charge, note, save }
+  }
+
+  it('charging is off by default, and turning it on names the month the server gave', async () => {
+    const { charge, note, save } = await openCharging({ openaiBillingPlan: 'enterprise-usd' })
+    expect(charge().element.checked).toBe(false)
+    expect(note()).toBe("Charges from 1 January 2027. Earlier months don't change. Only for the Enterprise dollar plan.")
+    await charge().setValue(true)
+    expect(await save()).toMatchObject({ billing: 'billed', chargingMonthStart: '2027-01-01' })
+  })
+
+  it('sends no month when the switch stays as it was', async () => {
+    const { save } = await openCharging({ openaiBillingPlan: 'enterprise-usd', billing: 'billed', openaiChargedFrom: '2026-10-01' })
+    expect(await save()).not.toHaveProperty('chargingMonthStart')
+  })
+
+  it('when the month has moved, shows the new one and saves it on the second try', async () => {
+    const { wrapper, charge, note, save } = await openCharging({ openaiBillingPlan: 'enterprise-usd' })
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce({ statusCode: 409, data: { data: { detail: 'moved', chargingMonthStart: '2027-02-01' } } })
+      .mockResolvedValue({ id: existing.id })
+    vi.stubGlobal('$fetch', fetchMock)
+    await charge().setValue(true)
+    await save()
+    expect(wrapper.emitted('saved')).toBeUndefined()
+    expect(note()).toContain('Charges from 1 February 2027.')
+    expect(wrapper.get('[data-testid="provider-enterprise-error"]').text()).toBe(
+      "A new month has started, so nothing was saved. OpenAI's bill would now be charged from 1 February 2027. Save again to confirm.",
+    )
+    await save()
+    expect(fetchMock.mock.calls[1]![1].body).toMatchObject({ billing: 'billed', chargingMonthStart: '2027-02-01' })
+    expect(wrapper.emitted('saved')).toHaveLength(1)
+  })
+
+  it.each(['enterprise-credits', 'unconfirmed'])('the switch cannot be used on the %s plan', async (plan) => {
+    const { charge, save } = await openCharging({ openaiBillingPlan: plan })
+    expect(charge().element.disabled).toBe(true)
+    expect((await save()).billing).toBe('tracked')
+  })
+
+  it('a charged workspace says since when, and turning it off keeps the earlier months', async () => {
+    const { charge, note, save } = await openCharging({ openaiBillingPlan: 'enterprise-usd', billing: 'billed', openaiChargedFrom: '2026-10-01' })
+    expect(charge().element.checked).toBe(true)
+    expect(note()).toContain('Charged from 1 October 2026.')
+    await charge().setValue(false)
+    expect(note()).toContain('Stops charging from 1 January 2027. Earlier months keep what they were charged.')
+    expect((await save()).billing).toBe('tracked')
+  })
+
+  it('changing a charged workspace to another plan turns charging off in the same save', async () => {
+    const { wrapper, note, save } = await openCharging({ openaiBillingPlan: 'enterprise-usd', billing: 'billed', openaiChargedFrom: '2026-10-01' })
+    await wrapper.get('[data-testid="pe-openai-plan"]').setValue('enterprise-credits')
+    expect(note()).toContain('Stops charging from the day you save this plan. Earlier days keep what they were charged.')
+    const body = await save()
+    expect(body).not.toHaveProperty('chargingMonthStart')
+    expect(body.billing).toBe('tracked')
+    expect(body.openaiBillingPlan).toBe('enterprise-credits')
+  })
+
+  it('a new workspace has no switch and sends no billing', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ id: existing.id })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(ProviderEnterpriseDialog, { props: { open: true, target: null } })
+    await flushPromises()
+    await wrapper.get('[data-testid="pe-provider"]').setValue('openai')
+    expect(wrapper.find('[data-testid="pe-openai-charging"]').exists()).toBe(false)
+  })
 })
 
 describe('OpenAI connection verification', () => {

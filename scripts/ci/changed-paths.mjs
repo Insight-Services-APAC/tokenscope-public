@@ -17,7 +17,7 @@ export const PLUGIN_PATHS = [
   /^server\/azure\//,
   /^server\/usage\/codex-thread-interval\.ts$/,
   /^tools\/fake-azure-monitor\//,
-  /^server\/utils\/(resilient-fetch|redact-probe-error|mcp|skill-prompts\.gen)\.ts$/,
+  /^server\/utils\/(resilient-fetch|read-capped|redact-probe-error|mcp|skill-prompts\.gen)\.ts$/,
   /^shared\/(identity\/email|schemas\/display-text|observability\/probe-error-reason|projects\/repo-fingerprint)\.ts$/,
   /^shared\/usage\/(openai-surface|lanes)\.ts$/,
   /^package(-lock)?\.json$/,
@@ -27,9 +27,12 @@ export const PLUGIN_PATHS = [
   /^\.github\/workflows\/ci\.yml$/,
 ]
 
-// why(perf): the volume gate takes a quarter of an hour, so a pull request runs it only for schema, migration and index changes and for the gate itself; main runs it nightly when NIGHTLY_GATE_PATHS changed (volume-gate-nightly.yml) and before each release.
+// why(perf): the volume gate takes a quarter of an hour, so a pull request runs it only for schema, migration and index changes, for the reads behind every spend page, Home and My usage (a slower read there once reached main unseen), and for the gate itself; main runs it nightly when NIGHTLY_GATE_PATHS changed (volume-gate-nightly.yml) and before each release.
 export const VOLUME_PATHS = [
   /^drizzle\//,
+  /^server\/usage\/spend\//,
+  /^server\/usage\/(rollup-gate|me-usage-spend|allowance-ask)\.ts$/,
+  /^server\/utils\/me-queries\.ts$/,
   /^tests\/volume\//,
   /^tests\/integration\/volume\//,
   /^tests\/integration\/helpers\/volume\.ts$/,
@@ -42,6 +45,8 @@ export const NIGHTLY_GATE_PATHS = [
   /^server\//,
   /^app\//,
   /^shared\//,
+  /^tests\/integration\/helpers\//,
+  /^vitest\.config\.ts$/,
   /^package(-lock)?\.json$/,
 ]
 

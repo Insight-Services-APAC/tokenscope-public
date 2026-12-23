@@ -8,8 +8,9 @@ import BudgetStatusChip from './BudgetStatusChip.vue'
 import BudgetUnitChanges from './BudgetUnitChanges.vue'
 import { fmtUsd } from '../../composables/useFormat'
 import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
+import { BILL_PROVIDERS } from '#shared/usage/provider-capabilities'
 import type { AiBudgetUnits, FigureClass, UnitFigure, UnitPanel } from '#shared/ai-budget/types'
-import { CLASS_LABEL, monthName, TOOL_COLOUR } from './view-state'
+import { CLASS_LABEL, monthName, spendText, TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{
   data: AiBudgetUnits
@@ -25,8 +26,11 @@ const title = computed(() =>
 )
 const classLabel = (f: UnitFigure) => CLASS_LABEL[f.class as FigureClass] ?? f.class
 const colourOf = (t: string) => TOOL_COLOUR[t as keyof typeof TOOL_COLOUR] ?? 'var(--lane-other)'
+// why(provider): an unfinished Copilot bill has its own mark and a firm figure; only a tool that can leave a line without a price makes its figure a floor.
+const figureText = (f: UnitFigure) => (hasFloor(f) ? spendText(f.usd, true) : usd(f.usd))
+const hasFloor = (f: UnitFigure) => !f.complete && f.tool in BILL_PROVIDERS && BILL_PROVIDERS[f.tool as keyof typeof BILL_PROVIDERS].unpricedLines
 const barWidth = (n: number, of: number) => (of > 0 ? `${Math.min(100, Math.max(0, (n / of) * 100))}%` : '0%')
-const maxSpent = computed(() => Math.max(0, ...props.data.units.map((u) => u.spent_usd)))
+const maxSpent = computed(() => Math.max(0, ...props.data.units.map((u) => u.spent_usd ?? 0)))
 const panel = computed(() => props.data.selected_unit)
 const panelUnit = computed(() => props.data.units.find((u) => u.unit_id === panel.value?.unit_id) ?? null)
 const hasMicrosoft = computed(() => props.data.units.some((u) => u.figures.some((f) => f.estimated)))
@@ -122,11 +126,11 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
                 </td>
                 <td class="py-2 pr-3 min-w-[220px]">
                   <div class="flex h-2.5 rounded-full overflow-hidden bg-calm-2" aria-hidden="true">
-                    <span v-for="f in u.figures" :key="f.tool" class="block h-full" :style="{ width: barWidth(f.usd, maxSpent), background: colourOf(f.tool) }" />
+                    <span v-for="f in u.figures" :key="f.tool" class="block h-full" :style="{ width: barWidth(f.usd ?? 0, maxSpent), background: colourOf(f.tool) }" />
                   </div>
                   <ul class="list-none p-0 mt-1 space-y-0.5">
                     <li v-for="f in u.figures" :key="f.tool" class="text-[12px]" :data-testid="`ai-budget-figure-${f.tool}`">
-                      <span class="inline-block w-2 h-2 rounded-full mr-1" :style="{ background: colourOf(f.tool) }" aria-hidden="true" />{{ f.label }} <span class="tabular-nums font-semibold">{{ usd(f.usd) }}</span>
+                      <span class="inline-block w-2 h-2 rounded-full mr-1" :style="{ background: colourOf(f.tool) }" aria-hidden="true" />{{ f.label }} <span class="tabular-nums font-semibold">{{ figureText(f) }}</span>
                       <span class="text-carbon-2"> · {{ classLabel(f) }}</span>
                       <EstimatedBadge v-if="f.estimated" class="ml-1" />
                       <span v-if="f.unclassified_usd > 0" class="text-carbon-2" data-testid="ai-budget-unclassified"> · {{ usd(f.unclassified_usd) }} unclassified, never charged</span>
@@ -135,7 +139,7 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
                     </li>
                   </ul>
                 </td>
-                <td class="py-2 pr-3 text-right tabular-nums font-semibold">{{ usd(u.billed_usd) }}</td>
+                <td class="py-2 pr-3 text-right tabular-nums font-semibold">{{ spendText(u.billed_usd, u.spend_incomplete) }}</td>
                 <td v-if="hasMicrosoft" class="py-2 pr-3 text-right tabular-nums">{{ usd(u.indicative_usd) }}</td>
                 <td class="py-2 pr-3 text-right tabular-nums">{{ usd(u.month_forecast_usd) }}</td>
                 <td class="py-2">
@@ -151,7 +155,7 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
                     <template v-if="l.funding_report_behind">The funding report has not caught up.</template>
                     <template v-else>What the {{ l.label }} bill does not place in a {{ BU_LABEL }}.</template>
                   </td>
-                  <td class="py-2 pr-3 text-right tabular-nums">{{ l.estimated ? '' : usd(l.usd) }}</td>
+                  <td class="py-2 pr-3 text-right tabular-nums">{{ l.estimated ? '' : spendText(l.usd, l.spend_incomplete) }}</td>
                   <td v-if="hasMicrosoft" class="py-2 pr-3 text-right tabular-nums">{{ l.estimated ? usd(l.usd) : '' }}</td>
                   <td class="py-2 pr-3" /><td class="py-2" />
                 </tr>
@@ -160,7 +164,7 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
                 <th scope="row" class="py-2 pr-3 text-left">All {{ BU_LABEL_PLURAL }}</th>
                 <td class="py-2 pr-3 text-right tabular-nums">{{ usd(data.totals.budget_usd) }}</td>
                 <td class="py-2 pr-3" />
-                <td class="py-2 pr-3 text-right tabular-nums">{{ usd(data.totals.billed_usd) }}</td>
+                <td class="py-2 pr-3 text-right tabular-nums">{{ spendText(data.totals.billed_usd, data.totals.spend_incomplete) }}</td>
                 <td v-if="hasMicrosoft" class="py-2 pr-3 text-right tabular-nums">{{ usd(data.totals.indicative_usd) }}</td>
                 <td class="py-2 pr-3" /><td class="py-2" />
               </tr>
@@ -171,7 +175,7 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
             <ul class="list-none p-0 mt-2 space-y-1">
               <li v-for="r in data.reconciliation" :key="r.tool" :data-testid="`ai-budget-reconciliation-${r.tool}`">
                 <template v-if="fundingBehind(r.tool)">{{ r.label }}: the funding report has not caught up, so the {{ BU_LABEL_PLURAL }} ({{ usd(r.units_usd) }}) are not compared with the company line yet.</template>
-                <template v-else>{{ r.label }}: {{ usd(r.units_usd) }} in {{ BU_LABEL_PLURAL }} + {{ usd(r.unallocated_usd) }} not in one = {{ usd(r.total_usd) }}</template>
+                <template v-else>{{ r.label }}: {{ spendText(r.units_usd, r.units_incomplete) }} in {{ BU_LABEL_PLURAL }} + {{ spendText(r.unallocated_usd, r.unallocated_incomplete) }} not in one = {{ spendText(r.total_usd, r.spend_incomplete) }}</template>
               </li>
             </ul>
           </details>
@@ -195,7 +199,7 @@ const fundingBehind = (tool: string): boolean => props.data.unallocated?.some((l
         <ul class="list-none p-0 m-0 divide-y divide-calm-2">
           <li v-for="f in panel.figures" :key="f.tool" class="py-1.5 flex justify-between gap-2 text-sm">
             <span><span class="inline-block w-2 h-2 rounded-full mr-1" :style="{ background: colourOf(f.tool) }" aria-hidden="true" />{{ f.label }} <span class="text-[12px] text-carbon-2">· {{ classLabel(f) }}</span><EstimatedBadge v-if="f.estimated" class="ml-1" /></span>
-            <span class="tabular-nums font-semibold">{{ usd(f.usd) }}</span>
+            <span class="tabular-nums font-semibold">{{ figureText(f) }}</span>
           </li>
         </ul>
         <h4 class="text-[11px] font-bold uppercase tracking-[1px] text-carbon-2 mt-3">Top projects</h4>

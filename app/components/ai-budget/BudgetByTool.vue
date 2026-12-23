@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import { computed } from 'vue'
 import UiCard from '../ui/Card.vue'
 import EstimatedBadge from '../m365/EstimatedBadge.vue'
@@ -7,7 +8,7 @@ import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { formatCredits } from '../m365/types'
 import UiBadge from '../ui/Badge.vue'
 import type { AiBudgetTools, ClaudePanel, CodexPanel, GithubPanel, MicrosoftPanel } from '#shared/ai-budget/types'
-import { codexUsdText, monthName, noBillCell, noForecastText, TOOL_COLOUR } from './view-state'
+import { codexUsdText, monthName, noBillCell, noForecastText, spendText, TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{ data: AiBudgetTools }>()
 
@@ -32,9 +33,15 @@ const github = (p: unknown) => p as GithubPanel
 const microsoft = (p: unknown) => p as MicrosoftPanel
 const codex = (p: unknown) => p as CodexPanel
 const spentText = (p: AiBudgetTools['panels'][number]) =>
-  p.shape === 'indicative-usage' ? codexUsdText(p.codex.indicative_usd, p.codex.unpriced_months.length > 0) : p.no_bill ? noBillCell(p.not_chargeable_note) : usd(p.spent_year_usd)
-const monthSpentText = (p: AiBudgetTools['panels'][number], month: string, spent: number | null) =>
-  p.shape === 'indicative-usage' ? codexUsdText(spent, p.codex.unpriced_months.includes(month)) : spent === null ? noBillCell(p.not_chargeable_note) : usd(spent)
+  p.shape === 'indicative-usage' ? codexUsdText(p.codex.indicative_usd, p.codex.unpriced_months.length > 0) : p.no_bill ? noBillCell(p.not_chargeable_note) : spendText(p.spent_year_usd, p.spend_incomplete)
+const shapeNote = (p: AiBudgetTools['panels'][number]) =>
+  p.shape === 'indicative-usage' && p.codex.bill_unpriced ? 'Bill read, no prices yet: attributed usage at TokenScope rates' : SHAPE_NOTE[p.shape]
+// why(invariant): a month OpenAI's bill holds no line or no price for is unknown; only a tool with no bill at all waits for one.
+const monthSpentText = (p: AiBudgetTools['panels'][number], month: string, spent: number | null, incomplete?: ChargeGap) =>
+  p.shape === 'indicative-usage' ? codexUsdText(spent, p.codex.unpriced_months.includes(month)) : p.no_bill ? noBillCell(p.not_chargeable_note) : spent === null ? 'Unknown' : spendText(spent, incomplete)
+// why(invariant): a month with no line of a read bill, and no use that went unread, is not an unknown amount.
+const nothingBilled = (p: AiBudgetTools['panels'][number], m: AiBudgetTools['panels'][number]['chart'][number]): boolean =>
+  p.shape !== 'indicative-usage' && !p.no_bill && m.spent_usd === null && !m.spend_incomplete && m.month !== p.month.month
 const hasMicrosoft = computed(() => props.data.panels.some((p) => p.tool === 'microsoft'))
 const directionText = computed(() => {
   const f = props.data.footer
@@ -61,11 +68,11 @@ const directionText = computed(() => {
             <span class="inline-block w-3 h-3 rounded-full" :style="{ background: TOOL_COLOUR[p.tool] }" aria-hidden="true" />
             {{ p.label }}
             <EstimatedBadge v-if="p.tool === 'microsoft'" />
-            <UiBadge v-else-if="p.tool === 'openai'" kind="rag-amber" data-testid="ai-budget-indicative-badge">indicative</UiBadge>
+            <UiBadge v-else-if="p.shape === 'indicative-usage'" kind="rag-amber" data-testid="ai-budget-indicative-badge">indicative</UiBadge>
           </h3>
           <BudgetStatusChip :status="p.status" :over-by-usd="p.over_by_usd" />
         </div>
-        <p class="text-[13px] text-carbon-2 mb-3">{{ SHAPE_NOTE[p.shape] }}</p>
+        <p class="text-[13px] text-carbon-2 mb-3">{{ shapeNote(p) }}</p>
 
         <dl class="grid grid-cols-3 gap-2 text-sm mb-1">
           <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Budget</dt><dd class="font-bold tabular-nums">{{ usd(p.budget_year_usd) }}</dd></div>
@@ -82,9 +89,9 @@ const directionText = computed(() => {
         <div class="mt-3">
           <div class="flex justify-between text-sm font-semibold">
             <span>{{ monthName(p.month.month) }}</span>
-            <span class="tabular-nums" :data-testid="`ai-budget-panel-month-${p.tool}`">{{ monthSpentText(p, p.month.month, p.month.spent_usd) }}<template v-if="p.month.budget_usd !== null"> of {{ usd(p.month.budget_usd) }}</template></span>
+            <span class="tabular-nums" :data-testid="`ai-budget-panel-month-${p.tool}`">{{ monthSpentText(p, p.month.month, p.month.spent_usd, p.month.spend_incomplete) }}<template v-if="p.month.budget_usd !== null"> of {{ usd(p.month.budget_usd) }}</template></span>
           </div>
-          <div class="h-2.5 bg-calm-2 rounded-full overflow-hidden my-1" role="progressbar" aria-valuemin="0" :aria-valuemax="p.month.budget_usd ?? 0" :aria-valuenow="p.month.spent_usd ?? 0" :aria-valuetext="`${monthSpentText(p, p.month.month, p.month.spent_usd)}${p.month.spent_usd !== null && p.month.budget_usd !== null ? ' of ' + usd(p.month.budget_usd) : ''}`">
+          <div class="h-2.5 bg-calm-2 rounded-full overflow-hidden my-1" role="progressbar" aria-valuemin="0" :aria-valuemax="p.month.budget_usd ?? 0" :aria-valuenow="p.month.spent_usd ?? 0" :aria-valuetext="`${monthSpentText(p, p.month.month, p.month.spent_usd, p.month.spend_incomplete)}${p.month.spent_usd !== null && p.month.budget_usd !== null ? ' of ' + usd(p.month.budget_usd) : ''}`">
             <div class="h-full" :style="{ width: bar(p.month.spent_usd ?? 0, p.month.budget_usd), background: TOOL_COLOUR[p.tool] }" />
           </div>
           <div class="text-[12px] text-carbon-2">{{ p.month.days_left }} days left in the month</div>
@@ -98,14 +105,14 @@ const directionText = computed(() => {
             <tbody>
               <tr v-for="m in p.chart" :key="m.month" class="border-t border-calm-2">
                 <th scope="row" class="py-1 text-left font-medium">{{ monthName(m.month) }}</th>
-                <td class="py-1 text-right">{{ monthSpentText(p, m.month, m.spent_usd) }}</td>
+                <td class="py-1 text-right">{{ nothingBilled(p, m) ? '–' : monthSpentText(p, m.month, m.spent_usd, m.spend_incomplete) }}</td>
                 <td class="py-1 text-right">{{ usd(m.budget_usd) }}</td>
               </tr>
             </tbody>
           </table>
         </details>
 
-        <template v-if="p.shape === 'metered'">
+        <template v-if="p.shape === 'metered' && 'people_active_month' in p">
           <div class="mt-3 text-sm" data-testid="ai-budget-claude-people">
             <span class="font-semibold">People active this month:</span> {{ claude(p).people_active_month }}
             <template v-if="claude(p).seats_entered !== null"> · {{ claude(p).seats_entered }} seats on the rate plan</template>
@@ -143,7 +150,7 @@ const directionText = computed(() => {
           <p v-else class="mt-3 text-[12px] text-carbon-2" data-testid="ai-budget-unused-list-admins">The names of the unused seats are shown to admins.</p>
         </template>
 
-        <template v-else-if="p.shape === 'indicative-usage'" />
+        <template v-else-if="p.shape === 'indicative-usage' || p.shape === 'metered'" />
 
         <template v-else>
           <div class="mt-3 text-sm space-y-2" data-testid="ai-budget-microsoft-pool">
@@ -189,7 +196,7 @@ const directionText = computed(() => {
         Tool budgets {{ usd(data.footer.tool_budgets_usd) }} · company budget {{ usd(data.footer.company_budget_usd) }}. {{ directionText }}
       </p>
       <p class="text-sm text-carbon-2 mt-1">
-        Spent {{ usd(data.footer.spent_usd) }}<template v-if="hasMicrosoft"> (Microsoft 365 Copilot is an estimate)</template>
+        Spent {{ spendText(data.footer.spent_usd, data.footer.spend_incomplete) }}<template v-if="hasMicrosoft"> (Microsoft 365 Copilot is an estimate)</template>
         · forecast {{ data.footer.forecast_usd === null ? 'not available yet' : usd(data.footer.forecast_usd) }}
         <template v-if="data.footer.left_out?.length"> · leaves out {{ data.footer.left_out.join(', ') }}: no bill received yet</template>
         <template v-for="n in data.footer.not_chargeable ?? []" :key="n.tool"> · leaves out {{ n.label }}: {{ n.note }}</template>

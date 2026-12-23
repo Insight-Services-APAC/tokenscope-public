@@ -64,6 +64,7 @@ const sessionFor = (teammateId: string, role: string, email: string, inRegion?: 
 interface MeResp {
   authenticated: boolean
   reporting?: { visible: boolean; scope: 'cost-centre' | null }
+  finops?: boolean
 }
 const call = async (s: Session) => (await handler(ev(s))) as unknown as MeResp
 
@@ -207,6 +208,20 @@ describe('GET /auth/me — reporting nav verdict', () => {
       VALUES (${grantedId}::uuid, 'operational')`
     const r = await call(sessionFor(grantedId, 'developer', 'granted@n.test'))
     expect(r.reporting).toEqual({ visible: true, scope: null })
+  })
+
+  it('the FinOps entry: an Admin by role, a finops grant holder of any role, and nobody else', async () => {
+    const finopsOf = async (id: string, role: string) => (await call(sessionFor(id, role, `${role}@n.test`))).finops
+    const ghost = '9a1e0000-0000-4000-8000-00000000beef'
+    expect(await finopsOf(ghost, 'platform-admin')).toBe(true)
+    for (const role of ['developer', 'manager', 'admin']) expect(await finopsOf(strangerId, role), role).toBe(false)
+    const [grant] = await t.client<{ id: string }[]>`
+      INSERT INTO report_access_grant (teammate_id, permission) VALUES (${strangerId}::uuid, 'finance') RETURNING id::text AS id`
+    expect(await finopsOf(strangerId, 'developer')).toBe(false)
+    await t.client`UPDATE report_access_grant SET permission = 'finops' WHERE id = ${grant!.id}::uuid`
+    for (const role of ['developer', 'manager', 'admin']) expect(await finopsOf(strangerId, role), role).toBe(true)
+    await t.client`UPDATE report_access_grant SET revoked_at = now(), revoked_by = ${ownerId}::uuid WHERE id = ${grant!.id}::uuid`
+    expect(await finopsOf(strangerId, 'developer')).toBe(false)
   })
 
   it('ownership of a RETIRED unit is not ownership', async () => {

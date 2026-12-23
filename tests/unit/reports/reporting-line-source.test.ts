@@ -12,15 +12,15 @@ const text = (q: ReturnType<typeof sql>) => new PgDialect().sqlToQuery(q).sql
 describe('reporting line sources', () => {
   it('billed reads the chargeable bill view, not the provider lane', () => {
     const q = text(billedSourceSql(sql`TRUE`, win))
-    expect(q).toContain('v_finance_bill_chargeback')
+    expect(q).toContain('v_bill_line')
     expect(q).not.toContain('provider_usage_fact')
-    expect(q).toContain('GROUP BY u.teammate_id')
+    expect(q).toContain('u.teammate_id AS teammate_id')
   })
 
   it('usage reads the usage rollup', () => {
     const q = text(usageSourceSql(sql`TRUE`, win))
     expect(q).toContain('v_usage_rollup_current')
-    expect(q).not.toContain('v_finance_bill_chargeback')
+    expect(q).not.toContain('v_bill_line')
   })
 
   it('the usage source cannot hold a row with no person, so no usage row is labelled for one', async () => {

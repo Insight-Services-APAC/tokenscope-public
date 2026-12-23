@@ -6,14 +6,18 @@ import { shiftUtcDay } from './clock'
 
 export interface RegionOpeningGroup {
   label: string
-  value: number
+  value: number | null
+  // why(invariant): the group's own amount can still change, whatever the total says: a part of a known total can be unknown.
+  incomplete?: boolean
   isDefault?: boolean
 }
 
 export interface RegionOpeningInput {
   name: string
   lens: 'usage' | 'chargeback'
-  totalUsd: number
+  // why(invariant): null is unknown, and incomplete makes the total only the priced part: said as such, and no share is worked from it.
+  totalUsd: number | null
+  incomplete?: boolean
   changePct: number | null
   activeUsers: number
   monthLabel: string
@@ -68,13 +72,14 @@ function changePhrase(i: RegionOpeningInput): string | null {
 }
 
 function concentrationSentence(i: RegionOpeningInput): string | null {
-  const total = i.groups.reduce((s, g) => s + g.value, 0)
+  if (i.incomplete || i.totalUsd === null || i.groups.some((g) => g.incomplete || g.value === null)) return null
+  const total = i.groups.reduce((s, g) => s + (g.value ?? 0), 0)
   if (total <= 0) return null
-  const ranked = i.groups.filter((g) => !g.isDefault && g.value > 0).sort((a, b) => b.value - a.value)
+  const ranked = i.groups.filter((g) => !g.isDefault && (g.value ?? 0) > 0).sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
   if (ranked.length < 2) return null
   let sum = 0
   for (let n = 1; n <= Math.min(MAX_LEADERS, ranked.length - 1); n++) {
-    sum += ranked[n - 1]!.value
+    sum += ranked[n - 1]!.value ?? 0
     if (sum / total >= MIN_SHARE) {
       const pct = Math.round((sum / total) * 100)
       return n === 1
@@ -85,8 +90,13 @@ function concentrationSentence(i: RegionOpeningInput): string | null {
   return null
 }
 
+function totalPhrase(i: RegionOpeningInput): string {
+  if (i.totalUsd === null || (i.incomplete && i.totalUsd < 1)) return 'an unknown amount'
+  return i.incomplete ? `at least ${usd0(Math.floor(i.totalUsd))}` : usd0(i.totalUsd)
+}
+
 export function regionOpeningSentence(i: RegionOpeningInput): string {
-  const verb = i.lens === 'chargeback' ? `has ${usd0(i.totalUsd)} chargeable` : `has used ${usd0(i.totalUsd)}`
+  const verb = i.lens === 'chargeback' ? `has ${totalPhrase(i)} chargeable` : `has used ${totalPhrase(i)}`
   const change = changePhrase(i)
   const lead = `${i.name} ${verb} ${periodPhrase(i)}${change ? `, ${change}` : ''}.`
   const conc = concentrationSentence(i)

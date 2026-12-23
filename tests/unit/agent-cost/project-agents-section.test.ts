@@ -27,7 +27,7 @@ const base = {
     { month: '2026-10', activity: 'Development', costUsd: 100 },
     { month: '2026-11', activity: null, costUsd: 60 },
   ],
-  unpricedMonths: [],
+  unpricedMonths: [], lowerBoundMonths: [],
   mapping: MAPPING,
   budgets: new Map([['2026-10', 400], ['2026-11', 400]]),
 }
@@ -91,6 +91,44 @@ describe('buildAgentSection', () => {
     const row = (id: string) => s.this_month.agents.find((a) => a.id === id)!
     expect(row(FOUNDRY)).toMatchObject({ run_usd: '40.00', usd_gap: 'some' })
     expect(row(TWO)).toMatchObject({ run_usd: null, usd_gap: 'all', no_per_agent_figure: false })
+  })
+
+  it('people\u2019s usage with no price makes the headline "at least", rounded down, with the reason and no budget status', () => {
+    const s = buildAgentSection({ ...base, people: [{ month: '2026-11', activity: null, costUsd: 9.999 }], lowerBoundMonths: ['2026-11'], agent: agent({ days: [] }) })
+    expect(s.headline).toBe('Atlas has cost at least $9.99 since Nov 2026, of which $0 is its agents\u2019 run cost. The total is incomplete, so no budget status is shown.')
+    expect(s.incomplete).toEqual(['People\u2019s work: some usage has no price yet'])
+    expect(s.complete).toBe(false)
+    expect(s.this_month).toMatchObject({ people_usd: '9.99', people_lower_bound: true, total_usd: null })
+    expect(s.months).toMatchObject([{ month: '2026-11', not_given_usd: '9.99', total_usd: '9.99', lower_bound: true }])
+    const firm = buildAgentSection({ ...base, people: [{ month: '2026-11', activity: null, costUsd: 9.999 }], agent: agent({ days: [] }) })
+    expect(firm.months).toMatchObject([{ total_usd: '10.00', lower_bound: false }])
+  })
+
+  it('with nothing priced the cost is not known, never $0, and the period starts at the month of that usage', () => {
+    const s = buildAgentSection({ ...base, people: [{ month: '2026-09', activity: null, costUsd: 0 }], lowerBoundMonths: ['2026-09'], agent: agent({ days: [] }) })
+    expect(s.headline).toBe('What Atlas has cost since Sep 2026 is not known yet: it has usage with no price.')
+    expect(s.this_month.people_lower_bound).toBe(false)
+  })
+
+  it('a run cost that is not delivered is not known, never $0, and one delivered in part is a floor', () => {
+    const incomplete = [{ reason: 'not-delivered' as const, detail: { days: 20, fromDay: '2026-11-01', toDay: '2026-11-20' } }]
+    const none = buildAgentSection({ ...base, agent: agent({ days: [], incomplete }) })
+    expect(none.headline).toBe('Atlas has cost at least $160 since Oct 2026. What its agents cost to run is not known yet. The total is incomplete, so no budget status is shown.')
+    expect(none.this_month.agents[0]).toMatchObject({ run_usd: null, usd_gap: 'all' })
+    const part = buildAgentSection({ ...base, agent: agent({ incomplete }) })
+    expect(part.headline).toContain('of which at least $70 is its agents’ run cost.')
+    expect(part.this_month.agents[0]).toMatchObject({ run_usd: '40.00', usd_gap: 'some' })
+    const earlier = buildAgentSection({ ...base, agent: agent({ incomplete }), focusMonth: '2026-10' })
+    expect(earlier.this_month.agents[0]).toMatchObject({ run_usd: '30.00', usd_gap: 'none' })
+  })
+
+  it('"at least" is cut once from the exact amounts, never from rounded ones', () => {
+    const incomplete = [{ reason: 'not-delivered' as const, detail: { days: 20, fromDay: '2026-11-01', toDay: '2026-11-20' } }]
+    const s = buildAgentSection({ ...base, people: [{ month: '2026-11', activity: null, costUsd: 200.7 }], agent: agent({ days: [{ day: '2026-11-05', agentId: FOUNDRY, costUsd: 0.996 }], incomplete }) })
+    expect(s.headline).toContain('Atlas has cost at least $201 since Nov 2026, of which at least $0.99 is')
+    expect(s.this_month.agents[0]).toMatchObject({ run_usd: '0.99', usd_gap: 'some' })
+    const under = buildAgentSection({ ...base, people: [{ month: '2026-11', activity: null, costUsd: 200.7 }], agent: agent({ days: [], incomplete }) })
+    expect(under.headline).toContain('Atlas has cost at least $200 since')
   })
 
   it('a complete Foundry agent has no gap', () => {

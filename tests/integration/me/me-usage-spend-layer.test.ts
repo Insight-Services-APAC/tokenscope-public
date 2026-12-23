@@ -6,6 +6,7 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import usageHandler from '../../../server/api/v1/me/usage.get'
+import toolHandler from '../../../server/api/v1/me/usage/tool.get'
 import { teammateWindowDaily } from '../../../server/usage/me-usage-window'
 import { resolveServerClock } from '../../../shared/reports/clock'
 
@@ -135,9 +136,11 @@ const sum = (xs: Array<{ cost_usd: string }>): number => xs.reduce((a, x) => a +
 
 let page: Payload
 let month: Payload
+let copilot: Payload
 beforeAll(async () => {
   page = (await usageHandler(ev(RANGE))) as Payload
   month = (await usageHandler(ev(''))) as Payload
+  copilot = (await toolHandler(ev(`tool=github-copilot&from=${d(30)}&to=${d(1)}`))) as Payload
 })
 
 describe('GET /me/usage on the spend layer: Top Models', () => {
@@ -211,7 +214,7 @@ describe('GET /me/usage on the spend layer: the daily chart and the totals besid
 
 describe('GET /me/usage on the spend layer: Copilot, where it was spent', () => {
   it('is produced by spendBySurface: the same amounts, and a day GitHub prices only as a whole is its own "not split" amount', () => {
-    expect(page.engagement.copilot.surfaces).toEqual({
+    expect(copilot.copilot.surfaces).toEqual({
       mode: 'money',
       items: [
         { surface: 'interactive', label: 'CLI / IDE', usd: '22.00' },
@@ -221,9 +224,9 @@ describe('GET /me/usage on the spend layer: Copilot, where it was spent', () => 
     })
   })
   it('the surfaces add up to the Copilot money in the chart', () => {
-    const items = page.engagement.copilot.surfaces.items as Row[]
-    const copilot = page.series_by_model
+    const items = copilot.copilot.surfaces.items as Row[]
+    const chartRows = page.series_by_model
       .filter((r: Row) => ['gpt-6.1-terra', 'claude-sonnet-5-5', 'Copilot code review', 'Copilot day-grain money'].includes(r.model))
-    expect(sum(items.map((i) => ({ cost_usd: i.usd! })))).toBe(sum(copilot))
+    expect(sum(items.map((i) => ({ cost_usd: i.usd! })))).toBe(sum(chartRows))
   })
 })

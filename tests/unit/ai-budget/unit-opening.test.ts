@@ -257,12 +257,12 @@ describe('buildUnitChart', () => {
 })
 
 describe('canSeeUnitLimits', () => {
-  it('names Microsoft limits to a platform admin and an admin of the unit region, owner or not', () => {
-    expect(canSeeUnitLimits({ role: 'platform-admin', regionId: 'r2' }, 'r1', true)).toBe(true)
-    expect(canSeeUnitLimits({ role: 'admin', regionId: 'r1' }, 'r1', true)).toBe(true)
-    expect(canSeeUnitLimits({ role: 'admin', regionId: 'r2' }, 'r1', true)).toBe(false)
-    expect(canSeeUnitLimits({ role: 'developer', regionId: 'r1' }, 'r1', true)).toBe(false)
-    expect(canSeeUnitLimits({ role: 'admin', regionId: 'r1' }, 'r1', false)).toBe(false)
+  it('names Microsoft limits to admins of any region, and to nobody while Microsoft is off', () => {
+    expect(canSeeUnitLimits({ role: 'platform-admin' }, true)).toBe(true)
+    expect(canSeeUnitLimits({ role: 'admin' }, true)).toBe(true)
+    expect(canSeeUnitLimits({ role: 'manager' }, true)).toBe(false)
+    expect(canSeeUnitLimits({ role: 'developer' }, true)).toBe(false)
+    expect(canSeeUnitLimits({ role: 'admin' }, false)).toBe(false)
   })
 })
 

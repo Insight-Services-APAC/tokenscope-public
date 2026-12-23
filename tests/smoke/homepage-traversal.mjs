@@ -29,45 +29,19 @@ try {
   step = 'panels'
   for (const [sel, label] of [
     ['[data-testid="hero-summary"]', 'hero'],
-    ['[data-testid="hero-status"]', 'health badge'],
-    ['[data-testid="home-tool-status"]', 'tools status strip'],
     ['[data-testid="project-bucket-list"]', 'project spend list'],
-    ['[data-testid="spill-card"]', 'tagged spend card'],
-    ['[data-testid="untagged-sessions"]', 'needs-tagging grid'],
-    ['[data-testid="activity-card"]', 'activity list'],
+    ['[data-testid="recent-spend"]', 'daily spend chart'],
   ]) await must(sel, label)
 
   if ((await count('[data-testid^="usage-bucket-"]')) < 1) throw new Error('[panels] no project buckets')
 
-  step = 'connect-dialog'
-  await page.waitForSelector('[data-testid="home-tool-status"] [data-state]:not([data-state="unknown"])', { timeout: 20000 })
-  const guideFor = {
-    'claude-desktop': 'connect-claude-desktop',
-    'claude-cli': 'connect-claude-code',
-    'copilot-cli': 'connect-copilot-cli',
-    codex: 'connect-codex',
-  }
-  for (const [kind, guide] of Object.entries(guideFor)) {
-    const btn = await page.$(`[data-testid="home-tool-connect-${kind}"]`)
-    if (!btn) continue
-    await btn.click()
-    await must('[data-testid="connect-client-modal"]', 'connect dialog')
-    await must(`[data-testid="${guide}"]`, `${kind} guide in dialog`)
-    await page.keyboard.press('Escape')
-    await page.waitForTimeout(150)
-    const m = await page.$('[data-testid="connect-client-modal"]')
-    if (m && (await m.isVisible())) throw new Error(`[connect-dialog] modal still visible after Escape (${kind})`)
-  }
-
-  step = 'recent-toggle'
-  await page.click('[data-testid="recent-toggle"]')
-  await page.waitForTimeout(150)
-  if (await page.$('table')) {
-    const t = await page.$('table')
-    if (await t.isVisible()) throw new Error('recent table still visible after collapse')
-  }
-  await page.click('[data-testid="recent-toggle"]')
-  await must('table', 'recent table re-expanded')
+  step = 'usage'
+  await page.goto(`${baseUrl}/usage`, { waitUntil: 'networkidle' })
+  await must('[data-testid="tool-table"]', 'tool table')
+  await page.click('[data-testid="undecided-toggle"]')
+  await page.waitForSelector('[data-testid="untagged-sessions"]', { timeout: 20000 })
+  await page.click('[data-testid="activity-open"]')
+  await page.waitForSelector('[data-testid="activity-card"] table', { timeout: 20000 })
 
   step = 'tag-open'
   const needsCount = await count('[data-testid="untagged-sessions"] [data-testid^="untagged-"]')
@@ -94,10 +68,10 @@ try {
   await page.waitForSelector('[data-testid="tag-session-modal"]', { state: 'detached', timeout: 5000 })
 
   step = 'nav'
-  if (!(await page.$('a[href="/"]'))) throw new Error('My usage nav link missing')
+  if (!(await page.$('a[href="/"]'))) throw new Error('Home nav link missing')
 
   if (errors.length) throw new Error(`console errors:\n  ${errors.join('\n  ')}`)
-  console.warn('homepage-traversal: PASS — login, panels, recent toggle, tag+save, re-tag+escape, no console errors')
+  console.warn('homepage-traversal: PASS — login, panels, My usage lists, tag+save, re-tag+escape, no console errors')
 } catch (err) {
   console.error('homepage-traversal: FAIL —', err instanceof Error ? err.message : err)
   if (errors.length) console.error('console errors:\n  ' + errors.join('\n  '))

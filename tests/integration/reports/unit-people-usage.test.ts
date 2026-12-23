@@ -295,15 +295,18 @@ describe('a second region', () => {
     expectFigure(both('finB'), FIN_B(true), 'Finance, region B, read with A')
   })
 
-  it('a region admin\'s list carries their own region\'s units and no other', async () => {
+  it('a region admin\'s list carries every region\'s units, and only their own region\'s may be assigned', async () => {
+    const all = [unit.fin!, unit.ops!, unit.finB!].sort()
     const a = await list(adminA())
-    expect(a.cards.map((c) => c.id).sort()).toEqual([unit.fin!, unit.ops!].sort())
+    expect(a.cards.map((c) => c.id).sort()).toEqual(all)
     expectFigure(a.cards.find((c) => c.id === unit.fin)!.peopleUsage!, FIN(true), 'admin A, Finance')
     expectFigure(a.cards.find((c) => c.id === unit.ops)!.peopleUsage!, OPS(true), 'admin A, Operations')
+    expectFigure(a.cards.find((c) => c.id === unit.finB)!.peopleUsage!, FIN_B(false), 'admin A, Finance in region B')
 
     const b = await list(adminB())
-    expect(b.cards.map((c) => c.id)).toEqual([unit.finB!])
-    expectFigure(b.cards[0]!.peopleUsage!, FIN_B(true), 'admin B, Finance')
+    expect(b.cards.map((c) => c.id).sort()).toEqual(all)
+    expectFigure(b.cards.find((c) => c.id === unit.finB)!.peopleUsage!, FIN_B(true), 'admin B, Finance')
+    expectFigure(b.cards.find((c) => c.id === unit.fin)!.peopleUsage!, FIN(false), 'admin B, Finance in region A')
   })
 
   it('a region admin holds no authority over another region\'s unit', async () => {
@@ -361,7 +364,7 @@ describe('the AI budget preview', () => {
     resetReportCache()
     try {
       const cards = (await list(adminA())).cards
-      expect(cards.length).toBe(2)
+      expect(cards.length).toBe(3)
       for (const c of cards) expect(c, c.code).not.toHaveProperty('peopleUsage')
       expect(await drill(adminA(), 'fin')).not.toHaveProperty('peopleUsage')
     } finally {

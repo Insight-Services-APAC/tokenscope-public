@@ -129,6 +129,39 @@ describe('buildOutlook', () => {
     expect(o).not.toHaveProperty('lower_bound')
   })
 
+  it('an incomplete total is a floor: rounded down in the amount, the table and the words', () => {
+    const o = build(reads({ daily: { '2026-07-01': 209.999 }, budget: 1000, dollarsIncomplete: 'x' }), '2026-07-03')
+    expect(o.used_usd).toBe('209.99')
+    expect(o.chart.table.at(-1)!.spent_usd).toBe('209.99')
+    expect(o.sentence).toContain('has spent at least $209 ')
+    expect(o.chart.aria_label).toContain('is at least $209,')
+  })
+
+  it('kinds and tools each add up to the total to the cent, and only a tool with unpriced usage is a floor', () => {
+    const tool = (name: string, costUsd: number, unpriced?: boolean) => ({ tool: name, basis: 'own-tag', costUsd, ...(unpriced ? { unpriced } : {}) })
+    const add = (xs: string[]) => Math.round(xs.reduce((n, x) => n + Number(x), 0) * 100) / 100
+    const o = build(reads({
+      daily: { '2026-07-01': 3.01 },
+      kinds: [{ activity: 'a', costUsd: 1.004 }, { activity: 'b', costUsd: 1.004 }, { activity: null, costUsd: 1.002 }],
+      tools: [tool('claude-code', 1.004), tool('copilot-cli', 1.004), tool('codex', 1.002)],
+    }), '2026-07-03')
+    expect(o.used_usd).toBe('3.01')
+    expect(add(o.by_tool.map((t) => t.total_usd))).toBe(3.01)
+    expect(add(o.by_kind.map((k) => k.cost_usd))).toBe(3.01)
+    for (const t of o.by_tool) expect(add(t.bases.map((b) => b.cost_usd))).toBe(Number(t.total_usd))
+    const kinds = build(reads({ daily: { '2026-07-01': 5 }, lowerBound: true, kinds: [{ activity: 'a', costUsd: 5 }, { activity: null, costUsd: 0, unpriced: true }] }), '2026-07-03')
+    expect(kinds.by_kind.map((k) => k.lower_bound)).toEqual([undefined, true])
+    const gap = build(reads({ daily: { '2026-07-01': 5 }, lowerBound: true, tools: [tool('claude-code', 5), tool('codex', 0, true)] }), '2026-07-03')
+    expect(gap.by_tool.map((t) => [t.tool, t.lower_bound, t.total_usd])).toEqual([['claude-code', undefined, '5.00'], ['codex', true, '0.00']])
+  })
+
+  it('the ways a tool with unpriced usage came in are each rounded down, and one with no price at all is still listed', () => {
+    const line = (basis: string, costUsd: number, unpriced = false) => ({ tool: 'codex', basis, costUsd, unpriced })
+    const o = build(reads({ daily: { '2026-07-01': 5.018 }, lowerBound: true, tools: [line('own-tag', 5.009, true), line('own-default', 0, true), line('assigned', 0.009)] }), '2026-07-03')
+    expect(o.by_tool[0]).toMatchObject({ total_usd: '5.01', lower_bound: true })
+    expect(o.by_tool[0]!.bases.map((b) => [b.basis, b.cost_usd])).toEqual([['tagged', '5.00'], ['default', '0.00']])
+  })
+
   it('leaves the request clause out for a manager with none waiting and for a viewer who cannot decide', () => {
     const r = reads({ daily: { '2026-07-01': 10 }, budget: 1000 })
     expect(build(r, '2026-07-03', []).sentence).not.toContain('wait')

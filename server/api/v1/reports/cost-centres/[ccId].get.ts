@@ -44,6 +44,8 @@ import { fetchUsageFreshness } from '../../../../usage/usage-freshness'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
 import type { ReportMeta } from '../../../../../shared/reports/types'
 import { isSplitAxis } from '../../../../../shared/reports/split-axes'
+import { workspacesIn } from '../../../../reporting/finance-openai'
+import { addCharges, knownCharge } from '../../../../usage/spend/charge'
 
 const Query = z.object({
   month: z.string().regex(MONTH_REGEX).optional(),
@@ -111,9 +113,13 @@ export default defineEventHandler(async (event) => {
       fetchCostCentrePerPerson(tx, cc.id, win, { momMonthRange, asOfDate: kpis.asOfDate }),
       fetchCostCentreCharge(tx, cc.id, win, {
         copilotChargeback: copilotChargebackEnabled(),
-        anthropicUsd: kpis.anthropicChargeableUsd,
+        // why(invariant): only OpenAI can lack a price, so the page's own flag is this part's too.
+        person: addCharges(knownCharge(kpis.anthropicChargeableUsd), { usd: kpis.openaiChargeableUsd ?? 0, complete: !kpis.chargeIncomplete }),
       }),
     ])
+    // why(provider): on the credits plan OpenAI gives no dollars, so a unit that used Codex says why nothing is charged for it.
+    const openaiCredits =
+      kpis.openaiChargeableUsd === undefined && burn.vendor.codexUsd > 0 && (await workspacesIn(tx, win.startIso.slice(0, 10))).plan === 'credits'
     const drivers =
       query.axis === 'project'
         ? heroes.budgets
@@ -151,7 +157,9 @@ export default defineEventHandler(async (event) => {
       cc: { id: cc.id, code: cc.code, displayName: cc.displayName, regionCode: cc.regionCode },
       burnUsd: burn.burnUsd,
       chargeUsd: charge.chargeUsd,
+      ...(charge.chargeIncomplete ? { chargeIncomplete: charge.chargeIncomplete } : {}),
       copilotChargebackPartialMonth: charge.copilotChargebackPartialMonth,
+      ...(openaiCredits ? { openaiPlan: 'credits' as const } : {}),
       vendor: burn.vendor,
       allocationUsd,
       overSoftCap,
@@ -167,6 +175,10 @@ export default defineEventHandler(async (event) => {
       kpis: {
         genuineUsd: kpis.genuineUsd,
         chargeableUsd: kpis.chargeableUsd,
+        ...(kpis.openaiChargeableUsd === undefined
+          ? {}
+          : { anthropicChargeableUsd: kpis.anthropicChargeableUsd, openaiChargeableUsd: kpis.openaiChargeableUsd }),
+        ...(kpis.chargeIncomplete ? { chargeIncomplete: kpis.chargeIncomplete } : {}),
         activeUsers: kpis.activeUsers,
         momDeltaPct: kpis.momDeltaPct,
         chargeMomDeltaPct: kpis.chargeMomDeltaPct,

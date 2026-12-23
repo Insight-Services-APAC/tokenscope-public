@@ -1,17 +1,20 @@
 import type { WorkKind } from '../usage/provider-capabilities'
 
-export type MoneyRowKey = WorkKind | 'unsplit' | 'small'
+export type MoneyRowKey = WorkKind | 'unsplit'
 
 export interface MoneyRow {
   key: MoneyRowKey
   usd: number
   people: number
+  // why(invariant): present when some of this usage has no price, so `usd` is a floor.
+  lower_bound?: true
 }
 
 export interface MoneyByWorkBody {
   leverDay: string | null
   usd: number
   people: number
+  lower_bound?: true
   rows: MoneyRow[]
 }
 
@@ -49,12 +52,7 @@ export const WORK_COPY: Record<MoneyRowKey, WorkCopy> = {
   },
   unsplit: {
     name: 'Not split by kind of work',
-    tools: 'Mostly GitHub Copilot days with one total',
-    advice: 'The provider gave one amount for the day, so it cannot be placed in a row above.',
-  },
-  small: {
-    name: 'Smaller kinds together',
-    tools: 'Kinds of work with few people',
-    advice: 'Shown together so that no row describes only a few people.',
+    tools: 'Mostly GitHub Copilot days with one total, or usage with no price',
+    advice: 'The provider gave one amount for the day, or the usage has no price yet, so it cannot be placed in a row above.',
   },
 }

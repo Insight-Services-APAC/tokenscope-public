@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, type Ref } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, fmtUtcDay, fmtProviderDayAmount, clientMeta } from '../../composables/useFormat'
+import { fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, fmtUtcDay, clientMeta } from '../../composables/useFormat'
+import { worklistAmount } from '../usage/tool-amount'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { deviceLabel } from '#shared/schemas/device-name'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -23,6 +24,7 @@ export interface TagTarget {
   instance_id: string | null
   tool: string
   cost_usd: string | number
+  price_incomplete?: true
   tokens: number | null
   last_event: string
   first_event?: string
@@ -39,6 +41,7 @@ export interface TagTarget {
   bulk?: { sessions: string[]; unaccounted: string[]; m365_sessions?: string[] }
 }
 
+const amountOf = (t: TagTarget) => worklistAmount(t.cost_usd, t.openai_credits, t.price_incomplete === true)
 const props = defineProps<{
   target: TagTarget | null
   projects: { id: string; code: string; display_name: string; type?: string }[]
@@ -299,14 +302,14 @@ async function save() {
             <dt class="text-carbon-3">Items</dt>
             <dd class="text-carbon" data-testid="tag-bulk-items">{{ bulkBreakdown }}</dd>
             <dt class="text-carbon-3">Spend</dt>
-            <dd class="text-carbon">{{ fmtProviderDayAmount(target.cost_usd, target.openai_credits) }}</dd>
+            <dd class="text-carbon">{{ amountOf(target) }}</dd>
           </template>
           <template v-else-if="target.subject_kind === 'day'">
             <dt class="text-carbon-3">Day</dt>
             <dd class="text-carbon">{{ target.subject_label ?? target.session_id }}</dd>
             <dt class="text-carbon-3">Usage</dt>
             <dd class="text-carbon" data-testid="tag-day-usage">
-              {{ fmtProviderDayAmount(target.cost_usd, target.openai_credits) }} ·
+              {{ amountOf(target) }} ·
               <span v-if="target.tokens == null" class="italic text-carbon-3" title="This provider reports no token quantity for a recorded day: the cost is real, the token count was never measured.">tokens not reported</span>
               <template v-else>{{ fmtTokens(target.tokens) }} tokens</template>
             </dd>
@@ -316,7 +319,7 @@ async function save() {
             <dd class="text-carbon" data-testid="tag-m365-when">{{ m365When }}</dd>
             <dt class="text-carbon-3">Usage</dt>
             <dd class="text-carbon" data-testid="tag-m365-usage">
-              {{ fmtUsd(target.cost_usd) }}<template v-if="m365Credits"> · {{ m365Credits }}</template> ·
+              {{ amountOf(target) }}<template v-if="m365Credits"> · {{ m365Credits }}</template> ·
               <span class="italic text-carbon-3" title="Microsoft meters credits and reports no tokens: the credits are real, the token count was never measured.">tokens not reported</span>
             </dd>
           </template>
@@ -334,7 +337,7 @@ async function save() {
             </dd>
             <dt class="text-carbon-3">Spend</dt>
             <dd class="text-carbon" data-testid="tag-session-spend">
-              {{ fmtUsd(target.cost_usd) }} ·
+              {{ amountOf(target) }} ·
               <span v-if="target.tokens == null" class="italic text-carbon-3">tokens not reported</span>
               <template v-else>{{ fmtTokens(target.tokens) }} tokens</template>
             </dd>

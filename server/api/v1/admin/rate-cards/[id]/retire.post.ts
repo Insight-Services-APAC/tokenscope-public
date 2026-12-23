@@ -82,21 +82,22 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    // why(invariant): the daily price refresh can end this card and start its successor between the read above and this write; retiring the ended one would leave the successor in force while the Admin reads "retired".
     const updated = await tx.execute<{ retired_at: string }>(sql`
       UPDATE rate_card SET retired_at = now()
-       WHERE id = ${id}::uuid AND retired_at IS NULL
+       WHERE id = ${id}::uuid AND retired_at IS NULL AND effective = ${card.effective}::tstzrange
        RETURNING retired_at::text AS retired_at
     `)
     const retiredAt = [...updated][0]?.retired_at
     if (!retiredAt) {
       throw createError({
         statusCode: 409,
-        statusMessage: 'Rate card already retired',
+        statusMessage: 'Rate card changed',
         data: {
           type: 'https://tokenscope.example.com/errors/conflict',
-          title: 'Rate card already retired',
+          title: 'Rate card changed',
           status: 409,
-          detail: 'The card was retired concurrently.',
+          detail: 'This card was retired or replaced by a newer version meanwhile. Nothing was changed. Reload the page and look again.',
         },
       })
     }

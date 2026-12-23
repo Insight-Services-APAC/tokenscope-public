@@ -127,7 +127,8 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       : undefined
 
     // why(invariant): the window is the session's own UTC month, cut at the request's now, so a still-open month is read the way the Usage page reads it.
-    const nowIso = requestClock(event).now
+    const clock = requestClock(event)
+    const nowIso = clock.now
     const monthStart = new Date(`${header.month_start}T00:00:00.000Z`)
     const nextMonth = nextMonthStartIso(monthStart)
     const window = { startIso: monthStart.toISOString(), endIso: nextMonth <= nowIso ? nextMonth : nowIso }
@@ -149,6 +150,7 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
     const gate = await timePhase('s-gate', () => resolveRollupGate(tx, window, nowIso, session.teammateId))
     const typical = await timePhase('s-typical', () => sessionTypical(tx, session.teammateId, {
       month: header.month_start.slice(0, 7),
+      clock,
       window,
       gate,
       costUsd: monthCostUsd,
@@ -190,7 +192,7 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       cache: lanes.cache,
       fidelity: fidelitySplit(cells),
       ...(countsTowards ? { counts_towards: countsTowards } : {}),
-      typical,
+      ...(typical ? { typical } : {}),
     }
   }, { isolationLevel: 'repeatable read' })
 })

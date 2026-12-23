@@ -113,13 +113,14 @@ describe('one expression per quantity', () => {
   it('defines chargeable §B and its unhomed slice exactly once, in one place', () => {
     const abCode = code(AB)
     expect(abCode).toContain('unhomedByMonthSql(startIso, endIso)')
-    expect(abCode).not.toContain('FROM v_finance_chargeback_month')
+    expect(abCode).not.toContain('months: true')
     expect(abCode).not.toContain('copilot-unclassified')
 
     const defStart = PROBE.indexOf('export function unhomedByMonthSql')
     const def = PROBE.slice(defStart, PROBE.indexOf('\n}', defStart))
-    expect(def).toContain('AND (tool <> ${COPILOT_UNCLASSIFIED_LANE} OR tool IS NULL)')
-    expect(def).toContain('FROM v_finance_chargeback_month')
+    expect(def).toContain('chargeable: true')
+    expect(def).toContain('months: true')
+    expect(def).toContain('billRowsSql(')
   })
 
   it('computes the split and its drill in ONE statement', () => {

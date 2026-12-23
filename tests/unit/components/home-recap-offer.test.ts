@@ -3,7 +3,6 @@ import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import RecapCard, { type MonthRecapShown } from '../../../app/components/home/RecapCard.vue'
 import RecapLine from '../../../app/components/home/RecapLine.vue'
-import WorklistOffer from '../../../app/components/home/WorklistOffer.vue'
 
 const stubs = {
   UiCard: { template: '<div><slot /></div>' },
@@ -114,26 +113,5 @@ describe('RecapLine: later visits', () => {
     expect(first.get('[data-testid="recap-line-text"]').text()).toBe('November: your first month')
     const steady = mount(RecapLine, { props: { recap: { ...recap, tone: 'steady', habits: [recap.habits[2]!] } }, global: { stubs } })
     expect(steady.get('[data-testid="recap-line-text"]').text()).toBe('November: a steady month')
-  })
-})
-
-describe('WorklistOffer: the states', () => {
-  const offer = (p: { projectCount: number; hasDefaultProject: boolean | null }) =>
-    mount(WorklistOffer, { props: p, global: { stubs } })
-
-  it('offers a default project when there is none, and never a repo tag (that tag is local and not recorded)', () => {
-    const w = offer({ projectCount: 2, hasDefaultProject: false })
-    expect(w.find('[data-testid="worklist-offer-default"]').text()).toBe('Set a default project')
-    expect(w.text()).not.toContain('repo')
-    expect(w.findAll('a')).toHaveLength(1)
-  })
-
-  it('says nothing for a person with no projects', () => {
-    expect(offer({ projectCount: 0, hasDefaultProject: false }).find('[data-testid="worklist-offer"]').exists()).toBe(false)
-  })
-
-  it('says nothing when a default project is set, or it is unknown or off on this install', () => {
-    expect(offer({ projectCount: 3, hasDefaultProject: true }).find('[data-testid="worklist-offer"]').exists()).toBe(false)
-    expect(offer({ projectCount: 3, hasDefaultProject: null }).find('[data-testid="worklist-offer"]').exists()).toBe(false)
   })
 })

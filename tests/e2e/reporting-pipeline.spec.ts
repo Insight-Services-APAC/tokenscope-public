@@ -115,7 +115,7 @@ test.describe('Pipeline — emitted spend reaches personal usage and reporting',
     await devSignIn(page, 'developer')
     await page.goto(baseUrl)
     await page.waitForLoadState('networkidle')
-    const heroFigure = page.getByTestId('hero-primary-figure')
+    const heroFigure = page.getByTestId('month-band-total')
     await expect(heroFigure).toBeVisible()
     expect(
       usd(await heroFigure.textContent()),

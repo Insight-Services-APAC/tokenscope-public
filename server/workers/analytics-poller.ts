@@ -21,6 +21,8 @@ import {
   type EnterpriseUsageRow,
   type EnterpriseCostRow,
 } from '../anthropic/enterprise-client'
+import { AnthropicHttpError } from '../anthropic/keyed-fetch'
+import { withoutParams } from '../utils/redact-probe-error'
 import { readSecret } from '../reconciliation/credentials'
 import { enqueueOwedBill } from '../reconciliation/placement-store'
 import {
@@ -254,6 +256,36 @@ export async function resolveTeammateId(
   return tmId
 }
 
+const FAILED_DAYS_IN_A_ROW_STOP = 3
+const WHOLE_RUN_REFUSALS = new Set([401, 403, 429])
+
+// why(invariant): one bad day is passed over so the other days still arrive, and the pull still ends as failed, naming it; several in a row are the provider not answering, and a refused key or a spent rate limit is about every day, so the first one ends it. The newest day comes first, so old days that keep failing never hold back today's.
+async function eachDay(days: string[], pull: (day: string) => Promise<void>): Promise<string | null> {
+  let failed = 0
+  let inARow = 0
+  let first: string | null = null
+  let notAsked = 0
+  let stop: string | null = null
+  for (const [i, day] of [...days].reverse().entries()) {
+    try {
+      await pull(day)
+      inARow = 0
+    } catch (err) {
+      failed += 1
+      first ??= `${day}: ${withoutParams(err instanceof Error ? err.message : String(err))}`
+      if (err instanceof AnthropicHttpError && WHOLE_RUN_REFUSALS.has(err.status)) stop = `HTTP ${err.status}`
+      else if (++inARow >= FAILED_DAYS_IN_A_ROW_STOP) stop = `${FAILED_DAYS_IN_A_ROW_STOP} in a row`
+      if (stop) {
+        notAsked = days.length - i - 1
+        break
+      }
+    }
+  }
+  if (first === null) return null
+  const rest = notAsked > 0 ? `, and ${notAsked} were not asked for after ${stop}` : ''
+  return `${failed} of ${days.length} days could not be read${rest}; the newest is ${first}`
+}
+
 export async function runAnalyticsPoll(
   db: PostgresJsDatabase<typeof schema>,
   client: AnthropicAnalyticsClient,
@@ -275,9 +307,11 @@ export async function runAnalyticsPoll(
   const teammateCache = new Map<string, string | null>()
   const owed = new Map<string, OwedAgg>()
 
-  for (const day of daysInclusive(opts.startingAt, opts.endingAt)) {
+  const failedDays = await eachDay(daysInclusive(opts.startingAt, opts.endingAt), async (day) => {
     const report = await client.getClaudeCodeUsage({ startingAt: day })
     daysPulled += 1
+    // why(invariant): a day's amounts for people without an account count only once the whole day is in; part of a day would be saved as its bill.
+    const dayOwed = new Map<string, OwedAgg>()
     const aggs = new Map<string, DayAgg>()
     for (const rec of report.data) {
       total += 1
@@ -289,7 +323,7 @@ export async function runAnalyticsPoll(
       const tmId = await resolveTeammateId(db, teammateCache, email)
       if (!tmId) {
         skipped += 1
-        accumulateOwed(owed, email, recordDate(rec), CLAUDE_CODE_TOOL, sumRecordInputTokens(rec), sumRecordOutputTokens(rec), sumRecordCostUsd(rec))
+        accumulateOwed(dayOwed, email, recordDate(rec), CLAUDE_CODE_TOOL, sumRecordInputTokens(rec), sumRecordOutputTokens(rec), sumRecordCostUsd(rec))
         continue
       }
       const recDate = recordDate(rec)
@@ -320,9 +354,11 @@ export async function runAnalyticsPoll(
       upserted += 1
     }
     changed += await upsertActualSpendBatch(db, [...aggs.values()], source, { key: governanceKey, verdict })
-  }
+    for (const a of dayOwed.values()) accumulateOwed(owed, a.email, a.date, a.tool, a.inputTokens, a.outputTokens, a.costUsd)
+  })
 
   await flushOwed(db, owed, { source, governanceKey })
+  if (failedDays) throw new Error(failedDays)
   if (pullCoversRecentWindow(opts, ANTHROPIC_REVISION_WINDOW_DAYS)) await recordSourceObserved(db, 'pull', source)
   return {
     daysPulled,
@@ -385,8 +421,9 @@ async function pullEnterpriseAnalytics(
     costRows: EnterpriseCostRow[]
   }
 
-  for (const day of daysInclusive(opts.startingAt, opts.endingAt)) {
+  const failedDays = await eachDay(daysInclusive(opts.startingAt, opts.endingAt), async (day) => {
     daysPulled += 1
+    const dayOwed = new Map<string, OwedAgg>()
     const startingAt = `${day}T00:00:00Z`
     const next = new Date(`${day}T00:00:00.000Z`)
     next.setUTCDate(next.getUTCDate() + 1)
@@ -438,7 +475,7 @@ async function pullEnterpriseAnalytics(
       const teammateId = email ? await resolveTeammateId(db, teammateCache, email) : null
       if (!teammateId) {
         skipped += 1
-        if (email) accumulateOwed(owed, email, day, tool, row.uncached_input_tokens, row.output_tokens, 0)
+        if (email) accumulateOwed(dayOwed, email, day, tool, row.uncached_input_tokens, row.output_tokens, 0)
         continue
       }
       const agg = getAgg(teammateId, tool)
@@ -459,7 +496,7 @@ async function pullEnterpriseAnalytics(
       const teammateId = email ? await resolveTeammateId(db, teammateCache, email) : null
       if (!teammateId) {
         skipped += 1
-        if (email) accumulateOwed(owed, email, day, tool, 0, 0, Number.isFinite(usd) ? usd : 0)
+        if (email) accumulateOwed(dayOwed, email, day, tool, 0, 0, Number.isFinite(usd) ? usd : 0)
         continue
       }
       if (!Number.isFinite(usd)) {
@@ -490,7 +527,8 @@ async function pullEnterpriseAnalytics(
             WHERE k.teammate_id = a.teammate_id AND k.tool = a.tool
          )`)
     for (const row of stale) staleRowIds.push(row.id)
-  }
+    for (const a of dayOwed.values()) accumulateOwed(owed, a.email, a.date, a.tool, a.inputTokens, a.outputTokens, a.costUsd)
+  })
 
   const PRUNE_MAX_SKIP_RATIO = 0.5
   let staleRowsDeleted = 0
@@ -556,6 +594,7 @@ async function pullEnterpriseAnalytics(
     })
   }
 
+  if (failedDays) throw new Error(failedDays)
   if (pullCoversRecentWindow(opts, ANTHROPIC_REVISION_WINDOW_DAYS)) await recordSourceObserved(db, 'pull', source)
 
   return {

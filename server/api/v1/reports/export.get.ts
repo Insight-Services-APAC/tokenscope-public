@@ -184,7 +184,6 @@ async function exportOneRegion(event: H3Event, query: ExportQuery): Promise<stri
   const caller = await requireRole(
     event,
     'developer',
-    'finops',
     'manager',
     'admin',
     'platform-admin',
@@ -451,7 +450,8 @@ async function costOfPursuitExport(event: H3Event, region: string | null): Promi
 async function financeExport(event: H3Event): Promise<string> {
   const query = await getValidatedQuery(event, (d) => FinanceQuery.parse(d))
   if (query.report === 'cost-of-pursuit') return await costOfPursuitExport(event, query.region ?? null)
-  const now = new Date(requestClock(event).now)
+  const clock = requestClock(event)
+  const now = new Date(clock.now)
   const { month, range } = resolveReportMonth(query.month ?? lastCompleteMonth(now), { now })
   const copilotChargeback = copilotChargebackEnabled()
   const region = query.region ?? null
@@ -464,7 +464,7 @@ async function financeExport(event: H3Event): Promise<string> {
       const changed = await fetchFinanceChangedSinceRecorded(tx, month, cous, { copilotChargeback, region })
       return changedSinceRecordedCsv(changed, month)
     }
-    const check = await fetchFinanceBillCheck(tx, range)
+    const check = await fetchFinanceBillCheck(tx, range, { today: clock.today })
     const states = providerStatesForMonth(month, now)
     const anthropicState = states.find((s) => s.vendor === 'anthropic')?.state ?? 'estimated'
     const githubState = states.find((s) => s.vendor === 'github')?.state ?? 'estimated'

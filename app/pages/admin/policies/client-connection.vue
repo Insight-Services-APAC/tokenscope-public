@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useAdminAccess } from '../../../composables/useAdminAccess'
 import { apiErrorDetail } from '../../../composables/useApiError'
 import {
+  CLIENT_FIRST_RELEASE,
   CONNECT_CLIENTS,
   needsMcpRegistration,
   managedSettingsJson,
@@ -55,6 +56,7 @@ const copilotPlugin = ref('')
 const codexPlugin = ref('')
 const clients = ref<ConnectClient[]>([])
 const supportUrl = ref('')
+const needsRelease = computed(() => (pinnedRef.value === '' ? undefined : clients.value.find((c) => CLIENT_FIRST_RELEASE[c])))
 watch(
   policy,
   (v) => {
@@ -146,8 +148,11 @@ const inputClass =
             <input id="cc-source" v-model.trim="source" type="text" :class="inputClass" data-testid="admin-client-connection-source">
           </div>
           <div>
-            <label for="cc-ref" class="text-[12px] font-semibold text-carbon">Fixed branch or tag (optional, Claude Code only)</label>
-            <input id="cc-ref" v-model.trim="pinnedRef" type="text" :class="inputClass" data-testid="admin-client-connection-ref">
+            <label for="cc-ref" class="text-[12px] font-semibold text-carbon">Fixed branch or tag (optional, Claude Code and Codex)</label>
+            <input id="cc-ref" v-model.trim="pinnedRef" type="text" :class="inputClass" :aria-describedby="needsRelease ? 'cc-ref-codex' : undefined" data-testid="admin-client-connection-ref">
+            <p v-if="needsRelease" id="cc-ref-codex" class="text-[11px] text-carbon-2 mt-1" data-testid="admin-client-connection-ref-codex">
+              {{ CLIENT_NAMES[needsRelease] }} can only be installed from TokenScope {{ CLIENT_FIRST_RELEASE[needsRelease] }} or later. If this branch or tag is older, choose a newer one or untick {{ CLIENT_NAMES[needsRelease] }} below.
+            </p>
           </div>
           <div>
             <label for="cc-mname" class="text-[12px] font-semibold text-carbon">Plugin list name, as the plugin list itself calls it</label>

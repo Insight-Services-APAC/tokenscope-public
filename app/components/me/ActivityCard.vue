@@ -14,9 +14,10 @@ import {
 import { deviceLabel } from '#shared/schemas/device-name'
 import { countsTowardsFrozenReason, isOwnNoProject } from '#shared/usage/counts-towards'
 import { daySurfaceParts } from '#shared/usage/copilot-surface'
+import { TOOL_BADGE, reportsNoTokens } from '#shared/usage/provider-capabilities'
 import CountsTowardsParts from '../usage/CountsTowards.vue'
 import { formatCredits } from '../m365/types'
-import { fmtProviderDayAmount, fmtSessionSpan, fmtUtcDay } from '../../composables/useFormat'
+import { clientMeta, fmtProviderDayAmount, fmtSessionSpan, fmtUtcDay } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { useM365 } from '../../composables/useM365'
 import { useMyProjects } from '../../composables/useMyProjects'
@@ -245,20 +246,12 @@ function isQuarantined(r: ActivityRow): boolean {
 }
 
 function tokensMissing(r: ActivityRow): boolean {
-  return r.tokens == null
+  return r.tokens == null || (Number(r.tokens) === 0 && reportsNoTokens(r.tool))
 }
 
 function rowDevice(r: ActivityRow): string | null {
   if (r.kind !== 'session' || !r.instance_id) return null
   return deviceLabel({ instance_id: r.instance_id, tool: r.tool, display_name: r.device_name })
-}
-
-function toolPillProp(t: string): 'CC' | 'Cop' | 'CopAgent' | 'Codex' | 'Mixed' {
-  if (t === CODEX_TOOL) return 'Codex'
-  if (t === 'copilot-cli') return 'Cop'
-  if (t === 'copilot-agent') return 'CopAgent'
-  if (t === 'mixed') return 'Mixed'
-  return 'CC'
 }
 
 function openDetail(r: ActivityRow) {
@@ -571,8 +564,8 @@ function retag(r: ActivityRow) {
             </td>
             <td class="px-6 py-3">
               <span class="inline-flex items-center gap-1.5">
-                <span v-if="r.kind === 'm365-session'" class="text-[11px] font-semibold text-carbon-2" :data-testid="`activity-tool-${r.id}`">Microsoft 365 Copilot</span>
-                <UiToolPill v-else :tool="toolPillProp(r.tool)" />
+                <UiToolPill v-if="TOOL_BADGE[r.tool]" :tool="TOOL_BADGE[r.tool]!" />
+                <span v-else class="text-[11px] font-semibold text-carbon-2" :data-testid="`activity-tool-${r.id}`">{{ clientMeta(r.tool).name }}</span>
                 <span v-if="r.kind === 'provider-day' && daySurfaceParts(r).title" class="text-[11px] text-carbon-2" :data-testid="`activity-surface-${r.id}`">{{ daySurfaceParts(r).title }}</span>
                 <span v-if="r.kind === 'provider-day' && daySurfaceParts(r).used" class="text-[11px] text-carbon-3" :data-testid="`activity-surfaces-used-${r.id}`">{{ daySurfaceParts(r).used }}</span>
                 <UsageModelBadge v-if="r.kind === 'session'" :by-model="r.by_model" />

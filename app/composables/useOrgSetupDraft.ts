@@ -1,6 +1,5 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { apiErrorDetail } from './useApiError'
-import { looseFetch } from '../utils/loose-fetch'
 import type {
   OrgSetupPreviewResponse,
   OrgSetupUnitItem,
@@ -54,7 +53,7 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       timer = null
       const token = ++seq
       try {
-        const res = await looseFetch<OrgSetupPreviewResponse>('/api/v1/admin/org-setup/preview', {
+        const res = await $fetch<OrgSetupPreviewResponse>('/api/v1/admin/org-setup/preview', {
           method: 'POST',
           body: proposed.value,
         })
@@ -121,11 +120,11 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
       try {
         let rows = listed.get(r.regionId)
         if (!rows) {
-          rows = (await looseFetch<{ leaders?: LeaderRow[] }>(regionUrl(r.regionId))).leaders ?? []
+          rows = (await $fetch<{ leaders?: LeaderRow[] }>(regionUrl(r.regionId))).leaders ?? []
           listed.set(r.regionId, rows)
         }
         const row = rows.find((l) => l.leader_oid === r.oid)
-        if (row) await looseFetch(`${regionUrl(r.regionId)}/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
+        if (row) await $fetch(`${regionUrl(r.regionId)}/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
       } catch (e: unknown) {
         errors[r.oid] = apiErrorDetail(e, 'Could not remove them as a region leader.')
       }
@@ -137,7 +136,7 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
         continue
       }
       try {
-        await looseFetch(regionUrl(a.regionId), {
+        await $fetch(regionUrl(a.regionId), {
           method: 'POST',
           body: { leader_oid: a.node.oid, leader_email: a.node.email, kind: 'region-svp', display_name: a.node.name ?? undefined },
         })
@@ -166,7 +165,7 @@ export function useOrgSetupDraft(opts: { nodes: () => OrgTreeNode[]; refresh: ()
     saving.value = 'units'
     saveError.value = null
     const { results, error } = await saveDraftUnits(opts.nodes(), draftUnits.value, (items: OrgSetupUnitItem[]) =>
-      looseFetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', { method: 'POST', body: { items } }),
+      $fetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', { method: 'POST', body: { items } }),
     )
     const errors: Record<string, string> = {}
     const created: string[] = []

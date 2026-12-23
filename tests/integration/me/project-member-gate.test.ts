@@ -83,10 +83,6 @@ const load = async (who = devId) => (await projectHandler(ev(who))) as unknown a
 const figures = (b: Body) => ({
   budget: b.budget,
   lane_coverage: b.lane_coverage,
-  hero: b.hero,
-  series_by_model: b.series_by_model,
-  burn: (b.burn as Record<string, unknown>).series_by_model,
-  mix: b.mix,
   team: b.team,
 })
 

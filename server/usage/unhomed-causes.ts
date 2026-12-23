@@ -1,12 +1,15 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql, type SQL } from 'drizzle-orm'
-import { GITHUB_FIREWALL_EXCLUSIONS, COPILOT_UNCLASSIFIED_LANE } from '../../shared/usage/github-surface'
 import {
   UNASSIGNED_REGION_CODE,
   HOLDING_UNIT_TYPE,
 } from '../../shared/placement/holding-nodes'
 import { getReportingSnapshot } from '../governance/reporting-snapshot'
 import { UNHOMED_CAUSES, type UnhomedCause } from '../../shared/usage/unhomed-causes'
+import { billRowsSql } from './spend/billed'
+import { chargeOf, incompleteFlag } from './spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 
 export { UNHOMED_CAUSES } from '../../shared/usage/unhomed-causes'
 export type { UnhomedCause } from '../../shared/usage/unhomed-causes'
@@ -35,10 +38,12 @@ export interface UnhomedWindow {
   endIso: string
 }
 
+// why(invariant): in this probe a null amount has no price at all, and chargeIncomplete says the amount is only the priced part.
 export interface UnhomedCauseRow {
   cause: UnhomedCause
-  usd: string
-  countKind: 'teammates' | 'org-units' | 'provider-organisations'
+  usd: string | null
+  chargeIncomplete?: ChargeGap
+  countKind: 'teammates' | 'org-units' | 'provider-organisations' | 'days'
   count: number
   secondaryCount: number | null
   secondaryKind: 'teammates' | 'regions' | null
@@ -50,7 +55,8 @@ export interface UnhomedWorklistRow {
   label: string
   sublabel: string | null
   region: string | null
-  usd: string
+  usd: string | null
+  chargeIncomplete?: ChargeGap
   headcount: number | null
 }
 
@@ -59,8 +65,9 @@ export interface UnhomedWorklist {
   rows: UnhomedWorklistRow[]
   shown: number
   total: number
-  shownUsd: string
-  bucketUsd: string
+  shownUsd: string | null
+  bucketUsd: string | null
+  chargeIncomplete?: ChargeGap
 }
 
 export interface PlacementConfigCounters {
@@ -75,7 +82,10 @@ export interface UnhomedMonthRow {
   month: string
   state: 'measured' | 'no-spend' | 'not-measured'
   unhomedUsd: string | null
+  // why(invariant): its own flag, because the unhomed part holds the OpenAI remainder without the people it is worked from.
+  unhomedIncomplete?: ChargeGap
   chargeableUsd: string | null
+  chargeIncomplete?: ChargeGap
   sharePct: number | null
   recorded: boolean | null
   selected: boolean
@@ -84,8 +94,9 @@ export interface UnhomedMonthRow {
 
 export interface UnhomedProbeResult {
   window: UnhomedWindow
-  unhomedUsd: string
-  chargeableUsd: string
+  unhomedUsd: string | null
+  chargeableUsd: string | null
+  chargeIncomplete?: ChargeGap
   sourceRows: number
   causes: UnhomedCauseRow[]
   residualUsd: string
@@ -104,27 +115,41 @@ function num(v: string | number | null | undefined): number {
   return v == null ? 0 : Number(v)
 }
 
-const firewallList = sql.join(
-  GITHUB_FIREWALL_EXCLUSIONS.map((t) => sql`${t}`),
-  sql`, `,
-)
+// why(invariant): the probe's money stays the exact text the database rounded; only a sum with nothing priced becomes null.
+function amount(
+  usd: string | null | undefined,
+  priced: boolean | null | undefined,
+  unpriced: string | number | null | undefined,
+): { usd: string | null; chargeIncomplete?: ChargeGap } {
+  const text = orZero(usd)
+  const charge = chargeOf(text, priced, unpriced)
+  return { usd: charge.usd === null ? null : text, ...incompleteFlag(charge) }
+}
 
 export function unhomedByMonthSql(startIso: string, endIso: string): SQL {
+  const lines = billRowsSql({
+    basis: 'charged',
+    chargeable: true,
+    window: { from: startIso, to: endIso, months: true },
+    groupBy: ['month', 'unit', 'region', 'product'],
+  })
   return sql`
-    SELECT period_month,
-           COALESCE(SUM(charge_usd) FILTER (WHERE cost_owning_unit_id IS NULL), 0) AS unhomed_usd,
-           COALESCE(SUM(charge_usd), 0) AS chargeable_usd,
+    SELECT b.month AS period_month,
+           COALESCE(SUM(b.usd) FILTER (WHERE b.cost_owning_unit_id IS NULL), 0) AS unhomed_usd,
+           COALESCE(SUM(b.usd), 0) AS chargeable_usd,
+           COALESCE(bool_and(b.priced) FILTER (WHERE b.cost_owning_unit_id IS NULL), TRUE) AS unhomed_priced,
+           bool_and(b.priced) AS chargeable_priced,
+           COALESCE(SUM(b.unpriced) FILTER (WHERE b.cost_owning_unit_id IS NULL), 0) AS unhomed_unpriced,
+           SUM(b.unpriced) AS chargeable_unpriced,
            COUNT(*) AS source_rows
-    FROM v_finance_chargeback_month
-    WHERE period_month >= ${startIso}::date AND period_month < ${endIso}::date
-      AND (tool <> ${COPILOT_UNCLASSIFIED_LANE} OR tool IS NULL)
-    GROUP BY period_month
+    FROM (${lines}) b
+    GROUP BY b.month
   `
 }
 
 function teammateCauseSql(startIso: string, endIso: string): SQL {
   return sql`
-    SELECT ta.usd, ta.teammate_id, t.org_unit_id AS home_unit_id, ou.region_id,
+    SELECT COALESCE(ta.usd, 0) AS usd, ta.priced, ta.unpriced, ta.teammate_id, t.org_unit_id AS home_unit_id, ou.region_id,
            CASE
              WHEN r.code = ${UNASSIGNED_REGION_CODE} THEN 'no-region'
              WHEN ou.unit_type = ${HOLDING_UNIT_TYPE} THEN 'region-no-unit'
@@ -134,18 +159,16 @@ function teammateCauseSql(startIso: string, endIso: string): SQL {
                  AND anc.is_cost_owning_unit = TRUE AND anc.retired_at IS NULL
              ) THEN 'no-cost-owning-ancestor'
            END AS cause
-    FROM (
-      SELECT b.teammate_id, SUM(b.bill_usd) AS usd
-      FROM v_finance_bill_chargeback b
-      WHERE b.period_date >= ${startIso}::date AND b.period_date < ${endIso}::date
-        AND b.cost_owning_unit_id IS NULL
-        AND (b.tool NOT IN (${firewallList}) OR b.tool IS NULL)
-      GROUP BY b.teammate_id
-    ) ta
+    FROM (${billRowsSql({ basis: 'charged', provider: ['anthropic', OPENAI_BILL_PROVIDER], window: { from: startIso, to: endIso }, scope: { where: sql`u.cost_owning_unit_id IS NULL` }, groupBy: ['person'] })}) ta
     JOIN teammate t ON t.id = ta.teammate_id
     JOIN org_unit ou ON ou.id = t.org_unit_id
     JOIN region r ON r.id = ou.region_id
   `
+}
+
+// why(invariant): OpenAI's bill less the matched people has no person and no Business Unit, so it is its own cause.
+function unmatchedSql(startIso: string, endIso: string): SQL {
+  return billRowsSql({ basis: 'charged', provider: OPENAI_BILL_PROVIDER, held: 'unmatched', window: { from: startIso, to: endIso }, groupBy: ['day'] })
 }
 
 function pooledUnhomedSql(startIso: string, endIso: string): SQL {
@@ -178,6 +201,8 @@ interface PeopleDrillRow {
   sublabel: string | null
   region: string
   usd: string
+  priced: boolean
+  unpriced: number
   total: number
 }
 interface UnitDrillRow {
@@ -185,6 +210,8 @@ interface UnitDrillRow {
   sublabel: string | null
   region: string
   usd: string
+  priced: boolean
+  unpriced: number
   headcount: number
   total: number
 }
@@ -198,6 +225,10 @@ interface HistoryMoneyRow {
   month: string
   unhomed: string
   chargeable: string
+  unhomed_priced: boolean
+  chargeable_priced: boolean
+  unhomed_unpriced: number
+  chargeable_unpriced: number
   rows: string
 }
 
@@ -216,6 +247,20 @@ interface SplitRow extends Record<string, unknown> {
   d_usd: string
   d_orgs: string
   residual_usd: string
+  e_usd: string
+  e_days: string
+  unhomed_priced: boolean | null
+  chargeable_priced: boolean | null
+  a_priced: boolean | null
+  b_priced: boolean | null
+  c_priced: boolean | null
+  e_priced: boolean | null
+  unhomed_unpriced: string | null
+  chargeable_unpriced: string | null
+  a_unpriced: string | null
+  b_unpriced: string | null
+  c_unpriced: string | null
+  e_unpriced: string | null
   people_rows: PeopleDrillRow[] | null
   unit_rows: UnitDrillRow[] | null
   org_rows: OrgDrillRow[] | null
@@ -258,6 +303,10 @@ export async function computeUnhomedCauses(
     totals AS (
       SELECT COALESCE(SUM(unhomed_usd), 0) AS unhomed,
              COALESCE(SUM(chargeable_usd), 0) AS chargeable,
+             bool_and(unhomed_priced) AS unhomed_priced,
+             bool_and(chargeable_priced) AS chargeable_priced,
+             SUM(unhomed_unpriced) AS unhomed_unpriced,
+             SUM(chargeable_unpriced) AS chargeable_unpriced,
              COALESCE(SUM(source_rows), 0) AS source_rows
       FROM by_month
     ),
@@ -271,7 +320,13 @@ export async function computeUnhomedCauses(
         COUNT(DISTINCT region_id) FILTER (WHERE cause = 'region-no-unit') AS c_regions,
         COALESCE(SUM(usd) FILTER (WHERE cause = 'no-cost-owning-ancestor'), 0) AS b_usd,
         COUNT(DISTINCT home_unit_id) FILTER (WHERE cause = 'no-cost-owning-ancestor') AS b_units,
-        COUNT(DISTINCT teammate_id) FILTER (WHERE cause = 'no-cost-owning-ancestor') AS b_people
+        COUNT(DISTINCT teammate_id) FILTER (WHERE cause = 'no-cost-owning-ancestor') AS b_people,
+        bool_and(priced) FILTER (WHERE cause = 'no-region') AS a_priced,
+        bool_and(priced) FILTER (WHERE cause = 'region-no-unit') AS c_priced,
+        bool_and(priced) FILTER (WHERE cause = 'no-cost-owning-ancestor') AS b_priced,
+        SUM(unpriced) FILTER (WHERE cause = 'no-region') AS a_unpriced,
+        SUM(unpriced) FILTER (WHERE cause = 'region-no-unit') AS c_unpriced,
+        SUM(unpriced) FILTER (WHERE cause = 'no-cost-owning-ancestor') AS b_unpriced
       FROM teammate_cause
     ),
     pooled AS (${pooledUnhomedSql(startIso, endIso)}),
@@ -280,8 +335,12 @@ export async function computeUnhomedCauses(
              COUNT(DISTINCT COALESCE(org_id::text, 'enterprise:' || enterprise_id::text)) AS d_orgs
       FROM pooled
     ),
+    unmatched_agg AS (
+      SELECT COALESCE(SUM(usd), 0) AS e_usd, COUNT(*) AS e_days, bool_and(priced) AS e_priced, SUM(unpriced) AS e_unpriced
+      FROM (${unmatchedSql(startIso, endIso)}) om
+    ),
     people_ranked AS (
-      SELECT tc.cause, tc.teammate_id, tc.usd,
+      SELECT tc.cause, tc.teammate_id, tc.usd, tc.priced, tc.unpriced,
              COALESCE(t.display_name, t.email) AS label,
              t.email AS sublabel,
              r.display_name || ' · ' || ou.display_name AS region,
@@ -294,13 +353,13 @@ export async function computeUnhomedCauses(
       WHERE tc.cause IN ('no-region', 'region-no-unit')
     ),
     unit_agg AS (
-      SELECT tc.home_unit_id, SUM(tc.usd) AS usd, COUNT(DISTINCT tc.teammate_id) AS people
+      SELECT tc.home_unit_id, SUM(tc.usd) AS usd, bool_and(tc.priced) AS priced, SUM(tc.unpriced) AS unpriced, COUNT(DISTINCT tc.teammate_id) AS people
       FROM teammate_cause tc
       WHERE tc.cause = 'no-cost-owning-ancestor'
       GROUP BY tc.home_unit_id
     ),
     unit_ranked AS (
-      SELECT ua.usd, ua.people, ou.id AS unit_id,
+      SELECT ua.usd, ua.priced, ua.unpriced, ua.people, ou.id AS unit_id,
              ou.display_name AS label, ou.code AS sublabel, r.display_name AS region,
              ROW_NUMBER() OVER (ORDER BY ua.usd DESC, ou.id) AS rn,
              COUNT(*) OVER () AS unit_total
@@ -337,16 +396,21 @@ export async function computeUnhomedCauses(
       ta.b_people::text                  AS b_people,
       pa.d_usd::numeric(14,6)::text      AS d_usd,
       pa.d_orgs::text                    AS d_orgs,
-      (t.unhomed - (ta.a_usd + ta.c_usd + ta.b_usd + pa.d_usd))::numeric(14,6)::text AS residual_usd,
+      ua.e_usd::numeric(14,6)::text      AS e_usd,
+      ua.e_days::text                    AS e_days,
+      t.unhomed_priced, t.chargeable_priced, ta.a_priced, ta.b_priced, ta.c_priced, ua.e_priced,
+      t.unhomed_unpriced::text AS unhomed_unpriced, t.chargeable_unpriced::text AS chargeable_unpriced,
+      ta.a_unpriced::text AS a_unpriced, ta.b_unpriced::text AS b_unpriced, ta.c_unpriced::text AS c_unpriced, ua.e_unpriced::text AS e_unpriced,
+      (t.unhomed - (ta.a_usd + ta.c_usd + ta.b_usd + pa.d_usd + ua.e_usd))::numeric(14,6)::text AS residual_usd,
       (SELECT json_agg(json_build_object(
                 'cause', pr.cause, 'label', pr.label, 'sublabel', pr.sublabel,
-                'region', pr.region, 'usd', pr.usd::numeric(14,6)::text,
+                'region', pr.region, 'usd', pr.usd::numeric(14,6)::text, 'priced', pr.priced, 'unpriced', pr.unpriced,
                 'total', pr.cause_total)
               ORDER BY pr.cause, pr.rn)
        FROM people_ranked pr WHERE pr.rn <= ${UNHOMED_WORKLIST_CAP})           AS people_rows,
       (SELECT json_agg(json_build_object(
                 'label', ur.label, 'sublabel', ur.sublabel, 'region', ur.region,
-                'usd', ur.usd::numeric(14,6)::text, 'headcount', ur.people,
+                'usd', ur.usd::numeric(14,6)::text, 'priced', ur.priced, 'unpriced', ur.unpriced, 'headcount', ur.people,
                 'total', ur.unit_total)
               ORDER BY ur.rn)
        FROM unit_ranked ur WHERE ur.rn <= ${UNHOMED_WORKLIST_CAP})             AS unit_rows,
@@ -359,20 +423,22 @@ export async function computeUnhomedCauses(
                 'month', h.period_month::text,
                 'unhomed', h.unhomed_usd::numeric(14,6)::text,
                 'chargeable', h.chargeable_usd::numeric(14,6)::text,
+                'unhomed_priced', h.unhomed_priced, 'chargeable_priced', h.chargeable_priced,
+                'unhomed_unpriced', h.unhomed_unpriced, 'chargeable_unpriced', h.chargeable_unpriced,
                 'rows', h.source_rows::text))
        FROM history h)                                                          AS history_rows
-    FROM totals t CROSS JOIN teammate_agg ta CROSS JOIN pooled_agg pa
+    FROM totals t CROSS JOIN teammate_agg ta CROSS JOIN pooled_agg pa CROSS JOIN unmatched_agg ua
   `)
 
-  const unhomedUsd = orZero(split?.unhomed_usd)
-  const chargeableUsd = orZero(split?.chargeable_usd)
+  const unhomed = amount(split?.unhomed_usd, split?.unhomed_priced, split?.unhomed_unpriced)
+  const chargeable = amount(split?.chargeable_usd, split?.chargeable_priced, split?.chargeable_unpriced)
   const sourceRows = num(split?.source_rows)
   const residualUsd = orZero(split?.residual_usd)
   const reconciles = Number(residualUsd) === 0
 
   const causeRows: Record<UnhomedCause, Omit<UnhomedCauseRow, 'cause'>> = {
     'no-region': {
-      usd: orZero(split?.a_usd),
+      ...amount(split?.a_usd, split?.a_priced, split?.a_unpriced),
       countKind: 'teammates',
       count: num(split?.a_people),
       secondaryCount: null,
@@ -380,7 +446,7 @@ export async function computeUnhomedCauses(
       placementFailure: true,
     },
     'region-no-unit': {
-      usd: orZero(split?.c_usd),
+      ...amount(split?.c_usd, split?.c_priced, split?.c_unpriced),
       countKind: 'teammates',
       count: num(split?.c_people),
       secondaryCount: num(split?.c_regions),
@@ -388,7 +454,7 @@ export async function computeUnhomedCauses(
       placementFailure: true,
     },
     'no-cost-owning-ancestor': {
-      usd: orZero(split?.b_usd),
+      ...amount(split?.b_usd, split?.b_priced, split?.b_unpriced),
       countKind: 'org-units',
       count: num(split?.b_units),
       secondaryCount: num(split?.b_people),
@@ -403,12 +469,22 @@ export async function computeUnhomedCauses(
       secondaryKind: null,
       placementFailure: false,
     },
+    'openai-unmatched': {
+      ...amount(split?.e_usd, split?.e_priced, split?.e_unpriced),
+      countKind: 'days',
+      count: num(split?.e_days),
+      secondaryCount: null,
+      secondaryKind: null,
+      placementFailure: false,
+    },
   }
-  const causes: UnhomedCauseRow[] = UNHOMED_CAUSES.map((cause) => ({ cause, ...causeRows[cause] }))
+  // why(provider): the OpenAI cause is listed only when a charged OpenAI bill left something unmatched.
+  const causes: UnhomedCauseRow[] = UNHOMED_CAUSES.map((cause) => ({ cause, ...causeRows[cause] })).filter(
+    (c) => c.cause !== 'openai-unmatched' || c.count > 0,
+  )
 
-  const sumUsd = (rows: { usd: string }[]) =>
-    rows.reduce((acc, r) => acc + Math.round(Number(r.usd) * 1e6), 0)
-  const bucketUsdOf = (c: UnhomedCause) => causes.find((x) => x.cause === c)?.usd ?? NUMERIC_ZERO
+  const sumUsd = (rows: { usd: string | null }[]) =>
+    rows.reduce((acc, r) => acc + Math.round(Number(r.usd ?? 0) * 1e6), 0)
   const build = (
     cause: UnhomedCause,
     rows: UnhomedWorklistRow[],
@@ -418,8 +494,9 @@ export async function computeUnhomedCauses(
     rows,
     shown: rows.length,
     total,
-    shownUsd: (sumUsd(rows) / 1e6).toFixed(6),
-    bucketUsd: bucketUsdOf(cause),
+    shownUsd: amount((sumUsd(rows) / 1e6).toFixed(6), !rows.some((r) => r.chargeIncomplete), 0).usd,
+    bucketUsd: causeRows[cause].usd,
+    ...(causeRows[cause].chargeIncomplete ? { chargeIncomplete: causeRows[cause].chargeIncomplete } : {}),
   })
 
   const people = split?.people_rows ?? []
@@ -437,7 +514,7 @@ export async function computeUnhomedCauses(
           label: r.label,
           sublabel: r.sublabel,
           region: r.region,
-          usd: r.usd,
+          ...amount(r.usd, r.priced, r.unpriced),
           headcount: null,
         })),
         num(rows[0]?.total),
@@ -452,7 +529,7 @@ export async function computeUnhomedCauses(
         label: r.label,
         sublabel: r.sublabel,
         region: r.region,
-        usd: r.usd,
+        ...amount(r.usd, r.priced, r.unpriced),
         headcount: num(r.headcount),
       })),
       num(units[0]?.total),
@@ -485,8 +562,9 @@ export async function computeUnhomedCauses(
 
   return {
     window,
-    unhomedUsd,
-    chargeableUsd,
+    unhomedUsd: unhomed.usd,
+    chargeableUsd: chargeable.usd,
+    ...(chargeable.chargeIncomplete ? { chargeIncomplete: chargeable.chargeIncomplete } : {}),
     sourceRows,
     causes,
     residualUsd,
@@ -540,7 +618,8 @@ async function loadEstateFirstMonth(db: Db): Promise<string | null> {
     const [row] = await tx.execute<{ first_month: string | null }>(sql`
       SELECT LEAST(
         (SELECT date_trunc('month', MIN(a.date))::date FROM actual_spend a),
-        (SELECT MIN(b.month) FROM copilot_pool_bill b)
+        (SELECT MIN(b.month) FROM copilot_pool_bill b),
+        (SELECT MIN(b.month) FROM (${billRowsSql({ basis: 'charged', provider: OPENAI_BILL_PROVIDER, window: null, groupBy: ['month'] })}) b)
       )::text AS first_month
     `)
     return row?.first_month ? monthKeyFromDateString(row.first_month) : null
@@ -554,13 +633,9 @@ async function buildHistory(
   estateFirstMonth: string | null,
   now: Date,
 ): Promise<UnhomedMonthRow[]> {
-  const byMonth = new Map<string, { unhomed: string; chargeable: string; rows: string }>()
+  const byMonth = new Map<string, HistoryMoneyRow>()
   for (const r of moneyRows) {
-    byMonth.set(monthKeyFromDateString(r.month), {
-      unhomed: r.unhomed,
-      chargeable: r.chargeable,
-      rows: r.rows,
-    })
+    byMonth.set(monthKeyFromDateString(r.month), r)
   }
 
   const currentMonth = monthKey(now)
@@ -579,12 +654,17 @@ async function buildHistory(
     else if (num(hit?.rows) === 0) state = 'no-spend'
     else state = 'measured'
 
+    const all = amount(hit?.chargeable, hit?.chargeable_priced, hit?.chargeable_unpriced)
+    const open = amount(hit?.unhomed, hit?.unhomed_priced, hit?.unhomed_unpriced)
     out.push({
       month,
       state,
-      unhomedUsd: state === 'measured' ? orZero(hit?.unhomed) : null,
-      chargeableUsd: state === 'measured' ? orZero(hit?.chargeable) : null,
-      sharePct: state === 'measured' && chargeable !== 0 ? (unhomed / chargeable) * 100 : null,
+      unhomedUsd: state === 'measured' ? open.usd : null,
+      chargeableUsd: state === 'measured' ? all.usd : null,
+      ...(state === 'measured' && all.chargeIncomplete ? { chargeIncomplete: all.chargeIncomplete } : {}),
+      ...(state === 'measured' && open.chargeIncomplete ? { unhomedIncomplete: open.chargeIncomplete } : {}),
+      // why(invariant): a share of an amount that lacks a price is no share.
+      sharePct: state === 'measured' && chargeable !== 0 && !all.chargeIncomplete && !open.chargeIncomplete ? (unhomed / chargeable) * 100 : null,
       recorded,
       selected: month === anchorMonth,
       partial: month >= currentMonth,

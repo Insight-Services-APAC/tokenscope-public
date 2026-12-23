@@ -251,7 +251,7 @@ describe('a billed axis sums to the billed total FOR ITS PROVIDER', () => {
 
     const empty = await fetchDrivers(
       t.db,
-      clampedUsage(sql`u.region_id = ${regionB}::uuid AND u.tool = 'copilot-cli'`),
+      clampedUsage(sql`u.teammate_id = '9a1e0000-0000-4000-8000-00000000dead'::uuid`),
       WIN,
       'teammate',
       'chargeback',

@@ -5,85 +5,6 @@ import { clientScriptFileNames, newBuildTag } from './scripts/build/client-file-
 // why(invariant): one id per build in every browser script's name, so an immutable cached script is never stale (scripts/build/client-file-names.ts says why a content hash is not enough).
 const BUILD_TAG = newBuildTag()
 
-// Routes left out of the typed route table (see `nitro.hooks` below for why):
-// ones no page calls, and ones pages call only with an explicit answer type. `/api/v1/instances/:instanceId` itself and the two OAuth
-// routes the consent page uses stay in.
-const MACHINE_ONLY_ROUTES = [
-  /^\/api\/health$/,
-  /^\/\.well-known\//,
-  /^\/demo-signin$/,
-  /^\/api\/v1\/(mcp|plugin|internal|setup|governance)(\/|$)/,
-  /^\/api\/v1\/oauth\/(register|revoke|token)$/,
-  /^\/api\/v1\/instances\/:instanceId\//,
-  // Called by pages, but every caller names the answer it expects (`$fetch<T>`), so leaving the
-  // table costs no type. Added when #737's routes took the table past the limit again.
-  /^\/api\/v1\/admin\/(mail|secrets)(\/|$)/,
-  /^\/api\/v1\/admin\/diagnostics\/secret-writer$/,
-  /^\/api\/v1\/admin\/reporting-readiness\//,
-  // The AI budget routes (issue 683): every page caller names its answer type
-  // (`useLazyFetch<T>`, `$fetch<T>`) or sends a PUT whose answer is unused, so leaving the table costs no type.
-  /^\/api\/v1\/ai-budget\//,
-  /^\/api\/v1\/me\/ai-budget$/,
-  // The admin enhancement sprint's routes (PR 855): every page caller names its answer type
-  // (`useFetch<T>`, `$fetch<T>`) or ignores the answer, so leaving the table costs no type.
-  /^\/api\/v1\/admin\/(governance-settings|overview|placement-check\/freshness|regions\/by-code\/:code|users\/bulk-region)$/,
-  // why(invariant): the Thresholds page names its answer type for the base allowance save and reset (`$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/base-allowance$/,
-  /^\/api\/v1\/me\/sessions\/suggestions$/,
-  // why(invariant): the project page names the setup answer (`useFetch<T>`) and ignores the budget-end answer, so leaving the table costs no type.
-  /^\/api\/v1\/me\/projects\/:code\/setup$/,
-  /^\/api\/v1\/projects\/:id\/budget-end-ack$/,
-  // why(invariant): the Manage card's Repositories section names its answer type (`$fetch<T>`) for the list, the bind and the remove, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/projects\/:id\/repositories(\/:bindingId)?$/,
-  // why(invariant): the day panel names its answer type (`$fetch<UsageDayResponse>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/me\/usage\/day$/,
-  // why(invariant): the rate card lines panel names its answer type (`$fetch<RateCardLinesResponse>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/rate-cards\/:id\/lines$/,
-  // The reporting-lines routes (issue 710): the one card that calls them takes its endpoint as a
-  // string prop, names its answer type (`useLazyFetch<T>`, `$fetch<T>`) and sends a PUT whose answer
-  // is unused, so leaving the table costs no type. Added when they took the table past the limit.
-  /^\/api\/v1\/admin\/reporting-lines\//,
-  /^\/api\/v1\/me\/reporting-lines$/,
-  /^\/api\/v1\/reports\/region\/reporting-lines$/,
-  /^\/api\/v1\/reports\/cost-centres\/:ccId\/reporting-lines$/,
-  // Project cost feed and system identities (issue 711): the feed is called with a bearer token by other systems; the admin pages name their answer type.
-  /^\/api\/v1\/feed\//,
-  /^\/api\/v1\/admin\/system-clients(\/|$)/,
-  // why(invariant): the Workers page names its answer type for both retention routes, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/provider-retention(\/check)?$/,
-  // why(invariant): the Classification page, the admin banner and Home's repo and Copilot offers name their answer type (`useLazyFetch<T>`, `$fetch<T>`) or ignore the answer, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/classification(\/|$)/,
-  /^\/api\/v1\/me\/(copilot-default-project|repo-groups\/bind)$/,
-  // why(invariant): the activity-tags page names its answer type for both guidance routes (`useLazyFetch<T>`, `$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/activity-types\/guidance$/,
-  // why(invariant): the use-case card ignores both answers and the project page names the work-item answers (`useFetch<T>`, `$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/activity-types\/:id\/use-cases(\/:useCaseId)?$/,
-  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/work-items(\/item)?$/,
-  // why(invariant): the FinOps pages name their answer type (`useFetch<T>`) and the export is only a download link, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/finops\//,
-  // why(invariant): My usage's campaign card names its answer type (`useFetch<MyCampaignsBody>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/me\/campaigns$/,
-  // why(invariant): the Agent 365 views' Microsoft, outlook and trust callers name their answer type (`$fetch<T>`, `useFetch<T>`, `useM365<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/m365\/limits\/units\/:ccId\/people$/,
-  /^\/api\/v1\/m365\/microsoft(\/|$)/,
-  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/outlook$/,
-  /^\/api\/v1\/reports\/finance\/trust$/,
-  // why(invariant): the agent run cost callers (the Agents admin page and its dialogs, the project page's agent section) name their answer type or ignore it, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/admin\/agents(\/|$)/,
-  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/agents$/,
-  // why(invariant): the everyday-users routes are each called with a named answer type (`useFetch<T>`, `$fetch<T>`, `useMyAssignmentsRead<T>`) or an unused answer, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/me\/(recap(\/dismiss)?|assignments)$/,
-  /^\/api\/v1\/me\/projects\/:code\/(close-out(\/export)?|statement(\/export)?|team\/ask|assignments)$/,
-  // why(invariant): the project statement (useFetch<ProjectCloseOutResponse>, its export by URL) and the suggested budget ($fetch<T>) name their answer type, so leaving the table costs no type and keeps it under the TS2589 limit.
-  /^\/api\/v1\/pickers\/suggested-budget$/,
-  // why(invariant): the rate card preview, cost of pursuit and finance report callers name their answer type (`$fetch<T>`, `useFetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit; a PUT or PATCH route under a prefix with a GET-only route stays in, or its call is typed against that route's methods.
-  /^\/api\/v1\/admin\/rate-cards\/preview$/,
-  /^\/api\/v1\/reports\/finance\/cost-of-pursuit$/,
-  /^\/api\/v1\/reports\/finance(\/:couId(\/people)?)?$/,
-  // why(invariant): the region leader callers (the leaders dialog, the org setup draft) name their answer type or ignore it, so leaving the table costs no type.
-  /^\/api\/v1\/admin\/regions\/:id\/leaders(\/|$)/,
-]
-
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
 
@@ -343,20 +264,9 @@ export default defineNuxtConfig({
     // 2026-08-20 cold-load capture moved 2.2 MB for 2.5 MB of resources).
     compressPublicAssets: { gzip: true, brotli: true },
     hooks: {
-      // Nitro types `$fetch` from a generated table of every route. Checking a
-      // call's `method` option matches every route against every other one, so
-      // the work grows with the square of the table, and TypeScript gives up
-      // (TS2589, at whichever call it reaches first) once it is too large.
-      // That happened at about 250 routes (issue 676). Most routes in
-      // MACHINE_ONLY_ROUTES are called by devices, MCP and OAuth clients and
-      // the worker jobs, never by a page; the rest are called only with an
-      // explicit answer type. So they leave the table and no page loses a type. A page
-      // that does call one no longer gets that route's own answer type and has
-      // to say what it expects.
+      // why(invariant): Nitro types `$fetch` from a table of every route, and checking a call matches every route against every other, so past about 250 routes TypeScript gave up (TS2589) at whichever call it reached first. The table is left empty, so that limit cannot come back: a page names the answer it expects (`$fetch<T>`, `useFetch<T>`), from the schema its route shares, and an answer it does not name is `unknown`.
       'types:extend'(types) {
-        types.routes = Object.fromEntries(
-          Object.entries(types.routes).filter(([route]) => !MACHINE_ONLY_ROUTES.some((r) => r.test(route))),
-        )
+        types.routes = {}
       },
     },
   },

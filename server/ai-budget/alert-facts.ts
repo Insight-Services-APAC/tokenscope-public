@@ -10,7 +10,7 @@ import type { ForecastContext } from './forecast-loader'
 import type { BudgetToolKey } from '../../shared/schemas/ai-budget'
 import type { UnitRow } from '../../shared/ai-budget/types'
 import { connectedTenant } from '../m365/tenant'
-import { round2 } from './summary'
+import { companyIncompleteness, round2, runIncompleteness } from './summary'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -62,7 +62,7 @@ export function unusedSeatsFactOf(ctx: Pick<ForecastContext, 'github'> & Partial
 // why(invariant): an unknown seat input leaves the unusedSeats key out, so syncBudgetAlerts neither raises nor clears the alert.
 const unusedSeatsEntry = (f: ReturnType<typeof unusedSeatsFactOf>): Pick<BudgetAlertFacts, 'unusedSeats'> => (f === undefined ? {} : { unusedSeats: f })
 
-// why(invariant): an alert is built only on complete inputs. A tool whose forecast has an incomplete input, a company forecast that leaves a tool out or rests on one, and a unit with an incomplete figure raise nothing, and an open alert of that kind closes.
+// why(invariant): an alert is built on complete inputs, or on amounts whose missing part can only add (gapsOnlyAdd): those already pass the budget or raise nothing. A tool, a company forecast and a unit with any other gap raise nothing, and an open alert of that kind closes.
 export function budgetAlertFactsOf(a: {
   ctx: Pick<ForecastContext, 'runs' | 'company' | 'github'> & Partial<Pick<ForecastContext, 'microsoft'>>
   units: readonly UnitRow[]
@@ -70,20 +70,20 @@ export function budgetAlertFactsOf(a: {
   toolBudgetOf: (tool: BudgetToolKey) => number | null
 }): BudgetAlertFacts {
   const { ctx } = a
-  const companyComplete = ctx.company.excluded.length === 0 && ctx.company.incomplete.length === 0 && ctx.runs.every((r) => r.incomplete.length === 0)
   return {
     tools: ctx.runs.flatMap((r) =>
-      r.forecast.year_usd === null || r.incomplete.length > 0
+      r.forecast.year_usd === null || runIncompleteness(r) === true
         ? []
         : [{ tool: r.tool, forecastYearCents: cents(r.forecast.year_usd), budgetYearCents: ((b) => (b === null ? null : cents(b)))(a.toolBudgetOf(r.tool)) }],
     ),
     company:
-      ctx.company.year_usd === null || !companyComplete
+      ctx.company.year_usd === null || companyIncompleteness(ctx) === true
         ? null
         : { forecastYearCents: cents(ctx.company.year_usd), budgetYearCents: a.companyBudget === null ? null : cents(a.companyBudget) },
     units: a.units
-      .filter((u) => u.own_budget_usd !== null && u.status !== 'incomplete')
-      .map((u) => ({ unitId: u.unit_id, unitName: u.name, spendMonthCents: cents(u.spent_usd), budgetMonthCents: cents(u.own_budget_usd as number) })),
+      .flatMap((u) => (u.own_budget_usd === null || u.spent_usd === null || u.status === 'incomplete'
+        ? []
+        : [{ unitId: u.unit_id, unitName: u.name, spendMonthCents: cents(u.spent_usd), budgetMonthCents: cents(u.own_budget_usd) }])),
     ...unusedSeatsEntry(unusedSeatsFactOf(ctx)),
   }
 }

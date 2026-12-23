@@ -19,7 +19,6 @@ export const GOVERNANCE_SETTING_META = {
   'work.assistant_source': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
   'work.detection_source': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
   'work.detection_on_from': { unit: 'date', integer: true, min: 0, max: 4_102_444_800, minExclusive: false },
-  'finops.named_people': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
 } as const satisfies Record<string, GovernanceSettingMeta>
 
 export type GovernanceMetaKey = keyof typeof GOVERNANCE_SETTING_META

@@ -198,6 +198,13 @@ async function insertRun(worker: string, status: string, startedAtMs: number, ro
   `
 }
 
+async function insertResultRun(worker: string, startedAtMs: number, result: unknown): Promise<void> {
+  const at = new Date(startedAtMs).toISOString()
+  await t.client`
+    INSERT INTO worker_run (worker_name, status, started_at, finished_at, result)
+    VALUES (${worker}, 'success', ${at}::timestamptz, ${at}::timestamptz, ${JSON.stringify(result)}::text::jsonb)`
+}
+
 async function insertTimedRun(worker: string, status: string, startedAtMs: number, durationMs: number | null): Promise<void> {
   const started = new Date(startedAtMs).toISOString()
   await t.client`
@@ -581,6 +588,55 @@ describe('the fleet predicate (A2.3)', () => {
     expect(await kvState('worker:ft-alpha')).toMatchObject({ delivered: true })
     expect(await auditCount('ops-alert-suppressed', 'worker:ft-alpha')).toBe(1)
     expect(await auditCount('ops-alert-delivered', 'worker:ft-alpha')).toBe(0)
+  })
+
+  it('runs that finish with an errored enterprise or scope raise the warning as failing in part, and a clean run clears it', async () => {
+    for (const errored of [{ enterprisesErrored: 1, failureReasons: '2026-11 save code 22P02' }, { scopesErrored: 2 }, { partsFailed: 1 }]) {
+      await t.client`DELETE FROM worker_run WHERE worker_name = 'ft-alpha'`
+      await insertResultRun('ft-alpha', NOW.getTime() - 10 * MIN, errored)
+      await insertResultRun('ft-alpha', NOW.getTime() - 25 * MIN, errored)
+      const res = await run({ notify: mkNotify().fn, workers: [alpha] })
+      expect(res.conditions['worker:ft-alpha']).toEqual({ severity: 'warning', reason: 'worker-partly-failing', count: 2 })
+    }
+    await insertResultRun('ft-alpha', NOW.getTime() - MIN, { enterprisesErrored: 0, monthsProcessed: 2 })
+    expect((await run({ notify: mkNotify().fn, workers: [alpha] })).conditions['worker:ft-alpha']).toBeUndefined()
+  })
+
+  it('a worker that goes from failing in part to failing says so in the open item at once, and pages nobody', async () => {
+    const notify = mkNotify()
+    await insertResultRun('ft-alpha', NOW.getTime() - 10 * MIN, { scopesErrored: 1 })
+    await insertResultRun('ft-alpha', NOW.getTime() - 25 * MIN, { scopesErrored: 1 })
+    const tick = (minutes: number) => run({ notify: notify.fn, workers: [alpha], at: new Date(NOW.getTime() + minutes * MIN) })
+    await tick(0)
+    await tick(15)
+    expect((await openOpsItems('worker:ft-alpha')).map((i) => i.body.reason)).toEqual(['worker-partly-failing'])
+    expect((await tick(16)).inboxUpdated, 'the same cause writes nothing').toBe(0)
+    await insertRun('ft-alpha', 'failure', NOW.getTime() + 17 * MIN)
+    await insertRun('ft-alpha', 'failure', NOW.getTime() + 27 * MIN)
+    expect((await tick(30)).inboxUpdated).toBe(1)
+    expect((await openOpsItems('worker:ft-alpha')).map((i) => i.body.reason)).toEqual(['worker-failing'])
+    expect(notify.calls).toEqual([])
+  })
+
+  it('runs that carry only other warnings, or a result the check cannot read, raise nothing', async () => {
+    const quiet = [{ unsettledOrgMonths: 1, skippedUnresolved: 4, enterprisesSkippedNoCredential: 1 }, { enterprisesErrored: '3' }, null, [1], 'text']
+    for (const result of quiet) {
+      await t.client`DELETE FROM worker_run WHERE worker_name = 'ft-alpha'`
+      await insertResultRun('ft-alpha', NOW.getTime() - 10 * MIN, result)
+      await insertResultRun('ft-alpha', NOW.getTime() - 25 * MIN, result)
+      expect((await run({ notify: mkNotify().fn, workers: [alpha] })).conditions['worker:ft-alpha'], JSON.stringify(result)).toBeUndefined()
+    }
+  })
+
+  it('workers failing only in part never add up to the critical page', async () => {
+    const fleet = ['ft-a', 'ft-b', 'ft-c', 'ft-d'].map((name) => ({ name, recommendedCron: '*/15 * * * *' }))
+    for (const w of fleet) {
+      await insertResultRun(w.name, NOW.getTime() - 10 * MIN, { scopesErrored: 1 })
+      await insertResultRun(w.name, NOW.getTime() - 25 * MIN, { scopesErrored: 1 })
+    }
+    const res = await run({ notify: mkNotify().fn, workers: fleet, thresholds: { fleetThreshold: 4 } })
+    expect(res.conditions['worker:ft-a']).toMatchObject({ severity: 'warning', reason: 'worker-partly-failing' })
+    expect(res.conditions['worker-fleet']).toBeUndefined()
   })
 
   it('an overdue RUNNING row counts as a failure; a fresh one is no evidence (ar-M12)', async () => {

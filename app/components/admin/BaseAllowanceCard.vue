@@ -99,7 +99,7 @@ function save() {
       <template v-if="!canEdit"> Only an Admin of all regions can change it.</template>
       {{ BASE_ALLOWANCE_SOFT_NOTE }}
     </p>
-    <p v-if="(canEdit ? parsed : reading.value_usd) === 0" class="text-xs text-rag-amber mt-1" data-testid="base-allowance-zero">At $0 there is no allowance, so nobody gets the 80% inbox item.</p>
-    <p v-else class="text-xs text-carbon-3 mt-1">People get one inbox item at 80% of it, and the wording changes at 100%.</p>
+    <p v-if="(canEdit ? parsed : reading.value_usd) === 0" class="text-xs text-rag-amber mt-1" data-testid="base-allowance-zero">At $0 there is no allowance, so nobody is asked to place their usage.</p>
+    <p v-else class="text-xs text-carbon-3 mt-1">It counts every AI tool together. People get one inbox item when more than this still needs a project and there is something they can do about it.</p>
   </UiCard>
 </template>

@@ -11,6 +11,7 @@ import ReportBand from './ReportBand.vue'
 import DateRangeControl from './DateRangeControl.vue'
 import LaneToggle from './LaneToggle.vue'
 import ChargebackSplitCard from './ChargebackSplitCard.vue'
+import { openaiProvisional } from './charge-text'
 import ChargebackTrendCard from './ChargebackTrendCard.vue'
 import ReportHeaderNotes from './ReportHeaderNotes.vue'
 import ExportCsvButton from './ExportCsvButton.vue'
@@ -101,13 +102,14 @@ const openingSentence = computed(() => {
   const groups = chargeback
     ? r.copilot?.partialMonthUnavailable === true
       ? []
-      : r.chargebackByRegion.map((g) => ({ label: g.label, value: g.chargeableUsd, isDefault: g.regionId == null }))
+      : r.chargebackByRegion.map((g) => ({ label: g.label, value: g.chargeableUsd, incomplete: Boolean(g.chargeIncomplete), isDefault: g.regionId == null }))
     : r.regionCards.map((c) => ({ label: c.displayName, value: c.genuineUsd, isDefault: c.regionId == null }))
   const period = openingPeriod(r.meta, chargeback)
   return regionOpeningSentence({
     name: 'The company',
     lens: chargeback ? 'chargeback' : 'usage',
     totalUsd: chargeback ? r.kpis.chargeableUsd : r.kpis.genuineUsd,
+    incomplete: chargeback && Boolean(r.kpis.chargeIncomplete),
     changePct: period.range ? null : chargeback ? r.kpis.chargeMomDeltaPct : r.kpis.momDeltaPct,
     activeUsers: r.kpis.activeUsers,
     monthLabel: monthLabel(r.meta.month),
@@ -266,6 +268,7 @@ const chargebackLaneMode = computed(() => chargebackLegend.value.length >= 2)
           <ChargebackSplitCard
             :split="report.chargebackProviderSplit"
             :donut="chargebackDonut"
+            :openai-provisional="openaiProvisional(report.meta)"
             :lane-mode="chargebackLaneMode"
           />
         </template>
@@ -273,6 +276,7 @@ const chargebackLaneMode = computed(() => chargebackLegend.value.length >= 2)
         <RegionRankCard
           :cards="report.regionCards"
           :chargeback-rows="report.chargebackByRegion"
+          :total-complete="!report.kpis.chargeIncomplete"
           :lane="lane"
           @select="emit('select-region', $event)"
         />

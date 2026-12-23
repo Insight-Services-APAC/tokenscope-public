@@ -9,7 +9,7 @@ export function orgSubtreeScopePredicate(ref: string): SQL {
   return sql`(
     current_setting('app.user_role', true) IN ('global-finops', 'platform-admin')
     OR (
-      current_setting('app.user_role', true) IN ('developer', 'finops', 'manager', 'admin', 'finance')
+      current_setting('app.user_role', true) IN ('developer', 'manager', 'admin', 'finance')
       AND ${regionId} = NULLIF(current_setting('app.user_region_id', true), '')::uuid
       AND (
         current_setting('app.user_role', true) = 'admin'
@@ -69,7 +69,6 @@ export function managerScopePredicate(
 
 const UNCLAMPED_SCOPE_ROLES: ReadonlySet<string> = new Set([
   'developer',
-  'finops',
   'finance',
   'global-finops',
   'platform-admin',

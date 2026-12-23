@@ -7,6 +7,8 @@ import { fmtUsd } from '../../composables/useFormat'
 import { compositionDeltaText } from './charts/composition-delta-text'
 import { computePeakDay } from './charts/weekly-lanes'
 import { shortDay } from './charts/chart-utils'
+import { OPENAI_LANE } from '#shared/usage/openai-surface'
+import { OPENAI_PARTLY_PRICED, partialText } from './charge-text'
 import type { ChargeDailyPoint } from '#shared/reports/types'
 import type { BuiltChargebackTrend } from './build-chargeback-trend'
 import type { BuiltWeeklyLanes } from './charts/weekly-lanes'
@@ -34,17 +36,24 @@ const showDaily = computed(
   () => laneMode.value && (grain.value === 'daily' || !hasWeekly.value) && laneSeries.value.length > 0,
 )
 
+const incomplete = computed(() => props.series.some((d) => d.chargeUsd === null || Boolean(d.chargeIncomplete)))
+// why(invariant): a day nobody knows the amount of may be the peak, so then none is named.
 const peakDay = computed(() =>
-  computePeakDay(laneSeries.value, { excludeFrom: props.built?.forecastFrom }),
+  incomplete.value ? null : computePeakDay(laneSeries.value, { excludeFrom: props.built?.forecastFrom }),
 )
+
+const lanes = computed(() => props.built?.laneIds ?? [])
+const hasOpenai = computed(() => [...lanes.value, ...(props.built?.folded ?? []).map((f) => f.lane)].includes(OPENAI_LANE))
+const openaiAlone = computed(() => hasOpenai.value && lanes.value.length === 1)
+const providers = computed(() => (openaiAlone.value ? 'OpenAI' : hasOpenai.value ? 'Anthropic and OpenAI' : 'Anthropic'))
 
 const deltaText = computed(() => compositionDeltaText(weekly.value?.delta ?? null))
 
 const totalSeries = computed(() => [
   {
-    name: 'Anthropic',
-    key: 'claude-code',
-    data: props.series.map((d) => ({ x: d.day, y: d.chargeUsd })),
+    name: providers.value,
+    key: openaiAlone.value ? OPENAI_LANE : 'claude-code',
+    data: props.series.map((d) => ({ x: d.day, y: d.chargeUsd, ...partialText(d.chargeUsd, d.chargeIncomplete) })),
   },
 ])
 
@@ -62,9 +71,9 @@ function compactUsd(v: number): string {
       <div class="min-w-0">
         <div class="text-sm font-semibold text-carbon-1">Chargeback trend</div>
         <div class="text-[11px] text-carbon-3 truncate">
-          <template v-if="showWeekly">Weekly Anthropic chargeback by surface · billed</template>
-          <template v-else-if="laneMode">Daily Anthropic chargeback by surface · billed</template>
-          <template v-else>Daily Anthropic chargeback</template>
+          <template v-if="showWeekly">Weekly {{ providers }} chargeback by surface · billed</template>
+          <template v-else-if="laneMode">Daily {{ providers }} chargeback by surface · billed</template>
+          <template v-else>Daily {{ providers }} chargeback</template>
           <template v-if="windowLabel"> · {{ windowLabel }}</template><span
             v-if="showWeekly && unit === 'share'"
             class="hidden print:inline"
@@ -177,7 +186,8 @@ function compactUsd(v: number): string {
       dashed = run-rate projection to month-end
     </p>
     <p class="mt-2 text-[11px] text-carbon-3 leading-snug" data-testid="chargeback-trend-caveat">
-      Anthropic per-teammate chargeback · Copilot is pooled per Business Unit.
+      {{ providers }} per-teammate chargeback · Copilot is pooled per Business Unit.
+      <span v-if="incomplete" class="block" data-testid="chargeback-trend-unknown">{{ OPENAI_PARTLY_PRICED }} A gap is an unknown amount, not $0.</span>
     </p>
   </UiCard>
 </template>

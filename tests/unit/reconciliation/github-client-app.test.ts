@@ -681,6 +681,46 @@ describe('listOrgCopilotSeatsWithDiagnostics (App mode — installed + paginatio
     await expect(patClient.listOrgCopilotSeatsWithDiagnostics(ORG)).rejects.toMatchObject({ statusCode: 500 })
   })
 
+  it('a seat without an assignee is left out, the others are kept and the roster counts as incomplete; a pull with no readable seat fails, a last page without one does not', async () => {
+    const answer = (seats: unknown[]) =>
+      installRouter([
+        { match: `/orgs/${ORG}/installation`, res: () => jsonRes(200, { id: 88, suspended_at: null }) },
+        tokenRoute,
+        { match: `/orgs/${ORG}/copilot/billing/seats`, res: () => jsonRes(200, { seats }) },
+      ])
+    answer([{ assignee: { login: 'octocat' } }, { assignee: null }, { assignee: { login: 'qkfang' } }])
+    const pull = await client().listOrgCopilotSeatsWithDiagnostics(ORG)
+    expect(pull.seats.map((s) => s.login)).toEqual(['octocat', 'qkfang'])
+    expect(pull.rosterIncomplete).toBe(true)
+    answer([{ assignee: null }])
+    await expect(client().listOrgCopilotSeatsWithDiagnostics(ORG)).rejects.toThrow()
+
+    const full = Array.from({ length: 100 }, (_, i) => ({ assignee: { login: `dev-${i}` } }))
+    let page = 0
+    installRouter([
+      { match: `/orgs/${ORG}/installation`, res: () => jsonRes(200, { id: 88, suspended_at: null }) },
+      tokenRoute,
+      { match: `/orgs/${ORG}/copilot/billing/seats`, res: () => jsonRes(200, { seats: ++page === 1 ? full : [{ assignee: null }] }) },
+    ])
+    const two = await client().listOrgCopilotSeatsWithDiagnostics(ORG)
+    expect(two.seats).toHaveLength(100)
+    expect(two.rosterIncomplete).toBe(true)
+  })
+
+  it.each(['app', 'token'] as const)('a full first page without one readable seat does not cost the pages after it theirs (%s)', async (mode) => {
+    const noOne = Array.from({ length: 100 }, () => ({ assignee: null }))
+    const pull = async (last: unknown[]) => {
+      let page = 0
+      const seats = { match: '/copilot/billing/seats', res: () => jsonRes(200, { seats: ++page === 1 ? noOne : last }) }
+      installRouter([{ match: `/orgs/${ORG}/installation`, res: () => jsonRes(200, { id: 88, suspended_at: null }) }, tokenRoute, seats])
+      return mode === 'app' ? client().listOrgCopilotSeatsWithDiagnostics(ORG) : GithubCopilotClient.withPat('ent', 'ghp_classic_pat').listSeatsWithDiagnostics()
+    }
+    const read = await pull([{ assignee: { login: 'qkfang' } }])
+    expect(read.seats).toHaveLength(1)
+    expect(read.rosterIncomplete).toBe(true)
+    await expect(pull([{ assignee: null }])).rejects.toThrow()
+  })
+
   it('installed org with seats → installed:true, shortPageBreak:true, pagesCapped:false', async () => {
     installRouter([
       { match: `/orgs/${ORG}/installation`, res: () => jsonRes(200, { id: 88, suspended_at: null }) },

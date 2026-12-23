@@ -61,6 +61,28 @@ describe('resilientFetch', () => {
     expect(hits).toBe(3)
   })
 
+  it('drops a refused answer that never ends instead of reading it whole, and retries', async () => {
+    let hits = 0
+    let dropped = false
+    const url = await serve((_req, res) => {
+      hits += 1
+      if (hits > 1) {
+        res.writeHead(200)
+        res.end('ok')
+        return
+      }
+      res.writeHead(503)
+      const more = setInterval(() => res.write(Buffer.alloc(32 * 1024)), 1)
+      res.on('close', () => {
+        dropped = true
+        clearInterval(more)
+      })
+    })
+    const res = await resilientFetch(url, {}, { backoffMs: 50 })
+    expect(res.status).toBe(200)
+    expect(dropped).toBe(true)
+  })
+
   it('does NOT retry a non-429 4xx (the request itself is wrong)', async () => {
     let hits = 0
     const url = await serve((_req, res) => {

@@ -1,3 +1,4 @@
+import type { ChargeGap } from '../usage/charge-gap'
 import type { UsageProvenance } from '../usage/provenance'
 import type { ArmMeasure, BilledMeasure } from './provider-measure'
 
@@ -67,7 +68,7 @@ export function chargebackScopeClause(coverage: ChargebackCoverage | undefined):
 
 export interface BilledLaneMeta {
   availability: BilledLaneAvailability
-  billedUsd: number
+  billedUsd: number | null
   consumptionUsd: number
   arms: BilledAxisArm[]
   detailFrom?: string
@@ -141,6 +142,8 @@ export interface DriverRow {
   assignedUsd?: number
   assignedPeople?: number
   assignedOtherUnitPeople?: number
+  // why(invariant): the screen's own words for an amount that is unknown or a lower bound; usd is then only its known part.
+  usdText?: string
 }
 
 export type ProviderVendor = 'anthropic' | 'github' | 'usage'
@@ -162,6 +165,8 @@ export interface ReportCoverageMeta {
   connected: number
   nonConnected: number
   stale: boolean
+  // why(invariant): the read itself failed, so nothing may be claimed complete from these zeros.
+  readFailed?: true
 }
 
 export interface CopilotPoolProjection {
@@ -201,19 +206,25 @@ export interface ProviderSplit {
 
 export interface ChargebackProviderSplit {
   anthropicUsd: number
+  // why(invariant): present only while OpenAI is charged; null is a charge it gave no price for.
+  openaiUsd?: number | null
+  chargeIncomplete?: ChargeGap
   copilotUsd: number | null
   partialMonthUnavailable?: boolean
 }
 
+// why(invariant): in every charge point below, null is an amount the provider gave no price for, and chargeIncomplete says the amount is only the priced part.
 export interface ChargeDailyPoint {
   day: string
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export interface ChargeLanePoint {
   day: string
   lane: string
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export interface UsageSurfaceWeeklyCell {
@@ -224,12 +235,14 @@ export interface UsageSurfaceWeeklyCell {
 
 export interface ChargebackLaneRow {
   lane: string
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export interface ChargeDowBucket {
   dow: number
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export interface AcrossTrendPoint {

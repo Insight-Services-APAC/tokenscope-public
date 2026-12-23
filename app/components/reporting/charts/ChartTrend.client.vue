@@ -4,9 +4,11 @@ import { useChartTheme } from './useChartTheme'
 import { useChartPrintFit, type PrintFitChart } from './useChartPrintFit'
 import { categoryUnion, escapeHtml, shortDay, trailingMean } from './chart-utils'
 
+// why(invariant): y is null on a day nobody knows the amount of, drawn as a gap and never as 0; text says it, or "at least", in the tooltip.
 export interface TrendPoint {
   x: string
-  y: number
+  y: number | null
+  text?: string
 }
 export interface TrendSeries {
   name: string
@@ -59,7 +61,7 @@ const hasData = computed(
   () =>
     props.series.length > 0 &&
     categories.value.length > 0 &&
-    props.series.some((s) => s.data.some((p) => p.y > 0)),
+    props.series.some((s) => s.data.some((p) => p.y === null || p.y > 0)),
 )
 
 const showLegend = computed(() => props.legend && props.series.length >= 2)
@@ -76,15 +78,18 @@ const meanByIndex = computed<Array<Array<number | null> | null>>(() => {
   return props.series.map((ser) => {
     const map = new Map(ser.data.map((p) => [p.x, p.y]))
     const actual = cats.map((c, i) =>
-      fi >= 0 && i >= fi ? null : map.has(c) ? (map.get(c) as number) : 0,
+      fi >= 0 && i >= fi ? null : map.has(c) ? (map.get(c) as number | null) : 0,
     )
     const supplied = ser.mean ? new Map(ser.mean.map((p) => [p.x, p.y])) : null
     const d = supplied
-      ? cats.map((c) => (supplied.has(c) ? (supplied.get(c) as number) : null))
+      ? cats.map((c) => supplied.get(c) ?? null)
       : trailingMean(actual, w)
     return d.some((v) => v != null) ? d : null
   })
 })
+
+const textOf = (name: string, day: string | undefined): string | undefined =>
+  props.series.find((s) => s.name === name)?.data.find((p) => p.x === day)?.text
 
 const meanDrawn = computed(() => meanByIndex.value.some((d) => d !== null))
 
@@ -101,7 +106,7 @@ const option = computed<ECOption>(() => {
   props.series.forEach((ser, si) => {
     const color = ser.color ?? colorForKey(ser.key)
     const map = new Map(ser.data.map((p) => [p.x, p.y]))
-    const aligned = cats.map((c) => (map.has(c) ? (map.get(c) as number) : 0))
+    const aligned = cats.map((c) => (map.has(c) ? (map.get(c) as number | null) : 0))
 
     const actual = aligned.map((v, i) => (fi < 0 || i < fi ? v : null))
     const hasProjection = fi >= 0 && fi < cats.length
@@ -168,7 +173,7 @@ const option = computed<ECOption>(() => {
     series.push({
       name: 'Projected total',
       type: 'line',
-      data: cats.map((c) => (tailMap.has(c) ? (tailMap.get(c) as number) : null)),
+      data: cats.map((c) => tailMap.get(c) ?? null),
       smooth: props.smooth,
       showSymbol: false,
       connectNulls: false,
@@ -214,14 +219,15 @@ const option = computed<ECOption>(() => {
         const rows: string[] = []
         for (const p of arr) {
           const v = p.value
-          if (v == null || typeof v !== 'number') continue
           const name = p.seriesName ?? ''
+          const said = textOf(name, cats[idx])
+          if (!said && (v == null || typeof v !== 'number')) continue
           if (seen.has(name)) continue
           seen.add(name)
           rows.push(
             `<div style="display:flex;justify-content:space-between;gap:16px;line-height:1.6">` +
               `<span>${p.marker ?? ''}${escapeHtml(name)}</span>` +
-              `<b>${escapeHtml(fmt(v))}</b></div>`,
+              `<b>${escapeHtml(said ?? fmt(v as number))}</b></div>`,
           )
         }
         return `<div style="font-weight:600;margin-bottom:4px">${head}</div>${rows.join('')}`

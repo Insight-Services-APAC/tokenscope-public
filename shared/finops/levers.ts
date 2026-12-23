@@ -65,8 +65,8 @@ export const FINOPS_WINDOW_DAYS = 28
 // why(invariant): savings are quoted a month and spend is read over the window, so spend is scaled as the detectors scale their window (30 days a month) before the two are compared.
 export const WINDOW_TO_MONTH = 30 / FINOPS_WINDOW_DAYS
 
-export const FINOPS_MIN_GROUP = 5
-export const FOLDED_UNITS_NAME = 'Smaller units together'
+// why(invariant): the smallest campaign audience: My usage shows members their group's figures, and under five one person's could be picked out.
+export const CAMPAIGN_MIN_AUDIENCE = 5
 
 export const RANGE_LOW_FACTOR = 0.5
 

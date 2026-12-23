@@ -66,7 +66,7 @@ function ev(who: Session, code: string, query = '') {
   return e as never
 }
 
-type BudgetBlock = { window_cost_usd: string; burn_per_day_usd: string | null; dollars_incomplete?: string; agent_cost_usd?: string }
+type BudgetBlock = { window_cost_usd: string; dollars_incomplete?: string; agent_cost_usd?: string }
 const report = async (who: Session, code: string) => {
   resetReportCache()
   return (await (projectReport as (e: never) => Promise<{ budget: BudgetBlock }>)(ev(who, code, 'month=2026-08'))) as { budget: BudgetBlock }
@@ -195,7 +195,7 @@ describe('the reports project page and agent run cost', () => {
     expect(JSON.parse(after).budget).not.toHaveProperty('agent_cost_usd')
   })
 
-  it('on: the agent run cost is in the window cost and the burn, and a complete total says nothing is missing', async () => {
+  it('on: the agent run cost is in the window cost, and a complete total says nothing is missing', async () => {
     process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
     await link(FOUNDRY, projP, '2026-08-01')
     await costDay(FOUNDRY, '2026-08-05', 40)
@@ -204,16 +204,14 @@ describe('the reports project page and agent run cost', () => {
     expect(budget.window_cost_usd).toBe('140.00')
     expect(budget.agent_cost_usd).toBe('40.00')
     expect(budget.dollars_incomplete).toBeUndefined()
-    expect(Number(budget.burn_per_day_usd)).toBeCloseTo(140 / 11, 2)
   })
 
-  it('on: a linked manual agent, even one linked today, makes the total incomplete and drops the burn', async () => {
+  it('on: a linked manual agent, even one linked today, makes the total incomplete', async () => {
     process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
     await link(MANUAL, projP, '2026-08-11')
     await status('2026-08-10')
     const { budget } = await report(sess(reporter, 'platform-admin'), 'RV-P')
     expect(budget.dollars_incomplete).toContain('Onboarding helper: no per-agent figure')
-    expect(budget.burn_per_day_usd).toBeNull()
   })
 })
 

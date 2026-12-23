@@ -6,8 +6,6 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { runAggregateRollup } from '../../../server/workers/aggregate-rollup'
 import {
-  fetchAdvisorySpend,
-  fetchDailySeries,
   fetchProjectAllocation,
   fetchProjectVelocity,
   fetchWindowTotals,
@@ -150,16 +148,6 @@ afterAll(async () => {
 const mtd = () => monthToDateWindow()
 
 describe('consumption read-model (aggregate-backed)', () => {
-  it('daily series re-adds to the teammate ledger total', async () => {
-    const series = await fetchDailySeries(t.db, 'teammate', devId, 30)
-    expect(series.length).toBeGreaterThanOrEqual(1)
-    const seriesTotal = series.reduce((a, d) => a + Number(d.cost_usd), 0)
-    const [ledger] = await t.client<{ cost: string }[]>`
-      SELECT SUM(cost_usd)::text AS cost FROM attribution_record WHERE teammate_id = ${devId}::uuid
-    `
-    expect(Math.abs(seriesTotal - Number(ledger!.cost))).toBeLessThanOrEqual(0.005 * series.length + 1e-9)
-  })
-
   it('window totals: pivots, cache lanes, aux split, advisory share', async () => {
     const totals = await fetchWindowTotals(t.db, 'teammate', devId, 30)
     expect(totals.by_model.length).toBeGreaterThanOrEqual(2)
@@ -171,6 +159,21 @@ describe('consumption read-model (aggregate-backed)', () => {
     expect(totals.advisory_cost_usd).toBeCloseTo(0.005, 6)
     const pivotTotal = totals.by_token_type.reduce((a, x) => a + x.tokens, 0)
     expect(pivotTotal).toBe(totals.tokens)
+  })
+
+  it('says when a rate-card tool has tokens and no dollars, and never for a tool that is simply free', async () => {
+    const someone = '9a1e0000-0000-4000-8000-000000000041'
+    const cell = (tool: string, cost: string) => t.client`
+      INSERT INTO attribution_aggregate
+        (scope_type, scope_id, period_start, period_end, period_kind, tool, model, token_type,
+         total_tokens, total_cost_usd, advisory_cost_usd, record_count, refresh_at)
+      VALUES ('teammate', ${someone}::uuid, date_trunc('day', now()), date_trunc('day', now()) + interval '1 day', 'day',
+              ${tool}, 'm-' || ${tool}, 'input', 1000, ${cost}::numeric, 0, 1, now())`
+    await cell('claude-code', '0')
+    expect((await fetchWindowTotals(t.db, 'teammate', someone, 30)).unpriced).toBe(false)
+    await cell('codex', '0')
+    expect((await fetchWindowTotals(t.db, 'teammate', someone, 30)).unpriced).toBe(true)
+    await t.client`DELETE FROM attribution_aggregate WHERE scope_id = ${someone}::uuid`
   })
 
   it('project MTD spend + allocation + exhaustion wire together', async () => {
@@ -434,52 +437,5 @@ describe('consumption read-model (aggregate-backed)', () => {
       SELECT COUNT(*)::text AS n FROM insight_ack WHERE teammate_id = ${devId}::uuid
     `
     expect(Number(rows[0]!.n)).toBe(1)
-  })
-})
-
-describe('fetchAdvisorySpend — a missing aggregate is not a measured zero', () => {
-  const WINDOW = { startIso: '2031-03-01T00:00:00.000Z', endIso: '2031-03-31T00:00:00.000Z' }
-
-  const cell = (day: string, costUsd: string, advisoryUsd: string) =>
-    t.db.insert(schema.attributionAggregate).values({
-      scopeType: 'project',
-      scopeId: projectId,
-      periodStart: new Date(`${day}T00:00:00Z`),
-      periodEnd: new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000),
-      periodKind: 'day',
-      model: 'claude-fable-5',
-      tokenType: 'output',
-      totalTokens: 100n,
-      totalCostUsd: costUsd,
-      advisoryCostUsd: advisoryUsd,
-      recordCount: 1,
-    })
-
-  it('returns null when the aggregate holds no row for the scope+window', async () => {
-    expect(await fetchAdvisorySpend(t.db, 'project', projectId, WINDOW)).toBeNull()
-  })
-
-  it('returns 0 — a NUMBER — when rows exist and they measured zero advisory', async () => {
-    await cell('2031-03-10', '4.000000', '0')
-    expect((await fetchAdvisorySpend(t.db, 'project', projectId, WINDOW))?.usd).toBe(0)
-
-    await cell('2031-03-11', '7.500000', '2.250000')
-    expect((await fetchAdvisorySpend(t.db, 'project', projectId, WINDOW))?.usd).toBeCloseTo(2.25, 6)
-
-    await t.client`DELETE FROM attribution_aggregate
-                   WHERE scope_id = ${projectId}::uuid AND period_start >= '2031-01-01'`
-    expect(await fetchAdvisorySpend(t.db, 'project', projectId, WINDOW)).toBeNull()
-  })
-
-  it('reports WHICH days the rollup holds, not just the sum', async () => {
-    await cell('2031-03-04', '1.000000', '0.500000')
-    await cell('2031-03-06', '1.000000', '0.500000')
-    const got = await fetchAdvisorySpend(t.db, 'project', projectId, WINDOW)
-    expect(got!.usd).toBeCloseTo(1, 6)
-    expect([...got!.materialisedDays].sort()).toEqual(['2031-03-04', '2031-03-06'])
-    expect(got!.materialisedDays.has('2031-03-05')).toBe(false)
-
-    await t.client`DELETE FROM attribution_aggregate
-                   WHERE scope_id = ${projectId}::uuid AND period_start >= '2031-01-01'`
   })
 })

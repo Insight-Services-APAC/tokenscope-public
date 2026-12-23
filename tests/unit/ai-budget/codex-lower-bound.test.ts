@@ -60,6 +60,14 @@ describe('AI budget Codex figures from the server keep the lower bound', () => {
     expect(codexOf(c).indicative_usd).toBeNull()
   })
 
+  it('says the bill has no prices yet, not that no bill is connected, once one is read', () => {
+    const read = codexOf({ ...ctx({ '2026-12': 4 }, []), openaiBillUnpriced: true })
+    expect(read).toMatchObject({ indicative_usd: 4, bill_unpriced: true })
+    expect(read.note).toContain('it has no prices yet')
+    expect(read.note).not.toContain('No OpenAI bill is connected')
+    expect(codexOf(ctx({ '2026-12': 4 }, []))).not.toHaveProperty('bill_unpriced')
+  })
+
   it('an unflagged year keeps its rounded figure', () => {
     expect(codexOf(ctx({ '2026-12': 0.006 }, [])).indicative_usd).toBe(0.01)
   })

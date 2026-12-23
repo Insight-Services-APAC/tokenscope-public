@@ -12,6 +12,7 @@ import {
   type SpendWindow,
 } from './complete-spend'
 import { activityKey, activityLabel } from './activity-key'
+import { rowLeavesOutPriceSql } from './m365-lane'
 import { spendByActivity, toKindRows } from './spend'
 import { findProjectForAdmin, requireProjectMembership, type MemberProject } from './consumption'
 import { fetchCatalog, resolveTier, type CatalogEntry } from './insights'
@@ -75,7 +76,7 @@ async function scanWorkRows(tx: Tx, projectId: string, window: SpendWindow, item
     SELECT g.*, ${activityLabel(sql`g.k`)} AS activity FROM (
     SELECT u.work_item, u.teammate_id::text AS teammate_id, ${activityKey(sql`u.activity`)} AS k,
            u.use_case, u.work_source, u.tool, u.model,
-           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
+           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd, bool_or(${rowLeavesOutPriceSql()}) AS unpriced
       FROM ${src.rows} u
      WHERE ${src.where}
        AND u.work_item IS NOT NULL${item === null ? sql`` : sql` AND u.work_item = ${item}`}
@@ -91,6 +92,7 @@ async function scanWorkRows(tx: Tx, projectId: string, window: SpendWindow, item
     tool: (r.tool as string | null) ?? null,
     model: (r.model as string | null) ?? null,
     cost_usd: num(r.cost_usd),
+    ...(r.unpriced === true ? { unpriced: true } : {}),
   }))
 }
 

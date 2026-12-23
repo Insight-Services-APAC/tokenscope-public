@@ -6,20 +6,6 @@ import { liveOf } from './m365-lane'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
-export async function aggregateFreshnessMinutes(
-  db: AnyDb,
-  scope: AggScope,
-  scopeId: string,
-): Promise<number | null> {
-  const rows = await db.execute<{ minutes: string | null }>(sql`
-    SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MAX(refresh_at))) / 60)::text AS minutes
-    FROM attribution_aggregate
-    WHERE scope_type = ${scope} AND scope_id = ${scopeId}::uuid
-  `)
-  const raw = [...rows][0]?.minutes
-  return raw == null ? null : Number(raw)
-}
-
 export interface ScopeSetFreshness {
   stalestMinutes: number | null
   neverRefreshed: number

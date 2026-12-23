@@ -156,17 +156,17 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
       ORDER BY token_type
     `
     expect(rows.map((r) => [r.token_type, r.est])).toEqual([
-      ['cache-read', '0.015000'], //  50,000 × $0.30/1M
-      ['cache-write', '0.015000'], //  4,000 × $3.75/1M
-      ['input', '0.003000'], //        1,000 × $3.00/1M
-      ['output', '0.003000'], //         200 × $15.00/1M
+      ['cache-read', '0.050000'], //  50,000 × $1.00/1M
+      ['cache-write', '0.050000'], //  4,000 × $12.50/1M
+      ['input', '0.010000'], //        1,000 × $10.00/1M
+      ['output', '0.010000'], //         200 × $50.00/1M
     ])
     const [est] = await t.client<{ total: string }[]>`
       SELECT SUM((metadata->>'rate_card_cost_usd')::numeric)::text AS total
       FROM attribution_record
       WHERE instance_id = ${INSTANCE}::uuid AND source_run_id = 'req_gran_1'
     `
-    expect(est!.total).toBe('0.036000')
+    expect(est!.total).toBe('0.120000')
     expect(Number(est!.total)).toBeGreaterThan(LAW_COST)
   })
 

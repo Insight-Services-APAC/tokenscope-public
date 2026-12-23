@@ -4,6 +4,7 @@ import UiCard from '../ui/Card.vue'
 import UiBadge from '../ui/Badge.vue'
 import ChartDonut from './charts/ChartDonut.client.vue'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
+import { chargeText, OPENAI_CAN_CHANGE, OPENAI_PARTLY_PRICED, sumCharges, type Gap } from './charge-text'
 import type { ChargebackProviderSplit } from '#shared/reports/types'
 import type { BuiltChargebackDonut } from './build-chargeback-trend'
 
@@ -11,13 +12,23 @@ const props = defineProps<{
   split: ChargebackProviderSplit
   donut?: BuiltChargebackDonut | null
   laneMode?: boolean
+  openaiProvisional?: boolean
 }>()
 
 const copilotPartial = computed(() => props.split.partialMonthUnavailable === true)
 const copilotPending = computed(() => props.split.copilotUsd == null && !copilotPartial.value)
-const showShares = computed(() => !copilotPending.value && !copilotPartial.value)
-const total = computed(() => props.split.anthropicUsd + (props.split.copilotUsd ?? 0))
-const share = (v: number) => (total.value > 0 ? v / total.value : 0)
+const hasOpenai = computed(() => props.split.openaiUsd !== undefined)
+const incomplete = computed<Gap>(() => props.split.chargeIncomplete ?? false)
+const total = computed(() =>
+  sumCharges([
+    { usd: props.split.anthropicUsd },
+    { usd: props.split.openaiUsd === undefined ? 0 : props.split.openaiUsd, incomplete: incomplete.value },
+    { usd: props.split.copilotUsd ?? 0 },
+  ]),
+)
+// why(invariant): no share is worked from a total that is only a floor.
+const showShares = computed(() => !copilotPending.value && !copilotPartial.value && !total.value.incomplete)
+const share = (v: number) => ((total.value.usd ?? 0) > 0 ? v / total.value.usd! : 0)
 
 const hasDonut = computed(() => (props.laneMode ?? true) && (props.donut?.slices.length ?? 0) > 0)
 const donutSlices = computed(() =>
@@ -31,7 +42,7 @@ const unclassifiedUsd = computed(() => props.donut?.unclassifiedUsd ?? 0)
     <div class="flex items-baseline justify-between gap-3 flex-wrap mb-1">
       <div class="text-sm font-semibold text-carbon-1">Chargeback by surface</div>
       <div class="text-[11px] text-carbon-3">
-        Cost-of-record split · Anthropic per-teammate vs Copilot pooled · this period
+        Cost-of-record split · {{ hasOpenai ? 'Anthropic and OpenAI' : 'Anthropic' }} per-teammate vs Copilot pooled · this period
       </div>
     </div>
 
@@ -40,7 +51,7 @@ const unclassifiedUsd = computed(() => props.donut?.unclassifiedUsd ?? 0)
         <ClientOnly>
           <ChartDonut
             :slices="donutSlices"
-            :center-value="fmtUsd(donut!.chargeableUsd)"
+            :center-value="chargeText(donut!.chargeableUsd, incomplete)"
             center-label="chargeable"
             :legend="false"
             :value-format="(v) => fmtUsd(v)"
@@ -49,7 +60,7 @@ const unclassifiedUsd = computed(() => props.donut?.unclassifiedUsd ?? 0)
         </ClientOnly>
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1 min-w-0">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1 min-w-0" :class="hasOpenai ? 'xl:grid-cols-3' : ''">
         <div
           class="rounded-xl border border-calm-2/80 bg-calm-1/30 px-4 py-3 flex flex-col gap-1.5 min-w-0"
           data-testid="chargeback-split-anthropic"
@@ -66,6 +77,26 @@ const unclassifiedUsd = computed(() => props.donut?.unclassifiedUsd ?? 0)
             {{ fmtUsd(split.anthropicUsd) }}
           </div>
           <div class="text-[12px] text-carbon-2">per-teammate chargeback</div>
+        </div>
+
+        <div
+          v-if="hasOpenai"
+          class="rounded-xl border border-calm-2/80 bg-calm-1/30 px-4 py-3 flex flex-col gap-1.5 min-w-0"
+          data-testid="chargeback-split-openai"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-sm shrink-0" style="background: var(--lane-openai)" aria-hidden="true" />
+            <span class="text-[12px] font-semibold text-carbon-1 truncate">OpenAI</span>
+            <UiBadge v-if="openaiProvisional" kind="rag-amber">provisional</UiBadge>
+            <span
+              v-if="showShares"
+              class="ml-auto text-[11px] text-carbon-3 tabular-nums shrink-0"
+            >{{ fmtPct(share(split.openaiUsd ?? 0)) }}</span>
+          </div>
+          <div class="text-[22px] leading-none font-bold tabular-nums text-carbon">
+            {{ chargeText(split.openaiUsd, incomplete) }}
+          </div>
+          <div class="text-[12px] text-carbon-2">per-teammate chargeback, and usage not matched to a person</div>
         </div>
 
         <div
@@ -110,11 +141,14 @@ const unclassifiedUsd = computed(() => props.donut?.unclassifiedUsd ?? 0)
 
     <p class="mt-3 text-[11px] text-carbon-3 leading-snug" data-testid="chargeback-split-caveat">
       <template v-if="copilotPartial">
-        Anthropic only — Copilot pooled chargeback is monthly, not shown for a partial-month range.
+        {{ hasOpenai ? 'Anthropic and OpenAI' : 'Anthropic' }} only — Copilot pooled chargeback is monthly, not shown for a partial-month range.
       </template>
       <template v-else>
-        Anthropic per-teammate chargeback · Copilot is pooled per Business Unit.
+        {{ hasOpenai ? 'Anthropic and OpenAI' : 'Anthropic' }} per-teammate chargeback · Copilot is pooled per Business Unit.
       </template>
+      <span v-if="hasOpenai && (incomplete || openaiProvisional)" class="block" data-testid="chargeback-split-openai-note">
+        {{ [...(incomplete ? [OPENAI_PARTLY_PRICED] : []), ...(openaiProvisional ? [OPENAI_CAN_CHANGE] : [])].join(' ') }}
+      </span>
     </p>
   </UiCard>
 </template>

@@ -148,7 +148,8 @@ the relay with the account above, over TLS only: a relay that does not offer STA
 refused, not spoken to in plain text. The `alert-mail` worker runs every 15 minutes.
 
 When the route answers "not now" (SMTP 421 or 452, ACS 429 or 503) the mail waits for the next
-run and uses up none of its three tries. A refused login, a refused sender or a relay TokenScope
+run and uses up none of its three tries. When it says so about one address only, that mail waits an
+hour and the others go out; five such answers in a row stop the run's sending. A refused login, a refused sender or a relay TokenScope
 cannot reach stops the run's sending at once, and Admin, Diagnostics names which. Mail still
 unsent two days after it was queued is dropped rather than sent late.
 
@@ -184,7 +185,8 @@ container; left empty, you grant the role yourself.
 `NUXT_RECONCILIATION_GAP_PCT` / `_GAP_USD`, `NUXT_HEARTBEAT_GRACE_MINUTES` /
 `_LOOKBACK_DAYS`, `NUXT_BASE_ALLOWANCE_USD`, `LEDGER_ROLLUP_FREEZE_FLOOR_DAYS`,
 `MAX_PROVISIONAL_INSTANCES` / `_PER_EMAIL`, `MAX_LIVE_EMIT_INSTANCES` /
-`_PER_TEAMMATE`, `NUXT_TOPUP_WARN_USD`, `NUXT_FY_START_MONTH`.
+`_PER_TEAMMATE`, `NUXT_TOPUP_WARN_USD`, `NUXT_FY_START_MONTH`,
+`NUXT_RATE_REFRESH_ENABLED`, `NUXT_RATE_REFRESH_URL`.
 
 `NUXT_BASE_ALLOWANCE_USD` is the default base allowance (US dollars per person per
 month of usage on no project; default `100`). An Admin can set another figure on
@@ -204,6 +206,24 @@ and "Year to date" on every screen follow it, and the quarters are counted from 
 makes October to December "Q2 FY27". Days stay UTC. An Admin can change the month in
 Admin, Settings, Thresholds & lifecycle; that saved value wins over the install default. A value
 outside 1 to 12 is logged once and January is used.
+
+`NUXT_RATE_REFRESH_ENABLED` and `NUXT_RATE_REFRESH_URL` control the daily `rate-refresh` worker,
+which keeps the organisation rate cards for Claude Code, Codex and Copilot at list price from a
+public price file. It is **on** by default; any value other than `true` turns it off (Bicep
+parameter `rateRefreshEnabled`), and then the worker makes no network call. **An install with no
+internet access must turn it off**, or the worker fails every day. The address is the public
+LiteLLM price file
+(`https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`)
+unless you set your own (Bicep parameter `rateRefreshUrl`): an https address of a file in the same
+format, with no credentials, query or fragment. A redirect is not followed. The request carries
+nothing about your install.
+
+The file is read as data and checked before use. The worker never changes a price a person set, and
+never writes a region or Business Unit card, or an organisation card whose price type is negotiated
+or from invoices. A price of zero or less, or one that more than doubled or halved, waits for an
+Admin on Admin, Rate cards, where the card's row says "1 price needs a look" (not on the Copilot
+card, whose prices are for reference). A failed read changes nothing: the prices already on the
+cards stay, and the page, Admin, Workers and Admin, Health say so.
 
 `PERSONAL_FIELD_REMOVAL_ENABLED` switches on the second step of the daily
 `soft-purge` worker. It is **off** unless it is `true`. Off, each run only

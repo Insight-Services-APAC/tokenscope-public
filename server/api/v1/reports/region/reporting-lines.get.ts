@@ -71,7 +71,7 @@ export default defineEventHandler(async (event) => {
           people,
           now: requestClock(event).now,
           billing: { copilotChargeback, financeScope },
-          // why(security): a manager is named only when the report's own scope covers them: a region admin never sees another region's people as a group.
+          // why(security): a manager is named only when the report's own scope covers them: someone clamped to one region or their own unit never sees anyone else as a group.
           visiblePeople:
             req.width === 'all-regions'
               ? null

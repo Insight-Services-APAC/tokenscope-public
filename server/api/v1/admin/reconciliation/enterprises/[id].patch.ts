@@ -20,9 +20,13 @@ import {
   openaiBillingPlanSchema,
   canonicaliseExternalId,
   validateEnterpriseSettings,
+  type Billing,
   type EnterpriseProvider,
 } from '../../../../../reconciliation/provider-validation'
+import { recordOpenAiBillDue, setOpenAiCharging } from '../../../../../reconciliation/openai/charging'
+import type { OpenaiBillingPlan } from '../../../../../../shared/admin/openai-billing-plan'
 import { clientAddress } from '../../../../../utils/client-address'
+import { requestClock } from '../../../../../utils/request-clock'
 import { refreshOpenAiRemainders, storedOpenAiDays } from '../../../../../usage/openai-reconciliation'
 
 const Body = z
@@ -37,9 +41,25 @@ const Body = z
     overageAllocationPolicy: overageAllocationPolicySchema.optional(),
     githubAppId: githubAppIdSchema.nullish(),
     openaiBillingPlan: openaiBillingPlanSchema.optional(),
+    // why(invariant): the month the caller was shown for the charging switch. It is checked, never stored, and a caller may leave it out.
+    chargingMonthStart: z.string().regex(/^[0-9]{4}-(0[1-9]|1[0-2])-01$/).optional(),
     notes: z.string().max(2000).nullish(),
   })
-  .refine((d) => Object.keys(d).length > 0, 'at least one field must be supplied')
+  .refine((d) => Object.keys(d).some((k) => k !== 'chargingMonthStart'), 'at least one field must be supplied')
+
+function monthMoved(monthStart: string): never {
+  throw createError({
+    statusCode: 409,
+    statusMessage: 'The charging month has changed',
+    data: {
+      type: 'https://tokenscope.example.com/errors/conflict',
+      title: 'The charging month has changed',
+      status: 409,
+      detail: `The switch now acts from ${monthStart}. Nothing was saved. Send that month to confirm.`,
+      chargingMonthStart: monthStart,
+    },
+  })
+}
 
 function badRequest(detail: string): never {
   throw createError({
@@ -57,6 +77,8 @@ function badRequest(detail: string): never {
 interface CurrentRow extends Record<string, unknown> {
   provider: EnterpriseProvider
   external_id: string
+  billing: Billing
+  openai_billing_plan: OpenaiBillingPlan | null
 }
 
 export default defineEventHandler(async (event) => {
@@ -64,6 +86,7 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const id = requireUuidParam(event, 'id', 'provider-enterprise id')
   const body = await readValidated(event, Body)
+  const clock = requestClock(event)
   const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
 
@@ -71,9 +94,9 @@ export default defineEventHandler(async (event) => {
 
   return await withRequestRls(event, async (tx) => {
     const rows = await tx.execute<CurrentRow>(sql`
-      SELECT provider, external_id FROM provider_enterprise WHERE id = ${id}::uuid LIMIT 1
+      SELECT provider, external_id, billing, openai_billing_plan FROM provider_enterprise WHERE id = ${id}::uuid LIMIT 1
     `)
-    const cur = [...rows][0]
+    let cur = [...rows][0]
     if (!cur) {
       throw createError({
         statusCode: 404,
@@ -87,8 +110,21 @@ export default defineEventHandler(async (event) => {
       })
     }
     const provider = cur.provider
-    const settingsError = validateEnterpriseSettings(provider, body)
+    // why(invariant): an OpenAI edit holds the row the bill pulls lock, so a switch and a pull never read each other's half. Other providers take the governance lock first, so their row is not locked here.
+    if (cur.openai_billing_plan !== null) {
+      cur = [...(await tx.execute<CurrentRow>(sql`
+        SELECT provider, external_id, billing, openai_billing_plan FROM provider_enterprise WHERE id = ${id}::uuid FOR UPDATE
+      `))][0]!
+    }
+    const settingsError = validateEnterpriseSettings(provider, body, {
+      billing: cur.billing,
+      openaiBillingPlan: cur.openai_billing_plan,
+    })
     if (settingsError) badRequest(settingsError)
+    const switchesCharging = cur.openai_billing_plan !== null && body.billing !== undefined && body.billing !== cur.billing
+    const monthStart = `${clock.today.slice(0, 7)}-01`
+    const leavesDollarPlan = body.openaiBillingPlan !== undefined && body.openaiBillingPlan !== 'enterprise-usd'
+    if (switchesCharging && !leavesDollarPlan && body.chargingMonthStart !== undefined && body.chargingMonthStart !== monthStart) monthMoved(monthStart)
     const changesGovernance = provider !== 'openai' && has('billing')
     if (changesGovernance) await lockGovernanceCutoverForBillingEdit(tx)
 
@@ -155,6 +191,11 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    if (cur.openai_billing_plan !== null) await recordOpenAiBillDue(tx, id, clock.today)
+    const chargingFrom = switchesCharging
+      ? await setOpenAiCharging(tx, id, body.billing === 'billed', new Date(clock.now), { leavesDollars: leavesDollarPlan })
+      : null
+
     if (provider === 'openai' && body.reconciliationMode) {
       await refreshOpenAiRemainders(tx, await storedOpenAiDays(tx, id))
     }
@@ -166,6 +207,7 @@ export default defineEventHandler(async (event) => {
       subjectId: id,
       payload: {
         provider,
+        ...(chargingFrom ? { charging_from: chargingFrom } : {}),
         changed: {
           ...(has('externalId') ? { external_id: nextExternalId } : {}),
           ...(has('displayName') ? { display_name: body.displayName } : {}),
@@ -213,6 +255,7 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    return { id, updated: true, governanceRecompute }
+    // why(invariant): the first day the switch acts on, on or off; there only when this save changed it.
+    return { id, updated: true, governanceRecompute, ...(chargingFrom ? { chargingFrom } : {}) }
   })
 })

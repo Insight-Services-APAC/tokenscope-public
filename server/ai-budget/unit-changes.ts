@@ -26,7 +26,7 @@ import { monthShort } from '../../shared/format/month-words'
 import type { ServerClock } from '../../shared/reports/clock'
 import { projectLastDaySql } from '../projects/end-date'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
-import { providerPredicate } from '../billed/billed-classes'
+import { usageOfFamily } from '../../shared/usage/provider-capabilities'
 import { rollupLive } from '../usage/m365-lane'
 import { frontierSaving } from '../usage/insights'
 import { loadUnitForecast } from './unit-forecast'
@@ -118,7 +118,7 @@ async function readFacts(
       SELECT r.project_id, r.tool, r.model, SUM(r.cost_usd) AS usd
         FROM ${rollupLive} r ${placedInUnit(unitId)}
        WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date
-         AND ${providerPredicate('anthropic', sql`r.tool`)} AND r.project_id IS NOT NULL
+         AND ${usageOfFamily('claude', sql`r.tool`)} AND r.project_id IS NOT NULL
          AND r.model = ANY(${sql.param(a.frontierModels)}::text[])
        GROUP BY r.project_id, r.tool, r.model
     ), frontier_all AS (
@@ -335,7 +335,7 @@ export function composeChanges(args: {
   }
 
   const series: UnitChangeSeriesMonth[] = [
-    ...forecast.months.past.map((p) => ({ month: p.month, kind: 'actual' as const, actualUsd: p.actualUsd, baseUsd: null, withChangesUsd: null, budgetUsd: p.budgetUsd })),
+    ...forecast.months.past.map((p) => ({ month: p.month, kind: 'actual' as const, actualUsd: p.actualUsd, ...(p.spendIncomplete ? { spendIncomplete: true as const } : {}), baseUsd: null, withChangesUsd: null, budgetUsd: p.budgetUsd })),
     ...next.map((n) => {
       const live = effects.filter((e) => e.from !== '' && n.month >= e.from)
       const savingLeft = Math.max(0, savingMonthly - live.reduce((a, e) => a + (e.savingGoneUsd ?? 0), 0))

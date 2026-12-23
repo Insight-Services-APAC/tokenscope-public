@@ -1,3 +1,4 @@
+import type { ChargeGap } from '../usage/charge-gap'
 import type { BudgetToolKey } from '../schemas/ai-budget'
 import type { AiBudgetView } from '../alerts/budget-links'
 
@@ -72,7 +73,9 @@ export interface ToolStatus {
   label: string
   estimated: boolean
   budget_year_usd: number | null
-  spent_usd: number
+  spent_usd: number | null
+  // why(invariant): the amount beside it is only what OpenAI priced; null is unknown. Present only then.
+  spend_incomplete?: ChargeGap
   no_bill: boolean
   not_chargeable_note?: string | null
   indicative?: boolean
@@ -115,14 +118,15 @@ export interface AiBudgetSummary {
   settle_rule: string
   budget: { set: boolean; year_usd: number | null; months_usd: (number | null)[] }
   spent: {
-    billed_usd: number
+    billed_usd: number | null
     microsoft_estimated_usd: number | null
     codex_indicative_usd: number | null
-    total_usd: number
+    total_usd: number | null
+    spend_incomplete?: ChargeGap
     includes_estimate: boolean
-    by_tool: { tool: BudgetToolKey; label: string; usd: number; estimated: boolean }[]
+    by_tool: { tool: BudgetToolKey; label: string; usd: number | null; spend_incomplete?: ChargeGap; estimated: boolean }[]
   }
-  month: { month: string; budget_usd: number | null; spent_usd: number; forecast_usd: number | null; days_left: number }
+  month: { month: string; budget_usd: number | null; spent_usd: number | null; spend_incomplete?: ChargeGap; forecast_usd: number | null; days_left: number }
   months: {
     month: string
     state: 'billed' | 'current' | 'projected'
@@ -131,13 +135,18 @@ export interface AiBudgetSummary {
     github_usd: number | null
     microsoft_usd: number | null
     openai_usd: number | null
-    spent_usd: number
+    spent_usd: number | null
+    spend_incomplete?: ChargeGap
     forecast_usd: number | null
   }[]
   chart: { days: ChartDay[]; forecast: ForecastLine[]; notes: string[] }
   forecast: CompanyForecast
   tools: ToolStatus[]
   codex: CodexIndicative | null
+  // why(provider): YYYY-MM, the first month OpenAI's bill was read for; present only when Codex was used in the year before it.
+  openai_bill_from?: string
+  // why(provider): YYYY-MM, each month since then with a day OpenAI's bill was not read in full for; present only when there is one.
+  openai_missed_months?: string[]
   company_status: { status: BudgetStatus; over_by_usd: number | null }
   drivers: ForecastDriver[]
   drivers_unchecked: boolean
@@ -150,6 +159,8 @@ export interface AiBudgetSummary {
 export interface CodexIndicative {
   indicative_usd: number | null
   unpriced_months: string[]
+  // why(provider): OpenAI's bill is read for the year but holds no price yet. Present only then; the amount is still indicative and in no billed total.
+  bill_unpriced?: true
   note: string
 }
 
@@ -158,15 +169,16 @@ export interface ToolPanelBase {
   label: string
   shape: 'metered' | 'seats-plus-credits' | 'prepaid-then-payg' | 'indicative-usage'
   budget_year_usd: number | null
-  spent_year_usd: number
+  spent_year_usd: number | null
+  spend_incomplete?: ChargeGap
   no_bill: boolean
   not_chargeable_note?: string | null
   forecast_year_usd: number | null
   status: BudgetStatus
   over_by_usd: number | null
   forecast: ToolForecast
-  month: { month: string; budget_usd: number | null; spent_usd: number | null; days_left: number }
-  chart: { month: string; spent_usd: number | null; budget_usd: number | null }[]
+  month: { month: string; budget_usd: number | null; spent_usd: number | null; spend_incomplete?: ChargeGap; days_left: number }
+  chart: { month: string; spent_usd: number | null; spend_incomplete?: ChargeGap; budget_usd: number | null }[]
 }
 
 export interface ClaudePanel extends ToolPanelBase {
@@ -214,6 +226,11 @@ export interface MicrosoftPanel extends ToolPanelBase {
   missing_days: string[]
 }
 
+// why(provider): OpenAI once its bill is read: metered, with no people count.
+export interface OpenaiBillPanel extends ToolPanelBase {
+  shape: 'metered'
+}
+
 export interface CodexPanel extends ToolPanelBase {
   shape: 'indicative-usage'
   indicative: true
@@ -225,14 +242,15 @@ export interface AiBudgetTools {
   year: number
   clock: AiBudgetClock
   selected_tool: BudgetToolKey | null
-  panels: (ClaudePanel | GithubPanel | MicrosoftPanel | CodexPanel)[]
+  panels: (ClaudePanel | GithubPanel | MicrosoftPanel | CodexPanel | OpenaiBillPanel)[]
   footer: {
     company_budget_usd: number | null
     tool_budgets_usd: number
     tools: { tool: BudgetToolKey; label: string; budget_usd: number | null }[]
     difference_usd: number | null
     direction: 'tools-exceed-company' | 'company-not-given-to-tools' | 'equal' | 'not-comparable'
-    spent_usd: number
+    spent_usd: number | null
+    spend_incomplete?: ChargeGap
     forecast_usd: number | null
     over_by_usd: number | null
     left_out: string[]
@@ -246,7 +264,7 @@ export interface UnitFigure {
   tool: BudgetToolKey
   label: string
   class: FigureClass
-  usd: number
+  usd: number | null
   chargeable: boolean
   unclassified_usd: number
   estimated: boolean
@@ -259,9 +277,10 @@ export interface UnitRow {
   name: string
   owners: string[]
   figures: UnitFigure[]
-  billed_usd: number
+  billed_usd: number | null
   indicative_usd: number
-  spent_usd: number
+  spent_usd: number | null
+  spend_incomplete?: ChargeGap
   own_budget_usd: number | null
   project_budgets_usd: number | null
   project_budgets_label: 'project budgets (usage)' | null
@@ -273,7 +292,8 @@ export interface UnitRow {
 export interface UnallocatedLine {
   tool: BudgetToolKey
   label: string
-  usd: number
+  usd: number | null
+  spend_incomplete?: ChargeGap
   class: FigureClass | 'company-line-remainder'
   estimated: boolean
   funding_report_behind: boolean
@@ -284,8 +304,12 @@ export interface ToolReconciliation {
   tool: BudgetToolKey
   label: string
   total_usd: number | null
-  units_usd: number
-  unallocated_usd: number
+  units_usd: number | null
+  unallocated_usd: number | null
+  // why(invariant): one flag an amount: a known total can be the sum of two that are not.
+  spend_incomplete?: ChargeGap
+  units_incomplete?: ChargeGap
+  unallocated_incomplete?: ChargeGap
 }
 
 export interface UnitPanel {
@@ -315,7 +339,7 @@ export interface AiBudgetUnits {
   units: UnitRow[]
   unallocated: UnallocatedLine[] | null
   reconciliation: ToolReconciliation[] | null
-  totals: { billed_usd: number; indicative_usd: number; spent_usd: number; budget_usd: number | null } | null
+  totals: { billed_usd: number | null; indicative_usd: number; spent_usd: number | null; spend_incomplete?: ChargeGap; budget_usd: number | null } | null
   incomplete: string[]
   partial_months: string[]
   microsoft_note: string | null

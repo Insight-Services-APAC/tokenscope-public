@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import UiCard from '../../ui/Card.vue'
 import UiBadge from '../../ui/Badge.vue'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
+import { chargeText, sumCharges, type Gap } from '../charge-text'
 import type { ReportLane } from '../../../composables/useReportState'
 import type { AcrossRegionCard, AcrossChargebackRegion } from './across-view-types'
 
@@ -10,6 +11,8 @@ const props = defineProps<{
   cards: AcrossRegionCard[]
   chargebackRows: AcrossChargebackRegion[]
   lane: ReportLane
+  // why(invariant): the server's word that the company's charge is known, though a region's may not be.
+  totalComplete?: boolean
 }>()
 
 const emit = defineEmits<{ select: [regionId: string | null] }>()
@@ -19,15 +22,16 @@ const isChargeback = computed(() => props.lane === 'chargeback')
 interface Row {
   regionId: string | null
   label: string
-  usd: number
+  usd: number | null
+  incomplete?: Gap
   people: number | null
 }
 
 const rows = computed<Row[]>(() =>
   isChargeback.value
     ? [...props.chargebackRows]
-        .map((r) => ({ regionId: r.regionId, label: r.label, usd: r.chargeableUsd, people: null }))
-        .sort((a, b) => b.usd - a.usd)
+        .map((r) => ({ regionId: r.regionId, label: r.label, usd: r.chargeableUsd, incomplete: r.chargeIncomplete, people: null }))
+        .sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0))
     : [...props.cards]
         .map((c) => ({
           regionId: c.regionId,
@@ -38,9 +42,12 @@ const rows = computed<Row[]>(() =>
         .sort((a, b) => b.usd - a.usd),
 )
 
-const total = computed(() => rows.value.reduce((a, r) => a + r.usd, 0))
-function share(r: Row): number {
-  return total.value > 0 ? r.usd / total.value : 0
+const total = computed(() => sumCharges(rows.value))
+// why(invariant): a share is not known when the total or the region's own amount is not.
+function shareText(r: Row): string {
+  if (r.usd === null || r.incomplete || (total.value.incomplete && !props.totalComplete)) return 'Unknown'
+  const usd = total.value.usd ?? 0
+  return fmtPct(usd > 0 ? (r.usd ?? 0) / usd : 0)
 }
 
 const valueHeading = computed(() => (isChargeback.value ? 'Chargeback' : 'Attributed usage'))
@@ -88,8 +95,8 @@ const valueHeading = computed(() => (isChargeback.value ? 'Chargeback' : 'Attrib
           <td v-if="!isChargeback" class="py-2.5 text-right tabular-nums text-carbon-2">
             {{ r.people }}
           </td>
-          <td class="py-2.5 text-right tabular-nums text-carbon-1">{{ fmtUsd(r.usd) }}</td>
-          <td class="py-2.5 text-right tabular-nums text-carbon-2">{{ fmtPct(share(r)) }}</td>
+          <td class="py-2.5 text-right tabular-nums text-carbon-1">{{ isChargeback ? chargeText(r.usd, r.incomplete) : fmtUsd(r.usd) }}</td>
+          <td class="py-2.5 text-right tabular-nums text-carbon-2">{{ shareText(r) }}</td>
         </tr>
         <tr v-if="!rows.length">
           <td

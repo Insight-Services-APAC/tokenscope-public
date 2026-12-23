@@ -1,24 +1,20 @@
 <script setup lang="ts">
 import { dateTimeFormat } from '#shared/format/date-time-format'
-import { computed, nextTick, onMounted, ref, watch, watchEffect, type ComponentPublicInstance } from 'vue'
+import { monthLongWords } from '#shared/format/month-words'
+import { computed, nextTick, onMounted, ref, watch, watchEffect } from 'vue'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../composables/useReportState'
-import { modelDisplay } from '../../composables/useModelDisplay'
 import ReportSkeleton from '../../components/reporting/ReportSkeleton.vue'
+import type { StatedAmount } from '#shared/projects/people-list'
 import InfoDot from '../../components/ui/InfoDot.vue'
-import { ADVISORY_INFO, advisorySentence } from '#shared/usage/advisory-copy'
-import ScopeKpiTile from '../../components/reporting/ScopeKpiTile.vue'
 import DateRangeControl from '../../components/reporting/DateRangeControl.vue'
 import { monthEnd, monthWithin, type PeriodBounds } from '../../components/reporting/period-presets'
-import { monthLabel } from '../../components/reporting/window-labels'
 import CcHeaderNotes from '../../components/reporting/cost-centre/CcHeaderNotes.vue'
-import ModelSplitPanel from '../../components/reporting/ModelSplitPanel.vue'
 import ExportCsvButton from '../../components/reporting/ExportCsvButton.vue'
 import PrintButton from '../../components/reporting/PrintButton.vue'
 import ReportPrintHeader from '../../components/reporting/ReportPrintHeader.vue'
 import { providePrintFacts } from '../../components/reporting/print-facts'
 import LaneToggle from '../../components/reporting/LaneToggle.vue'
 import ProjectChargebackView from '../../components/projects/ChargebackView.vue'
-import DrillName from '../../components/reporting/DrillName.vue'
 import ManagePanel, { type ManageTab } from '../../components/projects/ManagePanel.vue'
 import BudgetRequestCard from '../../components/projects/BudgetRequestCard.vue'
 import ProjectCloseOut from '../../components/projects/ProjectCloseOut.vue'
@@ -30,16 +26,17 @@ import AskAboutChange from '../../components/projects/AskAboutChange.vue'
 import ProjectOutlook from '../../components/projects/ProjectOutlook.vue'
 import ProjectAgents from '../../components/projects/ProjectAgents.vue'
 import ProjectWorkItems from '../../components/projects/ProjectWorkItems.vue'
-import ProjectSpendLines from '../../components/projects/ProjectSpendLines.vue'
+import ProjectPeople, { type PersonRow } from '../../components/projects/ProjectPeople.vue'
+import CopilotWhere from '../../components/projects/CopilotWhere.vue'
+import MoreMenu from '../../components/projects/MoreMenu.vue'
+import type { M365Session } from '../../components/projects/ProjectTools.vue'
 import ProjectActionDrawer from '../../components/projects/ActionDrawer.vue'
 import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
 import ProjectAssignmentsCard from '../../components/projects/ProjectAssignmentsCard.vue'
 import type { EarlyProjectAssignments, ProjectAssignmentsResp } from '../../components/projects/project-assignments'
-import { closeOnFillingDay } from '../../utils/spark-filling'
-import { codexUsdText, lowerBoundPctText } from '../../components/ai-budget/view-state'
-import BrokenDownBar, { type BrokenDownSegment } from '../../components/usage/BrokenDownBar.vue'
+import { codexUsdText } from '../../components/ai-budget/view-state'
+import { isSpendFloor } from '#shared/projects/spend-floor'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
-import { focusTarget } from '../../composables/useModalA11y'
 import type { BudgetRequestListResponse } from '#shared/schemas/project-budget'
 import type { ProjectOutlookResponse } from '#shared/schemas/project-outlook'
 import type { TeamChange } from '#shared/schemas/project-team-change'
@@ -50,14 +47,7 @@ import {
   teammateDrillTarget,
 } from '../../components/reporting/drill-contract'
 import { useDrillGrants } from '../../composables/useDrillContract'
-import {
-  budgetPace,
-  budgetPaceKind,
-  budgetPaceLabel,
-} from '../../composables/useRagState'
-import { modelBucketKind, modelRowLabel } from '#shared/reports/model-attribution'
-import { seriesColor } from '../../composables/useChartScale'
-import type { DriverRow, ProviderState, ReportCoverageMeta } from '#shared/reports/types'
+import type { ProviderState, ReportCoverageMeta } from '#shared/reports/types'
 import type {
   MeProjectChargebackResponse,
   ReportsProjectChargebackResponse,
@@ -65,13 +55,7 @@ import type {
 import { PROJECT_LENS_COPY, type SpendLens } from '#shared/usage/lens'
 import { assignmentWho, peopleCount } from '#shared/usage/assignment-label'
 import { SMALL_GROUP_MIN } from '#shared/schemas/usage-assignment'
-import type {
-  ActivitySlice,
-  MemberContribution,
-  ModelDaySpend,
-  ProjectModelRow,
-  VelocityState,
-} from '#shared/schemas/usage'
+import type { MemberContribution, VelocityState } from '#shared/schemas/usage'
 
 interface ProjectResp {
   project: {
@@ -108,51 +92,8 @@ interface ProjectResp {
     lower_bound?: true
     agent_cost_usd?: string
   }
-  // why(invariant): present only when the agent run cost source is on and the project has linked agents.
-  agent?: {
-    cost_usd: string
-    daily: { day: string; cost_usd: string }[]
-    still_filling: string[]
-    filling_estimate_usd: string
-  }
-  m365_sessions?: Array<{
-    day: string
-    credits: number
-    usd: number | null
-    firstAt: string | null
-    lastAt: string | null
-    activity: string | null
-  }>
+  m365_sessions?: M365Session[]
   velocity: VelocityState
-  series_by_model: ModelDaySpend[]
-  burn: {
-    window_days: number
-    from: string
-    settled_to: string
-    to: string
-    series_by_model: ModelDaySpend[]
-    advisory_cost_usd: string | null
-    advisory_uncovered_days: number
-    advisory_basis: string
-  }
-  mix: {
-    by_model: ProjectModelRow[]
-    by_activity: ActivitySlice[]
-  }
-  hero: {
-    active_members: number
-    assigned_members: number
-    deltas: {
-      basis: string
-      compare_days?: number | null
-      pace_days?: number | null
-      empty_reason: string | null
-      spend_pct: number | null
-      burn_pct: number | null
-      active_members_abs: number | null
-      untagged_pct: number | null
-    }
-  }
   lane_coverage: {
     otel_usd: string
     reconciled_usd: string
@@ -165,7 +106,6 @@ interface ProjectResp {
     members: MemberContribution[]
     member_count: number
     change?: TeamChange
-    concentration_top2_share: number | null
     assigned: {
       assignment_id: string
       units: string[]
@@ -175,16 +115,19 @@ interface ProjectResp {
       to_day: string | null
       people: number
       cost_usd: string | null
+      lower_bound?: true
     }[]
-    assigned_other?: { assignments: number; cost_usd: string } | null
+    rest?: StatedAmount | null
+    others?: StatedAmount | null
+    assigned_other?: ({ assignments: number } & StatedAmount) | null
     assigned_usd: string
+    assigned_lower_bound?: true
     assigned_people: number
     assigned_freshness?: AssignedFreshness | null
   }
   copilot_by_repository: { bound_repositories: number; lines: { month: string; repository: string; cost_usd: string }[] }
   copilot_surfaces?: { surface: string; label: string; cost_usd: string }[] | null
   untagged_pressure: { conversations: number; cost_usd: string; tokens: number }
-  page_freshness: { aggregate_minutes_ago: number | null }
   providerStates: ProviderState[]
   coverage: ReportCoverageMeta | null
   lane?: 'usage'
@@ -204,15 +147,12 @@ const PROJECT_LENS_CAPTIONS: Record<SpendLens, string> = {
 const { session, ensure } = useSession()
 await ensure()
 
-//
 provideReportStateKeys(WINDOW_STATE_KEYS)
 const rs = useReportState()
-const burnWindowDays = ref<30 | 90>(30)
 const windowQuery = computed(() => ({
   month: rs.month.value ?? undefined,
   from: rs.from.value ?? undefined,
   to: rs.to.value ?? undefined,
-  window: burnWindowDays.value,
   lane: lane.value,
 }))
 
@@ -303,9 +243,12 @@ const {
       : `/api/v1/reports/project/${encodeURIComponent(code.value)}/outlook`,
   { query: outlookQuery, lazy: true, immediate: false, watch: false },
 )
+// why(invariant): an answer stands only for the window it was read for, so a changed month shows loading and never the last month's sentence.
+const outlookLiveWindow = ref<string | null>(null)
+watch(outlookLive, () => { outlookLiveWindow.value = outlookWindow.value }, { immediate: true, flush: 'sync' })
 // why(invariant): the server's member outlook stands until the browser reads one of its own (a budget change, a retry), only on the member view and the window it was read for; another window shows loading until its own outlook arrives.
 const outlook = computed<ProjectOutlookResponse | null>(() => {
-  if (outlookLive.value) return outlookLive.value
+  if (outlookLive.value) return outlookLiveWindow.value === outlookWindow.value ? outlookLive.value : null
   const early = data.value && !outlookError.value && outlookWindow.value === earlyOutlookWindow
   return early ? (outlookEarly.value ?? null) : null
 })
@@ -323,14 +266,13 @@ const { data: agentSection, error: agentsError, refresh: refreshAgents } = await
 )
 // why(invariant): the agent section is read in the browser only: the server render does not wait for a read a watch starts, so its answer could reach the payload after the HTML was drawn.
 watch(hasAgents, (on) => { if (on && import.meta.client) void refreshAgents() }, { immediate: true })
-// why(invariant): with agent run cost on the page the model split measures against the people's attributed spend and says so, because the page total also holds money no model explains; without it the wording is what it was.
-const modelBaseWord = computed(() => (hasAgents.value || data.value?.agent != null ? "people's attributed spend" : undefined))
 // why(invariant): the every-agent panel is read again when the page's month changes, so it never shows another month than the page.
 watch(() => rs.month.value, () => { if (hasAgents.value) void refreshAgents() })
+const peopleRef = ref<{ refresh: () => Promise<unknown> } | null>(null)
 async function onManaged() {
   // why(invariant): a budget change moves the monthly budget line in the agents section too, so it is read again whenever agents are linked.
   forgetCloseOut()
-  await Promise.all([refreshProject?.(), refreshBudgetRequests?.(), refreshOutlook?.(), hasAgents.value ? refreshAgents() : undefined, closeOutRef.value?.refresh(), canManage.value ? refreshSetup?.() : undefined])
+  await Promise.all([refreshProject?.(), refreshBudgetRequests?.(), refreshOutlook?.(), hasAgents.value ? refreshAgents() : undefined, closeOutRef.value?.refresh(), peopleRef.value?.refresh(), canManage.value ? refreshSetup?.() : undefined])
 }
 
 const canManage = computed(() => payload.value?.viewer.can_manage === true)
@@ -362,7 +304,7 @@ const requestButtonLabel = computed(() =>
 const manageOpen = ref(false)
 const manageTab = ref<ManageTab>('budget')
 const requestOpen = ref(false)
-const manageBtn = ref<ComponentPublicInstance | null>(null)
+const moreRef = ref<InstanceType<typeof MoreMenu> | null>(null)
 const projectName = computed(() => payload.value?.project.display_name ?? payload.value?.project.code ?? '')
 
 function openManage(tab?: ManageTab) {
@@ -377,10 +319,10 @@ onMounted(() => {
 })
 const wantsManage = computed(() => route.hash === '#manage' || locationHash.value === '#manage')
 watch(
-  () => [wantsManage.value, canManage.value, manageBtn.value] as const,
-  ([wants, can, btn]) => {
-    if (!wants || !can || !btn || manageOpen.value) return
-    focusTarget(btn)?.focus()
+  () => [wantsManage.value, canManage.value, moreRef.value] as const,
+  ([wants, can, more]) => {
+    if (!wants || !can || !more || manageOpen.value) return
+    more.focus()
     openManage('requests')
   },
   { immediate: true, flush: 'post' },
@@ -397,7 +339,7 @@ const dashboardEl = ref<HTMLElement | null>(null)
 async function refocusAfterLostAction() {
   await nextTick()
   if (!import.meta.client) return
-  const next = document.querySelector<HTMLElement>('[data-testid="project-request-budget"], [data-testid="project-manage-open"]')
+  const next = document.querySelector<HTMLElement>('[data-testid="project-request-budget"], [data-testid="project-more"]')
   ;(next ?? dashboardEl.value)?.focus()
 }
 watch(canManage, (can) => {
@@ -436,12 +378,11 @@ interface ProjectReportsResp {
   budget: {
     window_cost_usd: string
     allocation_usd: string
-    burn_per_day_usd: string | null
     dollars_incomplete?: string
+    agent_incomplete?: true
     lower_bound?: true
     agent_cost_usd?: string
   }
-  mix: { by_model: ProjectModelRow[] }
   contribution: {
     named: {
       teammate_id: string
@@ -449,8 +390,10 @@ interface ProjectReportsResp {
       cost_usd: string
       is_active: boolean
       can_drill?: boolean
+      lower_bound?: true
     }[]
-    remainder: { members: number; label: string; cost_usd: string }
+    rest?: StatedAmount | null
+    remainder: { members: number; label: string } & StatedAmount
     assigned: {
       assignment_id: string
       units: string[]
@@ -460,8 +403,10 @@ interface ProjectReportsResp {
       to_day: string | null
       people: number
       cost_usd: string | null
+      lower_bound?: true
     }[]
     assigned_usd: string
+    assigned_lower_bound?: true
     assigned_people: number
     assigned_freshness?: AssignedFreshness | null
     rows_total_usd: string
@@ -562,55 +507,15 @@ function contributorTarget(row: { teammate_id: string; is_active: boolean; can_d
   )
 }
 
-const reportsMixTotalUsd = computed(() =>
-  (reportsData.value?.mix.by_model ?? []).reduce((a, m) => a + Number(m.cost_usd), 0),
-)
-const reportsPanelRows = computed<DriverRow[] | null>(() => {
-  if (!reportsData.value) return null
-  return reportsData.value.mix.by_model.map((m) => ({
-    key: m.key,
-    label: modelRowLabel(m.key, m.label),
-    usd: Number(m.cost_usd),
-    sharePct: reportsMixTotalUsd.value > 0 ? Number(m.cost_usd) / reportsMixTotalUsd.value : 0,
-    spendClass: 'indicative' as const,
-    ...(m.note ? { note: m.note } : {}),
-    ...(m.gap_reason ? { gap_reason: m.gap_reason as DriverRow['gap_reason'] } : {}),
-  }))
-})
-const reportsBarMax = computed(() => {
-  const c = reportsData.value?.contribution
-  if (!c) return 0
-  return Math.max(
-    0,
-    ...c.named.map((r) => Number(r.cost_usd)),
-    Number(c.remainder.cost_usd),
-    Number(c.assigned_usd),
-  )
-})
-function reportsBarWidth(usd: number): string {
-  return reportsBarMax.value > 0 ? `${Math.min(100, (usd / reportsBarMax.value) * 100).toFixed(1)}%` : '0%'
-}
 const reportsWindowWord = computed(() => {
   const w = reportsPayload.value?.window
   if (!w) return ''
   return w.is_month && w.month ? monthWordOf(w.month) : `${w.from} → ${w.to}`
 })
 
-const reportsPace = computed(() => {
-  const d = reportsData.value
-  if (!d?.window.is_month) return null
-  if (d.budget.dollars_incomplete || d.budget.lower_bound) return null
-  return budgetPace(
-    Number(d.budget.window_cost_usd),
-    Number(d.budget.allocation_usd),
-    d.window.days_elapsed,
-    d.window.days_in_window,
-  )
-})
-
 const { clock: serverClock } = useServerClock()
 
-// why(invariant): on an ended project the close-out is the page; the month view (current-month untagged pressure, forecast, team change) sits behind one control, closed by default, so no figure for a period after the end shows unless the reader asks (issue 986).
+// why(invariant): on an ended project the close-out is the page; the month view (current-month sessions, forecast, team change) sits behind one control, closed by default, so no figure for a period after the end shows unless the reader asks (issue 986).
 const showMonth = ref(false)
 const closeOutWindow = ref<{ from: string; to: string; lastSpendDay: string | null } | null>(null)
 const closeOutFailed = ref(false)
@@ -740,340 +645,177 @@ const windowWord = computed(() => {
   if (!w) return ''
   return w.is_month ? monthWordOf(w.month!) : `${w.from} → ${w.to}`
 })
-const windowNoun = computed(() => {
-  const w = data.value?.window
-  const t = todayIso.value
-  if (!w || !t) return 'this window'
-  if (w.is_month && w.month === t.slice(0, 7)) return 'this month'
-  return 'in this window'
-})
 const spendUsd = computed(() => Number(data.value?.budget.window_cost_usd ?? 0))
-// why(invariant): a total that leaves out usage with no price is a lower bound: it reads "at least", and no pace is stated from it.
-const lowerBound = computed(() => data.value?.budget.lower_bound === true)
+const lowerBound = computed(() => isSpendFloor(data.value?.budget))
+const reportsFloor = computed(() => isSpendFloor(reportsData.value?.budget))
 const spendText = computed(() => codexUsdText(spendUsd.value, lowerBound.value))
-const allocationUsd = computed(() => Number(data.value?.budget.allocation_usd ?? 0))
-// why(invariant): agent days still filling count in the pace badge at the outlook's own estimate (the agents' delivered pace), so a filling day is valued as the outlook values it, never as zero; the KPI figure itself stays the actual spend.
-const fillingEstimateUsd = computed(() => Number(data.value?.agent?.filling_estimate_usd ?? 0))
-const pace = computed(() => {
-  const w = data.value?.window
-  if (!w?.is_month) return null
-  if (data.value?.budget.dollars_incomplete || lowerBound.value) return null
-  return budgetPace(spendUsd.value + fillingEstimateUsd.value, allocationUsd.value, w.days_elapsed, w.days_in_window)
-})
-// why(invariant): an agent run cost gap makes the total a lower bound, so no budget percentage or pace is stated from it; the Microsoft note alone leaves them as they were.
-const agentGap = computed(() => !!data.value?.budget.agent_incomplete)
-const usedPct = computed(() =>
-  allocationUsd.value > 0 && !agentGap.value ? Math.round((spendUsd.value / allocationUsd.value) * 100) : null,
-)
-const leadSub = computed(() => {
-  const w = data.value?.window
-  if (!w) return undefined
-  if (!(allocationUsd.value > 0)) return 'no budget set'
-  if (!w.is_month) return `of ${fmtUsd(allocationUsd.value)} a month. Pace is shown for whole months only.`
-  if (agentGap.value) return `of ${fmtUsd(allocationUsd.value)}. The total is incomplete, so no budget status is shown.`
-  if (lowerBound.value) return `${lowerBoundPctText(spendUsd.value, allocationUsd.value)} of ${fmtUsd(allocationUsd.value)}`
-  return `${usedPct.value}% of ${fmtUsd(allocationUsd.value)}`
-})
+const allFigures = computed(() => data.value ?? reportsData.value)
+const agentUsd = computed(() => Number(data.value?.budget.agent_cost_usd ?? 0))
 
-const elapsedDays = computed(() => Math.max(1, data.value?.window.days_elapsed ?? 1))
-const burnPerDay = computed(() => spendUsd.value / elapsedDays.value)
-
-const dailyTotals = computed<{ data: number[]; partial: boolean }>(() => {
-  const w = data.value?.window
-  const burn = data.value?.burn
-  if (!w || !burn) return { data: [], partial: false }
-  const byDay = new Map<string, number>()
-  for (const r of data.value?.series_by_model ?? []) {
-    byDay.set(r.day, (byDay.get(r.day) ?? 0) + Number(r.cost_usd))
-  }
-  // why(invariant): the agents' run cost joins the daily totals here, not the per-model rows, so an agent-only project draws its real line and the model charts stay people's usage.
-  for (const r of data.value?.agent?.daily ?? []) byDay.set(r.day, (byDay.get(r.day) ?? 0) + Number(r.cost_usd))
-  const start = Date.parse(`${w.from}T00:00:00Z`)
-  const edge = burn.settled_to < w.to ? burn.settled_to : w.to
-  const settledCount = Math.min(
-    w.days_elapsed,
-    Math.floor((Date.parse(`${edge}T00:00:00Z`) - start) / 86_400_000) + 1,
-  )
-  const series = Array.from({ length: Math.max(0, settledCount) }, (_, i) => {
-    const day = new Date(start + i * 86_400_000).toISOString().slice(0, 10)
-    return byDay.get(day) ?? 0
-  })
-  // why(invariant): a still-filling agent day is drawn partial and never as a dip: the line stops at the last full day and the first filling day closes it as the one partial point.
-  const closed = closeOnFillingDay(series, w.from, data.value?.agent?.still_filling ?? [], edge, byDay)
-  if (closed) return closed
-  const todayUsd = burn.to > edge && burn.to <= w.to ? byDay.get(burn.to) : undefined
-  if (todayUsd === undefined) return { data: series, partial: false }
-  return { data: [...series, todayUsd], partial: true }
-})
-
-const sparkSpan = computed(() =>
-  data.value?.window.is_month ? data.value.window.days_in_window : undefined,
-)
-
-function moneyDelta(pct: number | null | undefined) {
-  const reason = data.value?.hero.deltas.empty_reason
-  if (pct == null) {
-    return { label: undefined, trend: undefined, empty: reason ?? 'too early to compare' }
-  }
-  return {
-    label: fmtPct(Math.abs(pct)),
-    trend: pct === 0 ? ('flat' as const) : pct > 0 ? ('up' as const) : ('down' as const),
-    empty: undefined,
-  }
+type PageWindow = { from: string; to: string; is_month: boolean; month: string | null }
+// why(invariant): a month still filling is named to today's date; a whole month and a range are named by their own days.
+function periodWords(w: PageWindow): string {
+  const today = todayIso.value
+  if (!w.is_month || !w.month) return `${fmtUtcDay(w.from)} to ${fmtUtcDay(w.to, { year: true })}`
+  if (today && w.month === today.slice(0, 7)) return `${monthLongWords(w.month)}, to ${fmtUtcDay(today)}`
+  return monthLongWords(w.month, true)
 }
-const spendDelta = computed(() => moneyDelta(data.value?.hero.deltas.spend_pct))
-// why(invariant): the spend, member and untagged tiles and the team table compare the first N settled UTC days of each month and say so.
-function settledDaysWords(n: number | null | undefined): string | null {
-  return n ? `first ${n} settled ${n === 1 ? 'day' : 'days'} of each month` : null
-}
-const deltaBasis = computed(() => {
-  const d = data.value?.hero.deltas
-  if (!d) return undefined
-  const days = settledDaysWords(d.compare_days)
-  return days ? `${d.basis}, ${days}` : d.basis
-})
-const BURN_DELTA_WITHHELD = 'Changes by the same amount as spend, because both periods have the same number of days.'
-// why(invariant): only when no settled day exists do active people and untagged spend compare the month to date with the first N days of last month (the pace window); otherwise they share the spend tile's settled-day basis.
-const paceBasis = computed(() => {
-  const d = data.value?.hero.deltas
-  if (!d) return undefined
-  const n = d.pace_days
-  return n ? `${d.basis}: month to date against its first ${n} ${n === 1 ? 'day' : 'days'}` : deltaBasis.value
-})
-const untaggedDelta = computed(() => moneyDelta(data.value?.hero.deltas.untagged_pct))
-const membersDelta = computed(() => {
-  const d = data.value?.hero.deltas.active_members_abs
-  const reason = data.value?.hero.deltas.empty_reason
-  if (d == null) return { label: undefined, trend: undefined, empty: reason ?? 'too early to compare' }
-  if (d === 0) return { label: 'no change', trend: 'flat' as const, empty: undefined }
-  return { label: String(Math.abs(d)), trend: d > 0 ? ('up' as const) : ('down' as const), empty: undefined }
+const projectSub = computed(() => {
+  const p = payload.value?.project
+  if (!p) return ''
+  const end = p.ended ? 'ended' : p.last_day ? `ends ${fmtUtcDay(p.last_day, { year: true })}` : null
+  return [p.code, p.type, p.wbs_code ? `WBS ${p.wbs_code}` : null, end].filter(Boolean).join(' · ')
 })
 
-const modelKeyOrder = computed(() => data.value?.mix.by_model.map((m) => m.label) ?? [])
-const burnRemainderKeys = computed(() =>
-  (data.value?.mix.by_model ?? [])
-    .filter((m) => modelBucketKind(m.key) !== 'model')
-    .map((m) => m.label),
+const requestsOnPage = computed(() => !!data.value && monthViewShown.value && (outlook.value?.requests?.items.length ?? 0) > 0)
+const requestUnderList = computed(() => canRequestBudget.value && !!data.value && monthViewShown.value)
+// why(invariant): the people are counted over the page's own period; where the headline counts other days (a project's whole life, or a chosen range beside the current month), the list names its period and states its own total.
+const ownFrame = computed(() => {
+  const f = outlook.value?.frame
+  return !!f && !f.closed_month && (f.kind === 'project' || !!f.range_note)
+})
+// why(invariant): with no headline to carry the period's total and what it leaves out (it is loading, or failed), the list states both.
+const listTotals = computed(() => ownFrame.value || outlookState.value !== 'ready')
+const statedText = (a: StatedAmount): string => codexUsdText(Number(a.cost_usd), a.lower_bound === true)
+const windowParams = computed(() => {
+  const w = allFigures.value?.window
+  if (!w) return outlookQuery.value
+  return w.is_month ? { month: w.month ?? undefined, from: undefined, to: undefined } : { month: undefined, from: w.from, to: w.to }
+})
+const peopleTitle = (n: number): string => {
+  const w = allFigures.value?.window
+  return `Who and what${n > 0 ? `: ${peopleCount(n)}` : ''}${ownFrame.value && w ? `, ${periodWords(w)}` : ''}`
+}
+
+const askWindow = computed(() => ({ month: rs.month.value ?? undefined, from: rs.from.value ?? undefined, to: rs.to.value ?? undefined }))
+const mover = computed(() => {
+  const c = data.value?.team.change
+  const m = c?.can_ask ? data.value?.team.members.find((x) => x.teammate_id === c.mover_teammate_id) : null
+  return m ? { id: m.teammate_id, name: m.display_name ?? m.email } : null
+})
+// why(invariant): a floor is never compared, so someone whose usage on either side has no price has a change that is not known.
+function changeWords(m: MemberContribution): string | null {
+  const change = data.value?.team.change
+  const c = change && !change.empty_reason ? change.members[m.teammate_id] : null
+  if (!c) return null
+  if (c.incomplete || m.lower_bound) return 'Not known'
+  if (c.change_pct === null) return Number(c.current_usd) > 0 ? 'new' : null
+  return `${c.change_pct > 0 ? '+' : ''}${Math.round(c.change_pct)}% ${change!.label}`
+}
+// why(invariant): a person's amount holds today and their change does not, so the list says which days the change compares.
+const changeBasis = computed(() => {
+  const c = data.value?.team.change
+  return c && !c.empty_reason && c.days > 0 && memberRows.value.some((r) => r.change)
+    ? `Changes compare the first ${c.days} settled ${c.days === 1 ? 'day' : 'days'} of each month.`
+    : null
+})
+const shareOf = (usd: number): string => `${spendUsd.value > 0 ? Math.round((usd / spendUsd.value) * 100) : 0}% of the spend`
+const daysWord = (n: number) => `${n} ${n === 1 ? 'day' : 'days'}`
+// why(rbac): the route serves someone else's sessions only to the project's manager, so only their rows open for everyone; anyone else opens their own.
+const memberRows = computed<PersonRow[]>(() =>
+  (data.value?.team.members ?? []).map((m) => {
+    const name = m.display_name ?? m.email
+    const own = m.teammate_id === session.value?.teammateId
+    return {
+      id: m.teammate_id,
+      name: own ? 'You' : name,
+      ...(own ? { alias: name } : {}),
+      usd: m.cost_usd,
+      floor: m.lower_bound === true,
+      facts: [daysWord(m.active_days), `last ${fmtTimeAgo(m.last_event)}`],
+      opensTo: [
+        ...(m.lower_bound && Number(m.cost_per_active_day) === 0 ? [] : [`${codexUsdText(Number(m.cost_per_active_day), m.lower_bound === true)} a day used`]),
+        `${fmtTokens(m.tokens)} tokens`,
+        ...(lowerBound.value ? [] : [shareOf(Number(m.cost_usd))]),
+      ],
+      change: changeWords(m),
+      opens: own || data.value?.viewer.role === 'manager',
+    }
+  }),
 )
-const stackedRows = computed(() =>
-  (data.value?.burn?.series_by_model ?? []).map((r) => ({
-    day: r.day,
-    key: r.model,
-    value: Number(r.cost_usd),
+const reportsRows = computed<PersonRow[]>(() =>
+  (reportsData.value?.contribution.named ?? []).map((r) => ({
+    id: r.teammate_id,
+    name: r.display_name,
+    usd: r.cost_usd,
+    floor: r.lower_bound === true,
+    opens: true,
+    target: contributorTarget(r),
   })),
 )
-const burnBlock = computed(() => data.value?.burn ?? null)
-const stackEndDay = computed<string | null>(() => burnBlock.value?.settled_to ?? null)
-const stackWindowDays = computed(() => burnBlock.value?.window_days ?? burnWindowDays.value)
-const partialDay = computed<string | null>(() => burnBlock.value?.to ?? null)
-const burnAdvisoryUsd = computed<number | null>(() => {
-  const raw = burnBlock.value?.advisory_cost_usd
-  return raw == null ? null : Number(raw)
-})
-const burnAdvisoryUnavailable = computed(
-  () => burnBlock.value != null && burnBlock.value.advisory_cost_usd == null,
-)
-const burnAdvisoryUncoveredDays = computed(
-  () => burnBlock.value?.advisory_uncovered_days ?? 0,
-)
-const ADVISORY_BASIS_NOTE: Record<string, string> = {
-  'otel-aggregate-all-identities':
-    'Counted from the telemetry summary, which does not record who each session belongs to. It covers everyone on this project, including devices not yet confirmed to a person, so it is not part of the bars above.',
-}
-const burnAdvisoryNote = computed(() =>
-  burnBlock.value ? (ADVISORY_BASIS_NOTE[burnBlock.value.advisory_basis] ?? null) : null,
-)
-
-const mixTotalUsd = computed(() =>
-  (data.value?.mix.by_model ?? []).reduce((a, m) => a + Number(m.cost_usd), 0),
-)
-const panelRows = computed<DriverRow[] | null>(() => {
-  if (!data.value) return null
-  return data.value.mix.by_model.map((m) => ({
-    key: m.key,
-    label: modelRowLabel(m.key, m.label),
-    usd: Number(m.cost_usd),
-    sharePct: mixTotalUsd.value > 0 ? Number(m.cost_usd) / mixTotalUsd.value : 0,
-    spendClass: 'indicative' as const,
-    ...(m.note ? { note: m.note } : {}),
-    ...(m.gap_reason ? { gap_reason: m.gap_reason as DriverRow['gap_reason'] } : {}),
-  }))
-})
-
-const activityTotalUsd = computed(() =>
-  (data.value?.mix.by_activity ?? []).reduce((a, s) => a + Number(s.cost_usd), 0),
-)
-// why(invariant): one chosen activity filters the "What makes up this spend" list; a click on the Activity mix sets it, a second click clears it.
-const spendActivity = ref<string | null>(null)
-function pickActivity(label: string) {
-  spendActivity.value = spendActivity.value === label ? null : label
-}
-const activitySegments = computed(() =>
-  (data.value?.mix.by_activity ?? []).map((s, i) => ({
-    label: s.activity ?? 'untagged',
-    usd: Number(s.cost_usd),
-    pct: activityTotalUsd.value > 0 ? Number(s.cost_usd) / activityTotalUsd.value : 0,
-    color: seriesColor(i),
-  })),
-)
-
-const teamTotalUsd = computed(
-  () =>
-    (data.value?.team.members ?? []).reduce((a, m) => a + Number(m.cost_usd), 0) +
-    Number(data.value?.team.assigned_usd ?? 0),
-)
-function sharePctOf(usd: number): number {
-  return teamTotalUsd.value > 0 ? Math.round((usd / teamTotalUsd.value) * 100) : 0
-}
-type TeamSort = 'cost' | 'change'
-const teamSort = ref<TeamSort>('cost')
-const changeOf = (m: MemberContribution) => data.value?.team.change?.members[m.teammate_id] ?? null
-// why(invariant): sorted by the dollars added, largest rise first, so a person with no earlier spend (no percentage) still ranks by what they added.
-const sortedMembers = computed(() => {
-  const list = [...(data.value?.team.members ?? [])]
-  if (teamSort.value === 'cost') return list
-  const key = (m: MemberContribution) => Number(changeOf(m)?.change_usd ?? 0)
-  return list.sort((a, b) => key(b) - key(a) || Number(b.cost_usd) - Number(a.cost_usd))
-})
-function changeWords(m: MemberContribution): string {
-  const c = changeOf(m)
-  if (!c) return ''
-  if (c.change_pct === null) return Number(c.current_usd) > 0 ? 'new' : '–'
-  return `${c.change_pct > 0 ? '+' : ''}${Math.round(c.change_pct)}%`
-}
-function memberSharePct(m: MemberContribution): number {
-  return sharePctOf(Number(m.cost_usd))
-}
+// why(rbac): a viewer who may not see who used the project still sees their own row, so the line for the others leaves them out.
+const hiddenPeople = computed(() => (data.value ? data.value.team.member_count - data.value.team.members.length : 0))
 function assignmentDays(a: { from_day: string; to_day: string | null }): string {
-  return a.to_day
-    ? `${fmtUtcDay(a.from_day)} to ${fmtUtcDay(a.to_day, { year: true })}`
-    : `from ${fmtUtcDay(a.from_day, { year: true })}`
+  return a.to_day ? `${fmtUtcDay(a.from_day)} to ${fmtUtcDay(a.to_day, { year: true })}` : `from ${fmtUtcDay(a.from_day, { year: true })}`
 }
-const concentrationPct = computed(() => {
-  const c = data.value?.team.concentration_top2_share
-  return c == null ? null : Math.round(c * 100)
-})
 const exportFilename = computed(() => {
   const w = payload.value?.window
   const stamp = w?.is_month ? w.month : w ? `${w.from}_${w.to}` : (todayIso.value?.slice(0, 7) ?? 'window')
   const lens = echoedLane.value === 'chargeback' ? '-chargeback' : ''
   return `tokenscope-project-${code.value}-team${lens}-${stamp}.csv`
 })
-
-const aggregateAge = computed(() => {
-  const m = data.value?.page_freshness.aggregate_minutes_ago
-  if (m == null) return null
-  if (m < 60) return `${Math.round(m)} min`
-  if (m < 60 * 48) return `${Math.round(m / 60)} h`
-  return `${Math.round(m / 1440)} d`
-})
-
-const reconciledUsd = computed(() => Number(data.value?.lane_coverage.reconciled_usd ?? 0))
-const assignedUsd = computed(() => Number(data.value?.lane_coverage.assigned_usd ?? 0))
-// why(invariant): the agents' run cost is its own segment, never part of what the people placed themselves; with no agent cost the two segments are what they always were. A credit (agent cost at or below zero) draws no segment and is not taken off the people's, so the segments always foot to the total the bar shows.
-function placedBySegments(totalUsd: number, assigned: number, assignedPeople: number, ownPeople: number | null, agentCostUsd = 0): BrokenDownSegment[] {
-  const agentUsd = agentCostUsd > 0 ? agentCostUsd : 0
-  const agents: BrokenDownSegment[] = agentUsd > 0 ? [{ key: 'agents', label: "Agents' run cost", usd: agentUsd, colour: 'var(--brand-zeal)' }] : []
-  return [
-    {
-      key: 'own',
-      label: 'Placed by the people themselves',
-      usd: Math.max(totalUsd - assigned - agentUsd, 0),
-      colour: 'var(--brand-harmony)',
-      ...(ownPeople != null && ownPeople > 0 ? { detail: peopleCount(ownPeople) } : {}),
-    },
-    {
-      key: 'assigned',
-      label: 'Assigned',
-      usd: assigned,
-      colour: 'var(--brand-harmony-lite)',
-      detail: peopleCount(assignedPeople),
-    },
-    ...agents,
-  ]
-}
-const placedBy = computed(() => {
-  const d = data.value
-  if (!d) return []
-  const own = d.team.members.length > 0 ? d.team.members.filter((m) => Number(m.cost_usd) > 0).length : null
-  return placedBySegments(spendUsd.value, assignedUsd.value, d.lane_coverage.assigned_people, own, Number(d.budget.agent_cost_usd ?? 0))
-})
-const reportsPlacedBy = computed(() => {
-  const r = reportsData.value
-  if (!r) return []
-  return placedBySegments(
-    Number(r.budget.window_cost_usd),
-    Number(r.contribution.assigned_usd),
-    r.contribution.assigned_people,
-    null,
-    Number(r.budget.agent_cost_usd ?? 0),
-  )
-})
-function showAssignedNote(f: AssignedFreshness | null | undefined, assigned: number): boolean {
+function showAssignedNote(f: AssignedFreshness | null | undefined, people: number): boolean {
   if (!f) return false
-  return assigned > 0 || f.state !== 'current'
+  return people > 0 || f.state !== 'current'
 }
-const assignedNote = computed(() => showAssignedNote(data.value?.team.assigned_freshness, assignedUsd.value))
+// why(invariant): the total of one assignment says its amount twice, so it goes and its "how current" note moves to that line; a withheld amount keeps the total, the one place it is counted.
+const soleAssigned = computed(() => {
+  const t = data.value?.team
+  const only = t?.assigned.length === 1 && !t.assigned_other ? t.assigned[0]! : null
+  return !!only && only.cost_usd != null && Number(only.cost_usd) === Number(t!.assigned_usd)
+})
+const assignedNote = computed(() => showAssignedNote(data.value?.team.assigned_freshness, data.value?.team.assigned_people ?? 0))
 const reportsAssignedNote = computed(() =>
   showAssignedNote(
     reportsData.value?.contribution.assigned_freshness,
-    Number(reportsData.value?.contribution.assigned_usd ?? 0),
+    reportsData.value?.contribution.assigned_people ?? 0,
   ),
 )
-const memberIngestOnlyUsd = computed(() =>
-  Number(data.value?.lane_coverage.member_ingest_only_usd ?? 0),
-)
-const memberIngestOnlyTools = computed(
-  () => data.value?.lane_coverage.member_ingest_only_tools ?? [],
-)
+const memberIngestOnlyUsd = computed(() => Number(data.value?.lane_coverage.member_ingest_only_usd ?? 0))
+const memberIngestOnlyTools = computed(() => data.value?.lane_coverage.member_ingest_only_tools ?? [])
 </script>
 
 <template>
   <div v-if="session" ref="dashboardEl" tabindex="-1" class="max-w-[1400px] mx-auto px-4 sm:px-10 py-8 pb-20 outline-none" data-testid="project-dashboard">
     <template v-if="payload">
-      <UiPageHead
-        eyebrow="My projects"
-        :title="payload.project.display_name ?? payload.project.code"
-        :sub="`${payload.project.code} · ${payload.project.type}${payload.project.wbs_code ? ` · WBS ${payload.project.wbs_code}` : ''}${payload.project.ended ? ' · ended' : payload.project.end_date ? ` · ends ${payload.project.end_date.slice(0, 10)}` : ''}`"
-        :crumbs="['My projects', payload.project.code]"
-      >
-        <template #actions>
-          <div id="manage" class="flex items-center gap-3 flex-wrap print:[&_button]:hidden print:[&_a]:hidden">
-            <UiBadge v-if="data?.velocity.is_flagged" kind="rag-amber" data-testid="velocity-flag">
-              last 7 settled days {{ Math.round((data.velocity.delta_pct ?? 0) * 100) }}% above the 4-week average
-            </UiBadge>
-            <UiButton
-              v-if="canRequestBudget"
-              kind="secondary"
-              aria-haspopup="dialog"
-              data-testid="project-request-budget"
-              @click="requestOpen = true"
-            >
-              {{ requestButtonLabel }}
-            </UiButton>
-            <UiButton
-              v-if="canManage"
-              ref="manageBtn"
-              kind="primary"
-              aria-haspopup="dialog"
-              data-testid="project-manage-open"
-              @click="openManage()"
-            >
-              Manage
-              <span
-                v-if="waitingForManager > 0"
-                class="ml-1.5 inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-full bg-white text-brand-harmony text-[11px] font-bold"
-                data-testid="project-manage-count"
-              >{{ waitingForManager }}<span class="sr-only"> budget request{{ waitingForManager === 1 ? '' : 's' }} waiting</span></span>
-            </UiButton>
-          </div>
+      <header id="manage" class="flex items-center gap-x-4 gap-y-2 flex-wrap mb-5">
+        <div class="mr-auto min-w-0">
+          <h1 class="text-[28px] leading-9 font-bold tracking-[-0.5px] m-0 text-carbon">
+            {{ projectName }}<span v-if="monthViewShown" class="text-[17px] font-normal text-carbon-2" data-testid="project-period"> · {{ periodWords(payload.window) }}</span>
+          </h1>
+          <p class="text-[12px] text-carbon-3 m-0" data-testid="project-sub">{{ projectSub }}</p>
+        </div>
+        <template v-if="monthViewShown">
+          <LaneToggle v-model="shownLane" :captions="PROJECT_LENS_CAPTIONS" :show-caption="false" :show-qualifier="false" />
+          <InfoDot label="About these figures">
+            {{ PROJECT_LENS_CAPTIONS[echoedLane] }}
+            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
+            <NuxtLink to="/help#utc-days" class="underline" data-testid="help-link-utc">Days are UTC</NuxtLink>
+          </InfoDot>
+          <CcHeaderNotes v-if="data" :provider-states="data.providerStates" :coverage="data.coverage" lane="usage" />
         </template>
-      </UiPageHead>
+        <MoreMenu ref="moreRef">
+          <DateRangeControl v-if="monthViewShown" :bounds="usableBounds" />
+          <PrintButton />
+          <ExportCsvButton
+            v-if="data && monthViewShown && data.viewer.access === 'member'"
+            :endpoint="`/api/v1/me/projects/${encodeURIComponent(code)}/team/export`"
+            :params="windowQuery"
+            :filename="exportFilename"
+          />
+          <UiButton v-if="canRequestBudget && !requestUnderList" kind="secondary" size="sm" aria-haspopup="dialog" data-testid="project-request-budget" @click="requestOpen = true">{{ requestButtonLabel }}</UiButton>
+          <UiButton v-if="canManage" kind="primary" size="sm" aria-haspopup="dialog" data-testid="project-manage-open" @click="openManage()">Manage</UiButton>
+        </MoreMenu>
+      </header>
       <ReportPrintHeader :facts="printFacts" :as-of="serverClock?.now ?? null" />
 
-      <div class="space-y-5" data-close-out-scope>
-        <ProjectCloseOut v-if="payload?.project.ended" ref="closeOutRef" :code="code" @window="closeOutWindow = $event" @failed="closeOutFailed = $event" />
-        <div v-if="payload?.project.ended" class="print:hidden" data-testid="ended-month-toggle-row">
+      <div class="space-y-4" data-close-out-scope>
+        <p v-if="canManage && waitingForManager > 0 && !requestsOnPage" class="text-sm text-carbon" data-testid="project-requests-waiting">
+          {{ waitingForManager }} budget request{{ waitingForManager === 1 ? '' : 's' }} waiting.
+          <button type="button" class="font-semibold text-brand-harmony underline" @click="openManage('requests')">Review</button>
+        </p>
+        <ProjectCloseOut v-if="payload.project.ended" ref="closeOutRef" :code="code" @window="closeOutWindow = $event" @failed="closeOutFailed = $event" />
+        <div v-if="payload.project.ended" class="print:hidden" data-testid="ended-month-toggle-row">
           <UiButton
             kind="secondary"
             size="sm"
@@ -1084,553 +826,126 @@ const memberIngestOnlyTools = computed(
           >
             {{ showMonth ? 'Hide the month view' : 'Show a month' }}
           </UiButton>
-          <span class="ml-2 text-[12px] text-carbon-3">The close-out above covers the project's whole life; a month view shows one month inside it.</span>
         </div>
         <p v-if="showMonth && !monthViewShown" class="text-sm text-carbon-3" role="status" data-testid="ended-month-loading">{{ monthViewWaitLine }}</p>
-        <div v-if="monthViewShown" id="ended-month-view" class="space-y-5" data-testid="project-month-view">
-        <div class="flex items-start gap-3 flex-wrap print:hidden">
-          <DateRangeControl :bounds="usableBounds" />
-          <LaneToggle v-model="shownLane" :captions="PROJECT_LENS_CAPTIONS" />
-          <div class="ml-auto"><PrintButton /></div>
-        </div>
-
-        <div v-if="data" class="flex items-center gap-2 flex-wrap">
-          <UiBadge kind="neutral" data-testid="proj-lane-pill">Attributed usage</UiBadge>
-          <InfoDot label="About this page's lane">
-            Attributed usage. Every figure follows the selected window and is live off
-            attributed usage; the velocity flag alone comes from the cron-refreshed
-            rollup<template v-if="aggregateAge">, last refreshed {{ aggregateAge }} ago</template>.
-            Switch to Chargeback for this project's share of the bill.
-            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
-          </InfoDot>
-          <CcHeaderNotes
-            :provider-states="data.providerStates"
-            :coverage="data.coverage"
-            lane="usage"
-          />
-        </div>
-        <div v-else class="flex items-center gap-2 flex-wrap">
-          <UiBadge kind="neutral" data-testid="proj-lane-pill">Chargeback</UiBadge>
-          <InfoDot label="About this page's lane">
-            {{ PROJECT_LENS_COPY.chargeback.caption }} Budgets and allocations still read
-            attributed usage.
-            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
-          </InfoDot>
-        </div>
-
-        <ProjectChargebackView
-          v-if="cbData"
-          :block="cbData.chargeback"
-          :window="cbData.window"
-          :window-word="windowWord"
-        >
-          <template #actions>
-            <ExportCsvButton
-              v-if="cbData.viewer.access === 'member'"
-              :endpoint="`/api/v1/me/projects/${encodeURIComponent(code)}/team/export`"
-              :params="windowQuery"
-              :filename="exportFilename"
-            />
-          </template>
-        </ProjectChargebackView>
-
-        <template v-if="data">
-        <BudgetEndAlert
-          v-if="canManage && setup?.budget_end"
-          :project-id="data.project.id"
-          :project-name="data.project.display_name"
-          :alert="setup.budget_end"
-          @changed="onManaged"
-        />
-        <GettingStarted
-          v-if="canManage && setup?.getting_started"
-          :strip="setup.getting_started"
-          :project-name="data.project.display_name"
-          @open-members="openManage('members')"
-          @open-budget="openManage('budget')"
-        />
-        <ProjectOutlook
-          :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
-          :state="outlookState"
-          @retry="refreshOutlook?.()"
-          @changed="onManaged"
-        />
-        <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
-        <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
-        <section data-testid="project-hero-band">
-          <div class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3 mb-4">
-            <span class="text-[17px] font-extrabold text-carbon">{{ windowWord }}</span>
-            <span
-              class="text-[22px] font-extrabold text-carbon tracking-[-0.02em]"
-              style="font-variant-numeric: tabular-nums"
-              data-testid="project-hero-total"
-            >{{ spendText }}</span>
-            <span
-              v-if="data.budget.dollars_incomplete"
-              class="text-[12px] font-semibold text-rag-amber"
-              data-testid="project-hero-incomplete"
-            >{{ data.budget.dollars_incomplete }}</span>
-            <span class="text-[12.5px] text-carbon-2">
-              {{ PROJECT_LENS_COPY.usage.basis }}<template v-if="data.window.is_month">
-                · day {{ data.window.days_elapsed }} of {{ data.window.days_in_window }}</template>
-            </span>
-            <AssignedFreshnessNote
-              v-if="assignedNote"
-              :freshness="data.team.assigned_freshness ?? null"
-              what="total"
-              data-testid="project-hero-assigned-freshness"
-            />
-          </div>
-          <div v-if="data.m365_sessions?.length" class="mb-4 max-w-[560px]" data-testid="project-m365-sessions">
-            <div class="flex items-center gap-2 text-[12px] font-semibold text-carbon-2 mb-1">
-              <span class="inline-block w-2 h-2 rounded-full" style="background: var(--lane-m365)" aria-hidden="true" />
-              Top Microsoft 365 Copilot sessions
-            </div>
-            <ul class="text-[12.5px] text-carbon-2 tabular-nums space-y-0.5">
-              <li v-for="(s, i) in data.m365_sessions" :key="i" :data-testid="`project-m365-session-${i}`">
-                {{ s.day }} ·
-                <template v-if="s.firstAt">{{ s.firstAt.slice(11, 16) }}<template v-if="s.lastAt"> to {{ s.lastAt.slice(11, 16) }}</template> UTC</template>
-                <template v-else>time not reported</template>
-                · {{ Math.round(s.credits).toLocaleString('en-US') }} credits
-                · <template v-if="s.usd !== null">{{ fmtUsd(s.usd) }} (estimated)</template><template v-else>dollars not priced</template>
-              </li>
-            </ul>
-          </div>
-          <div v-if="assignedUsd > 0" class="mb-4 max-w-[560px]" data-testid="project-placed-by">
-            <BrokenDownBar
-              :segments="placedBy"
-              :total="spendUsd"
-              :label="`${data.project.display_name}: who placed this usage`"
-            />
-          </div>
-
-          <div class="kpi-row">
-            <ScopeKpiTile
-              label="Spend vs budget"
-              :value="spendText"
-              :sub="leadSub"
-              :delta-label="spendDelta.label"
-              :delta-trend="spendDelta.trend"
-              :delta-basis="spendDelta.label ? deltaBasis : undefined"
-              :delta-empty="spendDelta.empty"
-              :spark="dailyTotals.data"
-              :spark-span="sparkSpan"
-              :spark-partial="dailyTotals.partial"
-              emphasis
-              data-testid="tile-spend-vs-budget"
-            >
-              <template #sub-badge>
-                <UiBadge v-if="pace" :kind="budgetPaceKind(pace)" data-testid="proj-pace-pill">
-                  {{ budgetPaceLabel(pace) }}
-                </UiBadge>
-              </template>
-              <template #footer>
-                <p
-                  v-if="reconciledUsd > 0"
-                  class="text-[11px] text-carbon-3"
-                  data-testid="proj-reconciled-share"
-                  title="Reconciled from provider usage rather than emitted telemetry. Counted in full; its measured model split is in the model rows."
-                >
-                  incl. {{ fmtUsd(data.lane_coverage.reconciled_usd) }} reconciled from provider usage
-                </p>
-                <p
-                  v-if="assignedUsd > 0"
-                  class="text-[11px] text-carbon-3"
-                  data-testid="proj-assigned-share"
-                >
-                  incl. {{ fmtUsd(data.lane_coverage.assigned_usd) }} assigned usage from
-                  {{ peopleCount(data.lane_coverage.assigned_people) }}
-                </p>
-                <p v-if="assignedNote" data-testid="proj-assigned-freshness">
-                  <AssignedFreshnessNote :freshness="data.team.assigned_freshness ?? null" what="total" />
-                </p>
-              </template>
-            </ScopeKpiTile>
-
-            <ScopeKpiTile
-              label="Burn / day"
-              :value="codexUsdText(burnPerDay, lowerBound)"
-              :sub="`mean over ${data.window.days_elapsed} elapsed day${data.window.days_elapsed === 1 ? '' : 's'}`"
-              :delta-empty="BURN_DELTA_WITHHELD"
-              :spark="dailyTotals.data"
-              :spark-span="sparkSpan"
-              :spark-partial="dailyTotals.partial"
-              data-testid="tile-burn-per-day"
-            />
-
-            <ScopeKpiTile
-              label="Active members"
-              :value="String(data.hero.active_members)"
-              :sub="`of ${data.hero.assigned_members} members emitted ${windowNoun}`"
-              :delta-label="membersDelta.label"
-              :delta-trend="membersDelta.trend"
-              :delta-basis="membersDelta.label ? paceBasis : undefined"
-              :delta-empty="membersDelta.empty"
-              data-testid="tile-active-members"
-            />
-
-            <ScopeKpiTile
-              label="Untagged pressure"
-              :value="fmtUsd(data.untagged_pressure.cost_usd)"
-              :sub="`${data.untagged_pressure.conversations} session${data.untagged_pressure.conversations === 1 ? '' : 's'} by members may belong here`"
-              :delta-label="untaggedDelta.label"
-              :delta-trend="untaggedDelta.trend"
-              :delta-basis="untaggedDelta.label ? paceBasis : undefined"
-              :delta-empty="untaggedDelta.empty"
-              data-testid="tile-untagged-pressure"
-            />
-          </div>
-        </section>
-
-        <UiCard data-testid="burn-card">
-          <div class="flex items-center justify-between mb-2">
-            <UiEyebrow>
-              Daily burn · stacked by model · trailing {{ stackWindowDays }}d
-              <InfoDot label="About the daily burn window">
-                Rolls with the days, whatever month is chosen above.
-                <NuxtLink to="/help#utc-days" class="underline" data-testid="help-link-utc">Days are UTC</NuxtLink>
-              </InfoDot>
-            </UiEyebrow>
-            <UsageWindowToggle v-model="burnWindowDays" />
-          </div>
-          <ChartsStackedBars
-            v-if="stackEndDay"
-            :rows="stackedRows"
-            :key-order="modelKeyOrder"
-            :label-for="(k) => modelDisplay(k).label"
-            :window-days="stackWindowDays"
-            :end-day="stackEndDay"
-            :partial-day="partialDay"
-            :remainder-keys="burnRemainderKeys"
-            :height="150"
-            offer-table
-          />
-          <p
-            v-if="burnAdvisoryUsd != null && burnAdvisoryUsd > 0"
-            class="text-[10px] text-carbon-3 mt-1 text-right"
-            data-testid="burn-advisory"
-            :title="burnAdvisoryNote ?? undefined"
-          >
-            <template v-if="burnAdvisoryUncoveredDays > 0">
-              {{ fmtUsd(burnAdvisoryUsd) }} counted as indicative, but not across the whole of the
-              last {{ stackWindowDays }} days: the rollup has no row for
-              {{ burnAdvisoryUncoveredDays }} spending
-              {{ burnAdvisoryUncoveredDays === 1 ? 'day' : 'days' }} in this window
-            </template>
-            <template v-else>
-              {{ advisorySentence(fmtUsd(burnAdvisoryUsd), `the last ${stackWindowDays} days`) }}
-              <InfoDot label="About indicative usage">{{ ADVISORY_INFO }} <NuxtLink to="/help#estimated-figures" class="underline" data-testid="help-link-estimated">How estimated figures work</NuxtLink></InfoDot>
-            </template>
-          </p>
-          <p
-            v-else-if="burnAdvisoryUnavailable"
-            class="text-[10px] text-carbon-3 italic mt-1 text-right"
-            data-testid="burn-advisory-unavailable"
-          >
-            Advisory (telemetry-only) spend isn't available for this window: the summary has
-            no row for it yet. Not zero: unmeasured.
-          </p>
-        </UiCard>
-
-        <UiCard data-testid="proj-top-models">
-          <div class="flex items-center justify-between mb-1">
-            <UiEyebrow>Top models</UiEyebrow>
-            <span class="text-[11px] text-carbon-3">ranked by attributed cost · this window</span>
-          </div>
-          <ModelSplitPanel :rows="panelRows" :denominator-usd="mixTotalUsd" :top-n="10" :denominator-word="modelBaseWord" />
-        </UiCard>
-
-        <UiCard v-if="activitySegments.length" data-testid="proj-activity-strip">
-          <UiEyebrow>Activity mix</UiEyebrow>
-          <div class="flex h-[14px] rounded overflow-hidden bg-calm-2 mt-3" aria-hidden="true">
-            <span
-              v-for="s in activitySegments"
-              :key="s.label"
-              class="block h-full"
-              :style="{ width: `${(s.pct * 100).toFixed(1)}%`, background: s.color }"
-              :title="`${s.label}: ${fmtUsd(s.usd)}`"
-            />
-          </div>
-          <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2">
-            <button
-              v-for="s in activitySegments"
-              :key="s.label"
-              type="button"
-              class="inline-flex items-center gap-1.5 text-[11px] text-carbon-2 hover:underline"
-              :class="spendActivity === (s.label === 'untagged' ? 'No activity' : s.label) ? 'font-bold underline' : ''"
-              :aria-pressed="spendActivity === (s.label === 'untagged' ? 'No activity' : s.label)"
-              :data-testid="`activity-seg-${s.label}`"
-              @click="pickActivity(s.label === 'untagged' ? 'No activity' : s.label)"
-            >
-              <span class="inline-block w-2 h-2 rounded-sm" :style="{ background: s.color }" aria-hidden="true" />
-              {{ s.label }} · {{ fmtUsd(s.usd) }} · {{ Math.round(s.pct * 100) }}%
-            </button>
-          </div>
-        </UiCard>
-
-        <ProjectSpendLines
-          v-model:activity="spendActivity"
-          :base="`/api/v1/me/projects/${encodeURIComponent(code)}`"
-          :window-query="windowQuery"
-          viewer="self"
-        />
-
-        <UseInRepo
-          v-if="data.viewer.access === 'member' && !data.project.ended"
-          :code="data.project.code"
-          :name="data.project.display_name"
-        />
-
-        <UiCard data-testid="team-card">
-          <div class="flex items-center justify-between mb-1 gap-3">
-            <UiEyebrow>Team contribution ({{ windowWord }})</UiEyebrow>
-            <div class="flex items-center gap-3">
-              <span v-if="concentrationPct != null && data.team.members.length > 2" class="text-[11px] text-carbon-3">
-                top 2 contributors = {{ concentrationPct }}% of spend
-              </span>
+        <div v-if="monthViewShown" id="ended-month-view" class="space-y-4" data-testid="project-month-view">
+          <ProjectChargebackView v-if="cbData" :block="cbData.chargeback" :window="cbData.window" :window-word="windowWord">
+            <template #actions>
               <ExportCsvButton
-                v-if="data.viewer.access === 'member'"
+                v-if="cbData.viewer.access === 'member'"
                 :endpoint="`/api/v1/me/projects/${encodeURIComponent(code)}/team/export`"
                 :params="windowQuery"
                 :filename="exportFilename"
               />
-            </div>
-          </div>
-          <p class="text-[11px] text-carbon-3 mb-3">
-            Contribution only
-            <InfoDot label="About the team table">
-              Contribution only. Usage-pattern insights stay on each member's own My usage page.
-            </InfoDot>
-          </p>
-          <p v-if="data.team.change?.mover_sentence" class="text-sm text-carbon mb-3" data-testid="team-mover-sentence">{{ data.team.change.mover_sentence }}</p>
-          <div class="overflow-x-auto">
-            <table class="w-full text-sm">
-              <thead class="text-[11px] text-carbon-3 uppercase tracking-[1.2px]">
-                <tr>
-                  <th scope="col" class="text-left font-bold py-2 pr-4">Member</th>
-                  <th scope="col" class="text-right font-bold py-2 px-4">Cost</th>
-                  <th scope="col" class="text-right font-bold py-2 px-4">Tokens</th>
-                  <th scope="col" class="text-right font-bold py-2 px-4">Active days</th>
-                  <th scope="col" class="text-right font-bold py-2 px-4">$/active day</th>
-                  <th scope="col" class="text-right font-bold py-2 px-4">Share</th>
-                  <th
-                    v-if="data.team.change && !data.team.change.empty_reason"
-                    scope="col"
-                    class="text-right font-bold py-2 px-4"
-                    :aria-sort="teamSort === 'change' ? 'descending' : 'none'"
-                  >
-                    <button type="button" class="font-bold uppercase tracking-[1.2px] underline-offset-2 hover:underline" data-testid="team-sort-change" @click="teamSort = teamSort === 'change' ? 'cost' : 'change'">
-                      {{ data.team.change.label }}
-                    </button>
-                    <InfoDot label="What the change compares" data-testid="team-change-basis">
-                      {{ settledDaysWords(data.team.change.days) ? `The ${settledDaysWords(data.team.change.days)}: today is still filling, so it is on neither side.` : 'The settled days of each month.' }}
-                    </InfoDot>
-                  </th>
-                  <th scope="col" class="text-right font-bold py-2 pl-4">Last activity</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-calm-2">
-                <tr v-for="m in sortedMembers" :key="m.teammate_id" :data-testid="`member-${m.email}`">
-                  <td class="py-2 pr-4 text-carbon">{{ m.display_name ?? m.email }}</td>
-                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(m.cost_usd) }}</td>
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">{{ fmtTokens(m.tokens) }}</td>
-                  <td class="py-2 px-4 text-right text-carbon-2">{{ m.active_days }}</td>
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">{{ fmtUsd(m.cost_per_active_day) }}</td>
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums" :data-testid="`member-share-${m.email}`">
-                    {{ memberSharePct(m) }}%
-                    <span class="inline-block w-[58px] h-[9px] rounded bg-calm-2 overflow-hidden align-middle ml-2" aria-hidden="true">
-                      <span
-                        class="block h-full bg-brand-harmony"
-                        :style="{ width: `${Math.min(memberSharePct(m), 100)}%` }"
-                      />
+            </template>
+          </ProjectChargebackView>
+
+          <template v-if="data">
+            <BudgetEndAlert
+              v-if="canManage && setup?.budget_end"
+              :project-id="data.project.id"
+              :project-name="data.project.display_name"
+              :alert="setup.budget_end"
+              @changed="onManaged"
+            />
+            <p v-if="data.velocity.is_flagged" class="rounded-lg border border-rag-amber/40 bg-rag-amber/10 px-4 py-2.5 text-sm text-carbon flex items-center justify-between gap-3 flex-wrap" data-testid="velocity-flag">
+              <span>
+                Spend is faster than usual: the last 7 settled days are {{ Math.round((data.velocity.delta_pct ?? 0) * 100) }}% above the 4-week average.
+                <span v-if="data.team.change?.mover_sentence" data-testid="team-mover-sentence">{{ data.team.change.mover_sentence }}</span>
+              </span>
+              <AskAboutChange v-if="mover" :code="code" :teammate-id="mover.id" :name="mover.name" :window="askWindow" />
+            </p>
+            <GettingStarted
+              v-if="canManage && setup?.getting_started"
+              :strip="setup.getting_started"
+              :project-name="data.project.display_name"
+              @open-members="openManage('members')"
+              @open-budget="openManage('budget')"
+            />
+            <ProjectOutlook
+              :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
+              :state="outlookState"
+              :base="workItemsBase"
+              :can-manage="canManage"
+              :m365-sessions="data.m365_sessions"
+              :assigned-freshness="data.team.assigned_freshness ?? null"
+              :period-word="windowWord"
+              @retry="refreshOutlook?.()"
+              @changed="onManaged"
+              @budget="openManage('budget')"
+            />
+            <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
+
+            <ProjectPeople ref="peopleRef" :title="peopleTitle(data.team.member_count)" :rows="memberRows" :base="workItemsBase" :window-query="windowParams" :total="listTotals ? spendText : null" :rest-amount="data.team.rest ?? null">
+              <template v-if="!data.velocity.is_flagged && data.team.change?.mover_sentence" #lead>
+                <p class="flex items-center justify-between gap-3 flex-wrap text-[13px] text-carbon-2">
+                  <span data-testid="team-mover-sentence">{{ data.team.change.mover_sentence }}</span>
+                  <AskAboutChange v-if="mover" :code="code" :teammate-id="mover.id" :name="mover.name" :window="askWindow" />
+                </p>
+              </template>
+              <li v-if="hiddenPeople > 0" class="py-2 text-sm text-carbon" data-testid="team-owner-aggregate-note">
+                <span class="flex justify-between gap-3">
+                  <span>{{ peopleCount(hiddenPeople) }}<template v-if="memberRows.length"> besides you</template></span>
+                  <strong v-if="data.team.others" class="tabular-nums">{{ statedText(data.team.others) }}</strong>
+                </span>
+                <span class="text-[12px] text-carbon-3">Only the project's own people see who.</span>
+              </li>
+              <li v-for="a in data.team.assigned" :key="a.assignment_id" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="team-assigned-line">
+                <span>
+                  {{ assignmentWho(a.units, a.named_count) }}
+                  <span class="text-[12px] text-carbon-3"> · assigned · {{ peopleCount(a.people) }} · {{ assignmentDays(a) }}</span>
+                  <AssignedFreshnessNote v-if="soleAssigned" class="ml-2" :freshness="data.team.assigned_freshness ?? null" what="assigned" />
+                </span>
+                <strong v-if="a.cost_usd != null" class="tabular-nums">{{ codexUsdText(Number(a.cost_usd), a.lower_bound === true) }}</strong>
+                <span v-else class="text-[12px] text-carbon-3 whitespace-nowrap" data-testid="team-assigned-withheld">
+                  Not shown
+                  <InfoDot label="Why this amount is not shown">
+                    An assignment on this project covers fewer than {{ SMALL_GROUP_MIN }} people, so its amount is shown only to
+                    someone who may already see each of those people's usage. It is counted in All assigned usage.
+                  </InfoDot>
+                </span>
+              </li>
+              <li v-if="data.team.assigned_other" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="team-assigned-other">
+                <span>Other assignments <span class="text-[12px] text-carbon-3"> · the {{ data.team.assigned_other.assignments.toLocaleString('en-US') }} with no amount, together</span></span>
+                <strong class="tabular-nums">{{ statedText(data.team.assigned_other) }}</strong>
+              </li>
+              <li v-if="!soleAssigned && (data.team.assigned.length || assignedNote)" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="team-assigned-subtotal">
+                <span>
+                  All assigned usage<span v-if="data.team.assigned_people > 0" class="text-[12px] text-carbon-3"> · {{ peopleCount(data.team.assigned_people) }}</span>
+                  <AssignedFreshnessNote class="ml-2" :freshness="data.team.assigned_freshness ?? null" what="assigned" />
+                </span>
+                <strong class="tabular-nums">{{ codexUsdText(Number(data.team.assigned_usd), data.team.assigned_lower_bound === true) }}</strong>
+              </li>
+              <li v-if="agentUsd > 0 || data.budget.agent_incomplete" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="people-agents">
+                <span>Agents' run cost</span><strong class="tabular-nums">{{ codexUsdText(agentUsd, data.budget.agent_incomplete === true) }}</strong>
+              </li>
+              <li v-if="!data.team.member_count && !data.team.assigned.length && agentUsd === 0 && !data.budget.agent_incomplete" class="py-2 text-sm text-carbon-3">No spend in this period yet.</li>
+              <template #foot>
+                <p v-if="changeBasis" class="text-[12px] text-carbon-3 mt-1" data-testid="team-change-basis">{{ changeBasis }}</p>
+                <p v-if="listTotals && data.budget.dollars_incomplete" class="text-[12px] font-semibold text-rag-amber mt-1" data-testid="project-hero-incomplete">{{ data.budget.dollars_incomplete }}</p>
+                <p v-if="data.untagged_pressure.conversations > 0" class="text-[13px] text-carbon-2 mt-2" data-testid="untagged-pressure">
+                  {{ data.untagged_pressure.conversations }} more session{{ data.untagged_pressure.conversations === 1 ? '' : 's' }} by these people ({{ fmtUsd(data.untagged_pressure.cost_usd) }}) may belong here.
+                  <InfoDot label="About sessions that may belong here">Sessions on no project. Everyone tags their own, from their to-do list.</InfoDot>
+                </p>
+                <p v-if="memberIngestOnlyUsd > 0" class="text-[13px] text-carbon-2 mt-2" data-testid="lane-excluded-bucket">
+                  {{ fmtUsd(memberIngestOnlyUsd) }} more can't be put on any project<template v-if="memberIngestOnlyTools.length"> ({{ memberIngestOnlyTools.join(', ') }})</template>.
+                  <InfoDot label="About usage with no project">
+                    <span data-testid="lane-excluded-non-additive">
+                      These people's own totals on surfaces that carry no project tag. Company and Business Unit totals count it.
+                      It appears in full on every project they're on, so don't add it up across projects.
                     </span>
-                  </td>
-                  <td v-if="data.team.change && !data.team.change.empty_reason" class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums" :data-testid="`member-change-${m.email}`">
-                    {{ changeWords(m) }}
-                    <AskAboutChange
-                      v-if="data.team.change.can_ask && data.team.change.mover_teammate_id === m.teammate_id"
-                      class="block mt-1"
-                      :code="code"
-                      :teammate-id="m.teammate_id"
-                      :name="m.display_name ?? m.email"
-                      :window="{ month: rs.month.value ?? undefined, from: rs.from.value ?? undefined, to: rs.to.value ?? undefined }"
-                    />
-                  </td>
-                  <td class="py-2 pl-4 text-right text-carbon-3 text-[12px]">{{ fmtTimeAgo(m.last_event) }}</td>
-                </tr>
-                <tr
-                  v-for="a in data.team.assigned"
-                  :key="a.assignment_id"
-                  class="bg-calm-1/40"
-                  data-testid="team-assigned-line"
-                >
-                  <td class="py-2 pr-4 text-carbon">
-                    <UiBadge kind="harmony" class="mr-1.5 align-middle">Assigned</UiBadge>
-                    {{ assignmentWho(a.units, a.named_count) }}
-                    <span class="block text-[11px] text-carbon-3">
-                      {{ peopleCount(a.people) }} with usage · {{ assignmentDays(a) }}
-                    </span>
-                  </td>
-                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
-                    <template v-if="a.cost_usd != null">{{ fmtUsd(a.cost_usd) }}</template>
-                    <span v-else class="font-normal text-carbon-3 text-[12px]" data-testid="team-assigned-withheld">
-                      Not shown
-                      <InfoDot label="Why this amount is not shown">
-                        An assignment on this project covers fewer than {{ SMALL_GROUP_MIN }} people. So that its
-                        amount cannot be worked out, this amount is shown only to someone who may already see
-                        each of those people's usage. It is counted in the subtotal below.
-                      </InfoDot>
-                    </span>
-                  </td>
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
-                    <template v-if="a.cost_usd != null">{{ sharePctOf(Number(a.cost_usd)) }}%</template>
-                  </td>
-                  <td class="py-2 pl-4" />
-                </tr>
-                <tr v-if="data.team.assigned_other" class="bg-calm-1/40" data-testid="team-assigned-other">
-                  <td class="py-2 pr-4 text-carbon">
-                    Other assignments
-                    <span class="block text-[11px] text-carbon-3">
-                      The {{ data.team.assigned_other.assignments.toLocaleString('en-US') }} above with no amount of
-                      their own, together
-                    </span>
-                  </td>
-                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
-                    {{ fmtUsd(data.team.assigned_other.cost_usd) }}
-                  </td>
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
-                    {{ sharePctOf(Number(data.team.assigned_other.cost_usd)) }}%
-                  </td>
-                  <td class="py-2 pl-4" />
-                </tr>
-                <tr
-                  v-if="data.team.assigned.length || assignedNote"
-                  class="bg-calm-1/40"
-                  data-testid="team-assigned-subtotal"
-                >
-                  <td class="py-2 pr-4 text-carbon-2">
-                    Assigned usage<template v-if="data.team.assigned_people > 0">
-                      ({{ peopleCount(data.team.assigned_people) }})</template>
-                    <span class="block">
-                      <AssignedFreshnessNote :freshness="data.team.assigned_freshness ?? null" what="assigned" />
-                    </span>
-                  </td>
-                  <td class="py-2 px-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
-                    {{ fmtUsd(data.team.assigned_usd) }}
-                  </td>
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4" />
-                  <td class="py-2 px-4 text-right text-carbon-2" style="font-variant-numeric: tabular-nums">
-                    {{ sharePctOf(Number(data.team.assigned_usd)) }}%
-                  </td>
-                  <td class="py-2 pl-4" />
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p
-            v-if="!data.team.members.length && data.viewer.access !== 'member'"
-            class="text-sm text-carbon-3 italic py-4"
-            data-testid="team-owner-aggregate-note"
-          >
-            {{ data.team.member_count }} member{{ data.team.member_count === 1 ? '' : 's' }}.
-            The per-person breakdown is visible to the project team, not observers.
-          </p>
-          <p
-            v-else-if="!data.team.members.length && !data.team.assigned.length"
-            class="text-sm text-carbon-3 italic py-4"
-          >No spend in this window yet.</p>
-        </UiCard>
+                  </InfoDot>
+                </p>
+                <UiButton v-if="requestUnderList" class="mt-3" kind="secondary" size="sm" aria-haspopup="dialog" data-testid="project-request-budget" @click="requestOpen = true">{{ requestButtonLabel }}</UiButton>
+              </template>
+            </ProjectPeople>
 
-        <ProjectAssignmentsCard :key="data.project.id" :project-id="data.project.id" :early="assignmentsEarly" />
-
-        <UiCard v-if="memberIngestOnlyUsd > 0" data-testid="lane-excluded-bucket">
-          <UiEyebrow>Not attributable to any project</UiEyebrow>
-          <p class="text-sm text-carbon mt-2">
-            This project's members also consumed
-            <strong>{{ fmtUsd(data.lane_coverage.member_ingest_only_usd) }}</strong>
-            {{ windowNoun }} on surfaces that carry no project tag<template v-if="memberIngestOnlyTools.length">
-              ({{ memberIngestOnlyTools.join(', ') }})</template>.
-          </p>
-          <p class="text-[11px] text-carbon-3 mt-1">
-            Real spend, counted in company and Business Unit totals, but it cannot be tagged at
-            source, so no project budget on any view includes it. It is not missing, and it is
-            not zero.
-          </p>
-          <p class="text-[11px] text-carbon-3 mt-1" data-testid="lane-excluded-non-additive">
-            This is each member's own total, not this project's share. The same spend appears
-            in full on every project they're on, so don't add it up across projects.
-          </p>
-        </UiCard>
-
-        <UiCard v-if="data.copilot_surfaces?.length" data-testid="copilot-surfaces">
-          <UiEyebrow>Copilot by surface</UiEyebrow>
-          <p class="text-[11px] text-carbon-3 mt-1">Part of the Copilot spend already in this project's total, split by where it was used.</p>
-          <ul class="mt-2 divide-y divide-calm-2 text-sm">
-            <li v-for="s in data.copilot_surfaces" :key="s.surface" class="flex justify-between py-1.5" :data-testid="`copilot-surface-${s.surface}`">
-              <span class="text-carbon">{{ s.label }}</span>
-              <span class="font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(s.cost_usd) }}</span>
-            </li>
-          </ul>
-        </UiCard>
-
-        <UiCard v-if="data.copilot_by_repository?.bound_repositories" data-testid="copilot-by-repository">
-          <UiEyebrow>By repository</UiEyebrow>
-          <p class="text-[11px] text-carbon-3 mt-1" data-testid="copilot-by-repository-note">
-            The same money is already counted on people's days; this shows where it was spent.
-          </p>
-          <div v-if="data.copilot_by_repository.lines.length" class="overflow-x-auto mt-2">
-            <table class="w-full text-sm">
-              <caption class="sr-only">Copilot spend by repository bound to this project</caption>
-              <thead class="text-[11px] text-carbon-3 uppercase tracking-[1.2px]">
-                <tr>
-                  <th scope="col" class="text-left py-2 pr-4 font-normal">Month</th>
-                  <th scope="col" class="text-left py-2 px-4 font-normal">Repository</th>
-                  <th scope="col" class="text-right py-2 pl-4 font-normal">Copilot</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-calm-2">
-                <tr v-for="l in data.copilot_by_repository.lines" :key="`${l.month}|${l.repository}`" data-testid="copilot-by-repository-line">
-                  <td class="py-2 pr-4 text-carbon-3">{{ monthLabel(l.month.slice(0, 7)) }}</td>
-                  <td class="py-2 px-4 text-carbon">{{ l.repository }}</td>
-                  <td class="py-2 pl-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(l.cost_usd) }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p v-else class="text-sm text-carbon-3 mt-2" data-testid="copilot-by-repository-empty">
-            GitHub has not named these repositories on any Copilot billing item yet.
-          </p>
-        </UiCard>
-
-        <UiCard v-if="data.untagged_pressure.conversations > 0" accent="zeal" data-testid="untagged-pressure">
-          <UiEyebrow>
-            Untagged pressure
-            <InfoDot label="About untagged pressure">
-              Members' unallocated sessions that may belong here. Everyone re-tags their own
-              from their worklist. Nudge, don't chase.
-            </InfoDot>
-          </UiEyebrow>
-          <p class="text-sm text-carbon mt-2">
-            Team members have <strong>{{ data.untagged_pressure.conversations }}</strong> unallocated
-            conversation{{ data.untagged_pressure.conversations === 1 ? '' : 's' }}
-            ({{ fmtUsd(data.untagged_pressure.cost_usd) }}) {{ windowNoun }} that may belong here.
-          </p>
-          <p class="text-[11px] text-carbon-3 mt-1">
-            A nudge in standup beats a chase: everyone can re-tag their own sessions from the dashboard.
-          </p>
-        </UiCard>
-
-        </template>
+            <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
+            <CopilotWhere :surfaces="data.copilot_surfaces" :repositories="data.copilot_by_repository" />
+            <ProjectAssignmentsCard :key="data.project.id" :project-id="data.project.id" :early="assignmentsEarly" />
+            <UseInRepo v-if="data.viewer.access === 'member' && !data.project.ended" :code="data.project.code" :name="data.project.display_name" />
+          </template>
         </div>
-
       </div>
 
       <ProjectActionDrawer
@@ -1689,34 +1004,41 @@ const memberIngestOnlyTools = computed(
         class="text-[12px] text-carbon-3 mb-3"
         data-testid="project-reports-provenance"
       >
-        from Reports · {{ reportsPayload.scope.src }} · {{ reportsWindowWord }}
+        from Reports · {{ reportsWindowWord }}
         <InfoDot label="What the drill carried">
           The entry scope and window ride the link and this page echoes them, so going back restores
           the report you came from exactly, even after a refresh or on a shared link.
         </InfoDot>
       </p>
 
-      <UiPageHead
-        eyebrow="Reports"
-        :title="reportsPayload.project.display_name ?? reportsPayload.project.code"
-        :sub="`${reportsPayload.project.code} · You are not a member: you can see this through your report access.`"
-      />
+      <header class="flex items-center gap-x-4 gap-y-2 flex-wrap mb-5">
+        <div class="mr-auto min-w-0">
+          <h1 class="text-[28px] leading-9 font-bold tracking-[-0.5px] m-0 text-carbon">
+            {{ reportsPayload.project.display_name ?? reportsPayload.project.code }}<span class="text-[17px] font-normal text-carbon-2" data-testid="project-period"> · {{ periodWords(reportsPayload.window) }}</span>
+          </h1>
+          <p class="text-[12px] text-carbon-3 m-0" data-testid="project-sub">{{ reportsPayload.project.code }} · You see this through your report access.</p>
+        </div>
+        <LaneToggle v-model="shownLane" :captions="PROJECT_LENS_CAPTIONS" :show-caption="false" :show-qualifier="false" />
+        <InfoDot label="About these figures">
+          {{ PROJECT_LENS_CAPTIONS[echoedLane] }}
+          <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
+            <NuxtLink to="/help#utc-days" class="underline" data-testid="help-link-utc">Days are UTC</NuxtLink>
+        </InfoDot>
+        <CcHeaderNotes
+          v-if="reportsData"
+          :provider-states="reportsData.meta.providerStates"
+          :coverage="reportsData.meta.coverage ?? undefined"
+          placement-note
+          lane="usage"
+        />
+        <MoreMenu>
+          <DateRangeControl />
+          <PrintButton />
+        </MoreMenu>
+      </header>
       <ReportPrintHeader :facts="printFacts" :as-of="serverClock?.now ?? null" />
 
-      <div class="space-y-5">
-        <div class="flex items-start gap-3 flex-wrap print:hidden">
-          <DateRangeControl />
-          <LaneToggle v-model="shownLane" :captions="PROJECT_LENS_CAPTIONS" />
-          <div class="ml-auto"><PrintButton /></div>
-        </div>
-        <div v-if="reportsCb" class="flex items-center gap-2 flex-wrap">
-          <UiBadge kind="neutral" data-testid="proj-reports-lane-pill">Chargeback</UiBadge>
-          <InfoDot label="About this page's lane">
-            {{ PROJECT_LENS_COPY.chargeback.caption }} Budgets and allocations still read
-            attributed usage.
-            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
-          </InfoDot>
-        </div>
+      <div class="space-y-4">
         <ProjectChargebackView
           v-if="reportsCb"
           :block="reportsCb.chargeback"
@@ -1726,196 +1048,52 @@ const memberIngestOnlyTools = computed(
         />
 
         <template v-if="reportsData">
-        <ProjectOutlook
-          :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
-          :state="outlookState"
-          @retry="refreshOutlook?.()"
-          @changed="onManaged"
-        />
-        <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
-        <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
-        <div class="flex items-center gap-2 flex-wrap">
-          <UiBadge kind="neutral" data-testid="proj-reports-lane-pill">Attributed usage</UiBadge>
-          <InfoDot label="About this page's lane">
-            Attributed usage for the whole project. Switch to Chargeback for its share of
-            the bill.
-            <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
-          </InfoDot>
-          <CcHeaderNotes
-            :provider-states="reportsData.meta.providerStates"
-            :coverage="reportsData.meta.coverage ?? undefined"
-            placement-note
-            lane="usage"
+          <ProjectOutlook
+            :outlook="outlookState === 'ready' ? (outlook ?? null) : null"
+            :state="outlookState"
+            :base="workItemsBase"
+            :period-word="reportsWindowWord"
+            :assigned-freshness="reportsData.contribution.assigned_freshness ?? null"
+            @retry="refreshOutlook?.()"
+            @changed="onManaged"
           />
-        </div>
+          <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
 
-        <section class="flex items-baseline gap-4 flex-wrap" data-testid="project-reports-band">
-          <span class="text-[13px] font-semibold text-carbon-2">{{ reportsWindowWord }}</span>
-          <span class="text-[26px] font-bold text-carbon-1 tabular-nums">
-            {{ codexUsdText(Number(reportsData.budget.window_cost_usd), reportsData.budget.lower_bound === true) }}
-          </span>
-          <span
-            v-if="reportsData.budget.dollars_incomplete"
-            class="text-[12px] font-semibold text-rag-amber"
-            data-testid="project-reports-incomplete"
-          >{{ reportsData.budget.dollars_incomplete }}</span>
-          <span class="text-[12px] text-carbon-3">attributed usage · whole project · all members</span>
-          <AssignedFreshnessNote
-            v-if="reportsAssignedNote"
-            :freshness="reportsData.contribution.assigned_freshness ?? null"
-            what="total"
-            data-testid="project-reports-band-assigned-freshness"
-          />
-        </section>
-
-        <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
-          <UiCard data-testid="project-reports-allocation">
-            <UiEyebrow>Total vs allocation</UiEyebrow>
-            <p class="text-[11px] text-carbon-3 mt-1">
-              The budget belongs to the project, so this figure is the one that governs
-              review-and-extend.
-            </p>
-            <p class="text-[13px] text-carbon-2 mt-2 tabular-nums">
-              {{ codexUsdText(Number(reportsData.budget.window_cost_usd), reportsData.budget.lower_bound === true) }}
-              <template v-if="Number(reportsData.budget.allocation_usd) > 0">
-                of {{ fmtUsd(Number(reportsData.budget.allocation_usd)) }}
-              </template>
-              <template v-else> · no budget set</template>
-              <UiBadge
-                v-if="reportsPace"
-                data-testid="project-reports-pace"
-                :kind="budgetPaceKind(reportsPace)"
-                class="ml-2 align-middle"
-              >{{ budgetPaceLabel(reportsPace) }}</UiBadge>
-            </p>
-            <p v-if="reportsAssignedNote" class="mt-1">
-              <AssignedFreshnessNote
-                :freshness="reportsData.contribution.assigned_freshness ?? null"
-                what="total"
-              />
-            </p>
-            <div
-              v-if="Number(reportsData.contribution.assigned_usd) > 0"
-              class="mt-3"
-              data-testid="project-reports-placed-by"
-            >
-              <BrokenDownBar
-                :segments="reportsPlacedBy"
-                :total="Number(reportsData.budget.window_cost_usd)"
-                :label="`${reportsData.project.display_name}: who placed this usage`"
-              />
-            </div>
-          </UiCard>
-          <UiCard data-testid="project-reports-burn">
-            <UiEyebrow>Burn / day</UiEyebrow>
-            <p
-              v-if="reportsData.budget.burn_per_day_usd === null"
-              class="text-[13px] font-semibold text-rag-amber mt-2"
-              data-testid="project-reports-burn-incomplete"
-            >{{ reportsData.budget.dollars_incomplete }}</p>
-            <p v-else class="text-[22px] font-bold text-carbon-1 tabular-nums mt-2">
-              {{ codexUsdText(Number(reportsData.budget.burn_per_day_usd), reportsData.budget.lower_bound === true) }}
-            </p>
-            <p class="text-[11px] text-carbon-3">
-              mean over {{ reportsData.window.days_elapsed }} elapsed
-              day{{ reportsData.window.days_elapsed === 1 ? '' : 's' }}
-            </p>
-          </UiCard>
-        </div>
-
-        <UiCard data-testid="project-reports-models">
-          <UiEyebrow>Top models</UiEyebrow>
-          <ModelSplitPanel :rows="reportsPanelRows" :denominator-usd="reportsMixTotalUsd" :top-n="10" :denominator-word="modelBaseWord" />
-        </UiCard>
-
-        <UiCard data-testid="project-reports-contribution">
-          <UiEyebrow>Your members' contribution</UiEyebrow>
-          <p class="text-[11px] text-carbon-3 mt-1">
-            Your people named · rest aggregated
-            <InfoDot label="Why some rows are aggregated">
-              Named where the subject is in your people-scope; everyone else folds into ONE
-              remainder row so the table still foots to the project total over ALL members (C3).
-            </InfoDot>
-          </p>
-          <ul class="mt-3 divide-y divide-calm-1">
-            <li
-              v-for="r in reportsData.contribution.named"
-              :key="r.teammate_id"
-              class="flex items-center gap-3 py-2"
-              data-testid="project-reports-named-row"
-            >
-              <span class="w-[180px] shrink-0 truncate text-sm">
-                <DrillName :target="contributorTarget(r)" :label="r.display_name" />
+          <ProjectPeople
+            ref="peopleRef"
+            data-testid="project-reports-contribution"
+            :title="peopleTitle(reportsData.contribution.named.length + reportsData.contribution.remainder.members)"
+            :rows="reportsRows"
+            :base="workItemsBase"
+            :window-query="windowParams"
+            :total="listTotals ? codexUsdText(Number(reportsData.budget.window_cost_usd), reportsFloor) : null"
+            :rest-amount="reportsData.contribution.rest ?? null"
+          >
+            <li v-if="reportsData.contribution.remainder.members > 0" class="py-2 text-sm text-carbon" data-testid="project-reports-remainder">
+              <span class="flex justify-between gap-3">
+                <span>{{ peopleCount(reportsData.contribution.remainder.members) }}<template v-if="reportsRows.length"> outside your access</template></span>
+                <strong class="tabular-nums">{{ statedText(reportsData.contribution.remainder) }}</strong>
               </span>
-              <span class="flex-1 h-2 rounded-full bg-calm-1 overflow-hidden">
-                <span
-                  class="block h-full rounded-full bg-brand-harmony"
-                  :style="{ width: reportsBarWidth(Number(r.cost_usd)) }"
-                />
-              </span>
-              <span class="w-[90px] text-right tabular-nums text-sm">{{ fmtUsd(Number(r.cost_usd)) }}</span>
+              <span v-if="!reportsRows.length" class="text-[12px] text-carbon-3">Your report access shows the project's spend, not who used it.</span>
             </li>
-            <li
-              v-if="reportsData.contribution.remainder.members > 0"
-              class="flex items-center gap-3 py-2"
-              data-testid="project-reports-remainder"
-            >
-              <span class="w-[180px] shrink-0 truncate text-sm text-carbon-3">
-                {{ reportsData.contribution.remainder.label }}
+            <li v-if="reportsData.contribution.assigned_people > 0 || reportsAssignedNote" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="project-reports-assigned">
+              <span>
+                Assigned usage<span class="text-[12px] text-carbon-3"> · {{ peopleCount(reportsData.contribution.assigned_people) }}</span>
+                <AssignedFreshnessNote v-if="reportsAssignedNote" class="ml-2" :freshness="reportsData.contribution.assigned_freshness ?? null" what="assigned" />
               </span>
-              <span class="flex-1 h-2 rounded-full bg-calm-1 overflow-hidden">
-                <span
-                  class="block h-full rounded-full bg-calm-2"
-                  :style="{ width: reportsBarWidth(Number(reportsData.contribution.remainder.cost_usd)) }"
-                />
-              </span>
-              <span class="w-[90px] text-right tabular-nums text-sm text-carbon-3">
-                {{ fmtUsd(Number(reportsData.contribution.remainder.cost_usd)) }}
-              </span>
+              <strong class="tabular-nums">{{ codexUsdText(Number(reportsData.contribution.assigned_usd), reportsData.contribution.assigned_lower_bound === true) }}</strong>
             </li>
-            <li
-              v-if="reportsData.contribution.assigned_people > 0"
-              class="flex items-center gap-3 py-2"
-              data-testid="project-reports-assigned"
-            >
-              <span class="w-[180px] shrink-0 truncate text-sm text-carbon-3">
-                Assigned usage ({{ peopleCount(reportsData.contribution.assigned_people) }})
-              </span>
-              <span class="flex-1 h-2 rounded-full bg-calm-1 overflow-hidden">
-                <span
-                  class="block h-full rounded-full bg-calm-2"
-                  :style="{ width: reportsBarWidth(Number(reportsData.contribution.assigned_usd)) }"
-                />
-              </span>
-              <span class="w-[90px] text-right tabular-nums text-sm text-carbon-3">
-                {{ fmtUsd(Number(reportsData.contribution.assigned_usd)) }}
-              </span>
+            <li v-if="Number(reportsData.budget.agent_cost_usd ?? 0) > 0 || reportsData.budget.agent_incomplete" class="py-2 flex justify-between gap-3 text-sm text-carbon" data-testid="people-agents">
+              <span>Agents' run cost</span><strong class="tabular-nums">{{ codexUsdText(Number(reportsData.budget.agent_cost_usd), reportsData.budget.agent_incomplete === true) }}</strong>
             </li>
-            <li
-              v-if="reportsAssignedNote"
-              class="py-1"
-              data-testid="project-reports-assigned-freshness"
-            >
-              <AssignedFreshnessNote :freshness="reportsData.contribution.assigned_freshness ?? null" what="assigned" />
-            </li>
-          </ul>
-          <p class="text-[11px] text-carbon-3 mt-2" data-testid="project-reports-foot">
-            Total = {{ fmtUsd(Number(reportsData.contribution.rows_total_usd)) }}
-            <template v-if="reportsAssignedNote">
-              (<AssignedFreshnessNote :freshness="reportsData.contribution.assigned_freshness ?? null" what="total" />)
+            <template #foot>
+              <p v-if="reportsRows.length" class="text-[12px] text-carbon-3 mt-1" data-testid="project-reports-recorded">Opening someone's sessions here is recorded.</p>
+              <p v-if="listTotals && reportsData.budget.dollars_incomplete" class="text-[12px] font-semibold text-rag-amber mt-1" data-testid="project-reports-incomplete">{{ reportsData.budget.dollars_incomplete }}</p>
             </template>
-            <InfoDot label="What this sum is">
-              A project headline adds up over all members, not only the ones shown here.
-            </InfoDot>
-          </p>
-        </UiCard>
-        <ProjectSpendLines
-          v-model:activity="spendActivity"
-          :base="`/api/v1/reports/project/${encodeURIComponent(code)}`"
-          :window-query="windowQuery"
-          viewer="manager"
-        />
-        <ProjectAssignmentsCard :key="reportsData.project.id" :project-id="reportsData.project.id" :early="assignmentsEarly" />
+          </ProjectPeople>
+
+          <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
+          <ProjectAssignmentsCard :key="reportsData.project.id" :project-id="reportsData.project.id" :early="assignmentsEarly" />
         </template>
       </div>
     </template>

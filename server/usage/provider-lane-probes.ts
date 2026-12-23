@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { providerDetailNote } from '../../shared/reports/provider-detail-floor'
-import { billedAnthropicDaily, billedMicrosoftMonthly, billedMonthly } from '../billed/billed-series'
+import { billedDaily, billedMicrosoftMonthly, billedMonthly } from '../billed/billed-series'
 import { billedByUnit, billedTotal, microsoftSigned } from '../billed/billed-unit-reader'
 import { BILLED_AXES, fetchBilledAxis } from '../reporting/engine/billed-axis'
 import { wholeCompanyFinance, wholeCompanyUsage } from '../reporting/engine/scope'
@@ -15,7 +15,7 @@ import { fetchTeammateContribution, fetchTeammateTokenSheet, subjectHasInScopeRo
 import { getMyDeclaredPersonal, getMyToolGaps } from '../utils/me-lens'
 import { getMyUsage, getUnallocatedSummary } from '../utils/me-queries'
 import { computeAbDecomposition } from './ab-decomposition'
-import { myClaudeQuotaSpend, myToolProjectSpend } from './me-tool-spend'
+import { myToolProjectSpend } from './me-tool-spend'
 import { m365RowBuiltSql } from '../m365/people'
 import { usageMonthFloor } from '../reporting/month-floor'
 import {
@@ -379,7 +379,7 @@ export const probeBilled: LaneProbe = async (db, month) => {
   }
   const w = { from: month, to: nextMonthStart(month) }
   cells.push(cellOf('company', month, 'billed-monthly', await billedMonthly(db, w)))
-  cells.push(cellOf('company', month, 'billed-anthropic-daily', await billedAnthropicDaily(db, w)))
+  cells.push(cellOf('company', month, 'billed-anthropic-daily', await billedDaily(db, w)))
   cells.push(cellOf('company', month, 'billed-microsoft-monthly', await billedMicrosoftMonthly(db, w)))
   cells.push(cellOf('company', month, 'microsoft-signed', await microsoftSigned(db, month)))
   return { keys: [], cells }
@@ -430,7 +430,6 @@ export const probeTotalOnly: LaneProbe = async (db, month, known, size = DEFAULT
     cells.push(cellOf(id, month, 'teammate-token-sheet', await fetchTeammateTokenSheet(db, wholeCompanyUsage, id, win)))
     cells.push(cellOf(id, month, 'teammate-contribution', await fetchTeammateContribution(db, wholeCompanyUsage, id, win)))
     cells.push(cellOf(id, month, 'my-tool-project-spend', await myToolProjectSpend(db, id, win, null, { withM365: true })))
-    cells.push(cellOf(id, month, 'my-claude-quota-spend', await myClaudeQuotaSpend(db, id, win, null)))
     cells.push(cellOf(id, month, 'my-tool-gaps', await getMyToolGaps(db, id, asOf)))
     cells.push(cellOf(id, month, 'my-declared-personal', await getMyDeclaredPersonal(db, id, asOf)))
     cells.push(cellOf(id, month, 'my-usage', await getMyUsage(db, id, asOf)))

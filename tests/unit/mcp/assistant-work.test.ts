@@ -108,6 +108,13 @@ describe('summarizeUntagged', () => {
     expect(res).toMatchObject({ more_waiting: true, amounts_incomplete: true })
   })
 
+  it('names the sessions with no price, and says nothing extra when every one has a price', () => {
+    const [first, ...rest] = WORKLIST.sessions
+    const res = summarizeUntagged({ ...WORKLIST, sessions: [{ ...first!, cost_usd: '0.0000', price_incomplete: true }, ...rest] }, SUGGESTIONS, CLOCK)
+    expect(res).toMatchObject({ amounts_incomplete: true, price_incomplete_session_ids: ['s1'] })
+    expect(summarizeUntagged(WORKLIST, SUGGESTIONS, CLOCK)).not.toHaveProperty('price_incomplete_session_ids')
+  })
+
   it('carries the server\'s today and last settled day, and says when the list may be cut short', () => {
     const res = summarizeUntagged(WORKLIST, SUGGESTIONS, CLOCK)
     expect(res).toMatchObject({ today: '2026-12-08', settled_through: '2026-12-07', more_waiting: false })

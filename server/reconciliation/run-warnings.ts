@@ -1,9 +1,19 @@
+import { sql, type SQL } from 'drizzle-orm'
+
+// why(invariant): only a provider account or enterprise that errored, or a part a worker counts in partsFailed, counts as part of the run failing; the other warnings can be normal for weeks, and an alert that is always on is ignored.
+export const partlyFailedSql = (result: SQL): SQL =>
+  sql`COALESCE(jsonb_path_exists(${result}, '$ ? (@.scopesErrored > 0 || @.enterprisesErrored > 0 || @.partsFailed > 0)'), FALSE)`
+
 export function deriveRunWarnings(result: unknown): string[] {
   if (!result || typeof result !== 'object') return []
   const r = result as Record<string, unknown>
   const num = (k: string): number =>
     typeof r[k] === 'number' && Number.isFinite(r[k]) ? (r[k] as number) : 0
   const warnings: string[] = []
+  if (num('partsFailed') > 0) {
+    const first = typeof r.firstPartFailure === 'string' ? `; first: ${r.firstPartFailure}` : ''
+    warnings.push(`${num('partsFailed')} part(s) of the run failed${first}`)
+  }
   if (num('scopesErrored') > 0) warnings.push(`${num('scopesErrored')} scope(s) errored`)
   if (num('scopesSkippedNoCredential') > 0)
     warnings.push(`${num('scopesSkippedNoCredential')} scope(s) missing credentials`)

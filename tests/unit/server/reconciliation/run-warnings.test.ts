@@ -22,6 +22,11 @@ describe('deriveRunWarnings', () => {
     ).toEqual([])
   })
 
+  it('says how many parts failed, and which was first', () => {
+    expect(deriveRunWarnings({ partsFailed: 2, firstPartFailure: 'Campaign a: boom' })).toEqual(['2 part(s) of the run failed; first: Campaign a: boom'])
+    expect(deriveRunWarnings({ partsFailed: 1 })).toEqual(['1 part(s) of the run failed'])
+  })
+
   it('surfaces reconciliation-sync scope problems', () => {
     const w = deriveRunWarnings({
       scopesErrored: 1,

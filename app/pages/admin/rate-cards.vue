@@ -12,7 +12,7 @@ import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
-import { rateCardBasis, rateCardDay, rateCardPeriod, rateCardScopeLabel, rateCardStatus } from '../../utils/rate-card-words'
+import { heldCountWords, rateCardBasis, rateCardDay, rateCardPeriod, rateCardScopeLabel, rateCardStatus } from '../../utils/rate-card-words'
 import { BU_LABEL } from '#shared/reports/vocabulary'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -32,7 +32,7 @@ interface CardRow extends Record<string, unknown> {
   version: number
   retired_at: string | null
   line_count: number
-  in_use: boolean
+  held_count?: number
 }
 
 const { session } = useSession()
@@ -47,7 +47,7 @@ const isOrgWide = computed(() => {
 })
 const regionId = computed(() => session.value?.regionId ?? '')
 
-const { data, error, refresh } = useLazyFetch<{ rate_cards: CardRow[] } | null>(
+const { data, error, refresh } = useLazyFetch<{ now: string; rate_cards: CardRow[] } | null>(
   '/api/v1/admin/rate-cards',
   { server: false, default: () => null, immediate: isAdmin.value },
 )
@@ -77,20 +77,20 @@ const groups = computed<{ scopeKey: string; cards: CardRow[] }[]>(() => {
 })
 const scopeKeySuggestions = computed(() => groups.value.map((g) => g.scopeKey))
 
-type CardStatus = 'retired' | 'current' | 'future' | 'active'
+type CardStatus = 'retired' | 'current' | 'future' | 'ended'
 function statusOf(card: CardRow): CardStatus {
   if (card.retired_at) return 'retired'
-  const now = Date.now()
+  const now = Date.parse(data.value?.now ?? '')
   const from = card.effective_from ? new Date(card.effective_from).getTime() : -Infinity
   const to = card.effective_to ? new Date(card.effective_to).getTime() : Infinity
   if (from > now) return 'future'
   if (now < to) return 'current'
-  return 'active'
+  return 'ended'
 }
 const STATUS_BADGE: Record<CardStatus, 'rag-green' | 'vision' | 'harmony' | 'neutral'> = {
   current: 'rag-green',
   future: 'vision',
-  active: 'harmony',
+  ended: 'neutral',
   retired: 'neutral',
 }
 
@@ -105,7 +105,6 @@ const columns = [
   { key: 'version', label: 'Version' },
   { key: 'line_count', label: 'Lines' },
   { key: 'status', label: 'Status' },
-  { key: 'in_use', label: 'In use' },
   { key: 'actions', label: 'Actions' },
 ]
 
@@ -114,11 +113,38 @@ function asCard(row: Record<string, unknown>): CardRow {
 }
 
 const linesOpen = ref<Set<string>>(new Set())
+const earlierOpen = ref<Set<string>>(new Set())
+function isEarlier(card: CardRow): boolean {
+  const status = statusOf(card)
+  return status === 'ended' || status === 'retired'
+}
+// why(invariant): a card whose lines are open stays listed when it ends, so an answer shown in its panel does not vanish with the row.
+const tables = computed(() =>
+  groups.value.map((g) => {
+    const expanded = earlierOpen.value.has(g.scopeKey)
+    const shown = g.cards.filter((c) => expanded || !isEarlier(c) || linesOpen.value.has(c.id))
+    return { ...g, expanded, shown, hidden: g.cards.length - shown.length }
+  }),
+)
+function toggleEarlier(group: { scopeKey: string; cards: CardRow[] }) {
+  const next = new Set(earlierOpen.value)
+  if (next.delete(group.scopeKey)) {
+    const closing = new Set(group.cards.filter(isEarlier).map((c) => c.id))
+    linesOpen.value = new Set([...linesOpen.value].filter((id) => !closing.has(id)))
+  } else next.add(group.scopeKey)
+  earlierOpen.value = next
+}
 function toggleLines(id: string) {
   const next = new Set(linesOpen.value)
   if (next.has(id)) next.delete(id)
   else next.add(id)
   linesOpen.value = next
+}
+// why(invariant): an accepted price is on a new version of the card, so the panel moves to it instead of staying on the version that just ended.
+async function showNewVersion(oldId: string, newId: string) {
+  flashToast('ok', 'Price accepted. It is on a new version of the card, from today (UTC).')
+  await refresh()
+  linesOpen.value = new Set([...linesOpen.value].map((id) => (id === oldId ? newId : id)))
 }
 function cardName(card: CardRow): string {
   return `${rateCardScopeLabel(card.scope_key)} for ${cardScope(card)}, version ${card.version}`
@@ -391,12 +417,14 @@ async function createCard() {
     </UiCard>
 
     <template v-else>
-    <div v-for="group in groups" :key="group.scopeKey" class="mb-6" :data-testid="`rate-card-group-${group.scopeKey}`">
+    <div v-for="group in tables" :key="group.scopeKey" class="mb-6" :data-testid="`rate-card-group-${group.scopeKey}`">
       <div class="flex items-baseline gap-2 mb-2">
         <h2 class="text-sm font-bold text-carbon">{{ rateCardScopeLabel(group.scopeKey) }}</h2>
         <span class="text-[11px] text-carbon-3">{{ group.cards.length === 1 ? '1 rate card' : `${group.cards.length} rate cards` }}</span>
       </div>
-      <AdminDataTable :rows="group.cards" :columns="columns">
+      <div :id="`rate-card-versions-${group.scopeKey}`">
+      <p v-if="group.shown.length === 0" class="text-sm text-carbon-2">No card in force or starting later.</p>
+      <AdminDataTable v-else :rows="group.shown" :columns="columns" row-key="id">
         <template #row="{ row }">
           <tr
             :data-testid="`rate-card-row-${asCard(row).id}`"
@@ -438,20 +466,20 @@ async function createCard() {
                 ><path d="M6 3l5 5-5 5" /></svg>
                 {{ asCard(row).line_count === 1 ? '1 line' : `${asCard(row).line_count} lines` }}<span class="sr-only"> of {{ cardName(asCard(row)) }}</span>
               </button>
+              <button
+                v-if="asCard(row).held_count"
+                type="button"
+                class="ml-2 rounded hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-harmony"
+                :aria-expanded="linesOpen.has(asCard(row).id)"
+                :aria-controls="`rate-card-lines-panel-${asCard(row).id}`"
+                :data-testid="`rate-card-held-${asCard(row).id}`"
+                @click="toggleLines(asCard(row).id)"
+              >
+                <UiBadge kind="rag-amber">{{ heldCountWords(asCard(row).held_count!) }}</UiBadge><span class="sr-only"> on {{ cardName(asCard(row)) }}</span>
+              </button>
             </td>
             <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm">
               <UiBadge :kind="STATUS_BADGE[statusOf(asCard(row))]">{{ rateCardStatus(statusOf(asCard(row))) }}</UiBadge>
-            </td>
-            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm">
-              <UiBadge
-                v-if="asCard(row).in_use"
-                kind="zeal"
-                title="Costed records use this card. It can be retired but never deleted."
-                :data-testid="`rate-card-in-use-${asCard(row).id}`"
-              >
-                In use
-              </UiBadge>
-              <span v-else class="text-carbon-3">No</span>
             </td>
             <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm whitespace-nowrap text-right">
               <UiButton
@@ -487,11 +515,25 @@ async function createCard() {
                 :key="asCard(row).id"
                 :card-id="asCard(row).id"
                 :caption="`Lines of ${cardName(asCard(row))}`"
+                @replaced="showNewVersion(asCard(row).id, $event)"
+                @decided="refresh()"
               />
             </td>
           </tr>
         </template>
       </AdminDataTable>
+      </div>
+      <button
+        v-if="group.expanded || group.hidden > 0"
+        type="button"
+        class="mt-1 min-h-[44px] text-sm font-semibold text-brand-harmony hover:underline"
+        :aria-expanded="group.expanded"
+        :aria-controls="`rate-card-versions-${group.scopeKey}`"
+        :data-testid="`rate-card-earlier-${group.scopeKey}`"
+        @click="toggleEarlier(group)"
+      >
+        {{ group.expanded ? 'Hide earlier versions' : group.hidden === 1 ? 'Show 1 earlier version' : `Show ${group.hidden} earlier versions` }}<span class="sr-only"> of {{ rateCardScopeLabel(group.scopeKey) }}</span>
+      </button>
     </div>
     </template>
 

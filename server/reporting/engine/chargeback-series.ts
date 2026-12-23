@@ -5,6 +5,8 @@ import type { ChargeDailyPoint, ChargeLanePoint, ChargebackLaneRow } from '../..
 import type { ServerClock } from '../../../shared/reports/clock'
 import { isMonthAlignedWindow, type UsageWindow } from '../params'
 import { scopeSql, type FinanceScope } from './scope'
+import { billRowsSql, NOT_POOLED, type BillDim } from '../../usage/spend/billed'
+import { addCharges, chargeOf, incompleteFlag, knownCharge, type Charge } from '../../usage/spend/charge'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -20,14 +22,13 @@ export async function fetchChargebackTrend(
 ): Promise<ChargeDailyPoint[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
+  const personCharges = (groupBy: BillDim[]) =>
+    billRowsSql({ basis: 'charged', held: NOT_POOLED, window: { from: startDate, to: endDate }, scope: { where: scopeSql(scope) }, groupBy })
   const settledThrough = clock.settledThrough
-  const rows = await tx.execute<{ day: string; charge: string }>(sql`
+  const rows = await tx.execute<{ day: string; charge: string | null; priced: boolean | null; unpriced: string | null }>(sql`
     WITH agg AS (
-      SELECT period_date AS day, SUM(bill_usd) AS charge
-      FROM v_finance_bill_chargeback
-      WHERE ${scopeSql(scope)}
-        AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
-      GROUP BY period_date
+      SELECT b.day, b.usd AS charge, b.priced, b.unpriced
+      FROM (${personCharges(['day'])}) b
     ),
     frontier AS (
       SELECT LEAST(
@@ -44,10 +45,13 @@ export async function fetchChargebackTrend(
              INTERVAL '1 day'
            ) AS g(day_ts)
     )
-    SELECT to_char(d.day, 'YYYY-MM-DD') AS day, COALESCE(a.charge, 0)::text AS charge
+    SELECT to_char(d.day, 'YYYY-MM-DD') AS day, a.charge::text AS charge, a.priced, a.unpriced
     FROM days d LEFT JOIN agg a ON a.day = d.day
     ORDER BY d.day`)
-  return [...rows].map((r) => ({ day: r.day, chargeUsd: Number(r.charge) }))
+  return [...rows].map((r) => {
+    const c = chargeOf(r.charge, r.priced, r.unpriced)
+    return { day: r.day, chargeUsd: c.usd, ...incompleteFlag(c) }
+  })
 }
 
 export async function fetchChargebackLaneTrend(
@@ -57,22 +61,21 @@ export async function fetchChargebackLaneTrend(
 ): Promise<ChargeLanePoint[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
-  const rows = await tx.execute<{ day: string; tool: string | null; charge: string }>(sql`
-    SELECT to_char(period_date, 'YYYY-MM-DD') AS day, tool, SUM(bill_usd)::text AS charge
-    FROM v_finance_bill_chargeback
-    WHERE ${scopeSql(scope)}
-      AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
-    GROUP BY period_date, tool
-    ORDER BY 1`)
-  const byDayLane = new Map<string, number>()
+  const personCharges = (groupBy: BillDim[]) =>
+    billRowsSql({ basis: 'charged', held: NOT_POOLED, window: { from: startDate, to: endDate }, scope: { where: scopeSql(scope) }, groupBy })
+  const rows = await tx.execute<{ day: string; tool: string | null; charge: string | null; priced: boolean; unpriced: string }>(sql`
+    SELECT to_char(b.day, 'YYYY-MM-DD') AS day, b.product AS tool, b.usd::text AS charge, b.priced, b.unpriced
+    FROM (${personCharges(['day', 'product'])}) b
+    ORDER BY 1, 2`)
+  const byDayLane = new Map<string, Charge>()
   for (const r of rows) {
     const k = `${r.day}${DAY_LANE_SEP}${chargeToVendor(r.tool)}`
-    byDayLane.set(k, (byDayLane.get(k) ?? 0) + Number(r.charge))
+    byDayLane.set(k, addCharges(byDayLane.get(k), chargeOf(r.charge, r.priced, r.unpriced)))
   }
   return [...byDayLane.entries()]
-    .map(([k, chargeUsd]) => {
+    .map(([k, c]) => {
       const [day, lane] = k.split(DAY_LANE_SEP) as [string, string]
-      return { day, lane, chargeUsd }
+      return { day, lane, chargeUsd: c.usd, ...incompleteFlag(c) }
     })
     .sort(
       (a, b) =>
@@ -90,33 +93,29 @@ export async function fetchChargebackLanes(
 ): Promise<ChargebackLaneRow[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
-  const byLane = new Map<Vendor, number>()
+  const personCharges = (groupBy: BillDim[]) =>
+    billRowsSql({ basis: 'charged', held: NOT_POOLED, window: { from: startDate, to: endDate }, scope: { where: scopeSql(scope) }, groupBy })
+  const byLane = new Map<Vendor, Charge>()
 
-  const anthropicRows = await tx.execute<{ tool: string | null; charge: string }>(sql`
-    SELECT tool, SUM(bill_usd)::text AS charge
-    FROM v_finance_bill_chargeback
-    WHERE ${scopeSql(scope)}
-      AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
-    GROUP BY tool`)
+  const anthropicRows = await tx.execute<{ tool: string | null; charge: string | null; priced: boolean; unpriced: string }>(sql`
+    SELECT b.product AS tool, b.usd::text AS charge, b.priced, b.unpriced
+    FROM (${personCharges(['product'])}) b`)
   for (const r of anthropicRows) {
     const lane = chargeToVendor(r.tool)
-    byLane.set(lane, (byLane.get(lane) ?? 0) + Number(r.charge))
+    byLane.set(lane, addCharges(byLane.get(lane), chargeOf(r.charge, r.priced, r.unpriced)))
   }
 
   if (opts.copilotChargeback && isMonthAlignedWindow(window)) {
     const poolRows = await tx.execute<{ tool: string | null; charge: string }>(sql`
-      SELECT tool, SUM(charge_usd)::text AS charge
-      FROM v_finance_copilot_pool_chargeback
-      WHERE ${scopeSql(scope)}
-        AND period_month >= ${startDate}::date AND period_month < ${endDate}::date
-      GROUP BY tool`)
+      SELECT b.product AS tool, b.usd::text AS charge
+      FROM (${billRowsSql({ basis: 'charged', held: 'pool', window: { from: startDate, to: endDate }, scope: { where: scopeSql(scope) }, groupBy: ['product'] })}) b`)
     for (const r of poolRows) {
       const lane = chargeToVendor(r.tool)
-      byLane.set(lane, (byLane.get(lane) ?? 0) + Number(r.charge))
+      byLane.set(lane, addCharges(byLane.get(lane), knownCharge(Number(r.charge))))
     }
   }
 
   return [...byLane.entries()]
     .sort(([a], [b]) => (LANE_ORDER.get(a) ?? 99) - (LANE_ORDER.get(b) ?? 99))
-    .map(([lane, chargeUsd]) => ({ lane, chargeUsd }))
+    .map(([lane, c]) => ({ lane, chargeUsd: c.usd, ...incompleteFlag(c) }))
 }

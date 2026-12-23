@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import type { ProjectOpportunitiesBody } from '#shared/finops/opportunities'
 import { CAMPAIGN_CHECKPOINTS } from '#shared/finops/campaigns'
-import { FINOPS_MIN_GROUP, PROJECT_LEVER_COLUMNS, PROJECT_LEVER_NAMES } from '#shared/finops/levers'
+import { PROJECT_LEVER_COLUMNS, PROJECT_LEVER_NAMES } from '#shared/finops/levers'
 import { BU_LABEL } from '#shared/reports/vocabulary'
 import { campaignSeedLink } from '../../../utils/finops-campaign-form'
 import { formatDay, formatRange, usdWhole } from '../../../utils/finops-format'
@@ -30,7 +30,7 @@ const cellMax = computed(() =>
 const withFinding = computed(() => (data.value?.members ?? []).filter((m) => PROJECT_LEVER_COLUMNS.some((c) => m.levers[c.key].high > 0)).length)
 const LIST_ROWS = 12
 const allMembers = ref(false)
-const members = computed(() => (allMembers.value ? data.value?.members : data.value?.members?.slice(0, LIST_ROWS)) ?? [])
+const members = computed(() => (allMembers.value ? data.value?.members : data.value?.members.slice(0, LIST_ROWS)) ?? [])
 const totalRows = computed(() => {
   const totals = data.value?.totals
   if (!totals) return []
@@ -80,31 +80,25 @@ const shade = (high: number) => {
           </UiCard>
           <UiCard class="!px-5 !py-4">
             <h2 class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 m-0">Members with spend</h2>
-            <p class="text-xl font-bold text-carbon m-0 mt-1.5 tabular-nums">{{ data.suppressed ? `Fewer than ${FINOPS_MIN_GROUP}` : data.project.members }}</p>
+            <p class="text-xl font-bold text-carbon m-0 mt-1.5 tabular-nums">{{ data.project.members }}</p>
           </UiCard>
           <UiCard class="!px-5 !py-4">
             <h2 class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 m-0">AI spend in window</h2>
-            <p class="text-xl font-bold text-carbon m-0 mt-1.5 tabular-nums">{{ data.suppressed ? 'Not shown' : usdWhole(data.project.spendUsd) }}</p>
+            <p class="text-xl font-bold text-carbon m-0 mt-1.5 tabular-nums">{{ usdWhole(data.project.spendUsd) }}</p>
             <p v-if="data.clock.leverDay" class="text-xs text-carbon-2 m-0">{{ formatDay(data.clock.windowStart) }} to {{ formatDay(data.clock.leverDay) }}</p>
           </UiCard>
           <UiCard class="!px-5 !py-4">
             <h2 class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 m-0">Estimated savings</h2>
-            <p class="text-xl font-bold m-0 mt-1.5 tabular-nums" :class="data.combined ? 'text-rag-green' : 'text-carbon'" data-testid="finops-project-combined">
-              {{ data.combined ? formatRange(data.combined) : 'Not shown' }}
+            <p class="text-xl font-bold text-rag-green m-0 mt-1.5 tabular-nums" data-testid="finops-project-combined">
+              {{ formatRange(data.combined) }}
             </p>
-            <p v-if="data.combined" class="text-xs text-carbon-2 m-0">a month, overlap removed</p>
+            <p class="text-xs text-carbon-2 m-0">a month, overlap removed</p>
           </UiCard>
         </section>
 
-        <UiCard v-if="data.suppressed" data-testid="finops-project-suppressed">
-          <p class="text-sm text-carbon-2 m-0">
-            This project has fewer than {{ FINOPS_MIN_GROUP }} people with spend, and named people are turned off, so its figures are not shown.
-          </p>
-        </UiCard>
-
         <div class="grid grid-cols-1 xl:grid-cols-[minmax(0,2.3fr)_minmax(0,1fr)] gap-3 items-start mt-3">
-        <div v-if="data.totals" class="min-w-0">
-          <UiCard v-if="data.members" flush data-testid="finops-project-members">
+        <div class="min-w-0">
+          <UiCard flush data-testid="finops-project-members">
             <div class="px-6 pt-5 pb-2">
               <h2 class="text-lg font-bold text-carbon m-0">Each member by lever</h2>
               <p class="text-xs text-carbon-2 m-0 mt-1">
@@ -157,12 +151,9 @@ const shade = (high: number) => {
                 Context, turn and tool levers are per person, not per project. Shading runs from smaller to larger saving; an empty cell means no finding. Opening a person is recorded in the audit trail.
               </p>
           </UiCard>
-          <UiCard v-else data-testid="finops-project-members-off">
-            <p class="text-sm text-carbon-2 m-0">Named people are turned off for FinOps in this organisation, so only the project's totals are shown.</p>
-          </UiCard>
         </div>
         <div class="grid gap-3 min-w-0">
-          <UiCard v-if="data.totals" class="!p-5" data-testid="finops-project-totals">
+          <UiCard class="!p-5" data-testid="finops-project-totals">
             <h2 class="text-lg font-bold text-carbon m-0">What the project would save <span class="text-xs font-normal text-carbon-2">a month. Levers overlap, do not add.</span></h2>
             <ul class="list-none m-0 p-0 mt-3 space-y-3">
               <li v-for="t in totalRows" :key="t.key">

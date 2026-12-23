@@ -21,6 +21,7 @@ import { loadOrgSetupSettings } from '../reconciliation/org-setup-store'
 import { activeProjectPredicate, projectWithoutLiveBudgetPredicate } from '../db/project-predicates'
 import { goLiveChecklist } from '../../shared/admin/go-live'
 import { loadAdoptionByUnit } from './adoption'
+import { untiedRightsNeed } from './untied-rights'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -42,6 +43,8 @@ function orderedMenus() {
 async function loadNeeds(db: Db, viewer: OverviewViewer, clock: ServerClock, financeCodes: FinanceCodeCounts): Promise<OverviewNeed[]> {
   const counts = await countsForViewer(db)
   const needs: OverviewNeed[] = []
+  const untied = await untiedRightsNeed(db, viewer.role === 'platform-admin' ? null : viewer.regionId, clock.now)
+  if (untied) needs.push(untied)
   for (const menu of orderedMenus()) {
     const n = counts[menu] ?? 0
     const row = OVERVIEW_ROWS[menu]

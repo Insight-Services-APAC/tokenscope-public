@@ -10,7 +10,7 @@
 
 // why(invariant): modelMix is Claude only, last 3 complete months at the usage rate, with the frontier-tier share and the cheaper-model price ratio of the personal frontier-overreliance finding. GitHub Copilot spend has no model.
 
-// why(invariant): typicalPerActivePersonUsd is per tool the median, over the unit's people active in the last 3 complete months, of each person's average monthly spend (usage lane, not the bill). incomplete says why a tool has no forecast.
+// why(invariant): typicalPerActivePersonUsd is per tool the median, over the unit's people active in the last 3 complete months, of each person's average monthly spend (usage lane, not the bill), for Claude and GitHub Copilot, the tools the more-people what-if offers; OpenAI Codex is in neither. incomplete says why a tool has no forecast.
 
 // why(rbac): scope is the one unit id written into every SQL statement; the caller clamps the id to the viewer's own units. Microsoft 365 Copilot is left out: its dollars are indicative and behind a preview switch.
 
@@ -19,7 +19,6 @@ import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { BUDGET_TOOLS, type BudgetToolKey } from '../../shared/schemas/ai-budget'
 import { shiftUtcDay, utcDaysInMonth, type ServerClock } from '../../shared/reports/clock'
-import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import type {
   UnitForecast,
   UnitForecastDay,
@@ -30,19 +29,25 @@ import type {
   UnitForecastTool,
   UnitForecastTypicalPerson,
 } from '../../shared/ai-budget/unit-forecast'
-import { BILLED_TOTAL_CLASSES, providerPredicate } from '../billed/billed-classes'
-import { billedSettled, contiguousThrough } from '../billed/billed-settled'
+import { billedUnitDays, type BilledUnitDay } from '../usage/spend/billed'
+import { addCharges, billCharge, type Charge } from '../usage/spend/charge'
+import { billedSettled, contiguousThrough, openaiSettled } from '../billed/billed-settled'
+import { openaiUnreadNotes } from '../usage/spend/openai-unread'
+import { BILL_PROVIDERS, OPENAI_BILL_PROVIDER, usageOfFamily } from '../../shared/usage/provider-capabilities'
 import { fetchCatalog, fetchRateLines, notPricedText, priceFrontierMove, resolveTier } from '../usage/insights'
 import { rollupLive } from '../usage/m365-lane'
 import { readUnitBudgetMonths } from './budget-reader'
 import {
+  OPENAI_UNPRICED_NOTE,
   SHAPE_WINDOW_DAYS,
   addMonths,
   chartDays,
+  daysWithAPrice,
   foldBills,
   monthFactors,
   monthKey,
   monthCoveredBy,
+  monthKnownBy,
 } from './forecast-loader'
 import {
   FORECAST_MIN_SETTLED_DAYS,
@@ -56,9 +61,9 @@ import { placedInUnit } from './usage-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-type ToolKey = Extract<BudgetToolKey, 'anthropic' | 'github'>
+type ToolKey = Extract<BudgetToolKey, 'anthropic' | 'github' | 'openai'>
 
-const TOOLS: readonly ToolKey[] = ['anthropic', 'github']
+const TOOLS: readonly ToolKey[] = ['anthropic', 'github', OPENAI_BILL_PROVIDER]
 const PAST_MONTHS = 4
 const NEXT_MONTHS = 4
 const MIX_MONTHS = 3
@@ -67,15 +72,7 @@ const round2 = (n: number): number => Math.round(n * 100) / 100
 const labelOf = (k: BudgetToolKey): string => BUDGET_TOOLS.find((t) => t.key === k)!.label
 const pad = (n: number): string => String(n).padStart(2, '0')
 
-interface BilledRow {
-  day: string
-  grain: 'day' | 'month'
-  provider: ToolKey
-  costClass: string
-  usd: number
-  seats: number
-  complete: boolean
-}
+type BilledRow = BilledUnitDay
 
 interface ToolState {
   tool: ToolKey
@@ -84,21 +81,10 @@ interface ToolState {
   daily: Map<string, number>
   seats: { count: number; priceUsd: number | null } | null
   through: string | null
-}
-
-async function readBilled(tx: Tx, unitId: string, from: string, to: string): Promise<BilledRow[]> {
-  const rows = await tx.execute<{ day: string; grain: 'day' | 'month'; provider: ToolKey; cost_class: string; usd: string; seats: number; complete: boolean }>(sql`
-    SELECT b.day::text AS day, b.grain,
-           CASE WHEN ${providerPredicate('github', sql`b.tool`)} THEN 'github' ELSE 'anthropic' END AS provider,
-           b.cost_class, SUM(b.amount_usd)::text AS usd, COALESCE(SUM(b.seats), 0)::int AS seats, bool_and(b.complete) AS complete
-      FROM billed_unit_daily b
-     WHERE b.cost_owning_unit_id = ${unitId}::uuid
-       AND b.day >= ${from}::date AND b.day < ${to}::date
-       AND b.cost_class = ANY(${sql.param([...BILLED_TOTAL_CLASSES])}::text[])
-       AND b.tool <> ${M365_COPILOT_TOOL}
-     GROUP BY 1, 2, 3, 4
-     ORDER BY 1, 2, 3, 4`)
-  return [...rows].map((r) => ({ day: r.day, grain: r.grain, provider: r.provider, costClass: r.cost_class, usd: Number(r.usd), seats: r.seats, complete: r.complete }))
+  settledApart: boolean
+  // why(provider): the bill is not read any more, so later months get nothing.
+  ended: boolean
+  noBillDays: readonly string[]
 }
 
 // why(provider): Copilot is billed monthly; the unit's own per-day usage gives only the shape, scaled to the unit's bill the way the company forecast scales it.
@@ -118,7 +104,7 @@ async function readModelSpend(tx: Tx, unitId: string, window: { from: string; to
   const rows = await tx.execute<{ tool: string; model: string | null; usd: string }>(sql`
     SELECT r.tool, r.model, SUM(r.cost_usd)::text AS usd
       FROM ${rollupLive} r ${placedInUnit(unitId)}
-     WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date AND ${providerPredicate('anthropic', sql`r.tool`)}
+     WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date AND ${usageOfFamily('claude', sql`r.tool`)}
      GROUP BY r.tool, r.model
      HAVING SUM(r.cost_usd) > 0`)
   return [...rows].map((r) => ({ tool: r.tool, model: r.model, usd: Number(r.usd) }))
@@ -127,10 +113,10 @@ async function readModelSpend(tx: Tx, unitId: string, window: { from: string; to
 async function readTypicalPerson(tx: Tx, unitId: string, window: { from: string; to: string }): Promise<UnitForecastTypicalPerson[]> {
   const rows = await tx.execute<{ provider: ToolKey; median: string; people: number }>(sql`
     WITH per_month AS (
-      SELECT CASE WHEN ${providerPredicate('anthropic', sql`r.tool`)} THEN 'anthropic' ELSE 'github' END AS provider,
+      SELECT CASE WHEN ${usageOfFamily('claude', sql`r.tool`)} THEN 'anthropic' ELSE 'github' END AS provider,
              t.id AS teammate_id, date_trunc('month', r.day) AS m, SUM(r.cost_usd) AS usd
         FROM ${rollupLive} r ${placedInUnit(unitId)}
-       WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date AND r.tool <> ${M365_COPILOT_TOOL}
+       WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date AND (${usageOfFamily('claude', sql`r.tool`)} OR ${usageOfFamily('copilot', sql`r.tool`)})
        GROUP BY 1, 2, 3
       HAVING SUM(r.cost_usd) > 0
     ), per_person AS (
@@ -164,7 +150,8 @@ function seatsOf(rows: readonly BilledRow[]): ToolState['seats'] {
 // why(invariant): later months follow the same rule as forecastTool: the mean of the last 3 complete billed months, or the 14-day mean times the days in the month when there is none, plus seats once. The tool must have a current forecast.
 function projectedMonth(s: ToolState, month: string, currentMonth: string): number | null {
   if (s.forecast.status !== 'forecast') return null
-  const { laterMean } = laterMonthBasis(s.bills, currentMonth)
+  if (s.ended) return 0
+  const { laterMean } = laterMonthBasis(s.bills, currentMonth, s.noBillDays)
   const mean = s.forecast.daily_mean_usd ?? 0
   const metered = laterMean ?? mean * utcDaysInMonth(`${month}-01`)
   return round2(metered + seatMonthlyOf(s.seats))
@@ -196,8 +183,8 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
   const mixWindow = { from: `${addMonths(cur, -MIX_MONTHS)}-01`, to: firstOfCur }
   const budgetWindow = { from: billFrom, to: `${addMonths(cur, NEXT_MONTHS + 1)}-01` }
 
-  const [billedRows, settled, ghShape, budgets, spend, typical] = await Promise.all([
-    readBilled(tx, unitId, billFrom, billTo),
+  const [{ days: billedRows, unread }, settled, ghShape, budgets, spend, typical] = await Promise.all([
+    billedUnitDays(tx, unitId, { from: billFrom, to: billTo, today }),
     billedSettled(tx, new Date(clock.now), { from: winFrom, to: today }),
     readGithubShape(tx, unitId, winFrom, today),
     readUnitBudgetMonths(tx, unitId, budgetWindow),
@@ -208,21 +195,34 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
   // why(invariant): settled-through is the unbroken run inside the frame the chart draws (last month and this one); a hole before that frame is not this month's gap.
   const chartFrom = `${addMonths(cur, -1)}-01`
   const states: ToolState[] = []
+  const unpricedTools: ToolKey[] = []
+  const noPriceMonths = billedRows.filter((r) => !r.complete && BILL_PROVIDERS[r.provider].unpricedLines).map((r) => monthKey(r.day))
+  // why(provider): a month this unit used Codex in on a day OpenAI's bill was not read for is as unknown as one OpenAI gave no price for.
+  const unpriced = new Set([...noPriceMonths, ...(unread?.months ?? [])])
   for (const tool of TOOLS) {
     const rows = billedRows.filter((r) => r.provider === tool)
-    if (rows.length === 0) continue
+    if (rows.length === 0 && !(tool === OPENAI_BILL_PROVIDER && unread)) continue
+    // why(invariant): a tool whose lines carry no price at all has no amount to forecast. Used this month or last, it is listed as unknown, so the unit's total and forecast are not read as whole; older months only flag themselves.
+    if (rows.every((r) => r.usd === 0 && !r.complete)) {
+      if (BILL_PROVIDERS[tool].unpricedLines && (unpriced.has(cur) || unpriced.has(addMonths(cur, -1)))) unpricedTools.push(tool)
+      continue
+    }
+    const openai = tool === OPENAI_BILL_PROVIDER ? await openaiSettled(tx, new Date(clock.now), { from: winFrom, to: today, billFrom }) : null
+    const covered = tool === OPENAI_BILL_PROVIDER ? openai! : settled[tool]
     const meta = labelOf(tool)
+    const coveredDays = openai?.coveredDays ?? covered.completeDays
     const bills = foldBills(
       rows.map((r) => ({ month: monthKey(r.day), costClass: r.costClass === 'metered' ? 'metered' : r.costClass === 'seat' ? 'seat' : 'other', usd: r.usd, complete: r.complete })),
-      monthCoveredBy(new Set(settled[tool].completeDays), settled[tool].completeDays[0] ?? null),
+      openai ? monthKnownBy(openai.knownDays) : monthCoveredBy(new Set(coveredDays), coveredDays[0] ?? null),
     )
-    const billReceived = billReceivedFor({ estimated: false, year, today, monthBills: bills })
+    // why(provider): OpenAI's bill is daily, so a unit with none yet this year used nothing, and that is not a bill still to come.
+    const billReceived = BILL_PROVIDERS[tool].unpricedLines || billReceivedFor({ estimated: false, year, today, monthBills: bills })
     const seats = tool === 'github' ? seatsOf(rows) : null
     let shape: Map<string, number>
     let settledDays: string[]
-    if (tool === 'anthropic') {
+    if (tool !== 'github') {
       shape = new Map(rows.filter((r) => r.grain === 'day' && r.costClass === 'metered').map((r) => [r.day, r.usd]))
-      settledDays = settled.anthropic.settledDays
+      settledDays = BILL_PROVIDERS[tool].unpricedLines ? daysWithAPrice(covered.settledDays, rows) : covered.settledDays
     } else {
       const months = [...new Set([...ghShape.keys()].map(monthKey))]
       const clipped = monthKey(winFrom)
@@ -238,13 +238,16 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
       }
       settledDays = settled.github.settledDays.filter((d) => shape.has(d) || !ghShape.has(d))
     }
-    const forecast = forecastTool({ tool, label: meta, estimated: false, year, today, settledDays, dailyMeteredUsd: shape, monthBills: bills, seats, billReceived, windowAcrossYear: true })
+    const ended = openai !== null && !openai.reading
+    const forecast = forecastTool({ tool, label: meta, estimated: false, year, today, settledDays, ...(openai ? { noBillDays: openai.noBillDays, ended } : {}), dailyMeteredUsd: shape, monthBills: bills, seats, billReceived, windowAcrossYear: true })
     const daily = new Map<string, number>()
     if (billReceived) {
       const years = new Set([year, Number(addMonths(cur, -1).slice(0, 4))])
       for (const y of years) for (const [d, v] of chartDays(y, today, bills, shape, () => undefined)) daily.set(d, (daily.get(d) ?? 0) + v)
     }
-    states.push({ tool, bills, forecast, daily, seats, through: throughInFrame(settledDays, chartFrom, today) })
+    const through = throughInFrame(openai?.runDays ?? settledDays, chartFrom, today)
+    const settledApart = openai !== null && (through === null || ended)
+    states.push({ tool, bills, forecast, daily, seats, through, settledApart, ended, noBillDays: openai?.noBillDays ?? [] })
   }
 
   const incomplete: UnitForecastIncomplete[] = []
@@ -261,23 +264,40 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
       })
     }
     for (const reason of f.incomplete) incomplete.push({ tool: s.tool, kind: 'basis', reason })
-    if (s.through !== s.forecast.settled_through && s.forecast.settled_through !== null) {
+    // why(invariant): the run can only end before the last settled day when a covered day is missing; a day with no price is covered.
+    if (s.forecast.settled_through !== null && (s.through ?? '') < s.forecast.settled_through) {
       incomplete.push({ tool: s.tool, kind: 'basis', reason: `${s.forecast.label}: bill coverage has a gap; settled through ${s.through ?? 'no day'}, later covered days are not counted as settled.` })
     }
   }
+
+  for (const reason of [...(noPriceMonths.length > 0 ? [OPENAI_UNPRICED_NOTE] : []), ...openaiUnreadNotes(unread)]) {
+    incomplete.push({ tool: OPENAI_BILL_PROVIDER, kind: 'basis', reason })
+  }
+
+  const spentIn = (s: ToolState, m: string): Charge => billCharge(s.tool, monthTotal(s.bills.get(m)), !unpriced.has(m))
+  const rounded = (c: Charge): number | null => (c.usd === null ? null : round2(c.usd))
+  const flag = (c: Charge): { spendIncomplete?: true } => (c.complete ? {} : { spendIncomplete: true })
+  const hasOwnState = (m: string): boolean => states.some((s) => BILL_PROVIDERS[s.tool].unpricedLines) || !unpriced.has(m)
+  // why(invariant): a month whose unpriced tool has no state of its own still counts it, as unknown.
+  const noPrice = (m: string): Charge[] => (hasOwnState(m) ? [] : [{ usd: null, complete: false }])
 
   const byTool: UnitForecastTool[] = states.map((s) => {
     const m = s.forecast.months.find((x) => x.month === cur)
     return {
       tool: s.tool,
-      spentUsd: round2(monthTotal(s.bills.get(cur))),
+      spentUsd: rounded(spentIn(s, cur)),
+      ...flag(spentIn(s, cur)),
       forecastUsd: s.forecast.status === 'forecast' && m ? m.total_usd : null,
     }
   })
-  const spentUsd = round2(byTool.reduce((a, t) => a + t.spentUsd, 0))
+  for (const tool of unpricedTools) {
+    byTool.push(unpriced.has(cur) ? { tool, spentUsd: null, spendIncomplete: true, forecastUsd: null } : { tool, spentUsd: 0, forecastUsd: null })
+  }
+  const spent = addCharges(...byTool.map((t) => ({ usd: t.spentUsd, complete: !t.spendIncomplete })))
   const forecastUsd = sumOrNull(byTool.map((t) => t.forecastUsd))
 
-  const throughs = states.map((s) => s.through)
+  // why(provider): an OpenAI bill that has no settled day or is not read now is named in incomplete and does not hold back the other tools.
+  const throughs = states.filter((s) => !s.settledApart).map((s) => s.through)
   const settledThrough = throughs.length > 0 && throughs.every((t) => t !== null) ? ((throughs as string[]).sort()[0] as string) : null
 
   const sum = new Map<string, number>()
@@ -330,13 +350,14 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
   const past: UnitForecastPastMonth[] = []
   for (let i = PAST_MONTHS; i >= 1; i--) {
     const m = addMonths(cur, -i)
-    const have = states.some((s) => s.bills.has(m))
-    past.push({ month: m, actualUsd: have ? round2(states.reduce((a, s) => a + monthTotal(s.bills.get(m)), 0)) : null, budgetUsd: budgets.get(m) ?? null })
+    const have = states.some((s) => s.bills.has(m)) || noPrice(m).length > 0
+    const c = addCharges(...states.map((s) => spentIn(s, m)), ...noPrice(m))
+    past.push({ month: m, actualUsd: have ? rounded(c) : null, ...flag(c), budgetUsd: budgets.get(m) ?? null })
   }
   const next: UnitForecastNextMonth[] = []
   for (let i = 1; i <= NEXT_MONTHS; i++) {
     const m = addMonths(cur, i)
-    next.push({ month: m, baseForecastUsd: sumOrNull(states.map((s) => projectedMonth(s, m, cur))), budgetUsd: budgets.get(m) ?? null })
+    next.push({ month: m, baseForecastUsd: sumOrNull([...states.map((s) => projectedMonth(s, m, cur)), ...unpricedTools.map(() => null)]), budgetUsd: budgets.get(m) ?? null })
   }
 
   let modelMix: UnitForecastModelMix | null = null
@@ -376,7 +397,7 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
 
   return {
     unitId,
-    month: { month: cur, today, settledThrough, budgetUsd: monthBudget, spentUsd, forecastUsd, passesBudgetOn, byTool },
+    month: { month: cur, today, settledThrough, budgetUsd: monthBudget, spentUsd: rounded(spent), ...flag(spent), forecastUsd, passesBudgetOn, byTool },
     daily: { days, lastMonthCumulative },
     months: { past, next },
     modelMix,

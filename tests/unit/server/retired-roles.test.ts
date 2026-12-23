@@ -8,6 +8,8 @@ import {
   isReportingRole,
   SELECTABLE_ROLES,
   ROLE_LABELS,
+  roleLabel,
+  type Role,
 } from '../../../shared/auth/roles'
 import { canAssignRole, canModifyHolderOf } from '../../../server/auth/admin-guards'
 import { baselineGrants } from '../../../shared/auth/report-visibility'
@@ -16,6 +18,14 @@ describe('retired roles hold no capability', () => {
   it('global-finops is retired', () => {
     expect(isRetiredRole('global-finops')).toBe(true)
     expect(RETIRED_ROLES).toContain('global-finops')
+  })
+
+  it('finops is not a role at all: nobody can hold, pick or assign it, and old audit rows still read well', () => {
+    expect(ROLES).not.toContain('finops')
+    expect(RETIRED_ROLES).not.toContain('finops')
+    expect(SELECTABLE_ROLES).not.toContain('finops')
+    for (const caller of ROLES) expect(canAssignRole(caller, 'finops' as string as Role)).toBe(false)
+    expect(roleLabel('finops')).toBe('FinOps (retired)')
   })
 
   it.each([...RETIRED_ROLES])('%s stays in the enum for historical rows', (role) => {

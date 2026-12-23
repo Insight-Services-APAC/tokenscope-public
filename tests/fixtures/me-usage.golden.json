@@ -21,6 +21,20 @@
         "quota_is_guide": true
       }
     },
+    "allowance_ask": {
+      "month": "2026-05",
+      "allowance_usd": "100.00",
+      "total_usd": "5.00",
+      "open_usd": "5.00",
+      "asked": false,
+      "tools": [
+        {
+          "tool": "github-copilot",
+          "open_usd": "5.00"
+        }
+      ],
+      "steps": []
+    },
     "disclosure": {
       "attributed_usage_usd": "373.00",
       "provider_reported_usd": "350.00",
@@ -62,6 +76,8 @@
       "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
       "allocation_usd": "0.00",
+      "quota_used_usd": "373.00",
+      "quota_assigned_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
@@ -207,7 +223,6 @@
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
-    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -224,6 +239,7 @@
         {
           "key": "attributed",
           "value_usd": "373.00",
+          "floor_usd": "373.00",
           "delta_pct": null,
           "delta_empty_reason": "too early to compare",
           "spark": [
@@ -300,27 +316,6 @@
         }
       ]
     },
-    "context_residency": {
-      "window": {
-        "from": "2026-05-01",
-        "to": "2026-05-15"
-      },
-      "segments": [],
-      "remainder": null,
-      "totalUsd": 0,
-      "detailFrom": null,
-      "detailNote": null
-    },
-    "session_economics": {
-      "sessions": 4,
-      "medianUsd": 55.5,
-      "p90Usd": 205,
-      "topShare": {
-        "n": 3,
-        "pct": 98.1
-      },
-      "arm": "otel"
-    },
     "model_mix": {
       "rows": [
         {
@@ -375,21 +370,6 @@
         "state": "current"
       }
     },
-    "engagement": {
-      "claude": {
-        "sessions": 4,
-        "active_days": 3,
-        "web_searches": 0,
-        "surfaces": [
-          {
-            "tool": "claude-code",
-            "usd": "368.00"
-          }
-        ],
-        "web_searches_note": null
-      },
-      "copilot": null
-    },
     "provider_truth": {
       "month": "2026-05",
       "mtd_usd": "350.00",
@@ -401,6 +381,7 @@
         "is_projection": true
       }
     },
+    "own_copilot_usage": true,
     "page_freshness": {
       "telemetry_minutes_ago": "<stable>",
       "aggregate_minutes_ago": null,
@@ -432,7 +413,23 @@
       "connected": 0,
       "nonConnected": 0,
       "stale": false
-    }
+    },
+    "by_tool": {
+      "total_usd": "373.00",
+      "tools": [
+        {
+          "tool": "claude",
+          "usd": "368.00",
+          "active_days": 3
+        },
+        {
+          "tool": "github-copilot",
+          "usd": "5.00",
+          "active_days": 1
+        }
+      ]
+    },
+    "copilot_reported": false
   },
   "current-month:lens-chargeback": {
     "headline": {
@@ -447,6 +444,20 @@
         "is_projection": true
       },
       "quota": null
+    },
+    "allowance_ask": {
+      "month": "2026-05",
+      "allowance_usd": "100.00",
+      "total_usd": "5.00",
+      "open_usd": "5.00",
+      "asked": false,
+      "tools": [
+        {
+          "tool": "github-copilot",
+          "open_usd": "5.00"
+        }
+      ],
+      "steps": []
     },
     "disclosure": {
       "attributed_usage_usd": "373.00",
@@ -489,6 +500,8 @@
       "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
       "allocation_usd": "0.00",
+      "quota_used_usd": "373.00",
+      "quota_assigned_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
@@ -634,7 +647,6 @@
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
-    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -651,6 +663,7 @@
         {
           "key": "chargeable",
           "value_usd": "350.00",
+          "floor_usd": "350.00",
           "delta_pct": null,
           "delta_empty_reason": "too early to compare",
           "spark": [
@@ -674,6 +687,7 @@
         {
           "key": "attributed",
           "value_usd": "373.00",
+          "floor_usd": "373.00",
           "delta_pct": null,
           "delta_empty_reason": "too early to compare",
           "spark": [
@@ -724,27 +738,6 @@
         }
       ]
     },
-    "context_residency": {
-      "window": {
-        "from": "2026-05-01",
-        "to": "2026-05-15"
-      },
-      "segments": [],
-      "remainder": null,
-      "totalUsd": 0,
-      "detailFrom": null,
-      "detailNote": null
-    },
-    "session_economics": {
-      "sessions": 4,
-      "medianUsd": 55.5,
-      "p90Usd": 205,
-      "topShare": {
-        "n": 3,
-        "pct": 98.1
-      },
-      "arm": "otel"
-    },
     "model_mix": {
       "rows": [
         {
@@ -799,21 +792,6 @@
         "state": "current"
       }
     },
-    "engagement": {
-      "claude": {
-        "sessions": 4,
-        "active_days": 3,
-        "web_searches": 0,
-        "surfaces": [
-          {
-            "tool": "claude-code",
-            "usd": "368.00"
-          }
-        ],
-        "web_searches_note": null
-      },
-      "copilot": null
-    },
     "provider_truth": {
       "month": "2026-05",
       "mtd_usd": "350.00",
@@ -825,6 +803,7 @@
         "is_projection": true
       }
     },
+    "own_copilot_usage": true,
     "page_freshness": {
       "telemetry_minutes_ago": "<stable>",
       "aggregate_minutes_ago": null,
@@ -856,7 +835,23 @@
       "connected": 0,
       "nonConnected": 0,
       "stale": false
-    }
+    },
+    "by_tool": {
+      "total_usd": "373.00",
+      "tools": [
+        {
+          "tool": "claude",
+          "usd": "368.00",
+          "active_days": 3
+        },
+        {
+          "tool": "github-copilot",
+          "usd": "5.00",
+          "active_days": 1
+        }
+      ]
+    },
+    "copilot_reported": false
   },
   "completed-month:2026-04": {
     "headline": {
@@ -879,6 +874,20 @@
         },
         "quota_is_guide": true
       }
+    },
+    "allowance_ask": {
+      "month": "2026-05",
+      "allowance_usd": "100.00",
+      "total_usd": "5.00",
+      "open_usd": "5.00",
+      "asked": false,
+      "tools": [
+        {
+          "tool": "github-copilot",
+          "open_usd": "5.00"
+        }
+      ],
+      "steps": []
     },
     "disclosure": {
       "attributed_usage_usd": "373.00",
@@ -921,6 +930,8 @@
       "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
       "allocation_usd": "0.00",
+      "quota_used_usd": "373.00",
+      "quota_assigned_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
@@ -1066,7 +1077,6 @@
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
-    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -1083,6 +1093,7 @@
         {
           "key": "attributed",
           "value_usd": "13.00",
+          "floor_usd": "13.00",
           "delta_pct": null,
           "delta_empty_reason": "too early to compare",
           "spark": [
@@ -1204,27 +1215,6 @@
         }
       ]
     },
-    "context_residency": {
-      "window": {
-        "from": "2026-04-01",
-        "to": "2026-04-30"
-      },
-      "segments": [],
-      "remainder": null,
-      "totalUsd": 0,
-      "detailFrom": null,
-      "detailNote": null
-    },
-    "session_economics": {
-      "sessions": 1,
-      "medianUsd": 13,
-      "p90Usd": 13,
-      "topShare": {
-        "n": 3,
-        "pct": 100
-      },
-      "arm": "otel"
-    },
     "model_mix": {
       "rows": [
         {
@@ -1263,21 +1253,6 @@
         "state": "current"
       }
     },
-    "engagement": {
-      "claude": {
-        "sessions": 1,
-        "active_days": 1,
-        "web_searches": 0,
-        "surfaces": [
-          {
-            "tool": "claude-code",
-            "usd": "13.00"
-          }
-        ],
-        "web_searches_note": null
-      },
-      "copilot": null
-    },
     "provider_truth": {
       "month": "2026-05",
       "mtd_usd": "350.00",
@@ -1289,6 +1264,7 @@
         "is_projection": true
       }
     },
+    "own_copilot_usage": true,
     "page_freshness": {
       "telemetry_minutes_ago": "<stable>",
       "aggregate_minutes_ago": null,
@@ -1323,7 +1299,18 @@
       "connected": 0,
       "nonConnected": 0,
       "stale": false
-    }
+    },
+    "by_tool": {
+      "total_usd": "13.00",
+      "tools": [
+        {
+          "tool": "claude",
+          "usd": "13.00",
+          "active_days": 1
+        }
+      ]
+    },
+    "copilot_reported": false
   },
   "range-to-today": {
     "headline": {
@@ -1346,6 +1333,20 @@
         },
         "quota_is_guide": true
       }
+    },
+    "allowance_ask": {
+      "month": "2026-05",
+      "allowance_usd": "100.00",
+      "total_usd": "5.00",
+      "open_usd": "5.00",
+      "asked": false,
+      "tools": [
+        {
+          "tool": "github-copilot",
+          "open_usd": "5.00"
+        }
+      ],
+      "steps": []
     },
     "disclosure": {
       "attributed_usage_usd": "373.00",
@@ -1388,6 +1389,8 @@
       "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
       "allocation_usd": "0.00",
+      "quota_used_usd": "373.00",
+      "quota_assigned_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
@@ -1533,7 +1536,6 @@
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
-    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -1550,6 +1552,7 @@
         {
           "key": "attributed",
           "value_usd": "373.00",
+          "floor_usd": "373.00",
           "delta_pct": null,
           "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
@@ -1626,27 +1629,6 @@
         }
       ]
     },
-    "context_residency": {
-      "window": {
-        "from": "2026-05-01",
-        "to": "2026-05-15"
-      },
-      "segments": [],
-      "remainder": null,
-      "totalUsd": 0,
-      "detailFrom": null,
-      "detailNote": null
-    },
-    "session_economics": {
-      "sessions": 4,
-      "medianUsd": 55.5,
-      "p90Usd": 205,
-      "topShare": {
-        "n": 3,
-        "pct": 98.1
-      },
-      "arm": "otel"
-    },
     "model_mix": {
       "rows": [
         {
@@ -1699,21 +1681,6 @@
         "state": "current"
       }
     },
-    "engagement": {
-      "claude": {
-        "sessions": 4,
-        "active_days": 3,
-        "web_searches": 0,
-        "surfaces": [
-          {
-            "tool": "claude-code",
-            "usd": "368.00"
-          }
-        ],
-        "web_searches_note": null
-      },
-      "copilot": null
-    },
     "provider_truth": {
       "month": "2026-05",
       "mtd_usd": "350.00",
@@ -1725,6 +1692,7 @@
         "is_projection": true
       }
     },
+    "own_copilot_usage": true,
     "page_freshness": {
       "telemetry_minutes_ago": "<stable>",
       "aggregate_minutes_ago": null,
@@ -1756,7 +1724,23 @@
       "connected": 0,
       "nonConnected": 0,
       "stale": false
-    }
+    },
+    "by_tool": {
+      "total_usd": "373.00",
+      "tools": [
+        {
+          "tool": "claude",
+          "usd": "368.00",
+          "active_days": 3
+        },
+        {
+          "tool": "github-copilot",
+          "usd": "5.00",
+          "active_days": 1
+        }
+      ]
+    },
+    "copilot_reported": false
   },
   "range-settled": {
     "headline": {
@@ -1779,6 +1763,20 @@
         },
         "quota_is_guide": true
       }
+    },
+    "allowance_ask": {
+      "month": "2026-05",
+      "allowance_usd": "100.00",
+      "total_usd": "5.00",
+      "open_usd": "5.00",
+      "asked": false,
+      "tools": [
+        {
+          "tool": "github-copilot",
+          "open_usd": "5.00"
+        }
+      ],
+      "steps": []
     },
     "disclosure": {
       "attributed_usage_usd": "373.00",
@@ -1821,6 +1819,8 @@
       "quota_usd": "100.00",
       "base_allowance_usd": "100.00",
       "allocation_usd": "0.00",
+      "quota_used_usd": "373.00",
+      "quota_assigned_usd": "0.00",
       "run_rate": {
         "projected_month_end_usd": "760.53",
         "days_elapsed": 15,
@@ -1966,7 +1966,6 @@
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
-    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -1983,6 +1982,7 @@
         {
           "key": "attributed",
           "value_usd": "13.00",
+          "floor_usd": "13.00",
           "delta_pct": null,
           "delta_empty_reason": "month-on-month shows only under a month window",
           "spark": [
@@ -2104,27 +2104,6 @@
         }
       ]
     },
-    "context_residency": {
-      "window": {
-        "from": "2026-04-01",
-        "to": "2026-04-30"
-      },
-      "segments": [],
-      "remainder": null,
-      "totalUsd": 0,
-      "detailFrom": null,
-      "detailNote": null
-    },
-    "session_economics": {
-      "sessions": 1,
-      "medianUsd": 13,
-      "p90Usd": 13,
-      "topShare": {
-        "n": 3,
-        "pct": 100
-      },
-      "arm": "otel"
-    },
     "model_mix": {
       "rows": [
         {
@@ -2162,21 +2141,6 @@
         "state": "current"
       }
     },
-    "engagement": {
-      "claude": {
-        "sessions": 1,
-        "active_days": 1,
-        "web_searches": 0,
-        "surfaces": [
-          {
-            "tool": "claude-code",
-            "usd": "13.00"
-          }
-        ],
-        "web_searches_note": null
-      },
-      "copilot": null
-    },
     "provider_truth": {
       "month": "2026-05",
       "mtd_usd": "350.00",
@@ -2188,6 +2152,7 @@
         "is_projection": true
       }
     },
+    "own_copilot_usage": true,
     "page_freshness": {
       "telemetry_minutes_ago": "<stable>",
       "aggregate_minutes_ago": null,
@@ -2222,6 +2187,17 @@
       "connected": 0,
       "nonConnected": 0,
       "stale": false
-    }
+    },
+    "by_tool": {
+      "total_usd": "13.00",
+      "tools": [
+        {
+          "tool": "claude",
+          "usd": "13.00",
+          "active_days": 1
+        }
+      ]
+    },
+    "copilot_reported": false
   }
 }

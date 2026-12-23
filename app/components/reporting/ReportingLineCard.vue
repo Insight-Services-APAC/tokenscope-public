@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import DriversTable from './DriversTable.vue'
+import { gapNote, partialText } from './charge-text'
 import { usePagedPeople } from '../../composables/usePagedPeople'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { useReportingLineStamp } from '../../composables/useReportingLineStamp'
@@ -68,17 +69,35 @@ const {
 })
 
 const hidden = computed(() => props.wrapped && raw.value != null && !(raw.value as Wrapped).hasReports)
-const report = computed<ReportingLineReport | null>(() => {
+// why(invariant): the table adds plain numbers, so a group with no price adds nothing and says Unknown in words.
+type TableReport = Omit<ReportingLineReport, 'rows'> & { rows: DriverRow[] }
+const forTable = (r: ReportingLineReport): TableReport => ({
+  ...r,
+  rows: r.rows.map((x) => {
+    const { text } = partialText(x.usd, x.chargeIncomplete)
+    return { ...x, usd: x.usd ?? 0, ...(text ? { usdText: text } : {}) }
+  }),
+})
+
+const report = computed<TableReport | null>(() => {
   const v = raw.value
   if (!v) return null
-  return props.wrapped ? ((v as Wrapped).report ?? null) : (v as ReportingLineReport)
+  const r = props.wrapped ? (v as Wrapped).report : (v as ReportingLineReport)
+  return r ? forTable(r) : null
+})
+
+// why(invariant): from the rows as well, because a group can lack a price though the total does not.
+const partialNote = computed(() => {
+  const v = raw.value
+  const r = props.wrapped ? (v as Wrapped | null)?.report : (v as ReportingLineReport | null)
+  return gapNote([r?.chargeIncomplete, ...(r?.rows ?? []).map((x) => x.chargeIncomplete)])
 })
 
 const paged = usePagedPeople<{ rows: DriverRow[]; people?: ReportingLineReport['people'] }>({
   first: report,
   fetchPage: async (p) =>
     await $fetch<ReportingLineReport | Wrapped>(props.endpoint, { query: { ...query.value, ...p } }).then(
-      (r) => (props.wrapped ? ((r as Wrapped).report as ReportingLineReport) : (r as ReportingLineReport)),
+      (r) => forTable(props.wrapped ? ((r as Wrapped).report as ReportingLineReport) : (r as ReportingLineReport)),
     ),
   scopeKey: () => JSON.stringify(query.value),
 })
@@ -211,7 +230,8 @@ const checkWords = computed(() => {
 
       <DriversTable
         :rows="showRows"
-        :headline-usd="report.headlineUsd"
+        :headline-usd="report.headlineUsd ?? 0"
+        :headline-text="partialText(report.headlineUsd, report.chargeIncomplete).text"
         :sumback-label="`the ${windowLabel.toLowerCase()} total`"
         denominator-label="the report total"
         share-in-head
@@ -233,6 +253,7 @@ const checkWords = computed(() => {
         @retry="paged.retry()"
         @drill="drillInto"
       />
+      <p v-if="partialNote" class="mt-2 text-[12px] text-carbon-2" :data-testid="`${testid}-partly-priced`">{{ partialNote }}</p>
       <p
         v-if="!showRows.length"
         class="text-xs text-carbon-3 italic py-4 text-center"

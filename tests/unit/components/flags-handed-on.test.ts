@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
-import FlagsHandedOn, { type HandedOnFlag } from '../../../app/components/home/FlagsHandedOn.vue'
+import FlagsHandedOn, { type HandedOnFlag } from '../../../app/components/usage/FlagsHandedOn.vue'
 
 const STUBS = { UiCard: { template: '<section v-bind="$attrs"><slot /></section>' }, UiEyebrow: { template: '<h2><slot /></h2>' } }
 

@@ -10,7 +10,7 @@ import {
   type AudienceKind,
   type CampaignOptionsBody,
 } from '#shared/finops/campaigns'
-import { FINOPS_MIN_GROUP } from '#shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE } from '#shared/finops/levers'
 import { CAMPAIGN_ASK_MAX, CAMPAIGN_NAME_MAX } from '#shared/schemas/finops-campaign'
 import UiButton from '../ui/Button.vue'
 import { formatDay } from '../../utils/finops-format'
@@ -37,7 +37,7 @@ const emit = defineEmits<{ submit: [form: CampaignFormState] }>()
 
 const form = ref<CampaignFormState>({ ...props.initial })
 const tried = ref(false)
-const errors = computed(() => formErrors(form.value, props.initial))
+const errors = computed(() => formErrors(form.value))
 const shown = (k: keyof CampaignFormState) => (tried.value ? errors.value[k] : undefined)
 
 const leverMeasures = computed(() => {
@@ -72,7 +72,7 @@ const audienceChoices = computed<{ id: string; label: string; disabled?: boolean
       return props.options.groups.map((g) => ({
         id: g.oid,
         label: `Reporting line of ${g.name}, ${g.people} ${g.people === 1 ? 'person' : 'people'}`,
-        disabled: g.people < FINOPS_MIN_GROUP,
+        disabled: g.people < CAMPAIGN_MIN_AUDIENCE,
       }))
     default:
       return []
@@ -231,14 +231,14 @@ const kindLabel = (k: AudienceKind) => AUDIENCE_KIND_LABEL[k]
           <label for="cf-audience" class="text-[12px] font-semibold text-carbon">{{ kindLabel(form.audienceKind) }}</label>
           <select id="cf-audience" v-model="form.audienceId" :class="[inputClass, border('audienceId')]" :aria-invalid="!!shown('audienceId')" aria-describedby="cf-audience-hint cf-audience-error" data-testid="campaign-form-audience-id">
             <option value="" disabled>Choose one</option>
-            <option v-for="c in audienceChoices" :key="c.id" :value="c.id" :disabled="c.disabled">{{ c.label }}{{ c.disabled ? `, too small (fewer than ${FINOPS_MIN_GROUP})` : '' }}</option>
+            <option v-for="c in audienceChoices" :key="c.id" :value="c.id" :disabled="c.disabled">{{ c.label }}{{ c.disabled ? `, too small (fewer than ${CAMPAIGN_MIN_AUDIENCE})` : '' }}</option>
           </select>
           <p id="cf-audience-error" class="text-xs text-rag-red m-0 mt-1">{{ shown('audienceId') }}</p>
         </div>
         <p id="cf-audience-hint" class="text-xs text-carbon-2 m-0 mt-3">
           <template v-if="form.audienceKind === 'project'">A project audience counts its {{ PROJECT_AUDIENCE_NOTE }}. </template>
           <template v-if="form.audienceKind === 'group'">A reporting line is the manager and everyone under them. </template>
-          {{ MEMBERSHIP_NOTE }} An audience needs at least {{ FINOPS_MIN_GROUP }} people.
+          {{ MEMBERSHIP_NOTE }} An audience needs at least {{ CAMPAIGN_MIN_AUDIENCE }} people.
         </p>
       </UiCard>
     </template>

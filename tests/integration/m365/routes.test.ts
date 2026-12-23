@@ -337,6 +337,14 @@ describe('seats', () => {
     expect(all.total).toBe(3)
   })
 
+  it('records each page of the idle list with counts and no name, and nothing for a reader it refuses', async () => {
+    const before = (await audits('microsoft-idle-seats-opened')).length
+    await idleGet(routeEvent({ method: 'GET', session: platform(), query: { limit: '1' } }))
+    await idleGet(routeEvent({ method: 'GET', session: adminA() }))
+    expect(await status(idleGet(routeEvent({ method: 'GET', session: devA() })))).toBe(403)
+    expect((await audits('microsoft-idle-seats-opened')).slice(before)).toEqual([{ people: 1, total: 3 }, { people: 1, total: 1 }])
+  })
+
   it('the idle list is paged by keyset and searchable on the server (P10)', async () => {
     type Page = { people: Array<{ name: string }>; total: number; matched: number; nextCursor: string | null }
     const seen: string[] = []

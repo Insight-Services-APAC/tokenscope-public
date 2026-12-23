@@ -4,7 +4,7 @@ import { claudeSurfaceAdapter, CLAUDE_CODE_TOOL } from './surface'
 import { githubSurfaceAdapter, COPILOT_CLI_TOOL, COPILOT_AGENT_TOOL } from './github-surface'
 import { microsoftSurfaceAdapter, M365_COPILOT_TOOL } from './microsoft-surface'
 
-import { openaiSurfaceAdapter, CODEX_TOOL } from './openai-surface'
+import { openaiSurfaceAdapter, CODEX_TOOL, OPENAI_BILL_PRODUCTS, OPENAI_LANE } from './openai-surface'
 
 const REGISTRY = buildLaneRegistry([claudeSurfaceAdapter, githubSurfaceAdapter, microsoftSurfaceAdapter, openaiSurfaceAdapter])
 
@@ -45,8 +45,11 @@ const LANE_SELF: Readonly<Record<string, Vendor>> = Object.fromEntries(
   VENDOR_LANES.map((lane) => [lane, lane]),
 )
 
+// why(invariant): OpenAI's bill has products no usage carries, so they join the lane only when a charge is read, never in the usage lane SQL.
+const BILL_ONLY_LANE: Readonly<Record<string, Vendor>> = Object.fromEntries(OPENAI_BILL_PRODUCTS.map((p) => [p, OPENAI_LANE]))
+
 export function chargeToVendor(value: string | null): Vendor {
-  return (value && (LANE_SELF[value] ?? TOOL_TO_LANE[value])) || 'other'
+  return (value && (LANE_SELF[value] ?? TOOL_TO_LANE[value] ?? BILL_ONLY_LANE[value])) || 'other'
 }
 
 export function laneListSql(lanes: readonly string[]): SQL {

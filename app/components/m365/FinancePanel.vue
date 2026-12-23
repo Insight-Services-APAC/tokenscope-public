@@ -7,6 +7,7 @@ import { useM365 } from '../../composables/useM365'
 import { formatUsd } from '../../utils/money'
 import { formatCredits, type M365FinanceBody } from './types'
 import { monthLabel } from '../reporting/window-labels'
+import { microsoftServiceName } from '#shared/reports/microsoft-page'
 
 const props = defineProps<{ month: string }>()
 
@@ -15,9 +16,6 @@ const { data, absent, ready, failed, loading } = useM365<M365FinanceBody>('/api/
 const m = computed(() => (ready.value ? data.value : null))
 const maxDay = computed(() => Math.max(1, ...(m.value?.days ?? []).map((d) => d.credits ?? 0)))
 const serviceTotal = computed(() => (m.value?.services ?? []).reduce((a, s) => a + s.credits, 0))
-
-const SERVICE_NAMES: Record<string, string> = { cowork: 'Cowork', workiq: 'Work IQ', copilotchat: 'Copilot Chat', copilotstudio: 'Copilot Studio' }
-const serviceName = (id: string) => SERVICE_NAMES[id.toLowerCase().replace(/[^a-z]/g, '')] ?? id
 
 const SHADES = ['var(--lane-m365)', '#2fa89b', '#6cc4ba', '#a8ddd6']
 const shade = (i: number) => SHADES[Math.min(i, SHADES.length - 1)]
@@ -109,7 +107,7 @@ const dayLabel = (d: { day: string; state: string; credits: number | null }) =>
             <ul class="text-sm" data-testid="m365-services">
               <li v-for="(s, i) in m.services" :key="s.serviceId" class="flex items-center gap-2">
                 <span class="inline-block w-2.5 h-2.5 rounded-sm" :style="{ background: shade(i) }" aria-hidden="true" />
-                <span class="flex-1">{{ serviceName(s.serviceId) }}</span>
+                <span class="flex-1">{{ microsoftServiceName(s.serviceId) }}</span>
                 <span class="tabular-nums">{{ formatCredits(s.credits) }}</span>
               </li>
             </ul>

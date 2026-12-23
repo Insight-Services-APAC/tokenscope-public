@@ -3,6 +3,7 @@
 import AdminResultToast from '../../../components/admin/AdminResultToast.vue'
 import { useResultToast } from '../../../composables/useResultToast'
 import { fmtInstant } from '../../../composables/useFormat'
+import { chargeText } from '../../../components/reporting/charge-text'
 import { formatMonthWords } from '#shared/format/month-words'
 import { lifecycleWarnings } from '#shared/override-warnings'
 import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
@@ -158,7 +159,8 @@ interface TeammateRow extends Record<string, unknown> {
   department: string | null
   company_name: string | null
   directory_captured_at: string | null
-  spend_usd: string
+  spend_usd: string | null
+  spend_incomplete?: true
 }
 interface TeammatesResp {
   teammates: TeammateRow[]
@@ -423,7 +425,7 @@ const teammateColumns = computed(() => [
     sortable: true,
     align: 'right' as const,
     sortValue: (row: Record<string, unknown>) => Number(row.spend_usd ?? 0),
-    render: (row: Record<string, unknown>) => money.format(Number(row.spend_usd ?? 0)),
+    render: (row: Record<string, unknown>) => row.spend_incomplete ? chargeText(row.spend_usd === null ? null : Number(row.spend_usd), true) : money.format(Number(row.spend_usd ?? 0)),
   },
   {
     key: 'uses_tokenscope',

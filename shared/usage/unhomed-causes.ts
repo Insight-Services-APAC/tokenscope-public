@@ -3,6 +3,7 @@ export const UNHOMED_CAUSES = [
   'region-no-unit',
   'no-cost-owning-ancestor',
   'pooled-copilot',
+  'openai-unmatched',
 ] as const
 
 export type UnhomedCause = (typeof UNHOMED_CAUSES)[number]

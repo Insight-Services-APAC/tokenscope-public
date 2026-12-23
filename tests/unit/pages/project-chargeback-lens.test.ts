@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref, type Ref } from 'vue'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
+import { fmtUtcDay } from '../../../app/composables/useFormat'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
 import type {
   MeProjectChargebackResponse,
@@ -74,26 +75,6 @@ const memberUsage = (over: Payload = {}): Payload => ({
   window,
   budget: { window_cost_usd: '400.00', allocation_usd: '1000.00' },
   velocity: { current_week_usd: '10.00', trailing_mean_usd: '1.00', delta_pct: 2, is_flagged: true },
-  series_by_model: [],
-  burn: {
-    window_days: 30,
-    from: '2026-07-11',
-    settled_to: '2026-08-09',
-    to: '2026-08-10',
-    series_by_model: [],
-    advisory_cost_usd: '0.00',
-    advisory_uncovered_days: 0,
-    advisory_basis: 'otel-aggregate-all-identities',
-  },
-  mix: {
-    by_model: [{ key: 'claude-fable-5', label: 'claude-fable-5', cost_usd: '400.00', tokens: 1, gap_reason: null }],
-    by_activity: [{ activity: 'feature-dev', cost_usd: '400.00', tokens: 1 }],
-  },
-  hero: {
-    active_members: 2,
-    assigned_members: 2,
-    deltas: { basis: 'vs last month', empty_reason: null, spend_pct: null, burn_pct: null, active_members_abs: null, untagged_pct: null },
-  },
   lane_coverage: {
     otel_usd: '400.00',
     reconciled_usd: '0.00',
@@ -102,29 +83,31 @@ const memberUsage = (over: Payload = {}): Payload => ({
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2 },
   untagged_pressure: { conversations: 2, cost_usd: '20.00', tokens: 0 },
-  page_freshness: { aggregate_minutes_ago: 5 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
   coverage: null,
   lane: 'usage',
   ...over,
 })
 
-const reportsUsage = (): Payload => ({
+const reportsUsage = (over: Payload = {}): Payload => ({
   project: { id: project.id, code: project.code, display_name: project.display_name },
   admitted_by: 'region-wide',
   scope: { src: null },
   window,
-  budget: { window_cost_usd: '400.00', allocation_usd: '0.00', burn_per_day_usd: '40.00' },
-  mix: { by_model: [] },
+  budget: { window_cost_usd: '400.00', allocation_usd: '0.00' },
   contribution: {
     named: [],
     remainder: { members: 0, label: 'Everyone else', cost_usd: '0.00' },
+    assigned: [],
+    assigned_usd: '0.00',
+    assigned_people: 0,
     rows_total_usd: '400.00',
   },
   meta: { providerStates: [], coverage: null },
   lane: 'usage',
+  ...over,
 })
 const reportsChargeback = (canDrill = false): ReportsProjectChargebackResponse => ({
   project: { id: project.id, code: project.code, display_name: project.display_name },
@@ -146,15 +129,13 @@ const reportsChargeback = (canDrill = false): ReportsProjectChargebackResponse =
 
 const STUBS = {
   ProjectAssignmentsCard: true,
-  UiPageHead: { template: '<div><slot name="actions" /></div>' },
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
   UiEyebrow: { template: '<div><slot /></div>' },
-  UiEmptyState: true,
+  UiEmptyState: { props: ['headline'], template: '<p data-testid="empty-state">{{ headline }}</p>' },
   UiButton: { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
   NuxtLink: { template: '<a><slot /></a>' },
   DateRangeControl: { template: '<div data-testid="date-range-control" />' },
-  UsageWindowToggle: true,
   ChartsStackedBars: {
     props: ['rows', 'windowDays', 'endDay', 'partialDay'],
     template:
@@ -176,7 +157,9 @@ const fmtTimeAgo = () => 'just now'
 interface MountOpts {
   member: Payload | MeProjectChargebackResponse | null
   reports?: Payload | ReportsProjectChargebackResponse | null
+  outlook?: Payload
   teammateGrant?: 'none' | 'people-scope'
+  projectGrant?: 'membership' | 'member-in-scope' | 'region-wide'
   src?: string
   urlLane?: 'usage' | 'chargeback'
 }
@@ -184,10 +167,13 @@ interface MountOpts {
 async function mountPage(opts: MountOpts) {
   const laneRef: Ref<'usage' | 'chargeback'> = ref(opts.urlLane ?? 'usage')
   const queries: Record<string, Record<string, unknown>> = {}
+  const readReports = vi.fn()
   vi.stubGlobal('fmtUsd', fmtUsd)
   vi.stubGlobal('fmtPct', fmtPct)
   vi.stubGlobal('fmtTokens', fmtTokens)
   vi.stubGlobal('fmtTimeAgo', fmtTimeAgo)
+  vi.stubGlobal('fmtUtcDay', fmtUtcDay)
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref(null), refresh: vi.fn() }))
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {} }))
   vi.stubGlobal('useRouter', () => ({ replace: vi.fn() }))
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: T1 }), ensure: async () => {} }))
@@ -206,12 +192,15 @@ async function mountPage(opts: MountOpts) {
     (url: string | (() => string), o?: { query?: { value?: Record<string, unknown> } }) => {
       const u = typeof url === 'function' ? url() : url
       if (u === '/api/v1/reports/meta') {
-        return { data: ref({ drill: { teammate: opts.teammateGrant ?? 'none', project: 'region-wide' } }) }
+        return { data: ref({ drill: { teammate: opts.teammateGrant ?? 'none', project: opts.projectGrant ?? 'region-wide' } }) }
       }
       const isReports = u.startsWith('/api/v1/reports/project/')
-      if (o?.query && !u.endsWith('/outlook') && !u.endsWith('/agents') && !u.endsWith('/work-items') && !u.endsWith('/spend-lines')) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
+      if (o?.query && !u.endsWith('/outlook') && !u.endsWith('/agents') && !u.endsWith('/work-items')) queries[isReports ? 'reports' : 'member'] = o.query as Record<string, unknown>
+      if (opts.outlook && u.endsWith('/outlook')) {
+        return { data: ref({ sentence: 'ok', agents_linked: 0, ...opts.outlook }), pending: ref(false), error: ref(null), refresh: vi.fn() }
+      }
       if (isReports) {
-        return { data: ref(opts.reports ?? null), pending: ref(false), error: ref(null), refresh: vi.fn() }
+        return { data: ref(opts.reports ?? null), pending: ref(false), error: ref(null), refresh: u.endsWith('/ACME-1') ? readReports : vi.fn() }
       }
       return {
         data: ref(opts.member),
@@ -225,32 +214,29 @@ async function mountPage(opts: MountOpts) {
     components: { ProjectPage },
     template: '<Suspense><ProjectPage /></Suspense>',
   })
-  const w = mount(Parent, { global: { stubs: STUBS, mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo } } })
+  const stubs = opts.outlook ? { ...STUBS, ProjectOutlook: { template: '<div data-testid="project-outlook" />' } } : STUBS
+  const w = mount(Parent, { global: { stubs, mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo } } })
   await flushPromises()
   const queryOf = (k: 'member' | 'reports') => (queries[k] as unknown as { value: Record<string, unknown> }).value
-  return { w, laneRef, queryOf }
+  return { w, laneRef, queryOf, readReports }
 }
 
-const MEMBER_USAGE_ONLY = [
-  'project-hero-band',
-  'velocity-flag',
-  'burn-card',
-  'proj-top-models',
-  'proj-activity-strip',
-  'untagged-pressure',
-  'team-card',
-]
+const openMore = (w: VueWrapper) => w.find('[data-testid="project-more"]').trigger('click')
+const captionOf = (w: VueWrapper) => w.find('button[aria-label="About these figures"] + [data-testid="info-dot-popover"]').text()
+const PROJECT_FRAME = { kind: 'project', from: '2026-06-01', to: '2026-12-31', today: '2026-08-15', since_label: 'since 1 June' }
+
+const MEMBER_USAGE_ONLY = ['project-outlook', 'velocity-flag', 'project-people', 'untagged-pressure']
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('/projects/[code] — the lens toggle', () => {
-  it('renders the toggle at member depth, attributed by default, with the project caption', async () => {
+describe('/projects/[code]: the lens toggle', () => {
+  it('renders the toggle at member depth, attributed by default, with the project caption beside it', async () => {
     const { w } = await mountPage({ member: memberUsage() })
     expect(w.find('[data-testid="lane-toggle"]').exists()).toBe(true)
     expect(w.find('[data-testid="lane-usage"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-testid="lane-caption"]').text()).toBe(PROJECT_LENS_COPY.usage.caption)
+    expect(captionOf(w)).toContain(PROJECT_LENS_COPY.usage.caption)
   })
 
   it('a click requests the chargeback lane, and the fetch query carries it', async () => {
@@ -267,28 +253,23 @@ describe('/projects/[code] — the lens toggle', () => {
     const { w } = await mountPage({ member: legacy, urlLane: 'chargeback' })
     expect(w.find('[data-testid="lane-usage"]').attributes('aria-pressed')).toBe('true')
     expect(w.find('[data-testid="proj-chargeback"]').exists()).toBe(false)
-    expect(w.find('[data-testid="project-hero-band"]').exists()).toBe(true)
+    expect(w.find('[data-testid="project-people"]').exists()).toBe(true)
   })
 })
 
-describe('/projects/[code] member depth — usage lane', () => {
-  it('shows the §A cards and no chargeback body; the pill no longer says chargeback is impossible', async () => {
+describe('/projects/[code] member depth, usage lane', () => {
+  it('shows the §A cards and no chargeback body', async () => {
     const { w } = await mountPage({ member: memberUsage() })
     for (const id of MEMBER_USAGE_ONLY) expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(true)
     expect(w.find('[data-testid="proj-chargeback"]').exists()).toBe(false)
-    expect(w.find('[data-testid="proj-lane-pill"]').text()).toBe('Attributed usage')
-    expect(w.text()).not.toContain('never shows chargeback')
-    expect(w.text()).toContain('Switch to Chargeback')
   })
 })
 
-describe('/projects/[code] member depth — chargeback lane', () => {
+describe('/projects/[code] member depth, chargeback lane', () => {
   it('shows the total with its settling label, the daily bars and the contributors', async () => {
     const { w } = await mountPage({ member: memberChargeback(), urlLane: 'chargeback' })
     expect(w.find('[data-testid="lane-chargeback"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-testid="lane-caption"]').text()).toBe(
-      'Bill dollars split by what was tagged; untagged spend is on no project.',
-    )
+    expect(captionOf(w)).toContain('Bill dollars split by what was tagged; untagged spend is on no project.')
     expect(w.find('[data-testid="proj-cb-total"]').text()).toBe('$123.45')
     const chip = w.find('[data-testid="proj-cb-settling-anthropic"]')
     expect(chip.exists()).toBe(true)
@@ -304,14 +285,14 @@ describe('/projects/[code] member depth — chargeback lane', () => {
     const named = w.findAll('[data-testid="proj-cb-contributor"]')
     expect(named.map((r) => r.text())).toEqual(['Priya Iyer$80.00', 'Ben Ali$30.00', 'kim@example.com$13.45'])
     expect(w.find('[data-testid="proj-cb-remainder"]').exists()).toBe(false)
-    expect(w.find('[data-testid="proj-lane-pill"]').text()).toBe('Chargeback')
   })
 
   it('hides every §A-only card, with one line saying why', async () => {
     const { w } = await mountPage({ member: memberChargeback(), urlLane: 'chargeback' })
     for (const id of MEMBER_USAGE_ONLY) expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(false)
-    expect(w.findAll('[data-testid^="tile-"]')).toHaveLength(0)
-    expect(w.find('[data-testid="proj-cb-hidden-cards"]').text()).toContain('hidden under chargeback')
+    expect(w.find('[data-testid="proj-cb-hidden-cards"]').text().replace(/\s+/g, ' ')).toBe(
+      'The budget, tools, kinds of work and sessions measure attributed usage, not the bill, so they are hidden under chargeback.',
+    )
   })
 
   it('carries the Copilot and untagged notes', async () => {
@@ -320,7 +301,7 @@ describe('/projects/[code] member depth — chargeback lane', () => {
       'Copilot is billed per Business Unit, not per project.',
     )
     expect(w.find('[data-testid="proj-cb-untagged-note"]').text()).toBe(
-      'Untagged spend is not on any project until it is tagged in the worklist.',
+      'Untagged spend is not on any project until someone tags it from their to-do list.',
     )
   })
 
@@ -329,6 +310,8 @@ describe('/projects/[code] member depth — chargeback lane', () => {
     const csv = w.find('[data-testid="proj-cb-contributors"] [data-testid="csv-export"]')
     expect(csv.attributes('data-lane')).toBe('chargeback')
     expect(csv.attributes('data-filename')).toBe('tokenscope-project-ACME-1-team-chargeback-2026-08.csv')
+    await openMore(w)
+    expect(w.findAll('[data-testid="csv-export"]')).toHaveLength(1)
   })
 
   it('a cou-owner gets the total over member_count, no named rows and no CSV export', async () => {
@@ -339,16 +322,18 @@ describe('/projects/[code] member depth — chargeback lane', () => {
     expect(w.find('[data-testid="proj-cb-contributors"]').exists()).toBe(true)
     expect(w.findAll('[data-testid="proj-cb-contributor"]')).toHaveLength(0)
     expect(w.find('[data-testid="proj-cb-remainder"]').text()).toBe('3 teammates$123.45')
+    await openMore(w)
     expect(w.find('[data-testid="csv-export"]').exists()).toBe(false)
   })
 })
 
-describe('/projects/[code] — budgets do not follow the reporting lens', () => {
+describe('/projects/[code]: budgets do not follow the reporting lens', () => {
   it('a PM gets Manage and its drawer under chargeback, as under usage', async () => {
     for (const urlLane of ['usage', 'chargeback'] as const) {
       const v = { ...viewer, can_manage: true }
       const member = urlLane === 'chargeback' ? { ...memberChargeback(), viewer: v } : memberUsage({ viewer: v })
       const { w } = await mountPage({ member, urlLane })
+      await openMore(w)
       expect(w.find('[data-testid="project-request-budget"]').exists(), urlLane).toBe(false)
       await w.find('[data-testid="project-manage-open"]').trigger('click')
       expect(w.find('[data-testid="project-manage-drawer"] [data-testid="project-manage"]').exists(), urlLane).toBe(true)
@@ -359,6 +344,9 @@ describe('/projects/[code] — budgets do not follow the reporting lens', () => 
     for (const urlLane of ['usage', 'chargeback'] as const) {
       const member = urlLane === 'chargeback' ? memberChargeback() : memberUsage()
       const { w } = await mountPage({ member, urlLane })
+      expect(w.find('[data-testid="project-request-budget"]').exists(), urlLane).toBe(urlLane === 'usage')
+      await openMore(w)
+      expect(w.findAll('[data-testid="project-request-budget"]'), urlLane).toHaveLength(1)
       expect(w.find('[data-testid="project-manage-open"]').exists(), urlLane).toBe(false)
       await w.find('[data-testid="project-request-budget"]').trigger('click')
       expect(w.find('[data-testid="project-request-drawer"] [data-testid="budget-request-card"]').exists(), urlLane).toBe(true)
@@ -368,6 +356,8 @@ describe('/projects/[code] — budgets do not follow the reporting lens', () => 
   it('a viewer admitted by a reports grant sees neither button', async () => {
     for (const reports of [reportsUsage(), reportsChargeback()]) {
       const { w } = await mountPage({ member: null, reports })
+      await openMore(w)
+      expect(w.find('[data-testid="print-button"]').exists()).toBe(true)
       expect(w.find('[data-testid="project-manage-open"]').exists()).toBe(false)
       expect(w.find('[data-testid="project-request-budget"]').exists()).toBe(false)
     }
@@ -375,44 +365,86 @@ describe('/projects/[code] — budgets do not follow the reporting lens', () => 
 })
 
 describe('/projects/[code] reports depth', () => {
-  it('usage lane: the toggle renders and the pill no longer sends chargeback to the Finance tab', async () => {
+  it('is read only by someone whose report access covers projects; anyone else sees not found', async () => {
+    const outside = await mountPage({ member: null, projectGrant: 'membership' })
+    expect(outside.w.find('[data-testid="empty-state"]').text()).toBe('Project not found')
+    expect(outside.w.find('[data-testid="project-more"]').exists()).toBe(false)
+    expect(outside.readReports).not.toHaveBeenCalled()
+    for (const projectGrant of ['member-in-scope', 'region-wide'] as const) {
+      expect((await mountPage({ member: null, projectGrant })).readReports, projectGrant).toHaveBeenCalled()
+    }
+  })
+
+  it('usage lane: says it is seen through report access, with the lens toggle and the people, and no chargeback body', async () => {
     const { w } = await mountPage({ member: null, reports: reportsUsage() })
-    expect(w.find('[data-testid="project-reports-band"]').exists()).toBe(true)
+    expect(w.find('[data-testid="project-sub"]').text()).toBe('ACME-1 · You see this through your report access.')
     expect(w.find('[data-testid="lane-toggle"]').exists()).toBe(true)
-    expect(w.find('[data-testid="proj-reports-lane-pill"]').text()).toBe('Attributed usage')
+    expect(w.find('[data-testid="project-reports-contribution"]').exists()).toBe(true)
     expect(w.text()).not.toContain('Finance tab')
     expect(w.find('[data-testid="proj-chargeback"]').exists()).toBe(false)
   })
 
-  it('usage lane, unpriced Microsoft month: the note beside the total and in place of the burn rate', async () => {
-    const note = 'dollars incomplete: no credit price for 2026-03'
-    const base = reportsUsage() as ReturnType<typeof reportsUsage> & { budget: Record<string, unknown> }
-    const reports = {
-      ...base,
-      budget: { ...base.budget, allocation_usd: '1000.00', burn_per_day_usd: null, dollars_incomplete: note },
-    } as unknown as Payload
-    const { w } = await mountPage({ member: null, reports })
-    expect(w.find('[data-testid="project-reports-pace"]').exists()).toBe(false)
-    expect(w.find('[data-testid="project-reports-incomplete"]').text()).toBe(note)
-    const burn = w.find('[data-testid="project-reports-burn"]')
-    expect(burn.find('[data-testid="project-reports-burn-incomplete"]').text()).toBe(note)
-    expect(burn.text()).not.toContain('$')
+  const people = (named: Payload[], members: number) => ({
+    contribution: {
+      named,
+      remainder: { members, label: `${members} members outside your scope`, cost_usd: '300.00' },
+      assigned: [],
+      assigned_usd: '0.00',
+      assigned_people: 0,
+      rows_total_usd: '400.00',
+    },
+  })
+  const priya = (canDrill: boolean) => ({ teammate_id: T1, display_name: 'Priya Iyer', cost_usd: '100.00', is_active: true, can_drill: canDrill })
+
+  it('usage lane: names only the people the reader may see, and counts the rest', async () => {
+    const { w } = await mountPage({ member: null, reports: reportsUsage(people([priya(false)], 4)) })
+    expect(w.findAll('[data-testid^="person-9a1e"]').map((x) => x.attributes('data-testid'))).toEqual([`person-${T1}`])
+    const rest = w.find('[data-testid="project-reports-remainder"]').text()
+    expect(rest).toContain('4 people outside your access')
+    expect(rest).toContain('$300.00')
+    expect(rest).not.toContain('not who used it')
   })
 
-  it('usage lane, priced: a burn rate, a pace and no incomplete note', async () => {
-    const base = reportsUsage() as ReturnType<typeof reportsUsage> & { budget: Record<string, unknown> }
-    const reports = { ...base, budget: { ...base.budget, allocation_usd: '1000.00' } } as unknown as Payload
-    const { w } = await mountPage({ member: null, reports })
-    expect(w.find('[data-testid="project-reports-pace"]').exists()).toBe(true)
-    expect(w.find('[data-testid="project-reports-incomplete"]').exists()).toBe(false)
-    expect(w.find('[data-testid="project-reports-burn"]').text()).toContain('$40.00')
+  it("usage lane: with nobody they may see, it says the access shows the project's spend and not who used it", async () => {
+    const { w } = await mountPage({ member: null, reports: reportsUsage(people([], 4)) })
+    expect(w.findAll('[data-testid^="person-"]')).toHaveLength(0)
+    const rest = w.find('[data-testid="project-reports-remainder"]').text()
+    expect(rest).toContain('4 people')
+    expect(rest).toContain("Your report access shows the project's spend, not who used it.")
+  })
+
+  it('usage lane: an opened person links to all their usage only where the server says can_drill', async () => {
+    for (const canDrill of [true, false]) {
+      const { w } = await mountPage({
+        member: null,
+        reports: reportsUsage(people([priya(canDrill)], 0)),
+        teammateGrant: 'people-scope',
+        src: 'cc:9a1e0000-0000-4000-8000-0000000000c1',
+      })
+      await w.find(`[data-testid="person-toggle-${T1}"]`).trigger('click')
+      expect(w.find('[data-testid="person-lines"]').exists(), String(canDrill)).toBe(true)
+      expect(w.find('[data-testid="drill-link"]').exists(), String(canDrill)).toBe(canDrill)
+    }
+  })
+
+  it('usage lane, unpriced Microsoft month: the note stands under the total, and only then', async () => {
+    const note = 'dollars incomplete: no credit price for 2026-03'
+    const unpriced = await mountPage({
+      member: null,
+      reports: reportsUsage({ budget: { window_cost_usd: '400.00', allocation_usd: '1000.00', dollars_incomplete: note } }),
+      outlook: { frame: PROJECT_FRAME },
+    })
+    expect(unpriced.w.find('[data-testid="people-total"]').text()).toContain('$400.00')
+    expect(unpriced.w.find('[data-testid="project-reports-incomplete"]').text()).toBe(note)
+    const priced = await mountPage({ member: null, reports: reportsUsage(), outlook: { frame: PROJECT_FRAME } })
+    expect(priced.w.find('[data-testid="people-total"]').exists()).toBe(true)
+    expect(priced.w.find('[data-testid="project-reports-incomplete"]').exists()).toBe(false)
   })
 
   it('chargeback lane: total, notes and the server-labelled remainder; §A cards hidden', async () => {
     const { w, queryOf } = await mountPage({ member: null, reports: reportsChargeback(), urlLane: 'chargeback' })
     expect(queryOf('reports').lane).toBe('chargeback')
     expect(w.find('[data-testid="lane-chargeback"]').attributes('aria-pressed')).toBe('true')
-    expect(w.find('[data-testid="proj-reports-lane-pill"]').text()).toBe('Chargeback')
     expect(w.find('[data-testid="proj-cb-total"]').text()).toBe('$123.45')
     const named = w.findAll('[data-testid="proj-cb-contributor"]')
     expect(named.map((r) => r.text())).toEqual(['Priya Iyer$100.00'])
@@ -420,13 +452,7 @@ describe('/projects/[code] reports depth', () => {
     expect(w.find('[data-testid="proj-cb-remainder"]').text()).toBe('4 members outside your scope$23.45')
     expect(w.find('[data-testid="proj-cb-copilot-note"]').exists()).toBe(true)
     expect(w.find('[data-testid="proj-cb-untagged-note"]').exists()).toBe(true)
-    for (const id of [
-      'project-reports-band',
-      'project-reports-allocation',
-      'project-reports-burn',
-      'project-reports-models',
-      'project-reports-contribution',
-    ]) {
+    for (const id of ['project-outlook', 'project-reports-contribution']) {
       expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(false)
     }
     expect(w.find('[data-testid="proj-cb-hidden-cards"]').exists()).toBe(true)

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { smtpRoute, classifySmtpError, type SmtpSettings, type SmtpTransport } from '../../../server/alerts/mail/smtp'
-import { MailRefusal, stopsTheRun, testEmailAnswer } from '../../../server/alerts/mail/refusal'
+import { MailRefusal, stopsTheRun, testEmailAnswer, setsTheMailAside } from '../../../server/alerts/mail/refusal'
 import { mailStopReasonText } from '../../../shared/alerts/mail'
 
 const created: Record<string, unknown>[] = []
@@ -147,11 +147,19 @@ describe('the SMTP route', () => {
 describe('classifying what the relay said', () => {
   const c = (o: Record<string, unknown>) => classifySmtpError(Object.assign(new Error('x'), o))
 
-  it('a "not now" (421, 450, 451, 452) waits, whatever the command', () => {
-    for (const [responseCode, command] of [[421, 'MAIL FROM'], [452, 'RCPT TO'], [451, 'DATA'], [450, 'RCPT TO'], [454, 'AUTH LOGIN']] as const) {
+  it('a "not now" (421, 450, 451, 452) waits: to the sender, the login or the connection it stops the run', () => {
+    for (const [responseCode, command] of [[421, 'MAIL FROM'], [421, 'RCPT TO'], [452, 'MAIL FROM'], [451, 'DATA'], [454, 'AUTH LOGIN']] as const) {
       const r = c({ responseCode, command })
       expect(r.reason, `${responseCode}`).toBe('temporary')
-      expect(stopsTheRun(r)).toBe(true)
+      expect([stopsTheRun(r), setsTheMailAside(r)], `${responseCode} ${command}`).toEqual([true, false])
+    }
+  })
+
+  it('a "not now" to one recipient sets that mail aside and the run goes on', () => {
+    for (const responseCode of [450, 451, 452]) {
+      const r = c({ responseCode, command: 'RCPT TO:<me@example.com>' })
+      expect(r.reason).toBe('temporary')
+      expect([stopsTheRun(r), setsTheMailAside(r)], `${responseCode}`).toEqual([false, true])
     }
     expect(c({ responseCode: 452, command: 'RCPT TO:<me@example.com>' }).detail).toBe('SMTP 452 at RCPT TO')
   })

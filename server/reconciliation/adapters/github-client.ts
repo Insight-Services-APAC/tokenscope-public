@@ -30,8 +30,14 @@ export type GithubSeat = z.infer<typeof SeatSchema>
 const SeatsPageSchema = z.object({
   total_seats: z.number().optional(),
   // why(provider): No .default([]): a 200 with no `seats` key must stay distinguishable from an empty roster, because the prune deletes on it.
-  seats: z.array(SeatSchema).optional(),
+  seats: z.array(z.unknown()).optional(),
 })
+
+// why(provider): one seat GitHub returns without an assignee must not cost everybody else theirs; it is left out and the roster counts as incomplete, so nothing is removed on its account. Only a pull where no seat on any page can be read is a changed answer and fails.
+function readableSeats(page: unknown[]): { seats: GithubSeat[]; unreadable: Error | undefined } {
+  const parsed = page.map((s) => SeatSchema.safeParse(s))
+  return { seats: parsed.flatMap((r) => (r.success ? [r.data] : [])), unreadable: parsed.find((r) => !r.success)?.error }
+}
 
 export interface SeatsPullDiagnostics {
   seats: GithubSeat[]
@@ -400,6 +406,7 @@ export class GithubCopilotClient {
     let pagesCapped = false
     let rosterIncomplete = false
     let reportedTotal: number | undefined
+    let unreadable: Error | undefined
     for (let page = 1; page <= 100; page++) {
       // why(provider): GitHub secondary rate limits are certain at seats x days serial calls: resilientFetch honours retry-after.
       const res = await resilientFetch(
@@ -414,7 +421,9 @@ export class GithubCopilotClient {
         rosterIncomplete = true
         break
       }
-      out.push(...body.seats)
+      const read = readableSeats(body.seats)
+      unreadable ??= read.unreadable
+      out.push(...read.seats)
       if (body.seats.length < 100) {
         shortPageBreak = true
         break
@@ -423,7 +432,8 @@ export class GithubCopilotClient {
         pagesCapped = true
       }
     }
-    if (reportedTotal !== undefined && out.length < reportedTotal) rosterIncomplete = true
+    if (unreadable && out.length === 0) throw unreadable
+    if (unreadable || (reportedTotal !== undefined && out.length < reportedTotal)) rosterIncomplete = true
     return { seats: out, pagesCapped, shortPageBreak, rosterIncomplete, reportedEmpty: reportedTotal === 0 && out.length === 0 }
   }
 
@@ -780,6 +790,7 @@ export class GithubCopilotClient {
     let pagesCapped = false
     let rosterIncomplete = false
     let reportedTotal: number | undefined
+    let unreadable: Error | undefined
     for (let page = 1; page <= 100; page++) {
       const res = await resilientFetch(
         `${githubApiBase()}/orgs/${encodeURIComponent(orgLogin)}/copilot/billing/seats?per_page=100&page=${page}`,
@@ -793,7 +804,9 @@ export class GithubCopilotClient {
         rosterIncomplete = true
         break
       }
-      for (const seat of body.seats) {
+      const read = readableSeats(body.seats)
+      unreadable ??= read.unreadable
+      for (const seat of read.seats) {
         out.push({
           login: seat.assignee.login,
           org: orgLogin,
@@ -809,7 +822,8 @@ export class GithubCopilotClient {
         pagesCapped = true
       }
     }
-    if (reportedTotal !== undefined && out.length < reportedTotal) rosterIncomplete = true
+    if (unreadable && out.length === 0) throw unreadable
+    if (unreadable || (reportedTotal !== undefined && out.length < reportedTotal)) rosterIncomplete = true
     return { seats: out, installed: true, pagesCapped, shortPageBreak, rosterIncomplete, reportedEmpty: reportedTotal === 0 && out.length === 0 }
   }
 

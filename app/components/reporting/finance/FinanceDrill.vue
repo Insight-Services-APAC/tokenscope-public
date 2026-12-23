@@ -15,6 +15,7 @@ import {
 } from '../drill-contract'
 import FinanceKpiTile from './FinanceKpiTile.vue'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
+import { chargeText, OPENAI_CAN_CHANGE } from '../charge-text'
 import { vendorLaneColor, VENDOR_LANE_COLORS } from '../../../composables/useChartScale'
 import { dominantLaneOf, type DominantLane } from './drill-lanes'
 import { BUDGET_LABEL } from '#shared/reports/vocabulary'
@@ -115,7 +116,7 @@ function othersTitle(b: DominantLane): string {
       {{ drill.homingNote }}
     </span>
 
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+    <div class="grid grid-cols-1 gap-3" :class="drill.openai ? 'sm:grid-cols-2 xl:grid-cols-4' : 'sm:grid-cols-3'">
       <div
         class="bg-white rounded-xl border border-calm-2/80 shadow-[0_1px_2px_rgba(62,51,45,0.03)] px-5 py-4 flex flex-col gap-1.5 min-w-0"
         data-testid="finance-drill-chargeable"
@@ -139,9 +140,9 @@ function othersTitle(b: DominantLane): string {
           <UiBadge v-else kind="vision" dot="vision" data-testid="finance-copilot-chargeback-chip">Copilot pooled net included</UiBadge>
         </div>
         <div class="text-[30px] leading-none font-extrabold tracking-[-1px] text-carbon tabular-nums">
-          {{ fmtUsd(drill.chargeableUsd) }}
+          {{ chargeText(drill.chargeableUsd, drill.chargeIncomplete) }}
         </div>
-        <div class="text-[12px] text-carbon-2">Anthropic per-teammate + Copilot pooled net</div>
+        <div class="text-[12px] text-carbon-2">Anthropic per-teammate + Copilot pooled net<template v-if="drill.openai"> + OpenAI</template></div>
         <div
           v-if="drill.copilot.unsettled"
           class="mt-0.5 text-[11px] text-rag-amber font-semibold leading-snug"
@@ -162,6 +163,13 @@ function othersTitle(b: DominantLane): string {
         :sub="drill.copilot.unclassifiedNetUsd > 0
           ? `pooled net (org → Business Unit) · + ${fmtUsd(drill.copilot.unclassifiedNetUsd)} unclassified (needs mapping, never charged)`
           : 'pooled net (org → Business Unit)'"
+      />
+      <FinanceKpiTile
+        v-if="drill.openai"
+        label="OpenAI"
+        :value="chargeText(drill.openai.chargeUsd, !drill.openai.complete)"
+        :sub="`priced usage, not an invoice. ${OPENAI_CAN_CHANGE}`"
+        data-testid="finance-drill-openai"
       />
     </div>
 

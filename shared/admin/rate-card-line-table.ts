@@ -1,15 +1,18 @@
 import { modelDisplay } from '../format/model-display'
+import type { RateCardRefresh } from './rate-refresh'
 
 export interface RateCardLine {
   unit: string
   unit_qty: string
   unit_cost_usd: string
   model: string | null
+  hand_set_at?: string | null
 }
 
 export interface RateCardLinesResponse {
   rate_card_id: string
   lines: RateCardLine[]
+  refresh?: RateCardRefresh
 }
 
 export interface RateLineCell {
@@ -38,6 +41,10 @@ const TOKEN_UNITS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'cache-read', label: 'Cache read' },
   { key: 'cache-write', label: 'Cache write' },
 ]
+
+export function rateUnitLabel(unit: string): string {
+  return TOKEN_UNITS.find((u) => u.key === unit)?.label ?? unit
+}
 
 const DECIMAL_RE = /^(\d+)(?:\.(\d+))?$/
 
@@ -82,10 +89,12 @@ export function rateLineTable(lines: readonly RateCardLine[]): RateLineTable {
   const noun = (tokensOnly ? 'token' : 'unit') + (qtyWords === '1' ? '' : 's')
   const per = qtyWords === null ? null : `${qtyWords} ${noun}`
 
+  const handSet = new Set(lines.filter((l) => l.hand_set_at).map((l) => l.model))
   const models = [...new Set(lines.map((l) => l.model))].sort((a, b) => {
     if (a === b) return 0
     if (a === null) return 1
     if (b === null) return -1
+    if (handSet.has(a) !== handSet.has(b)) return handSet.has(a) ? -1 : 1
     return a < b ? -1 : 1
   })
 

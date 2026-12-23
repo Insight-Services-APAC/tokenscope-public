@@ -94,6 +94,12 @@ const query = { month: '2026-12' }
 const mountIt = (r: WorkItemsReport | { has_work_items: false } | null | undefined, extra: Record<string, unknown> = {}) =>
   mount(ProjectWorkItems, { props: { report: r, base: '/api/v1/me/projects/APP-1', windowQuery: query, ...extra } })
 
+async function mountOpen(...args: Parameters<typeof mountIt>) {
+  const w = mountIt(...args)
+  await w.get('[data-testid="work-items-toggle"]').trigger('click')
+  return w
+}
+
 let calls: { url: string; query: Record<string, unknown> }[]
 beforeEach(() => {
   calls = []
@@ -112,8 +118,40 @@ describe('ProjectWorkItems', () => {
     }
   })
 
-  it('shows one "Not tied to a work item" row, split by activity, when only classified activity exists', () => {
-    const w = mountIt(
+  it.each([
+    ['0.00', '2 delivered, half cost under $0.01', 'under $0.01'],
+    [null, '2 delivered', 'n/a'],
+  ])('with a middle cost of %s it reads "%s"', async (median, words, tile) => {
+    const r = report()
+    const w = mountIt({ ...r, tiles: { ...r.tiles, median_cost_per_delivered_usd: median } })
+    expect(w.get('[data-testid="work-items-line"]').text()).toBe(words)
+    await w.get('[data-testid="work-items-toggle"]').trigger('click')
+    expect(w.get('[data-testid="wi-tile-median"]').text()).toContain(tile)
+  })
+
+  it('is one closed line until the reader opens it', async () => {
+    const w = mountIt(report())
+    const toggle = w.get('[data-testid="work-items-toggle"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(w.get('[data-testid="work-items-line"]').text()).toBe('2 delivered, half cost about $67.50 or less')
+    for (const id of ['work-items-tiles', 'work-items-list', 'work-items-view-use-cases', 'work-items-footnote']) {
+      expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(false)
+    }
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(w.find('[data-testid="work-items-list"]').exists()).toBe(true)
+    await toggle.trigger('click')
+    expect(w.find('[data-testid="work-items-list"]').exists()).toBe(false)
+  })
+
+  it('the closed line states no median it does not have, and says when no work item is named', () => {
+    const lineOf = (over: Partial<WorkItemsReport>) => mountIt(report(over)).get('[data-testid="work-items-line"]').text()
+    expect(lineOf({ tiles: { ...report().tiles, delivered_items: 0, median_cost_per_delivered_usd: null } })).toBe('0 delivered')
+    expect(lineOf({ classified_only: true, items: [], items_total: 0 })).toBe('no work items named')
+  })
+
+  it('shows one "Not tied to a work item" row, split by activity, when only classified activity exists', async () => {
+    const w = await mountOpen(
       report({
         classified_only: true,
         project_total_usd: '120.00',
@@ -141,9 +179,9 @@ describe('ProjectWorkItems', () => {
     expect(w.find('[data-testid="work-items-footnote"]').exists()).toBe(false)
   })
 
-  it('draws the tiles, one row per item, and the not tied row last', () => {
-    const w = mountIt(report())
-    expect(w.get('h2').text()).toBe('Cost per work item')
+  it('draws the tiles, one row per item, and the not tied row last', async () => {
+    const w = await mountOpen(report())
+    expect(w.get('h2').text()).toContain('Cost per work item')
     expect(w.get('[data-testid="wi-tile-delivered"]').text()).toContain('2')
     expect(w.get('[data-testid="wi-tile-median"]').text()).toContain('$67.50')
     expect(w.get('[data-testid="wi-tile-rework"]').text()).toContain('22%')
@@ -159,8 +197,8 @@ describe('ProjectWorkItems', () => {
     expect(w.get('[data-testid="work-item-delivered-app#1571"]').text()).toBe('Not delivered')
   })
 
-  it('uses the warning colour for rework above the line only', () => {
-    const w = mountIt(report())
+  it('uses the warning colour for rework above the line only', async () => {
+    const w = await mountOpen(report())
     expect(w.get('[data-testid="work-item-rework-app#1566"]').attributes('data-warn')).toBe('true')
     expect(w.get('[data-testid="work-item-rework-app#1566"]').classes()).toContain('text-rag-amber')
     expect(w.get('[data-testid="work-item-rework-app#1571"]').attributes('data-warn')).toBe('false')
@@ -168,24 +206,24 @@ describe('ProjectWorkItems', () => {
     expect(w.get('[data-testid="wi-tile-rework"]').text()).toContain('Above 20%')
   })
 
-  it('colours activities in the order the page uses', () => {
-    const w = mountIt(report())
+  it('colours activities in the order the page uses', async () => {
+    const w = await mountOpen(report())
     const bar = w.get('[data-testid="work-item-row-app#1566"] [data-testid="broken-down-bar"]')
     expect(bar.get('[data-segment="Development"]').attributes('style')).toContain('var(--brand-harmony)')
     expect(bar.get('[data-segment="Rework"]').attributes('style')).toContain('var(--brand-vision)')
   })
 
-  it('says how many items are left out of the list', () => {
-    const w = mountIt(report({ items_hidden: 4, hidden_usd: '9.50', items_total: 6 }))
+  it('says how many items are left out of the list', async () => {
+    const w = await mountOpen(report({ items_hidden: 4, hidden_usd: '9.50', items_total: 6 }))
     expect(w.get('[data-testid="work-items-hidden"]').text()).toContain('and 4 more work items, $9.50 in total')
   })
 
-  it('leaves out the not tied row when nothing is untied', () => {
-    expect(mountIt(report({ not_tied_usd: '0.00' })).find('[data-testid="work-item-not-tied"]').exists()).toBe(false)
+  it('leaves out the not tied row when nothing is untied', async () => {
+    expect((await mountOpen(report({ not_tied_usd: '0.00' }))).find('[data-testid="work-item-not-tied"]').exists()).toBe(false)
   })
 
   it('opens a row, reads the item for the same window, and closes it again', async () => {
-    const w = mountIt(report())
+    const w = await mountOpen(report())
     const open = w.get('[data-testid="work-item-open-app#1566"]')
     expect(open.attributes('aria-expanded')).toBe('false')
     await open.trigger('click')
@@ -208,7 +246,7 @@ describe('ProjectWorkItems', () => {
     vi.stubGlobal('$fetch', async () => {
       throw new Error('boom')
     })
-    const w = mountIt(report())
+    const w = await mountOpen(report())
     await w.get('[data-testid="work-item-open-app#1566"]').trigger('click')
     await flushPromises()
     expect(w.get('[data-testid="work-item-detail"]').text()).toContain('This work item could not be read')
@@ -216,7 +254,7 @@ describe('ProjectWorkItems', () => {
   })
 
   it('reads an open item again when the window changes, from the base it is given', async () => {
-    const w = mountIt(report(), { base: '/api/v1/reports/project/APP-1' })
+    const w = await mountOpen(report(), { base: '/api/v1/reports/project/APP-1' })
     await w.get('[data-testid="work-item-open-app#1566"]').trigger('click')
     await flushPromises()
     await w.setProps({ windowQuery: { month: '2026-11' } })
@@ -233,7 +271,7 @@ describe('ProjectWorkItems', () => {
       calls.push({ url: _url, query: opts.query })
       return new Promise<WorkItemDetail>((resolve) => pending.push(resolve))
     })
-    const w = mountIt(report())
+    const w = await mountOpen(report())
     await w.get('[data-testid="work-item-open-app#1566"]').trigger('click')
     await w.setProps({ windowQuery: { month: '2026-11' } })
     await flushPromises()
@@ -256,7 +294,7 @@ describe('ProjectWorkItems', () => {
   })
 
   it('toggles to the use case view with the frontier share marked', async () => {
-    const w = mountIt(report())
+    const w = await mountOpen(report())
     expect(w.find('[data-testid="work-items-use-cases"]').exists()).toBe(false)
     await w.get('[data-testid="work-items-view-use-cases"]').trigger('click')
     expect(w.get('[data-testid="work-items-view-use-cases"]').attributes('aria-pressed')).toBe('true')
@@ -272,13 +310,13 @@ describe('ProjectWorkItems', () => {
     expect(w.find('[data-testid="work-items-list"]').exists()).toBe(true)
   })
 
-  it('discloses the inferred share, and says none when there is none', () => {
-    expect(mountIt(report()).get('[data-testid="work-items-footnote"]').text()).toContain('25% of this spend is inferred')
-    const none = mountIt(report({ inferred_share: 0 })).get('[data-testid="work-items-footnote"]').text()
+  it('discloses the inferred share, and says none when there is none', async () => {
+    expect((await mountOpen(report())).get('[data-testid="work-items-footnote"]').text()).toContain('25% of this spend is inferred')
+    const none = (await mountOpen(report({ inferred_share: 0 }))).get('[data-testid="work-items-footnote"]').text()
     expect(none).toContain('None of it is inferred')
   })
 
-  it('writes no em dash', () => {
-    expect(mountIt(report()).text()).not.toContain('—')
+  it('writes no em dash', async () => {
+    expect((await mountOpen(report())).text()).not.toContain('—')
   })
 })

@@ -31,6 +31,11 @@ interface TeammateRow extends Record<string, unknown> {
 const select = sql`SELECT id::text AS id, email, display_name, region_id::text AS region_id,
   entra_oid, is_active, revoked_at::text AS revoked_at FROM teammate`
 
+// why(security): a row known only from a bill, or from an unconfirmed install, is an address and not yet an account.
+export function isUntiedOid(oid: string): boolean {
+  return oid.startsWith('bill:') || oid.startsWith('provisional:')
+}
+
 function assertAssignable(row: TeammateRow): void {
   if (!row.is_active) {
     throw createError({ statusCode: 422, statusMessage: 'Teammate is not active' })
@@ -50,7 +55,7 @@ export async function ensureRealIdentity(
   if (!t) throw createError({ statusCode: 404, statusMessage: 'Teammate not found' })
   assertAssignable(t)
 
-  if (!t.entra_oid.startsWith('bill:') && !t.entra_oid.startsWith('provisional:')) {
+  if (!isUntiedOid(t.entra_oid)) {
     return toResolved(t, false)
   }
   if (t.entra_oid.startsWith('provisional:')) {
@@ -61,7 +66,7 @@ export async function ensureRealIdentity(
         type: 'https://tokenscope.example.com/errors/unconfirmed-identity',
         title: 'Unconfirmed identity',
         status: 422,
-        detail: `${t.email} is an unconfirmed install-shadow (their email was claimed, not verified). They must sign in once before they can be assigned to a role that drives placement.`,
+        detail: `${t.email} connected a device but has never signed in, so their address is not confirmed. They must sign in once before they can be given a role or access.`,
       },
     })
   }
@@ -75,7 +80,7 @@ export async function ensureRealIdentity(
         type: 'https://tokenscope.example.com/errors/directory-identity',
         title: 'Directory identity not found',
         status: 422,
-        detail: `No single Entra directory user matches ${t.email}. This person can't be assigned to a role that drives placement until their identity is confirmed (they appear in the directory, or sign in once).`,
+        detail: `No single Entra directory user matches ${t.email}. This person can't be given a role or access until they appear in the directory or sign in once.`,
       },
     })
   }
@@ -132,4 +137,20 @@ export async function ensureRealIdentity(
     payload: { oid: dir.oid, email: t.email, via },
   })
   return { teammateId: t.id, email: t.email, displayName: t.display_name ?? dir.displayName, regionId: t.region_id, adopted: true }
+}
+
+// why(security): for a right kept on this very row: tie it to its directory account, and refuse when that account already has another row.
+export async function tieRowToAccount(tx: Tx, teammateId: string, actorTeammateId: string, via: string): Promise<void> {
+  const real = await ensureRealIdentity(tx, teammateId, actorTeammateId, via)
+  if (real.teammateId === teammateId) return
+  throw createError({
+    statusCode: 409,
+    statusMessage: 'Identity collision',
+    data: {
+      type: 'https://tokenscope.example.com/errors/identity-collision',
+      title: 'Identity collision',
+      status: 409,
+      detail: `${real.email} already has an account under another entry in the list. Use that entry instead.`,
+    },
+  })
 }

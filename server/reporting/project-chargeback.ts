@@ -3,9 +3,11 @@ import type { SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { UsageWindow } from './params'
 import { TEAMMATE_DRILL_FACTS_AGG } from './teammate-drill-facts'
-import { GITHUB_CHARGEABLE_LANES } from '../../shared/usage/github-surface'
-import { laneListSql } from '../../shared/usage/vendor'
 import { liveOf } from '../usage/m365-lane'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
+import { billRowsSql, spendBilled } from '../usage/spend/billed'
+import { addCharges, chargeOf, type Charge } from '../usage/spend/charge'
+import { openaiChargedUnread } from '../usage/spend/openai-unread'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -137,6 +139,8 @@ export interface BilledNotOnAProject {
   githubUsd: number
   githubChargebackEnabled: boolean
   githubPartialMonths: string[]
+  // why(provider): OpenAI's charge has no project split, so all of it is here; undefined when nothing of it is charged in the window. A charged day whose bill was not read is a charge of unknown size, for every region, because an unread day names no person.
+  openai?: Charge
 }
 
 // why(provider): the bill no project took, never spread over projects; GitHub's pool is a per-Business-Unit monthly charge, counted only for months wholly inside the window, and its unclassified lane is never chargeable.
@@ -144,7 +148,7 @@ export async function fetchBilledNotOnAProject(
   tx: Tx,
   regionIds: readonly string[],
   win: UsageWindow,
-  opts: { githubChargeback: boolean },
+  opts: { githubChargeback: boolean; today: string },
 ): Promise<BilledNotOnAProject> {
   const { start, end } = windowDates(win)
   const regions = sql`${sql.param([...regionIds])}::uuid[]`
@@ -166,19 +170,24 @@ export async function fetchBilledNotOnAProject(
   if (opts.githubChargeback) {
     const [gh] = [
       ...(await tx.execute<{ usd: string }>(sql`
-        SELECT COALESCE(SUM(c.charge_usd), 0)::text AS usd
-          FROM v_finance_chargeback_month c
-         WHERE c.tool IN (${laneListSql(GITHUB_CHARGEABLE_LANES)})
-           AND c.region_id = ANY(${regions})
-           AND c.period_month >= ${start}::date AND c.period_month < ${end}::date
-           AND (c.period_month + interval '1 month')::date <= ${end}::date`)),
+        SELECT COALESCE(SUM(c.usd), 0)::text AS usd
+          FROM (${billRowsSql({ basis: 'charged', held: 'pool', chargeable: true, window: { from: start, to: end, months: true }, scope: { where: sql`u.region_id = ANY(${regions})` }, groupBy: ['month'] })}) c
+         WHERE (c.month + interval '1 month')::date <= ${end}::date`)),
     ]
     githubUsd = Number(gh?.usd ?? 0)
   }
+  const [openai] = await spendBilled(tx, {
+    basis: 'charged', provider: OPENAI_BILL_PROVIDER, window: { from: start, to: end }, scope: { where: sql`u.region_id = ANY(${regions})` }, groupBy: ['provider'],
+  })
+  const unread = await openaiChargedUnread(tx, { from: start, to: end, today: opts.today })
+  const openaiCharge = openai || unread
+    ? addCharges(openai && chargeOf(openai.usd, openai.priced, openai.unpriced), unread ? { usd: null, complete: false } : undefined)
+    : undefined
   return {
     anthropicUsd: Number(anthropic?.usd ?? 0),
     githubUsd,
     githubChargebackEnabled: opts.githubChargeback,
     githubPartialMonths,
+    ...(openaiCharge ? { openai: openaiCharge } : {}),
   }
 }

@@ -112,6 +112,81 @@ describe('admin overview route', () => {
     expect(a.flow.settledThrough).toBe(yesterday)
   })
 
+  describe('people known only from a bill who hold a right', () => {
+    const need = (o: AdminOverview) => o.needs.find((n) => n.key === 'untied-rights')
+    const as = (id: string, role: string, region: string, path: string) => overviewHandler(ev(sessionFor(id, role, region, path))) as Promise<AdminOverview>
+    const billOnly = async (name: string, region: string, unit: string, role = 'developer') => {
+      const [tm] = await t.client<{ id: string }[]>`
+        INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+        SELECT 'bill:' || gen_random_uuid(), ${`${name}@bill.test`}, ${name}, ${role}, ${region}::uuid, id FROM org_unit WHERE code = ${unit}
+        RETURNING id::text AS id`
+      return tm!.id
+    }
+    afterEach(async () => {
+      await t.client`DELETE FROM report_access_grant`
+      await t.client`DELETE FROM project_manager_grant`
+      await t.client`DELETE FROM teammate WHERE entra_oid LIKE 'bill:%'`
+    })
+
+    it('is hidden when nobody has one, and for a right that was taken back or has ended', async () => {
+      const id = await billOnly('Ada', regionA, 'ovw_a-svc')
+      await t.client`INSERT INTO report_access_grant (teammate_id, permission, revoked_at, revoked_by) VALUES (${id}::uuid, 'finance', now(), ${platform}::uuid)`
+      await t.client`INSERT INTO report_access_grant (teammate_id, permission, expires_at) VALUES (${id}::uuid, 'operational', now() - interval '1 day')`
+      expect(need(await as(platform, 'platform-admin', regionA, 'ovw_a.svc'))).toBeUndefined()
+    })
+
+    it('names the first and what they hold, counts the rest, and shows a region admin only their region and what they can take back', async () => {
+      await billOnly('Ada', regionA, 'ovw_a-svc', 'manager')
+      const bo = await billOnly('Bo', regionB, 'ovw_b-svc')
+      await t.client`INSERT INTO report_access_grant (teammate_id, permission) VALUES (${bo}::uuid, 'finance')`
+      await t.client`INSERT INTO project_manager_grant (teammate_id) VALUES (${bo}::uuid)`
+      const all = need(await as(platform, 'platform-admin', regionA, 'ovw_a.svc'))!
+      expect(all).toMatchObject({ count: 2, label: '2 people have a role or access but have never signed in', action: { to: `/admin/users?region=${regionA}&q=Ada%40bill.test` } })
+      expect(all.detail).toMatch(/^Ada: .+, and 1 more\. /)
+      expect(need(await as(adminA, 'admin', regionA, 'ovw_a.svc'))).toMatchObject({ count: 1 })
+      expect(need(await as(adminB, 'admin', regionB, 'ovw_b.svc'))).toBeUndefined()
+      await t.client`UPDATE teammate SET role = 'developer' WHERE display_name = 'Ada'`
+      expect(need(await as(platform, 'platform-admin', regionA, 'ovw_a.svc'))).toMatchObject({
+        count: 1,
+        label: '1 person has a role or access but has never signed in',
+        detail: expect.stringContaining('Bo: report access, on the Project managers list.'),
+        action: { to: '/admin/policies/report-access' },
+      })
+    })
+
+    it('a region admin sees a project and a unit by their own region, whoever holds them, and no role they cannot take back', async () => {
+      const cy = await billOnly('Cy', regionB, 'ovw_b-svc', 'platform-admin')
+      const [p] = await t.client<{ id: string }[]>`
+        INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+        SELECT 'OVW-UNTIED', 'h-ovw-untied', 'Untied project', 'billable', region_id, id FROM org_unit WHERE code = 'ovw_a-svc' RETURNING id::text AS id`
+      await t.client`
+        INSERT INTO project_assignment (project_id, teammate_id, effective, role)
+        VALUES (${p!.id}::uuid, ${cy}::uuid, tstzrange(now() - interval '1 day', NULL), 'manager')`
+      try {
+        const a = need(await as(adminA, 'admin', regionA, 'ovw_a.svc'))!
+        expect(a).toMatchObject({ count: 1, action: { to: '/admin/projects' } })
+        expect(a.detail).toContain('Cy: manager of Untied project.')
+        expect(need(await as(adminB, 'admin', regionB, 'ovw_b.svc'))).toBeUndefined()
+        await t.client`UPDATE teammate SET role = 'developer' WHERE id = ${cy}::uuid`
+        expect(need(await as(platform, 'platform-admin', regionB, 'ovw_b.svc'))!.action.to).toBe('/admin/projects?region=all')
+        await t.client`UPDATE teammate SET role = 'platform-admin' WHERE id = ${cy}::uuid`
+
+        await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) SELECT id, ${cy}::uuid FROM org_unit WHERE code = 'ovw_a-svc'`
+        expect(need(await as(adminA, 'admin', regionA, 'ovw_a.svc'))!.action.to).toBe(`/admin/regions/${regionA}`)
+        expect(need(await as(adminB, 'admin', regionB, 'ovw_b.svc'))).toBeUndefined()
+        expect(need(await as(platform, 'platform-admin', regionA, 'ovw_a.svc'))!.detail).toMatch(/^Cy: Admin, owner of /)
+
+        await t.client`UPDATE org_unit SET retired_at = now() WHERE code = 'ovw_a-svc'`
+        expect(need(await as(adminA, 'admin', regionA, 'ovw_a.svc'))!.detail).toContain('Cy: manager of Untied project.')
+      } finally {
+        await t.client`UPDATE org_unit SET retired_at = NULL WHERE code = 'ovw_a-svc'`
+        await t.client`DELETE FROM cou_owner WHERE teammate_id = ${cy}::uuid`
+        await t.client`DELETE FROM project_assignment WHERE project_id = ${p!.id}::uuid`
+        await t.client`DELETE FROM project WHERE id = ${p!.id}::uuid`
+      }
+    })
+  })
+
   describe('the finance code count', () => {
     const need = (o: AdminOverview) => o.needs.find((n) => n.key === 'finance-code')
     const as = (id: string, role: string, region: string, path: string) => overviewHandler(ev(sessionFor(id, role, region, path))) as Promise<AdminOverview>

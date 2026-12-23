@@ -7,8 +7,6 @@ import { ref } from 'vue'
 import { REPO_TAG_COMMAND, CODEX_REPO_TAG_COMMAND } from '../../../shared/projects/repo-tag-command'
 
 const STUBS = {
-  UiCard: { template: '<div><slot /></div>' },
-  UiEyebrow: { template: '<div><slot /></div>' },
   UiCodeBlock: { props: ['code'], template: '<pre :data-testid="$attrs[\'data-testid\']">{{ code }}</pre>' },
   UiButton: { props: ['disabled'], emits: ['click'], template: '<button v-bind="$attrs" :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
 }
@@ -20,6 +18,15 @@ function stubClients(enabledClients: string[] | null) {
 }
 
 describe('Use in a repo', () => {
+  it('is a disclosure, closed until the reader opens it', () => {
+    stubClients(null)
+    const w = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })
+    const box = w.get('[data-testid="use-in-repo"]')
+    expect(box.element.tagName).toBe('DETAILS')
+    expect(box.attributes('open')).toBeUndefined()
+    expect(box.get('summary').text()).toBe('Use in a repo')
+  })
+
   it('shows the Account command and the project to pick', () => {
     stubClients(null)
     const w = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })

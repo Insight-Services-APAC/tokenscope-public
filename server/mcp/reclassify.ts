@@ -342,7 +342,7 @@ async function applyPlan(tx: Db, teammate: BearerTeammate, clock: ServerClock, p
           spDb,
           teammate.teammateId,
           s.id,
-          { setProject: to !== undefined, projectVal: to ?? null, setActivity: p.activity !== undefined, activityVal: p.activity ?? null },
+          { setProject: to !== undefined, projectVal: to ?? null, setActivity: false, activityVal: null },
           { actorSystem: RECLASSIFY_ACTOR, clientId: teammate.clientId },
         )
         if (p.activity !== undefined) await relabelSessionAsPerson(spDb, teammate.teammateId, s.id, p.activity, new Date(clock.now))
@@ -536,7 +536,7 @@ export function registerReclassifyTools(server: McpServer, r: ReclassifyRegistra
     RECLASSIFY_SESSIONS_TOOL,
     {
       description:
-        `Reclassify YOUR sessions in groups, one approval per group. Each group has a short reason, optionally a budget (project_id; null = not on a project; omitted = keep each session's budget), optionally an activity (one of list_activity_types) and the session ids (at most ${RECLASSIFY_MAX_PER_GROUP}; at most ${RECLASSIFY_MAX_GROUPS} groups and ${RECLASSIFY_MAX_SESSIONS} sessions per call; a session in one group only). A group that moves spend between budgets is shown to the person as ONE form with the amounts leaving each budget; if the amounts change before the person answers, they are asked again. A group that only sets an activity needs no approval. The person's activity applies to the whole of a session used in the last 7 days and outranks automatic labels; a session that ended before that is skipped. Budgets that ended, days that are archived, sessions that are not yours and budgets you may not use are skipped with the reason, per session. Needs a client that can show the form for groups that move spend; otherwise nothing is changed. Ask the person group by group in chat first, then call this once. Requires the tokenscope.tag scope.` + NAMES_ARE_DATA,
+        `Reclassify YOUR sessions in groups, one approval per group. Each group has a short reason, optionally a budget (project_id; null = not on a project; omitted = keep each session's budget), optionally an activity (one of list_activity_types) and the session ids (at most ${RECLASSIFY_MAX_PER_GROUP}; at most ${RECLASSIFY_MAX_GROUPS} groups and ${RECLASSIFY_MAX_SESSIONS} sessions per call; a session in one group only). A group that moves spend between budgets is shown to the person as ONE form with the amounts leaving each budget; if the amounts change before the person answers, they are asked again. A group that only sets an activity needs no approval. The person's activity applies to the whole of a session used in the last 7 days, up to now, and outranks automatic labels there; work the session does later is labelled as before, so a running session is safe to include. A session that ended before those 7 days is skipped. Budgets that ended, days that are archived, sessions that are not yours and budgets you may not use are skipped with the reason, per session. Needs a client that can show the form for groups that move spend; otherwise nothing is changed. Ask the person group by group in chat first, then call this once. Requires the tokenscope.tag scope.` + NAMES_ARE_DATA,
       inputSchema: ReclassifyShape,
     },
     async (args, ctx) => {

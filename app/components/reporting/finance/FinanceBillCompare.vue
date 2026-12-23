@@ -8,12 +8,29 @@ import { vendorLaneColor, VENDOR_LANE_COLORS } from '../../../composables/useCha
 import { foldLaneTotals, FOLDED_LANE_ID } from '../charts/fold-lanes'
 import { COPILOT_UNCLASSIFIED_LANE } from '#shared/usage/github-surface'
 import type { Vendor } from '#shared/usage/vendor'
-import type { FinanceBillCheck, FinanceCouLane } from '../finance-report-types'
+import type { FinanceBillCheck, FinancePricedLane } from '../finance-report-types'
+import type { FinanceOpenAiPanel } from '#shared/reports/finance-openai'
+import { chargeText } from '../charge-text'
+import { openaiCharged, unmatchedLine } from './openai-words'
 
 const props = defineProps<{
   check: FinanceBillCheck
   copilotPending: boolean
+  openai?: FinanceOpenAiPanel
 }>()
+
+const openaiRow = computed(() => {
+  const panel = props.openai
+  if (panel?.state !== 'read' || !openaiCharged(props.check)) return null
+  const bill = props.check.openai!
+  return {
+    usd: bill.chargedUsd,
+    text: chargeText(bill.chargedUsd, !bill.chargedComplete),
+    lines: panel.lines.map((l) => `${l.label} ${chargeText(l.usd, !l.complete)}`),
+    unmatched: unmatchedLine(panel.unmatched),
+    provisional: panel.provisionalUntil !== null,
+  }
+})
 
 interface CompareRow {
   key: string
@@ -55,9 +72,9 @@ const rows = computed<CompareRow[]>(() => {
 })
 
 const max = computed(() =>
-  rows.value.reduce((m, r) => Math.max(m, r.billUsd, r.chargebackUsd), 0),
+  rows.value.reduce((m, r) => Math.max(m, r.billUsd, r.chargebackUsd), openaiRow.value?.usd ?? 0),
 )
-const hasData = computed(() => rows.value.length > 0 || !!props.check.microsoft)
+const hasData = computed(() => rows.value.length > 0 || openaiRow.value !== null || !!props.check.microsoft)
 
 const ms = computed(() => props.check.microsoft ?? null)
 const msCredits = (n: number) => `${Math.round(n).toLocaleString('en-US')} credits`
@@ -76,11 +93,11 @@ function matched(r: CompareRow): boolean {
   return Math.abs(delta(r)) < 0.005 && !r.unsettled
 }
 
-interface RenderedLane extends FinanceCouLane {
+interface RenderedLane extends FinancePricedLane {
   foldedTitle?: string
 }
 
-function foldGroup(rows: FinanceCouLane[]): RenderedLane[] {
+function foldGroup(rows: FinancePricedLane[]): RenderedLane[] {
   const live = rows.filter((l) => l.usd !== 0)
   const folded = foldLaneTotals(
     live.map((l) => ({ lane: l.lane, label: l.label, value: l.usd })),
@@ -99,7 +116,7 @@ const copilotLanes = computed<RenderedLane[]>(() => foldGroup(props.check.copilo
 const anthropicLanes = computed<RenderedLane[]>(() => foldGroup(props.check.anthropicLanes ?? []))
 const lanesFor = (key: string): RenderedLane[] =>
   key === 'copilot' ? copilotLanes.value : anthropicLanes.value
-const isUnclassified = (l: FinanceCouLane) => l.lane === COPILOT_UNCLASSIFIED_LANE
+const isUnclassified = (l: FinancePricedLane) => l.lane === COPILOT_UNCLASSIFIED_LANE
 
 function laneSwatch(lane: string): string {
   if (lane === FOLDED_LANE_ID) return 'var(--carbon-3)'
@@ -206,6 +223,31 @@ const TRACK: Record<'hunger' | 'vision', string> = {
               title="Copilot bill lines matching no SKU classifier — in the bill total but excluded from every chargeable total until classified."
             >needs mapping</UiBadge>
           </span>
+        </div>
+      </div>
+
+      <div v-if="openaiRow" data-testid="finance-compare-openai" data-provider="openai">
+        <div class="flex items-center justify-between gap-3 mb-2.5">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-sm shrink-0" style="background: var(--lane-openai)" aria-hidden="true" />
+            <span class="text-[13px] font-semibold text-carbon-1 truncate">OpenAI</span>
+          </div>
+          <span class="text-[11px] text-carbon-2 font-semibold">{{ openaiRow.provisional ? 'provisional' : 'no invoice to compare' }}</span>
+        </div>
+        <div class="flex items-center gap-3">
+          <span class="w-[86px] shrink-0 text-[10.5px] font-semibold uppercase tracking-[0.6px] text-carbon-3">Chargeback</span>
+          <div v-if="openaiRow.usd !== null" class="flex-1 h-2.5 rounded-full bg-calm-2/60 overflow-hidden" data-testid="finance-compare-openai-bar">
+            <div class="h-full rounded-full" :style="{ width: pct(openaiRow.usd), background: 'var(--lane-openai)' }" />
+          </div>
+          <span v-else class="flex-1 text-[11px] text-carbon-2">OpenAI gave no price for this period.</span>
+          <span class="shrink-0 text-right text-[12px] font-semibold text-carbon tabular-nums">{{ openaiRow.text }}</span>
+        </div>
+        <div class="mt-2.5 sm:ml-[86px] text-[11px] text-carbon-2 leading-snug space-y-1">
+          <p>
+            This is priced usage, not an invoice.
+            <span v-if="openaiRow.lines.length" class="tabular-nums">{{ openaiRow.lines.join(' · ') }}</span>
+          </p>
+          <p>{{ openaiRow.unmatched }}</p>
         </div>
       </div>
 

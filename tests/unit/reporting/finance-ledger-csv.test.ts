@@ -32,6 +32,15 @@ describe('financeLedgerToCsv finance_code column', () => {
     expect(csv).toContain('Unallocated,apac,anthropic,2026-11,10.00,false,settled,,\n')
   })
 
+  it('writes an OpenAI amount with no price as unknown, and a part-priced one as at least', () => {
+    const csv = financeLedgerToCsv(
+      [{ ...cou(UNIT_A, 'A'), openaiUsd: null, openaiComplete: false }, { ...cou(UNIT_B, 'B'), openaiUsd: 4, openaiComplete: false }],
+      { ...meta },
+    )
+    expect(csv).toContain('A,apac,openai,2026-11,unknown,false,unknown,,\n')
+    expect(csv).toContain('B,apac,openai,2026-11,4.00,false,at-least,,\n')
+  })
+
   it('prints empty for every unit when no codes are supplied', () => {
     const csv = financeLedgerToCsv([cou(UNIT_A, 'Set unit')], { ...meta })
     expect(csv).toContain('Set unit,apac,anthropic,2026-11,10.00,false,settled,,\n')

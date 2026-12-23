@@ -23,6 +23,7 @@ import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { fetchUsageFreshness } from '../../../../usage/usage-freshness'
 import { copilotChargebackEnabled } from '../../../../reports/copilot-mode'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
+import { startsOnOwnRegion } from '../../../../../shared/auth/report-visibility'
 import type { ReportMeta } from '../../../../../shared/reports/types'
 
 const Query = z.object({
@@ -83,7 +84,7 @@ export default defineEventHandler(async (event) => {
 
     return {
       meta,
-      scope: costCentreScope(ccs),
+      scope: costCentreScope(ccs, startsOnOwnRegion(session.role) ? session.regionId : null),
       summary,
       cards: peopleUsage
         ? cards.map((c) => {

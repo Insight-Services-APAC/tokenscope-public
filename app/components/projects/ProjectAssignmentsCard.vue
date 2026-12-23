@@ -32,7 +32,8 @@ const failed = computed(() => error.value != null && code.value !== 404 && code.
 const lines = computed(() => data.value?.lines ?? [])
 const mayAssign = computed(() => data.value?.canAssign === true && data.value.projectEnded !== true)
 const mayOpen = computed(() => data.value?.runsProject === true || data.value?.canAssign === true)
-const show = computed(() => failed.value || (data.value != null && (lines.value.length > 0 || mayAssign.value)))
+const show = computed(() => failed.value || lines.value.length > 0)
+const assignTo = computed(() => `/assignments?assign=1&project=${encodeURIComponent(props.projectId)}`)
 
 function stateOf(l: Line): { label: string; note: string } | null {
   if (l.changeOf !== null) return { label: 'Change waiting', note: 'A change to an assignment, not accepted yet. Until then it counts as it was accepted.' }
@@ -49,7 +50,7 @@ function stateOf(l: Line): { label: string; note: string } | null {
         v-if="mayAssign"
         kind="secondary"
         size="sm"
-        :to="`/assignments?assign=1&project=${encodeURIComponent(projectId)}`"
+        :to="assignTo"
         data-testid="project-assign-people"
       >
         Assign people
@@ -66,9 +67,6 @@ function stateOf(l: Line): { label: string; note: string } | null {
       testid="project-assignments-error"
       @retry="refresh()"
     />
-    <p v-else-if="!lines.length" class="text-sm text-carbon-3 italic" data-testid="project-assignments-none">
-      Nobody is assigned to this project yet.
-    </p>
     <ul v-else class="divide-y divide-calm-2">
       <li
         v-for="l in lines"
@@ -103,4 +101,5 @@ function stateOf(l: Line): { label: string; note: string } | null {
       <NuxtLink v-if="mayOpen" to="/assignments" class="underline text-brand-harmony">Assignments has them all.</NuxtLink>
     </p>
   </UiCard>
+  <UiButton v-else-if="mayAssign" kind="secondary" size="sm" :to="assignTo" data-testid="project-assign-people">Assign people</UiButton>
 </template>

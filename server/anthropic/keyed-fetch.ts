@@ -1,6 +1,12 @@
 import { resilientFetch } from '../utils/resilient-fetch'
 import { classifyDeployEnv, isDemoCapableEnv } from '../../shared/env/deploy-env'
 
+export class AnthropicHttpError extends Error {
+  constructor(what: string, readonly status: number) {
+    super(`${what} HTTP ${status}`)
+  }
+}
+
 // why(security): the admin key rides every request, so the endpoint must be https (http only for local and sandbox) and a redirect is an error, never followed.
 export async function keyedFetch(
   url: string,

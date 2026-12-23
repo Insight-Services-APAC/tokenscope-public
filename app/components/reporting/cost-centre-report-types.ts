@@ -1,3 +1,4 @@
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import type {
   CostCentreScope,
   DriverRow,
@@ -20,7 +21,8 @@ export interface CostCentreCard {
   displayName: string
   regionCode: string
   burnUsd: number
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
   allocationUsd: number
   utilisation: number | null
   exhaustionDate: string | null
@@ -43,8 +45,10 @@ export interface CostCentreDrill {
   meta: ReportMeta
   cc: { id: string; code: string; displayName: string; regionCode: string }
   burnUsd: number
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
   copilotChargebackPartialMonth: boolean
+  openaiPlan?: 'credits'
   vendor: { claudeUsd: number; copilotUsd: number; codexUsd: number; otherUsd: number }
   allocationUsd: number
   overSoftCap: OverSoftCap
@@ -58,7 +62,11 @@ export interface CostCentreDrill {
   exposure: TierExposure
   kpis: {
     genuineUsd: number
-    chargeableUsd: number
+    chargeableUsd: number | null
+    // why(invariant): both are there only while OpenAI is charged.
+    anthropicChargeableUsd?: number
+    openaiChargeableUsd?: number | null
+    chargeIncomplete?: ChargeGap
     activeUsers: number
     momDeltaPct: number | null
     chargeMomDeltaPct: number | null

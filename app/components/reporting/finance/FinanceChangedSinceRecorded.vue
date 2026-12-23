@@ -3,6 +3,7 @@ import UiCard from '../../ui/Card.vue'
 import ExportCsvButton from '../ExportCsvButton.vue'
 import type { ExportParams } from '../export-url'
 import { fmtUsd, fmtInstant } from '../../../composables/useFormat'
+import { chargeText } from '../charge-text'
 import { useViewerZone } from '../../../composables/useViewerZone'
 import type { FinanceChangedSinceRecorded } from '../finance-report-types'
 
@@ -10,7 +11,8 @@ defineProps<{ changed: FinanceChangedSinceRecorded; exportParams?: ExportParams;
 
 const { timeZone } = useViewerZone()
 
-function signed(n: number): string {
+function signed(n: number | null): string {
+  if (n === null) return 'Unknown'
   return `${n > 0 ? '+' : n < 0 ? '-' : ''}${fmtUsd(Math.abs(n))}`
 }
 </script>
@@ -55,9 +57,10 @@ function signed(n: number): string {
               <span v-if="u.lanes.length" class="block text-[11px] font-normal text-carbon-3">
                 <span v-for="(l, i) in u.lanes" :key="l.lane" data-testid="finance-changed-lane">{{ i ? ' · ' : '' }}{{ l.label }} {{ signed(l.diffUsd) }}</span>
               </span>
+              <span v-if="u.chargeIncomplete" class="block text-[11px] font-normal text-carbon-2" data-testid="finance-changed-incomplete">OpenAI gave no price for part of this, so the change covers only the priced part.</span>
             </th>
-            <td class="py-1.5 px-3 text-right tabular-nums text-carbon-2">{{ fmtUsd(u.thenUsd) }}</td>
-            <td class="py-1.5 px-3 text-right tabular-nums text-carbon-2">{{ fmtUsd(u.nowUsd) }}</td>
+            <td class="py-1.5 px-3 text-right tabular-nums text-carbon-2">{{ chargeText(u.thenUsd, u.chargeIncomplete) }}</td>
+            <td class="py-1.5 px-3 text-right tabular-nums text-carbon-2">{{ chargeText(u.nowUsd, u.chargeIncomplete) }}</td>
             <td class="py-1.5 pl-3 text-right tabular-nums font-semibold text-carbon-1">{{ signed(u.diffUsd) }}</td>
           </tr>
         </tbody>

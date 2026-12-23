@@ -10,9 +10,11 @@ export interface WeeklyLaneCell {
   usd: number
 }
 
+// why(invariant): y is null for a week nobody knows the amount of, drawn as a gap; text says it, or "at least", in the tooltip.
 export interface WeeklyLanePoint {
   x: string
-  y: number
+  y: number | null
+  text?: string
 }
 
 export interface WeeklyLaneSeries {
@@ -71,12 +73,12 @@ function weekAxis(from: string, to: string, opts?: { today?: string; lastCellWee
 }
 
 export function groupLaneDaysToWeeks(
-  points: ReadonlyArray<{ day: string; lane: string; chargeUsd: number }>,
+  points: ReadonlyArray<{ day: string; lane: string; chargeUsd: number | null }>,
 ): WeeklyLaneCell[] {
   const byWeekLane = new Map<string, number>()
   for (const p of points) {
     const k = `${mondayOf(p.day)} ${p.lane}`
-    byWeekLane.set(k, (byWeekLane.get(k) ?? 0) + p.chargeUsd)
+    byWeekLane.set(k, (byWeekLane.get(k) ?? 0) + (p.chargeUsd ?? 0))
   }
   return [...byWeekLane.entries()]
     .map(([k, usd]) => {
@@ -236,14 +238,14 @@ export function buildWeeklyLanes(
 }
 
 export function computePeakDay(
-  series: ReadonlyArray<{ data: ReadonlyArray<{ x: string; y: number }> }>,
+  series: ReadonlyArray<{ data: ReadonlyArray<{ x: string; y: number | null }> }>,
   opts: { excludeFrom?: string } = {},
 ): { day: string; totalUsd: number } | null {
   const byDay = new Map<string, number>()
   for (const s of series) {
     for (const p of s.data) {
       if (opts.excludeFrom && p.x >= opts.excludeFrom) continue
-      byDay.set(p.x, (byDay.get(p.x) ?? 0) + p.y)
+      byDay.set(p.x, (byDay.get(p.x) ?? 0) + (p.y ?? 0))
     }
   }
   let best: { day: string; totalUsd: number } | null = null

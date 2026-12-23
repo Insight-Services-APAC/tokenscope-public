@@ -74,7 +74,7 @@ describe('starting a campaign from a page', () => {
       notOffered: 'project',
     })
     const { form } = seededForm(options, { project: A })
-    expect(formErrors(form, form).audienceId).toBe('Choose who the campaign is for.')
+    expect(formErrors(form).audienceId).toBe('Choose who the campaign is for.')
   })
 
   it('opens an ordinary empty form with no link', () => {

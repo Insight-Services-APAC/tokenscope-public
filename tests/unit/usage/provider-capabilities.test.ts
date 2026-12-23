@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
-  INGEST_ONLY_TOOLS, PROVIDER_CAPABILITIES, PROVIDER_DAY_GRAIN_TOOLS, SOURCE_KEYS, isChargeableIn, sourcesOfTool, toolsOfFamily,
+  INGEST_ONLY_TOOLS, PROVIDER_CAPABILITIES, PROVIDER_DAY_GRAIN_TOOLS, SOURCE_KEYS, isChargeableIn, providerFeedName, sourcesOfTool, toolsOfFamily,
 } from '../../../shared/usage/provider-capabilities'
-import { INGEST_ONLY_USAGE_TOOLS } from '../../../shared/usage/surface'
+import { INGEST_ONLY_USAGE_TOOLS, mapProductToTool } from '../../../shared/usage/surface'
 import { GITHUB_USAGE_TOOLS } from '../../../shared/usage/github-surface'
 
 describe('provider capability table', () => {
@@ -17,6 +17,12 @@ describe('provider capability table', () => {
     expect([...INGEST_ONLY_TOOLS].sort()).toEqual([...INGEST_ONLY_USAGE_TOOLS].sort())
     expect([...PROVIDER_DAY_GRAIN_TOOLS].sort()).toEqual(['copilot-agent', 'copilot-cli', 'm365-copilot'])
     expect(toolsOfFamily('copilot').sort()).toEqual([...GITHUB_USAGE_TOOLS].sort())
+  })
+
+  it('counts a Claude surface nobody has listed yet as Claude, and Codex not', () => {
+    const claude = toolsOfFamily('claude')
+    for (const product of ['claude_code', 'chat', 'cowork', 'a_surface_added_later', null]) expect(claude).toContain(mapProductToTool(product))
+    expect(claude).not.toContain('codex')
   })
 
   it('names every source a shared tool can be, and the exact one given its surface', () => {
@@ -42,5 +48,13 @@ describe('provider capability table', () => {
     expect(isChargeableIn('copilot-code-review', null)).toBe(false)
     expect(isChargeableIn('claude-code', null)).toBe(true)
     expect(isChargeableIn('m365-copilot', 'chargeback')).toBe(false)
+  })
+})
+
+describe('providerFeedName', () => {
+  it('names a provider by its tool, says when only part of its figures waits for it, and names nothing it does not know', () => {
+    expect(providerFeedName('github')).toEqual({ name: 'GitHub Copilot' })
+    expect(providerFeedName('anthropic')).toEqual({ name: 'Claude', part: true })
+    expect(providerFeedName('nobody')).toBeNull()
   })
 })

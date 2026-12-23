@@ -4,6 +4,8 @@ import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { WindowQuery } from '../../../../shared/schemas/usage'
 import { parseSpendLens } from '../../../../shared/usage/lens'
+import { figuresIncomplete } from '../../../../shared/usage/needs-you'
+import { codexLowerBoundUsd } from '../../../../shared/usage/openai-surface'
 import { requireAuth } from '../../../auth/rbac'
 import { getValidated } from '../../../utils/validated-body'
 import { getDb } from '../../../db'
@@ -11,29 +13,23 @@ import { withRequestRls } from '../../../db/request-rls'
 import { batchedReads } from '../../../db/batched-reads'
 import { baseAllowanceUsd } from '../../../utils/base-allowance'
 import { attributionStall } from '../../../usage/attribution-stall'
-import {
-  getMyProviderFeedFreshness,
-  getMyProviderTruthMtd,
-  getMyUsage,
-  getUnallocatedSummary,
-} from '../../../utils/me-queries'
+import { readMyUsage, getUnallocatedSummary } from '../../../utils/me-queries'
 import { buildMeHeadline, buildMeLensDisclosure } from '../../../utils/me-lens'
-import { myClaudeQuotaSpendIfPreview } from '../../../usage/me-tool-spend'
+import { allowanceAskForUsage } from '../../../usage/allowance-ask'
 import {
   fetchInsightCellsFromWindow,
   fetchProjectAllocations,
   fetchWindowTotals,
 } from '../../../usage/consumption'
-import { chartWindow, meChart, meModelMix } from '../../../usage/me-usage-spend'
+import { chartWindow, meUsageSpend } from '../../../usage/me-usage-spend'
+import { archivedThroughOnce, centsUsd, getMyProviderFeedFreshness, getMyProviderTruthMtd, partCents, sumCents, usedCopilotLately } from '../../../usage/spend'
 import { runRate } from '../../../usage/projections'
 import { fetchCatalog, fetchRateLines, fetchSignalCells } from '../../../usage/insights'
 import { providerStatesForWindow } from '../../../reports/settling'
 import { reportCoverageMeta } from '../../../reports/coverage-meta'
 import { daysInMonthUtc, monthKeyUtc, monthStartIso, MONTH_REGEX } from '../../../utils/period'
 import { DATE_REGEX, momPaceWindow, resolveReportWindow } from '../../../reporting/params'
-import { contextWindowResidency } from '../../../usage/context-residency'
-import { sessionEconomics } from '../../../usage/session-economics'
-import { copilotEngagement } from '../../../usage/copilot-engagement'
+import { copilotReportedSql } from '../../../usage/copilot-engagement'
 import {
   completeProjectSpend,
   pageTotalsFreshness,
@@ -46,7 +42,6 @@ import {
   buildMeHeroTiles,
   dayAxis,
   DELTA_MIN_ELAPSED_DAYS,
-  teammateClaudeWindow,
   teammateWindowChargeable,
   teammateWindowDaily,
   teammateWindowDailyForProjects,
@@ -56,7 +51,6 @@ import {
 } from '../../../usage/me-usage-window'
 import { requestClock } from '../../../utils/request-clock'
 import { ackAndTrialRows, composeInsights, insightWindow as insightWindowFor } from '../../../usage/my-insights'
-import { GOV_FINOPS_NAMED_PEOPLE } from '../../../utils/governance-settings'
 import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { withLiveCopy } from '../../../usage/me-live-copy'
 import { timePhase } from '../../../observability/request-timing'
@@ -106,6 +100,7 @@ export default defineEventHandler(async (event) => {
 
     // why(invariant): the insights read the 28 days before the request's own now, not SQL now(), so one clock windows the whole page.
     const insightWindow = insightWindowFor(clock)
+    const archivedThrough = archivedThroughOnce(tx)
     const rollupCoverageP = resolveRollupCoverage(tx, nowIso, teammateId)
     // why(invariant): the chart reads its own rolling window, so it takes its own gate, and the settled days it shows come from the rollup like every other leg.
     const gateWindows = [{ startIso: monthStartIso(now), endIso: nowIso }, spendWindow, chartWindow(clock, window)]
@@ -119,48 +114,50 @@ export default defineEventHandler(async (event) => {
       ))()
     const mtdGateP = (async () => (await gatesP)[0] ?? null)()
     const rollupGateP = (async () => (await gatesP)[1] ?? null)()
-    const chartGateP = (async () => (await gatesP)[2] ?? null)()
 
-    const usageP = timePhase('u-usage', () => getMyUsage(tx, teammateId, now, mtdGateP, spendWindow))
+    const readP = timePhase('u-usage', () => readMyUsage(tx, teammateId, now, mtdGateP, spendWindow))
+    const usageP = readP.then((r) => r.usage)
+    const allowanceAskP = readP.then((r) => allowanceAskForUsage(tx, teammateId, r))
 
     const wave1P = timePhase('u-wave1', () => Promise.all([
-      timePhase('u-chart', async () => meChart(tx, teammateId, await chartGateP, clock, window)),
       // why(provider): the token-type pivot and the indicative share are facts about telemetry rows alone, which the spend layer holds no counterpart for; no money total on the page reads from here.
-      fetchWindowTotals(tx, 'teammate', teammateId, window),
+      fetchWindowTotals(tx, 'teammate', teammateId, window, { disownedUpTo: clock }),
       fetchInsightCellsFromWindow(tx, teammateId, insightWindow),
       fetchSignalCells(tx, teammateId, insightWindow),
       fetchCatalog(tx),
       fetchRateLines(tx, { teammateId }),
       ackAndTrialRows(tx, teammateId, clock),
-      // why(perf): the FinOps switch rides the freshness read, so telling the person who can see their insights costs no extra statement.
-      tx.execute<{ minutes: string | null; finops_named: boolean | null }>(sql`
+      // why(perf): whether GitHub reported any Copilot day rides the freshness read: the closed Copilot row needs only that, and its detail is read when the row opens.
+      tx.execute<{ minutes: string | null; copilot_reported: boolean }>(sql`
         SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MAX(refresh_at))) / 60)::text AS minutes,
-               (SELECT gs.value_numeric = 1 FROM governance_setting gs
-                 WHERE gs.key = ${GOV_FINOPS_NAMED_PEOPLE} AND gs.scope_type = 'platform') AS finops_named
+               ${copilotReportedSql(teammateId, spendWindow)} AS copilot_reported
         FROM attribution_aggregate
         WHERE scope_type = 'teammate' AND scope_id = ${teammateId}::uuid
       `),
       getMyProviderTruthMtd(tx, teammateId, now),
-      getMyProviderFeedFreshness(tx, teammateId),
+      getMyProviderFeedFreshness(tx, teammateId, now),
       reportCoverageMeta(tx),
     ]))
 
-    const residencyP = timePhase('u-residency', () => contextWindowResidency(tx, teammateId, { from: resolved.from, to: dayTo }))
-    const econP = timePhase('u-econ', async () => sessionEconomics(tx, teammateId, spendWindow, await rollupGateP))
-    const copilotP = timePhase('u-copilot', async () => copilotEngagement(tx, teammateId, spendWindow, await rollupGateP))
-    const currentDailyP = timePhase('u-daily', async () => teammateWindowDaily(tx, teammateId, spendWindow, await rollupGateP))
+    // why(perf): one read gives the window's daily total, its model mix, every tool's amount and the chart; what an opened tool row shows is its own request (me/usage/tool).
+    const spendP = timePhase('u-spend', async () => {
+      const gates = await gatesP
+      return meUsageSpend(
+        tx,
+        teammateId,
+        { window: spendWindow, gate: gates[1] ?? null },
+        { window: chartWindow(clock, window), gate: gates[2] ?? null },
+        clock,
+        archivedThrough,
+      )
+    })
+    const currentDailyP = (async () => (await spendP).daily)()
     const windowProjectsP = timePhase('u-projects', async () => teammateWindowProjects(tx, teammateId, spendWindow, await rollupGateP))
-    const modelMixP = timePhase('u-models', async () => meModelMix(tx, teammateId, spendWindow, await rollupGateP, clock))
-    const claudeWinP = timePhase('u-claude', async () => teammateClaudeWindow(
-      tx,
-      teammateId,
-      spendWindow,
-      { from: resolved.from, to: dayTo },
-      await rollupGateP,
-    ))
-
+    // why(perf): for the month to date the summary already holds these figures, over the same window and gate; only another period reads them again.
     const windowNoProjectP = timePhase('u-unallocated', async () =>
-      getUnallocatedSummary(tx, teammateId, resolved.startIso, Number((await baseAllowanceUsd(tx)).toFixed(2)), clampedEnd, await rollupGateP),
+      spendWindow.startIso === monthStartIso(now) && spendWindow.endIso === nowIso
+        ? { cut: (await readP).cutNoProject }
+        : getUnallocatedSummary(tx, teammateId, resolved.startIso, Number((await baseAllowanceUsd(tx)).toFixed(2)), clampedEnd, await rollupGateP),
     )
     const totalsBasisP = timePhase('u-totals-basis', () => projectTotalsBasis(tx, nowIso, spendWindow, { pastHorizon: true }))
 
@@ -232,38 +229,36 @@ export default defineEventHandler(async (event) => {
 
     const chargeableP = (async () => {
       if (lane !== 'chargeback') return undefined
-      const [cur, prevTotalUsd] = await Promise.all([
+      const [cur, prev] = await Promise.all([
         teammateWindowChargeable(tx, teammateId, { from: resolved.from, to: dayTo }),
-        (async (): Promise<number | null> => {
+        (async () => {
           const prev = await previousP
           if (!prev) return null
           const prevBounds = {
             from: prev.prevWindow.startIso.slice(0, 10),
             to: new Date(Date.parse(prev.prevWindow.endIso) - 86_400_000).toISOString().slice(0, 10),
           }
-          return (await teammateWindowChargeable(tx, teammateId, prevBounds)).totalUsd
+          return (await teammateWindowChargeable(tx, teammateId, prevBounds)).total
         })(),
       ])
       return {
-        totalUsd: cur.totalUsd,
+        total: cur.total,
         byDay: new Map(cur.days.map((d) => [d.day, d.usd])),
-        prevTotalUsd,
+        prev,
       }
     })()
 
     const lensP = (async () => {
       const [usage, wave1, mtdGate] = await Promise.all([usageP, wave1P, mtdGateP])
-      const providerTruthMtd = wave1[8]
+      const providerTruthMtd = wave1[7]
       const totalAttributedUsd = (
         Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)
       ).toFixed(2)
-      const claudeQuota = await myClaudeQuotaSpendIfPreview(tx, teammateId, { startIso: monthStartIso(now), endIso: nowIso }, mtdGate)
       return Promise.all([
         buildMeHeadline(tx, {
           teammateId,
           lane,
           attributedUsageUsd: totalAttributedUsd,
-          ...(claudeQuota ? { quotaUsageUsd: claudeQuota.usd, quotaAssignedUsd: claudeQuota.assignedUsd } : {}),
           baseAllowanceUsd: usage.base_allowance_usd,
           allocationUsd: usage.total_allocation_usd,
           quotaIsGuide: usage.quota_is_guide,
@@ -283,19 +278,15 @@ export default defineEventHandler(async (event) => {
 
     const attributionStallP = attributionStall(batchedReads(getDb()), { now }).catch((err) => {
       consola.error('[me/usage] attribution-stall leg failed', err instanceof Error ? err.name : '')
-      return null
+      return { readFailed: true as const }
     })
 
     const [
-      usage,
-      [chart, totals, insightCells, signalCells, catalog, rateLines, acks, aggFresh, providerTruthMtd, providerFeedMinutes, coverage],
+      { usage, toolsThisMonth, usedUsd, assignedUsd: monthAssignedUsd },
+      allowanceAsk,
+      [totals, insightCells, signalCells, catalog, rateLines, acks, aggFresh, providerTruthMtd, { minutes: providerFeedMinutes, lateFeeds, githubLastDay }, coverage],
       [mtdGate, rollupGate],
-      currentDaily,
-      residency,
-      econ,
-      modelMix,
-      copilot,
-      claudeWin,
+      { byTool, modelMix, chart, daily: currentDaily },
       windowNoProjectResult,
       { windowProjects, allocations, projectTotals, totalsFresh, budgetedByDay },
       previous,
@@ -303,15 +294,11 @@ export default defineEventHandler(async (event) => {
       [headline, disclosure],
       attributionStallLeg,
     ] = await Promise.all([
-      usageP,
+      readP,
+      allowanceAskP,
       wave1P,
       Promise.all([mtdGateP, rollupGateP]),
-      currentDailyP,
-      residencyP,
-      econP,
-      modelMixP,
-      copilotP,
-      claudeWinP,
+      spendP,
       windowNoProjectP,
       projectsP,
       previousP,
@@ -319,7 +306,7 @@ export default defineEventHandler(async (event) => {
       lensP,
       attributionStallP,
     ])
-    const windowNoProject = windowNoProjectResult.unallocated
+    const allUsageUsd = Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)
 
     const assignedUsd = windowProjects.filter((p) => p.assignedOnly).reduce((a, p) => a + p.mineUsd, 0)
     const budgetedIds = new Set(windowProjects
@@ -331,6 +318,16 @@ export default defineEventHandler(async (event) => {
     const taggedUsd = windowProjects.reduce((a, p) => a + p.mineUsd, 0)
     const noBudgetUsd = taggedUsd - budgetedUsd - assignedUsd
     const untaggedUsd = Math.max(0, currentDaily.totalUsd - taggedUsd)
+    // why(invariant): with no project in the window, all of its usage is on none, so any tool with usage that has no price marks it.
+    const untaggedUnpriced = windowProjects.length > 0
+      ? windowProjects[0]!.noProjectUnpriced
+      : byTool.tools.some((t) => t.at_least_usd !== undefined) || (dayTo >= today && figuresIncomplete({ codex: usage.codex, codex_provider: usage.codex_provider }))
+    const floor = untaggedUnpriced || windowProjects.some((p) => p.unpriced) || byTool.tools.some((t) => t.at_least_usd !== undefined)
+    const whereCents = partCents(
+      [...windowProjects.map((p) => ({ key: p.code, usd: p.mineUsd })), { key: '', usd: untaggedUsd }],
+      (p) => p.key, currentDaily.totalUsd, floor,
+    ).map((p) => p.cents)
+    const { unallocated: windowNoProject } = windowNoProjectResult.cut(whereCents.at(-1)!, floor)
     const wireFresh = (f: ProjectAssignedFreshness) => ({ state: f.state, as_of: f.asOf })
     const pageTotalsFresh = pageTotalsFreshness(totalsFresh.values())
 
@@ -366,7 +363,6 @@ export default defineEventHandler(async (event) => {
     const { insights, trials } = await composeInsights(tx, teammateId, clock, {
       cells: insightCells, signals: signalCells, catalog, lines: rateLines, rows: acks, window: insightWindow,
     })
-    const finopsSeesInsights = [...aggFresh][0]?.finops_named === true
 
     const aggMinutesRaw = [...aggFresh][0]?.minutes
     const aggregateMinutes = aggMinutesRaw == null ? null : Number(aggMinutesRaw)
@@ -374,15 +370,11 @@ export default defineEventHandler(async (event) => {
       .filter((m): m is number => m != null)
     const worstMinutes = freshnessLegs.length ? Math.max(...freshnessLegs) : null
 
-    const toolSessions = econ.byTool
-    const claudeSessions = toolSessions.filter((t) => t.tool.startsWith('claude')).reduce((a, t) => a + t.sessions, 0)
-    const codexRow = toolSessions.find((t) => t.tool === 'codex')
-    const codexLeg = codexRow ? { sessions: codexRow.sessions, active_days: codexRow.activeDays } : null
-
     return {
       ...(usage.codex ? { codex: usage.codex } : {}),
       ...(usage.codex_provider ? { codex_provider: usage.codex_provider } : {}),
       headline,
+      allowance_ask: allowanceAsk,
       disclosure,
       month: {
         spend_usd: usage.total_cost_usd,
@@ -390,11 +382,15 @@ export default defineEventHandler(async (event) => {
         quota_usd: usage.total_quota_usd,
         base_allowance_usd: usage.base_allowance_usd,
         allocation_usd: usage.total_allocation_usd,
+        // why(invariant): the current month's usage on every tool that the quota measures, in either lens; the quota pace tile in the headline is the same subtraction.
+        quota_used_usd: Math.max(0, figuresIncomplete(usage) ? codexLowerBoundUsd(usedUsd - monthAssignedUsd) : allUsageUsd - Number(usage.assigned_cost_usd ?? 0)).toFixed(2),
+        quota_assigned_usd: usage.assigned_cost_usd ?? '0.00',
         quota_is_guide: usage.quota_is_guide,
         run_rate: runRate(Number(usage.total_cost_usd), now),
       },
       window_days: window,
       series: chart.series,
+      ...(chart.unpriced ? { series_incomplete: true as const } : {}),
       series_by_model: chart.seriesByModel,
       mix: {
         by_model: chart.byModel,
@@ -409,16 +405,16 @@ export default defineEventHandler(async (event) => {
       },
       insights,
       trials,
-      finops_sees_insights: finopsSeesInsights,
       freshness_minutes_ago: usage.freshness_minutes_ago,
       aggregate_refreshed_minutes_ago: aggregateMinutes,
       hero_tiles: { window: heroWindow, tiles: heroTiles },
-      context_residency: residency,
-      session_economics: { sessions: econ.sessions, medianUsd: econ.medianUsd, p90Usd: econ.p90Usd, topShare: econ.topShare, arm: econ.arm },
       model_mix: modelMix,
+      by_tool: byTool,
+      copilot_reported: [...aggFresh][0]?.copilot_reported === true,
       where_it_went: {
-        total_usd: currentDaily.totalUsd.toFixed(2),
-        untagged_usd: untaggedUsd.toFixed(2),
+        total_usd: centsUsd(sumCents([currentDaily.totalUsd])),
+        untagged_usd: centsUsd(whereCents.at(-1)!),
+        ...(untaggedUnpriced ? { untagged_at_least_usd: codexLowerBoundUsd(untaggedUsd).toFixed(2) } : {}),
         totals_freshness: pageTotalsFresh ? wireFresh(pageTotalsFresh) : null,
         no_project: {
           worklist_usd: windowNoProject.untagged_cost_usd,
@@ -427,13 +423,17 @@ export default defineEventHandler(async (event) => {
           untaggable_usd: windowNoProject.untaggable_cost_usd,
           ...(windowNoProject.frozen_cost_usd ? { frozen_usd: windowNoProject.frozen_cost_usd } : {}),
         },
-        rows: windowProjects.map((p) => {
+        rows: windowProjects.map((p, i) => {
+          const mine = {
+            mine_usd: centsUsd(whereCents[i]!),
+            ...(p.unpriced ? { mine_at_least_usd: codexLowerBoundUsd(p.mineUsd).toFixed(2) } : {}),
+          }
           if (p.assignedOnly) {
             return {
               project_id: p.projectId,
               code: p.code,
               display_name: p.displayName,
-              mine_usd: p.mineUsd.toFixed(2),
+              ...mine,
               is_member: false,
               assigned: true as const,
             }
@@ -443,7 +443,7 @@ export default defineEventHandler(async (event) => {
             project_id: p.projectId,
             code: p.code,
             display_name: p.displayName,
-            mine_usd: p.mineUsd.toFixed(2),
+            ...mine,
             project_total_usd: projectTotalUsd(projectTotals.get(p.projectId)).toFixed(2),
             ...(projectTotals.get(p.projectId)?.unpricedLeftOut ? { project_total_lower_bound: true as const } : {}),
             ...(() => {
@@ -456,20 +456,6 @@ export default defineEventHandler(async (event) => {
               : {}),
           }
         }),
-      },
-      engagement: {
-        claude:
-          claudeSessions > 0 || claudeWin.surfaces.length > 0 || (claudeWin.webSearches ?? 0) > 0 || claudeWin.webSearchesNote !== null
-            ? {
-                sessions: claudeSessions,
-                active_days: claudeWin.activeDays,
-                web_searches: claudeWin.webSearches,
-                web_searches_note: claudeWin.webSearchesNote,
-                surfaces: claudeWin.surfaces.map((s) => ({ tool: s.tool, usd: s.usd.toFixed(2) })),
-              }
-            : null,
-        copilot,
-        ...(codexLeg ? { codex: codexLeg } : {}),
       },
       provider_truth: {
         month: usage.month_to_date,
@@ -488,11 +474,13 @@ export default defineEventHandler(async (event) => {
         },
       },
       attribution_stall: attributionStallLeg,
+      ...(lateFeeds.length ? { late_feeds: lateFeeds } : {}),
       providerStates: providerStatesForWindow(
         { monthStr: resolved.monthStr, endIso: resolved.endIso },
         now,
       ),
       coverage,
+      own_copilot_usage: usedCopilotLately(toolsThisMonth, githubLastDay, now),
     }
   },
   { isolationLevel: 'repeatable read' })

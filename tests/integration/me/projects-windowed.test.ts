@@ -8,6 +8,7 @@ import { injectTestSession } from '../../helpers/auth'
 import { resolveServerClock } from '../../../shared/reports/clock'
 import type { Session } from '../../../server/utils/auth'
 import projectHandler from '../../../server/api/v1/me/projects/[code]/index.get'
+import toolModelsHandler from '../../../server/api/v1/me/projects/[code]/tool-models.get'
 import teamExportHandler from '../../../server/api/v1/me/projects/[code]/team/export.get'
 import summaryHandler from '../../../server/api/v1/me/projects/summary.get'
 
@@ -222,32 +223,11 @@ interface ProjectPayload {
     days_elapsed: number
     days_in_window: number
   }
-  hero: {
-    active_members: number
-    assigned_members: number
-    deltas: {
-      empty_reason: string | null
-      spend_pct: number | null
-      burn_pct: number | null
-      active_members_abs: number | null
-      untagged_pct: number | null
-    }
-  }
   team: { members: Array<{ cost_usd: string }> }
   untagged_pressure: { conversations: number; cost_usd: string }
   providerStates: Array<{ vendor: string }>
-  mix: { by_model: unknown; by_token_type?: unknown }
-  series_by_model: unknown
-  burn: {
-    window_days: number
-    from: string
-    settled_to: string
-    to: string
-    series_by_model: Array<{ day: string; model: string; cost_usd: string }>
-    advisory_cost_usd: string | null
-    advisory_uncovered_days: number
-    advisory_basis: string
-  }
+  mix?: unknown
+  burn?: unknown
   cache?: unknown
   fidelity?: unknown
   window_days?: unknown
@@ -259,7 +239,11 @@ const getProject = (url: string, teammateId = devId, clockAt?: string) =>
     ev(teammateId, url, { code: PROJECT_CODE }, clockAt),
   ) as unknown as Promise<ProjectPayload>
 
-const BURN_CLOCK = '2026-06-25T09:00:00Z'
+const getModels = (url: string) =>
+  toolModelsHandler(ev(devId, url, { code: PROJECT_CODE }) as unknown as Parameters<typeof toolModelsHandler>[0]) as unknown as Promise<{
+    from: string
+    tools: { tool: string; models: { key: string; usd: string }[] }[]
+  }>
 
 describe('/me/projects/{code} — the window vocabulary (T21)', () => {
   it('?month= drives the headline, the window operands and the MoM deltas', async () => {
@@ -273,11 +257,6 @@ describe('/me/projects/{code} — the window vocabulary (T21)', () => {
       days_elapsed: 30,
       days_in_window: 30,
     })
-    expect(p.hero.deltas.empty_reason).toBeNull()
-    expect(p.hero.deltas.spend_pct).toBeCloseTo(0.5, 4)
-    expect(p.hero.deltas.burn_pct).toBeCloseTo(0.5, 4)
-    expect(p.hero.deltas.active_members_abs).toBe(0)
-    expect(p.hero.deltas.untagged_pct).toBeNull()
     expect(p.team.members).toHaveLength(1)
     expect(p.team.members[0].cost_usd).toBe('12.00')
   })
@@ -286,15 +265,12 @@ describe('/me/projects/{code} — the window vocabulary (T21)', () => {
     const p = await getProject('/x?from=2026-06-01&to=2026-06-30')
     expect(p.budget.window_cost_usd).toBe('12.00')
     expect(p.window.is_month).toBe(false)
-    expect(p.hero.deltas.empty_reason).toBe('no month-on-month for a custom range')
-    expect(p.hero.deltas.spend_pct).toBeNull()
   })
 
   it('no params → the current month (the pre-window default, unchanged)', async () => {
     const p = await getProject('/x')
     expect(p.budget.window_cost_usd).toBe('8.00')
-    expect(p.hero.active_members).toBe(2)
-    expect(p.hero.assigned_members).toBe(2)
+    expect(p.team.members).toHaveLength(2)
     expect(p.untagged_pressure.conversations).toBe(1)
     expect(p.untagged_pressure.cost_usd).toBe('2.00')
     expect(p.providerStates.map((s: { vendor: string }) => s.vendor).sort()).toEqual([
@@ -305,36 +281,18 @@ describe('/me/projects/{code} — the window vocabulary (T21)', () => {
   })
 })
 
-describe('/me/projects/{code} — the windowed model rows (T22, r1-H9)', () => {
-  it('changing ?month= changes both the hero headline AND the model rows', async () => {
-    const june = await getProject('/x?month=2026-06')
-    const july = await getProject('/x?month=2026-07')
-    expect(june.budget.window_cost_usd).toBe('12.00')
-    expect(july.budget.window_cost_usd).toBe('10.00')
-    expect(june.mix.by_model).toEqual([
-      { key: 'claude-fable-5', label: 'claude-fable-5', cost_usd: '12.00', tokens: 1200, gap_reason: null },
-    ])
-    expect(july.mix.by_model).toEqual([
-      { key: 'claude-haiku-4-5', label: 'claude-haiku-4-5', cost_usd: '10.00', tokens: 1000, gap_reason: null },
-    ])
-    expect(june.series_by_model).toEqual([
-      { day: '2026-06-20', model: 'claude-fable-5', cost_usd: '12.00' },
-    ])
+describe('/me/projects/{code}/tool-models: the models behind each tool', () => {
+  it('follow the month asked for, and leave provisional spend out', async () => {
+    const june = await getModels('/x?month=2026-06')
+    const july = await getModels('/x')
+    expect(june.tools).toMatchObject([{ tool: 'claude', models: [{ key: 'claude-fable-5', usd: '12.00' }] }])
+    expect(july.from.slice(8)).toBe('01')
+    expect(june.tools.flatMap((x) => x.models)).toHaveLength(1)
   })
 
-  it('the mix AND the daily stack foot to the headline — provisional spend is on neither', async () => {
+  it('provisional spend is on no figure of the page', async () => {
     const june = await getProject('/x?month=2026-06')
-    const headline = Number(june.budget.window_cost_usd)
-    expect(headline).toBeCloseTo(12, 6)
-
-    const mix = june.mix.by_model as Array<{ label: string; cost_usd: string }>
-    expect(mix.reduce((a, m) => a + Number(m.cost_usd), 0)).toBeCloseTo(headline, 6)
-    expect(mix.map((m) => m.label)).not.toContain('claude-shadow-9')
-
-    const series = june.series_by_model as Array<{ model: string; cost_usd: string }>
-    expect(series.reduce((a, d) => a + Number(d.cost_usd), 0)).toBeCloseTo(headline, 6)
-    expect(series.map((d) => d.model)).not.toContain('claude-shadow-9')
-
+    expect(Number(june.budget.window_cost_usd)).toBeCloseTo(12, 6)
     const coverage = (june as unknown as { lane_coverage: Record<string, unknown> }).lane_coverage
     expect(coverage).not.toHaveProperty('provisional_withheld_usd')
     const [base] = await t.client<{ usd: string }[]>`
@@ -347,119 +305,9 @@ describe('/me/projects/{code} — the windowed model rows (T22, r1-H9)', () => {
     expect(coverage.assigned_people).toBe(0)
   })
 
-  it('the retired token-lane/cache legs are ABSENT (D41 — pinned, not just unrendered)', async () => {
+  it('carries only what the page shows', async () => {
     const p = await getProject('/x?month=2026-06')
-    expect(p.mix.by_token_type).toBeUndefined()
-    expect(p.cache).toBeUndefined()
-    expect(p.fidelity).toBeUndefined()
-    expect(p.window_days).toBeUndefined()
-    expect(p.series).toBeUndefined()
-  })
-})
-
-describe('/me/projects/{code} — the burn card owns its own window (T28)', () => {
-  it('trails 30 days from the SETTLED edge, independent of the page window', async () => {
-    const p = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(p.budget.window_cost_usd).toBe('8.00')
-    expect(p.window.month).toBe('2026-05')
-
-    expect(p.burn.window_days).toBe(30)
-    expect(p.burn.from).toBe('2026-05-26')
-    expect(p.burn.to).toBe('2026-06-25')
-    expect(p.burn.settled_to).toBe('2026-06-24')
-    const settledSpan =
-      (Date.parse(`${p.burn.settled_to}T00:00:00Z`) - Date.parse(`${p.burn.from}T00:00:00Z`)) /
-        86_400_000 +
-      1
-    expect(settledSpan).toBe(p.burn.window_days)
-    const days = p.burn.series_by_model.map((r) => r.day)
-    expect(days).toContain('2026-06-20')
-    expect(days).not.toContain('2026-05-10')
-    expect(p.burn.series_by_model.map((r) => r.model)).not.toContain('claude-shadow-9')
-  })
-
-  it('90 widens ONLY the burn block; every other figure stays on the page window', async () => {
-    const p = await getProject('/x?month=2026-05&window=90', devId, BURN_CLOCK)
-    expect(p.burn.window_days).toBe(90)
-    expect(p.burn.from).toBe('2026-03-27')
-    const days = p.burn.series_by_model.map((r) => r.day).sort()
-    expect(days).toContain('2026-05-10')
-    expect(days).toContain('2026-06-20')
-    expect(p.budget.window_cost_usd).toBe('8.00')
-    expect(p.window).toMatchObject({ month: '2026-05', from: '2026-05-01', to: '2026-05-31' })
-  })
-
-  it('defaults to 30 and refuses a window it does not serve', async () => {
-    expect((await getProject('/x', devId, BURN_CLOCK)).burn.window_days).toBe(30)
-    await expect(getProject('/x?window=45', devId, BURN_CLOCK)).rejects.toThrow()
-  })
-})
-
-describe('/me/projects/{code} — advisory spend, over the burn window (T27)', () => {
-  it('ships NULL, not "0.00", when the aggregate holds nothing for the window', async () => {
-    const p = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(p.burn.advisory_cost_usd).toBeNull()
-    expect(p.burn.series_by_model.length).toBeGreaterThan(0)
-  })
-
-  it('names the population it sums over — which is NOT the chart’s', async () => {
-    const p = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(p.burn.advisory_basis).toBe('otel-aggregate-all-identities')
-  })
-
-  it('reports the advisory total for the trailing window, not the page window', async () => {
-    const cell = (periodStart: string, advisory: string) =>
-      t.db.insert(schema.attributionAggregate).values({
-        scopeType: 'project',
-        scopeId: projectId,
-        periodStart: new Date(periodStart),
-        periodEnd: new Date(Date.parse(periodStart) + 86_400_000),
-        periodKind: 'day',
-        model: 'claude-fable-5',
-        tokenType: 'output',
-        totalTokens: 100n,
-        totalCostUsd: '9.000000',
-        advisoryCostUsd: advisory,
-        recordCount: 1,
-      })
-    await cell('2026-06-20T00:00:00Z', '3.500000')
-    await cell('2026-05-10T00:00:00Z', '99.000000')
-
-    const p = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(p.burn.advisory_cost_usd).toBe('3.50')
-
-    const wide = await getProject('/x?month=2026-05&window=90', devId, BURN_CLOCK)
-    expect(wide.burn.advisory_cost_usd).toBe('102.50')
-  })
-
-  it('counts the window’s spending days the rollup has NOT covered', async () => {
-    const cell = (periodStart: string, advisory: string) =>
-      t.db.insert(schema.attributionAggregate).values({
-        scopeType: 'project',
-        scopeId: projectId,
-        periodStart: new Date(periodStart),
-        periodEnd: new Date(Date.parse(periodStart) + 86_400_000),
-        periodKind: 'day',
-        model: 'claude-haiku-4-5',
-        tokenType: 'output',
-        totalTokens: 100n,
-        totalCostUsd: '9.000000',
-        advisoryCostUsd: advisory,
-        recordCount: 1,
-      })
-
-    const covered = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(covered.burn.series_by_model.map((r) => r.day)).toEqual(['2026-06-20'])
-    expect(covered.burn.advisory_uncovered_days).toBe(0)
-
-    await t.client`DELETE FROM attribution_aggregate
-                   WHERE scope_id = ${projectId}::uuid
-                     AND period_start = '2026-06-20T00:00:00Z'::timestamptz`
-    await cell('2026-06-01T00:00:00Z', '1.000000')
-
-    const partial = await getProject('/x?month=2026-05', devId, BURN_CLOCK)
-    expect(partial.burn.advisory_cost_usd).toBe('1.00')
-    expect(partial.burn.advisory_uncovered_days).toBe(1)
+    for (const gone of ['mix', 'burn', 'cache', 'fidelity', 'window_days', 'series']) expect(p).not.toHaveProperty(gone)
   })
 })
 

@@ -81,6 +81,7 @@ owner ([ADR-0013](Design-Decisions.md#adr-0013--authorization-is-enforced-in-the
 | E2 | App | PostgreSQL Flexible Server | 5432 / TLS | Private (PE) | DB credentials from KV (`database-url`); `publicNetworkAccess: Disabled` |
 | E3 | App | Redis | 6380 / TLS | Private (PE) | Provisioned and wired as `REDIS_URL` from KV (`redis-url`), but the app has no Redis client today; `publicNetworkAccess: Disabled` |
 | E4 | App | Azure Monitor / Log Analytics (KQL read) | 443 / HTTPS | Private (PE) — AMPLS, `queryAccessMode=PrivateOnly` | MI bearer (`monitor.azure.com`), *Log Analytics Reader*; query reachable only from inside the VNet |
+| E5 | App | Public price file (`raw.githubusercontent.com`, or `rateRefreshUrl`) | 443 / HTTPS | **Public, outbound** | None: one read a day of a public file, sending nothing about the install; redirects refused, size and shape checked. Off with `rateRefreshEnabled = false` |
 | P1 | ACA env | ACR image pull | 443 / HTTPS | Private (PE) | User-assigned MI, *AcrPull*; admin user disabled |
 | B1 | Build in `snet-build` (self-hosted runner or ACR Tasks agent pool) | ACR push | 443 / HTTPS | Private (PE) | Builds from inside the VNet; a private registry refuses outside builds |
 | G1 | Claude Code / Copilot plugin (dev laptops) | Azure Monitor DCE ingest (DCE → DCR) | 443 / HTTPS | **Public — Azure-Monitor-side, NOT into the VNet** | MI-minted Entra bearer (`monitor.azure.com/.default`), *Monitoring Metrics Publisher* on the DCR; `application/x-protobuf` |

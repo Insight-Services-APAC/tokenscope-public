@@ -77,6 +77,9 @@ export default defineEventHandler(async (event) => {
     const own = await resolveProjectOwnGate(tx, clock.now, project.id, [cmp.current.startIso, cmp.previous.startIso])
     const { change } = await loadTeamChange(tx, project.id, win, clock.settledThrough, { ...ONE_PROJECT_PAGE, own })
     const figure = change.members[body.teammate_id]
+    if (figure?.incomplete) {
+      throw createError({ statusCode: 422, statusMessage: `Some of ${person.name}'s usage has no price yet, so a change can't be told and there is nothing to ask about.` })
+    }
     if (!figure || !(Number(figure.change_usd) > 0)) {
       throw createError({ statusCode: 422, statusMessage: `${person.name}'s usage did not rise against the earlier window, so there is nothing to ask about.` })
     }

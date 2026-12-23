@@ -21,7 +21,7 @@ export const INBOX_CATEGORY_INFO = {
   'over-budget': { label: 'Over budget', group: 'budgets' },
   'budget-nearly-used': { label: 'Budget nearly used', group: 'budgets' },
   'velocity-warning': { label: 'Spending fast', group: 'budgets' },
-  'base-allowance': { label: 'Near your base allowance', group: 'budgets' },
+  'base-allowance': { label: 'Over your base allowance', group: 'budgets' },
   'ai-budget-tool-forecast': { label: 'Tool forecast over budget', group: 'budgets' },
   'ai-budget-company-forecast': { label: 'Company forecast over budget', group: 'budgets' },
   'ai-budget-unit-over': { label: 'Business Unit over budget', group: 'budgets' },

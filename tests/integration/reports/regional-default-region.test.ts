@@ -183,21 +183,21 @@ afterAll(async () => {
 })
 
 describe('a caller who names NO region: region admin → own region; org-wide → alphabetical by role', () => {
-  it('a region admin gets their own region — and no picker to get it wrong with', async () => {
+  it('a region admin gets their own region, with every region in the picker', async () => {
     await clearGrants()
     const r = await resolveEverywhere(sess('admin', zebraAdminId))
     expect(new Set(r.names)).toEqual(new Set(['Zebra Region']))
     expect(new Set(r.totals)).toEqual(new Set([ZEBRA_USD]))
-    expect(r.regionOptions).toEqual([])
+    expect(r.regionOptions).toEqual(['Aardvark Region', 'Zebra Region'])
   })
 
-  it('an admin GRANTED operational now opens on the alphabetical-first region too', async () => {
+  it('a region admin GRANTED operational still opens on their own region', async () => {
     await clearGrants()
     await grantReportAccess(t.client, zebraAdminId, 'operational')
     try {
       const r = await resolveEverywhere(sess('admin', zebraAdminId))
-      expect(new Set(r.names)).toEqual(new Set(['Aardvark Region']))
-      expect(new Set(r.totals)).toEqual(new Set([AARDVARK_USD]))
+      expect(new Set(r.names)).toEqual(new Set(['Zebra Region']))
+      expect(new Set(r.totals)).toEqual(new Set([ZEBRA_USD]))
       expect(r.regionOptions).toEqual(['Aardvark Region', 'Zebra Region'])
     } finally {
       await clearGrants()
@@ -245,6 +245,13 @@ describe('a caller who names NO region: region admin → own region; org-wide �
 })
 
 describe('a named ?region still wins — the default is a default, not a clamp', () => {
+  it('a region admin with NO grant opens a region other than their own', async () => {
+    await clearGrants()
+    const r = await resolveEverywhere(sess('admin', zebraAdminId), `${MONTH}&region=${aardvarkId}`)
+    expect(new Set(r.names)).toEqual(new Set(['Aardvark Region']))
+    expect(new Set(r.totals)).toEqual(new Set([AARDVARK_USD]))
+  })
+
   it('global finance, GRANTED operational, can open a region other than the default', async () => {
     await clearGrants()
     await grantReportAccess(t.client, zebraFinopsId, 'operational')
@@ -282,7 +289,8 @@ describe('never a wrong region under a wrong name', () => {
   }[] = [
     { who: 'global finance (operational-granted)', role: 'platform-admin', teammate: () => zebraFinopsId, grant: true, region: 'Aardvark Region', usd: AARDVARK_USD, users: AARDVARK_USERS },
     { who: 'a platform admin (operational-granted)', role: 'platform-admin', teammate: () => zebraPlatformId, grant: true, region: 'Aardvark Region', usd: AARDVARK_USD, users: AARDVARK_USERS },
-    { who: 'an operational-granted region admin', role: 'admin', teammate: () => zebraAdminId, grant: true, region: 'Aardvark Region', usd: AARDVARK_USD, users: AARDVARK_USERS },
+    { who: 'an operational-granted region admin — their own', role: 'admin', teammate: () => zebraAdminId, grant: true, region: 'Zebra Region', usd: ZEBRA_USD, users: ZEBRA_USERS },
+    { who: 'an UNGRANTED region admin — their own', role: 'admin', teammate: () => zebraAdminId, grant: false, region: 'Zebra Region', usd: ZEBRA_USD, users: ZEBRA_USERS },
     { who: 'an UNGRANTED global finance — alphabetical by role', role: 'platform-admin', teammate: () => zebraFinopsId, grant: false, region: 'Aardvark Region', usd: AARDVARK_USD, users: AARDVARK_USERS },
   ]
 

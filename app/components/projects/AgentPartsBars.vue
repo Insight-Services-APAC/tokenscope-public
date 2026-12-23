@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import type { ProjectAgentsMonth } from '#shared/agent-cost/project-section'
 import { COST_PART_KEYS, COST_PART_LABEL, type CostPartKey } from '#shared/agent-cost/parts'
+import { UNPRICED_USAGE_NOTE } from '#shared/usage/openai-surface'
 import { fmtUsd } from '../../composables/useFormat'
 import { niceMax, seriesColor } from '../../composables/useChartScale'
 
@@ -35,6 +36,12 @@ const bars = computed(() =>
   }),
 )
 const reasonWord = (m: ProjectAgentsMonth) => (m.partial_reason === 'filling' ? 'still filling' : 'agent run cost not delivered yet')
+const noteOf = (m: ProjectAgentsMonth): string => {
+  const notes = [...(m.partial ? [reasonWord(m)] : []), ...(m.lower_bound ? [`at least: ${UNPRICED_USAGE_NOTE}`] : [])]
+  return notes.length > 0 ? ` (${notes.join('; ')})` : ''
+}
+// why(invariant): in a month with unpriced usage a part of people's usage that reads zero is not known, never free; the agents' own run cost has its price.
+const cellText = (m: ProjectAgentsMonth, k: CostPartKey): string => (m.lower_bound && k !== 'run' && valueOf(m, k) === 0 ? 'Unknown' : fmtUsd(valueOf(m, k)))
 const tick = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
 </script>
 
@@ -55,7 +62,7 @@ const tick = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
           :stroke="b.m.partial ? s.color : undefined"
           :stroke-dasharray="b.m.partial ? '3 2' : undefined"
         >
-          <title>{{ b.m.label }} · {{ COST_PART_LABEL[s.key] }}: {{ fmtUsd(s.v) }}{{ b.m.partial ? ` (${reasonWord(b.m)})` : '' }}</title>
+          <title>{{ b.m.label }} · {{ COST_PART_LABEL[s.key] }}: {{ fmtUsd(s.v) }}{{ noteOf(b.m) }}</title>
         </rect>
         <line v-if="b.budgetY !== null" :x1="b.x - 4" :x2="b.x + barW + 4" :y1="b.budgetY" :y2="b.budgetY" stroke="var(--color-brand-heart, currentColor)" stroke-width="2" stroke-dasharray="6 3" data-testid="agent-budget-line" />
         <text :x="b.x + barW / 2" :y="H - 6" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">{{ b.m.label.slice(0, 3) }}</text>
@@ -68,6 +75,7 @@ const tick = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
       <li class="inline-flex items-center gap-1.5">
         <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="var(--color-brand-heart, currentColor)" stroke-width="2" stroke-dasharray="6 3" /></svg>Monthly budget
       </li>
+      <li v-if="months.some((m) => m.lower_bound)" class="text-carbon-3 italic" data-testid="agent-lower-bound-note">Some months hold usage with no price yet, so their bars show the least they cost. The table names them.</li>
       <li v-if="months.some((m) => m.partial)" class="text-carbon-3 italic" data-testid="agent-partial-note">Faded, dashed bars are still filling or waiting for agent run cost. They are not a dip.</li>
     </ul>
     <details class="mt-2" data-testid="agent-parts-table">
@@ -84,8 +92,8 @@ const tick = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`
           </thead>
           <tbody>
             <tr v-for="m in months" :key="m.month">
-              <th scope="row" class="pr-3 text-left font-normal">{{ m.label }}<span v-if="m.partial" class="text-carbon-3"> ({{ reasonWord(m) }})</span></th>
-              <td v-for="k in COST_PART_KEYS" :key="k" class="pr-3">{{ fmtUsd(valueOf(m, k)) }}</td>
+              <th scope="row" class="pr-3 text-left font-normal">{{ m.label }}<span v-if="noteOf(m)" class="text-carbon-3">{{ noteOf(m) }}</span></th>
+              <td v-for="k in COST_PART_KEYS" :key="k" class="pr-3">{{ cellText(m, k) }}</td>
               <td>{{ m.budget_usd === null ? 'none set' : fmtUsd(m.budget_usd) }}</td>
             </tr>
           </tbody>

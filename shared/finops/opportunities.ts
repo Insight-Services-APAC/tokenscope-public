@@ -41,7 +41,7 @@ export interface LicenceLeverRow {
 export interface UnitRow {
   unitId: string | null
   name: string
-  kind: 'unit' | 'other-small' | 'unplaced'
+  kind: 'unit' | 'unplaced'
   people: number
   range: UsdRange
   topLever: string | null
@@ -88,7 +88,6 @@ export interface ProjectCampaign {
 export interface OpportunitiesBody {
   clock: FinopsClock
   scope: FinopsScope
-  namedPeople: boolean
   spendUsd: number
   peopleCount: number
   peoplePending: number
@@ -100,8 +99,7 @@ export interface OpportunitiesBody {
   licenceLevers: LicenceLeverRow[]
   units: UnitRow[]
   projects: ProjectRow[]
-  hiddenSmallProjects: number
-  people: PersonRow[] | null
+  people: PersonRow[]
 }
 
 export interface ProjectMemberRow {
@@ -113,13 +111,11 @@ export interface ProjectMemberRow {
 
 export interface ProjectOpportunitiesBody {
   clock: FinopsClock
-  namedPeople: boolean
   project: { id: string; code: string; name: string; unitName: string | null; members: number; spendUsd: number }
   peoplePending: number
-  suppressed: boolean
-  combined: UsdRange | null
-  totals: Record<ProjectLeverColumn, UsdRange> | null
-  members: ProjectMemberRow[] | null
+  combined: UsdRange
+  totals: Record<ProjectLeverColumn, UsdRange>
+  members: ProjectMemberRow[]
   campaigns: ProjectCampaign[]
 }
 
@@ -128,6 +124,16 @@ export interface FrontierPricing {
   unpricedUsd: number
   noLineModels: string[]
   noWorkhorseModels: string[]
+}
+
+const OF_A_PERSON: Record<string, string> = { you: 'they', your: 'their', yours: 'theirs', yourself: 'themselves' }
+
+// why(invariant): the insights speak to the person themselves; a FinOps reader looks at somebody else's page, so the same sentence is told about them there.
+export function aboutThePerson(text: string): string {
+  return text.replace(/\b(yourself|yours|your|you)\b/gi, (w) => {
+    const other = OF_A_PERSON[w.toLowerCase()]!
+    return w[0] === 'Y' ? other[0]!.toUpperCase() + other.slice(1) : other
+  })
 }
 
 export interface PersonFinding {

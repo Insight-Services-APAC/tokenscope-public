@@ -107,13 +107,19 @@ export function validateEnterpriseSettings(
     includedAllowanceUsd?: number | null
     overageAllocationPolicy?: OverageAllocationPolicy
   },
+  // why(invariant): the stored settings of an edit; without them this is a create, and an OpenAI workspace starts as tracked.
+  current?: { billing: Billing; openaiBillingPlan: z.infer<typeof openaiBillingPlanSchema> | null },
 ): string | null {
   if (provider !== 'openai') {
     return input.openaiBillingPlan === undefined
       ? null
       : 'openaiBillingPlan is only valid for an OpenAI workspace'
   }
-  if (input.billing === 'billed') return 'OpenAI workspace billing policy must be tracked'
+  if (!current && input.billing === 'billed') return 'A new OpenAI workspace is tracked; turn charging on after it is added'
+  const billing = input.billing ?? current?.billing
+  if (billing === 'billed' && (input.openaiBillingPlan ?? current?.openaiBillingPlan) !== 'enterprise-usd') {
+    return 'Only a workspace on the Enterprise dollar plan can be charged. Turn charging off in the same save that changes its plan'
+  }
   if (
     input.githubAppId != null ||
     input.flatSeatPriceUsd != null ||

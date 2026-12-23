@@ -10,6 +10,7 @@ import type * as schema from '../../../drizzle/schema'
 import { canonicaliseEmail } from '../../../shared/identity/email'
 import type { createOpenAiWorkspaceClient } from './client'
 import { listConflictedOpenaiUsers, preserveOpenaiIdentityHolds } from './identity-holds'
+import { writeOpenAiBillDays } from './bill'
 
 type Db = PostgresJsDatabase<typeof schema>
 export type WorkspaceTransaction = Parameters<Parameters<Db['transaction']>[0]>[0]
@@ -230,6 +231,15 @@ export async function persistOpenAiWorkspaceSlice(
       identityConflicts: 0,
     }
     if (!current) return unchanged
+    // why(invariant): the bill is written before anything can drop a day: a total with no client breakdown still belongs on it.
+    await writeOpenAiBillDays(tx, {
+      connectionId,
+      billingPlan: slice.connection.billingPlan,
+      pulledAt: slice.pulledAt,
+      days: slice.days,
+      userRows: slice.userRows,
+      workspaceRows: slice.workspaceRows,
+    })
     const [latest] = await tx.execute<{ stale: boolean }>(sql`
       SELECT EXISTS (
         SELECT 1 FROM openai_workspace_usage_day

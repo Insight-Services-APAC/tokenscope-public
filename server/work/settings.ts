@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { resolveGovernanceSettings } from '../utils/governance-settings'
 import {
@@ -35,7 +35,7 @@ export async function detectionSwitchFor(
   exec: Exec,
   regionId: string | null,
 ): Promise<{ switchValue: number; onFromSeconds: number }> {
-  return detectionSwitchOf(await exec.execute<SwitchRow>(sql`
+  return detectionSwitchOf(await exec.execute<DetectionSwitchRow>(sql`
     SELECT key, scope_type, value_numeric::text AS value
       FROM governance_setting
      WHERE key IN (${WORK_SOURCE_SWITCH_KEYS.detection}, ${DETECTION_ON_FROM_KEY})
@@ -48,22 +48,26 @@ export async function detectionSwitchForTeammate(
   exec: Exec,
   teammateId: string,
 ): Promise<{ switchValue: number; onFromSeconds: number }> {
-  return detectionSwitchOf(await exec.execute<SwitchRow>(sql`
+  return detectionSwitchOf(await exec.execute<DetectionSwitchRow>(detectionSwitchRowsSql(teammateId)))
+}
+
+export function detectionSwitchRowsSql(teammateId: string): SQL {
+  return sql`
     SELECT key, scope_type, value_numeric::text AS value
       FROM governance_setting
      WHERE key IN (${WORK_SOURCE_SWITCH_KEYS.detection}, ${DETECTION_ON_FROM_KEY})
        AND (scope_type = 'platform'
             OR (scope_type = 'region' AND scope_id = (SELECT region_id FROM teammate WHERE id = ${teammateId}::uuid)))
-  `))
+  `
 }
 
-interface SwitchRow extends Record<string, unknown> {
+export interface DetectionSwitchRow extends Record<string, unknown> {
   key: string
   scope_type: string
   value: string
 }
 
-function detectionSwitchOf(rows: Iterable<SwitchRow>): { switchValue: number; onFromSeconds: number } {
+export function detectionSwitchOf(rows: Iterable<DetectionSwitchRow>): { switchValue: number; onFromSeconds: number } {
   const pick = (key: string, scope: string) => {
     const r = [...rows].find((x) => x.key === key && x.scope_type === scope)
     return r ? Number(r.value) : null

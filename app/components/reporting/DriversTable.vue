@@ -33,6 +33,8 @@ const props = withDefaults(
   defineProps<{
     rows: DriverRow[]
     headlineUsd: number
+    // why(invariant): the words for a headline that is unknown or a lower bound; the sum is then stated the same way and no share is worked from it.
+    headlineText?: string
     sumbackLabel?: string
     axis?: string
     axisOptions?: AxisOption[]
@@ -57,6 +59,7 @@ const props = withDefaults(
   }>(),
   {
     pooledFooter: undefined,
+    headlineText: undefined,
     sumbackLabel: 'headline',
     axis: '',
     axisOptions: () => [],
@@ -154,6 +157,7 @@ watch(
 const sum = computed(
   () => props.rows.reduce((a, r) => a + r.usd, 0) + (paged.value && !searched.value ? (props.people!.restUsd ?? 0) : 0),
 )
+const shareText = (r: DriverRow): string => (props.headlineText || r.usdText ? 'Unknown share' : fmtPct(r.sharePct))
 const mismatch = computed(() => Math.abs(sum.value - props.headlineUsd) > 0.005)
 
 const hasPooled = computed(() => props.rows.some((r) => r.spendClass === 'pooled-usage'))
@@ -533,7 +537,7 @@ function typeLabel(r: DriverRow): string {
             <span
               class="block h-2 rounded-full bg-calm-1 overflow-hidden"
               role="img"
-              :aria-label="`${r.label}: ${fmtPct(r.sharePct)} of ${denominatorLabel}`"
+              :aria-label="`${r.label}: ${shareText(r)} of ${denominatorLabel}`"
               :data-testid="`drivers-bar-${r.key}`"
             >
               <span
@@ -557,7 +561,7 @@ function typeLabel(r: DriverRow): string {
             :class="isInformational(r.spendClass) ? 'text-carbon-3 italic' : 'text-carbon-1'"
             :title="isInformational(r.spendClass) ? 'informational — not a charge' : undefined"
           >
-            {{ fmtUsd(r.usd) }}
+            {{ r.usdText ?? fmtUsd(r.usd) }}
             <span
               v-if="r.scopeShareUsd !== undefined"
               class="block text-[11px] font-normal text-carbon-3"
@@ -588,7 +592,7 @@ function typeLabel(r: DriverRow): string {
           >
             <BudgetStateCell :usd="r.usd" :budget-usd="r.budgetUsd" />
           </td>
-          <td v-else class="py-2.5 text-right tabular-nums text-carbon-2">{{ fmtPct(r.sharePct) }}</td>
+          <td v-else class="py-2.5 text-right tabular-nums text-carbon-2">{{ shareText(r) }}</td>
         </tr>
         <tr v-if="showMoreRow" class="text-carbon-3" data-testid="people-more-row">
           <th scope="row" class="py-2.5 text-left font-normal italic">{{ moreLabel }}</th>
@@ -623,8 +627,8 @@ function typeLabel(r: DriverRow): string {
               reconciles to {{ sumbackLabel }}
             </span>
           </td>
-          <td class="py-2.5 text-right tabular-nums font-semibold">{{ fmtUsd(sum) }}</td>
-          <td class="py-2.5 text-right tabular-nums text-[11px]">/ {{ fmtUsd(headlineUsd) }}</td>
+          <td class="py-2.5 text-right tabular-nums font-semibold">{{ headlineText ?? fmtUsd(sum) }}</td>
+          <td class="py-2.5 text-right tabular-nums text-[11px]">/ {{ headlineText ?? fmtUsd(headlineUsd) }}</td>
         </tr>
       </tfoot>
     </table>

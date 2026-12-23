@@ -31,6 +31,9 @@ export interface BilledUnitRow {
   credits: number
   seats: number | null
   complete: boolean
+  // why(invariant): added up with complete, as chargeOf does: a sum over units is exact when it is 0.
+  unpriced: number
+  charged: boolean
 }
 
 export interface BilledTotal {
@@ -76,16 +79,18 @@ export async function billedByUnit(
     credits: string
     seats: string | null
     complete: boolean
+    unpriced: string
+    charged: boolean
   }>(sql`
-    SELECT b.cost_owning_unit_id::text AS unit_id, b.tool, b.cost_class, b.grain,
+    SELECT b.cost_owning_unit_id::text AS unit_id, b.tool, b.cost_class, b.grain, b.charged,
            SUM(b.amount_usd)::text AS usd, SUM(b.credits)::text AS credits,
-           SUM(b.seats)::text AS seats, bool_and(b.complete) AS complete
+           SUM(b.seats)::text AS seats, bool_and(b.complete) AS complete, SUM(b.unpriced)::text AS unpriced
       FROM billed_unit_daily b
      WHERE ${windowPredicate(window)}
        AND ${scopePredicate(scope)}
        AND b.cost_class IN (${classList(classes)})
        AND ${microsoftGate}
-     GROUP BY b.cost_owning_unit_id, b.tool, b.cost_class, b.grain
+     GROUP BY b.cost_owning_unit_id, b.tool, b.cost_class, b.grain, b.charged
      ORDER BY unit_id NULLS LAST, b.tool, b.cost_class`)
   return [...rows].map((r) => ({
     unitId: r.unit_id,
@@ -97,13 +102,15 @@ export async function billedByUnit(
     credits: Number(r.credits),
     seats: r.seats === null ? null : Number(r.seats),
     complete: r.complete,
+    unpriced: Number(r.unpriced),
+    charged: r.charged,
   }))
 }
 
 export async function billedTotal(
   db: Db,
   window: BilledWindow,
-  provider: 'anthropic' | 'github' | null,
+  provider: BilledProvider | null,
   scope: BilledScope = { kind: 'platform' },
 ): Promise<BilledTotal> {
   const [row] = [

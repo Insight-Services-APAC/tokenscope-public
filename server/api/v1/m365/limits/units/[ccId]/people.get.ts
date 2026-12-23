@@ -1,6 +1,7 @@
-import { createError, defineEventHandler } from 'h3'
+import { defineEventHandler, getHeader } from 'h3'
 import { sql } from 'drizzle-orm'
-import { isPlatformAdmin } from '../../../../../../../shared/auth/roles'
+import { recordAuditEvent } from '../../../../../../db/audit'
+import { clientAddress } from '../../../../../../utils/client-address'
 import { requireRole } from '../../../../../../auth/rbac'
 import { requireReportScope, costCentreScopeOpts } from '../../../../../../auth/report-scope'
 import { requireM365Preview } from '../../../../../../m365/gate'
@@ -14,7 +15,7 @@ import { limitAsOf, limitRead, personLimitsSql } from '../../../../../../m365/li
 
 const SHOWN = 25
 
-// why(rbac): the people at a Microsoft limit are named only to admins, and only inside their own region, because nobody below admin sees another person's limit.
+// why(rbac): the people at a Microsoft limit are named here to admins only, of any region, because nobody below admin sees another person's limit; each opening is recorded in the transaction that reads the names, with how many it gave.
 export default defineEventHandler(async (event) => {
   await requireM365Preview(event)
   const session = await requireRole(event, 'admin')
@@ -25,19 +26,22 @@ export default defineEventHandler(async (event) => {
   return await withRequestRls(event, async (tx) => {
     const { grants } = await requireReportScope(event, tx, 'cost-centre')
     const unit = await resolveCostCentreDrill(tx, session, ccId, costCentreScopeOpts(session, grants))
-    // why(rbac): a finance grant makes the unit resolver unbounded, so named people are clamped to the admin's own region here; only a platform admin reads across regions.
-    if (!isPlatformAdmin(session.role) && unit.regionId !== session.regionId) {
-      throw createError({
-        statusCode: 403,
-        statusMessage: 'Forbidden',
-        data: { type: 'https://tokenscope.example.com/errors/forbidden', title: 'Forbidden', status: 403, detail: 'Business Unit not in your scope' },
+    const answer = async (asOf: string | null, total: number, rows: { teammateId: string; name: string; credits: number; limit: number | null }[]) => {
+      await recordAuditEvent(tx, {
+        eventType: 'microsoft-limit-people-opened',
+        actorTeammateId: session.teammateId,
+        subjectKind: 'org_unit',
+        subjectId: ccId,
+        payload: { unitName: unit.displayName, people: rows.length },
+        ipAddress: clientAddress(event) ?? null,
+        userAgent: getHeader(event, 'user-agent') ?? null,
       })
+      return { month: clock.today.slice(0, 7), asOf, total, rows }
     }
-    const none = { month: clock.today.slice(0, 7), asOf: null as string | null, total: 0, rows: [] as { teammateId: string; name: string; credits: number; limit: number | null }[] }
-    if ((await connectedTenant(tx)) === null || lastDay < monthStart) return none
+    if ((await connectedTenant(tx)) === null || lastDay < monthStart) return await answer(null, 0, [])
     const read = await limitRead(tx)
     const asOf = read.readable ? await limitAsOf(tx, monthStart, lastDay) : null
-    if (!asOf) return none
+    if (!asOf) return await answer(null, 0, [])
     const people = sql`(SELECT DISTINCT d.teammate_id FROM m365_person_day d
                          WHERE d.cost_owning_unit_id = ${ccId}::uuid AND d.day >= ${monthStart}::date AND d.day <= ${asOf}::date)`
     const rows = [
@@ -50,11 +54,10 @@ export default defineEventHandler(async (event) => {
          ORDER BY pl.credits DESC, pl.teammate_id
          LIMIT ${SHOWN}`)),
     ]
-    return {
-      month: none.month,
+    return await answer(
       asOf,
-      total: rows[0]?.total ?? 0,
-      rows: rows.map((r) => ({ teammateId: r.teammate_id, name: r.name, credits: Number(r.credits), limit: r.limit_value === null ? null : Number(r.limit_value) })),
-    }
+      rows[0]?.total ?? 0,
+      rows.map((r) => ({ teammateId: r.teammate_id, name: r.name, credits: Number(r.credits), limit: r.limit_value === null ? null : Number(r.limit_value) })),
+    )
   })
 })

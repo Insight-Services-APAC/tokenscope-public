@@ -11,6 +11,8 @@ import type { Session } from '../../../server/utils/auth'
 import * as schema from '../../../drizzle/schema'
 import { resetReportCache } from '../../../server/reporting/report-cache'
 import pageHandler from '../../../server/api/v1/me/projects/[code]/index.get'
+import meToolModelsHandler from '../../../server/api/v1/me/projects/[code]/tool-models.get'
+import reportToolModelsHandler from '../../../server/api/v1/reports/project/[code]/tool-models.get'
 import outlookHandler from '../../../server/api/v1/me/projects/[code]/outlook.get'
 import closeOutHandler from '../../../server/api/v1/me/projects/[code]/close-out/index.get'
 import meLinesHandler from '../../../server/api/v1/me/projects/[code]/spend-lines.get'
@@ -146,28 +148,12 @@ const take = async <T>(key: string, p: Promise<T>): Promise<T> => {
 }
 
 describe('the project page, one seeded month', () => {
-  it('the page: model mix, activity mix, series, surfaces', async () => {
+  it('the page: its total and Copilot surfaces', async () => {
     const page = await take<Json>('page:p1', call(pageHandler, sessionOf(tm.a), 'SNP-1'))
     expect(Number(page.budget.window_cost_usd)).toBeGreaterThan(0)
-    const mix = page.mix.by_model as Array<{ cost_usd: string }>
-    expect(mix.reduce((a, m) => a + Number(m.cost_usd), 0)).toBeCloseTo(Number(page.budget.window_cost_usd), 2)
     expect(page.budget.window_cost_usd).toBe('122.00')
-    expect(Object.fromEntries(mix.map((m) => [m.key, m.cost_usd]))).toEqual({
-      'claude-opus-5-5': '40.00', 'copilot-code-review': '29.00', 'gpt-6.1-terra': '23.00', 'claude-sonnet-5-5': '10.00',
-      'gpt-6.1-sol': '9.00', '__null_model:provider-revision-drift': '6.00', '__null_model:provider-day-grain': '5.00',
-    })
-    const byKey = Object.fromEntries(page.mix.by_model.map((m) => [m.key, m]))
-    expect(byKey['copilot-code-review'].label).toBe('Copilot code review')
-    expect(page.mix.by_model.some((m) => /Code Review model|GPT-6\.1 Terra|Claude Opus 5\.5/.test(m.label))).toBe(false)
-    expect(byKey['__null_model:provider-day-grain'].note).toContain("only the day's total")
-    expect(byKey['__null_model:provider-revision-drift'].note).toContain('revised this day down')
-    expect(byKey['claude-opus-5-5'].note).toBeUndefined()
-    expect(Object.fromEntries(page.mix.by_activity.map((a) => [a.activity, a.cost_usd]))).toEqual({
-      'Feature-dev': '50.00', Review: '26.00', Debugging: '9.00', null: '37.00',
-    })
     expect(page.copilot_surfaces.map((l) => [l.surface, l.cost_usd])).toEqual([['interactive', '43.00'], ['code-review', '29.00'], ['coding-agent', '4.00']])
     const p2 = await take<Json>('page:p2', call(pageHandler, sessionOf(tm.c), 'SNP-2'))
-    expect(p2.mix.by_activity).toEqual([{ activity: null, cost_usd: '15.00', tokens: 0 }])
     expect(p2.copilot_surfaces).toBeNull()
   })
   it('the outlook and the close-out', async () => {
@@ -177,8 +163,32 @@ describe('the project page, one seeded month', () => {
       ['tagged', 'tagged by session', '45.00'], ['default', 'own default project', '27.00'],
     ])
     expect(cli.total_usd).toBe('72.00')
-    expect(Object.fromEntries(o.by_kind.map((k) => [k.label, k.cost_usd]))).toMatchObject({ Review: '26.00', 'Kind of work not given': '37.00' })
+    expect(Object.fromEntries(o.by_kind.map((k) => [k.label, k.cost_usd]))).toEqual({
+      'Feature-dev': '50.00', Review: '26.00', Debugging: '9.00', 'Kind of work not given': '37.00',
+    })
+    const p2 = await call<Json>(outlookHandler, sessionOf(tm.c), 'SNP-2')
+    expect(p2.by_kind.map((k) => [k.activity, k.cost_usd])).toEqual([[null, '15.00']])
     await take('outlook:p1:may', call(outlookHandler, sessionOf(tm.a), 'SNP-1', 'month=2026-05'))
+  })
+  it('the models behind each tool, over the same days as the outlook', async () => {
+    const o = await call<Json>(outlookHandler, sessionOf(tm.a), 'SNP-1')
+    const m = await take<Json>('tool-models:p1', call(meToolModelsHandler, sessionOf(tm.a), 'SNP-1'))
+    expect([m.from, m.to]).toEqual([o.frame.from, o.frame.today])
+    const usd = (tool: string) => Object.fromEntries(m.tools.find((t) => t.tool === tool).models.map((x) => [x.key, x.usd]))
+    expect(usd('claude')).toEqual({ 'claude-opus-5-5': '36.00', 'claude-sonnet-5-5': '10.00' })
+    expect(usd('github-copilot')).toEqual({
+      'copilot-code-review': '29.00', 'gpt-6.1-terra': '23.00', 'gpt-6.1-sol': '9.00', 'claude-opus-5-5': '4.00',
+      '__null_model:provider-revision-drift': '6.00', '__null_model:provider-day-grain': '5.00',
+    })
+    expect(m.tools.flatMap((t) => t.models).reduce((a: number, x) => a + Math.round(Number(x.usd) * 100), 0)).toBe(Math.round(Number(o.used_usd) * 100))
+    const models = m.tools.flatMap((t) => t.models)
+    expect(models.find((x) => x.key === 'copilot-code-review').label).toBe('Copilot code review')
+    expect(models.some((x) => /Code Review model|GPT-6\.1 Terra|Claude Opus 5\.5/.test(x.label))).toBe(false)
+    expect(models.find((x) => x.key === '__null_model:provider-day-grain').gap_reason).toBe('provider-day-grain')
+    expect(await call(reportToolModelsHandler, sessionOf(tm.admin, 'platform-admin'), 'SNP-1')).toEqual(m)
+    expect(await call<Json>(meToolModelsHandler, sessionOf(tm.a), 'SNP-1', 'month=2026-05')).toMatchObject({ from: '2026-05-01', to: '2026-05-31' })
+    await expect(call(meToolModelsHandler, sessionOf(tm.d), 'SNP-1')).rejects.toMatchObject({ statusCode: 404 })
+    await expect(call(reportToolModelsHandler, sessionOf(tm.a), 'SNP-1')).rejects.toMatchObject({ statusCode: expect.any(Number) })
   })
   it('the close-out of an ended project', async () => {
     await t.client`UPDATE project SET end_date = '2026-06-24T00:00:00Z'::timestamptz WHERE id = ${proj.p1}::uuid`
@@ -189,7 +199,7 @@ describe('the project page, one seeded month', () => {
   })
   it('the report and the spend lines', async () => {
     const rep = await take<Json>('report:p1', call(reportHandler, sessionOf(tm.admin, 'platform-admin'), 'SNP-1'))
-    expect(rep.mix.by_model.find((m) => m.key === 'gpt-6.1-terra').cost_usd).toBe('23.00')
+    expect(rep.budget.window_cost_usd).toBe('122.00')
     const rl = await take<Json>('report-lines:p1', call(reportLinesHandler, sessionOf(tm.admin, 'platform-admin'), 'SNP-1'))
     expect(rl.lines.reduce((a: number, l) => a + Math.round(Number(l.cost_usd) * 100), 0)).toBe(12200)
     expect(rl.lines.filter((l) => l.day === '2026-06-10' && l.tool === 'copilot-cli' && l.teammate_id === tm.a).map((l) => l.surface).sort()).toEqual(['code-review', 'interactive'])

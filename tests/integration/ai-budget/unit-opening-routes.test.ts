@@ -243,10 +243,13 @@ describe('unit opening (screen A) reads', () => {
     expect(await status(detailGet(ev('ownerA', { ccId: unit.B })))).toBe(403)
   })
 
-  it('a region admin reads their own region and not the other; a developer with no grant reads nothing', async () => {
+  it('a region admin reads every region and may act only in their own; a developer with no grant reads nothing', async () => {
     expect(await status(headGet(ev('adminR1', { ccId: unit.B })))).toBe(200)
-    expect(await status(headGet(ev('adminR1', { ccId: unit.C })))).toBe(403)
-    expect(await status(headGet(ev('adminR2', { ccId: unit.A })))).toBe(403)
+    expect(await status(headGet(ev('adminR1', { ccId: unit.C })))).toBe(200)
+    const own = (await detailGet(ev('adminR1', { ccId: unit.B }))) as UnitOpeningDetail
+    expect(own.canAct).toBe(true)
+    const other = (await detailGet(ev('adminR1', { ccId: unit.C }))) as UnitOpeningDetail
+    expect([other.canAct, other.canSeeLimits]).toEqual([false, false])
     expect(await status(headGet(ev('dev', { ccId: unit.B })))).toBe(403)
   })
 
@@ -664,13 +667,15 @@ describe('who stands behind the spend (screen B)', () => {
     expect([...un].sort((x, y) => y - x)).toEqual(un)
   })
 
-  it('an owner sees their unit only; a region admin sees their region and not the other', async () => {
+  it('an owner sees their unit only; a region admin sees every region and may act only in their own', async () => {
     const owner = (await backingGet(ev('ownerA'))) as UnitBacking
     expect(owner.units.map((u) => u.unitId)).toEqual([unit.A])
     expect(owner.units[0]!.canAct).toBe(true)
     const admin = (await backingGet(ev('adminR1'))) as UnitBacking
-    expect(admin.units.map((u) => u.unitId)).not.toContain(unit.C)
-    expect(admin.units.map((u) => u.unitId)).toContain(unit.B)
+    const everyone = (await backingGet(ev('platform'))) as UnitBacking
+    expect(admin.units.map((u) => u.unitId).sort()).toEqual(everyone.units.map((u) => u.unitId).sort())
+    expect(admin.units.find((u) => u.unitId === unit.C)!.canAct).toBe(false)
+    expect(admin.units.find((u) => u.unitId === unit.B)!.canAct).toBe(true)
   })
 
   it('a finance-only reader and a developer with no grant are refused; finance with the operational grant sees units and has no button', async () => {
@@ -729,8 +734,10 @@ describe('statements per request (at most 12 for every kind of caller)', () => {
       await t.client`UPDATE preview_feature_setting SET m365_copilot = false WHERE key = 'policy'`
       process.env.NUXT_PREVIEW_FEATURES = 'ai-budget'
     })
-    it('the switch is really on: a regional admin sees the limits', async () => {
+    it('the switch is really on: a regional admin sees the limits, in another region too, and still may not act there', async () => {
       expect(((await detailGet(ev('adminR1', { ccId: unit.A }))) as UnitOpeningDetail).canSeeLimits).toBe(true)
+      const other = (await detailGet(ev('adminR1', { ccId: unit.C }))) as UnitOpeningDetail
+      expect([other.canAct, other.canSeeLimits]).toEqual([false, true])
     })
     it.each(callers)('the head route, as %s', async (k) => {
       expect(await counted(() => headGet(ev(k, { ccId: unit.A })))).toBeLessThanOrEqual(12)

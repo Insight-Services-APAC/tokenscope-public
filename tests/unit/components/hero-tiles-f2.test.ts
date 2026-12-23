@@ -84,8 +84,6 @@ describe('MonthSpark — no floor, and the frame is the month (T7)', () => {
 describe('the hero rows share ONE grid rule and have no breakpoint (T8)', () => {
   const ROWS = [
     'app/components/reporting/ScopeHero.vue',
-    'app/components/me/MeHeroTiles.vue',
-    'app/pages/projects/[code].vue',
   ] as const
 
   it.each(ROWS)('%s uses the shared .kpi-row', (rel) => {

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { keyedFetch } from './keyed-fetch'
+import { AnthropicHttpError, keyedFetch } from './keyed-fetch'
 import { readRawPage, paramPairsOf, pathOf, type RawPage } from '../utils/raw-page'
 
 const Actor = z
@@ -145,7 +145,7 @@ export class AnthropicEnterpriseClient {
       const url = page ? `${base}&page=${encodeURIComponent(page)}` : base
       const res = await keyedFetch(url, this.headers(), Boolean(this.apiKey))
       if (!res.ok) {
-        throw new Error(`Anthropic enterprise analytics HTTP ${res.status}`)
+        throw new AnthropicHttpError('Anthropic enterprise analytics', res.status)
       }
       const json: unknown = await res.json()
       yield json

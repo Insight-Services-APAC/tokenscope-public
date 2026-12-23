@@ -14,6 +14,7 @@ import {
   type OpsAlertReason,
   type OpsAlertSeverity,
 } from '../../shared/ops-alert/conditions'
+import { partlyFailedSql } from '../reconciliation/run-warnings'
 import { isProbeErrorReason } from '../../shared/observability/probe-error-reason'
 import { decideAttributionStall } from '../usage/attribution-stall'
 import { DISPATCH_TIMEOUT_MS, classifyDispatchDuration } from '../../shared/workers/dispatch-budget'
@@ -101,6 +102,9 @@ export function workerDeadlineMs(recommendedCron: string): number | null {
   return interval === null ? null : Math.max(3 * interval, HOUR_MS)
 }
 
+// why(invariant): the stored status of such a run stays 'success'; only this evaluator reads it as a failure of part of the work.
+export const PARTLY_FAILED = 'partly-failed'
+
 export interface FleetRun {
   status: string
   startedAtMs: number
@@ -114,7 +118,7 @@ export function isWorkerFailing(input: {
 }): { failing: boolean; streak: number } {
   let streak = 0
   for (const r of input.runs) {
-    if (r.status === 'failure') {
+    if (r.status === 'failure' || r.status === PARTLY_FAILED) {
       streak += 1
       continue
     }
@@ -132,6 +136,12 @@ export function isWorkerFailing(input: {
     input.deadlineMs <= FLEET_LOOKBACK_MS &&
     (input.lastSuccessMs === null || input.nowMs - input.lastSuccessMs > input.deadlineMs)
   return { failing: streak >= 2 && deadlineMissed, streak }
+}
+
+// why(invariant): a run still inside its time says nothing yet; one past it is wedged, a failure of the whole worker, whatever the run before it was.
+export function latestRunPartlyFailed(runs: FleetRun[], nowMs: number): boolean {
+  const latest = runs.find((r) => r.status !== 'running' || nowMs - r.startedAtMs > WEDGED_RUNNING_MS)
+  return latest?.status === PARTLY_FAILED
 }
 
 export const DURATION_RUNS_PER_WORKER = 2
@@ -172,6 +182,7 @@ export interface ConditionState {
   channelDelivered?: boolean
   lastSentAtMs: number | null
   clearRuns: number
+  reason?: OpsAlertReason
 }
 
 export interface ConditionObservation {
@@ -202,6 +213,7 @@ export function decideConditionAction(
       ...(prior !== null && prior.delivered ? { channelDelivered: channelWasDelivered(prior) } : {}),
       lastSentAtMs: prior?.lastSentAtMs ?? null,
       clearRuns: 0,
+      reason: obs.reason,
     }
     const transition = `${prior?.severity ?? 'none'}→${obs.severity}`
     if (!next.delivered) {
@@ -259,7 +271,8 @@ export function isConditionState(v: unknown): v is ConditionState {
     typeof o.delivered === 'boolean' &&
     (o.channelDelivered === undefined || typeof o.channelDelivered === 'boolean') &&
     (o.lastSentAtMs === null || (typeof o.lastSentAtMs === 'number' && Number.isFinite(o.lastSentAtMs))) &&
-    typeof o.clearRuns === 'number' && Number.isInteger(o.clearRuns) && o.clearRuns >= 0
+    typeof o.clearRuns === 'number' && Number.isInteger(o.clearRuns) && o.clearRuns >= 0 &&
+    (o.reason === undefined || typeof o.reason === 'string')
   )
 }
 
@@ -596,15 +609,16 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
     for (const f of fleet.value) {
       observations.set(workerConditionKey(f.name), {
         severity: 'warning',
-        reason: 'worker-failing',
+        reason: f.partly ? 'worker-partly-failing' : 'worker-failing',
         count: f.streak,
       })
     }
-    if (fleet.value.length >= thresholds.fleetThreshold) {
+    const down = fleet.value.filter((f) => !f.partly).length
+    if (down >= thresholds.fleetThreshold) {
       observations.set(OPS_ALERT_CONDITION.workerFleet, {
         severity: 'critical',
         reason: 'workers-failing',
-        count: fleet.value.length,
+        count: down,
       })
     }
   } else {
@@ -649,6 +663,11 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
         case 'none':
           break
         case 'persist':
+          // why(invariant): the inbox item says why, so a new cause under an alert already raised is written there at once; it pages nobody.
+          if (obs && prior?.delivered && prior.reason !== obs.reason) {
+            await upsertConditionInbox(db, key as OpsAlertConditionKey, obs.severity, obs.count, now, 'alert', { reason: obs.reason, correlationId: obs.correlationId })
+            result.inboxUpdated += 1
+          }
           await saveState(db, key, action.state)
           result.statesPersisted += 1
           break
@@ -825,6 +844,7 @@ async function logAnnouncedState(
 interface FailingWorker {
   name: string
   streak: number
+  partly: boolean
 }
 
 async function evaluateFleet(
@@ -837,7 +857,8 @@ async function evaluateFleet(
   const runRows = await db.execute<{ worker_name: string; status: string; started_at_ms: string }>(sql`
     SELECT worker_name, status, started_at_ms
       FROM (
-        SELECT worker_name, status,
+        SELECT worker_name,
+               CASE WHEN status = 'success' AND ${partlyFailedSql(sql`result`)} THEN ${PARTLY_FAILED} ELSE status END AS status,
                (EXTRACT(EPOCH FROM started_at) * 1000)::bigint::text AS started_at_ms,
                ROW_NUMBER() OVER (PARTITION BY worker_name ORDER BY started_at DESC, id DESC) AS rn
           FROM worker_run
@@ -851,7 +872,7 @@ async function evaluateFleet(
            (EXTRACT(EPOCH FROM MAX(started_at)) * 1000)::bigint::text AS last_ms
       FROM worker_run
      WHERE started_at > ${lookbackStartIso}::timestamptz
-       AND status = 'success'
+       AND status = 'success' AND NOT ${partlyFailedSql(sql`result`)}
      GROUP BY worker_name
   `)
 
@@ -871,13 +892,14 @@ async function evaluateFleet(
       consola.warn(`[${OPS_ALERT_WORKER}] cannot parse recommendedCron for worker=${w.name} — fleet predicate skipped for it`)
       continue
     }
+    const runs = runsByWorker.get(w.name) ?? []
     const verdict = isWorkerFailing({
-      runs: runsByWorker.get(w.name) ?? [],
+      runs,
       lastSuccessMs: lastSuccessByWorker.get(w.name) ?? null,
       deadlineMs,
       nowMs,
     })
-    if (verdict.failing) failing.push({ name: w.name, streak: verdict.streak })
+    if (verdict.failing) failing.push({ name: w.name, streak: verdict.streak, partly: latestRunPartlyFailed(runs, nowMs) })
   }
   return failing
 }

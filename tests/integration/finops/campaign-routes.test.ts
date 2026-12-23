@@ -4,6 +4,7 @@ import type { H3Event } from 'h3'
 import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
+import { grantReportAccess } from '../helpers/report-access'
 import type { Session } from '../../../server/utils/auth'
 import { resolveServerClock, type ServerClock } from '../../../shared/reports/clock'
 import listHandler from '../../../server/api/v1/finops/campaigns/index.get'
@@ -51,7 +52,7 @@ let tinyUnitId = ''
 const ids: Record<string, string> = {}
 const people: { key: string; role: string; unit: 'main' | 'tiny' | 'other' }[] = [
   ...['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((key) => ({ key, role: 'developer', unit: 'main' as const })),
-  { key: 'fin', role: 'finops', unit: 'main' },
+  { key: 'fin', role: 'developer', unit: 'main' },
   { key: 'plat', role: 'platform-admin', unit: 'main' },
   { key: 'reg', role: 'admin', unit: 'main' },
   { key: 'mgr', role: 'manager', unit: 'main' },
@@ -59,6 +60,7 @@ const people: { key: string; role: string; unit: 'main' | 'tiny' | 'other' }[] =
   { key: 't1', role: 'developer', unit: 'tiny' },
   { key: 't2', role: 'developer', unit: 'tiny' },
   { key: 'o1', role: 'developer', unit: 'other' },
+  { key: 'lapsed', role: 'developer', unit: 'other' },
 ]
 
 const sess = (key: string, role: string): Session =>
@@ -71,7 +73,7 @@ const sess = (key: string, role: string): Session =>
     orgPath: 'c',
     issuedAt: CLOCK.now,
   }) as unknown as Session
-const finops = () => sess('fin', 'finops')
+const finops = () => sess('fin', 'developer')
 const admin = () => sess('plat', 'platform-admin')
 
 type Handler = (e: H3Event) => Promise<unknown>
@@ -162,6 +164,9 @@ beforeAll(async () => {
       VALUES (${id}::uuid, ${'oid-' + p.key}, ${p.key + '@c.test'}, ${'Person ' + p.key}, ${region}::uuid, ${u}::uuid, ${p.role}, true)`
     ids[p.key] = id
   }
+  await grantReportAccess(t.client, ids.fin!, 'finops')
+  await t.client`INSERT INTO report_access_grant (teammate_id, permission, granted_at, expires_at)
+    VALUES (${ids.lapsed!}::uuid, 'finops', now() - interval '2 days', now() - interval '1 day')`
   for (const key of ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']) {
     await usage(key, '2026-11-01', 10)
     await usage(key, '2026-12-05', 5)
@@ -195,7 +200,7 @@ describe('FinOps campaign route guards', () => {
   ]
   for (const [name, handler, opts] of routes) {
     it(`${name}: refuses developers, managers and region admins, and writes nothing`, async () => {
-      const [before] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_event`
+      const [before] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_event WHERE event_type <> 'report-scope-denied'`
       for (const [key, role] of [
         ['dev', 'developer'],
         ['mgr', 'manager'],
@@ -203,12 +208,12 @@ describe('FinOps campaign route guards', () => {
       ] as const) {
         expect(await status(call(handler, sess(key, role), opts()))).toBe(403)
       }
-      const [after] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_event`
+      const [after] = await t.client<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_event WHERE event_type <> 'report-scope-denied'`
       expect(after!.n).toBe(before!.n)
     })
   }
 
-  it('lets the FinOps role and Admins read the list and the form options', async () => {
+  it('lets a FinOps grant holder and an Admin read the list and the form options', async () => {
     for (const s of [finops(), admin()]) {
       const list = await call<CampaignListBody>(listHandler, s)
       expect(list.clock).toEqual({ today: '2026-12-18', settledThrough: '2026-12-17' })
@@ -242,13 +247,14 @@ describe('creating a campaign', () => {
       { target: { value: 8, byDay: 90 }, decisionDay: '2027-01-20' },
       'on or after the target checkpoint',
     ],
-    ['an owner without the FinOps role', { ownerTeammateId: '__dev' }, 'FinOps role or an Admin'],
-    ['an owner who does not exist', { ownerTeammateId: MISSING }, 'FinOps role or an Admin'],
+    ['an owner without FinOps access', { ownerTeammateId: '__dev' }, 'FinOps access or an Admin'],
+    ['an owner whose FinOps grant has ended', { ownerTeammateId: '__lapsed' }, 'FinOps access or an Admin'],
+    ['an owner who does not exist', { ownerTeammateId: MISSING }, 'FinOps access or an Admin'],
     ['an audience under five people', { audience: { kind: 'unit', unitId: '__tiny' } }, 'at least 5'],
     ['an audience that does not exist', { audience: { kind: 'unit', unitId: MISSING } }, 'audience was not found'],
   ])('refuses %s with 422 and a sentence that says why', async (_what, over, says) => {
     const resolved = JSON.parse(
-      JSON.stringify(over).replace('__dev', ids.dev!).replace('__tiny', tinyUnitId),
+      JSON.stringify(over).replace('__dev', ids.dev!).replace('__lapsed', ids.lapsed!).replace('__tiny', tinyUnitId),
     ) as Record<string, unknown>
     const r = await refusal(call(createHandler, finops(), { method: 'POST', body: campaignBody(resolved) }))
     expect(r.status).toBe(422)
@@ -318,7 +324,7 @@ describe('changing a campaign', () => {
     })
   })
 
-  it('refuses a new owner without the FinOps role with 422', async () => {
+  it('refuses a new owner without FinOps access with 422', async () => {
     expect(
       await status(call(patchHandler, finops(), { method: 'PATCH', params: { id: pastId }, body: { ownerTeammateId: ids.dev } })),
     ).toBe(422)
@@ -594,11 +600,8 @@ describe('a campaign whose audience is gone', () => {
   })
 })
 
-describe('reporting-line audiences follow the named-people switch', () => {
+describe('reporting-line audiences', () => {
   const MANAGER = 'Manager Mira'
-  const setNames = async (on: boolean) => {
-    await t.client`UPDATE governance_setting SET value_numeric = ${on ? 1 : 0} WHERE key = 'finops.named_people' AND scope_type = 'platform'`
-  }
   let groupId = ''
 
   beforeAll(async () => {
@@ -611,43 +614,29 @@ describe('reporting-line audiences follow the named-people switch', () => {
       await t.client`INSERT INTO reporting_line_chain (ancestor_oid, descendant_oid, depth) VALUES ('oid-mgr', ${'oid-' + key}, 1), (${'oid-' + key}, ${'oid-' + key}, 0)`
     await t.client`INSERT INTO reporting_line (oid, parent_oid, display_name) VALUES ('oid-ghost', 'oid-mgr', 'Not a teammate')`
     await t.client`INSERT INTO reporting_line_chain (ancestor_oid, descendant_oid, depth) VALUES ('oid-mgr', 'oid-ghost', 1), ('oid-ghost', 'oid-ghost', 0)`
-    await setNames(false)
     groupId = await create({ name: 'Reporting line trial', audience: { kind: 'group', managerOid: 'oid-mgr' } })
   })
 
   afterAll(async () => {
-    await setNames(false)
     await call(archiveHandler, finops(), { method: 'POST', params: { id: groupId } })
   })
 
-  it('names off: offers no reporting line and names no manager, to FinOps or to an Admin', async () => {
-    await setNames(false)
+  it('offers the reporting line and labels it by its manager, to FinOps and to an Admin', async () => {
     for (const s of [finops(), admin()]) {
-      const options = await call<{ groups: unknown[] }>(optionsHandler, s)
-      expect(options.groups).toEqual([])
+      const options = await call<{ groups: { oid: string; name: string; people: number }[] }>(optionsHandler, s)
+      expect(options.groups).toContainEqual({ oid: 'oid-mgr', name: MANAGER, people: 6 })
       const list = await call<CampaignListBody>(listHandler, s)
-      expect(list.campaigns.find((c) => c.campaign.id === groupId)!.audienceName).toBe('A reporting line')
+      expect(list.campaigns.find((c) => c.campaign.id === groupId)!.audienceName).toBe(`Reporting line of ${MANAGER}`)
       const detail = await call<CampaignDetailBody>(detailHandler, s, { params: { id: groupId } })
-      expect(detail.result!.audience).toMatchObject({ kind: 'group', id: null, name: 'A reporting line', members: 6 })
-      expect(detail.campaign.audience).toEqual({ kind: 'group', managerOid: null })
-      const answers = JSON.stringify(options) + JSON.stringify(list) + JSON.stringify(detail)
-      expect(answers).not.toContain(MANAGER)
-      expect(answers).not.toContain('oid-mgr')
+      expect(detail.campaign.audience).toEqual({ kind: 'group', managerOid: 'oid-mgr' })
+      expect(detail.result!.audience).toMatchObject({ kind: 'group', id: 'oid-mgr', name: `Reporting line of ${MANAGER}`, members: 6 })
     }
+  })
+
+  it('never names the manager to the people in the line, on My usage', async () => {
     const mine = await call<MyCampaignsBody>(myCampaignsHandler, sess('p2', 'developer'))
     expect(mine.campaigns.find((c) => c.id === groupId)!.audienceLabel).toBe('Your reporting line')
     expect(JSON.stringify(mine)).not.toContain(MANAGER)
-  })
-
-  it('names on: offers the reporting line and labels it by its manager', async () => {
-    await setNames(true)
-    const options = await call<{ groups: { oid: string; name: string; people: number }[] }>(optionsHandler, finops())
-    expect(options.groups).toContainEqual({ oid: 'oid-mgr', name: MANAGER, people: 6 })
-    const detailOn = await call<CampaignDetailBody>(detailHandler, finops(), { params: { id: groupId } })
-    expect(detailOn.campaign.audience).toEqual({ kind: 'group', managerOid: 'oid-mgr' })
-    const list = await call<CampaignListBody>(listHandler, finops())
-    expect(list.campaigns.find((c) => c.campaign.id === groupId)!.audienceName).toBe(`Reporting line of ${MANAGER}`)
-    const detail = await call<CampaignDetailBody>(detailHandler, admin(), { params: { id: groupId } })
-    expect(detail.result!.audience.name).toBe(`Reporting line of ${MANAGER}`)
+    expect(JSON.stringify(mine)).not.toContain('oid-mgr')
   })
 })

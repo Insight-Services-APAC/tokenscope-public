@@ -10,7 +10,7 @@ import BudgetStatusChip from './BudgetStatusChip.vue'
 import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import type { AiBudgetSummary } from '#shared/ai-budget/types'
 import { providerOfFamily } from '#shared/usage/provider-family'
-import { codexUsdText, monthName, noBillCell, TOOL_COLOUR } from './view-state'
+import { codexUsdText, monthName, noBillCell, spendText, TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{ data: AiBudgetSummary; canSetBudgets: boolean }>()
 const emit = defineEmits<{ 'open-tool': [tool: string] }>()
@@ -19,7 +19,7 @@ const usd = (v: number | null | undefined) => fmtUsd(v, { whole: true })
 const s = computed(() => props.data)
 const chartLabel = computed(() => {
   const d = s.value
-  return `Spend against the ${d.year} AI budget by tool, with the forecast. Spent ${usd(d.spent.total_usd)}${
+  return `Spend against the ${d.year} AI budget by tool, with the forecast. Spent ${spendText(d.spent.total_usd, d.spent.spend_incomplete)}${
     d.forecast.year_usd !== null ? `, forecast ${usd(d.forecast.year_usd)}` : ', no forecast yet'
   }${d.budget.year_usd !== null ? `, budget ${usd(d.budget.year_usd)}` : ''}. The table below has the same figures by month.`
 })
@@ -54,20 +54,20 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
         </div>
         <div>
           <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-2">Spent to date</div>
-          <div class="text-3xl font-extrabold text-carbon tabular-nums" data-testid="ai-budget-spent">{{ usd(s.spent.total_usd) }}</div>
+          <div class="text-3xl font-extrabold text-carbon tabular-nums" data-testid="ai-budget-spent">{{ spendText(s.spent.total_usd, s.spent.spend_incomplete) }}</div>
           <div
             v-if="s.budget.year_usd"
             class="h-2 rounded-full bg-calm-2 overflow-hidden my-1"
             role="progressbar"
             aria-valuemin="0"
             :aria-valuemax="s.budget.year_usd"
-            :aria-valuenow="s.spent.total_usd"
-            :aria-valuetext="`${usd(s.spent.total_usd)} of ${usd(s.budget.year_usd)}`"
+            :aria-valuenow="s.spent.total_usd ?? undefined"
+            :aria-valuetext="`${spendText(s.spent.total_usd, s.spent.spend_incomplete)} of ${usd(s.budget.year_usd)}`"
           >
-            <div class="h-full bg-brand-harmony" :style="{ width: barWidth(s.spent.total_usd, s.budget.year_usd) }" />
+            <div class="h-full bg-brand-harmony" :style="{ width: barWidth(s.spent.total_usd ?? 0, s.budget.year_usd) }" />
           </div>
           <div class="text-[12px] text-carbon-2" data-testid="ai-budget-spent-split">
-            Billed {{ usd(s.spent.billed_usd) }}
+            Billed {{ spendText(s.spent.billed_usd, s.spent.spend_incomplete) }}
             <template v-if="s.spent.includes_estimate">
               · Microsoft 365 Copilot {{ usd(s.spent.microsoft_estimated_usd) }} <EstimatedBadge /> <PreviewBadge />
             </template>
@@ -95,7 +95,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
         </div>
         <div>
           <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-2">{{ monthName(s.month.month) }} so far</div>
-          <div class="text-3xl font-extrabold text-carbon tabular-nums" data-testid="ai-budget-month-spent">{{ usd(s.month.spent_usd) }}</div>
+          <div class="text-3xl font-extrabold text-carbon tabular-nums" data-testid="ai-budget-month-spent">{{ spendText(s.month.spent_usd, s.month.spend_incomplete) }}</div>
           <div class="text-[12px] text-carbon-2">
             <template v-if="s.month.budget_usd !== null">of {{ usd(s.month.budget_usd) }} · </template>{{ s.month.days_left }} days left<template v-if="s.month.forecast_usd !== null"> · month forecast {{ usd(s.month.forecast_usd) }}</template>
           </div>
@@ -120,7 +120,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
           <summary class="cursor-pointer text-sm font-semibold text-brand-harmony">Show the months as a table</summary>
           <div class="overflow-x-auto mt-2">
             <table class="w-full text-[13px] tabular-nums">
-              <caption class="sr-only">Billed spend by month and tool, with budget and forecast. Microsoft 365 Copilot is estimated. OpenAI Codex is indicative and not part of the spent column.</caption>
+              <caption class="sr-only">Billed spend by month and tool, with budget and forecast. Microsoft 365 Copilot is estimated. {{ s.codex ? 'OpenAI Codex is indicative and not part of the spent column.' : 'OpenAI is read from its bill and part of the spent column.' }}</caption>
               <thead>
                 <tr class="text-left text-carbon-2">
                   <th scope="col" class="py-1 pr-3">Month</th>
@@ -128,7 +128,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
                   <th scope="col" class="py-1 pr-3 text-right">Claude</th>
                   <th scope="col" class="py-1 pr-3 text-right">GitHub Copilot</th>
                   <th scope="col" class="py-1 pr-3 text-right">Microsoft 365 Copilot (estimated) <PreviewBadge /></th>
-                  <th scope="col" class="py-1 pr-3 text-right">OpenAI Codex (indicative, not billed)</th>
+                  <th scope="col" class="py-1 pr-3 text-right">{{ s.codex ? 'OpenAI Codex (indicative, not billed)' : 'OpenAI (billed)' }}</th>
                   <th scope="col" class="py-1 pr-3 text-right">Spent</th>
                   <th scope="col" class="py-1 text-right">Forecast</th>
                 </tr>
@@ -140,8 +140,8 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
                   <td class="py-1 pr-3 text-right">{{ m.anthropic_usd === null ? 'No bill yet' : usd(m.anthropic_usd) }}</td>
                   <td class="py-1 pr-3 text-right">{{ m.github_usd === null ? noBillCell(githubNote) : usd(m.github_usd) }}</td>
                   <td class="py-1 pr-3 text-right">{{ usd(m.microsoft_usd) }}</td>
-                  <td class="py-1 pr-3 text-right" :data-testid="`ai-budget-codex-month-${m.month}`">{{ m.openai_usd === null ? (m.state === 'projected' ? '–' : 'Unknown') : codexUsdText(m.openai_usd, s.codex?.unpriced_months.includes(m.month) ?? false) }}</td>
-                  <td class="py-1 pr-3 text-right">{{ usd(m.spent_usd) }}</td>
+                  <td class="py-1 pr-3 text-right" :data-testid="`ai-budget-codex-month-${m.month}`">{{ m.openai_usd === null ? (m.state === 'projected' || (m.state === 'billed' && !s.codex && !m.spend_incomplete) ? '–' : 'Unknown') : s.codex ? codexUsdText(m.openai_usd, s.codex.unpriced_months.includes(m.month)) : spendText(m.openai_usd, m.spend_incomplete) }}</td>
+                  <td class="py-1 pr-3 text-right">{{ spendText(m.spent_usd, m.spend_incomplete) }}</td>
                   <td class="py-1 text-right">{{ usd(m.forecast_usd) }}</td>
                 </tr>
               </tbody>
@@ -164,7 +164,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
           </div>
           <dl class="grid grid-cols-3 gap-2 text-sm">
             <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Budget</dt><dd class="font-bold tabular-nums">{{ usd(t.budget_year_usd) }}</dd></div>
-            <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="t.no_bill ? `ai-budget-no-bill-${t.tool}` : `ai-budget-tool-spent-${t.tool}`">{{ t.indicative && s.codex ? codexUsdText(s.codex.indicative_usd, s.codex.unpriced_months.length > 0) : t.no_bill ? noBillCell(t.not_chargeable_note) : usd(t.spent_usd) }}</dd></div>
+            <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="t.no_bill ? `ai-budget-no-bill-${t.tool}` : `ai-budget-tool-spent-${t.tool}`">{{ t.indicative && s.codex ? codexUsdText(s.codex.indicative_usd, s.codex.unpriced_months.length > 0) : t.no_bill ? noBillCell(t.not_chargeable_note) : spendText(t.spent_usd, t.spend_incomplete) }}</dd></div>
             <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Forecast</dt><dd class="font-bold tabular-nums">{{ usd(t.forecast_year_usd) }}</dd></div>
           </dl>
           <p v-if="t.indicative && s.codex" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-codex-note">{{ s.codex.note }}</p>

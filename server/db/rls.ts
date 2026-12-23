@@ -24,7 +24,6 @@ const RLS_ROLES: ReadonlySet<string> = new Set([
 // why(security): an unrecognised role fails closed to developer; a throw on the emit path would stop the whole fleet.
 export function rlsRoleFor(role: string): RlsContext['userRole'] {
   if (role === 'platform-admin') return 'global-finops'
-  if (role === 'finops') return 'developer'
   if (RLS_ROLES.has(role)) return role as RlsContext['userRole']
   consola.warn(
     `[rls] unrecognised role ${JSON.stringify(role)} — falling back to 'developer' (least privilege)`,

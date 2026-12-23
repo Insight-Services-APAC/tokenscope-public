@@ -198,9 +198,9 @@ describe('GET /reports/cost-centres — RBAC scope (owned ∪ subtree cost-ownin
     expect(r.cards.map((c) => c.code)).not.toContain('cur')
   })
 
-  it('a region admin sees every cost-owning unit in their region (not another)', async () => {
+  it('a region admin sees every cost-owning unit in every region', async () => {
     const r = (await cardsHandler(ev(adminA(), 'month=2026-07'))) as unknown as CardsResp
-    expect(r.cards.map((c) => c.code).sort()).toEqual(['a', 'cur'])
+    expect(r.cards.map((c) => c.code).sort()).toEqual(['a', 'b', 'cur'])
   })
 
   it('platform-admin sees every cost-owning unit across regions', async () => {
@@ -218,9 +218,11 @@ describe('GET /reports/cost-centres — RBAC scope (owned ∪ subtree cost-ownin
 describe('GET /reports/cost-centres/[ccId] — resource-anchored RBAC (anti-IDOR)', () => {
   const drill = (s: Session, ccId: string, query = '') => drillHandler(ev(s, query, { ccId }))
 
-  it('a region admin can drill a CC in their own region', async () => {
-    const r = (await drill(adminA(), ccA, 'month=2026-07')) as unknown as DrillResp
-    expect(r.cc.id).toBe(ccA)
+  it('a region admin can drill a CC in their own region and in another', async () => {
+    for (const cc of [ccA, ccB]) {
+      const r = (await drill(adminA(), cc, 'month=2026-07')) as unknown as DrillResp
+      expect(r.cc.id).toBe(cc)
+    }
   })
 
   it('an owner can drill their owned CC (any role)', async () => {
@@ -228,8 +230,8 @@ describe('GET /reports/cost-centres/[ccId] — resource-anchored RBAC (anti-IDOR
     expect(r.cc.id).toBe(ccA)
   })
 
-  it('anti-IDOR: a region admin drilling a FOREIGN-region CC → 403', async () => {
-    await expect(drill(adminA(), ccB, 'month=2026-07')).rejects.toMatchObject({ statusCode: 403 })
+  it('anti-IDOR: a manager drilling a FOREIGN-region CC → 403', async () => {
+    await expect(drill(sess('manager', 'a', regionA), ccB, 'month=2026-07')).rejects.toMatchObject({ statusCode: 403 })
   })
 
   it('a non-owner developer drilling a CC → 403 (no region scope, not owned)', async () => {
@@ -292,8 +294,8 @@ describe('GET /reports/cost-centres/[ccId]/trend — BAND 2', () => {
     expect(r.window.from).toBe('2026-07-01')
   })
 
-  it('anti-IDOR: a FOREIGN-region centre → 403, same as the drill', async () => {
-    await expect(trend(adminA(), ccB, 'month=2026-07')).rejects.toMatchObject({ statusCode: 403 })
+  it('anti-IDOR: a manager reading a FOREIGN-region centre → 403, same as the drill', async () => {
+    await expect(trend(sess('manager', 'a', regionA), ccB, 'month=2026-07')).rejects.toMatchObject({ statusCode: 403 })
   })
 
   it('a non-owner developer → 403 (no region scope, not owned)', async () => {
@@ -555,9 +557,9 @@ describe('GET /reports/export?scope=cost-centre — byte-identical to the screen
     expect(csv).toContain('phil@b.test,90.00,64.3,indicative')
   })
 
-  it('the export inherits the drill anti-IDOR gate (foreign-region CC → 403)', async () => {
+  it('the export inherits the drill anti-IDOR gate (a manager, foreign-region CC → 403)', async () => {
     await expect(
-      exportHandler(ev(adminA(), `scope=cost-centre&report=drivers&cc=${ccB}&axis=teammate&month=2026-07`)),
+      exportHandler(ev(sess('manager', 'a', regionA), `scope=cost-centre&report=drivers&cc=${ccB}&axis=teammate&month=2026-07`)),
     ).rejects.toMatchObject({ statusCode: 403 })
   })
 

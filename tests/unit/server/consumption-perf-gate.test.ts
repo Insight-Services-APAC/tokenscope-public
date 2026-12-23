@@ -11,6 +11,7 @@ const stripComments = (s: string) =>
 
 const DASHBOARD_HANDLERS = [
   'server/api/v1/me/usage.get.ts',
+  'server/api/v1/me/usage/tool.get.ts',
   'server/api/v1/me/projects/summary.get.ts',
   'server/usage/my-project-cards.ts',
   'server/api/v1/me/projects/[code]/index.get.ts',
@@ -77,14 +78,12 @@ describe('consumption perf gate', () => {
     expect(src, 'the lane the seam reads is the resolved §A view').toContain("const lane = liveof('v_resolved_usage')")
   })
 
-  it('the project page model axis reads the §A lane, not the OTel-only aggregate (07 D7)', () => {
-    const src = norm(stripComments(read('server/api/v1/me/projects/[code]/index.get.ts')))
-    expect(src, 'the money by model is the mix the seam read gives').toContain('seriespair.then((s) => tomodelrows(s.mix.rows))')
-    expect(src).toContain('spendmodelserieswithtaggeddays(')
-    expect(src).toContain('by_model: modelmix')
-    expect(src, 'the aggregate model series must not be wired back in').not.toContain(
-      'fetchmodelseries(',
-    )
+  it('the models behind a project\'s tools read the §A lane, not the OTel-only aggregate (07 D7)', () => {
+    for (const f of ['server/projects/outlook-load.ts', 'server/usage/me-usage-spend.ts']) {
+      const src = norm(stripComments(read(f)))
+      expect(src, `${f} must not read the aggregate`).not.toContain('attribution_aggregate')
+      expect(src, 'the aggregate model series must not be wired back in').not.toContain('fetchmodelseries(')
+    }
   })
 
   it('no project surface computes MTD spend from the aggregate', () => {

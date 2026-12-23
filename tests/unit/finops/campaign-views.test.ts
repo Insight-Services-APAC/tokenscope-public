@@ -2,7 +2,6 @@
 import { describe, it, expect } from 'vitest'
 import {
   UNKNOWN_AUDIENCE,
-  UNNAMED_REPORTING_LINE,
   audienceLabel,
   campaignSummary,
   groupWithheld,
@@ -123,7 +122,7 @@ describe('the stored campaign result', () => {
 
 describe('campaign list rows', () => {
   it('says the audience is unknown, with no member count, when there is no usable result and the audience no longer resolves', () => {
-    const r = listRow(row(), 'Fin Ops', null, null, CLOCK, true)
+    const r = listRow(row(), 'Fin Ops', null, null, CLOCK)
     expect(r.audienceName).toBe(UNKNOWN_AUDIENCE)
     expect(r.members).toBeNull()
     expect(r.latest).toBeNull()
@@ -131,45 +130,39 @@ describe('campaign list rows', () => {
   })
 
   it('reads a stored result whose audience is gone as no result: no member count, never zero people', () => {
-    const r = listRow(row({ audience: { kind: 'unit', unitId: '9a1e0000-0000-4000-8000-000000000034' } }), 'Fin Ops', gone(), null, CLOCK, true)
+    const r = listRow(row({ audience: { kind: 'unit', unitId: '9a1e0000-0000-4000-8000-000000000034' } }), 'Fin Ops', gone(), null, CLOCK)
     expect(r).toMatchObject({ audienceName: UNKNOWN_AUDIENCE, members: null, latest: null, computedThrough: null })
   })
 
   it('takes the audience and the latest reached checkpoint from the stored result', () => {
-    const r = listRow(row(), 'Fin Ops', result(40), null, CLOCK, true)
+    const r = listRow(row(), 'Fin Ops', result(40), null, CLOCK)
     expect(r).toMatchObject({ audienceName: 'Everyone', members: 40, dayIndex: 37, computedThrough: '2026-12-17' })
     expect(r.latest).toEqual({ day: 30, primary: reading(0.6, 0.45) })
   })
 
-  it('names the manager behind a reporting line only while named people are on', () => {
+  it('names the manager behind a reporting line', () => {
     const group = row({ audience: { kind: 'group', managerOid: 'oid-mara' } })
     const ref = { kind: 'group' as const, id: 'oid-mara', name: 'Mara Holloway', members: 12 }
-    expect(listRow(group, 'Fin Ops', null, ref, CLOCK, true).audienceName).toBe('Reporting line of Mara Holloway')
-    const off = listRow(group, 'Fin Ops', null, ref, CLOCK, false)
-    expect(off.audienceName).toBe(UNNAMED_REPORTING_LINE)
-    expect(JSON.stringify(off)).not.toContain('Mara Holloway')
+    expect(listRow(group, 'Fin Ops', null, ref, CLOCK).audienceName).toBe('Reporting line of Mara Holloway')
   })
 
-  it('labels other audiences by their own name whatever the switch, and a gone reporting line as gone', () => {
-    expect(audienceLabel({ kind: 'unit', id: 'u', name: 'Platform' }, false)).toBe('Platform')
-    expect(audienceLabel({ kind: 'group', id: null, name: 'Audience no longer found' }, true)).toBe('Audience no longer found')
+  it('labels other audiences by their own name, and a gone reporting line as gone', () => {
+    expect(audienceLabel({ kind: 'unit', id: 'u', name: 'Platform' })).toBe('Platform')
+    expect(audienceLabel({ kind: 'group', id: null, name: 'Audience no longer found' })).toBe('Audience no longer found')
   })
 
   it('shows a missing owner as unknown and locks a campaign from its start day', () => {
-    const s = campaignSummary(row({ startDay: CLOCK.today }), null, CLOCK, true)
+    const s = campaignSummary(row({ startDay: CLOCK.today }), null, CLOCK)
     expect(s.owner).toEqual({ teammateId: OWNER, name: 'Unknown person' })
     expect(s.locked).toBe(true)
-    expect(campaignSummary(row({ startDay: '2026-12-19' }), 'A', CLOCK, true).locked).toBe(false)
+    expect(campaignSummary(row({ startDay: '2026-12-19' }), 'A', CLOCK).locked).toBe(false)
   })
 
-  it("gives a reporting line's manager id only while named people are on, in the summary and the list row", () => {
-    const group = row({ audience: { kind: 'group', managerOid: 'oid-mara' } })
-    expect(campaignSummary(group, 'Fin Ops', CLOCK, true).audience).toEqual({ kind: 'group', managerOid: 'oid-mara' })
-    expect(campaignSummary(group, 'Fin Ops', CLOCK, false).audience).toEqual({ kind: 'group', managerOid: null })
-    const ref = { kind: 'group' as const, id: 'oid-mara', name: 'Mara Holloway', members: 12 }
-    expect(JSON.stringify(listRow(group, 'Fin Ops', null, ref, CLOCK, false))).not.toContain('oid-mara')
-    const unit = row({ audience: { kind: 'unit', unitId: '9a1e0000-0000-4000-8000-000000000034' } })
-    expect(campaignSummary(unit, 'Fin Ops', CLOCK, false).audience).toEqual(unit.audience)
+  it("gives the stored audience as it is, a reporting line's manager id included, so the edit form can send it back", () => {
+    for (const audience of [
+      { kind: 'group', managerOid: 'oid-mara' },
+      { kind: 'unit', unitId: '9a1e0000-0000-4000-8000-000000000034' },
+    ] as const) expect(campaignSummary(row({ audience }), 'Fin Ops', CLOCK).audience).toEqual(audience)
   })
 
   it('pairs a lever with cost per active day as its second measure, and none when that is the measure', () => {

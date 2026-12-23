@@ -27,6 +27,14 @@ mkdir -p "$CACHE"
 changed_list="$(printf '%s\n' "${changed[@]}")"
 touched() { grep -qE "$1" <<<"$changed_list"; }
 
+step "Installed packages match the lockfile"
+# why(invariant): a branch that changes the lockfile may share a checkout's older packages, so only its CI run can judge it.
+if touched '^package-lock\.json$'; then
+  printf 'installed packages: skipped, this branch changes the lockfile (CI installs it)\n'
+else
+  node scripts/check-installed-packages.mjs
+fi
+
 step "Typecheck, incremental (app, type-level assertions, Nitro entry points)"
 npx nuxt prepare
 npx vue-tsc --noEmit --incremental --tsBuildInfoFile "$CACHE/app.tsbuildinfo"
@@ -91,6 +99,13 @@ if [ "${#folders[@]}" -gt 0 ]; then
     for q in "'" '"' '`'; do patterns+=(-e "$q$d$q" -e "$q$d/" -e "/$d$q" -e "/$d/"); done
   done
   while IFS= read -r t; do scanning+=("$t"); done < <(grep -lF "${patterns[@]}" "${walkers[@]}" || true)
+  # why(invariant): a test may walk the repo through a helper beside it (the spend and provider ratchets do), so the tests that import such a helper are selected by the folders it quotes.
+  mapfile -t helpers < <(grep -rlE "readdirSync|globSync|readdir\(|fg\.sync|walk\(" tests/unit --include='*.ts' --exclude='*.test.ts' || true)
+  if [ "${#helpers[@]}" -gt 0 ]; then
+    while IFS= read -r h; do
+      while IFS= read -r t; do scanning+=("$t"); done < <(grep -rlF --include='*.test.ts' -- "/$(basename "$h" .ts)'" tests/unit || true)
+    done < <(grep -lF "${patterns[@]}" "${helpers[@]}" || true)
+  fi
 fi
 mapfile -t scanning < <(printf '%s\n' "${scanning[@]}" | sed '/^$/d' | sort -u)
 if [ "${#scanning[@]}" -gt 0 ]; then

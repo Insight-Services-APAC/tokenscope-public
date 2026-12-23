@@ -18,7 +18,7 @@ import {
   type RemainingPotential,
   type SeriesPoint,
 } from '../../shared/finops/campaigns'
-import { FINOPS_MIN_GROUP, type DollarLever } from '../../shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE, type DollarLever } from '../../shared/finops/levers'
 import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
 import { MEASURERS, frontierTrialSaving, type Measurer } from '../usage/insight-trials'
 import type { CatalogEntry, InsightCell, RateLineLite } from '../usage/insights'
@@ -151,7 +151,7 @@ export function targetMet(measure: CampaignMeasure, value: number | null, target
 }
 
 export function showsReference(kind: AudienceKind, restMembers: number | null): boolean {
-  return kind !== 'organisation' && restMembers !== null && restMembers >= FINOPS_MIN_GROUP
+  return kind !== 'organisation' && restMembers !== null && restMembers >= CAMPAIGN_MIN_AUDIENCE
 }
 
 export function currentWindow(w: CampaignWindows): DayRange | null {

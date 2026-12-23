@@ -163,7 +163,30 @@ describe('GET /api/v1/admin/report-access', () => {
   })
 })
 
+// why(invariant): one person known only from a bill whom the directory knows (its built-in list), and one whom it does not.
+const billOnly = async (email: string) => {
+  const [row] = await t.client<{ id: string }[]>`
+    INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+    SELECT 'bill:' || gen_random_uuid(), ${email}, ${email}, 'developer', region_id, org_unit_id FROM teammate WHERE id = ${targetId}::uuid
+    RETURNING id::text AS id`
+  return row!.id
+}
+const oidOf = async (id: string) => (await t.client<{ oid: string }[]>`SELECT entra_oid AS oid FROM teammate WHERE id = ${id}::uuid`)[0]!.oid
+
 describe('POST /api/v1/admin/report-access', () => {
+  it('ties a person known only from a bill to their directory account, and refuses one the directory does not know', async () => {
+    const known = await billOnly('sasha.kumar@example.com')
+    await postHandler(ev({ session: orgWideSession(), method: 'POST', body: { teammate_id: known, permission: 'finance' } }))
+    expect(await oidOf(known)).toBe('dir-oid-0001')
+
+    const unknown = await billOnly('left@x.test')
+    await expect(
+      postHandler(ev({ session: orgWideSession(), method: 'POST', body: { teammate_id: unknown, permission: 'finance' } })),
+    ).rejects.toMatchObject({ statusCode: 422 })
+    expect(await oidOf(unknown)).toMatch(/^bill:/)
+    expect((await t.client`SELECT 1 FROM report_access_grant WHERE teammate_id = ${unknown}::uuid`).length).toBe(0)
+  })
+
   it('org-wide grants a permission → row created + report-access-granted audit (before/after/context)', async () => {
     const created = (await postHandler(
       ev({ session: orgWideSession(), method: 'POST', body: { teammate_id: targetId, permission: 'finance' } }),

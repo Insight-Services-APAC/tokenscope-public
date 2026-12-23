@@ -4,8 +4,9 @@ import { PreviewSwitchedOffError } from '../db/preview-features'
 import { assertM365RunStillValid, m365RunStart, M365TenantChangedError } from '../m365/run-guard'
 import { WORKER_GRAPH_RETRIES } from '../azure/directory'
 import * as m365 from '../azure/m365-cost'
-import { isIdle, recomputeSeatUnits } from '../m365/seats'
+import { isIdle, recomputeSeatUnits, recordSeatUnitDay } from '../m365/seats'
 import { ROSTER_USABLE_HOURS } from '../reconciliation/directory-roster'
+import { utcDay } from '../../shared/reports/clock'
 import { markThrottled, readChanged, readGood, readStatus } from './m365-credits-pull'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
@@ -47,7 +48,9 @@ export function latestPerPerson(rows: readonly m365.SeatReportRow[]): SeatActivi
   return [...byUpn.values()]
 }
 
-export async function runM365SeatsRead(db: Db, opts: { budgetMs?: number } = {}): Promise<M365SeatsResult> {
+export async function runM365SeatsRead(db: Db, opts: { now?: () => number; budgetMs?: number } = {}): Promise<M365SeatsResult> {
+  const now = opts.now ?? Date.now
+  const today = utcDay(now())
   const result: M365SeatsResult = { read: 'not-read', rows: 0 }
   const start = await m365RunStart(db)
   if ('skipped' in start) return { ...result, skipped: start.skipped }
@@ -59,9 +62,9 @@ export async function runM365SeatsRead(db: Db, opts: { budgetMs?: number } = {})
   if (wait?.until) return { ...result, skipped: 'waiting-retry-after' }
 
   try {
-    const out = await m365.seatReport({ retries: WORKER_GRAPH_RETRIES, deadline: Date.now() + (opts.budgetMs ?? M365_SEATS_BUDGET_MS) })
+    const out = await m365.seatReport({ retries: WORKER_GRAPH_RETRIES, deadline: now() + (opts.budgetMs ?? M365_SEATS_BUDGET_MS) })
     if (out.kind === 'throttled') {
-      await markThrottled(db, token, 'seat_report', Date.now() + out.retryAfterMs)
+      await markThrottled(db, token, 'seat_report', now() + out.retryAfterMs)
       return { ...result, read: 'throttled' }
     }
     if (out.kind === 'schema') {
@@ -113,7 +116,13 @@ export async function runM365SeatsRead(db: Db, opts: { budgetMs?: number } = {})
         ON CONFLICT (singleton) DO UPDATE SET read_at = now(), report_refresh_date = EXCLUDED.report_refresh_date,
                rows = EXCLUDED.rows, names_hidden = EXCLUDED.names_hidden, active_28d = EXCLUDED.active_28d,
                licences_read_at = coalesce(EXCLUDED.licences_read_at, m365_seat_read.licences_read_at)`)
-      if (basis) await recomputeSeatUnits(tx, namesHidden)
+      if (basis) {
+        await recomputeSeatUnits(tx, namesHidden)
+        await recordSeatUnitDay(tx, { tenantId: token.tenantId, day: today, reportRefreshDate: refresh })
+      } else if (namesHidden || refresh === null) {
+        // why(invariant): the seat counts stay from the last usable directory read, but this report cannot say which of them are idle.
+        await tx.execute(sql`UPDATE m365_seat_unit SET idle = NULL`)
+      }
     })
     await readGood(db, token, 'seat_report')
     return { ...result, read: 'ok', rows: people.length }

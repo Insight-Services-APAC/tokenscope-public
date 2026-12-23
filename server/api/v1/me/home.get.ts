@@ -1,4 +1,3 @@
-import { sql } from 'drizzle-orm'
 import { consola } from 'consola'
 import { defineEventHandler } from 'h3'
 import { requireAuth } from '../../../utils/auth'
@@ -6,13 +5,16 @@ import { getDb } from '../../../db'
 import { withRequestRls } from '../../../db/request-rls'
 import { batchedReads } from '../../../db/batched-reads'
 import { attributionStall } from '../../../usage/attribution-stall'
-import { getMyUsage, getMyProviderTruthMtd } from '../../../utils/me-queries'
+import { readMyUsage } from '../../../utils/me-queries'
+import { getMyProviderMonth, usedCopilotLately } from '../../../usage/spend'
 import { buildMeHeadline, buildMeLensDisclosure } from '../../../utils/me-lens'
-import { myClaudeQuotaSpendIfPreview } from '../../../usage/me-tool-spend'
+import { allowanceAskForUsage } from '../../../usage/allowance-ask'
 import { requestClock } from '../../../utils/request-clock'
+import { reportCoverageMeta } from '../../../reports/coverage-meta'
 import { resolveRollupGate } from '../../../usage/rollup-gate'
 import { withLiveCopy } from '../../../usage/me-live-copy'
 import { monthStartIso } from '../../../utils/period'
+import { codexLowerBoundUsd } from '../../../../shared/usage/openai-surface'
 import { timePhase } from '../../../observability/request-timing'
 
 export default defineEventHandler(async (event) => {
@@ -30,19 +32,18 @@ export default defineEventHandler(async (event) => {
       const [withCopy] = await withLiveCopy(tx, session.teammateId, [gate], [mtdWindow])
       return withCopy ?? null
     })()
-    const usageP = timePhase('home-usage', () => getMyUsage(tx, session.teammateId, now, mtdGateP))
-    const providerReportedP = timePhase('home-provider', () => getMyProviderTruthMtd(tx, session.teammateId, now))
+    const readP = timePhase('home-usage', () => readMyUsage(tx, session.teammateId, now, mtdGateP))
+    const usageP = readP.then((r) => r.usage)
+    const allowanceAskP = readP.then((r) => allowanceAskForUsage(tx, session.teammateId, r))
+    const providerMonthP = timePhase('home-provider', () => getMyProviderMonth(tx, session.teammateId, now))
     const lensP = (async () => {
-      const [usage, providerReported, mtdGate] = await Promise.all([usageP, providerReportedP, mtdGateP])
-      const claudeQuota = await timePhase('home-claude-mtd', () =>
-        myClaudeQuotaSpendIfPreview(tx, session.teammateId, { startIso: monthStartIso(now), endIso: nowIso }, mtdGate),
-      )
+      const [usage, { usd: providerReported }, mtdGate] = await Promise.all([usageP, providerMonthP, mtdGateP])
+      const allUsageUsd = (Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)).toFixed(2)
       return Promise.all([
         timePhase('home-headline', () => buildMeHeadline(tx, {
           teammateId: session.teammateId,
           lane,
-          attributedUsageUsd: usage.total_cost_usd,
-          ...(claudeQuota ? { quotaUsageUsd: claudeQuota.usd, quotaAssignedUsd: claudeQuota.assignedUsd } : {}),
+          attributedUsageUsd: allUsageUsd,
           baseAllowanceUsd: usage.base_allowance_usd,
           allocationUsd: usage.total_allocation_usd,
           quotaIsGuide: usage.quota_is_guide,
@@ -52,41 +53,40 @@ export default defineEventHandler(async (event) => {
         })),
         timePhase('home-disclosure', () => buildMeLensDisclosure(tx, {
           teammateId: session.teammateId,
-          attributedUsageUsd: (
-            Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)
-          ).toFixed(2),
+          attributedUsageUsd: allUsageUsd,
           providerReportedUsd: providerReported,
           now,
           gate: mtdGate,
         })),
       ])
     })()
-    const emittedP = timePhase('home-emitted', () => tx.execute<{ ever: boolean }>(sql`
-      SELECT EXISTS (
-        SELECT 1 FROM attribution_record WHERE teammate_id = ${session.teammateId}::uuid
-      ) AS ever
-    `))
-
+    const coverageP = timePhase('home-coverage', () => reportCoverageMeta(tx))
     const attributionStallP = timePhase('home-stall', () => attributionStall(batchedReads(getDb()), { now })).catch((err) => {
       consola.error('[me/home] attribution-stall leg failed', err instanceof Error ? err.name : '')
-      return null
+      return { readFailed: true as const }
     })
 
-    const [usage, [headline, disclosure], emitted, attributionStallLeg] = await Promise.all([
-      usageP,
+    const [{ usage, everEmitted: hasEverEmitted, toolsThisMonth, usedUsd }, allowanceAsk, [headline, disclosure], attributionStallLeg, coverage, { lateFeeds, githubLastDay }] = await Promise.all([
+      readP,
+      allowanceAskP,
       lensP,
-      emittedP,
       attributionStallP,
+      coverageP,
+      providerMonthP,
     ])
-    const hasEverEmitted = [...emitted][0]?.ever === true
 
     return {
       ...usage,
+      total_floor_usd: codexLowerBoundUsd(usedUsd).toFixed(2),
       freshness_minutes_ago: hasEverEmitted ? usage.freshness_minutes_ago : null,
       has_ever_emitted: hasEverEmitted,
       headline,
+      allowance_ask: allowanceAsk,
       disclosure,
       attribution_stall: attributionStallLeg,
+      ...(lateFeeds.length ? { late_feeds: lateFeeds } : {}),
+      coverage,
+      own_copilot_usage: usedCopilotLately(toolsThisMonth, githubLastDay, now),
     }
   },
   { isolationLevel: 'repeatable read' })

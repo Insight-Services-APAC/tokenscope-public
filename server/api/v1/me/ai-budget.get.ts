@@ -10,7 +10,7 @@ import { MONTH_REGEX, monthKeyUtc } from '../../../utils/period'
 import { DATE_REGEX, resolveReportWindow } from '../../../reporting/params'
 import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { myToolProjectSpend } from '../../../usage/me-tool-spend'
-import { leavesOutUnpriced } from '../../../usage/spend'
+import { centsUsd, leavesOutUnpriced, partCents, sumCents } from '../../../usage/spend'
 import { resolveCopilotRatePlan } from '../../../governance/copilot-rate-plan'
 import {
   AI_TOOL_CLASSES,
@@ -73,7 +73,7 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
       t.unpricedRecords += r.unpricedRecords
       toolTotals.set(r.tool, t)
     }
-    const projects = new Map<string, MyAiProjectRow & { sum: number; lowerBound: boolean }>()
+    const projects = new Map<string, MyAiProjectRow & { sum: number; lowerBound: boolean; parts: Array<{ tool: AiToolClass; usd: number; unpriced?: boolean }> }>()
     for (const r of rangeSpend) {
       const key = r.projectId ?? ''
       const row = projects.get(key) ?? {
@@ -83,17 +83,17 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
         total_usd: '0.00',
         by_tool: [],
         sum: 0,
+        parts: [],
         lowerBound: false,
       }
-      const unpriced = r.tool === CODEX_TOOL && leavesOutUnpriced(r)
+      const unpriced = r.tool === CODEX_TOOL ? leavesOutUnpriced(r) : r.unpricedCredits > 0
       // why(invariant): the row's total is the raw known spend, floored once at the end when any of it is a lower bound (rounding each part first could claim a cent more than is known).
-      const usd = unpriced ? codexLowerBoundUsd(r.usd) : r.usd
       row.sum += r.usd
       if (unpriced) row.lowerBound = true
-      row.by_tool.push({
+      row.parts.push({
         tool: r.tool,
-        usd: usd.toFixed(2),
-        ...(r.tool === CODEX_TOOL ? { unpriced } : {}),
+        usd: r.usd,
+        ...(r.tool === CODEX_TOOL || unpriced ? { unpriced } : {}),
       })
       projects.set(key, row)
     }
@@ -134,9 +134,13 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
     }
 
     const rows = [...projects.values()]
-      .filter((p) => p.sum > 0 || p.by_tool.some((b) => b.unpriced === true))
+      .filter((p) => p.sum > 0 || p.lowerBound)
       .sort((a, b) => b.sum - a.sum || (a.code ?? '').localeCompare(b.code ?? ''))
-      .map(({ sum, lowerBound, ...p }) => ({ ...p, total_usd: (lowerBound ? codexLowerBoundUsd(sum) : sum).toFixed(2) }))
+      .map(({ sum, lowerBound, parts, ...p }) => ({
+        ...p,
+        by_tool: partCents(parts, (t) => t.tool, sum, lowerBound).map(({ cents, ...t }) => ({ ...t, usd: centsUsd(cents) })),
+        total_usd: lowerBound ? codexLowerBoundUsd(sum).toFixed(2) : centsUsd(sumCents([sum])),
+      }))
 
     return {
       month: monthStr,

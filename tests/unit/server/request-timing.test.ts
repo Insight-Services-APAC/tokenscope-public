@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import type { H3Event } from 'h3'
+import { createApp, createRouter, eventHandler, toWebHandler, type H3Event } from 'h3'
+import { markDocumentRender } from '../../../server/observability/document-timing'
 import {
+  type RequestTimingStore,
   requestTimingStorage,
   createRequestTimingStore,
   wrapAppHandlerWithTiming,
@@ -342,5 +344,155 @@ describe('withReportCache — cache;desc rides Server-Timing (§O1)', () => {
     expect(second).toBe(1)
     expect(timing(cold.headers)).toBeUndefined()
     expect(timing(warm.headers)).toBeUndefined()
+  })
+})
+
+describe('page documents: Server-Timing on the server-rendered page', () => {
+  const UUID = '9a1e0000-0000-4000-8000-000000000001'
+
+  it('binds a page store for a document path, and none for a build asset', async () => {
+    let seen: RequestTimingStore | undefined
+    await wrapAppHandlerWithTiming(() => {
+      seen = requestTimingStorage.getStore()
+    })(fakeEvent('/usage').event)
+    expect(seen?.fetches).toEqual([])
+    let file: unknown = 'sentinel'
+    await wrapAppHandlerWithTiming(() => {
+      file = requestTimingStorage.getStore()
+    })(fakeEvent('/_nuxt/entry.js').event)
+    expect(file).toBeUndefined()
+  })
+
+  it('an /api call made during the render lands on the page store; its db time stays its own', async () => {
+    const page = fakeEvent('/usage')
+    const store = (await wrapAppHandlerWithTiming(async (event) => {
+      const api = fakeEvent('/api/v1/me/usage')
+      await wrapAppHandlerWithTiming(async (inner) => {
+        ;(inner.context as Record<string, unknown>).matchedRoute = { path: '/api/v1/me/usage' }
+        requestTimingStorage.getStore()!.dbMs += 7
+      })(api.event)
+      return (event.context as Record<string, unknown>).__requestTiming
+    })(page.event)) as RequestTimingStore
+    expect(store.dbMs).toBe(0)
+    expect(store.fetches).toMatchObject([{ name: 'ssr-me-usage', dbMs: 7 }])
+  })
+
+  it('a read that fails is still timed, and its failure reaches the caller unchanged', async () => {
+    const store = (await wrapAppHandlerWithTiming(async (event) => {
+      const api = fakeEvent('/api/v1/me/home')
+      ;(api.event.context as Record<string, unknown>).matchedRoute = { path: '/api/v1/me/home' }
+      await expect(
+        wrapAppHandlerWithTiming(async () => {
+          throw new Error('boom')
+        })(api.event),
+      ).rejects.toThrow('boom')
+      return (event.context as Record<string, unknown>).__requestTiming
+    })(fakeEvent('/').event)) as RequestTimingStore
+    expect(store.fetches?.map((f) => f.name)).toEqual(['ssr-me-home'])
+  })
+
+  it('an /api call outside any page records nothing anywhere', async () => {
+    const api = fakeEvent('/api/v1/me/home')
+    let inner: RequestTimingStore | undefined
+    await wrapAppHandlerWithTiming(() => {
+      inner = requestTimingStorage.getStore()
+    })(api.event)
+    expect(inner?.fetches).toBeUndefined()
+  })
+
+  it('writes the page header only once the renderer has started', async () => {
+    const page = fakeEvent('/usage')
+    await wrapAppHandlerWithTiming(() => {
+      writeServerTiming(page.event)
+    })(page.event)
+    expect(timing(page.headers)).toBeUndefined()
+
+    const rendered = fakeEvent('/usage')
+    await wrapAppHandlerWithTiming((event) => {
+      markDocumentRender(event)
+      writeServerTiming(event)
+    })(rendered.event)
+    expect(timing(rendered.headers)).toMatch(/^db;dur=0\.0, stmts;desc="0", app;dur=\d+\.\d, render;dur=\d+\.\d$/)
+  })
+
+  it('a redirect the renderer answered with carries no page header', async () => {
+    const page = fakeEvent('/usage')
+    await wrapAppHandlerWithTiming((event) => {
+      markDocumentRender(event)
+      event.node.res.statusCode = 302
+      writeServerTiming(event)
+    })(page.event)
+    expect(timing(page.headers)).toBeUndefined()
+  })
+
+  it('NUXT_SERVER_TIMING=off leaves the page bare', async () => {
+    process.env.NUXT_SERVER_TIMING = 'off'
+    const page = fakeEvent('/usage')
+    await wrapAppHandlerWithTiming((event) => {
+      markDocumentRender(event)
+      writeServerTiming(event)
+    })(page.event)
+    expect(timing(page.headers)).toBeUndefined()
+  })
+
+  it('fails open: a header write that throws leaves the page to render without it', async () => {
+    const page = fakeEvent('/usage')
+    ;(page.event.node.res as unknown as { setHeader: () => never }).setHeader = () => {
+      throw new Error('boom')
+    }
+    await expect(
+      Promise.resolve(
+        wrapAppHandlerWithTiming((event) => {
+          markDocumentRender(event)
+          writeServerTiming(event)
+          return 'html'
+        })(page.event),
+      ),
+    ).resolves.toBe('html')
+  })
+
+  it('through a real h3 app: each read is named by its route and timed; the reads keep their own header', async () => {
+    const app = createApp({ onBeforeResponse: (event) => writeServerTiming(event) })
+    const router = createRouter()
+    const inner: Record<string, string | null> = {}
+    router.get(
+      '/api/v1/projects/:id',
+      eventHandler(async () => {
+        await new Promise((r) => setTimeout(r, 5))
+        return { ok: true }
+      }),
+    )
+    router.get('/api/v1/me/projects/:code', eventHandler(() => ({ ok: true })))
+    router.get('/api/v1/me/home', eventHandler(() => ({ ok: true })))
+    router.get(
+      '/projects/:code',
+      eventHandler(async (event) => {
+        markDocumentRender(event)
+        const [project, home] = await Promise.all([
+          web(new Request(`http://local/api/v1/projects/${UUID}?email=alice@example.com`)),
+          web(new Request('http://local/api/v1/me/home')),
+          web(new Request('http://local/api/v1/me/projects/globex')),
+        ])
+        inner.project = project.headers.get('server-timing')
+        inner.home = home.headers.get('server-timing')
+        return '<html></html>'
+      }),
+    )
+    app.use(router)
+    app.handler = wrapAppHandlerWithTiming(app.handler) as typeof app.handler
+    const web = toWebHandler(app)
+
+    const res = await web(new Request('http://local/projects/globex?month=2026-12'))
+    const header = res.headers.get('server-timing') ?? ''
+    expect(header).toMatch(/^db;dur=\d+\.\d, stmts;desc="0", app;dur=\d+\.\d, render;dur=\d+\.\d, /)
+    expect(header).toMatch(/ssr-projects-id;dur=\d+\.\d;desc="at \d+\.\d db 0\.0"/)
+    expect(header).toMatch(/ssr-me-home;dur=\d+\.\d;desc="at \d+\.\d db 0\.0"/)
+    expect(header).toMatch(/ssr-me-projects-id;dur=/)
+    expect(header).not.toContain('globex')
+    expect(header).not.toContain(UUID)
+    expect(header).not.toContain('alice')
+    expect(header).not.toContain('month')
+    expect(inner.project).toMatch(/^db;dur=0\.0, stmts;desc="0", app;dur=\d+\.\d$/)
+    expect(inner.home).toMatch(/^db;dur=0\.0, stmts;desc="0", app;dur=\d+\.\d$/)
   })
 })

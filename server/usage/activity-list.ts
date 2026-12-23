@@ -15,6 +15,7 @@ import {
   type ActivityRow,
   type ActivitySessionRow,
 } from '../../shared/schemas/activity'
+import { notQuarantinedSql } from './session-economics'
 import { ownDeviceNames } from '../utils/device-names'
 import { countsTowardsKey, countsTowardsStatement, fetchCountsTowards, type CountsTowardsPartRow } from './counts-towards'
 import { ladderSharesSql, onLadderSql, unplacedMoneyShareSql } from './ladder'
@@ -386,6 +387,7 @@ export interface SessionOnDay {
   first_at: string
   last_at: string
   cost_usd: string
+  unpriced?: true
   projects: SessionOnDayPart[]
 }
 
@@ -405,6 +407,7 @@ export async function fetchSessionsOnDay(
   }
   const key = conversationKeyExpr('ar')
   const onDay = sql`ar.ts_event >= ${bounds.from}::timestamptz AND ar.ts_event < ${bounds.to}::timestamptz`
+  // why(invariant): a session the person disowned is out of the day's own amount, so it is out of the day's list too, or the list could hold more than the day.
   // why(perf): candidates come from a bounded window the time index answers, kept by span overlap before the limit; only they read their whole history by session id
   const keys = [
     ...(await tx.execute<{ id: string; legacy: boolean }>(sql`
@@ -412,6 +415,7 @@ export async function fetchSessionsOnDay(
         FROM attribution_record ar
        WHERE ar.teammate_id = ${teammateId}::uuid
          AND ar.ts_event >= ${around.from}::timestamptz AND ar.ts_event < ${around.to}::timestamptz
+         AND ${notQuarantinedSql(teammateId, key)}
        GROUP BY ${key}
       HAVING MIN(ar.ts_event) < ${bounds.to}::timestamptz AND MAX(ar.ts_event) >= ${bounds.from}::timestamptz
        ORDER BY COALESCE(SUM(ar.cost_usd) FILTER (WHERE ${onDay}), 0) DESC, MAX(ar.ts_event) DESC, ${key} DESC
@@ -455,19 +459,22 @@ export async function fetchSessionsOnDay(
     partsOf.set(r.id, held)
   }
   // why(perf): one grouped read of the shown sessions over the one day, by the session and time indexes; at most 96 windows each
-  const windowRows = await tx.execute<{ id: string; window_idx: number; cost: string } & Record<string, unknown>>(sql`
+  const windowRows = await tx.execute<{ id: string; window_idx: number; cost: string; unpriced: boolean } & Record<string, unknown>>(sql`
     SELECT ${conversationKeyExpr('ar')} AS id,
            FLOOR(EXTRACT(EPOCH FROM (ar.ts_event - ${bounds.from}::timestamptz)) / ${sql.raw(String(USAGE_DAY_WINDOW_MINUTES * 60))})::int AS window_idx,
-           SUM(ar.cost_usd)::text AS cost
+           SUM(ar.cost_usd)::text AS cost,
+           COALESCE(BOOL_OR(${codexMissingRate}), FALSE) AS unpriced
       FROM attribution_record ar
      WHERE ar.teammate_id = ${teammateId}::uuid
        AND ${sessionKeyMatch(shownIds, shownLegacy)}
        AND ar.ts_event >= ${bounds.from}::timestamptz AND ar.ts_event < ${bounds.to}::timestamptz
      GROUP BY 1, 2
-    HAVING SUM(ar.cost_usd) > 0 OR SUM(ar.tokens) > 0
+    HAVING SUM(ar.cost_usd) > 0 OR SUM(ar.tokens) > 0 OR COALESCE(BOOL_OR(${codexMissingRate}), FALSE)
      ORDER BY 1, 2`)
   const windowsOf = new Map<string, SessionOnDayWindow[]>()
+  const unpriced = new Set<string>()
   for (const w of windowRows) {
+    if (w.unpriced) unpriced.add(w.id)
     const held = windowsOf.get(w.id) ?? []
     held.push({ start_min: Number(w.window_idx) * USAGE_DAY_WINDOW_MINUTES, cost_usd: w.cost })
     windowsOf.set(w.id, held)
@@ -480,6 +487,7 @@ export async function fetchSessionsOnDay(
       first_at: r.first_at,
       last_at: r.last_at,
       cost_usd: r.cost_usd,
+      ...(unpriced.has(r.id) ? { unpriced: true as const } : {}),
       projects: [...(partsOf.get(r.id)?.values() ?? [])]
         .sort((a, b) => b.usd - a.usd || (a.project_code ?? '').localeCompare(b.project_code ?? '', 'en'))
         .map(({ usd, ...p }) => ({ ...p, cost_usd: String(usd) })),

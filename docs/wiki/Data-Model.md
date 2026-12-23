@@ -553,7 +553,7 @@ reads them (reports use the current-placement views, see
 | `cost_owning_unit_id` | UUID → org_unit | **nullable** (mig 0021): follows the project — NULL when there is no project budget |
 | `tool` | TEXT NOT NULL | |
 | `model` | TEXT NOT NULL | |
-| `token_type` | TEXT NOT NULL | `input` / `output` / `cache-read` / `cache-write` |
+| `token_type` | TEXT NOT NULL | `input` / `output` / `cache-read` / `cache-write`. `input` is fresh input only, for every tool: Copilot's cache tokens are taken off as it is read. Copilot rows from before that change are corrected by the `aggregate-rollup` worker, except on days behind `LEDGER_ROLLUP_FREEZE_FLOOR_DAYS`, which keep the whole prompt |
 | `tokens` | BIGINT NOT NULL | exact count |
 | `cost_usd` | NUMERIC(14,6) NOT NULL | 6-decimal precision |
 | `credit_qty` | NUMERIC(20,6) | native AI-credit (AIU) operand for the GitHub/Copilot lane (mig 0038) so reconciliation is credit-vs-credit; NULL for Claude rows |
@@ -708,6 +708,24 @@ lever with the larger saving.
 Unique on `(day, teammate_id, COALESCE(project_id, nil uuid))`.
 Revoked from PUBLIC with an admin-scope policy, like the other recent tables; the live gate is `requireFinops`.
 
+### request_time_hour and request_error_hour
+
+How long pages and API routes took to answer, and which failed (mig 0274). Each app
+server adds its counts once a minute and deletes hours older than 28 days
+(`server/plugins/server-timing.ts`); Admin → Diagnostics reads them. A route is a
+pattern (`/projects/[code]`, `GET /api/v1/me/home`), never an address.
+
+| Column | Type | Notes |
+|---|---|---|
+| `hour` | TIMESTAMPTZ | start of the UTC hour |
+| `build` | TEXT | version and build id, `1.0.13+a1b2c3d4` |
+| `route` | TEXT | page or method and API route |
+| `bands` | INTEGER[] | `request_time_hour`: answers per band of time, each band 1.1 times the one before |
+| `error_class` | TEXT | `request_error_hour`: the innermost error's class name, or `HTTP 503` when none was thrown |
+| `errors`, `last_at` | INTEGER, TIMESTAMPTZ | `request_error_hour`: how many, and the latest |
+
+Keyed on `(hour, build, route)`, plus `error_class` for errors. Revoked from PUBLIC.
+
 ### finops_lever_run
 
 One row per settled UTC day the `finops-levers` worker finished (mig 0256). The
@@ -728,11 +746,28 @@ later for someone who already has a row is not detected.
 
 Revoked from PUBLIC with the same admin-scope policy as `finops_lever_day`.
 
+### finops_practice_day
+
+The figures behind FinOps, Practice (mig 0273), written by the `finops-levers` worker
+(`server/finops/practice-store.ts`): one row for the last settled UTC day and one for each
+of the 13 Sundays before it. Days the page no longer needs are deleted. `body` holds counts
+and sums for the 28 days ending on `day`, per region and tool, with the first day each signal
+was seen. It names nobody. It is read only through `readPracticePoint`; a body that does not
+match is worked out again.
+
+| Column | Type | Notes |
+|---|---|---|
+| `day` | DATE PK | the last of the row's 28 days |
+| `computed_at` | TIMESTAMPTZ NOT NULL = now() | when it was worked out; a week is worked out once more eight days after it ends |
+| `body` | JSONB NOT NULL | `PracticePoint` (`server/finops/practice-measures.ts`) |
+
+Revoked from PUBLIC with the same admin-scope policy as `finops_lever_day`.
+
 ### finops_campaign
 
 A FinOps campaign (mig 0259): one dollar lever pushed at one audience from a start
 day, measured against the 56 days before it at checkpoints on day 30, 60 and 90.
-Written only through `/api/v1/finops/campaigns/**` by the FinOps role and Admins;
+Written only through `/api/v1/finops/campaigns/**` by `finops` grant holders and Admins;
 each write is audited in the same transaction. A campaign is archived, never
 deleted, so a checkpoint it reached can always be read again. The audience is the
 organisation or exactly one region, Business Unit, project or reporting line;
@@ -746,7 +781,7 @@ owner stay editable.
 | `id` | UUID PK | `gen_random_uuid()` |
 | `name` | TEXT NOT NULL | 1 to 120 characters |
 | `ask` | TEXT NOT NULL | what the audience is asked to do, 1 to 280 characters |
-| `owner_teammate_id` | UUID NOT NULL | → `teammate`; must hold the FinOps role or be an Admin when set |
+| `owner_teammate_id` | UUID NOT NULL | → `teammate`; must hold an active `finops` grant or be an Admin when set |
 | `lever` | TEXT NOT NULL | `R1`, `R2`, `R3`, `R4`, `R5` or `R9` |
 | `measure` | TEXT NOT NULL | `frontier-share`, `subagent-frontier-share`, `cache-reuse`, `output-share` or `cost-per-active-day`; must be one the lever moves |
 | `target_value` / `target_day` | NUMERIC(14,6) NOT NULL ≥ 0 / SMALLINT NOT NULL | the target and the checkpoint (30, 60 or 90) it is judged at; a share is 0 to 1 |
@@ -943,8 +978,20 @@ configured metering plan.
 
 Constraint: authoritative key `UNIQUE (provider, lower(external_id))` (mig 0062) —
 `external_id` is CHECK-constrained lowercase (the canonical enterprise casing).
-The OpenAI settings constraint keeps workspace rows on the `tracked` policy
-and excludes GitHub billing and App settings. The admin API treats the
+The OpenAI settings constraint allows `billed` only on the `enterprise-usd` plan
+and excludes GitHub billing and App settings.
+`openai_charged` (DATEMULTIRANGE, mig 0275) holds the days charged: turning
+charging on or off changes it from the first day of the current UTC month, and leaving the dollar plan ends it
+that day.
+`openai_bill_read` (DATEMULTIRANGE, mig 0275) holds the UTC days read in full, 12 hours or more after they ended, on the dollar
+plan, with or without a row, so a quiet day is told apart from a day never read.
+`openai_bill_due` (DATEMULTIRANGE, mig 0275) holds the UTC days the workspace was pulled on the dollar plan. Saving
+another plan or usage source ends it that day, and the day of a switch belongs to the new setting. It is kept apart from
+`openai_charged`, which also ends when charging alone is turned off. A due day that was not read is unknown.
+`openai_on_credits` (DATEMULTIRANGE, mig 0275) holds the UTC days a read showed OpenAI priced in credits, such as those
+before a workspace moved to the dollar plan. No dollar bill is due for them, so they are never a gap.
+The migration starts it for a workspace already on the dollar plan. `openai_bill_reread_at` is
+when the last two months of the bill were all read again, and only spaces out that daily pass. The admin API treats the
 workspace UUID as immutable.
 
 ### OpenAI workspace usage
@@ -957,6 +1004,8 @@ Every row belongs to a configured `provider_enterprise` connection.
 | `openai_workspace_user` | Connection and stable OpenAI user ID. Links an unambiguous, verified directory match to a teammate and records whether the roster still lists the user. A previously verified mapping survives a roster departure or email change. |
 | `openai_workspace_usage_day` | Connection and closed UTC day. Records the configured billing plan and pull time after complete reads with a reported workspace aggregate for that day. |
 | `openai_workspace_daily_usage` | Connection, day, provider user and client ID. The empty user key denotes the separate workspace aggregate. Native credits, native USD, estimated USD, token buckets and activity counts stay in separate nullable fields. Mixed product and model totals stay outside the client rows. A missing measure is SQL NULL and an explicit zero stays zero. |
+
+| `openai_workspace_bill_day` (mig 0275) | OpenAI's bill: connection, UTC day and provider user (empty for the workspace, a control total). The plan the day was read under, the row's total, its Codex and other-product parts (USD, NULL where OpenAI gave none), whether the day is charged, and when it was pulled. A row is replaced only by a later read that returned it, so a partial answer never removes one. |
 
 Usage facts carry stable provider IDs. The pull uses roster email for directory
 matching and leaves it out of the stored rows, alongside names and raw payloads.
@@ -1036,13 +1085,17 @@ COST-1/COST-4). Migration 0004 seeds a default `list`-basis card.
 
 **The default Claude Code card** (`anthropic:claude-code`, organisation-wide).
 Prices are USD per 1M tokens; cache-write is the 5-minute write price. An Admin
-changes prices by creating a new card (Admin > Rate cards). 0004 and 0061 wrote
+changes prices by creating a new card (Admin > Rate cards), and the daily
+`rate-refresh` worker keeps the lines no person set at list price, as a new card
+version from that UTC day (it also starts the organisation cards for
+`openai:codex` and `github:copilot-cli`). The table is what the migrations ship;
+a running install may have moved on. 0004 and 0061 wrote
 to card 0004 only; 0260 adds its lines to every live organisation-wide
 `list`-basis card still in force, so they reach an install that replaced card
 0004. It skips a model the card already prices in any unit, so an Admin's own
 price for a model is never mixed with list prices, and it records one
 `rate-card-lines-added` audit event (actor `migration:0260`) per card it added
-lines to. Region and Business Unit cards keep only the lines their Admin gave
+lines to. 0269 does the same for the models marked with it. Region and Business Unit cards keep only the lines their Admin gave
 them.
 
 | model | input | output | cache-read | cache-write | source |
@@ -1055,6 +1108,12 @@ them.
 | `claude-sonnet-5-5` | 2.00 | 10.00 | 0.10 | 2.50 | mig 0260: Anthropic pricing page, read 2026-12-18 |
 | `claude-haiku-5-5` | 0.10 | 0.50 | 0.01 | 0.125 | mig 0260: Anthropic pricing page, read 2026-12-18; the price for prompts up to 100,000 tokens (over that: 0.50 / 2.50 / 0.05 / 0.625, not on the card) |
 | `claude-fable-5-2` | 8.00 | 40.00 | 0.20 | 10.00 | mig 0260: Anthropic pricing page, read 2026-12-18 |
+| `claude-opus-5-6` | 4.00 | 20.00 | 0.20 | 5.00 | mig 0269: Anthropic pricing page, read 2026-12-22 |
+| `claude-sonnet-5-6` | 2.00 | 10.00 | 0.10 | 2.50 | mig 0269: Anthropic pricing page, read 2026-12-22 |
+| `claude-opus-5`, `claude-opus-4-5` | 5.00 | 25.00 | 0.50 | 6.25 | mig 0269: Anthropic pricing page, read 2026-12-22 |
+| `claude-sonnet-5` | 2.00 | 10.00 | 0.20 | 2.50 | mig 0269: Anthropic pricing page, read 2026-12-22 |
+| `claude-fable-5-1` | 10.00 | 50.00 | 0.25 | 12.50 | mig 0269: Anthropic pricing page, read 2026-12-22 |
+| `claude-fable-5` | 10.00 | 50.00 | 1.00 | 12.50 | mig 0269: Anthropic pricing page, read 2026-12-22 |
 
 The pricing page is <https://platform.claude.com/docs/en/about-claude/pricing>
 (Model pricing table).
@@ -1072,9 +1131,36 @@ The per-unit prices within a card.
 | `unit_cost_usd` | NUMERIC(14,8) NOT NULL | 8-decimal for very low per-token prices |
 | `model` | TEXT | nullable = applies to all models in scope |
 | `notes` | TEXT | |
+| `hand_set_at` | TIMESTAMPTZ = now() | when a person set the price; NULL = the `rate-refresh` worker keeps it (an "Auto" line). The default counts any other writer as a person (mig 0269) |
 
 Constraint: `UNIQUE (rate_card_id, unit, model)`
 (`rate_line_card_unit_model_unique`).
+
+### rate_refresh_status
+
+One row (`id` = 1): what the `rate-refresh` worker last did (mig 0269).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | SMALLINT PK = 1 | CHECK `id = 1` |
+| `last_success_at` | TIMESTAMPTZ | |
+| `last_failure_at` | TIMESTAMPTZ | |
+| `last_failure_reason` | TEXT | `unreachable` / `unreadable` / `invalid`; the remote answer is never stored |
+| `list_prices` | JSONB NOT NULL = `[]` | the last good file's prices, `{scope, model, unit, cost}` per 1M tokens: what a hand-set line is compared with, and how a model that left the file is noticed |
+
+### rate_refresh_held
+
+Price changes the worker would not make by itself, one row per card line, until an
+Admin accepts or dismisses them (mig 0269).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID PK | a different proposed price is a new row, so an old page cannot accept it |
+| `scope_key`, `model`, `unit` | TEXT NOT NULL | UNIQUE together |
+| `old_cost_usd` | NUMERIC(14,8) | NULL = the model has no line |
+| `proposed_cost_usd` | NUMERIC(14,8) NOT NULL | per 1M tokens |
+| `reason` | TEXT NOT NULL | `not-positive` / `moved` (more than doubled or halved) |
+| `dismissed_at` | TIMESTAMPTZ | set = hidden until the file shows another price |
 
 ### actual_spend
 
@@ -1095,7 +1181,7 @@ figure.
 | `cost_usd` | NUMERIC(14,6) NOT NULL | Anthropic's computed cost |
 | `source` | TEXT NOT NULL = `anthropic-analytics-api` | **per-org form** `anthropic-analytics-api:<externalOrgId>` so a teammate active in multiple reconciled orgs gets one row per org; the bare value is the single-org fallback |
 | `category` | TEXT | cost-category on the adapter staging row (mig 0038); NULL is treated as `model_tokens` |
-| `chargeback_exempt` | BOOL NOT NULL = false | the **computed governance verdict** (`server/governance/verdict.ts` — the one gateway deciding chargeability from `provider_org` / `provider_enterprise` billing, or the legacy heuristic pre-activation; recomputed for every period by the `governance-recompute` worker's wrapping sweep, newest-first by a billing edit). TRUE = excluded from the chargeback view (`v_finance_bill_chargeback`) but NOT from showback (mig 0072) |
+| `chargeback_exempt` | BOOL NOT NULL = false | the **computed governance verdict** (`server/governance/verdict.ts` — the one gateway deciding chargeability from `provider_org` / `provider_enterprise` billing, or the legacy heuristic pre-activation; recomputed for every period by the `governance-recompute` worker's wrapping sweep, newest-first by a billing edit). TRUE = excluded from the charged and billed lines of `v_bill_line` but NOT from showback (mig 0072) |
 | `pulled_at` | TIMESTAMPTZ NOT NULL = now() | |
 | `raw_payload` | JSONB | the row as returned, for audit/reprocess (also the source the `provider-transform` worker derives `provider_usage_fact` from) |
 | `region_id` / `org_unit_id` / `cost_owning_unit_id` | UUID → region / org_unit | historical-homing dimension snapshot (mig 0101): stamped at write/replay time and never updated on a later re-poll, so a teammate reorg cannot move a historical day's homing |
@@ -1134,11 +1220,15 @@ Two views consume this table on the two sides of the §A/§B line
   require materialising `v_complete_usage`, whose 4-arm `UNION` with aggregating
   CTEs admits no index for a `MIN`. `security_invoker`, so RLS applies to the
   reader and the floor is scoped to what that caller can see.
+- **`v_bill_line`** (migs 0271, 0275) — every bill, by provider, product, person,
+  pool or unmatched remainder, and day or month, built from `actual_spend`,
+  `copilot_pool_bill`, `copilot_overage_allocation` and `openai_workspace_bill_day`. `in_billed` and `in_charged` mark which basis a line
+  belongs to. It is the bill the application reads
+  ([Spend Read Layer](Spend-Read-Layer.md#reading-a-bill)). `security_invoker`.
 - **`v_finance_bill_chargeback`** (migs 0059, 0081, 0085) — the §B chargeback
   lane, with the Copilot chargeback lane split out (mig 0085). It carries `tool`
-  in its grain; its consumers (finance rollups, CSV export, the
-  reporting UI) group by `tool` to render each Claude surface as its own
-  chargeback lane.
+  in its grain. The application reads the same lines from `v_bill_line`, grouped by
+  product so each Claude surface is its own chargeback lane.
 - **`v_finance_project_overlay`** (mig 0059, redefined mig 0146) — the chargeable bill
   of `v_finance_bill_chargeback` split per `(teammate, day, tool)` across projects
   by tagged share.
@@ -1212,7 +1302,7 @@ one dimension to absent and can never cost the record its `ai_credits_used`.
 
 `server/usage/copilot-engagement.ts` reads the engagement set **by key at
 request time** — a derived read, not a second store — for the My-usage
-engagement card, selecting the effective row per (teammate, day) with the same
+GitHub Copilot row, when it opens, selecting the effective row per (teammate, day) with the same
 DISTINCT ON the §A usage view uses. Absent fields render as absent, never zero.
 
 ### copilot_pool_bill
@@ -1238,6 +1328,39 @@ cost-owning unit via the `provider_org` → CoU map.
 | `unclassified_net_usd` | NUMERIC(14,6) NOT NULL = 0 | net of Copilot lines matching neither classifier (mig 0085); never chargeable; > 0 raises an alert |
 | `pulled_at` | TIMESTAMPTZ NOT NULL = now() | |
 | `raw_payload` | JSONB | |
+
+### m365_seat_unit_day
+
+Microsoft 365 Copilot seats per unit and UTC day (mig 0267), behind the
+`m365-copilot` preview. Microsoft keeps no history of licensed users, so this
+starts at the first seats read after the upgrade and cannot be backfilled. The
+`m365-seats-read` worker copies the rows of `m365_seat_unit` (the current
+snapshot, mig 0197) in the transaction that writes them. A second run on the
+same day replaces that tenant's rows for the day. No screen reads it yet.
+
+| Column | Type | Notes |
+|---|---|---|
+| `day` | DATE NOT NULL | the UTC day the run started |
+| `tenant_id` | TEXT NOT NULL | the connected Microsoft 365 tenant |
+| `org_unit_id` | UUID | the unit held that day, so a later move does not rewrite history; NULL = seat holders with no unit, or a day with no seats |
+| `business_unit_id` | UUID | the Business Unit that unit belonged to that day, so a team that later moves or is deleted keeps its history; NULL with no unit, or a unit outside every Business Unit |
+| `region_id` | UUID | the unit's region that day; NULL with no unit |
+| `seats` | INTEGER NOT NULL | at least 0 (CHECK) |
+| `idle` | INTEGER | 0 to `seats` (CHECK); NULL when Microsoft hides names or its usage report had no rows, except 0 on a day with no seats |
+| `report_refresh_date` | DATE | the day Microsoft's usage report runs to; NULL when the report had no rows |
+| `computed_at` | TIMESTAMPTZ NOT NULL = now() | |
+
+Unique on `(tenant_id, day, COALESCE(org_unit_id, nil uuid))`. There are no
+foreign keys, on purpose: `m365_seat_unit` rows go with their unit or region,
+and history rows stay, so a past day's total never changes. Disconnecting the
+tenant keeps the rows, as it keeps every stored Microsoft figure.
+
+**A day with no rows is a gap, never zero.** A run with no usable directory
+read writes nothing. A usable read that finds no seats writes one row with no
+unit, `seats` 0 and `idle` 0. Active seats (`seats` less `idle`) and dollars are
+worked out when read. No person is recorded. Revoked from PUBLIC with the same
+policies as `m365_seat_unit`; row-level security itself is not enabled on it, as
+on the other recent tables.
 
 ### provider_usage_fact
 
@@ -1364,7 +1487,8 @@ range is removed, also from the `DEFAULT` partition. Each retired month leaves a
 Below the floor nothing writes: the rollup never rewrites rows, the lane transform never writes, and
 the unaccounted reconciliation stops at it. Provider data that arrives for a retired day is counted
 in `provider_usage_late_arrival` and shown to admins as "arrived after archive", never applied. Unit,
-region and provider totals for retired months stay, in `usage_unit_daily` and `billed_unit_daily`,
+region and provider totals for retired months stay, in `usage_unit_daily` and `billed_unit_daily`
+(whose OpenAI rows are what was read; `charged` says whether they are charged),
 and archived months follow a person who moves Business Unit.
 
 ### unaccounted_usage
@@ -1486,13 +1610,14 @@ per month, once recorded (mig 0128).
 | `basis` | TEXT | `project-homed` (default) / `person-placed` — which question the figures answer (CHECK) |
 | `snapshot_version` | SMALLINT | bumped when WHAT is snapshotted changes shape; currently 2 |
 | `attributed_usd` | NUMERIC(14,6) | §A — `v_complete_usage` for the month |
-| `chargeable_usd` | NUMERIC(14,6) | §B — `v_finance_chargeback_month` minus `copilot-unclassified` |
+| `chargeable_usd` | NUMERIC(14,6) | §B — the month's chargeable charged lines of `v_bill_line` (`copilot-unclassified` is not chargeable) |
+| `chargeable_complete` | BOOLEAN NOT NULL = true | false when OpenAI gave no price for part of `chargeable_usd`, which is then only the priced part (mig 0275). A month recorded before it had every price |
 | `exempt_usd` | NUMERIC(14,6) | `actual_spend` rows flagged `chargeback_exempt` |
 | `units_recorded` | BOOLEAN NOT NULL = false | true when the month also has `reporting_snapshot_charge` rows (mig 0233). A month recorded before that has none, and their absence is not "every unit read zero" |
 
 #### reporting_snapshot_charge
 
-What each Business Unit and lane read when the month was recorded (mig 0233), at the grain of `v_finance_chargeback_month`: one row per (`period_month` → reporting_snapshot, `cost_owning_unit_id`, `region_id`, `tool`) with `charge_usd` NUMERIC(14,6). Written once in the same transaction as the month's record and never updated; deleted with its snapshot (`ON DELETE CASCADE`). The Finance scope compares it with the live view to show "Changed since recorded". The unique index treats a NULL unit, region or tool as one value.
+What each Business Unit and lane read when the month was recorded (mig 0233), from the charged lines of `v_bill_line`: one row per (`period_month` → reporting_snapshot, `cost_owning_unit_id`, `region_id`, `tool`) with `charge_usd` NUMERIC(14,6) with `complete` and `unpriced` (mig 0275), read as in `v_bill_line`: the amount is exact when `complete` is true and `unpriced` is 0, and unknown when it is not exact and `charge_usd` is 0. Written once in the same transaction as the month's record and never updated; deleted with its snapshot (`ON DELETE CASCADE`). The Finance scope compares it with the live view to show "Changed since recorded". The unique index treats a NULL unit, region or tool as one value.
 
 **A snapshot is not a lock.** It writes nothing to `actual_spend`, holds no
 trigger and refuses no later write — the bill lands after the month is reported,
@@ -2115,16 +2240,17 @@ closed out (`failed`, superseded) and replaced.
 ### report_access_grant
 
 A per-teammate, revocable, optionally-expiring reporting-access grant (mig 0129).
-The admin roles already see reports by ROLE — a region admin sees their
-own region, `platform-admin` see the whole company — so a row
+The admin roles already see reports by ROLE: a region admin reads every
+region's, `platform-admin` those plus the finance pack and the FinOps area. A row
 here is an OVERRIDE of that default, not the only source of access:
 
-- `operational` (whole-company reporting) or `finance` (the whole-company finance
-  pack) WIDENS any teammate whose baseline lacks that scope — a region admin
-  included (an `operational` row takes one cross-region; a `finance` row reaches
-  them into the finance pack). Each is independent of the other and of the
-  holder's platform role; on an org-wide role, whose baseline already holds both,
-  a positive row is a no-op.
+- `operational` (whole-company reporting), `finance` (the whole-company finance
+  pack) or `finops` (both of those, plus the FinOps area) WIDENS any teammate whose
+  baseline lacks that scope. None depends on the holder's platform role; on
+  `platform-admin`, whose baseline already holds them all, a row is a no-op.
+- Mig 0268 retired the `finops` role: each holder became a `developer` with a
+  `finops` row (no end date, `granted_by` NULL). Rows they already held were left
+  as they were.
 
 Soft-revoked (`revoked_at`/`revoked_by`, the
 `cou_owner` shape, mig 0048): a revocation must carry its actor, an active row
@@ -2143,8 +2269,8 @@ came from the migration's backfill (system), not an admin action. Enforcement li
 |---|---|---|
 | `id` | UUID PK | |
 | `teammate_id` | UUID NOT NULL → teammate | |
-| `permission` | TEXT NOT NULL | `permission IN ('operational','finance')` CHECK (mig 0129; mig 0130 added a `revoke-all` deny, mig 0158 removed it and its rows), pinned to `REPORT_ACCESS_PERMISSIONS` |
-| `granted_by` | UUID → teammate | NULL = system (migration backfill) |
+| `permission` | TEXT NOT NULL | `permission IN ('operational','finance','finops')` CHECK (mig 0129; mig 0130 added a `revoke-all` deny, mig 0158 removed it and its rows; mig 0268 added `finops`), pinned to `REPORT_ACCESS_PERMISSIONS` |
+| `granted_by` | UUID → teammate | NULL = system (a migration) |
 | `granted_at` | TIMESTAMPTZ NOT NULL = now() | |
 | `expires_at` | TIMESTAMPTZ | optional; NULL = open-ended |
 | `revoked_at` | TIMESTAMPTZ | soft-revoke; NULL = active |

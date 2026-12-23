@@ -308,6 +308,31 @@ describe('the project page', () => {
   })
 })
 
+describe('assigned usage part of which has no price', () => {
+  const mark = async (tokens: number) => {
+    await t.client`UPDATE usage_rollup_daily SET unpriced_tokens = ${tokens} WHERE teammate_id = ${who.s1!}::uuid AND basis = 'assigned'`
+    resetReportCache()
+  }
+
+  it('each amount says so itself, on both pages, and a withheld one says nothing', async () => {
+    await mark(500)
+    try {
+      const seen = (await detail(finMgr())).team
+      expect(seen.assigned).toEqual([{ ...bigLine('109.00'), lower_bound: true }, smallLine('10.42')])
+      expect(seen).toMatchObject({ assigned_usd: '119.42', assigned_lower_bound: true })
+      const withheld = (await detail(pm())).team
+      expect(withheld.assigned).toEqual(expect.arrayContaining([bigLine(null), smallLine(null)]))
+      expect(withheld).toMatchObject({ assigned_usd: '119.42', assigned_lower_bound: true })
+      const c = (await report(platform())).contribution
+      expect(c).toMatchObject({ assigned_usd: '119.42', assigned_lower_bound: true })
+      expect(c.named.some((n) => 'lower_bound' in n)).toBe(false)
+    } finally {
+      await mark(0)
+    }
+    expect((await detail(finMgr())).team).not.toHaveProperty('assigned_lower_bound')
+  })
+})
+
 describe("the project's people export", () => {
   it('is one row for all assigned usage when any amount is hidden from the viewer, and still adds up', async () => {
     const lines = await csvOf(pm())

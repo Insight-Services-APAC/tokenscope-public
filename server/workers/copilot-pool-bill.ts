@@ -59,7 +59,8 @@ export function aggregateOrgBill(
   let unclassifiedNet = 0
   let included = 0
   let usageGross = 0
-  let seats: number | null = null
+  // why(provider): GitHub prices each name's lines by their own quantity, so the seats of an organisation's old and new name add up as their money does.
+  const seatsByName = new Map<string, number>()
   for (const it of items) {
     if (!isCopilotLine(it)) {
       if (ignoredProducts) {
@@ -75,7 +76,8 @@ export function aggregateOrgBill(
       usageGross += num(it.grossAmount)
     } else if (LICENSE_SKU.test(label)) {
       licenseNet = (licenseNet ?? 0) + num(it.netAmount)
-      seats = Math.max(seats ?? 0, num(it.quantity))
+      const name = (it.organizationName ?? '').trim().toLowerCase()
+      seatsByName.set(name, Math.max(seatsByName.get(name) ?? 0, num(it.quantity)))
     } else {
       unclassifiedNet += num(it.netAmount)
     }
@@ -86,7 +88,7 @@ export function aggregateOrgBill(
     unclassifiedNetUsd: unclassifiedNet,
     includedAllowanceUsd: included,
     usageGrossUsd: usageGross,
-    seats,
+    seats: seatsByName.size > 0 ? [...seatsByName.values()].reduce((a, n) => a + n, 0) : null,
   }
 }
 
@@ -245,6 +247,7 @@ export function failureClass(err: unknown): string {
 
 interface OrgGroup {
   orgName: string
+  names: Set<string>
   items: GithubBillingUsageItem[]
 }
 
@@ -545,8 +548,10 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
       const groups = new Map<string, OrgGroup>()
       for (const it of report.usageItems) {
         const name = (it.organizationName ?? '').trim()
-        const key = name.toLowerCase()
-        const g = groups.get(key) ?? { orgName: name, items: [] }
+        // why(provider): after a rename one report can carry an organisation's old and new name; both are one registered organisation, and one month holds one row for it.
+        const key = orgRegistry.byName.get(name.toLowerCase())?.id ?? name.toLowerCase()
+        const g = groups.get(key) ?? { orgName: name, names: new Set<string>(), items: [] }
+        g.names.add(name)
         g.items.push(it)
         groups.set(key, g)
       }
@@ -592,12 +597,10 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
           continue
         }
 
-        const registered = orgRegistry.byName.get(key)
-        const exempt = resolveGithubVerdict(govCtx, {
-          providerEnterpriseId: ent.id,
-          enterpriseSlug: ent.external_id,
-          licenseOrg: group.orgName,
-        }).exempt
+        const registered = orgRegistry.byName.get(group.orgName.toLowerCase())
+        const exempt = [...group.names].some(
+          (licenseOrg) => resolveGithubVerdict(govCtx, { providerEnterpriseId: ent.id, enterpriseSlug: ent.external_id, licenseOrg }).exempt,
+        )
 
         if (exempt) {
           result.orgsExemptSkipped += 1

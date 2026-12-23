@@ -273,6 +273,12 @@ param fyStartMonth int = 1
 @description('Switches on the 13-month retention jobs (PERSONAL_FIELD_REMOVAL_ENABLED, PROVIDER_LANE_ARCHIVE_ENABLED). Non-secret config.')
 param retentionJobsEnabled bool = false
 
+@description('Daily list price refresh from a public price file (NUXT_RATE_REFRESH_ENABLED). Non-secret config.')
+param rateRefreshEnabled bool = true
+
+@description('Address of the price file (NUXT_RATE_REFRESH_URL); empty = the public LiteLLM price file. Non-secret config.')
+param rateRefreshUrl string = ''
+
 @description('Tags applied to every resource.')
 param tags object = {}
 
@@ -538,6 +544,9 @@ var baseEnvVars = [
   // A ternary, not string(): string(true) is 'True' and the code accepts only 'true'.
   { name: 'PERSONAL_FIELD_REMOVAL_ENABLED', value: retentionJobsEnabled ? 'true' : 'false' }
   { name: 'PROVIDER_LANE_ARCHIVE_ENABLED', value: retentionJobsEnabled ? 'true' : 'false' }
+  // The daily list price refresh (server/rate-refresh/source.ts). An empty address means the default file. Non-secret.
+  { name: 'NUXT_RATE_REFRESH_ENABLED', value: rateRefreshEnabled ? 'true' : 'false' }
+  { name: 'NUXT_RATE_REFRESH_URL', value: rateRefreshUrl }
   // Entra directory people-picker (Region Leaders / Add-teammate): 'graph' = real
   // Microsoft Graph (User.Read.All, app-only via the OIDC app reg); unset/other =
   // the 6-person mock roster. ALL deployed envs use real Graph — the mock is for

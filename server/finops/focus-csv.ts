@@ -1,6 +1,5 @@
 import {
   DOLLAR_LEVERS,
-  FOLDED_UNITS_NAME,
   LEVER_NAMES,
   RANGE_LOW_FACTOR,
   type UsdRange,
@@ -8,7 +7,7 @@ import {
 import type { LicenceLeverRow } from '../../shared/finops/opportunities'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import { csvEscape } from '../utils/csv-escape'
-import { foldedGroups, leverHigh, personRowsForList, type PersonLeverRow } from './opportunities'
+import { leverHigh, personRowsForList, type PersonLeverRow } from './opportunities'
 import { leverWindow } from './snapshot'
 
 export const FOCUS_COLUMNS = [
@@ -61,50 +60,22 @@ function addInto(into: Entity, e: Entity): void {
   for (const [k, v] of e.levers) into.levers.set(k, (into.levers.get(k) ?? 0) + v)
 }
 
-// why(rbac): the export always carries one row set per Business Unit, keyed by unit id and folded by foldedGroups when names are off, the rule the screen follows.
-function unitEntities(rows: PersonLeverRow[], namedPeople: boolean): Entity[] {
-  const byUnit = new Map<string, { entity: Entity; people: number }>()
+// why(invariant): the export carries one row set per Business Unit, keyed by unit id because two units may share a name.
+function unitEntities(rows: PersonLeverRow[]): Entity[] {
+  const byUnit = new Map<string, Entity>()
   for (const r of rows) {
     const key = r.unit_id ?? ''
     const e = toEntity(r, '')
     const cur = byUnit.get(key)
-    if (!cur) {
-      byUnit.set(key, { entity: e, people: 1 })
-      continue
-    }
-    cur.people += 1
-    addInto(cur.entity, e)
+    if (cur) addInto(cur, e)
+    else byUnit.set(key, e)
   }
-  const out: Entity[] = []
-  const other: Entity = {
-    unit: FOLDED_UNITS_NAME,
-    person: '',
-    spend: 0,
-    levers: new Map(),
-    combined: 0,
-  }
-  const folded = foldedGroups(
-    [...byUnit].map(([key, u]) => ({ key, people: u.people })),
-    namedPeople,
-  )
-  let small = 0
-  for (const [key, { entity }] of byUnit) {
-    if (!folded.has(key)) {
-      out.push(entity)
-      continue
-    }
-    small += 1
-    addInto(other, entity)
-  }
-  out.sort((a, b) => b.combined - a.combined || a.unit.localeCompare(b.unit))
-  if (small) out.push(other)
-  return out
+  return [...byUnit.values()].sort((a, b) => b.combined - a.combined || a.unit.localeCompare(b.unit))
 }
 
 // why(perf): named rows are the screen's own list, the largest opportunities up to its limit, so an export stays bounded however many people the organisation has.
-export function focusEntities(rows: PersonLeverRow[], namedPeople: boolean): Entity[] {
-  const units = unitEntities(rows, namedPeople)
-  if (!namedPeople) return units
+export function focusEntities(rows: PersonLeverRow[]): Entity[] {
+  const units = unitEntities(rows)
   const listed = new Set(personRowsForList(rows).map((p) => p.teammateId))
   const people = rows
     .filter((r) => listed.has(r.teammate_id))
@@ -120,7 +91,6 @@ export function focusCsv(input: {
   leverDay: string
   rows: PersonLeverRow[]
   licence: LicenceLeverRow[]
-  namedPeople: boolean
   peoplePending?: number
 }): string {
   const { firstDay } = leverWindow(input.leverDay)
@@ -150,7 +120,7 @@ export function focusCsv(input: {
       ]),
     )
   // why(invariant): EffectiveCost carries each dollar of spend once, on a Business Unit's combined row, so summing the column gives the spend; lever and person rows carry zero.
-  for (const e of focusEntities(input.rows, input.namedPeople)) {
+  for (const e of focusEntities(input.rows)) {
     const base = (cost: number) => [
       start,
       end,

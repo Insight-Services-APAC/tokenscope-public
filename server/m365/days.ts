@@ -7,6 +7,8 @@ export const M365_FIRST_PULL_DAYS = 30
 export const M365_BACKFILL_DAYS_PER_RUN = 92
 export const M365_BACKFILL_MAX_DAYS = 396
 export const M365_MAX_DAYS_PER_RUN = 120
+// why(provider): one bad day is passed over; this many failures in a row are Microsoft not answering, so the run stops.
+export const M365_FAILURES_IN_A_ROW_STOP = 5
 
 export type DayState = 'provisional' | 'complete' | 'missing' | 'unavailable'
 
@@ -21,6 +23,8 @@ export function addDays(day: string, n: number): string {
   d.setUTCDate(d.getUTCDate() + n)
   return d.toISOString().slice(0, 10)
 }
+
+export const daysInRange = (from: string, to: string): number => Math.max(0, (Date.parse(to) - Date.parse(from)) / 86_400_000 + 1)
 
 export function isSettled(day: string, today: string): boolean {
   return addDays(day, M365_SETTLE_DAYS + 1) <= today
@@ -40,6 +44,9 @@ export function daysToPull(
   const from = newest === null ? addDays(today, -M365_FIRST_PULL_DAYS) : addDays(newest, 1)
   for (let d = from; d <= yesterday; d = addDays(d, 1)) want.add(d)
   for (let i = 1; i <= M365_TRAILING_DAYS; i++) want.add(addDays(today, -i))
+
+  // why(invariant): a day whose read failed leaves no row, so any day of the first pull's window without one is asked again, however old it is by now.
+  for (let i = 1; i <= M365_FIRST_PULL_DAYS; i++) if (!heldBy.has(addDays(today, -i))) want.add(addDays(today, -i))
 
   for (const h of held) {
     if (h.state === 'provisional') want.add(h.day)

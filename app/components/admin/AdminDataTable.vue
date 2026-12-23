@@ -13,6 +13,7 @@ export interface AdminColumn {
 const props = defineProps<{
   rows: Record<string, unknown>[]
   columns: AdminColumn[]
+  rowKey?: string
   total?: number
   emptyHeadline?: string
   emptySub?: string
@@ -63,7 +64,7 @@ const showFooter = computed(() => props.total != null && props.rows.length < (pr
           </tr>
         </thead>
         <tbody class="divide-y divide-calm-2">
-          <template v-for="(row, idx) in rows" :key="idx">
+          <template v-for="(row, idx) in rows" :key="rowKey ? String(row[rowKey]) : idx">
             <slot name="row" :row="row" :index="idx">
               <tr class="hover:bg-brand-harmony-sheer/30">
                 <td

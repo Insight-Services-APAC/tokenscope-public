@@ -6,7 +6,8 @@ import { cacheStats, pivotByModel, pivotByTokenType, type BreakdownCell } from '
 import type { CacheStats, ModelSpend, TokenTypeSpend } from '../../shared/schemas/usage'
 import { classifyQuerySource } from '../../shared/usage/query-source'
 import type { InsightCell } from './insights'
-import { shiftUtcDay } from '../../shared/reports/clock'
+import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
+import { rateCardToolsSql } from '../../shared/usage/provider-capabilities'
 import { poolRowsOfWindow } from '../projects/pool-month'
 import { projectLastDaySql } from '../projects/end-date'
 import type { IsoWindow } from '../utils/period'
@@ -25,35 +26,6 @@ export interface ModelDaySpend {
   day: string
   model: string
   cost_usd: string
-}
-
-interface SeriesRow extends Record<string, unknown> {
-  day: string
-  cost_usd: string
-  tokens: string
-}
-
-export async function fetchDailySeries(
-  tx: Tx,
-  scope: AggScope,
-  scopeId: string,
-  windowDays: number,
-): Promise<DaySpend[]> {
-  const rows = await tx.execute<SeriesRow>(sql`
-    SELECT (period_start AT TIME ZONE 'UTC')::date::text AS day,
-           SUM(total_cost_usd)::text AS cost_usd,
-           SUM(total_tokens)::text AS tokens
-    FROM attribution_aggregate
-    WHERE scope_type = ${scope} AND scope_id = ${scopeId}::uuid
-      AND period_kind = 'day'
-      AND period_start >= (now() - make_interval(days => ${windowDays}))
-    GROUP BY 1 ORDER BY 1
-  `)
-  return [...rows].map((r) => ({
-    day: r.day,
-    cost_usd: Number(r.cost_usd).toFixed(2),
-    tokens: Number(r.tokens),
-  }))
 }
 
 interface ModelSeriesRow extends Record<string, unknown> {
@@ -89,6 +61,8 @@ export interface WindowTotals {
   cost_usd: number
   tokens: number
   advisory_cost_usd: number
+  // why(invariant): the aggregate holds no price count, so a rate-card tool's cell with tokens and no dollars is what tells that some usage has no price.
+  unpriced: boolean
   by_model: ModelSpend[]
   by_token_type: TokenTypeSpend[]
   cache: CacheStats
@@ -115,18 +89,28 @@ export async function fetchWindowTotals(
   scope: AggScope,
   scopeId: string,
   windowDays: number,
+  // why(invariant): a person's page leaves out a session they disowned, so the part of its spend that is only indicative is taken out here too; the aggregate has no session dimension.
+  opts: { disownedUpTo?: ServerClock } = {},
 ): Promise<WindowTotals> {
-  const rows = await tx.execute<WindowRow>(sql`
+  const upTo = opts.disownedUpTo
+  const disownedP = upTo
+    ? tx.execute<{ usd: string }>(sql`SELECT COALESCE(SUM(d.cost_usd), 0)::text AS usd FROM (${disownedLedgerCellsSql(
+        scopeId, { startIso: `${shiftUtcDay(upTo.today, 1 - windowDays)}T00:00:00.000Z`, endIso: upTo.now }, 'tier-2',
+      )}) d`)
+    : Promise.resolve([])
+  const rowsP = tx.execute<WindowRow & { unpriced: boolean }>(sql`
     SELECT model, token_type, query_source,
            SUM(total_tokens)::text AS tokens,
            SUM(total_cost_usd)::text AS cost_usd,
-           SUM(advisory_cost_usd)::text AS advisory_cost_usd
+           SUM(advisory_cost_usd)::text AS advisory_cost_usd,
+           COALESCE(BOOL_OR(tool IN (${rateCardToolsSql()}) AND total_tokens > 0 AND total_cost_usd = 0), FALSE) AS unpriced
     FROM attribution_aggregate
     WHERE scope_type = ${scope} AND scope_id = ${scopeId}::uuid
       AND period_kind = 'day'
       AND period_start >= (now() - make_interval(days => ${windowDays}))
     GROUP BY model, token_type, query_source
   `)
+  const [rows, disowned] = await Promise.all([rowsP, disownedP])
   const cells: BreakdownCell[] = []
   let cost = 0
   let tokens = 0
@@ -135,12 +119,14 @@ export async function fetchWindowTotals(
   let auxTokens = 0
   let unknownTokens = 0
   let auxCost = 0
+  let unpriced = false
   for (const r of [...rows]) {
     const c = Number(r.cost_usd)
     const t = Number(r.tokens)
     cost += c
     tokens += t
     advisory += Number(r.advisory_cost_usd)
+    unpriced ||= r.unpriced === true
     // why(provider): Claude Code never sends the literal 'main'; classify the raw wire token, never compare it
     const lane = classifyQuerySource(r.query_source)
     if (lane === 'unknown') unknownTokens += t
@@ -163,7 +149,8 @@ export async function fetchWindowTotals(
   return {
     cost_usd: cost,
     tokens,
-    advisory_cost_usd: advisory,
+    advisory_cost_usd: Math.max(0, advisory - Number([...disowned][0]?.usd ?? 0)),
+    unpriced,
     by_model: pivotByModel(cells),
     by_token_type: pivotByTokenType(cells),
     cache: cacheStats(cells),
@@ -217,31 +204,6 @@ export async function fetchInsightCellsFromWindow(
     tokens: Number(r.tokens),
     cost_usd: Number(r.cost_usd),
   }))
-}
-
-export interface AdvisorySpend {
-  usd: number
-  materialisedDays: Set<string>
-}
-
-export async function fetchAdvisorySpend(
-  tx: Tx,
-  scope: AggScope,
-  scopeId: string,
-  window: { startIso: string; endIso: string },
-): Promise<AdvisorySpend | null> {
-  const rows = await tx.execute<{ advisory_cost_usd: string | null; days: string[] | null }>(sql`
-    SELECT SUM(advisory_cost_usd)::text AS advisory_cost_usd,
-           ARRAY_AGG(DISTINCT (period_start AT TIME ZONE 'UTC')::date::text) AS days
-    FROM attribution_aggregate
-    WHERE scope_type = ${scope} AND scope_id = ${scopeId}::uuid
-      AND period_kind = 'day'
-      AND period_start >= ${window.startIso}::timestamptz
-      AND period_start <  ${window.endIso}::timestamptz
-  `)
-  const row = [...rows][0]
-  if (row?.advisory_cost_usd == null) return null
-  return { usd: Number(row.advisory_cost_usd), materialisedDays: new Set(row.days ?? []) }
 }
 
 export interface VelocityState {

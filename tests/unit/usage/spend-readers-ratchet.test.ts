@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  SPEND_RULE, DERIVED_SPEND_SOURCES, checkSpendReads, countSpendNames, scanSpendReads, type SpendBaselineEntry,
+  ROOT, SPEND_RULE, DERIVED_SPEND_SOURCES, checkSpendReads, countSpendNames, scanSpendReads, sourceFiles, type SpendBaselineEntry,
 } from './spend-scan'
 
 const baseline = (JSON.parse(readFileSync(join(__dirname, 'spend-readers-baseline.json'), 'utf8')) as {
@@ -13,6 +13,17 @@ describe('spend readers ratchet', () => {
   it('no file reads spend beyond its baseline', () => {
     const problems = checkSpendReads(scanSpendReads(), baseline)
     expect(problems, `${SPEND_RULE}\n${problems.join('\n')}`).toEqual([])
+  })
+
+  it('only the spend module names a bill view', () => {
+    const bill = /\bv_finance_(bill_[a-z_]+|copilot_pool_chargeback|chargeback_month)\b|\bv_bill_line\b/
+    const named = sourceFiles().filter((f) => bill.test(readFileSync(join(ROOT, f), 'utf8')))
+    // why(invariant): the other two name the old pooled view only as the `source` label the drivers response has always carried.
+    expect(named).toEqual([
+      'server/reporting/engine/pooled-chargeback-axis.ts',
+      'server/usage/spend/billed.ts',
+      'shared/reports/types.ts',
+    ])
   })
 
   it('names spend in every SQL form, derived sources included', () => {

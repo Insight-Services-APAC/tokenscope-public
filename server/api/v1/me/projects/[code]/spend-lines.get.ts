@@ -16,6 +16,7 @@ const Query = z.object({
   month: z.string().regex(MONTH_REGEX).optional(),
   from: z.string().regex(DATE_REGEX).optional(),
   to: z.string().regex(DATE_REGEX).optional(),
+  person: z.string().uuid().optional(),
 })
 
 export default defineEventHandler(async (event): Promise<BudgetSpendLinesResponse> => {
@@ -50,6 +51,7 @@ export default defineEventHandler(async (event): Promise<BudgetSpendLinesRespons
     const out = await fetchBudgetSpendLines(tx, project.id, {
       window: { startIso: win.startIso, endIso: win.endIso },
       viewerId: session.teammateId,
+      ...(query.person ? { person: query.person } : {}),
       selfOnly: !manages,
       peopleGrant: manages,
       inScope: sql`TRUE`,
@@ -62,6 +64,7 @@ export default defineEventHandler(async (event): Promise<BudgetSpendLinesRespons
       limit: BUDGET_LINES_LIMIT,
       viewer: manages ? 'manager' : 'self',
       total_usd: out.totalUsd.toFixed(2),
+      total_unpriced: out.totalUnpriced,
       listed_usd: out.listedUsd.toFixed(2),
     }
   })

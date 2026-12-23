@@ -15,17 +15,16 @@ export default defineEventHandler(async (event): Promise<ProjectOpportunitiesBod
     const meta = await projectMeta(tx, projectId)
     if (!meta) finopsNotFound('project')
     const body = await projectOpportunities(tx, clock, meta)
-    // why(security): a project grid that names its members is a named read, so it leaves an audit row like opening a person.
-    if (body.members)
-      await recordAuditEvent(tx, {
-        eventType: 'finops-project-opened',
-        actorTeammateId: caller.teammateId,
-        subjectKind: 'project',
-        subjectId: projectId,
-        payload: { leverDay: body.clock.leverDay, members: body.members.length },
-        ipAddress: clientAddress(event) ?? null,
-        userAgent: getHeader(event, 'user-agent') ?? null,
-      })
+    // why(security): a project grid names its members, so it leaves an audit row like opening a person.
+    await recordAuditEvent(tx, {
+      eventType: 'finops-project-opened',
+      actorTeammateId: caller.teammateId,
+      subjectKind: 'project',
+      subjectId: projectId,
+      payload: { leverDay: body.clock.leverDay, members: body.members.length },
+      ipAddress: clientAddress(event) ?? null,
+      userAgent: getHeader(event, 'user-agent') ?? null,
+    })
     return body
   })
 })

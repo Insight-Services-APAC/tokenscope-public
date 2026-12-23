@@ -72,6 +72,8 @@ function opsSentence(l: HealthAlertFacts): string | null {
   if (key.startsWith('worker:')) {
     const name = key.slice('worker:'.length)
     const title = workerLabel(name)?.title
+    if (str(l.facts.reason) === 'worker-partly-failing')
+      return `${title ?? 'A scheduled job'} still runs, but part of its work keeps failing.`
     return title ? `${title} has failed repeatedly.` : 'A scheduled job has failed repeatedly.'
   }
   return null

@@ -4,7 +4,7 @@ import type { Session } from '../../../server/utils/auth'
 
 export function routeEvent(opts: {
   method: string
-  session: Session
+  session?: Session
   params?: Record<string, string>
   query?: Record<string, string>
   body?: unknown
@@ -37,6 +37,6 @@ export function routeEvent(opts: {
       },
     },
   }
-  injectTestSession(e as unknown as H3Event, opts.session)
+  if (opts.session) injectTestSession(e as unknown as H3Event, opts.session)
   return e as unknown as H3Event
 }

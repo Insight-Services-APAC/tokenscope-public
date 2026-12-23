@@ -3,6 +3,7 @@ import { sourceWritesSql } from '../usage/source-writes'
 import { drainUnitDirty, markPlacementMoves } from '../usage/usage-unit-daily'
 import { runBilledUnitRollup, type BilledUnitRollupResult } from '../billed/billed-unit-writer'
 import { evaluateBudgetAlerts } from '../ai-budget/alert-facts'
+import { failureClass } from './copilot-pool-bill'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 
@@ -47,6 +48,8 @@ export interface UsageRollupResult {
   partitions: PartitionAhead[]
   partitionsError?: string
   analyzedLanes: boolean
+  partsFailed: number
+  firstPartFailure?: string
 }
 
 export interface PartitionAhead {
@@ -802,9 +805,11 @@ export async function runUsageRollup(
   const unit = await drainUnitDirty(db, { deadline: startedAt + UNIT_DRAIN_DEADLINE_MS })
   // why(invariant): billed months stay marked dirty when this fails and the next run retries them, so it must not stop the usage cells
   let billed: BilledUnitRollupResult = { placementMoves: 0, microsoftMarked: 0, coverageDaysRecorded: 0, rebuilt: [], remaining: true }
+  let billedFailure: string | undefined
   try {
     billed = await runBilledUnitRollup(db, { now: new Date(startedAt), deadline: startedAt + BILLED_DRAIN_DEADLINE_MS })
   } catch (err) {
+    billedFailure = `Business Unit totals of the bills: ${failureClass(err)}`
     console.warn('[usage-rollup] billed unit rollup failed:', err instanceof Error ? err.message : String(err))
   }
   // why(invariant): alerts never fire on incomplete inputs; a failed billed rebuild or months still queued mean the stored amounts are stale
@@ -845,5 +850,7 @@ export async function runUsageRollup(
     wide,
     ...partitionsResult,
     analyzedLanes,
+    partsFailed: billedFailure ? 1 : 0,
+    firstPartFailure: billedFailure,
   }
 }

@@ -3,9 +3,11 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { BUDGET_TOOLS, type BudgetToolKey } from '../../shared/schemas/ai-budget'
 import { shiftUtcDay, utcDaysInMonth } from '../../shared/reports/clock'
 import type { ChartDay, ForecastDriver, ForecastLine, ToolForecast } from '../../shared/ai-budget/types'
-import { billedSettled } from '../billed/billed-settled'
+import { billedSettled, openaiSettled } from '../billed/billed-settled'
+import { openaiUnread, openaiUnreadNotes, type OpenAiUnread } from '../usage/spend/openai-unread'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 import { githubChargeability, githubNotChargeableNote } from '../billed/github-chargeability'
-import { billedAnthropicDaily, billedMicrosoftMonthly, billedMonthly, type MicrosoftMonthRow } from '../billed/billed-series'
+import { billedDaily, billedMicrosoftMonthly, billedMonthly, type MicrosoftMonthRow } from '../billed/billed-series'
 import { CODEX_TOOL } from '../../shared/usage/openai-surface'
 import { rollupUnpricedTokens } from '../usage/codex-pricing'
 import { rollupFrom, wholeCompanyUsage } from '../reporting/engine/scope'
@@ -15,6 +17,7 @@ import { resolveCopilotRatePlan } from '../governance/copilot-rate-plan'
 import { unusedSeats, type UnusedSeatsResult } from '../governance/unused-seats'
 import { priceFor, livePrices } from '../m365/prices'
 import {
+  FORECAST_MIN_SETTLED_DAYS,
   companyForecast,
   billReceivedFor,
   daySettledForAll,
@@ -22,6 +25,7 @@ import {
   pickDrivers,
   rateUpDriver,
   runoutDriver,
+  billedDaysIn,
   billedMonthsOf,
   unsettledDaysOf,
   unusedSeatsDriver,
@@ -45,15 +49,29 @@ export interface ToolRun {
   spentUsd: number
   daily: Map<string, number>
   settledDays: string[]
+  // why(provider): the days the chart draws as settled, when they are more than the days read (OpenAiSettled.runDays).
+  runDays?: string[]
+  // why(provider): the days with no bill to wait for (OpenAiSettled.noBillDays); no average counts them.
+  noBillDays?: string[]
   unsettledDays: string[]
   windowFrom: string
   shapeNotes: string[]
   incomplete: string[]
+  // why(invariant): what is incomplete can only add to the amounts: a price or a day of the bill is missing, and the forecast filled nothing in.
+  gapsOnlyAdd?: true
   noBill: boolean
   notChargeable: string | null
+  // why(invariant): the months whose amount is not all known, for a price the provider did not give or a bill never read; a tool that always prices its bill has none.
+  unpricedMonths?: ReadonlySet<string>
+  // why(provider): what part of OpenAI's bill was never read; its months are in unpricedMonths too.
+  unread?: OpenAiUnread
+  // why(provider): OpenAI has no settled day, or is not read any more. It says so itself and does not hold back the other tools' settled day.
+  settledApart?: true
+  // why(provider): OpenAI's bill is not read any more, so its spend has no rate to compare or carry on.
+  ended?: true
 }
 
-// why(provider): OpenAI sends no bill. Codex is the usage TokenScope attributed (the usage rollup, current lens), never a ToolRun: it is not in the billed total or the company forecast, as Microsoft's estimate is kept apart.
+// why(provider): Codex is the usage TokenScope attributed (the usage rollup, current lens), shown only while no OpenAI bill is read for the year. It is never in the billed total or the company forecast; a read bill takes its place (openaiRun).
 export interface CodexUsage {
   daily: Map<string, number>
   monthUsd: Map<string, number>
@@ -69,6 +87,8 @@ export interface ForecastContext {
   github: { unused: UnusedSeatsResult; seats: { count: number; priceUsd: number | null } | null } | null
   microsoft: { month: M365CompanyMonth; usdPerCredit: number | null; monthRows: MicrosoftMonthRow[] } | null
   codex: CodexUsage
+  // why(provider): a bill was read for the year and none of it has a price, so there is no OpenAI run and Codex stays indicative.
+  openaiBillUnpriced?: true
   drivers: ForecastDriver[]
   driversUnchecked: boolean
   company: ReturnType<typeof companyForecast>
@@ -104,6 +124,12 @@ export function monthCoveredBy(covered: ReadonlySet<string>, coverageFrom: strin
     const last = shiftUtcDay(`${addMonths(m, 1)}-01`, -1)
     return last < coverageFrom || covered.has(last)
   }
+}
+
+// why(invariant): an average over a month divides by its days, so a month counts only when the amount of every one of them is known; one read from the middle on would be averaged too low.
+export function monthKnownBy(knownDays: readonly string[]): (month: string) => boolean {
+  const known = new Set(knownDays)
+  return (m) => dayList(`${m}-01`, `${addMonths(m, 1)}-01`).every((d) => known.has(d))
 }
 
 function spentOfYear(bills: Map<string, MonthBill>, year: number): number {
@@ -148,10 +174,8 @@ export function chartDays(
   return out
 }
 
-// why(invariant): Codex usage with no rate is unpriced, by its tokens or, with none, by its record: a month holding any is flagged, and one holding only those is unknown, never $0. Days before `today` only: today is still filling.
-export async function loadCodexUsage(db: Db, args: { year: number; today: string }): Promise<CodexUsage> {
-  const from = `${args.year}-01-01`
-  const to = args.today < `${args.year + 1}-01-01` ? args.today : `${args.year + 1}-01-01`
+// why(invariant): Codex usage with no rate is unpriced, by its tokens or, with none, by its record: a month holding any is flagged, and one holding only those is unknown, never $0. The year is read to the day before `today`, which is still filling.
+async function codexDays(db: Db, from: string, to: string): Promise<{ day: string; usd: number; unpriced: boolean }[]> {
   const rows = from < to
     ? await db.execute<{ day: string; usd: string; unpriced: string }>(sql`
         SELECT u.day::text AS day, COALESCE(SUM(u.cost_usd), 0)::text AS usd,
@@ -160,14 +184,24 @@ export async function loadCodexUsage(db: Db, args: { year: number; today: string
          WHERE u.tool = ${CODEX_TOOL} AND u.day >= ${from}::date AND u.day < ${to}::date
          GROUP BY u.day`)
     : []
+  return [...rows].map((r) => ({ day: r.day, usd: Number(r.usd), unpriced: Number(r.unpriced) > 0 }))
+}
+
+export async function codexUsageBetween(db: Db, from: string, to: string): Promise<{ usd: number; unpriced: boolean }> {
+  const rows = await codexDays(db, from, to)
+  return { usd: rows.reduce((a, r) => a + r.usd, 0), unpriced: rows.some((r) => r.unpriced) }
+}
+
+export async function loadCodexUsage(db: Db, args: { year: number; today: string }): Promise<CodexUsage> {
+  const nextYear = `${args.year + 1}-01-01`
+  const rows = await codexDays(db, `${args.year}-01-01`, args.today < nextYear ? args.today : nextYear)
   const daily = new Map<string, number>()
   const monthUsd = new Map<string, number>()
   const unpriced = new Set<string>()
   for (const r of rows) {
-    const usd = Number(r.usd)
-    daily.set(r.day, usd)
-    monthUsd.set(monthKey(r.day), (monthUsd.get(monthKey(r.day)) ?? 0) + usd)
-    if (Number(r.unpriced) > 0) unpriced.add(monthKey(r.day))
+    daily.set(r.day, r.usd)
+    monthUsd.set(monthKey(r.day), (monthUsd.get(monthKey(r.day)) ?? 0) + r.usd)
+    if (r.unpriced) unpriced.add(monthKey(r.day))
   }
   const yearUsd = Math.round([...monthUsd.values()].reduce((a, v) => a + v, 0) * 100) / 100
   return { daily, monthUsd, unpricedMonths: [...unpriced].sort(), yearUsd }
@@ -238,6 +272,77 @@ export function monthFactors(months: string[], bill: (m: string) => number | nul
   return { factor: (m) => resolved.get(m) ?? null, notes }
 }
 
+// why(invariant): a day with no price at all is unknown, so it is no $0 day in the forecast's mean; a partly priced one stays, and the run says its amounts are a floor.
+export function daysWithAPrice(settledDays: readonly string[], rows: readonly { day: string; usd: number; complete: boolean }[]): string[] {
+  const unknown = new Set(rows.filter((r) => r.usd === 0 && !r.complete).map((r) => r.day))
+  return settledDays.filter((d) => !unknown.has(d))
+}
+
+// why(provider): OpenAI is a billed tool once a bill with a price is read for the year. With no bill lines at all it is one too when a day was not read, as its amount is then unknown. A bill that is read and has no price yet leaves Codex indicative, unread days or not.
+async function openaiRun(
+  db: Db,
+  a: { now: Date; year: number; today: string; winFrom: string; billFrom: string; billTo: string; monthly: Awaited<ReturnType<typeof billedMonthly>>; notes: (m: string) => string },
+): Promise<ToolRun | null> {
+  const { year, today, winFrom } = a
+  const mine = a.monthly.filter((r) => r.provider === OPENAI_BILL_PROVIDER)
+  const yearStart = `${year}-01-01`
+  const ofYear = mine.filter((r) => r.month.startsWith(`${year}-`))
+  if (ofYear.length > 0 && ofYear.every((r) => r.usd === 0 && !r.complete)) return null
+  const unread = await openaiUnread(db, { from: yearStart, to: a.billTo, today }, null)
+  if (ofYear.length === 0 && !unread) return null
+  const [days, settled] = await Promise.all([
+    billedDaily(db, { from: yearStart < winFrom ? yearStart : winFrom, to: a.billTo }, OPENAI_BILL_PROVIDER),
+    openaiSettled(db, a.now, { from: winFrom, to: today, billFrom: a.billFrom }),
+  ])
+  const bills = foldBills(mine, monthKnownBy(settled.knownDays))
+  const shape = new Map(days.map((d) => [d.day, d.usd]))
+  const meta = toolMeta(OPENAI_BILL_PROVIDER)
+  const pricedDays = daysWithAPrice(settled.settledDays, days)
+  const forecast = forecastTool({
+    tool: OPENAI_BILL_PROVIDER, label: meta.label, estimated: false, year, today,
+    settledDays: pricedDays, noBillDays: settled.noBillDays, ended: !settled.reading, dailyMeteredUsd: shape, monthBills: bills, seats: null, billReceived: true,
+  })
+  const shapeNotes: string[] = []
+  const noPrice = mine.filter((r) => !r.complete).map((r) => r.month)
+  const unpriced = noPrice.some((m) => m.startsWith(`${year}-`))
+  // why(invariant): the forecast averages from this day on and puts that average in place of every day it has no amount for, which can be too much. A day with part of its price is in the average at that part, which can only be too little.
+  const basisFrom = settled.reading && forecast.status === 'forecast' ? pricedDays.filter((d) => d.startsWith(`${year}-`)).slice(-FORECAST_MIN_SETTLED_DAYS)[0] : undefined
+  const noAmount = [...(unread?.missedDays ?? []), ...days.filter((d) => d.usd === 0 && !d.complete).map((d) => d.day)]
+  const filledIn = basisFrom !== undefined && noAmount.some((d) => d >= basisFrom)
+  return {
+    tool: OPENAI_BILL_PROVIDER, label: meta.label, estimated: false, monthBills: bills,
+    forecast,
+    spentUsd: spentOfYear(bills, year),
+    daily: chartDays(year, today, bills, shape, (m) => shapeNotes.push(a.notes(m))),
+    settledDays: pricedDays,
+    runDays: settled.runDays,
+    noBillDays: settled.noBillDays,
+    unsettledDays: unsettledDaysOf(settled.runDays, today, winFrom, billedMonthsOf(bills, today)),
+    windowFrom: winFrom,
+    shapeNotes,
+    incomplete: [...(unpriced ? [OPENAI_UNPRICED_NOTE] : []), ...openaiUnreadNotes(unread), ...forecast.incomplete],
+    noBill: false,
+    notChargeable: null,
+    unpricedMonths: new Set([...noPrice, ...(unread?.months ?? [])]),
+    ...(unread ? { unread } : {}),
+    ...(forecast.incomplete.length === 0 && !filledIn ? { gapsOnlyAdd: true as const } : {}),
+    ...(forecast.settled_through === null || !settled.reading ? { settledApart: true as const } : {}),
+    ...(settled.reading ? {} : { ended: true as const }),
+  }
+}
+
+export const OPENAI_UNPRICED_NOTE = 'OpenAI gave no price for some of its bill, so OpenAI amounts are at least what is shown.'
+
+// why(invariant): a month with no priced line, or with days never read and nothing else, is unknown, never $0.
+export function openaiBilledMonth(run: ToolRun, month: string): number | null {
+  const b = run.monthBills.get(month)
+  if (!b) return null
+  const usd = b.meteredUsd + b.seatUsd + b.otherUsd
+  return usd === 0 && (!b.complete || run.unpricedMonths?.has(month)) ? null : Math.round(usd * 100) / 100
+}
+
+export const openaiRunOf = (runs: readonly ToolRun[]): ToolRun | undefined => runs.find((r) => r.tool === OPENAI_BILL_PROVIDER)
+
 export async function loadForecastContext(
   db: Db,
   args: { now: Date; year: number; microsoftOn: boolean; withDrivers?: boolean },
@@ -252,7 +357,7 @@ export async function loadForecastContext(
 
   const [monthly, anthropicDays, settled, ghShape, ghSeats, ghUnused, codex, ghChargeability] = await Promise.all([
     billedMonthly(db, { from: billFrom, to: billTo }),
-    billedAnthropicDaily(db, { from: yearStart < winFrom ? yearStart : winFrom, to: billTo }),
+    billedDaily(db, { from: yearStart < winFrom ? yearStart : winFrom, to: billTo }),
     billedSettled(db, args.now, { from: winFrom, to: today }),
     githubShape(db, winFrom, today),
     githubSeatBase(db, currentMonth),
@@ -332,6 +437,10 @@ export async function loadForecastContext(
     })
   }
 
+  const openai = await openaiRun(db, { now: args.now, year, today, winFrom, billFrom, billTo, monthly, notes })
+  if (openai) runs.push(openai)
+  const openaiBillUnpriced = !openai && monthly.some((r) => r.provider === OPENAI_BILL_PROVIDER && r.month.startsWith(`${year}-`))
+
   // why(provider): Microsoft 365 Copilot is one monthly company line; service credits per day give the shape, scaled by the funding report.
   let microsoft: ForecastContext['microsoft'] = null
   if (args.microsoftOn) {
@@ -390,9 +499,9 @@ export async function loadForecastContext(
   const company = { ...forecast, excluded: forecast.excluded.map((e) => ({ ...e, reason: notChargeableOf.get(e.tool) ?? e.reason })) }
   const github = { unused: ghUnused, seats: ghSeats }
   const { drivers, unchecked: driversUnchecked } = args.withDrivers === false ? { drivers: [], unchecked: false } : buildDrivers(runs, today, github, microsoft)
-  const throughs = runs.map((r) => r.forecast.settled_through)
+  const throughs = runs.filter((r) => !r.settledApart).map((r) => r.forecast.settled_through)
   const settledThrough = throughs.length > 0 && throughs.every((t) => t !== null) ? ((throughs as string[]).sort()[0] as string) : null
-  return { year, today, settledThrough, runs, github, microsoft, codex, drivers, driversUnchecked, company }
+  return { year, today, settledThrough, runs, github, microsoft, codex, ...(openaiBillUnpriced ? { openaiBillUnpriced: true as const } : {}), drivers, driversUnchecked, company }
 }
 
 export function buildDrivers(
@@ -408,9 +517,10 @@ export function buildDrivers(
   // why(invariant): a switched-off tool loads no inputs and is not a missing check; only a context with no tool at all is unchecked by default.
   let unchecked = runs.length === 0 && github === null && microsoft === null
   for (const r of runs) {
+    if (r.ended) continue
     const days = r.settledDays.filter((d) => d.startsWith(month))
     const last = r.monthBills.get(prev)
-    if (days.length < 3 || !last || !last.complete) {
+    if (days.length < 3 || !last || !last.complete || r.unpricedMonths?.has(month)) {
       unchecked = true
       continue
     }
@@ -425,7 +535,7 @@ export function buildDrivers(
         tool: r.tool,
         name: r.label,
         thisMonthMean: sum / days.length,
-        lastMonthMean: last.meteredUsd / utcDaysInMonth(`${prev}-01`),
+        lastMonthMean: last.meteredUsd / Math.max(1, billedDaysIn(prev, r.noBillDays)),
         remainingDays: remaining,
       }),
     )
@@ -482,7 +592,8 @@ export function buildChart(
   const end = `${year + 1}-01-01`
   const cum: Record<BudgetToolKey, number> = { anthropic: 0, github: 0, microsoft: 0, openai: 0 }
   const hasMicrosoft = ctx.runs.some((r) => r.tool === 'microsoft')
-  const coverage = ctx.runs.map((r) => ({ settledDays: new Set(r.settledDays), windowFrom: r.windowFrom }))
+  const hasOpenaiBill = openaiRunOf(ctx.runs) !== undefined
+  const coverage = ctx.runs.filter((r) => !r.settledApart).map((r) => ({ settledDays: new Set(r.runDays ?? r.settledDays), windowFrom: r.windowFrom }))
   const days: ChartDay[] = []
   let budgetCum = 0
   for (const d of dayList(`${year}-01-01`, end)) {
@@ -491,7 +602,7 @@ export function buildChart(
     budgetCum += bm === null || bm === undefined ? 0 : bm / utcDaysInMonth(d)
     if (d < today) {
       for (const r of ctx.runs) cum[r.tool] += r.daily.get(d) ?? 0
-      cum.openai += ctx.codex.daily.get(d) ?? 0
+      if (!hasOpenaiBill) cum.openai += ctx.codex.daily.get(d) ?? 0
       days.push({
         day: d,
         settled: daySettledForAll(d, today, coverage),
@@ -520,7 +631,7 @@ export function buildChart(
       if (!fm) continue
       if (m < cur) continue
       if (m === cur) {
-        c += f.daily_mean_usd ?? 0
+        if (!r.noBillDays?.includes(d)) c += f.daily_mean_usd ?? 0
         if (fixedPending > 0) {
           c += fixedPending
           fixedPending = 0

@@ -1,7 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
-import { FINOPS_ROLES } from '../../shared/auth/roles'
 import {
   LEVER_MEASURES,
   type AudienceKind,
@@ -9,7 +8,7 @@ import {
   type CampaignAudience,
   type CampaignOptionsBody,
 } from '../../shared/finops/campaigns'
-import { DOLLAR_LEVERS, FINOPS_MIN_GROUP, LEVER_NAMES } from '../../shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE, DOLLAR_LEVERS, LEVER_NAMES } from '../../shared/finops/levers'
 import { activeProjectPredicate } from '../db/project-predicates'
 import { lineOidSql } from '../reporting/engine/reporting-line-axis'
 
@@ -18,7 +17,7 @@ type Db = PostgresJsDatabase<typeof schema>
 export const WHOLE_ORGANISATION = 'Whole organisation'
 
 // why(security): a provisional enrolment stand-in or a person who has left is in no audience, as F1 keeps them out of every FinOps figure.
-const COUNTED_PERSON = sql`NOT t.provisional AND t.is_active`
+export const COUNTED_PERSON = sql`NOT t.provisional AND t.is_active`
 
 // why(rls): org_unit paths are unique only per region, so a unit audience is clamped to the unit's own region or another region's subtree joins it.
 function inUnit(unitId: SQL, at: string): SQL {
@@ -222,17 +221,21 @@ export async function countRestOfOrganisation(db: Db, audience: CampaignAudience
   return row?.n ?? 0
 }
 
-// why(security): reporting lines are offered by their manager's name, so with F1's named-people switch off none is offered, as F1 names nobody then.
+// why(rbac): a campaign's owner can open the FinOps area: an Admin or the holder of an active finops grant, the rule requireFinops applies to a caller.
+export const OPENS_FINOPS = sql`(t.role = 'platform-admin' OR EXISTS (
+  SELECT 1 FROM report_access_grant g
+   WHERE g.teammate_id = t.id AND g.permission = 'finops' AND g.revoked_at IS NULL
+     AND (g.expires_at IS NULL OR g.expires_at > now())))`
+
 export async function campaignOptions(
   db: Db,
   at: string,
-  namedPeople: boolean,
 ): Promise<Omit<CampaignOptionsBody, 'clock'>> {
   const [owners, regions, units, projects, groups] = await Promise.all([
     db.execute<{ teammate_id: string; name: string }>(sql`
       SELECT t.id::text AS teammate_id, coalesce(nullif(trim(t.display_name), ''), t.email) AS name
         FROM teammate t
-       WHERE ${COUNTED_PERSON} AND t.role = ANY(${sql.param([...FINOPS_ROLES])}::text[])
+       WHERE ${COUNTED_PERSON} AND ${OPENS_FINOPS}
        ORDER BY 2, 1`),
     db.execute<{ id: string; name: string }>(sql`
       SELECT r.id::text AS id, r.display_name AS name FROM region r ORDER BY 2, 1`),
@@ -245,19 +248,17 @@ export async function campaignOptions(
       SELECT p.id::text AS id, p.code, p.display_name AS name FROM project p
        WHERE ${activeProjectPredicate('p', at)}
        ORDER BY 2, 1`),
-    namedPeople
-      ? db.execute<{ oid: string; name: string; people: number }>(sql`
-          WITH counted AS MATERIALIZED (
-            SELECT ${lineOidSql('t')} AS oid FROM teammate t WHERE ${COUNTED_PERSON}
-          )
-          SELECT rl.oid, rl.display_name AS name, count(*)::int AS people
-            FROM reporting_line rl
-            JOIN reporting_line_chain ch ON ch.ancestor_oid = rl.oid
-            JOIN counted p ON p.oid = ch.descendant_oid
-           GROUP BY rl.oid, rl.display_name
-          HAVING count(*) >= ${FINOPS_MIN_GROUP}
-           ORDER BY 2, 1`)
-      : Promise.resolve([]),
+    db.execute<{ oid: string; name: string; people: number }>(sql`
+      WITH counted AS MATERIALIZED (
+        SELECT ${lineOidSql('t')} AS oid FROM teammate t WHERE ${COUNTED_PERSON}
+      )
+      SELECT rl.oid, rl.display_name AS name, count(*)::int AS people
+        FROM reporting_line rl
+        JOIN reporting_line_chain ch ON ch.ancestor_oid = rl.oid
+        JOIN counted p ON p.oid = ch.descendant_oid
+       GROUP BY rl.oid, rl.display_name
+      HAVING count(*) >= ${CAMPAIGN_MIN_AUDIENCE}
+       ORDER BY 2, 1`),
   ])
   return {
     owners: [...owners].map((r) => ({ teammateId: r.teammate_id, name: r.name })),

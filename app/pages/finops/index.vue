@@ -2,8 +2,8 @@
 import { computed, ref } from 'vue'
 import type { OpportunitiesBody } from '#shared/finops/opportunities'
 import type { MoneyByWorkBody } from '#shared/finops/work-kinds'
-import { FINOPS_MIN_GROUP, FINOPS_WINDOW_DAYS, LEVER_NAMES, LICENCE_IDLE_DAYS, LICENCE_LEVER_NAMES, WINDOW_TO_MONTH } from '#shared/finops/levers'
-import { BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
+import { FINOPS_WINDOW_DAYS, LEVER_NAMES, LICENCE_IDLE_DAYS, LICENCE_LEVER_NAMES, WINDOW_TO_MONTH } from '#shared/finops/levers'
+import { BU_LABEL } from '#shared/reports/vocabulary'
 import { useAdminAccess } from '../../composables/useAdminAccess'
 import { campaignSeedLink } from '../../utils/finops-campaign-form'
 import { formatDayShort, formatPct, formatRange, licenceStatus, usdAbout, usdWhole } from '../../utils/finops-format'
@@ -12,7 +12,7 @@ definePageMeta({ layout: 'finops', middleware: 'finops' })
 useHead({ title: 'Opportunities | FinOps' })
 
 const route = useRoute()
-// why(rbac): the seat price pages are open to the organisation-wide Admin only, so only that viewer gets the link; the FinOps role reads where to ask.
+// why(rbac): the seat price pages are open to the organisation-wide Admin only, so only that viewer gets the link; a FinOps grant holder reads where to ask.
 const { isPlatform } = useAdminAccess()
 const router = useRouter()
 const regionId = computed<string | null>(() => (typeof route.query.region === 'string' ? route.query.region : null))
@@ -42,7 +42,7 @@ const allProjects = ref(false)
 const allPeople = ref(false)
 const units = computed(() => (allUnits.value ? data.value?.units : data.value?.units.slice(0, LIST_ROWS)) ?? [])
 const projects = computed(() => (allProjects.value ? data.value?.projects : data.value?.projects.slice(0, LIST_ROWS)) ?? [])
-const people = computed(() => (allPeople.value ? data.value?.people : data.value?.people?.slice(0, LIST_ROWS)) ?? [])
+const people = computed(() => (allPeople.value ? data.value?.people : data.value?.people.slice(0, LIST_ROWS)) ?? [])
 
 const campaignHref = computed(() => campaignSeedLink(regionId.value ? { kind: 'region', id: regionId.value } : null))
 const practiceRows = computed(() => [...(data.value?.practiceLevers ?? [])].sort((a, b) => (b.range?.high ?? -1) - (a.range?.high ?? -1)))
@@ -242,27 +242,24 @@ const windowLabel = computed(() =>
         <UiCard flush data-testid="finops-units">
           <div class="px-6 pt-5 pb-2">
             <h2 class="text-lg font-bold text-carbon m-0">By {{ BU_LABEL }}</h2>
-            <p v-if="!data.namedPeople" class="text-xs text-carbon-2 m-0 mt-1">
-              {{ BU_LABEL_PLURAL }} with fewer than {{ FINOPS_MIN_GROUP }} people are shown together.
-            </p>
           </div>
           <div class="relative overflow-x-auto">
             <table class="w-full text-sm">
               <caption class="sr-only">Savings by {{ BU_LABEL }}, a month</caption>
               <thead>
                 <tr class="text-left text-[11px] uppercase tracking-[1px] text-carbon-3">
-                  <th scope="col" class="px-6 py-2 font-bold">{{ BU_LABEL }}</th>
-                  <th scope="col" class="px-3 py-2 font-bold text-right">People</th>
-                  <th scope="col" class="px-3 py-2 font-bold">$ a month</th>
-                  <th scope="col" class="px-6 py-2 font-bold">Top lever</th>
+                  <th scope="col" class="px-6 min-[1440px]:max-[1600px]:pr-2 py-2 font-bold">{{ BU_LABEL }}</th>
+                  <th scope="col" class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 font-bold text-right">People</th>
+                  <th scope="col" class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 font-bold">$ a month</th>
+                  <th scope="col" class="px-6 min-[1440px]:max-[1600px]:px-2 py-2 font-bold">Top lever</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="u in units" :key="`${u.kind}-${u.unitId ?? u.name}`" class="border-t border-calm-2" data-testid="finops-unit-row">
-                  <th scope="row" class="px-6 py-2 text-left font-semibold text-carbon">{{ u.name }}</th>
-                  <td class="px-3 py-2 text-right tabular-nums">{{ u.people }}</td>
-                  <td class="px-3 py-2 tabular-nums whitespace-nowrap">{{ formatRange(u.range) }}</td>
-                  <td class="px-6 py-2">
+                  <th scope="row" class="px-6 min-[1440px]:max-[1600px]:pr-2 py-2 text-left font-semibold text-carbon">{{ u.name }}</th>
+                  <td class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 text-right tabular-nums">{{ u.people }}</td>
+                  <td class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 tabular-nums whitespace-nowrap min-[1440px]:max-[1600px]:min-w-[104px] min-[1440px]:max-[1600px]:whitespace-normal">{{ formatRange(u.range) }}</td>
+                  <td class="px-6 min-[1440px]:max-[1600px]:px-2 py-2">
                     <span
                       v-if="u.topLever"
                       class="inline-flex rounded px-2 py-0.5 text-xs font-bold"
@@ -275,9 +272,9 @@ const windowLabel = computed(() =>
               </tbody>
               <tfoot>
                 <tr class="border-t-2 border-calm-2 font-semibold">
-                  <th scope="row" class="px-6 py-2 text-left">{{ regionId === null ? 'Whole organisation' : 'Whole region' }}</th>
-                  <td class="px-3 py-2 text-right tabular-nums">{{ data.peopleCount }}</td>
-                  <td class="px-3 py-2 tabular-nums whitespace-nowrap" data-testid="finops-units-total">{{ formatRange(unitTotal) }}</td>
+                  <th scope="row" class="px-6 min-[1440px]:max-[1600px]:pr-2 py-2 text-left">{{ regionId === null ? 'Whole organisation' : 'Whole region' }}</th>
+                  <td class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 text-right tabular-nums">{{ data.peopleCount }}</td>
+                  <td class="px-3 min-[1440px]:max-[1600px]:px-2 py-2 tabular-nums whitespace-nowrap min-[1440px]:max-[1600px]:min-w-[104px] min-[1440px]:max-[1600px]:whitespace-normal" data-testid="finops-units-total">{{ formatRange(unitTotal) }}</td>
                   <td />
                 </tr>
               </tfoot>
@@ -297,12 +294,7 @@ const windowLabel = computed(() =>
         <UiCard class="mb-3" flush data-testid="finops-projects">
           <div class="px-6 pt-5 pb-2">
             <h2 class="text-lg font-bold text-carbon m-0">By project</h2>
-            <p class="text-xs text-carbon-2 m-0 mt-1">
-              Open a project to see each lever across its members.
-              <template v-if="data.hiddenSmallProjects > 0">
-                {{ data.hiddenSmallProjects }} {{ data.hiddenSmallProjects === 1 ? 'project' : 'projects' }} with fewer than {{ FINOPS_MIN_GROUP }} people {{ data.hiddenSmallProjects === 1 ? 'is' : 'are' }} not shown.
-              </template>
-            </p>
+            <p class="text-xs text-carbon-2 m-0 mt-1">Open a project to see each lever across its members.</p>
           </div>
           <div v-if="data.projects.length" class="relative overflow-x-auto">
             <table class="w-full text-sm">
@@ -344,39 +336,35 @@ const windowLabel = computed(() =>
           <div class="px-6 pt-5 pb-2">
             <h2 class="text-lg font-bold text-carbon m-0">People with the largest opportunity</h2>
           </div>
-          <p v-if="data.people === null" class="px-6 pb-5 text-sm text-carbon-2 m-0" data-testid="finops-people-off">
-            Named people are turned off for FinOps in this organisation. An Admin can turn them on under Detection thresholds, in the Governance dials; each person is then told on My usage.
-          </p>
-          <template v-else>
-            <p class="px-6 text-xs text-carbon-2 m-0">Sorted by dollars, for coaching. Opening a person is recorded in the audit trail.</p>
-            <div v-if="data.people.length" class="relative overflow-x-auto mt-2">
-              <table class="w-full text-sm">
-                <caption class="sr-only">People with the largest opportunity, a month</caption>
-                <thead>
-                  <tr class="text-left text-[11px] uppercase tracking-[1px] text-carbon-3">
-                    <th scope="col" class="px-6 py-2 font-bold">Person</th>
-                    <th scope="col" class="px-3 py-2 font-bold">{{ BU_LABEL }}</th>
-                    <th scope="col" class="px-3 py-2 font-bold">Main lever</th>
-                    <th scope="col" class="px-3 py-2 font-bold">$ a month</th>
-                    <th scope="col" class="px-6 py-2 font-bold">Practice trial started</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="p in people" :key="p.teammateId" class="border-t border-calm-2" data-testid="finops-person-row">
-                    <th scope="row" class="px-6 py-2 text-left font-semibold">
-                      <NuxtLink :to="`/finops/people/${p.teammateId}`" class="text-brand-harmony hover:underline">{{ p.name }}</NuxtLink>
-                    </th>
-                    <td class="px-3 py-2 text-carbon-2">{{ p.unitName ?? 'None' }}</td>
-                    <td class="px-3 py-2 text-carbon-2">{{ p.mainLever ? `${p.mainLever} ${LEVER_NAMES[p.mainLever]}` : 'None' }}</td>
-                    <td class="px-3 py-2 tabular-nums">{{ formatRange(p.range) }}</td>
-                    <td class="px-6 py-2">
-                      <span class="inline-flex rounded px-2 py-0.5 text-xs font-bold" :class="p.trialStarted ? 'bg-rag-green/10 text-rag-green' : 'bg-calm-1 text-carbon-2'">{{ p.trialStarted ? 'Yes' : 'No' }}</span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <p v-else class="px-6 pb-5 text-sm text-carbon-2 m-0">Nobody has a saving in the window.</p>
+          <p class="px-6 text-xs text-carbon-2 m-0">Sorted by dollars, for coaching. Opening a person is recorded in the audit trail.</p>
+          <div v-if="data.people.length" class="relative overflow-x-auto mt-2">
+            <table class="w-full text-sm">
+              <caption class="sr-only">People with the largest opportunity, a month</caption>
+              <thead>
+                <tr class="text-left text-[11px] uppercase tracking-[1px] text-carbon-3">
+                  <th scope="col" class="px-6 py-2 font-bold">Person</th>
+                  <th scope="col" class="px-3 py-2 font-bold">{{ BU_LABEL }}</th>
+                  <th scope="col" class="px-3 py-2 font-bold">Main lever</th>
+                  <th scope="col" class="px-3 py-2 font-bold">$ a month</th>
+                  <th scope="col" class="px-6 py-2 font-bold">Practice trial started</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in people" :key="p.teammateId" class="border-t border-calm-2" data-testid="finops-person-row">
+                  <th scope="row" class="px-6 py-2 text-left font-semibold">
+                    <NuxtLink :to="`/finops/people/${p.teammateId}`" class="text-brand-harmony hover:underline">{{ p.name }}</NuxtLink>
+                  </th>
+                  <td class="px-3 py-2 text-carbon-2">{{ p.unitName ?? 'None' }}</td>
+                  <td class="px-3 py-2 text-carbon-2">{{ p.mainLever ? `${p.mainLever} ${LEVER_NAMES[p.mainLever]}` : 'None' }}</td>
+                  <td class="px-3 py-2 tabular-nums">{{ formatRange(p.range) }}</td>
+                  <td class="px-6 py-2">
+                    <span class="inline-flex rounded px-2 py-0.5 text-xs font-bold" :class="p.trialStarted ? 'bg-rag-green/10 text-rag-green' : 'bg-calm-1 text-carbon-2'">{{ p.trialStarted ? 'Yes' : 'No' }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="px-6 pb-5 text-sm text-carbon-2 m-0">Nobody has a saving in the window.</p>
           <button
             v-if="data.people.length > LIST_ROWS"
             type="button"
@@ -385,7 +373,6 @@ const windowLabel = computed(() =>
             data-testid="finops-people-more"
             @click="allPeople = !allPeople"
           >{{ allPeople ? 'Show fewer' : `Show all ${data.people.length} people` }}</button>
-          </template>
         </UiCard>
       </template>
     </template>

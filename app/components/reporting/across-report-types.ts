@@ -1,3 +1,4 @@
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import type { SpendLens } from '#shared/usage/lens'
 import type { RegionOption } from '../ui/RegionSelector.vue'
 import type { ScopePerPerson } from './scope-hero-types'
@@ -24,7 +25,9 @@ export interface AcrossRegionCard {
   genuineUsd: number
   anthropicChargeableUsd: number
   copilotChargeableUsd: number
-  chargeableUsd: number
+  openaiChargeableUsd?: number | null
+  chargeableUsd: number | null
+  chargeIncomplete?: ChargeGap
   activeUsers: number
   avgPerUserUsd: number
   sharePct: number
@@ -33,7 +36,8 @@ export interface AcrossRegionCard {
 export interface AcrossChargebackRegion {
   regionId: string | null
   label: string
-  chargeableUsd: number
+  chargeableUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export type AcrossPerPerson = ScopePerPerson
@@ -46,7 +50,9 @@ export interface AcrossReport {
   allRegionsAvailable: boolean
   kpis: {
     genuineUsd: number
-    chargeableUsd: number
+    chargeableUsd: number | null
+    openaiChargeableUsd?: number | null
+    chargeIncomplete?: ChargeGap
     anthropicChargeableUsd: number
     tokens: number
     activeUsers: number

@@ -136,6 +136,8 @@ var workers = [
   { name: 'm365-seats-read', cron: '40 2 * * *' }
   // Agent run cost: reads the daily cloud cost export; does nothing until the export container address is set.
   { name: 'agent-cost-pull', cron: '25 */6 * * *' }
+  // Keeps the organisation rate cards at list price from the public price file; does nothing while rateRefreshEnabled is false.
+  { name: 'rate-refresh', cron: '50 5 * * *' }
   // ── Lifecycle and governance workers ──
   // Proactive "your project ends in N days — re-tag" warning (D3). Reachable via
   // the admin PATCH end_date API (a future value = a planned end); near-no-op

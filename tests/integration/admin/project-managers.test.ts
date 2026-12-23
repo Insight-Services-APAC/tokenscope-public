@@ -42,6 +42,30 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
+// why(invariant): one person known only from a bill whom the directory knows (its built-in list), and one whom it does not.
+const billOnly = async (email: string) => {
+  const [row] = await t.client<{ id: string }[]>`
+    INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+    SELECT 'bill:' || gen_random_uuid(), ${email}, ${email}, 'developer', region_id, org_unit_id FROM teammate WHERE id = ${devId}::uuid
+    RETURNING id::text AS id`
+  return row!.id
+}
+const oidOf = async (id: string) => (await t.client<{ oid: string }[]>`SELECT entra_oid AS oid FROM teammate WHERE id = ${id}::uuid`)[0]!.oid
+
+describe('a person known only from a bill', () => {
+  it('is tied to their directory account when added, and refused when the directory does not know them', async () => {
+    const known = await billOnly('sasha.kumar@example.com')
+    await addGrant(routeEvent({ method: 'POST', body: { teammate_id: known }, session: platform() }))
+    expect(await oidOf(known)).toBe('dir-oid-0001')
+
+    const unknown = await billOnly('left@x.test')
+    await expect(addGrant(routeEvent({ method: 'POST', body: { teammate_id: unknown }, session: platform() }))).rejects.toMatchObject({ statusCode: 422 })
+    expect(await oidOf(unknown)).toMatch(/^bill:/)
+    expect((await t.client`SELECT 1 FROM project_manager_grant WHERE teammate_id = ${unknown}::uuid`).length).toBe(0)
+    await t.client`DELETE FROM project_manager_grant WHERE teammate_id = ${known}::uuid`
+  })
+})
+
 describe('RBAC', () => {
   it('a region admin and a developer get 403 on every route', async () => {
     for (const who of [session(adminId, 'admin'), session(devId, 'developer')]) {

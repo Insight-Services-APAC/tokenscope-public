@@ -1,18 +1,15 @@
-import { CODEX_TOOL, type CodexProviderRemainder } from '../../shared/usage/openai-surface'
+import { CODEX_TOOL, codexLowerBoundUsd, type CodexProviderRemainder } from '../../shared/usage/openai-surface'
 import { codexCreditEstimate, codexEstimatedUsd, codexMissingRate, codexNativeUsd, codexPricing } from '../usage/codex-pricing'
+import { centsUsd, partCents, partCentsNear, sumCents } from '../usage/spend'
+import { liveUnpriced, rollupUnpriced } from '../usage/spend/unpriced'
 import { sql } from 'drizzle-orm'
 import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, cleanDisplayText } from '../../shared/schemas/display-text'
 import { settledArm, splitBounds, type RollupGate } from '../usage/rollup-gate'
 import { liveRows } from '../usage/me-live-copy'
 import { sessionRowsSql } from '../usage/session-rows'
-import { frozenRemainderSql, unplacedMoneyShareSql } from '../usage/ladder'
+import { frozenRemainderSql, toolCoveredSql, unplacedMoneyShareSql } from '../usage/ladder'
 import { assignedOnlySql } from '../usage/assigned-only'
 import { timePhase } from '../observability/request-timing'
-import {
-  ACTUAL_SPEND_PULL_REACH_DAYS,
-  GITHUB_USAGE_PULL_REACH_DAYS,
-  githubUsageSourceSql,
-} from '../usage/source-observation'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { activeProjectPredicate, endedProjectExpr } from '../db/project-predicates'
 import { oauthScopeLabel } from '../../shared/oauth-scopes'
@@ -28,6 +25,7 @@ import { M365_TOOL, m365RowVisibleSql, hasAmountSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 import { rollupLive, liveOf } from '../usage/m365-lane'
 import { notQuarantinedSql } from '../usage/session-economics'
+import { allowanceFactsSql, automaticActivitySql, openSpendOf, type AllowanceFactsRow, type OpenSpend } from '../usage/allowance-ask'
 import { personalBudgetShare, type BudgetShare } from '../projects/personal-share'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -47,12 +45,16 @@ interface BucketRow extends Record<string, unknown> {
   ended: boolean
   tools: string[] | null
   assigned_only: boolean
+  unpriced: boolean
+  no_project_unpriced: boolean
 }
 
 export interface UsageBucket {
   project_code: string
   display_name: string
   cost_usd: string
+  // why(invariant): present only when some of the person's usage here has no price; it is the floor the page may state as "at least".
+  at_least_usd?: string
   tokens: number
   allocation_total_usd: string
   budget_share?: BudgetShare
@@ -74,6 +76,7 @@ export interface TaggedSpend {
 
 export interface UnallocatedSummary {
   total_cost_usd: string
+  at_least_usd?: string
   total_tokens: number
   tagged_cost_usd: string
   untagged_cost_usd: string
@@ -143,7 +146,9 @@ function localCodexUsageOf(row: UsageFreshnessRow | undefined) {
     row.codex_estimated === true, row.codex_missing === true,
     row.codex_native_usd === true, row.codex_estimated_usd === true,
   )
-  const attributedUsd = pricing && pricing !== 'rate-unavailable' ? Number(row.codex_usd).toFixed(2) : null
+  // why(invariant): with some of it unpriced the amount is a floor, as the tool's own row states it.
+  const known = Number(row.codex_usd)
+  const attributedUsd = pricing && pricing !== 'rate-unavailable' ? (row.codex_missing === true ? codexLowerBoundUsd(known) : known).toFixed(2) : null
   return {
     source: 'otel-observed' as const,
     reconciliation: 'pending' as const,
@@ -203,13 +208,18 @@ function readUsageFreshness(tx: Tx, teammateId: string, window: UsageWindow) {
     ) provider`)
 }
 
-export async function getMyUsage(
+export async function getMyUsage(...args: Parameters<typeof readMyUsage>): Promise<UsageSummary> {
+  return (await readMyUsage(...args)).usage
+}
+
+// why(perf): Home and My usage take the open spend from the same read of the person's rows as the summary, never from a second one.
+export async function readMyUsage(
   tx: Tx,
   teammateId: string,
   now: Date = new Date(),
   gateIn: RollupGate | null | PromiseLike<RollupGate | null> = null,
   codexWindow?: UsageWindow,
-): Promise<UsageSummary> {
+): Promise<{ usage: UsageSummary; openSpend: OpenSpend | null; everEmitted: boolean; toolsThisMonth: string[]; usedUsd: number; assignedUsd: number; cutNoProject: NoProjectCut }> {
   const monthStartIso = monthStartIsoFor(now)
   const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
   const monthEndIso = monthEnd.toISOString()
@@ -223,18 +233,21 @@ export async function getMyUsage(
     const gb = gate ? splitBounds(gate, { startIso: monthStartIso, endIso: spendEndIso }) : null
     const projectUsageSource = gate && gb
       ? sql`
-          ${settledArm(gb, sql`SELECT r.project_id, r.cost_usd, r.tokens, r.tool
+          ${settledArm(gb, sql`SELECT r.project_id, r.cost_usd, r.tokens, r.tool,
+                 ${rollupUnpriced('r')} AS unpriced
             FROM ${rollupLive} r
            WHERE r.teammate_id = ${teammateId}::uuid
              AND r.day >= ${gb.rollupFrom}::date
              AND r.day <= ${gb.rollupTo}::date`)}
-          SELECT u.project_id, u.cost_usd, u.tokens, u.tool
+          SELECT u.project_id, u.cost_usd, u.tokens, u.tool,
+                 ${liveUnpriced('u')} AS unpriced
             FROM ${liveRows(gate, teammateId, gb.liveFrom, spendEndIso)} u
            WHERE u.teammate_id = ${teammateId}::uuid
              AND u.ts_event >= ${gb.liveFrom}::timestamptz
              AND u.ts_event <  ${spendEndIso}::timestamptz`
       : sql`
-          SELECT u.project_id, u.cost_usd, u.tokens, u.tool
+          SELECT u.project_id, u.cost_usd, u.tokens, u.tool,
+                 ${liveUnpriced('u')} AS unpriced
             FROM ${liveOf('v_resolved_usage')} u
            WHERE u.teammate_id = ${teammateId}::uuid
              AND u.ts_event >= ${monthStartIso}::timestamptz
@@ -248,9 +261,9 @@ export async function getMyUsage(
           SELECT p2.project_id,
                  SUM(p2.cost_usd) AS cost_usd,
                  SUM(p2.tokens)   AS tokens,
-                 array_agg(DISTINCT p2.tool ORDER BY p2.tool) AS tools
+                 array_agg(DISTINCT p2.tool ORDER BY p2.tool) AS tools,
+                 SUM(p2.unpriced) > 0 AS unpriced
             FROM (${projectUsageSource}) p2
-           WHERE p2.project_id IS NOT NULL
            GROUP BY p2.project_id
         ),
         user_project AS (
@@ -263,6 +276,7 @@ export async function getMyUsage(
           UNION ALL
           SELECT pu.project_id, FALSE AS is_assigned, TRUE AS is_contributor
             FROM project_usage pu
+           WHERE pu.project_id IS NOT NULL
         ),
         candidate AS (
           SELECT project_id,
@@ -270,7 +284,8 @@ export async function getMyUsage(
                  bool_or(is_contributor) AS is_contributor
             FROM user_project
            GROUP BY project_id
-        )
+        ),
+        bucket AS (
         SELECT
           p.code AS project_code,
           p.display_name AS display_name,
@@ -297,36 +312,51 @@ export async function getMyUsage(
           END AS source,
           ${endedProjectExpr('p')} AS ended,
           ${assignedOnlySql(teammateId, sql`p.id`)} AS assigned_only,
-          COALESCE(pu.tools, ARRAY[]::text[]) AS tools
+          COALESCE(pu.tools, ARRAY[]::text[]) AS tools,
+          COALESCE(pu.unpriced, FALSE) AS unpriced
         FROM project p
         JOIN candidate c ON c.project_id = p.id
         LEFT JOIN project_usage pu ON pu.project_id = p.id
         CROSS JOIN LATERAL (${personalBudgetShare({ projectId: sql`p.id`, teammateId, nowIso, monthStartIso, monthEndIso })}) bs
-        ORDER BY p.code
+        )
+        -- why(invariant): one row even with no bucket, so the usage on no project always says whether it lacks a price
+        SELECT b.*, COALESCE(np.unpriced, FALSE) AS no_project_unpriced
+          FROM (SELECT 1) one
+          LEFT JOIN project_usage np ON np.project_id IS NULL
+          LEFT JOIN bucket b ON TRUE
+         ORDER BY b.project_code
       `,
     ))
-    return rows
+    const all = [...rows]
+    return { rows: all.filter((r) => r.project_code !== null), noProjectUnpriced: all[0]?.no_project_unpriced === true }
   }
 
   const baseAllowance = await baseAllowanceUsd(tx)
 
   const mtdWindow = { startIso: monthStartIso, endIso: spendEndIso }
-  const [rows, freshRows, { unallocated, tagged_spend }, surfaces] = await Promise.all([
+  const [{ rows, noProjectUnpriced }, freshRows, { cut: cutNoProject, openSpend, totalUsd: unallocatedUsd, tools: unallocatedTools }, surfaces] = await Promise.all([
     readBuckets(),
     timePhase('mu-fresh', () => readUsageFreshness(tx, teammateId, codexWindow ?? mtdWindow)),
     timePhase('mu-unallocated', async () =>
-      getUnallocatedSummary(tx, teammateId, monthStartIso, baseAllowance, spendEndIso, await gateIn),
+      getUnallocatedSummary(tx, teammateId, monthStartIso, baseAllowance, spendEndIso, await gateIn, nowIso),
     ),
     timePhase('mu-surfaces', () => getMySurfaceSpend(tx, teammateId, monthStartIso, monthEndIso)),
   ])
 
-  let totalCost = 0
+  const totalCost = rows.reduce((a, r) => a + Number(r.cost_usd), 0)
+  // why(invariant): the projects and "Not on a project" are cut from the month's one total, so they add up to it here, and Home and My usage state the same month alike.
+  const floor = noProjectUnpriced || rows.some((r) => r.unpriced === true)
+  const parts = partCents(
+    [...rows.map((r) => ({ key: r.project_code, usd: Number(r.cost_usd), assigned: r.assigned_only === true })), { key: '', usd: unallocatedUsd, assigned: false }],
+    (p) => p.key, totalCost + unallocatedUsd, floor,
+  )
+  const bucketCents = parts.slice(0, -1)
+  const { unallocated, tagged_spend } = cutNoProject(parts.at(-1)!.cents, floor)
   let totalTokens = BigInt(0)
   let totalAllocation = 0
   let assignedCost = 0
   let quotaIsGuide = false
   for (const r of rows) {
-    totalCost += Number(r.cost_usd)
     totalTokens += BigInt(r.tokens)
     if (r.assigned_only === true) assignedCost += Number(r.cost_usd)
     else {
@@ -343,21 +373,22 @@ export async function getMyUsage(
 
   const codex = localCodexUsageOf(freshRows[0])
   const codexProvider = codexProviderRemainderOf(freshRows[0])
-  return {
+  const usage: UsageSummary = {
     ...(codex ? { codex } : {}),
     ...(codexProvider ? { codex_provider: codexProvider } : {}),
     month_to_date: monthStartIso.slice(0, 7),
-    total_cost_usd: totalCost.toFixed(2),
-    ...(assignedCost > 0 ? { assigned_cost_usd: assignedCost.toFixed(2) } : {}),
+    total_cost_usd: centsUsd(bucketCents.reduce((a, p) => a + p.cents, 0)),
+    ...(assignedCost > 0 ? { assigned_cost_usd: centsUsd(bucketCents.reduce((a, p) => a + (p.assigned ? p.cents : 0), 0)) } : {}),
     total_tokens: Number(totalTokens),
     total_allocation_usd: totalAllocation.toFixed(2),
     quota_is_guide: quotaIsGuide,
     base_allowance_usd: baseAllowance.toFixed(2),
     total_quota_usd: totalQuotaUsd.toFixed(2),
-    buckets: [...rows].map((r) => ({
+    buckets: rows.map((r, i) => ({
       project_code: r.project_code,
       display_name: r.display_name == null ? r.display_name : cleanDisplayText(r.display_name, PROJECT_NAME_MAX),
-      cost_usd: Number(r.cost_usd).toFixed(2),
+      cost_usd: centsUsd(bucketCents[i]!.cents),
+      ...(r.unpriced === true ? { at_least_usd: codexLowerBoundUsd(Number(r.cost_usd)).toFixed(2) } : {}),
       tokens: Number(r.tokens),
       allocation_total_usd: r.assigned_only === true ? '0.00' : Number(r.allocation_total_usd ?? 0).toFixed(2),
       ...(r.assigned_only === true ? {} : { budget_share: r.budget_share, allocation_mode: r.allocation_mode }),
@@ -367,7 +398,7 @@ export async function getMyUsage(
       tools: Array.isArray(r.tools) ? r.tools : [],
       ...(r.assigned_only === true ? { assigned_only: true as const } : {}),
     })),
-    unallocated,
+    unallocated: { ...unallocated, ...(noProjectUnpriced ? { at_least_usd: codexLowerBoundUsd(unallocatedUsd).toFixed(2) } : {}) },
     tagged_spend,
     surfaces,
     freshness_minutes_ago: freshnessMinutesAgo,
@@ -376,8 +407,13 @@ export async function getMyUsage(
         ? 'No project assignments yet — ask your admin to assign you.'
         : 'Updated from attribution_record (Epic 6 OTel read path).',
   }
+  const toolsThisMonth = [...new Set([...usage.buckets.flatMap((b) => b.tools), ...unallocatedTools])]
+  return { usage, openSpend, everEmitted: lastEventAt !== null, toolsThisMonth, usedUsd: totalCost + unallocatedUsd, assignedUsd: assignedCost, cutNoProject }
 }
 
+
+// why(invariant): the parts of "Not on a project", cut to the amount its row states: exact cents under a firm total, each rounded down under a floor.
+export type NoProjectCut = (totalCents: number, floor: boolean) => { unallocated: UnallocatedSummary; tagged_spend: TaggedSpend[] }
 
 export async function getUnallocatedSummary(
   tx: Tx,
@@ -386,17 +422,20 @@ export async function getUnallocatedSummary(
   baseAllowance: number,
   spendEndIso: string,
   gate: RollupGate | null = null,
-): Promise<{ unallocated: UnallocatedSummary; tagged_spend: TaggedSpend[] }> {
+  // why(perf): the moment the allowance question is asked at; without it the coverage columns are not read and the open spend is null.
+  askAt: string | null = null,
+): Promise<{ unallocated: UnallocatedSummary; tagged_spend: TaggedSpend[]; openSpend: OpenSpend | null; totalUsd: number; cut: NoProjectCut; tools: string[] }> {
   const lastDayInclusive = new Date(Date.parse(spendEndIso) - 1).toISOString().slice(0, 10)
-  const unallocRows = await tx.execute<{
+  const unallocRows = await tx.execute<AllowanceFactsRow & {
     activity: string | null
+    automatic: boolean
     kind: 'session' | 'day' | 'provider'
     dismissed: boolean
     frozen: boolean
     cost_usd: string
     tokens: string
     sessions: string
-    tools: string[] | null
+    tool: string | null
   }>(
     sql`
       WITH conv AS (
@@ -423,7 +462,9 @@ export async function getUnallocatedSummary(
                   (sr.project_basis IS NOT DISTINCT FROM 'person-none')
       ),
       unalloc AS (
-        SELECT c.conv, c.activity, c.tool, c.cost, c.tokens,
+        SELECT c.conv, c.activity,
+               ${askAt === null ? sql`FALSE` : sql`(CASE WHEN COALESCE(c.activity, '') = '' THEN FALSE ELSE ${automaticActivitySql(teammateId, sql`c.conv`, monthStartIso)} END)`} AS automatic,
+               c.tool, c.cost, c.tokens,
                'session'::text AS kind,
                c.frozen,
                (c.answered OR EXISTS (
@@ -436,6 +477,7 @@ export async function getUnallocatedSummary(
         UNION ALL
         SELECT 'unaccounted:' || uu.id::text AS conv,
                uu.activity,
+               FALSE AS automatic,
                uu.tool,
                uu.cost_usd * un.share AS cost,
                floor(uu.tokens * un.share)::bigint AS tokens,
@@ -457,6 +499,7 @@ export async function getUnallocatedSummary(
         UNION ALL
         SELECT 'm365:' || ms.id::text AS conv,
                ms.activity,
+               FALSE AS automatic,
                ${M365_TOOL}::text AS tool,
                ${m365SessionCostSql(sql`ms`)} * un.share AS cost,
                0::bigint AS tokens,
@@ -477,6 +520,7 @@ export async function getUnallocatedSummary(
         UNION ALL
         SELECT 'provider:' || u.tool || ':' || u.ts_event::date::text AS conv,
                NULL::text AS activity,
+               FALSE AS automatic,
                u.tool,
                SUM(u.cost_usd) AS cost,
                SUM(u.tokens)   AS tokens,
@@ -491,20 +535,28 @@ export async function getUnallocatedSummary(
            AND u.ts_event <  ${spendEndIso}::timestamptz
          GROUP BY u.tool, u.ts_event::date
         HAVING SUM(u.cost_usd) > 0
+      ),
+      totals AS (
+        SELECT activity,
+               automatic,
+               kind,
+               dismissed,
+               frozen,
+               tool,
+               SUM(cost)::text   AS cost_usd,
+               SUM(tokens)::text AS tokens,
+               COUNT(DISTINCT conv)::text AS sessions
+          FROM unalloc
+         GROUP BY activity, automatic, kind, dismissed, frozen, tool
       )
-      SELECT activity,
-             kind,
-             dismissed,
-             frozen,
-             SUM(cost)::text   AS cost_usd,
-             SUM(tokens)::text AS tokens,
-             COUNT(DISTINCT conv)::text AS sessions,
-             array_remove(array_agg(DISTINCT tool ORDER BY tool), NULL) AS tools
-        FROM unalloc
-       GROUP BY activity, kind, dismissed, frozen
+      SELECT s.*${askAt === null ? sql`` : sql`, ${toolCoveredSql(sql`${teammateId}::uuid`, sql`s.tool`, askAt)} AS covered, f.*`}
+        FROM totals s
+       ${askAt === null ? sql`` : sql`CROSS JOIN (${allowanceFactsSql(teammateId, askAt)}) f`}
+       ORDER BY s.activity NULLS FIRST, s.automatic, s.kind, s.dismissed, s.frozen, s.tool
     `,
   )
 
+  const openSpend = askAt === null ? null : openSpendOf(teammateId, [...unallocRows], askAt)
   let unallocCost = 0
   let unallocTokens = BigInt(0)
   let taggedCost = 0
@@ -552,38 +604,45 @@ export async function getUnallocatedSummary(
       acc.cost += cost
       acc.tokens += BigInt(r.tokens)
       acc.sessions += items
-      for (const t of Array.isArray(r.tools) ? r.tools : []) acc.tools.add(t)
+      if (r.tool !== null) acc.tools.add(r.tool)
       byActivity.set(label, acc)
     }
   }
-  const taggedSpend: TaggedSpend[] = [...byActivity.entries()]
-    .map(([activity, a]) => ({
-      activity,
-      cost_usd: a.cost.toFixed(2),
-      tokens: Number(a.tokens),
-      sessions: a.sessions,
-      tools: [...a.tools].sort(),
-    }))
-    .sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd))
+  const activities = [...byActivity.entries()].map(([activity, a]) => ({ activity, usd: a.cost, tokens: Number(a.tokens), sessions: a.sessions, tools: [...a.tools].sort() }))
+  const cut: NoProjectCut = (totalCents, floor) => {
+    const [untagged, tagged, dismissed, untaggable, frozen] = partCentsNear(
+      [untaggedCost, taggedCost, dismissedCost, untaggableCost, frozenCost].map((usd, i) => ({ key: String(i), usd })),
+      (p) => p.key, totalCents, floor,
+    ).map((p) => p.cents) as [number, number, number, number, number]
+    return {
+      unallocated: {
+        total_cost_usd: centsUsd(totalCents),
+        total_tokens: Number(unallocTokens),
+        tagged_cost_usd: centsUsd(tagged),
+        untagged_cost_usd: centsUsd(untagged),
+        needs_tagging_count: needsTaggingSessions + needsTaggingDays,
+        needs_tagging_sessions: needsTaggingSessions,
+        needs_tagging_days: needsTaggingDays,
+        dismissed_cost_usd: centsUsd(dismissed),
+        dismissed_count: dismissedCount,
+        untaggable_cost_usd: centsUsd(untaggable),
+        untaggable_count: untaggableCount,
+        ...(frozenCount > 0 ? { frozen_cost_usd: centsUsd(frozen), frozen_count: frozenCount } : {}),
+        soft_cap_usd: baseAllowance.toFixed(2),
+        over_soft_cap: unallocCost >= baseAllowance,
+      },
+      tagged_spend: partCentsNear(activities, (a) => a.activity, tagged, floor)
+        .map((a) => ({ activity: a.activity, cost_usd: centsUsd(a.cents), tokens: a.tokens, sessions: a.sessions, tools: a.tools }))
+        .sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd)),
+    }
+  }
 
   return {
-    unallocated: {
-      total_cost_usd: unallocCost.toFixed(2),
-      total_tokens: Number(unallocTokens),
-      tagged_cost_usd: taggedCost.toFixed(2),
-      untagged_cost_usd: untaggedCost.toFixed(2),
-      needs_tagging_count: needsTaggingSessions + needsTaggingDays,
-      needs_tagging_sessions: needsTaggingSessions,
-      needs_tagging_days: needsTaggingDays,
-      dismissed_cost_usd: dismissedCost.toFixed(2),
-      dismissed_count: dismissedCount,
-      untaggable_cost_usd: untaggableCost.toFixed(2),
-      untaggable_count: untaggableCount,
-      ...(frozenCount > 0 ? { frozen_cost_usd: frozenCost.toFixed(2), frozen_count: frozenCount } : {}),
-      soft_cap_usd: baseAllowance.toFixed(2),
-      over_soft_cap: unallocCost >= baseAllowance,
-    },
-    tagged_spend: taggedSpend,
+    ...cut(sumCents([unallocCost]), false),
+    cut,
+    openSpend,
+    totalUsd: unallocCost,
+    tools: [...unallocRows].flatMap((r) => (r.tool === null ? [] : [r.tool])),
   }
 }
 
@@ -622,48 +681,6 @@ export async function getMySurfaceSpend(
     out.push({ tool, label: toolLabel(tool), mtd_usd: mtd.toFixed(2), days })
   }
   return out
-}
-
-export async function getMyProviderTruthMtd(
-  tx: Tx,
-  teammateId: string,
-  now: Date = new Date(),
-): Promise<string> {
-  const monthStart = monthStartIsoFor(now).slice(0, 10)
-  const today = new Date(now.getTime()).toISOString().slice(0, 10)
-  const rows = await tx.execute<{ usd: string }>(sql`
-    SELECT COALESCE((
-      SELECT SUM(usage_usd) FROM v_teammate_usage_daily
-      WHERE teammate_id = ${teammateId}::uuid
-        AND day >= ${monthStart}::date
-        AND day <= ${today}::date
-    ), 0)::text AS usd
-  `)
-  return Number([...rows][0]?.usd ?? 0).toFixed(2)
-}
-
-export async function getMyProviderFeedFreshness(
-  tx: Tx,
-  teammateId: string,
-): Promise<number | null> {
-  const rows = await tx.execute<{ minutes: string | null }>(sql`
-    SELECT FLOOR(EXTRACT(EPOCH FROM (now() - LEAST(
-      (SELECT MAX(GREATEST(a.pulled_at, COALESCE(o.observed_at, a.pulled_at)))
-         FROM actual_spend a
-         LEFT JOIN provider_source_observation o
-           ON o.kind = 'pull' AND o.source = a.source
-          AND a.date >= (now() AT TIME ZONE 'UTC')::date - ${ACTUAL_SPEND_PULL_REACH_DAYS}::int
-        WHERE a.teammate_id = ${teammateId}::uuid),
-      (SELECT MAX(GREATEST(r.computed_at, COALESCE(o.observed_at, r.computed_at)))
-         FROM reconciliation_record r
-         LEFT JOIN provider_source_observation o
-           ON o.kind = 'pull' AND o.source = ${githubUsageSourceSql(sql`r.enterprise_ref`)}
-          AND r.period_date >= (now() AT TIME ZONE 'UTC')::date - ${GITHUB_USAGE_PULL_REACH_DAYS}::int
-        WHERE r.teammate_id = ${teammateId}::uuid AND r.provider = 'github')
-    ))) / 60)::text AS minutes
-  `)
-  const m = [...rows][0]?.minutes
-  return m == null ? null : Math.max(0, Number(m))
 }
 
 export interface MyProject extends Record<string, unknown> {

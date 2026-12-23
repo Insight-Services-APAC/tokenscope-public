@@ -12,7 +12,8 @@ const roles = [
 ]
 
 const retiredRoles = [
-  { id: 'region-admin', term: 'Region admin', body: 'No longer given. People who still hold it administer one region.' },
+  { id: 'region-admin', term: 'Region admin', body: 'No longer given. People who still hold it administer one region and see every region\'s reports. The finance pack still needs a grant under Report access.' },
+  { id: 'finops-role', term: 'FinOps', body: 'Now given per person under Report access, on top of any role. You may still see the role in old audit rows.' },
   { id: 'global-finance', term: 'Global finance', body: 'Retired on 5 Sep 2026. Company-wide report access is now given per person under Report access.' },
   { id: 'finance-retired', term: 'Finance', body: 'Never assigned. You may still see the value in old audit rows.' },
 ]

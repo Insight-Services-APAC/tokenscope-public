@@ -135,35 +135,17 @@ describe('GET /reports/finance/[couId] — anthropicCharges[].lanes (V3 dominant
 })
 
 describe('NULL-tool chargeback row (r3-1) — never vanishes; both reads agree on the catch-all lane', () => {
-  const originalDefs = new Map<string, string>()
+  let original = ''
+  const rebuild = (select: string) => t.client.unsafe(`CREATE OR REPLACE VIEW v_bill_line WITH (security_invoker = true) AS ${select}`)
   afterAll(async () => {
-    for (const [view, def] of originalDefs) {
-      await t.client.unsafe(
-        `CREATE OR REPLACE VIEW ${view} WITH (security_invoker = true) AS ${def.replace(/;\s*$/, '')}`,
-      )
-    }
+    await rebuild(original)
   })
   beforeAll(async () => {
-    const inject = async (view: string, unionRow: string) => {
-      const [row] = await t.client<{ def: string }[]>`
-        SELECT pg_get_viewdef(${view}::regclass, true) AS def`
-      originalDefs.set(view, row!.def)
-      await t.client.unsafe(
-        `CREATE OR REPLACE VIEW ${view} WITH (security_invoker = true) AS
-         SELECT * FROM (${row!.def.replace(/;\s*$/, '')}) base
-         UNION ALL ${unionRow}`,
-      )
-    }
-    await inject(
-      'v_finance_bill_chargeback',
-      `SELECT '${alice}'::uuid, DATE '2026-05-08', NULL::text,
-              '${ccA}'::uuid, '${regionA}'::uuid, 3.21::numeric, 0::numeric`,
-    )
-    await inject(
-      'v_finance_chargeback_month',
-      `SELECT '${ccA}'::uuid, '${regionA}'::uuid, NULL::text,
-              DATE '2026-05-01', 3.21::numeric`,
-    )
+    const [row] = await t.client<{ def: string }[]>`SELECT pg_get_viewdef('v_bill_line'::regclass, true) AS def`
+    original = row!.def.replace(/;\s*$/, '')
+    await rebuild(`SELECT * FROM (${original}) base
+      UNION ALL SELECT 'anthropic'::text, NULL::text, 'person'::text, '${alice}'::uuid, '${ccA}'::uuid, '${regionA}'::uuid,
+        DATE '2026-05-08', 'day'::text, 3.21::numeric, 0::numeric, NULL::numeric, 'metered'::text, TRUE, TRUE, TRUE, TRUE, 0`)
   })
 
   it('billCheck: the NULL-tool row lands in the catch-all lane and Σ anthropicLanes still reconciles', async () => {

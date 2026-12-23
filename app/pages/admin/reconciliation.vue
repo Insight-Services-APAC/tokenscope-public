@@ -20,7 +20,7 @@ import BackfillDialog, {
 import { apiErrorDetail } from '../../composables/useApiError'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { UI_TRIGGERABLE_WORKER_NAMES, UI_MONEY_WORKER_NAMES } from '#shared/workers/ui-triggerable'
-import { fmtInstant } from '../../composables/useFormat'
+import { fmtInstant, fmtUtcDayLong } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { useServerClock } from '../../composables/useServerClock'
 import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
@@ -305,6 +305,7 @@ interface EnterpriseRow {
   githubAppId: string | null
   credentialKind: 'github-pat' | 'github-app' | 'openai-admin-key'
   openaiBillingPlan: OpenaiBillingPlan | null
+  openaiChargedFrom?: string | null
   openaiUsageCoverage?: { lastPulledAt: string | null; latestDay: string | null } | null
   keyPresent: boolean
   orgCount: number
@@ -314,7 +315,7 @@ const { data: orgsData, error: orgsError, refresh: refreshOrgs, pending: orgsLoa
   default: () => null,
   immediate: isAdmin.value,
 })
-const { data: entData, error: entError, refresh: refreshEnterprises, pending: entLoading } = useLazyFetch<{ enterprises: EnterpriseRow[]; total: number } | null>(() => '/api/v1/admin/reconciliation/enterprises', {
+const { data: entData, error: entError, refresh: refreshEnterprises, pending: entLoading } = useLazyFetch<{ enterprises: EnterpriseRow[]; total: number; chargingMonthStart?: string } | null>(() => '/api/v1/admin/reconciliation/enterprises', {
   server: false,
   default: () => null,
   immediate: isAdmin.value,
@@ -526,6 +527,7 @@ function openEditEnterprise(e: EnterpriseRow) {
     overageAllocationPolicy: e.overageAllocationPolicy,
     githubAppId: e.githubAppId,
     openaiBillingPlan: e.openaiBillingPlan,
+    openaiChargedFrom: e.openaiChargedFrom,
   }
   entDialogOpen.value = true
 }
@@ -1379,6 +1381,9 @@ function onBackfillSaved() {
                     <div class="text-carbon-3" :data-testid="`admin-recon-ent-plan-${e.id}`">
                       {{ openaiBillingPlanWords(e.openaiBillingPlan ?? 'unconfirmed') }}
                     </div>
+                    <div v-if="e.openaiBillingPlan === 'enterprise-usd'" class="text-carbon-2" :data-testid="`admin-recon-ent-charging-${e.id}`">
+                      {{ e.openaiChargedFrom ? `Charged to Business Units from ${fmtUtcDayLong(e.openaiChargedFrom)}` : 'Not charged to anyone' }}
+                    </div>
                   </template>
                   <template v-else>{{ reconciliationModeWords(e.reconciliationMode) }}</template>
                 </td>
@@ -1698,6 +1703,7 @@ function onBackfillSaved() {
     <ProviderEnterpriseDialog
       :open="entDialogOpen"
       :target="entEditTarget"
+      :charging-month-start="entData?.chargingMonthStart ?? null"
       @close="entDialogOpen = false"
       @saved="onEnterpriseSaved"
     />

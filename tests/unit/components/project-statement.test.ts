@@ -46,6 +46,41 @@ describe('Statement tab of a running project', () => {
     expect(models.text()).not.toContain('claude-opus-5-5')
   })
 
+  it.each([
+    [{ agent_run_usd: '4.10' }, "$4.10 of the total is the project's agents' run cost"],
+    [{ agent_run_usd: '4.10', agent_run_lower_bound: true }, "At least $4.10 of the total is the project's agents' run cost"],
+    [{ agent_run_usd: '0.00', agent_run_lower_bound: true }, "What the project's agents cost to run is not known yet"],
+    [{ agent_run_usd: '0.00', agent_run_under_cent: true }, "Under $0.01 of the total is the project's agents' run cost"],
+  ])('says what is known of the agents run cost: %o', async (run, want) => {
+    const { w } = mountIt('2026-08-11', { ...STATEMENT, spend: { ...STATEMENT.spend, ...run } })
+    await w.find('[data-testid="statement-show"]').trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="close-out-agent-run"]').text()).toContain(want)
+  })
+
+  it.each([['0.00', 'Unknown'], ['12.30', 'at least $12.30']])('an incomplete total of %s reads "%s"', async (total, want) => {
+    const { w } = mountIt('2026-08-11', { ...STATEMENT, spend: { ...STATEMENT.spend, total_usd: total, dollars_incomplete: 'dollars incomplete: no credit price for 2026-08' } })
+    await w.find('[data-testid="statement-show"]').trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="close-out-total"]').text()).toBe(want)
+  })
+
+  it('a row with no price reads Unknown or "at least", one under a cent says so, and no share is stated', async () => {
+    const { w } = mountIt('2026-08-11', {
+      ...STATEMENT,
+      by_kind: [{ activity: 'review', label: 'Review', cost_usd: '0.00', lower_bound: true, tokens: 9 }, { activity: 'docs', label: 'Docs', cost_usd: '0.00', under_cent: true, tokens: 9 }],
+      by_model: [{ key: 'k', label: 'gpt-example', cost_usd: '9.09', lower_bound: true, tokens: 900, gap_reason: null }],
+      members: [{ display_name: 'Ana', email: 'ana@x.test', cost_usd: '9.09', lower_bound: true, tokens: 900, active_days: 2, share_pct: null }],
+      assigned_lower_bound: true,
+    })
+    await w.find('[data-testid="statement-show"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="close-out-kinds"]').text()).toMatch(/Review.*Unknown.*Docs.*under \$0\.01/)
+    expect(w.find('[data-testid="close-out-models"]').text()).toContain('at least $9.09')
+    expect(w.find('[data-testid="close-out-member-ana@x.test"]').text()).toMatch(/at least \$9\.09.*Unknown/)
+    expect(w.find('[data-testid="close-out-assigned"]').text()).toContain('Unknown')
+  })
+
   it('offers the dates, starting from the first of the month to today, and reads nothing until asked', () => {
     const { w, calls } = mountIt()
     expect((w.find('[data-testid="statement-from"]').element as HTMLInputElement).value).toBe('2026-08-01')

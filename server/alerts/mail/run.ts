@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm'
+import { describeError } from '../../utils/redact-probe-error'
 import { consola } from 'consola'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { listForViewer, countsForViewer, visibleConditionIds, expireNotices, sweepOldAlerts } from '../engine'
@@ -9,7 +10,7 @@ import { resolveMailStatus } from './settings'
 import { composeAtOnce, composeSummary, type SummarySection } from './compose'
 import { loadReaderFigures, type ReaderFigures } from './figures'
 import { stopApiUrl, stopToken, stopUrl } from './stop-link'
-import { stopsTheRun, type MailRefusalReason } from './refusal'
+import { setsTheMailAside, stopsTheRun, type MailRefusalReason } from './refusal'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -19,6 +20,8 @@ const DAY_MS = 86_400_000
 const SUMMARY_WINDOW_MS = 2 * 3_600_000
 const LEASE_MINUTES = 10
 const MAX_WAIT = '2 days'
+// why(provider): a relay's own sending limit also answers "not now" per recipient, so this many in a row with nothing sent between them is read as the relay, and the run stops.
+const ASIDE_IN_A_ROW_STOPS = 5
 
 export interface AlertMailResult {
   mail: MailStatus['status']
@@ -31,6 +34,8 @@ export interface AlertMailResult {
   heldByCap: number
   heldByDailyLimit: number
   deferred: number
+  setAside: number
+  peopleSkipped: number
   stoppedBy?: { reason: MailRefusalReason; detail: string; route: MailRouteName }
   expired: number
   noticesExpired: number
@@ -214,6 +219,7 @@ interface SendOutcome {
   sent: number
   failed: number
   deferred: number
+  setAside: number
   expired: number
   heldByDailyLimit: number
   stoppedBy?: { reason: MailRefusalReason; detail: string; route: MailRouteName }
@@ -308,6 +314,9 @@ async function entitled(db: Db, m: QueuedMail): Promise<boolean> {
 async function sendQueue(db: Db, status: Extract<MailStatus, { status: 'configured' }>, now: Date): Promise<SendOutcome> {
   let sent = 0
   let failed = 0
+  let setAside = 0
+  let asideInARow = 0
+  let checkFault: unknown
   const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString()
   const expired = [
     ...(await db.execute(sql`
@@ -372,15 +381,27 @@ async function sendQueue(db: Db, status: Extract<MailStatus, { status: 'configur
            WHERE id = ${m.id}::uuid`)
         continue
       }
-      const refusal = await stillEntitled(db, m)
-      if (refusal) {
+      let refusal: string | null
+      try {
+        refusal = await stillEntitled(db, m)
+      } catch (e) {
+        // why(invariant): a check that breaks is not the mail's fault, so it keeps its tries and waits an hour; when it breaks for one after another, or nothing went out, the run fails.
+        checkFault ??= e
         await db.execute(sql`
-          UPDATE alert_mail_outbox SET failed_at = now(), last_error = ${refusal}
-           WHERE id = ${m.id}::uuid`)
-        failed += 1
+          UPDATE alert_mail_outbox SET last_error = 'waiting: the access check did not finish', claimed_until = NULL, retry_after = now() + interval '1 hour'
+           WHERE id = ${m.id}::uuid AND claimed_until = ${m.lease}::timestamptz`)
+        setAside += 1
+        if (++asideInARow >= ASIDE_IN_A_ROW_STOPS) throw e
         continue
       }
       try {
+        if (refusal) {
+          await db.execute(sql`
+            UPDATE alert_mail_outbox SET failed_at = now(), last_error = ${refusal}
+             WHERE id = ${m.id}::uuid`)
+          failed += 1
+          continue
+        }
         const mail = resignStopLink(m, status.stopSecret, now)
         const id = await status.route.send(mail)
         await db.transaction(async (tx) => {
@@ -393,10 +414,22 @@ async function sendQueue(db: Db, status: Extract<MailStatus, { status: 'configur
           }
         })
         sent += 1
+        asideInARow = 0
       } catch (e) {
         const msg = (e instanceof Error ? e.message : String(e)).slice(0, 300)
-        if (stopsTheRun(e)) {
-          const back = batch.slice(i).map((r) => r.id)
+        const aside = setsTheMailAside(e) ? e : null
+        if (aside) {
+          // why(invariant): the mail keeps its tries and waits an hour, so the next run starts with somebody else's.
+          await db.execute(sql`
+            UPDATE alert_mail_outbox SET last_error = ${msg}, claimed_until = NULL, retry_after = now() + interval '1 hour'
+             WHERE id = ${m.id}::uuid AND claimed_until = ${m.lease}::timestamptz`)
+          setAside += 1
+          asideInARow += 1
+          if (asideInARow < ASIDE_IN_A_ROW_STOPS) continue
+        }
+        const stop = aside ?? (stopsTheRun(e) ? e : null)
+        if (stop) {
+          const back = batch.slice(aside ? i + 1 : i).map((r) => r.id)
           await db.execute(sql`
             UPDATE alert_mail_outbox SET last_error = ${msg}
              WHERE id = ${m.id}::uuid AND claimed_until = ${m.lease}::timestamptz`)
@@ -407,7 +440,7 @@ async function sendQueue(db: Db, status: Extract<MailStatus, { status: 'configur
                  AND sent_at IS NULL AND failed_at IS NULL
               RETURNING id`)),
           ].length
-          return { sent, failed, deferred: released, expired, heldByDailyLimit: await heldByLimit(db, status, dayStart), stoppedBy: { reason: e.reason, detail: e.detail, route: status.route.name } }
+          return { sent, failed, deferred: released, setAside, expired, heldByDailyLimit: await heldByLimit(db, status, dayStart), stoppedBy: { reason: stop.reason, detail: stop.detail, route: status.route.name } }
         }
         const attempts = m.attempts + 1
         const held = [...(await db.execute(sql`
@@ -421,14 +454,15 @@ async function sendQueue(db: Db, status: Extract<MailStatus, { status: 'configur
     }
     if (batch.length < claim.take) break
   }
-  return { sent, failed, deferred: 0, expired, heldByDailyLimit: await heldByLimit(db, status, dayStart) }
+  if (checkFault !== undefined && sent === 0) throw checkFault
+  return { sent, failed, deferred: 0, setAside, expired, heldByDailyLimit: await heldByLimit(db, status, dayStart) }
 }
 
 export async function runAlertMail(db: Db, opts: { now?: Date; status?: MailStatus } = {}): Promise<AlertMailResult> {
   const now = opts.now ?? new Date()
   const upkeep = { noticesExpired: await expireNotices(db, now), sweptOld: await sweepOldAlerts(db, now) }
   const status = opts.status ?? (await resolveMailStatus(db))
-  const empty = { people: 0, queuedAtOnce: 0, queuedSummaries: 0, sent: 0, failed: 0, heldByCap: 0, heldByDailyLimit: 0, deferred: 0, expired: 0, ...upkeep }
+  const empty = { people: 0, queuedAtOnce: 0, queuedSummaries: 0, sent: 0, failed: 0, heldByCap: 0, heldByDailyLimit: 0, deferred: 0, setAside: 0, peopleSkipped: 0, expired: 0, ...upkeep }
   if (status.status !== 'configured') {
     return { mail: status.status, ...(status.status === 'incomplete' ? { missing: status.missing } : {}), ...empty }
   }
@@ -436,11 +470,19 @@ export async function runAlertMail(db: Db, opts: { now?: Date; status?: MailStat
   let queuedAtOnce = 0
   let queuedSummaries = 0
   let heldByCap = 0
+  let peopleSkipped = 0
+  let firstError: unknown
   for (const p of ps) {
-    const r = await queueFor(db, p, status, now)
-    queuedAtOnce += r.atOnce
-    queuedSummaries += r.summary
-    heldByCap += r.held
+    try {
+      const r = await queueFor(db, p, status, now)
+      queuedAtOnce += r.atOnce
+      queuedSummaries += r.summary
+      heldByCap += r.held
+    } catch (e) {
+      peopleSkipped += 1
+      firstError ??= e
+      consola.warn(`[alert-mail] could not write the mail for teammate ${p.teammate_id}: ${describeError(e)}`)
+    }
   }
   let out: SendOutcome
   try {
@@ -448,5 +490,8 @@ export async function runAlertMail(db: Db, opts: { now?: Date; status?: MailStat
   } finally {
     await status.route.close?.()
   }
-  return { mail: 'configured', people: ps.length, queuedAtOnce, queuedSummaries, heldByCap, ...out, ...upkeep }
+  // why(invariant): one person's fault is skipped and counted; when nobody's mail could be written nothing else would show it, so the run fails, after what already waited is sent.
+  if (peopleSkipped > 0 && peopleSkipped === ps.length)
+    throw new Error(`no alert mail could be written for ${ps.length} people; ${out.sent} already waiting were sent, ${out.setAside} set aside`, { cause: firstError })
+  return { mail: 'configured', people: ps.length, queuedAtOnce, queuedSummaries, heldByCap, peopleSkipped, ...out, ...upkeep }
 }

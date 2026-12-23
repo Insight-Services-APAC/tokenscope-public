@@ -1,5 +1,4 @@
-// why(rbac): navigation gate only; the FinOps endpoints enforce the role themselves
-import { canViewFinops } from '#shared/auth/roles'
+// why(rbac): navigation gate only; the FinOps endpoints read the grant themselves on every request
 import { loadingErrorPage } from '../utils/error-page-load'
 
 export default defineNuxtRouteMiddleware(async () => {
@@ -12,7 +11,7 @@ export default defineNuxtRouteMiddleware(async () => {
       // why(security): fail closed: with no session the FinOps check below redirects home
     }
   }
-  if (!canViewFinops(session.value?.role)) {
+  if (session.value?.finops !== true) {
     return navigateTo('/')
   }
 })

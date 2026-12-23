@@ -34,9 +34,9 @@ lists, so a consumer that sums those lists is unaffected. When the source is off
 is absent and the response is the same as it was before.
 
 A caller whose scope is regions also gets **`not_on_a_project`** on the first unfiltered page: the
-billed charges that sit on no project (Anthropic usage nobody tagged to a project, and the
+billed charges that sit on no project (Anthropic usage nobody tagged to a project, the
 pooled GitHub Copilot charge, which is billed per Business Unit and never split by
-project). TokenScope does not spread them over projects. They are there so the caller can
+project, and OpenAI's charge while an Admin has turned it on). TokenScope does not spread them over projects. They are there so the caller can
 see what its project rows leave out.
 
 ## 1. An administrator creates a system identity
@@ -166,6 +166,12 @@ Reading it:
   so it is counted only for months wholly inside the window (`github_partial_months` names
   the months that are not), and only when GitHub chargeback is turned on
   (`github_chargeback_enabled`).
+  While OpenAI is charged in the window it also has **`openai_usd`** and **`openai_complete`**; otherwise
+  both keys are absent. `openai_usd` is `null` when none of the charge is known, which is unknown, not zero.
+  `openai_complete: false` means that part of it has no price, or that OpenAI's bill was not read for a charged
+  day in the window, so `openai_usd` and `billed_usd` are at least what they say. An unread day names no
+  person, so it makes every region's figure incomplete. Project rows never hold OpenAI's charge. Usage OpenAI billed that matches no person has no
+  region, so it is in no region's figure; Finance shows it under "No Business Unit".
 - **`not_on_a_project_reason`** is always present. It is `null` when `not_on_a_project` has an
   amount. When `not_on_a_project` is `null`, the reason says why, and `null` never means zero:
   `project_scope` (the identity is scoped to named projects), `filtered` (the request named

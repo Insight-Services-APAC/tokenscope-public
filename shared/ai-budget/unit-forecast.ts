@@ -2,7 +2,9 @@ import type { BudgetToolKey } from '../schemas/ai-budget'
 
 export interface UnitForecastTool {
   tool: BudgetToolKey
-  spentUsd: number
+  // why(invariant): null when OpenAI priced none of it; spendIncomplete says the amount is only the priced part.
+  spentUsd: number | null
+  spendIncomplete?: true
   forecastUsd: number | null
 }
 
@@ -11,7 +13,8 @@ export interface UnitForecastMonth {
   today: string
   settledThrough: string | null
   budgetUsd: number | null
-  spentUsd: number
+  spentUsd: number | null
+  spendIncomplete?: true
   forecastUsd: number | null
   passesBudgetOn: string | null
   byTool: UnitForecastTool[]
@@ -32,6 +35,7 @@ export interface UnitForecastDaily {
 export interface UnitForecastPastMonth {
   month: string
   actualUsd: number | null
+  spendIncomplete?: true
   budgetUsd: number | null
 }
 

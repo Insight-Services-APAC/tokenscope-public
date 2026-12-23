@@ -6,6 +6,7 @@ import FetchErrorBanner from '../ui/FetchErrorBanner.vue'
 import { fmtUsd } from '../../composables/useFormat'
 import { UNIT_CHANGES_ENDPOINT, type UnitChangeOffer, type UnitChanges } from '#shared/ai-budget/unit-changes'
 import { compactUsd, niceCeil } from './chart-geometry'
+import { spendText } from './view-state'
 
 const props = defineProps<{ unitId: string; unitName: string }>()
 
@@ -171,7 +172,7 @@ const ariaLabel = computed(() => {
                 <tbody>
                   <tr v-for="m in data.series" :key="m.month" class="border-t border-calm-2">
                     <th scope="row" class="py-1 pr-3 text-left font-normal">{{ monthWord(m.month) }} {{ m.month.slice(0, 4) }}</th>
-                    <td class="py-1 pr-3 text-right tabular-nums">{{ usd(m.actualUsd) }}</td>
+                    <td class="py-1 pr-3 text-right tabular-nums">{{ spendText(m.actualUsd, m.spendIncomplete) }}</td>
                     <td class="py-1 pr-3 text-right tabular-nums">{{ usd(m.baseUsd) }}</td>
                     <td class="py-1 pr-3 text-right tabular-nums">{{ data.anyOn ? usd(m.withChangesUsd) : fmtUsd(null) }}</td>
                     <td class="py-1 text-right tabular-nums">{{ usd(m.budgetUsd) }}</td>

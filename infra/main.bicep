@@ -72,6 +72,12 @@ param fyStartMonth int = 1
 @description('Switches on the 13-month retention jobs: soft-purge removes the name and email of people who have left and never used the tools (PERSONAL_FIELD_REMOVAL_ENABLED) and archive-provider-lane removes the raw per-person usage rows from the vendors (PROVIDER_LANE_ARCHIVE_ENABLED). See docs/CONFIGURATION.md. Default false.')
 param retentionJobsEnabled bool = false
 
+@description('Keeps the organisation rate cards at list price: once a day the rate-refresh worker reads a public price file over the internet (NUXT_RATE_REFRESH_ENABLED). Set false on a network with no internet access, or to keep the cards by hand. Default true.')
+param rateRefreshEnabled bool = true
+
+@description('The https address of the price file (NUXT_RATE_REFRESH_URL), without credentials, query or fragment. Empty = the public LiteLLM price file. Set it to read your own copy of that file.')
+param rateRefreshUrl string = ''
+
 // ── Database (secrets) ───────────────────────────────────────────────
 
 @description('PostgreSQL administrator login. URL-encoded inside keyvault-secrets when building database-url.')
@@ -987,6 +993,8 @@ module containerApp 'modules/container-app.bicep' = {
     topupWarnUsd: topupWarnUsd
     fyStartMonth: fyStartMonth
     retentionJobsEnabled: retentionJobsEnabled
+    rateRefreshEnabled: rateRefreshEnabled
+    rateRefreshUrl: rateRefreshUrl
     tags: tags
   }
   dependsOn: [

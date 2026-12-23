@@ -18,8 +18,6 @@ let ouId: string
 let finopsId: string
 let adminId: string
 
-const INST = '77777777-7777-7777-7777-777777777777'
-
 beforeAll(async () => {
   t = await startTestDb()
   process.env.DATABASE_URL = t.url
@@ -100,7 +98,6 @@ type ListResult = {
     version: number
     retired_at: string | null
     line_count: number
-    in_use: boolean
   }[]
 }
 
@@ -282,39 +279,20 @@ describe('create — transactionality + versioning + overlap tiers', () => {
   })
 })
 
-describe('list — in_use EXISTS contract + region scoping', () => {
+describe('list — line counts + region scoping', () => {
   beforeAll(async () => {
     await createPost(ev({
       method: 'POST',
       body: { scope_key: 'acme:tool-a', region_id: otherRegionId, effective: '[2026-01-01,2026-02-01)', basis: 'list', provenance: { source: 'test' }, lines: LINES },
       session: finops(),
     }))
-    await t.client.unsafe(`
-      INSERT INTO instance_attestation
-        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code,
-         tool, session_token_hash, ts_start, ts_actual_end, region_id, org_unit_id, cost_owning_unit_id,
-         attestation_state)
-      VALUES
-        ('${INST}','oid-rc-fin','rc-fin@x.test','${finopsId}',NULL,NULL,'claude-code','hRc',
-         '2026-01-10T09:00:00Z','2026-01-10T11:00:00Z','${regionId}','${ouId}',NULL,'unassigned');
-      INSERT INTO attribution_record
-        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
-         rate_card_id, rate_card_version, fidelity_tier, cost_basis, ts_event)
-      VALUES
-        ('${INST}','${finopsId}','${regionId}','${ouId}','claude-code','claude-sonnet-4-7','input',
-         1000, 0.003, '${globalCardV1}', 1, 'tier-2', 'telemetry-only', '2026-01-10T10:00:00Z');
-    `)
   })
 
-  it('in_use is true exactly for the card attribution_record pins; line_count counts its lines', async () => {
+  it('line_count counts the lines of a card', async () => {
     const got = (await listGet(ev({ method: 'GET', session: finops() }))) as ListResult
     const pinned = got.rate_cards.find((c) => c.id === globalCardV1)
     expect(pinned).toBeDefined()
-    expect(pinned!.in_use).toBe(true)
     expect(pinned!.line_count).toBe(2)
-    for (const c of got.rate_cards.filter((c) => c.id !== globalCardV1)) {
-      expect(c.in_use).toBe(false)
-    }
   })
 
   it('global roles see every card; a region admin sees global + own-region only', async () => {
@@ -379,7 +357,6 @@ describe('retire — one-shot, scoped, audited', () => {
     const got = (await listGet(ev({ method: 'GET', session: finops() }))) as ListResult
     const pinned = got.rate_cards.find((c) => c.id === globalCardV1)
     expect(pinned!.retired_at).toBeTruthy()
-    expect(pinned!.in_use).toBe(true)
   })
 
   it('unknown id → 404; malformed id → 400', async () => {

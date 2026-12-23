@@ -8,6 +8,10 @@ const reads = vi.hoisted(() => ({
   admin: null as unknown,
   lowerBound: false,
   usd: 420,
+  unpricedRows: false,
+  incomplete: false,
+  peopleUnpriced: false,
+  creditRows: null as { unpricedCredits: number } | null,
 }))
 
 vi.mock('../../../server/usage/consumption', () => ({
@@ -25,10 +29,16 @@ vi.mock('../../../server/usage/complete-spend', () => ({
   ONE_PROJECT_PAGE: { assigned: 'rollup' },
   completeOneProjectSpend: vi.fn(async (_tx: unknown, _id: string, w: { startIso: string; endIso: string }) => {
     reads.windows.push(w)
-    return { costUsd: reads.usd, tokens: 900, assignedUsd: 0, assignedPeople: 0 }
+    return { costUsd: reads.usd, tokens: 900, assignedUsd: 0, assignedPeople: 0, ...(reads.creditRows ? { m365: reads.creditRows } : {}), ...(reads.peopleUnpriced ? { unpricedLeftOut: true } : {}) }
   }),
   completeProjectPeople: vi.fn(async () => ({
-    members: [{ displayName: 'Ana', email: 'ana@x.test', costUsd: 420, tokens: 900, activeDays: 5 }],
+    members: reads.unpricedRows
+      ? [
+          { displayName: 'Ana', email: 'ana@x.test', costUsd: 9.099, tokens: 900, activeDays: 5, unpriced: true },
+          { displayName: 'Ben', email: 'ben@x.test', costUsd: 0.004, tokens: 9, activeDays: 1 },
+        ]
+      : [{ displayName: 'Ana', email: 'ana@x.test', costUsd: 420, tokens: 900, activeDays: 5 }],
+    assigned: reads.unpricedRows ? [{ assignmentId: 'a', people: 1, costUsd: 0, tokens: 5, lastEvent: null, unpriced: true }] : [],
   })),
 }))
 const spendRow = (key: string, label: string, dims: Record<string, string | null>) => ({
@@ -37,8 +47,8 @@ const spendRow = (key: string, label: string, dims: Record<string, string | null
 const floor = { archivedThrough: null, windowReachesBelow: false }
 vi.mock('../../../server/usage/spend', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../server/usage/spend')>()),
-  spendByActivity: vi.fn(async () => ({ rows: [spendRow('feature-dev', 'feature-dev', { activity: 'feature-dev' })], floor })),
-  spendModelMix: vi.fn(async () => ({ rows: [spendRow('m', 'Model M', { model: 'm' })], floor, totalUsd: 420 })),
+  spendByActivity: vi.fn(async () => ({ rows: [{ ...spendRow('feature-dev', 'feature-dev', { activity: 'feature-dev' }), ...(reads.unpricedRows ? { usd: 0, leavesOutPrice: true } : {}) }], floor })),
+  spendModelMix: vi.fn(async () => ({ rows: [{ ...spendRow('m', 'Model M', { model: 'm' }), ...(reads.unpricedRows ? { usd: 9.099, unpricedTokens: 5 } : {}) }, ...(reads.creditRows ? [{ ...spendRow('ms', 'Microsoft', { model: null }), usd: 0, sources: ['m365-copilot'] }] : [])], floor, totalUsd: 420 })),
 }))
 vi.mock('../../../server/projects/outlook-load', () => ({
   loadProjectOutlook: vi.fn(async (_tx: unknown, _p: unknown, _c: unknown, _d: unknown, range: { from: string; to: string } | null = null) => {
@@ -53,6 +63,7 @@ vi.mock('../../../server/projects/outlook-load', () => ({
       used_pct: reads.usd === 420 ? 42 : null,
       parts: null,
       ...(reads.lowerBound ? { lower_bound: true } : {}),
+      ...(reads.incomplete ? { dollars_incomplete: 'dollars incomplete: no credit price for 2026-08' } : {}),
     }
   }),
 }))
@@ -83,6 +94,10 @@ beforeEach(() => {
   reads.admin = null
   reads.lowerBound = false
   reads.usd = 420
+  reads.unpricedRows = false
+  reads.creditRows = null
+  reads.incomplete = false
+  reads.peopleUnpriced = false
 })
 
 describe('statement range', () => {
@@ -157,6 +172,59 @@ describe('a statement whose total leaves out unpriced usage', () => {
     expect(csv).toMatch(/^summary,Total spend,,,/m)
     expect(csv).toMatch(/^summary,People spend,,,/m)
     expect(csv).toContain('Total spend is not known yet: some usage has no price yet')
+  })
+})
+
+describe('a statement with rows whose usage has no price', () => {
+  it('marks each such row, states no share, and says so in the CSV', async () => {
+    reads.unpricedRows = true
+    const s = await loadStatement(tx, project() as never, CLOCK, resolveStatementRange({ from: '2026-08-01', to: '2026-08-05' }, CLOCK))
+    expect(s.by_kind[0]).toMatchObject({ cost_usd: '0.00', lower_bound: true })
+    expect(s.by_model[0]).toMatchObject({ cost_usd: '9.09', lower_bound: true })
+    expect(s.members[0]).toMatchObject({ cost_usd: '9.09', lower_bound: true, share_pct: null })
+    expect(s.members[1]).toMatchObject({ cost_usd: '0.00', under_cent: true, share_pct: null })
+    expect(s).toMatchObject({ assigned_usd: '0.00', assigned_lower_bound: true })
+    const csv = closeOutCsv(s)
+    expect(csv).toMatch(/^kind,feature-dev,,,900,/m)
+    expect(csv).toMatch(/^member,Ana,ana@x\.test,9\.09,900,,5,/m)
+    expect(csv).toMatch(/^assigned,Assigned usage,,,/m)
+    expect(csv).toContain('kind feature-dev; model Model M; member Ana; Assigned usage')
+    expect(csv).toContain('Under one cent, shown as 0.00: member Ben')
+    expect(csv).toContain('No shares are given')
+    const agents = closeOutCsv({ ...s, spend: { ...s.spend, agent_run_usd: '4.10', agent_run_lower_bound: true } })
+    expect(agents).toMatch(/^summary,Agent run cost,,4\.10,/m)
+    expect(agents).toContain('Agent run cost; kind feature-dev')
+  })
+})
+
+describe('a statement whose total is incomplete', () => {
+  it('a missing agent cost does not hide that the people have usage with no price', async () => {
+    reads.incomplete = true
+    reads.peopleUnpriced = true
+    const s = await loadStatement(tx, project() as never, CLOCK, resolveStatementRange({ from: '2026-08-01', to: '2026-08-05' }, CLOCK))
+    expect(s.spend.people_lower_bound).toBe(true)
+    expect(closeOutCsv(s)).toMatch(/Lower bounds[^\n]*People spend/)
+  })
+
+  it('with nothing known states no figure in the sentence or the CSV', async () => {
+    reads.incomplete = true
+    reads.usd = 0
+    reads.creditRows = { unpricedCredits: 5000 }
+    const s = await loadStatement(tx, project() as never, CLOCK, resolveStatementRange({ from: '2026-08-01', to: '2026-08-05' }, CLOCK))
+    expect(s.spend.sentence).toContain('is not known yet. The total is incomplete')
+    expect(s.spend.sentence).not.toContain('$')
+    expect(s.spend.people_lower_bound).toBe(true)
+    const csv = closeOutCsv(s)
+    expect(csv).toMatch(/^summary,Total spend,,,/m)
+    expect(csv).toMatch(/^summary,People spend,,,/m)
+  })
+})
+
+describe('a statement with Microsoft credits by model', () => {
+  it.each([[5000, true], [0, undefined]])('with %i credits unpriced, the Microsoft row is a floor: %s, and no other row is', async (unpricedCredits, floor) => {
+    reads.creditRows = { unpricedCredits }
+    const s = await loadStatement(tx, project() as never, CLOCK, resolveStatementRange({ from: '2026-08-01', to: '2026-08-05' }, CLOCK))
+    expect(s.by_model.map((m) => m.lower_bound)).toEqual([undefined, floor])
   })
 })
 

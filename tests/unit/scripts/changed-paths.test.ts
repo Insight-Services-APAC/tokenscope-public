@@ -75,6 +75,11 @@ describe('when the volume gate runs', () => {
   it.each([
     'drizzle/migrations/0260_new_index.sql',
     'drizzle/schema/finops-campaign.ts',
+    'server/usage/spend/daily.ts',
+    'server/usage/rollup-gate.ts',
+    'server/usage/me-usage-spend.ts',
+    'server/usage/allowance-ask.ts',
+    'server/utils/me-queries.ts',
     'tests/volume/seed.ts',
     'tests/volume/routes.ts',
     'tests/integration/volume/volume-gate.test.ts',

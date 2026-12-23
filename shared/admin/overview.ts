@@ -4,7 +4,7 @@ import { minutesAgoWords } from '../observability/freshness'
 import type { GoLiveChecklist } from './go-live'
 
 export interface OverviewNeed {
-  key: AlertMenu | 'org-setup' | 'finance-code'
+  key: AlertMenu | 'org-setup' | 'finance-code' | 'untied-rights'
   label: string
   detail: string | null
   count: number

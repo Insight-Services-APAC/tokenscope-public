@@ -12,7 +12,7 @@ const section = buildAgentSection({
   project: { code: 'ATLAS', display_name: 'Atlas' },
   today: '2026-11-28',
   people: [{ month: '2026-11', activity: 'development', costUsd: 60 }],
-  unpricedMonths: [],
+  unpricedMonths: [], lowerBoundMonths: [],
   mapping: [{ label: 'development', part: 'build' }],
   budgets: new Map([['2026-11', 400]]),
   agent: {
@@ -61,7 +61,7 @@ describe('ProjectAgents with a missing USD figure', () => {
     project: { code: 'ATLAS', display_name: 'Atlas' },
     today: '2026-11-28',
     people: [],
-    unpricedMonths: [],
+    unpricedMonths: [], lowerBoundMonths: [],
     mapping: [],
     budgets: new Map(),
     agent: {
@@ -92,6 +92,36 @@ describe('ProjectAgents with a missing USD figure', () => {
     const row = w.get(`[data-testid="agent-row-${FOUNDRY}"]`)
     expect(row.get('[data-testid="agent-at-least"]').text()).toContain('At least $40')
     expect(row.text()).toContain('Some days have no USD figure')
+  })
+})
+
+describe('ProjectAgents with people\u2019s usage that has no price', () => {
+  const row = (people_usd: string) =>
+    mount(ProjectAgents, { props: { agents: { ...section, this_month: { ...section.this_month, people_usd, people_lower_bound: true } } }, global: { stubs: STUBS } })
+      .get('[data-testid="agents-people-row"] td').text()
+
+  it('reads "at least", or Unknown when nothing is priced', () => {
+    expect(row('9.99')).toBe('at least $9.99')
+    expect(row('0.00')).toBe('Unknown')
+  })
+})
+
+describe('ProjectAgents chart with a month whose usage has no price', () => {
+  const chart = (lower_bound: boolean) =>
+    mount(ProjectAgents, { props: { agents: { ...section, months: section.months.map((m) => ({ ...m, lower_bound })) } }, global: { stubs: STUBS } })
+
+  it('the table names the month and the key says the bars show the least it cost; a priced month says neither', () => {
+    const w = chart(true)
+    expect(w.get('[data-testid="agent-parts-table"] tbody th').text()).toBe('Nov 2026 (still filling; at least: some usage has no price yet)')
+    expect(w.get('[data-testid="agent-lower-bound-note"]').text()).toContain('the least they cost')
+    const cells = (c: ReturnType<typeof chart>) => c.findAll('[data-testid="agent-parts-table"] tbody td').map((d) => d.text())
+    expect(cells(w)).toEqual(['$60.00', 'Unknown', '$40.00', 'Unknown', '$400.00'])
+    const noRun = mount(ProjectAgents, { props: { agents: { ...section, months: section.months.map((m) => ({ ...m, lower_bound: true, run_usd: '0.00' })) } }, global: { stubs: STUBS } })
+    expect(cells(noRun)[2]).toBe('$0.00')
+    const priced = chart(false)
+    expect(priced.get('[data-testid="agent-parts-table"] tbody th').text()).toBe('Nov 2026 (still filling)')
+    expect(cells(priced)).toEqual(['$60.00', '$0.00', '$40.00', '$0.00', '$400.00'])
+    expect(priced.find('[data-testid="agent-lower-bound-note"]').exists()).toBe(false)
   })
 })
 

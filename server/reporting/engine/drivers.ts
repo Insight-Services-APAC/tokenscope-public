@@ -8,7 +8,7 @@ import {
 import type { ConcentrationStats } from '../../../shared/reports/concentration'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { toolToVendor, VENDOR_LANES, VENDOR_LABELS, type Vendor } from '../../../shared/usage/vendor'
-import { PROVIDER_CAPABILITIES } from '../../../shared/usage/provider-capabilities'
+import { OPENAI_BILL_PROVIDER, PROVIDER_CAPABILITIES } from '../../../shared/usage/provider-capabilities'
 import { spendModelMix, toDriverRows } from '../../usage/spend'
 import { GITHUB_USAGE_LANE_IDS } from '../../../shared/usage/github-surface'
 import type { SpendLens } from '../../../shared/usage/lens'
@@ -43,6 +43,7 @@ import {
 } from './pooled-chargeback-axis'
 import { rollupFrom, scopeSql, type FinanceScope, type UsageScope } from './scope'
 import { fetchSplitAxis, splitAxisChargebackCoverage } from './split-axis'
+import { billExistsSql } from '../../usage/spend/billed'
 import { isSplitAxis, type SplitAxis } from '../../../shared/reports/split-axes'
 import {
   TEAMMATE_DRILL_FACTS_AGG,
@@ -54,6 +55,11 @@ import {
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
 const DEFAULT_PEOPLE_PAGE: PeoplePageRequest = { limit: PEOPLE_FIRST_PAGE, after: null, q: null }
+
+const openaiSplitGap = (): ChargebackGap => ({
+  provider: OPENAI_BILL_PROVIDER,
+  reason: 'OpenAI’s charge is not split on this view, so it is not in this figure.',
+})
 
 export type DriverAxis = 'region' | 'practice' | 'teammate' | 'model' | 'project' | 'surface' | SplitAxis
 
@@ -94,7 +100,7 @@ function notDerivedGap(provider: string): ChargebackGap {
   }
 }
 
-// why(rbac): the lane is aliased u and clamps must use u.-qualified columns, since three branches join a second relation.
+// why(rbac): the lane is aliased u and clamps must use u.-qualified columns, since three branches join a second relation. The bill view takes the same clamp, so it may name only what both have: region_id, cost_owning_unit_id and teammate_id.
 export async function fetchDrivers(
   tx: Tx,
   scope: UsageScope,
@@ -189,6 +195,16 @@ export async function fetchDrivers(
           )
         }
       }
+
+      const openai = billExistsSql({
+        basis: 'charged',
+        provider: OPENAI_BILL_PROVIDER,
+        window: { from: range.startIso.slice(0, 10), to: range.endIso.slice(0, 10) },
+        // why(invariant): the people of the figure beside it, not the Business Units: a team below a unit holds none, and its people can still be charged.
+        scope: { where: clamp },
+      })
+      const [openaiCharged] = await tx.execute<{ present: boolean }>(sql`SELECT ${openai} AS present`)
+      if (openaiCharged?.present) gaps.push(openaiSplitGap())
 
       const billed = await fetchBilledAxis(tx, clamp, range, axis, extraArms, billing.people, floor)
 

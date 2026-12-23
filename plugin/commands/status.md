@@ -14,7 +14,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" --session "${CLAUDE_SESSION_ID}"
 ```
 
 **Windows without Node** (`node` is not found): run the PowerShell probe
-instead. It prints the same JSON, the project-tag check included:
+instead. It prints the same JSON, the project-tag check included, but not
+`helper`, and not whether detection has run in this session:
 
 ```
 C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/scripts/status.ps1"
@@ -84,6 +85,9 @@ Also:
   this install to its row on the Account page. The Claude app and the Claude
   Code CLI on one computer are separate installs with separate devices. Null
   means this install is not set up.
+- **Program that signs usage (`helper`)**: present only when something is
+  wrong: it is missing, or belongs to an older plugin version. Quote
+  `helper.message` even when the rest is green.
 - **Project tag billability (`project`)**: `billable` true or false, quote
   `project.message` (false means spend in this folder is landing untagged: give
   the re-tag step it names). `billable` null with a `reason` means the check
@@ -115,6 +119,8 @@ Also:
   organisation (detection starts on for new installs). Quote `work_sources.detection.message` and
   `work_sources.assistant.message`: org on or off, whether they opted out, and
   the effective result. `known` false means TokenScope could not be asked.
+  `detection.ran_this_session` false means it is on but no hook of this plugin
+  has run here: quote the message, which says why that can be.
   To change their own choice (only theirs; it cannot turn on what the
   organisation has off), when they ask, run one of:
 

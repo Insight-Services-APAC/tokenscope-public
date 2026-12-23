@@ -7,6 +7,7 @@ import { teammateWindowDaily, teammateWindowProjects } from './me-usage-window'
 import { fetchInsightCellsFromWindow } from './consumption'
 import { detectFindings, fetchCatalog, outputCohortFor, fetchRateLines, fetchSignalCells, resolveTier, type CatalogEntry, type Finding, type InsightCell } from './insights'
 import { habitTrend, reviewTone, type HabitId, type ReviewHabit, type ReviewTone } from '../../shared/usage/month-review'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import { shiftUtcDay, utcDayOfMonth, utcMonthOf, type ServerClock } from '../../shared/reports/clock'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -65,8 +66,12 @@ function pctDelta(cur: number, prev: number | null): number | null {
 const share4 = (n: number) => Number(n.toFixed(4))
 
 // why(invariant): the review never scolds: it names the spend, then only what improved.
-export function recapSentence(totalUsd: number, tone: ReviewTone, improved: number, habitCount: number): string {
-  const spent = `You spent ${usdWords(totalUsd)} on AI tools`
+export function recapSentence(totalUsd: number, tone: ReviewTone, improved: number, habitCount: number, atLeast = false): string {
+  // why(invariant): a floor is rounded down to the whole dollar, and under a dollar to the cent, so the sentence never claims more than is known.
+  const floor = codexLowerBoundUsd(totalUsd)
+  const spent = atLeast && floor === 0 ? "What you spent on AI tools isn't known yet" : atLeast
+    ? `You spent at least ${floor < 1 ? `$${floor.toFixed(2)}` : usdWords(Math.floor(floor))} on AI tools`
+    : `You spent ${usdWords(totalUsd)} on AI tools`
   if (habitCount === 0) return `${spent}.`
   const of = `${COUNT_WORDS[improved] ?? improved} of your ${COUNT_WORDS[habitCount] ?? habitCount} habits improved`
   if (tone === 'good') return `${spent} and got more out of it: ${of}.`
@@ -205,8 +210,10 @@ export async function buildMonthRecap(tx: Tx, teammateId: string, clock: ServerC
   const previousTotal = prevDaily.totalUsd
   const thin = daily.activeDays < THIN_MONTH_ACTIVE_DAYS
 
+  // why(invariant): a change and a share of all usage need full amounts, so with some of either month unpriced neither is stated; the other two habits are shares of priced usage alone.
+  const priced = !daily.unpriced && !prevDaily.unpriced
   const candidates: Array<ReviewHabit | null> = [
-    { id: 'on-project', share: share4(onProject / daily.totalUsd), previous_share: previousTotal > 0 ? share4(prevOnProject / previousTotal) : null },
+    !priced ? null : { id: 'on-project', share: share4(onProject / daily.totalUsd), previous_share: previousTotal > 0 ? share4(prevOnProject / previousTotal) : null },
     ((s) => (s == null ? null : { id: 'cache-reuse' as const, share: s, previous_share: previousTotal > 0 ? cacheReuseShare(prevCells) : null }))(cacheReuseShare(monthCells)),
     ((s) => (s == null ? null : { id: 'right-sized' as const, share: s, previous_share: previousTotal > 0 ? rightSizedShare(prevCells, catalog) : null }))(rightSizedShare(monthCells, catalog)),
   ]
@@ -222,13 +229,13 @@ export async function buildMonthRecap(tx: Tx, teammateId: string, clock: ServerC
     month,
     previous_month: utcMonthOf(shiftUtcDay(`${month}-01`, -1)),
     first_view: !acks.has(RECAP_SEEN_ID),
-    total_usd: daily.totalUsd.toFixed(2),
-    previous_total_usd: previousTotal > 0 ? previousTotal.toFixed(2) : null,
-    change_pct: pctDelta(daily.totalUsd, previousTotal > 0 ? previousTotal : null),
+    total_usd: (daily.unpriced ? codexLowerBoundUsd(daily.totalUsd) : daily.totalUsd).toFixed(2),
+    previous_total_usd: previousTotal > 0 ? (prevDaily.unpriced ? codexLowerBoundUsd(previousTotal) : previousTotal).toFixed(2) : null,
+    change_pct: priced ? pctDelta(daily.totalUsd, previousTotal > 0 ? previousTotal : null) : null,
     thin,
     habits,
     tone,
-    sentence: recapSentence(daily.totalUsd, tone, improved, habits.length),
+    sentence: recapSentence(daily.totalUsd, tone, improved, habits.length, daily.unpriced === true),
     experiments,
   }
 }

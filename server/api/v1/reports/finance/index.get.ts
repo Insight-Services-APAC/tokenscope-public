@@ -17,12 +17,14 @@ import {
   lastCompleteMonth,
   HOMING_NOTE,
 } from '../../../../reporting/finance'
+import { fetchFinanceOpenAi } from '../../../../reporting/finance-openai'
 import { fetchFinanceChangedSinceRecorded } from '../../../../reporting/finance-recorded'
 import { providerStatesForWindow } from '../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { usageCountedThroughSql, usageFreshnessAt } from '../../../../usage/usage-freshness'
 import { copilotChargebackEnabled, copilotFinanceMode } from '../../../../reports/copilot-mode'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
+import { requestClock } from '../../../../utils/request-clock'
 import { COPILOT_UNCLASSIFIED_LANE } from '../../../../../shared/usage/github-surface'
 import type { ReportMeta } from '../../../../../shared/reports/types'
 import { unitDailyLive } from '../../../../usage/m365-lane'
@@ -36,7 +38,8 @@ const Query = z.object({
 
 export default defineEventHandler(async (event) => {
   const query = await getValidatedQuery(event, (d) => Query.parse(d))
-  const now = new Date()
+  const clock = requestClock(event)
+  const now = new Date(clock.now)
   const win = resolveReportWindow(
     { ...query, month: query.month ?? (query.from || query.to ? undefined : lastCompleteMonth(now)) },
     { now },
@@ -61,7 +64,8 @@ export default defineEventHandler(async (event) => {
                ${usageCountedThroughSql} AS counted_through`)),
     ]
     const usageFreshness = usageFreshnessAt(asOf?.counted_through ?? null, now)
-    const billCheck = await fetchFinanceBillCheck(tx, win)
+    const billCheck = await fetchFinanceBillCheck(tx, win, { today: clock.today })
+    const openai = await fetchFinanceOpenAi(tx, win, billCheck, { copilotChargeback, today: clock.today })
     const cous = await fetchFinanceCous(tx, win, { copilotChargeback, region })
     const exemptGap = await fetchFinanceExemptGap(tx, win, { region })
     // why(invariant): only a single calendar month can have been recorded, and the stored record is compared with the cous above, the same reader and region the table shows.
@@ -87,6 +91,7 @@ export default defineEventHandler(async (event) => {
     return {
       meta,
       billCheck,
+      ...(openai ? { openai } : {}),
       cous,
       copilot: {
         mode: copilotFinanceMode(),

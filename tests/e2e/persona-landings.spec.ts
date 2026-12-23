@@ -12,9 +12,8 @@ test.describe('Persona landings', () => {
 
     const hero = page.locator('[data-testid="hero-summary"]')
     await expect(hero).toBeVisible()
-    await expect(hero).toContainText('Budgeted ·')
-    await expect(hero).toContainText('Unallocated · base allowance')
-    await expect(page.locator('[data-testid="hero-status"]')).toBeVisible()
+    await expect(hero).toContainText("You've used")
+    await expect(page.locator('[data-testid="not-on-a-project"]')).toBeVisible()
 
     await expect(page.locator('[data-testid="usage-bucket-CSL-DRP"]')).toBeVisible()
     await expect(page.locator('[data-testid="usage-bucket-CSL-AII"]')).toBeVisible()

@@ -9,6 +9,7 @@ import {
   pivotByTokenType,
   type BreakdownCell,
 } from './breakdowns'
+import { notQuarantinedSql } from './session-economics'
 import type { ActivityDetail, ActivitySession } from '../../shared/schemas/usage'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -27,6 +28,7 @@ interface SessRow extends Record<string, unknown> {
   tokens: string
   cost_usd: string
   ts_last: string
+  session_count: string
 }
 
 const SESSION_LIMIT = 100
@@ -47,6 +49,7 @@ export async function fetchActivityDetail(
     WHERE ar.teammate_id = ${teammateId}::uuid
       AND ar.activity = ${activity}
       AND ar.ts_event >= (now() - make_interval(days => ${windowDays}))
+      AND ${notQuarantinedSql(teammateId, conversationKeyExpr('ar'))}
     GROUP BY ar.model, ar.token_type
   `)
   const cells: BreakdownCell[] = [...cellRows].map((r) => ({
@@ -67,12 +70,14 @@ export async function fetchActivityDetail(
            MAX(p.display_name) AS project_display_name,
            SUM(ar.tokens)::text AS tokens,
            SUM(ar.cost_usd)::text AS cost_usd,
-           MAX(ar.ts_event)::text AS ts_last
+           MAX(ar.ts_event)::text AS ts_last,
+           COUNT(*) OVER ()::text AS session_count
     FROM attribution_record ar
     LEFT JOIN project p ON p.id = ar.project_id
     WHERE ar.teammate_id = ${teammateId}::uuid
       AND ar.activity = ${activity}
       AND ar.ts_event >= (now() - make_interval(days => ${windowDays}))
+      AND ${notQuarantinedSql(teammateId, conversationKeyExpr('ar'))}
     GROUP BY ${conversationKeyExpr('ar')}
     ORDER BY SUM(ar.cost_usd) DESC
     LIMIT ${SESSION_LIMIT}
@@ -91,7 +96,8 @@ export async function fetchActivityDetail(
     window_days: windowDays,
     total_cost_usd: totalCost.toFixed(2),
     total_tokens: totalTokens,
-    session_count: sessions.length,
+    // why(invariant): every session behind the total, not only the costliest that are listed.
+    session_count: Number([...sessRows][0]?.session_count ?? 0),
     by_model: pivotByModel(cells),
     by_token_type: pivotByTokenType(cells),
     cache: cacheStats(cells),

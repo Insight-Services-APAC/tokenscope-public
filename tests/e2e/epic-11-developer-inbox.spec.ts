@@ -10,34 +10,39 @@ async function signInAsDeveloper(page) {
 }
 
 test.describe('Developer view', () => {
-  test('renders hero summary + period switch + project buckets + recent sessions + Export CSV button', async ({
+  test('renders the Home sentence and projects, and My usage opens the Activity table on request', async ({
     page,
   }) => {
     await signInAsDeveloper(page)
 
     await expect(page.locator('[data-testid="hero-summary"]')).toBeVisible()
-    await expect(page.locator('[data-testid="hero-status"]')).toBeVisible()
     await expect(page.locator('[data-testid="project-bucket-list"]')).toBeVisible()
-    await expect(page.locator('[data-testid="untagged-card"]')).toBeVisible()
-    await expect(page.locator('[data-testid="spill-card"]')).toBeVisible()
+    await expect(page.locator('[data-testid="recent-spend"]')).toBeVisible()
+    await page.goto(`${baseUrl}/usage`)
+    await page.waitForLoadState('networkidle')
+    await page.click('[data-testid="activity-open"]')
     await expect(page.locator('[data-testid="activity-card"]')).toBeVisible()
     await expect(page.locator('[data-testid="export-csv"]')).toBeVisible()
   })
 
   test('recent-spend switcher renders rolling 7/30/90-day windows', async ({ page }) => {
     await signInAsDeveloper(page)
-    const seven = page.getByRole('tab', { name: 'Last 7 days' })
-    const thirty = page.getByRole('tab', { name: 'Last 30 days' })
-    const ninety = page.getByRole('tab', { name: 'Last 90 days' })
+    const recent = page.getByTestId('recent-spend')
+    const seven = recent.getByTestId('window-7')
+    const thirty = recent.getByTestId('window-30')
+    const ninety = recent.getByTestId('window-90')
     await expect(seven).toBeVisible()
-    await expect(thirty).toHaveAttribute('aria-selected', 'true')
+    await expect(thirty).toHaveAttribute('aria-pressed', 'true')
     await expect(ninety).toBeVisible()
     await seven.click()
-    await expect(seven).toHaveAttribute('aria-selected', 'true')
+    await expect(seven).toHaveAttribute('aria-pressed', 'true')
   })
 
   test('Export CSV button triggers a download of the Activity CSV', async ({ page }) => {
     await signInAsDeveloper(page)
+    await page.goto(`${baseUrl}/usage`)
+    await page.waitForLoadState('networkidle')
+    await page.click('[data-testid="activity-open"]')
 
     const [download] = await Promise.all([
       page.waitForEvent('download'),

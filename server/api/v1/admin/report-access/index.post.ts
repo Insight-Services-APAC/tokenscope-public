@@ -5,6 +5,7 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { readValidated } from '../../../../utils/validated-body'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
+import { ensureRealIdentity } from '../../../../auth/ensure-real-identity'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { reportAccessGrant } from '../../../../../drizzle/schema'
 import { ReportAccessGrantBody } from '../../../../../shared/schemas/report-access'
@@ -72,10 +73,14 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    // why(security): access given to a bare address would pass to whoever holds that address at the first sign-in, so it is tied to a directory account first.
+    const real = await ensureRealIdentity(tx, body.teammate_id, caller.teammateId, 'report-access-grant')
+    const teammateId = real.teammateId
+
     const superseded = await tx.execute<{ id: string }>(sql`
       UPDATE report_access_grant
          SET revoked_at = now(), revoked_by = ${caller.teammateId}::uuid
-       WHERE teammate_id = ${body.teammate_id}::uuid
+       WHERE teammate_id = ${teammateId}::uuid
          AND permission = ${body.permission}
          AND revoked_at IS NULL
          AND expires_at IS NOT NULL AND expires_at <= now()
@@ -87,13 +92,13 @@ export default defineEventHandler(async (event) => {
         eventType: 'report-access-revoked',
         actorTeammateId: caller.teammateId,
         subjectKind: 'teammate',
-        subjectId: body.teammate_id,
+        subjectId: teammateId,
         payload: {
           before: { permission: body.permission },
           after: { revoked_at: new Date().toISOString() },
           context: {
             grant_id: supersededRow.id,
-            teammate_id: body.teammate_id,
+            teammate_id: teammateId,
             reason: 'expired-superseded',
           },
         },
@@ -116,7 +121,7 @@ export default defineEventHandler(async (event) => {
       ;[created] = await tx
         .insert(reportAccessGrant)
         .values({
-          teammateId: body.teammate_id,
+          teammateId,
           permission: body.permission,
           grantedBy: caller.teammateId,
           ...(body.expires_at ? { expiresAt: new Date(body.expires_at) } : {}),
@@ -135,15 +140,15 @@ export default defineEventHandler(async (event) => {
       eventType: 'report-access-granted',
       actorTeammateId: caller.teammateId,
       subjectKind: 'teammate',
-      subjectId: body.teammate_id,
+      subjectId: teammateId,
       payload: {
         before: null,
         after: {
           permission: body.permission,
           expires_at: body.expires_at ?? null,
-          teammate_email: target.email,
+          teammate_email: real.email,
         },
-        context: { teammate_id: body.teammate_id },
+        context: { teammate_id: teammateId },
       },
       ipAddress: ip,
       userAgent: ua,

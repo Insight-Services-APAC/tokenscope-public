@@ -572,7 +572,7 @@ describe('across §B chargeable — Copilot pool folds only when month-aligned; 
 
 describe('§B finance — Σ=bill reconciliation (whole-truth) + provider split', () => {
   it('Σ chargeback = Σ bill = 940 (Anthropic 900 + Copilot pooled net 40), matched GREEN', async () => {
-    const check = await fetchFinanceBillCheck(tx, WIN)
+    const check = await fetchFinanceBillCheck(tx, WIN, { today: '2026-12-22' })
     expect(check.chargebackUsd).toBeCloseTo(940, 6)
     expect(check.billUsd).toBeCloseTo(940, 6)
     expect(check.deltaUsd).toBeCloseTo(0, 6)
@@ -582,7 +582,7 @@ describe('§B finance — Σ=bill reconciliation (whole-truth) + provider split'
   })
 
   it('§B provider split: Anthropic bill 900 vs Copilot bill 40 (settled, not unsettled)', async () => {
-    const check = await fetchFinanceBillCheck(tx, WIN)
+    const check = await fetchFinanceBillCheck(tx, WIN, { today: '2026-12-22' })
     const anthropic = check.providers.find((p) => p.provider === 'anthropic')!
     const github = check.providers.find((p) => p.provider === 'github')!
     expect(anthropic.billUsd).toBeCloseTo(900, 6)

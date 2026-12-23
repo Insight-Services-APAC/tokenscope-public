@@ -3,6 +3,7 @@ import { settledArm, splitBounds, type RollupGate } from '../usage/rollup-gate'
 import { liveRows } from '../usage/me-live-copy'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { SpendLens } from '../../shared/usage/lens'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import { toolLabel } from '../../shared/usage/surface'
 import { VENDOR_LABELS, toolToVendor } from '../../shared/usage/vendor'
 import {
@@ -14,6 +15,9 @@ import {
 import { quotaProjection, runRate, type QuotaProjection, type RunRate } from '../usage/projections'
 import { monthToDateWindow, monthStartIso as monthStartIsoFor } from './period'
 import { rollupLive, liveOf } from '../usage/m365-lane'
+import { billRowsSql } from '../usage/spend/billed'
+import { chargeOf } from '../usage/spend/charge'
+import { shiftUtcDay } from '../../shared/reports/clock'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -24,14 +28,15 @@ export interface MeQuota {
   quota_is_guide?: true
   projection: QuotaProjection
   counted?: { usd: string; assigned_usd: string; run_rate: RunRate }
-  basis?: 'claude'
 }
 
 export interface MeHeadline {
   lane: SpendLens
   month: string
-  mtd_usd: string
-  run_rate: RunRate
+  // why(invariant): null, with the projection, when none of the charge has a price.
+  mtd_usd: string | null
+  charge_incomplete?: true
+  run_rate: Omit<RunRate, 'projected_month_end_usd'> & { projected_month_end_usd: string | null }
   quota: MeQuota | null
 }
 
@@ -62,7 +67,8 @@ export interface MeToolGap {
 export interface MeLensDisclosure {
   attributed_usage_usd: string
   provider_reported_usd: string
-  chargeable_usd: string
+  chargeable_usd: string | null
+  charge_incomplete?: true
   declared_personal: MeDeclaredPersonal[]
   declared_personal_usage_usd: string
   tool_gaps: MeToolGap[]
@@ -76,25 +82,38 @@ export interface MeBillingState {
   tool: string
   label: string
   state: MeBillingStateKind
-  usd: string
+  usd: string | null
+  charge_incomplete?: true
   subscription_type: string | null
 }
 
-export async function getMyChargeableMtd(
-  tx: Tx,
-  teammateId: string,
-  now: Date = new Date(),
-): Promise<string> {
-  const monthStart = monthStartIsoFor(now).slice(0, 10)
-  const today = now.toISOString().slice(0, 10)
-  const rows = await tx.execute<{ usd: string }>(sql`
-    SELECT COALESCE(SUM(bill_usd), 0)::text AS usd
-      FROM v_finance_bill_chargeback
-     WHERE teammate_id = ${teammateId}::uuid
-       AND period_date >= ${monthStart}::date
-       AND period_date <= ${today}::date
+export interface MyCharge {
+  // why(invariant): null when nothing in it has a price; complete false says it is only the priced part.
+  usd: string | null
+  complete: boolean
+}
+
+// why(invariant): one person's lines never hold the remainder, so nothing in them cancels and `complete` says it all.
+function myChargeOf(usd: string | null | undefined, complete: boolean | null | undefined): MyCharge {
+  const c = chargeOf(usd, complete, 0)
+  return { usd: c.usd === null ? null : (c.complete ? c.usd : codexLowerBoundUsd(c.usd)).toFixed(2), complete: c.complete }
+}
+
+const myChargedRows = (teammateId: string, now: Date, by: 'person' | 'product') =>
+  billRowsSql({
+    basis: 'charged',
+    held: 'person',
+    window: { from: monthStartIsoFor(now).slice(0, 10), to: shiftUtcDay(now.toISOString().slice(0, 10), 1) },
+    scope: { teammateId },
+    groupBy: [by],
+  })
+
+export async function getMyChargeableMtd(tx: Tx, teammateId: string, now: Date = new Date()): Promise<MyCharge> {
+  const rows = await tx.execute<{ usd: string | null; complete: boolean | null }>(sql`
+    SELECT b.usd::text AS usd, b.complete FROM (${myChargedRows(teammateId, now, 'person')}) b
   `)
-  return Number([...rows][0]?.usd ?? 0).toFixed(2)
+  const row = [...rows][0]
+  return myChargeOf(row?.usd, row?.complete)
 }
 
 export async function getMyDeclaredPersonal(
@@ -301,15 +320,16 @@ export async function getMyCostCentre(tx: Tx, teammateId: string): Promise<strin
   return `${row.region_name} · ${row.unit_name}`
 }
 
-export async function getMyBillingStates(
+// why(perf): the total and the per-product states come from one read of the person's charged bill.
+export async function getMyBilling(
   tx: Tx,
   teammateId: string,
   declaredIn: MeDeclaredPersonal[] | PromiseLike<MeDeclaredPersonal[]>,
   now: Date = new Date(),
-): Promise<MeBillingState[]> {
+): Promise<{ states: MeBillingState[]; charge: MyCharge }> {
   const monthStart = monthStartIsoFor(now).slice(0, 10)
   const today = now.toISOString().slice(0, 10)
-  const rowsP = tx.execute<{ state: string; tool: string; usd: string }>(sql`
+  const rowsP = tx.execute<{ state: string; tool: string | null; usd: string | null; complete: boolean }>(sql`
     WITH exempt AS (
       SELECT a.tool, SUM(a.cost_usd) AS usd
         FROM actual_spend a
@@ -321,28 +341,30 @@ export async function getMyBillingStates(
        GROUP BY a.tool
     ),
     charged AS (
-      SELECT b.tool, SUM(b.bill_usd) AS usd
-        FROM v_finance_bill_chargeback b
-       WHERE b.teammate_id = ${teammateId}::uuid
-         AND b.period_date >= ${monthStart}::date
-         AND b.period_date <= ${today}::date
-       GROUP BY b.tool
+      SELECT b.product AS tool, b.usd, b.complete FROM (${myChargedRows(teammateId, now, 'product')}) b
     )
-    SELECT 'exempt'::text AS state, tool, usd::text AS usd FROM exempt  WHERE usd > 0
+    SELECT 'exempt'::text AS state, tool, usd::text AS usd, TRUE AS complete FROM exempt WHERE usd > 0
     UNION ALL
-    SELECT 'charged'::text AS state, tool, usd::text AS usd FROM charged WHERE usd > 0
+    SELECT 'charged'::text, tool, usd::text, complete FROM charged WHERE usd > 0 OR NOT complete
+    UNION ALL
+    SELECT 'total'::text, NULL, SUM(usd)::text, COALESCE(bool_and(complete), TRUE) FROM charged
     ORDER BY state, tool
   `)
   const [rows, declared] = await Promise.all([rowsP, declaredIn])
-  const provider = [...rows].map(
-    (r): MeBillingState => ({
+  const all = [...rows]
+  const total = all.find((r) => r.state === 'total')
+  const provider = all.flatMap((r): MeBillingState[] => {
+    if (r.tool === null) return []
+    const c = myChargeOf(r.usd, r.complete)
+    return [{
       tool: r.tool,
       label: toolLabel(r.tool),
       state: r.state === 'exempt' ? 'exempt' : 'charged',
-      usd: Number(r.usd).toFixed(2),
+      usd: c.usd,
+      ...(c.complete ? {} : { charge_incomplete: true as const }),
       subscription_type: null,
-    }),
-  )
+    }]
+  })
   const personal = declared
     .filter((d) => Number(d.usage_mtd_usd) > 0)
     .map(
@@ -354,11 +376,10 @@ export async function getMyBillingStates(
         subscription_type: d.subscription_type,
       }),
     )
-  return [
-    ...personal,
-    ...provider.filter((p) => p.state === 'exempt'),
-    ...provider.filter((p) => p.state === 'charged'),
-  ]
+  return {
+    states: [...personal, ...provider.filter((p) => p.state === 'exempt'), ...provider.filter((p) => p.state === 'charged')],
+    charge: myChargeOf(total?.usd, total?.complete),
+  }
 }
 
 export async function buildMeHeadline(
@@ -366,10 +387,8 @@ export async function buildMeHeadline(
   args: {
     teammateId: string
     lane: SpendLens
+    // why(invariant): the quota is one figure for every tool, so this is all of the person's usage this month, on a project or not.
     attributedUsageUsd: string
-    // why(invariant): the quota is a Claude limit; its projection and run-rate are measured on this Claude-only month-to-date figure, never on attributedUsageUsd (which spans every tool).
-    quotaUsageUsd?: string
-    quotaAssignedUsd?: string
     baseAllowanceUsd: string
     allocationUsd: string
     // why(invariant): an even share of a shared budget is no limit (a colleague may use less), and spend on a budget with no part for this person has nothing to be measured against, so a quota with either is never called exhausted or running out.
@@ -387,35 +406,15 @@ export async function buildMeHeadline(
     return {
       lane: 'chargeback',
       month,
-      mtd_usd: chargeable,
-      run_rate: runRate(Number(chargeable), now),
+      mtd_usd: chargeable.usd,
+      ...(chargeable.complete ? {} : { charge_incomplete: true as const }),
+      run_rate: { ...runRate(Number(chargeable.usd ?? 0), now), ...(chargeable.usd === null ? { projected_month_end_usd: null } : {}) },
       quota: null,
     }
   }
 
   const mtd = Number(args.attributedUsageUsd)
   const guide = args.quotaIsGuide ? { quota_is_guide: true as const } : {}
-  const projectionOf = (usd: number): QuotaProjection =>
-    args.quotaIsGuide ? { state: 'shared' } : quotaProjection(usd, Number(args.quotaUsd), now)
-  if (args.quotaUsageUsd !== undefined) {
-    const claudeAssigned = Math.max(0, Number(args.quotaAssignedUsd ?? 0))
-    const claudeCounted = Math.max(0, Number(args.quotaUsageUsd) - claudeAssigned)
-    return {
-      lane: 'usage',
-      month,
-      mtd_usd: Number(args.attributedUsageUsd).toFixed(2),
-      run_rate: runRate(mtd, now),
-      quota: {
-        total_usd: args.quotaUsd,
-        base_allowance_usd: args.baseAllowanceUsd,
-        allocation_usd: args.allocationUsd,
-        ...guide,
-        projection: projectionOf(claudeCounted),
-        counted: { usd: claudeCounted.toFixed(2), assigned_usd: claudeAssigned.toFixed(2), run_rate: runRate(claudeCounted, now) },
-        basis: 'claude',
-      },
-    }
-  }
   const assigned = Math.max(0, Number(args.assignedUsageUsd ?? 0))
   const counted = Math.max(0, mtd - assigned)
   return {
@@ -428,7 +427,7 @@ export async function buildMeHeadline(
       base_allowance_usd: args.baseAllowanceUsd,
       allocation_usd: args.allocationUsd,
       ...guide,
-      projection: projectionOf(counted),
+      projection: args.quotaIsGuide ? { state: 'shared' } : quotaProjection(counted, Number(args.quotaUsd), now),
       ...(assigned > 0
         ? { counted: { usd: counted.toFixed(2), assigned_usd: assigned.toFixed(2), run_rate: runRate(counted, now) } }
         : {}),
@@ -448,22 +447,22 @@ export async function buildMeLensDisclosure(
 ): Promise<MeLensDisclosure> {
   const now = args.now ?? new Date()
   const declaredP = getMyDeclaredPersonal(tx, args.teammateId, now, args.gate ?? null)
-  const [chargeable, declared, toolGaps, costCentre, billingStates] = await Promise.all([
-    getMyChargeableMtd(tx, args.teammateId, now),
+  const [declared, toolGaps, costCentre, billing] = await Promise.all([
     declaredP,
     getMyToolGaps(tx, args.teammateId, now, args.gate ?? null),
     getMyCostCentre(tx, args.teammateId),
-    getMyBillingStates(tx, args.teammateId, declaredP, now),
+    getMyBilling(tx, args.teammateId, declaredP, now),
   ])
   const declaredUsage = declared.reduce((acc, d) => acc + Number(d.usage_mtd_usd), 0)
   return {
     attributed_usage_usd: Number(args.attributedUsageUsd).toFixed(2),
     provider_reported_usd: Number(args.providerReportedUsd).toFixed(2),
-    chargeable_usd: chargeable,
+    chargeable_usd: billing.charge.usd,
+    ...(billing.charge.complete ? {} : { charge_incomplete: true as const }),
     declared_personal: declared,
     declared_personal_usage_usd: declaredUsage.toFixed(2),
     tool_gaps: toolGaps,
     cost_centre: costCentre,
-    billing_states: billingStates,
+    billing_states: billing.states,
   }
 }

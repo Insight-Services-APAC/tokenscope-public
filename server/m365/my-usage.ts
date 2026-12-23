@@ -48,7 +48,8 @@ export async function myM365Usage(
   const people = (await readStates(db)).find((r) => r.read === 'people')
   const coverage: M365MyUsage['coverage'] = !tenant
     ? 'none'
-    : people?.permission === 'granted' && people.lastGoodAt != null
+    // why(invariant): a failed read keeps what was read before, and a day without an answer already shows as missing; only a refused or never answered read means there are no figures per person.
+    : people != null && people.permission !== 'missing' && people.lastGoodAt != null
       ? 'per-person'
       : 'company'
   const empty: M365MyUsage = { coverage, window: { from, to }, credits: 0, usd: null, unpricedMonths: [], days: [], sessions: [], sessionCount: 0 }

@@ -319,13 +319,14 @@ describe('tagging guidance (per region, issue 902)', () => {
     expect(audits.length).toBeGreaterThanOrEqual(1)
   })
 
-  it('a region admin is forced to their own region even when another is named', async () => {
-    await guidancePut(
-      ev({ method: 'PUT', body: { region_id: regionB, body: 'Forced into region A.' }, session: adminA() }),
-    )
+  it('a region admin who names another region is refused the write, keeps their own text, and reads only their own', async () => {
+    await guidancePut(ev({ method: 'PUT', body: { region_id: regionA, body: 'Region A text.' }, session: adminA() }))
+    await expect(
+      guidancePut(ev({ method: 'PUT', body: { region_id: regionB, body: 'Meant for region B.' }, session: adminA() })),
+    ).rejects.toMatchObject({ statusCode: 403 })
     const b = (await guidanceGet(ev({ method: 'GET', query: `region_id=${regionB}`, session: adminA() }))) as GuidanceResp
     expect(b.region_id).toBe(regionA)
-    expect(b.body).toBe('Forced into region A.')
+    expect(b.body).toBe('Region A text.')
     expect(await t.client.unsafe(`SELECT 1 FROM tagging_guidance WHERE region_id = '${regionB}'`)).toHaveLength(0)
   })
 

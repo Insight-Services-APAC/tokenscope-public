@@ -522,15 +522,13 @@ describe('unhomed cause split', () => {
 
   it('lands an unclassifiable §B arm in the residual and suppresses the split', async () => {
     const [{ def }] = await t.client<{ def: string }[]>`
-      SELECT pg_get_viewdef('v_finance_chargeback_month'::regclass, true) AS def`
+      SELECT pg_get_viewdef('v_bill_line'::regclass, true) AS def`
     const body = def.trim().replace(/;\s*$/, '')
+    const rebuild = (select: string) => t.client.unsafe(`CREATE OR REPLACE VIEW v_bill_line WITH (security_invoker = true) AS ${select}`)
     try {
-      await t.client.unsafe(`
-        CREATE OR REPLACE VIEW v_finance_chargeback_month AS
-        ${body}
-        UNION ALL
-        SELECT NULL::uuid, NULL::uuid, 'claude-code'::text, '2026-05-01'::date, 61::numeric`)
-      await t.client.unsafe(`ALTER VIEW v_finance_chargeback_month SET (security_invoker = true)`)
+      await rebuild(`SELECT * FROM (${body}) base
+        UNION ALL SELECT 'anthropic'::text, 'claude-code'::text, 'pool'::text, NULL::uuid, NULL::uuid, NULL::uuid,
+          DATE '2026-05-01', 'month'::text, 61::numeric, NULL::numeric, NULL::numeric, 'metered'::text, TRUE, TRUE, TRUE, TRUE, 0`)
 
       const broken = await computeUnhomedCauses(t.db, KO_MAY_WINDOW, MAY)
       expect(broken.unhomedUsd).toBe('204.000000')
@@ -541,8 +539,7 @@ describe('unhomed cause split', () => {
       expect(broken.residualUsd).toBe('61.000000')
       expect(broken.reconciles).toBe(false)
     } finally {
-      await t.client.unsafe(`CREATE OR REPLACE VIEW v_finance_chargeback_month AS ${body}`)
-      await t.client.unsafe(`ALTER VIEW v_finance_chargeback_month SET (security_invoker = true)`)
+      await rebuild(body)
     }
 
     const restored = await computeUnhomedCauses(t.db, KO_MAY_WINDOW, MAY)

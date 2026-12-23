@@ -151,7 +151,7 @@ interface TeamBlock {
     mover_sentence: string | null
     mover_teammate_id: string | null
     can_ask?: boolean
-    members: Record<string, { previous_usd: string; current_usd: string; change_pct: number | null }>
+    members: Record<string, { previous_usd: string; current_usd: string; change_pct: number | null; change_usd: string | null; incomplete?: true }>
   }
 }
 const page = async (who: string, code: string) =>
@@ -244,6 +244,35 @@ describe('POST team/ask', () => {
 
   it('rejects a body that is not a person id', async () => {
     expect(await statusOf(post(MGR, running, { teammate_id: 'nope' }))).toBe(400)
+  })
+})
+
+describe("a person whose usage had no price", () => {
+  const post = (b: unknown) => (askPost as (e: never) => Promise<unknown>)(ev('POST', MGR, 'EVD-NOPRICE', { body: b }) as never)
+
+  it('is never named as the cause of a rise, gets no change, and cannot be asked about one', async () => {
+    const code = 'EVD-NOPRICE'
+    const id = await mkProject(code, '2026-06-01T08:00:00Z', null)
+    await assign(id, MGR, 'manager')
+    await assign(id, DEV, 'member')
+    await assign(id, MATE, 'member')
+    await spend(id, DEV, '2026-07-05T10:00:00Z', '100.000000', 'Feature work')
+    await spend(id, MATE, '2026-07-06T10:00:00Z', '100.000000', 'Feature work')
+    await spend(id, DEV, '2026-08-03T10:00:00Z', '400.000000', 'Feature work')
+    await spend(id, MATE, '2026-08-04T10:00:00Z', '100.000000', 'Feature work')
+    expect((await page(MGR, code)).change!.mover_teammate_id).toBe(DEV)
+
+    await t.client`UPDATE attribution_record SET tool = 'codex', model = 'gpt-5', metadata = '{"cost_availability":"rate-unavailable"}'::jsonb
+      WHERE project_id = ${id}::uuid AND teammate_id = ${DEV}::uuid AND ts_event < '2026-08-01'`
+    const change = (await page(MGR, code)).change!
+    expect(change).toMatchObject({ mover_teammate_id: null, mover_sentence: null, can_ask: false })
+    expect(change.members[DEV]).toMatchObject({ current_usd: '400.00', change_pct: null, change_usd: null, incomplete: true })
+    expect(change.members[MATE]).toMatchObject({ change_pct: 0, change_usd: '0.00' })
+    expect(change.members[MATE]!.incomplete).toBeUndefined()
+
+    const refused = await post({ teammate_id: DEV, month: '2026-08' }).then(() => null, (e: { statusCode?: number; statusMessage?: string }) => e)
+    expect(refused?.statusCode).toBe(422)
+    expect(refused?.statusMessage).toContain('no price yet')
   })
 })
 

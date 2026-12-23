@@ -36,6 +36,10 @@ export const WORKER_LABELS: Readonly<Record<string, WorkerLabel>> = Object.freez
     title: 'Agent run cost',
     summary: 'Reads the daily cloud cost export and stores what each tagged agent cost per day. Does nothing until an export is set up.',
   },
+  'rate-refresh': {
+    title: 'List price refresh',
+    summary: 'Reads the public model price file and keeps the organisation rate cards at list price. Never changes a price a person set.',
+  },
   'privileged-identity-cleanup': {
     title: 'Excluded accounts check',
     summary: 'Finds people the directory-exclusion rules say should not be counted. Reports only unless an admin applies it.',

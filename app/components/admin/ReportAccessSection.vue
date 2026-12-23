@@ -197,8 +197,9 @@ function cancelRevoke() {
     <UiEyebrow>Reporting</UiEyebrow>
     <h2 class="text-lg font-bold text-carbon mt-1 mb-1">Report access</h2>
     <p class="text-xs text-carbon-3 mb-4 leading-relaxed">
-      Everyone already sees reports by their role: an Admin sees the whole company; everyone else sees
-      their own region plus whichever Business Units their own position covers. Here you can give one
+      Everyone already sees reports by their role: an Admin sees the whole company; a Region admin sees
+      every region but not the finance pack; everyone else sees their own region plus whichever
+      Business Units their own position covers. Here you can give one
       teammate whose role does not reach that far company-wide reporting. Each grant is for that one
       person and can have an end date. It never changes anyone else's access or their role.
     </p>

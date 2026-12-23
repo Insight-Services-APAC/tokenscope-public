@@ -57,14 +57,19 @@ interface AcrossResp {
   regionCards: { displayName: string; anthropicChargeableUsd: number }[]
 }
 
-const injectNullToolRow = async (view: string, unionRow: string) => {
-  const [row] = await t.client<{ def: string }[]>`SELECT pg_get_viewdef(${view}::regclass, true) AS def`
+// why(invariant): the source tables forbid a NULL product, so the rows are planted in the bill view the readers share.
+const injectNullProductRows = async (...rows: string[]) => {
+  const [row] = await t.client<{ def: string }[]>`SELECT pg_get_viewdef('v_bill_line'::regclass, true) AS def`
   await t.client.unsafe(
-    `CREATE OR REPLACE VIEW ${view} WITH (security_invoker = true) AS
+    `CREATE OR REPLACE VIEW v_bill_line WITH (security_invoker = true) AS
      SELECT * FROM (${row!.def.replace(/;\s*$/, '')}) base
-     UNION ALL ${unionRow}`,
+     UNION ALL ${rows.join(' UNION ALL ')}`,
   )
 }
+
+const nullLine = (held: 'person' | 'pool', teammate: string | null, unit: string | null, day: string, usd: number): string =>
+  `SELECT 'anthropic'::text, NULL::text, '${held}'::text, ${teammate ? `'${teammate}'` : 'NULL'}::uuid, ${unit ? `'${unit}'` : 'NULL'}::uuid,
+     '${REGION_ID}'::uuid, DATE '${day}', 'day'::text, ${usd}::numeric, 0::numeric, NULL::numeric, 'metered'::text, TRUE, TRUE, TRUE, TRUE, 0`
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -98,15 +103,10 @@ beforeAll(async () => {
   await spend('2026-06-10', 8)
   await buildUsageRollup(t.db)
 
-  await injectNullToolRow(
-    'v_finance_chargeback_month',
-    `SELECT '${BU_ID}'::uuid, '${REGION_ID}'::uuid, NULL::text, DATE '2026-07-01', 3::numeric
-     UNION ALL SELECT '${BU_ID}'::uuid, '${REGION_ID}'::uuid, NULL::text, DATE '2026-06-01', 4::numeric
-     UNION ALL SELECT NULL::uuid, '${REGION_ID}'::uuid, NULL::text, DATE '2026-05-01', 3.21::numeric`,
-  )
-  await injectNullToolRow(
-    'v_finance_bill_chargeback',
-    `SELECT '${CAROL_ID}'::uuid, DATE '2026-05-08', NULL::text, NULL::uuid, '${REGION_ID}'::uuid, 3.21::numeric, 0::numeric`,
+  await injectNullProductRows(
+    nullLine('pool', null, BU_ID, '2026-07-01', 3),
+    nullLine('pool', null, BU_ID, '2026-06-01', 4),
+    nullLine('person', CAROL_ID, null, '2026-05-08', 3.21),
   )
 
   const [{ id: cycleId }] = await t.client<{ id: string }[]>`INSERT INTO placement_check_cycle DEFAULT VALUES RETURNING id::text AS id`

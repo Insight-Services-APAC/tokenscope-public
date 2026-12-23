@@ -366,6 +366,32 @@ describe('copilot-pool-bill Wave-0 invariants', () => {
     expect(await openCopilotConditions('copilot-bill-unsettled', 'org-name-mismatch')).toHaveLength(0)
   })
 
+  it('(6b) one organisation under its old and its new name in one report is one row, with both parts', async () => {
+    const [ext] = await t.client<{ e: string }[]>`SELECT external_org_id AS e FROM provider_org WHERE id = ${orgGamma}::uuid`
+    const report: GithubBillingUsageReport = {
+      usageItems: [item(ext!.e, LICENSE, { net: 200, quantity: 4 }), item('Gamma Display', LICENSE, { net: 300, quantity: 6 })],
+    }
+    const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub(report) })
+    expect(res.enterprisesErrored).toBe(0)
+    const rows = await t.client<{ org: string; license: string; seats: string }[]>`
+      SELECT provider_org_id::text AS org, license_net_usd::text AS license, seats::text AS seats FROM copilot_pool_bill`
+    expect(rows.map((r) => [r.org, Number(r.license), Number(r.seats)])).toEqual([[orgGamma, 500, 10]])
+  })
+
+  it('(6c) an organisation named twice is exempt when either of its names is', async () => {
+    await t.client`UPDATE provider_org SET display_name = 'Partner Display' WHERE external_org_id = 'partner-demo'`
+    try {
+      for (const names of [['partner-demo', 'Partner Display'], ['Partner Display', 'partner-demo']]) {
+        const report: GithubBillingUsageReport = { usageItems: names.map((n) => item(n, LICENSE, { net: 100, quantity: 2 })) }
+        const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub(report) })
+        expect(res.orgsExemptSkipped).toBe(1)
+        expect(res.orgRowsWritten).toBe(0)
+      }
+    } finally {
+      await t.client`UPDATE provider_org SET display_name = 'partner-demo' WHERE external_org_id = 'partner-demo'`
+    }
+  })
+
   it('(7) MEDIUM-2: registered orgs exist but NO bill org matches any → loud org-name-mismatch alert (not a silent all-residual)', async () => {
     const report: GithubBillingUsageReport = {
       usageItems: [item('Totally Unknown Org', LICENSE, { net: 100, quantity: 5 })],

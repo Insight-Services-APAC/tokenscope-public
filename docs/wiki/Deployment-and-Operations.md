@@ -119,6 +119,18 @@ Infra (Bicep) and image rolls are separate cycles:
   apply always get a build that passed. On failure the workflow rolls the app
   back to the image it ran before (pinned by digest where the registry is
   readable) and leaves `latest` alone.
+- **Going back to an earlier version.** Migrations stay applied. When you go back to a version from before OpenAI's
+  bill was read (1.0.13 or earlier), run this once against the database after the older version is up, and again
+  after you upgrade. The next worker run then rebuilds those months; without it the older version counts OpenAI's
+  amounts as Anthropic's.
+
+  ```sql
+  INSERT INTO billed_unit_dirty (month, scope)
+  SELECT date_trunc('month', day)::date, 'bill' FROM billed_unit_daily WHERE tool = 'codex' OR tool LIKE 'openai-%'
+  UNION
+  SELECT date_trunc('month', usage_day)::date, 'bill' FROM openai_workspace_bill_day
+  ON CONFLICT (month, scope) DO UPDATE SET marked_at = now();
+  ```
 - The deployment identity needs **Owner** on the resource group, because the
   template creates role assignments.
 

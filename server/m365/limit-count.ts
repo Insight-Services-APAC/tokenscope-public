@@ -36,13 +36,21 @@ export async function limitRead(db: Db): Promise<M365LimitRead> {
   return readOf(r)
 }
 
+// why(invariant): the last day of the month Microsoft gave credits per person for; null means the per-person read has given nothing, so no figure built on it is known.
+export const lastPeopleDaySql = (monthStart: string, lastDay: string): SQL => sql`(
+  SELECT max(ud.day)::text FROM m365_user_day ud
+   WHERE ud.state IN ('provisional', 'complete') AND ud.day >= ${monthStart}::date AND ud.day <= ${lastDay}::date)`
+
+// why(invariant): the last day alone does not say the days before it came too, so a figure that runs to it carries this count beside it.
+export const peopleDaysGivenSql = (monthStart: string, lastDay: string): SQL => sql`(
+  SELECT count(*)::int FROM m365_user_day ud
+   WHERE ud.state IN ('provisional', 'complete') AND ud.day >= ${monthStart}::date AND ud.day <= ${lastDay}::date)`
+
 // why(perf): the policy read and the settled day are one statement, because the Microsoft page has a fixed statement budget.
 async function limitReadAndAsOf(db: Db, monthStart: string, lastDay: string): Promise<{ read: M365LimitRead; asOf: string | null }> {
   const [r] = [
     ...(await db.execute<ReadRow & { as_of: string | null }>(sql`
-      SELECT ${READ_COLUMNS},
-             (SELECT max(day)::text FROM m365_user_day
-               WHERE state IN ('provisional', 'complete') AND day >= ${monthStart}::date AND day <= ${lastDay}::date) AS as_of
+      SELECT ${READ_COLUMNS}, ${lastPeopleDaySql(monthStart, lastDay)} AS as_of
         FROM (SELECT 1) one
         LEFT JOIN m365_policy_read pr ON pr.key = 'policy'`)),
   ]
@@ -50,11 +58,7 @@ async function limitReadAndAsOf(db: Db, monthStart: string, lastDay: string): Pr
 }
 
 export async function limitAsOf(db: Db, monthStart: string, lastDay: string): Promise<string | null> {
-  const [r] = [
-    ...(await db.execute<{ d: string | null }>(sql`
-      SELECT max(day)::text AS d FROM m365_user_day
-       WHERE state IN ('provisional', 'complete') AND day >= ${monthStart}::date AND day <= ${lastDay}::date`)),
-  ]
+  const [r] = [...(await db.execute<{ d: string | null }>(sql`SELECT ${lastPeopleDaySql(monthStart, lastDay)} AS d`))]
   return r?.d ?? null
 }
 

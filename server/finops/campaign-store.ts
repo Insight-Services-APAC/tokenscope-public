@@ -8,8 +8,7 @@ import { finopsCampaign } from '../../drizzle/schema/finops-campaign'
 import { recordAuditEvent } from '../db/audit'
 import { clientAddress } from '../utils/client-address'
 import type { Session } from '../utils/auth'
-import { canViewFinops } from '../../shared/auth/roles'
-import { FINOPS_MIN_GROUP } from '../../shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE } from '../../shared/finops/levers'
 import type { ServerClock } from '../../shared/reports/clock'
 import type { CampaignAnnotation, CampaignAudience } from '../../shared/finops/campaigns'
 import {
@@ -21,7 +20,7 @@ import {
   type CampaignShapeIssue,
 } from '../../shared/schemas/finops-campaign'
 import { audienceColumns, lockCampaignRow, toCampaignRow, type CampaignRow } from './campaign-rows'
-import { describeAudience } from './campaign-audience'
+import { COUNTED_PERSON, OPENS_FINOPS, describeAudience } from './campaign-audience'
 import { computeInSavepoint, storeCampaignResult } from './campaign-result'
 
 type Db = PostgresJsDatabase<typeof schema>
@@ -200,14 +199,14 @@ function campaignNotFound(): never {
 
 async function assertOwner(db: Db, ownerId: string): Promise<void> {
   const [owner] = [
-    ...(await db.execute<{ role: string; is_active: boolean; provisional: boolean }>(sql`
-      SELECT role, is_active, provisional FROM teammate WHERE id = ${ownerId}::uuid LIMIT 1`)),
+    ...(await db.execute<{ allowed: boolean }>(sql`
+      SELECT (${COUNTED_PERSON} AND ${OPENS_FINOPS}) AS allowed FROM teammate t WHERE t.id = ${ownerId}::uuid LIMIT 1`)),
   ]
-  if (!owner || !owner.is_active || owner.provisional || !canViewFinops(owner.role))
+  if (owner?.allowed !== true)
     refuse({
       status: 422,
       title: 'Owner not allowed',
-      detail: 'The owner must be an active person with the FinOps role or an Admin.',
+      detail: 'The owner must be an active person with FinOps access or an Admin.',
     })
 }
 
@@ -219,11 +218,11 @@ async function assertAudience(db: Db, audience: CampaignAudience, at: string): P
       title: 'Audience not found',
       detail: 'That audience was not found: its region, Business Unit, project or manager does not exist.',
     })
-  if (ref.members < FINOPS_MIN_GROUP)
+  if (ref.members < CAMPAIGN_MIN_AUDIENCE)
     refuse({
       status: 422,
       title: 'Audience too small',
-      detail: `The audience has ${ref.members} ${ref.members === 1 ? 'person' : 'people'} today. A campaign needs at least ${FINOPS_MIN_GROUP}, so that no one person's figures can be picked out.`,
+      detail: `The audience has ${ref.members} ${ref.members === 1 ? 'person' : 'people'} today. A campaign needs at least ${CAMPAIGN_MIN_AUDIENCE}, so that no one person's figures can be picked out.`,
     })
 }
 

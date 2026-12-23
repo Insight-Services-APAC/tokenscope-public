@@ -53,7 +53,7 @@ const callerIsOrgWide = computed(
 const grantableRoles = computed<Role[]>(() =>
   callerIsOrgWide.value
     ? [...SELECTABLE_ROLES]
-    : SELECTABLE_ROLES.filter((r) => r !== 'platform-admin' && r !== 'finops'),
+    : SELECTABLE_ROLES.filter((r) => r !== 'platform-admin'),
 )
 
 useModalA11y({

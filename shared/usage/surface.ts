@@ -1,6 +1,6 @@
 import type { ProviderSurfaceAdapter } from './lanes'
 
-import { CODEX_LABEL, CODEX_TOOL } from './openai-surface'
+import { CODEX_LABEL, CODEX_TOOL, OPENAI_BILL_LABELS } from './openai-surface'
 
 export const CLAUDE_CODE_TOOL = 'claude-code'
 
@@ -60,7 +60,7 @@ export const CLAUDE_TOOL_LABELS: Readonly<Record<string, string>> = {
 
 export function toolLabel(tool: string): string {
   if (tool === CODEX_TOOL) return CODEX_LABEL
-  return CLAUDE_TOOL_LABELS[tool] ?? tool
+  return CLAUDE_TOOL_LABELS[tool] ?? OPENAI_BILL_LABELS[tool] ?? tool
 }
 
 export const claudeSurfaceAdapter = {

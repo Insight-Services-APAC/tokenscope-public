@@ -1,11 +1,18 @@
 import { sql, type SQL } from 'drizzle-orm'
 import { CLAUDE_CODE_TOOL, NON_CODE_CLAUDE_TOOLS } from './surface'
-import { COPILOT_AGENT_TOOL, COPILOT_APP_TOOL, COPILOT_CLI_TOOL } from './github-surface'
+import {
+  COPILOT_AGENT_TOOL,
+  COPILOT_APP_TOOL,
+  COPILOT_CLI_TOOL,
+  GITHUB_ALL_CHARGEBACK_LANES,
+} from './github-surface'
 import { M365_COPILOT_TOOL } from './microsoft-surface'
-import { CODEX_TOOL } from './openai-surface'
+import { CODEX_TOOL, OPENAI_BILL_PRODUCTS } from './openai-surface'
 import { laneListSql } from './vendor'
-import { EXPOSURE_PROVIDER_FAMILY, type ProviderFamily } from './provider-family'
-export { providerOfFamily } from './provider-family'
+import type { PracticeHabit } from '../finops/practice'
+import { AI_TOOL_LABEL, aiToolClassOf, type AiToolClass } from './me-ai-budget'
+import { EXPOSURE_PROVIDER_FAMILY, type PracticeSource, type ProviderFamily } from './provider-family'
+export { providerOfFamily, TOOL_ROW_RULES } from './provider-family'
 
 export type SourceKey =
   | 'claude-code'
@@ -33,6 +40,14 @@ export interface CapabilityCopy {
   unbandedNote?: string | null
 }
 
+// why(provider): how the public price file (server/rate-refresh/source.ts) names this source's models; the first group of modelId is the id a rate line carries.
+export interface PriceFileEntry {
+  provider: string
+  modelId: RegExp
+  // why(provider): the file may list Copilot models with no price, so only a source whose usage is priced from its lines must be in a whole file.
+  required: boolean
+}
+
 export interface ProviderCapability {
   key: SourceKey
   label: string
@@ -48,6 +63,7 @@ export interface ProviderCapability {
   taggable: boolean
   defaultActivity: string | null
   chargeable: Chargeable
+  priceFile: PriceFileEntry | null
   copy: CapabilityCopy
 }
 
@@ -79,6 +95,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: true,
     defaultActivity: null,
     chargeable: 'always',
+    priceFile: { provider: 'anthropic', modelId: /^(claude-[a-z0-9.-]{1,100})$/, required: true },
     copy: NO_COPY,
   },
   // why(provider): arm 3 of the complete-usage view (0258): non-Code tools are provider usage only, model NULL with reason surface-remainder, never taggable (surface.ts INGEST_ONLY_USAGE_TOOLS).
@@ -97,6 +114,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: false,
     defaultActivity: null,
     chargeable: 'always',
+    priceFile: null,
     copy: { ...NO_COPY, dayGrainRemainder: 'Provider cost reported without a model for this surface.' },
   },
   // why(provider): GitHub billing items (copilot-model-money.ts) price each model per surface on a billed day; the metrics report is day grain with no model (model-attribution.ts provider-day-grain); mode comes from the org (billed-classes.ts isChargeableRow).
@@ -115,6 +133,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: true,
     defaultActivity: null,
     chargeable: 'per-org-mode',
+    priceFile: { provider: 'github_copilot', modelId: /^github_copilot\/([a-z0-9][a-z0-9.-]{0,100})$/, required: false },
     copy: COPILOT_COPY,
   },
   // why(provider): a code-review row of the rest-of-day table carries no session (spendBySurface); design §5 sets the default activity.
@@ -133,6 +152,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: false,
     defaultActivity: 'review',
     chargeable: 'per-org-mode',
+    priceFile: null,
     copy: COPILOT_COPY,
   },
   // why(provider): copilot-agent is its own lane tool (github-surface.ts), a taggable unaccounted row on its own surface (0243), never OTel-joined.
@@ -151,9 +171,10 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: true,
     defaultActivity: null,
     chargeable: 'per-org-mode',
+    priceFile: null,
     copy: COPILOT_COPY,
   },
-  // why(provider): codex threads give a model per thread, priced from the rate card (openai-surface.ts, codex-pricing.ts); not a billed lane (billed-classes.ts BilledProvider has no OpenAI).
+  // why(provider): codex threads give a model per thread, priced from the rate card (openai-surface.ts, codex-pricing.ts). The usage is never charged; OpenAI's bill is a separate read (BILL_PROVIDERS).
   codex: {
     key: 'codex',
     label: 'OpenAI Codex',
@@ -169,6 +190,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: true,
     defaultActivity: null,
     chargeable: 'never',
+    priceFile: { provider: 'openai', modelId: /^((?:gpt-|codex|o\d)[a-z0-9.-]{0,100})$/, required: true },
     copy: {
       ...NO_COPY,
       notChargeable: 'OpenAI Codex usage is estimated from the rate card; no provider bill is read for it.',
@@ -191,11 +213,78 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     taggable: false,
     defaultActivity: null,
     chargeable: 'never',
+    priceFile: null,
     copy: { ...NO_COPY, notChargeable: 'Microsoft 365 Copilot is shown as an indicative amount and is not charged back.' },
   },
 }
 
+const CLAUDE_REQUESTS = { source: 'Claude Code request telemetry' }
+const COPILOT_REQUESTS = { source: 'Copilot CLI usage records' }
+const CODEX_THREADS = { source: 'Codex telemetry' }
+
+export type HabitData = { source: string } | { missing: string }
+type PracticeData = Readonly<Record<PracticeHabit, HabitData> & { 'cache-hit-rate': { source: string } }>
+
+// why(provider): `missing` says what TokenScope does not record. "Not given by this tool" is written only where the tool's documentation or a real sample proves it; no gap here has that proof.
+export const PRACTICE_DATA: Readonly<Record<PracticeSource, PracticeData>> = {
+  'claude-code': {
+    'model-routing': CLAUDE_REQUESTS,
+    'subagent-model': CLAUDE_REQUESTS,
+    'context-full': { missing: 'TokenScope does not read how full the context window is in Claude Code.' },
+    'cache-churn': CLAUDE_REQUESTS,
+    'cache-reuse': CLAUDE_REQUESTS,
+    'output-heavy': CLAUDE_REQUESTS,
+    'tool-surface': { missing: 'TokenScope does not read how many MCP servers or tools Claude Code loads.' },
+    'long-tasks': { missing: 'TokenScope does not read how many turns a Claude Code task takes.' },
+    'cache-hit-rate': CLAUDE_REQUESTS,
+  },
+  'copilot-interactive': {
+    'model-routing': COPILOT_REQUESTS,
+    'subagent-model': { missing: "TokenScope records a Copilot subagent's requests as the person's own, so it cannot tell them apart." },
+    'context-full': COPILOT_REQUESTS,
+    'cache-churn': COPILOT_REQUESTS,
+    'cache-reuse': COPILOT_REQUESTS,
+    'output-heavy': { missing: 'Copilot credits are recorded for a whole request, so TokenScope cannot tell what the output cost.' },
+    'tool-surface': COPILOT_REQUESTS,
+    'long-tasks': COPILOT_REQUESTS,
+    'cache-hit-rate': COPILOT_REQUESTS,
+  },
+  codex: {
+    'model-routing': CODEX_THREADS,
+    'subagent-model': { missing: 'TokenScope does not record which Codex threads a subagent ran.' },
+    'context-full': { missing: 'TokenScope does not read how full the context window is in Codex.' },
+    'cache-churn': { missing: 'TokenScope has no count of what Codex writes to cache.' },
+    'cache-reuse': CODEX_THREADS,
+    'output-heavy': { missing: 'TokenScope does not split the cost of a Codex thread into input and output.' },
+    'tool-surface': { missing: 'TokenScope does not read how many MCP servers or tools Codex loads.' },
+    'long-tasks': { missing: 'TokenScope does not read how many turns a Codex task takes.' },
+    'cache-hit-rate': CODEX_THREADS,
+  },
+}
+
+// why(provider): Copilot's inputTokens is the call's whole prompt, cache reads and cache writes included (GitHub's Copilot SDK, assistant.usage); every other tool sends fresh input.
+export const WHOLE_PROMPT_INPUT_TOOL = COPILOT_CLI_TOOL
+// why(provider): a usage row with no tool was stored before tools were named, when Claude Code was the only one.
+export const UNNAMED_TOOL = CLAUDE_CODE_TOOL
+
 export const SOURCE_KEYS = Object.keys(PROVIDER_CAPABILITIES) as SourceKey[]
+
+export type ToolBadge = 'CC' | 'Cop' | 'CopAgent' | 'Codex' | 'Mixed'
+
+// why(invariant): a tool with no badge of its own is named in words, never shown under another tool's badge.
+export const TOOL_BADGE: Readonly<Record<string, ToolBadge>> = {
+  [CLAUDE_CODE_TOOL]: 'CC',
+  [COPILOT_CLI_TOOL]: 'Cop',
+  [COPILOT_AGENT_TOOL]: 'CopAgent',
+  [CODEX_TOOL]: 'Codex',
+  mixed: 'Mixed',
+}
+
+// why(provider): Microsoft meters credits and reports no tokens, so a stored zero for its days was never measured.
+export function reportsNoTokens(tool: string): boolean {
+  const keys = sourcesOfTool(tool)
+  return keys.length > 0 && keys.every((k) => PROVIDER_CAPABILITIES[k].tokens === 'none')
+}
 
 export function capabilityOf(key: SourceKey): ProviderCapability {
   return PROVIDER_CAPABILITIES[key]
@@ -227,6 +316,9 @@ const unique = (xs: readonly string[]): string[] => [...new Set(xs)]
 export const toolsOfFamily = (family: ProviderFamily): string[] =>
   unique(SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].family === family).flatMap((k) => PROVIDER_CAPABILITIES[k].tools))
 
+// why(invariant): usage is told apart by the table's own tools, never as "everything else". A Claude surface the table does not know is stored as claude-other (mapProductToTool), which it lists, so its usage still counts.
+export const usageOfFamily = (family: ProviderFamily, column: SQL): SQL => sql`${column} IN (${laneListSql(toolsOfFamily(family))})`
+
 export const PROVIDER_DAY_GRAIN_TOOLS: readonly string[] = unique([
   ...SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].family === 'copilot' || PROVIDER_CAPABILITIES[k].family === 'm365')
     .flatMap((k) => PROVIDER_CAPABILITIES[k].tools)
@@ -238,6 +330,20 @@ export const INGEST_ONLY_TOOLS: readonly string[] = unique(PROVIDER_CAPABILITIES
 export const providerDayGrainToolsSql = (): SQL => laneListSql(PROVIDER_DAY_GRAIN_TOOLS)
 export const ingestOnlyToolsSql = (): SQL => laneListSql(INGEST_ONLY_TOOLS)
 export const toolsSql = (key: SourceKey): SQL => sql`${laneListSql(PROVIDER_CAPABILITIES[key].tools)}`
+
+// why(provider): only a tool priced from the rate card can have tokens with no price yet; a row of any other tool with tokens and no dollars is a real zero.
+export const rateCardToolsSql = (): SQL => laneListSql(PROVIDER_CAPABILITIES.codex.tools)
+// why(provider): a tool measured in credits an admin sets a price for has no dollars until that price exists.
+export const isCreditPriced = (source: SourceKey): boolean => source === 'm365-copilot'
+
+export const creditPricedToolsSql = (): SQL => laneListSql(PROVIDER_CAPABILITIES['m365-copilot'].tools)
+
+// why(provider): a session of these tools can hold no price of its own (GitHub priced the day, or the model has no rate), so a session at $0 is unknown, not free.
+export const sessionPriceMayBeMissingSql = (): SQL =>
+  laneListSql([...SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].sessionCost === 'credits-per-request').flatMap((k) => PROVIDER_CAPABILITIES[k].tools), ...PROVIDER_CAPABILITIES.codex.tools])
+
+// why(provider): these tools are priced per request from a rate card, so one session can hold requests with a price and requests without.
+export const sessionPriceMayBePartial = (tool: string): boolean => (PROVIDER_CAPABILITIES.codex.tools as readonly string[]).includes(tool)
 
 const sourcesOf = (family: ProviderFamily): ProviderCapability[] =>
   SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].family === family).map((k) => PROVIDER_CAPABILITIES[k])
@@ -296,4 +402,55 @@ export function exposureNote(provider: string, what: { dayGrain: boolean; unplac
   return null
 }
 
+export type BillProvider = 'anthropic' | 'github' | 'microsoft' | 'openai'
+
+// why(provider): who sends each bill; a product is the tool key a bill line carries. unpricedLines: the provider can leave a line without a price, so its incomplete amount is a floor or unknown; another provider's incomplete bill is one still settling. invoice: false when what TokenScope reads is priced usage and not the invoice, so its amounts are called priced, never invoiced.
+export const BILL_PROVIDERS: Readonly<Record<BillProvider, { label: string; products: readonly string[]; unpricedLines: boolean; invoice: boolean }>> = {
+  anthropic: { label: 'Anthropic', products: [CLAUDE_CODE_TOOL, ...NON_CODE_CLAUDE_TOOLS], unpricedLines: false, invoice: true },
+  github: { label: 'GitHub', products: GITHUB_ALL_CHARGEBACK_LANES, unpricedLines: false, invoice: true },
+  microsoft: { label: 'Microsoft', products: [M365_COPILOT_TOOL], unpricedLines: false, invoice: true },
+  openai: { label: 'OpenAI', products: OPENAI_BILL_PRODUCTS, unpricedLines: true, invoice: false },
+}
+
+export const OPENAI_BILL_PROVIDER = 'openai' as const satisfies BillProvider
+
+// why(invariant): a bill row whose product no provider lists ('other', or a Claude surface added later) came from the per-person Anthropic bill, the only source of such rows.
+export const UNLISTED_BILL_PROVIDER: BillProvider = 'anthropic'
+
+export const BILL_PROVIDER_KEYS = Object.keys(BILL_PROVIDERS) as BillProvider[]
+
+// why(invariant): null for a product no bill is known to carry, so a caller decides what an unknown product is instead of it becoming a provider by default.
+export const billProviderOfProduct = (product: string): BillProvider | null =>
+  BILL_PROVIDER_KEYS.find((p) => BILL_PROVIDERS[p].products.includes(product)) ?? null
+
+export const billProviderOfRow = (product: string): BillProvider => billProviderOfProduct(product) ?? UNLISTED_BILL_PROVIDER
+
+export function billProviderCaseSql(column: SQL): SQL {
+  const listed = BILL_PROVIDER_KEYS.filter((p) => p !== UNLISTED_BILL_PROVIDER)
+  // bounded-by: BILL_PROVIDERS
+  const whens = sql.join(listed.map((p) => sql`WHEN ${column} IN (${laneListSql(BILL_PROVIDERS[p].products)}) THEN ${p}::text`), sql` `)
+  return sql`CASE ${whens} ELSE ${UNLISTED_BILL_PROVIDER}::text END`
+}
+
 export const exposureToolsSql = (provider: string): SQL => laneListSql(exposureSourcesOf(provider).flatMap((k) => PROVIDER_CAPABILITIES[k].tools))
+
+// why(provider): Claude Code's money comes from the person's own device, so a late Anthropic report leaves only part of Claude's figures behind; every Copilot figure waits for GitHub's report.
+export function providerFeedName(provider: string): { name: string; part?: true } | null {
+  const family = exposureFamilyOf(provider)
+  if (family === null) return null
+  return {
+    name: AI_TOOL_LABEL[aiToolClassOf(toolsOfFamily(family)[0]!)],
+    ...(sourcesOf(family).some((c) => c.moneyGrain === 'session') ? { part: true as const } : {}),
+  }
+}
+
+export type ToolDetailKind = 'context-bands' | 'engagement'
+
+// why(provider): beyond its amount, models and sessions, only Anthropic reports context-window bands and web searches, and only GitHub reports suggestions, languages and surfaces.
+export const TOOL_DETAIL_KIND: Readonly<Record<AiToolClass, ToolDetailKind | null>> = {
+  claude: 'context-bands',
+  'github-copilot': 'engagement',
+  'm365-copilot': null,
+  codex: null,
+  other: null,
+}

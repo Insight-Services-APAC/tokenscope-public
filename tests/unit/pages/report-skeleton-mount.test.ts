@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref, computed, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
+import { fmtUtcDay } from '../../../app/composables/useFormat'
 import ConsumptionPage from '../../../app/pages/usage/index.vue'
 import ProjectsPage from '../../../app/pages/projects/index.vue'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
@@ -51,6 +52,7 @@ function stubGlobals(fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) 
   vi.stubGlobal('fmtPct', (v: number) => `${Math.round(v * 100)}%`)
   vi.stubGlobal('fmtTokens', FORMAT_MOCKS.fmtTokens)
   vi.stubGlobal('fmtTimeAgo', FORMAT_MOCKS.fmtTimeAgo)
+  vi.stubGlobal('fmtUtcDay', fmtUtcDay)
   vi.stubGlobal('useReportState', () => ({
     month: ref<string | null>(null),
     from: ref<string | null>(null),
@@ -128,7 +130,7 @@ describe('/projects — ReportSkeleton replaces Loading… (D13)', () => {
 })
 
 const projectPayload = {
-  project: { id: 'p1', code: 'ACME-1', display_name: 'Acme Platform', type: 'billable', wbs_code: null, end_date: null, ended: false },
+  project: { id: '9a1e0000-0000-4000-8000-000000000001', code: 'ACME-1', display_name: 'Acme Platform', type: 'billable', wbs_code: null, end_date: null, ended: false },
   viewer: { role: 'member', access: 'member', budget_allocation_id: null },
   window: {
     from: '2026-08-01',
@@ -140,20 +142,6 @@ const projectPayload = {
   },
   budget: { window_cost_usd: '165.00', allocation_usd: '500.00' },
   velocity: { current_week_usd: '10.00', trailing_mean_usd: '10.00', delta_pct: 0, is_flagged: false },
-  series_by_model: [],
-  mix: { by_model: [], by_activity: [] },
-  hero: {
-    active_members: 1,
-    assigned_members: 2,
-    deltas: {
-      basis: 'vs last month',
-      empty_reason: 'too early to compare',
-      spend_pct: null,
-      burn_pct: null,
-      active_members_abs: null,
-      untagged_pct: null,
-    },
-  },
   lane_coverage: {
     otel_usd: '120.00',
     reconciled_usd: '45.00',
@@ -162,9 +150,8 @@ const projectPayload = {
     member_ingest_only_usd: '0.00',
     member_ingest_only_tools: [],
   },
-  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2, concentration_top2_share: null },
+  team: { members: [], assigned: [], assigned_usd: '0.00', assigned_people: 0, member_count: 2 },
   untagged_pressure: { conversations: 0, cost_usd: '0.00', tokens: 0 },
-  page_freshness: { aggregate_minutes_ago: 14 },
   providerStates: [{ vendor: 'anthropic', state: 'estimated', closeRun: false }],
   coverage: null,
 }

@@ -94,7 +94,9 @@ export function disownedLedgerCellsForPeopleSql(
 export function disownedLedgerCellsSql(
   teammateId: string,
   window: { startIso: string; endIso: string },
+  tier?: 'tier-2',
 ): SQL {
+  const ofTier = tier === undefined ? sql`` : sql` AND ar.fidelity_tier = ${tier}`
   // why(perf): the read starts from the person's few open quarantines and reaches the ledger through its session and instance indexes, so a heavy month is never scanned for them; the conversation key is split into its two arms because the COALESCE form cannot use either index.
   // why(invariant): the conversations are distinct before the join, because a conversation can hold an open quarantine row per instance and must be subtracted once.
   return sql`
@@ -108,7 +110,7 @@ export function disownedLedgerCellsSql(
         FROM q JOIN attribution_record ar ON ar.claude_session_id = q.conversation_id
        WHERE ar.teammate_id = ${teammateId}::uuid
          AND ar.ts_event >= ${window.startIso}::timestamptz
-         AND ar.ts_event <  ${window.endIso}::timestamptz
+         AND ar.ts_event <  ${window.endIso}::timestamptz${ofTier}
       UNION ALL
       SELECT ar.ts_event, ar.tool, ar.model, ar.token_type, ar.query_source, ar.tokens, ar.cost_usd
         FROM q JOIN attribution_record ar
@@ -116,7 +118,7 @@ export function disownedLedgerCellsSql(
        WHERE ar.claude_session_id IS NULL
          AND ar.teammate_id = ${teammateId}::uuid
          AND ar.ts_event >= ${window.startIso}::timestamptz
-         AND ar.ts_event <  ${window.endIso}::timestamptz
+         AND ar.ts_event <  ${window.endIso}::timestamptz${ofTier}
     )
     SELECT (ts_event AT TIME ZONE 'UTC')::date::text AS day,
            tool, model, token_type, query_source,

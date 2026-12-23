@@ -9,8 +9,9 @@ const props = withDefaults(
     modelValue?: ReportLane
     captions?: Record<ReportLane, string>
     showCaption?: boolean
+    showQualifier?: boolean
   }>(),
-  { modelValue: undefined, captions: undefined, showCaption: true },
+  { modelValue: undefined, captions: undefined, showCaption: true, showQualifier: true },
 )
 const emit = defineEmits<{ 'update:modelValue': [ReportLane] }>()
 
@@ -53,7 +54,7 @@ function select(lane: ReportLane) {
         @click="select(l.key)"
       >
         {{ l.label }}
-        <span class="text-carbon-3 font-normal">· {{ l.qualifier }}</span>
+        <span v-if="showQualifier" class="text-carbon-3 font-normal">· {{ l.qualifier }}</span>
       </button>
     </div>
     <p

@@ -207,14 +207,14 @@ describe('ScopeRegionalView — the four exclusive states', () => {
       { key: 'x', label: 'Unit X', value: 980 },
       { key: 'y', label: 'Unit Y', value: 20 },
     ]
-    const text = (partial: boolean) =>
+    const text = (partial: boolean, incomplete = false) =>
       mount(ScopeRegionalView, {
         props: {
           ...baseProps,
           lane: 'chargeback',
           pending: false,
           report: makeReport({
-            chargebackByCostCentre: rank,
+            chargebackByCostCentre: rank.map((r) => (incomplete ? { ...r, chargeIncomplete: true as const } : r)),
             copilot: { ...makeReport().copilot, partialMonthUnavailable: partial },
           }),
         },
@@ -222,6 +222,7 @@ describe('ScopeRegionalView — the four exclusive states', () => {
       }).find('[data-testid="regional-opening"]').text()
     expect(text(false)).toContain('makes up 98% of it')
     expect(text(true)).not.toContain('makes up')
+    expect(text(false, true)).not.toContain('makes up')
   })
 
   it('requirement 5: every provider clock survives, inside the ONE notes disclosure', () => {

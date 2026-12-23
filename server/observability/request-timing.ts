@@ -1,6 +1,14 @@
 // why(security): Server-Timing carries durations and counts only, never SQL text.
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { H3Event } from 'h3'
+import {
+  documentStoreOf,
+  documentTimingComponents,
+  isDocumentRequest,
+  recordSsrFetch,
+  type SsrFetchTiming,
+} from './document-timing'
+import { keepServed } from './request-record'
 
 export interface RequestTimingStore {
   dbMs: number
@@ -11,6 +19,8 @@ export interface RequestTimingStore {
   reads?: { label: string; ms: number; bytes?: number }[]
   readCounters?: Map<string, number>
   waves?: { ms: number; sqlMs: number; reads: number; parseMs?: number; bytes?: number }[]
+  fetches?: SsrFetchTiming[]
+  renderStartedAt?: number
 }
 
 export const requestTimingStorage = new AsyncLocalStorage<RequestTimingStore>()
@@ -161,23 +171,71 @@ export function appendServerTiming(event: H3Event, component: string): void {
 export function wrapAppHandlerWithTiming<
   T extends (event: H3Event) => unknown,
 >(handler: T): (event: H3Event) => unknown {
-  return (event: H3Event) => {
-    if (process.env.NUXT_SERVER_TIMING === 'off') return handler(event)
-    if (!event.path?.startsWith('/api/')) return handler(event)
-    const store = createRequestTimingStore()
+  const timed = (event: H3Event): unknown => {
+    if (event.path?.startsWith('/api/')) {
+      const parent = requestTimingStorage.getStore()
+      const store = createRequestTimingStore()
+      ;(event.context as Record<string, unknown>).__requestTiming = store
+      const result = requestTimingStorage.run(store, () => handler(event))
+      if (parent?.fetches !== undefined) timeSsrFetch(parent, event, store, result)
+      return result
+    }
+    if (!isDocumentRequest(event.method, event.path)) return handler(event)
+    const store: RequestTimingStore = { ...createRequestTimingStore(), fetches: [] }
     ;(event.context as Record<string, unknown>).__requestTiming = store
     return requestTimingStorage.run(store, () => handler(event))
+  }
+  return (event: H3Event) => {
+    if (process.env.NUXT_SERVER_TIMING === 'off') return handler(event)
+    // why(perf): the framework's own paths (/_nuxt, /__nuxt_error) are neither pages nor routes.
+    if (event.path?.startsWith('/_')) return timed(event)
+    const startedAt = performance.now()
+    let result: unknown
+    try {
+      result = timed(event)
+    } catch (error) {
+      keepServed(event, performance.now() - startedAt, { error })
+      throw error
+    }
+    if (result instanceof Promise) {
+      const settled = (failure: { error: unknown } | null) => keepServed(event, performance.now() - startedAt, failure)
+      void Promise.prototype.then.call(result, () => settled(null), (error: unknown) => settled({ error }))
+    } else keepServed(event, performance.now() - startedAt, null)
+    return result
+  }
+}
+
+// why(perf): an /api call made while a page renders on the server is that page's read; its time lands on the page's own store, beside the call's own header
+function timeSsrFetch(parent: RequestTimingStore, event: H3Event, store: RequestTimingStore, result: unknown): void {
+  const settle = () => recordSsrFetch(parent, event, store, performance.now())
+  if (result instanceof Promise) void Promise.prototype.then.call(result, settle, settle)
+  else settle()
+}
+
+function writeDocumentServerTiming(event: H3Event): void {
+  try {
+    const store = documentStoreOf(event)
+    if (store?.renderStartedAt === undefined) return
+    // why(perf): a page's own redirect is set after the renderer starts, and it is no page to time
+    const status = event.node.res.statusCode
+    if (status >= 300 && status < 400) return
+    appendServerTiming(event, documentTimingComponents(store, performance.now()).join(', '))
+  } catch {
+    // why(invariant): timing never breaks a page; a failure here only leaves the header out
   }
 }
 
 export function writeServerTiming(event: H3Event): void {
+  if (!event.path?.startsWith('/api/')) {
+    writeDocumentServerTiming(event)
+    return
+  }
   const store =
     requestTimingStorage.getStore() ??
     ((event.context as Record<string, unknown>).__requestTiming as
       | RequestTimingStore
       | undefined)
   if (store === undefined) return
-  if (!event.path?.startsWith('/api/')) return
   const appMs = performance.now() - store.startedAt
   appendServerTiming(
     event,

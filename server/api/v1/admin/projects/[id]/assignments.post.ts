@@ -3,13 +3,13 @@ import { readValidated } from '../../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../auth/rbac'
-import { assertProjectScopeOrManager, loadProjectTarget } from '../../../../../auth/project-authority'
+import { assertProjectScopeOrManager, loadProjectTarget, pmCannotProvision } from '../../../../../auth/project-authority'
 import { isPlatformAdmin } from '../../../../../../shared/auth/roles'
 import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../db/audit'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
-import { ensureRealIdentity } from '../../../../../auth/ensure-real-identity'
+import { ensureRealIdentity, isUntiedOid } from '../../../../../auth/ensure-real-identity'
 import { assertDirectoryIdentityPickable, provisionDirectoryTeammate } from '../../../../../auth/provision-directory-teammate'
 import { loadDirectoryExclusionPatterns } from '../../../../../utils/directory-exclusions'
 import { getDirectoryUserByOid } from '../../../../../azure/directory'
@@ -69,7 +69,7 @@ export default defineEventHandler(async (event) => {
       const [tm] = await tx.execute<{ entra_oid: string }>(sql`
         SELECT entra_oid FROM teammate WHERE id = ${body.teammate_id!}::uuid LIMIT 1
       `)
-      if (tm && (tm.entra_oid.startsWith('bill:') || tm.entra_oid.startsWith('provisional:'))) {
+      if (tm && isUntiedOid(tm.entra_oid)) {
         throw pmCannotProvision()
       }
     }
@@ -159,17 +159,3 @@ export default defineEventHandler(async (event) => {
     }
   })
 })
-
-function pmCannotProvision() {
-  return createError({
-    statusCode: 403,
-    statusMessage: 'Forbidden',
-    data: {
-      type: 'https://tokenscope.example.com/errors/project-authority',
-      title: 'Only an admin can add this person',
-      status: 403,
-      detail:
-        'As the project manager you can add people who already use TokenScope. Ask an admin to add someone from the directory.',
-    },
-  })
-}

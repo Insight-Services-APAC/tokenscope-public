@@ -81,6 +81,10 @@ const historyGate = () => resolveSessionHistoryGate(t.db, KO_NOW.toISOString(), 
 const openRun = () => t.client`INSERT INTO worker_run (worker_name, status, started_at) VALUES ('usage-rollup', 'success', now())`
 const shutGate = () => t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
 const monthGate = () => resolveRollupGate(t.db, MONTH, KO_NOW.toISOString(), ids.alice)
+const noProjectFigures = async (gate: Awaited<ReturnType<typeof monthGate>>) => {
+  const { cut, ...figures } = await getUnallocatedSummary(t.db, ids.alice, MONTH.startIso, 50, MONTH.endIso, gate)
+  return { ...figures, underAFloor: cut(Math.floor(figures.totalUsd * 100), true) }
+}
 
 const listed = async () =>
   (await untagged(ev(alice()))).sessions.map((s) => ({
@@ -158,8 +162,8 @@ describe('session readers on usage_session_daily (issue 768)', () => {
   it('the unallocated summary is the same read through the table as read raw', async () => {
     const gate = await monthGate()
     expect(gate).not.toBeNull()
-    const split = await getUnallocatedSummary(t.db, ids.alice, MONTH.startIso, 50, MONTH.endIso, gate)
-    const raw = await getUnallocatedSummary(t.db, ids.alice, MONTH.startIso, 50, MONTH.endIso, null)
+    const split = await noProjectFigures(gate)
+    const raw = await noProjectFigures(null)
     expect(split).toEqual(raw)
     expect(Number(split.unallocated.total_cost_usd)).toBeGreaterThanOrEqual(1.25 + 0.5 + 2.75 + 3.333333 + 0.111111 - 0.01)
   })
@@ -322,9 +326,7 @@ describe('session readers on usage_session_daily (issue 768)', () => {
     try {
       const gate = await monthGate()
       expect(gate).not.toBeNull()
-      expect(await getUnallocatedSummary(t.db, ids.alice, MONTH.startIso, 50, MONTH.endIso, gate)).toEqual(
-        await getUnallocatedSummary(t.db, ids.alice, MONTH.startIso, 50, MONTH.endIso, null),
-      )
+      expect(await noProjectFigures(gate)).toEqual(await noProjectFigures(null))
       const econ = await sessionEconomics(t.db, ids.alice, MONTH, gate)
       expect(econ).toEqual(await sessionEconomics(t.db, ids.alice, MONTH, null))
     } finally {

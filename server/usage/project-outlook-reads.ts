@@ -126,8 +126,8 @@ export async function fetchProjectBudgetHistory(db: AnyDb, projectId: string, fr
 
 export interface OlderProjectSpend {
   daily: Map<string, number>
-  tools: { tool: string; basis: string; costUsd: number }[]
-  kinds: { activity: string | null; costUsd: number }[]
+  tools: { tool: string; basis: string; costUsd: number; unpriced?: boolean }[]
+  kinds: { activity: string | null; costUsd: number; unpriced?: boolean }[]
   dollarsIncomplete: string | null
   unpricedMonths: string[]
   lowerBound: boolean
@@ -155,8 +155,8 @@ export async function fetchProjectOlderSpend(
   `)
   const list = [...rows]
   const daily = new Map<string, number>()
-  const tools = new Map<string, { tool: string; basis: string; costUsd: number }>()
-  const kinds = new Map<string, { activity: string | null; costUsd: number }>()
+  const tools = new Map<string, { tool: string; basis: string; costUsd: number; unpriced?: boolean }>()
+  const kinds = new Map<string, { activity: string | null; costUsd: number; unpriced?: boolean }>()
   const months = new Set<string>()
   let lowerBound = false
   for (const r of list) {
@@ -165,9 +165,12 @@ export async function fetchProjectOlderSpend(
     daily.set(r.day, (daily.get(r.day) ?? 0) + usd)
     const t = tools.get(`${r.tool}|${r.basis}`) ?? { tool: r.tool, basis: r.basis, costUsd: 0 }
     t.costUsd += usd
+    const unpriced = Number(r.unpriced) > 0 || Number(r.m365_unpriced_credits) > 0
+    if (unpriced) t.unpriced = true
     tools.set(`${r.tool}|${r.basis}`, t)
     const k = kinds.get(r.activity ?? '') ?? { activity: r.activity, costUsd: 0 }
     k.costUsd += usd
+    if (unpriced) k.unpriced = true
     kinds.set(r.activity ?? '', k)
     for (const m of m365DisclosureOf(r)?.unpricedMonths ?? []) months.add(m)
   }

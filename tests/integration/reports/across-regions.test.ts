@@ -229,7 +229,12 @@ describe('GET /reports/region (region=all) — RBAC (whole-company only)', () =>
     expect(pa.kpis.genuineUsd).toBe(58)
   })
 
-  for (const role of ['admin', 'manager', 'developer'] as const) {
+  it('a region admin sees every region too, by role', async () => {
+    const r = (await acrossHandler(evAll(sess('admin', 'a', regionA), 'month=2026-07'))) as unknown as AcrossResp
+    expect(r.kpis.genuineUsd).toBe(58)
+  })
+
+  for (const role of ['manager', 'developer'] as const) {
     it(`a ${role} is FORBIDDEN (403) — this scope is whole-company only`, async () => {
       await expect(acrossHandler(evAll(sess(role, 'a', regionA), 'month=2026-07'))).rejects.toMatchObject({ statusCode: 403 })
       await expect(acrossDriversHandler(evAll(sess(role, 'a', regionA), 'month=2026-07'))).rejects.toMatchObject({ statusCode: 403 })
@@ -652,9 +657,11 @@ describe('GET /reports/export?scope=region&region=all — byte-identical + RBAC'
     expect(csv).toContain('Region B,8.00,1,8.00,13.8')
   })
 
-  it('a non-owner (admin) is FORBIDDEN from the whole-company export (403)', async () => {
+  it('a manager is FORBIDDEN from the whole-company export (403); a region admin has it', async () => {
+    const query = 'scope=region&region=all&report=drivers&month=2026-07'
+    expect(await exportHandler(ev(sess('admin', 'a', regionA), query))).toBe(await exportHandler(ev(gfo(), query)))
     await expect(
-      exportHandler(ev(sess('admin', 'a', regionA), 'scope=region&region=all&report=drivers&month=2026-07')),
+      exportHandler(ev(sess('manager', 'a', regionA), query)),
     ).rejects.toMatchObject({ statusCode: 403 })
   })
 })
@@ -697,7 +704,7 @@ describe('GET /reports/export — the retired scope values still resolve, byte-i
 
   it('the retired values carry the SAME gate, not a way around it', async () => {
     await expect(
-      exportHandler(ev(sess('admin', 'a', regionA), 'scope=across-regions&report=drivers&month=2026-07')),
+      exportHandler(ev(sess('manager', 'a', regionA), 'scope=across-regions&report=drivers&month=2026-07')),
     ).rejects.toMatchObject({ statusCode: 403 })
   })
 })

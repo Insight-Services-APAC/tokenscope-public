@@ -1,4 +1,4 @@
-import type { FinanceCouLane } from '../finance-report-types'
+import type { FinancePricedLane } from '../finance-report-types'
 
 export interface DominantLane {
   lane: string
@@ -6,10 +6,10 @@ export interface DominantLane {
   usd: number
   sharePct: number | null
   othersCount: number
-  others: FinanceCouLane[]
+  others: FinancePricedLane[]
 }
 
-export function dominantLaneOf(lanes: readonly FinanceCouLane[], chargeUsd: number): DominantLane | null {
+export function dominantLaneOf(lanes: readonly FinancePricedLane[], chargeUsd: number): DominantLane | null {
   if (lanes.length === 0 || chargeUsd <= 0) return null
   let top = lanes[0]!
   for (const l of lanes) {

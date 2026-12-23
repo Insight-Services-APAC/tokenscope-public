@@ -3,11 +3,23 @@ import { computed } from 'vue'
 import { fmtUsd } from '../../../composables/useFormat'
 import { vendorLabel } from '#shared/reports/types'
 import type { FinanceBillCheck } from '../finance-report-types'
+import type { FinanceOpenAiPanel } from '#shared/reports/finance-openai'
+import { noBillLines, notChargedLine, openaiCharged, readLine, statusLine, unknownLine, unreadLine } from './openai-words'
 
 const props = defineProps<{
   check: FinanceBillCheck
   copilotPending: boolean
+  openai?: FinanceOpenAiPanel
 }>()
+
+const charged = computed(() => openaiCharged(props.check))
+const openaiLines = computed<string[]>(() => {
+  const panel = props.openai
+  if (!panel) return []
+  if (panel.state === 'no-bill') return noBillLines(panel)
+  const bill = props.check.openai!
+  return [readLine(bill), statusLine(panel, charged.value), notChargedLine(bill), unreadLine(bill), unknownLine(panel, bill)].filter((l) => l !== null)
+})
 
 const hasDelta = computed(() => Math.abs(props.check.deltaUsd) > 0.005)
 const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does not reconcile'))
@@ -29,7 +41,7 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
       <div class="flex items-start justify-between gap-4 flex-wrap">
         <div class="min-w-0">
           <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3">
-            Chargeback total = bill
+            {{ charged ? 'Anthropic and GitHub Copilot: chargeback = bill' : 'Chargeback total = bill' }}
           </div>
           <div class="mt-1.5 flex items-baseline gap-2.5 flex-wrap">
             <span class="text-[34px] leading-none font-extrabold tracking-[-1px] text-carbon tabular-nums">
@@ -91,6 +103,10 @@ const breakLabel = computed(() => (props.check.unsettled ? 'unsettled' : 'does n
           >unsettled</span>
         </span>
         <span v-if="!check.providers.length" class="text-carbon-3 italic">No provider bill for this period yet.</span>
+      </div>
+
+      <div v-if="openaiLines.length" class="mt-2.5 text-[12px] text-carbon-2 leading-snug" data-testid="finance-bill-openai">
+        <p v-for="(line, i) in openaiLines" :key="line" :class="i === 0 ? 'font-semibold' : ''">{{ line }}</p>
       </div>
 
       <p

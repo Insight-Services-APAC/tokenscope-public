@@ -21,7 +21,7 @@ const base = {
     { month: '2026-10', activity: 'Development', costUsd: 100 },
     { month: '2026-11', activity: null, costUsd: 60 },
   ],
-  unpricedMonths: [],
+  unpricedMonths: [], lowerBoundMonths: [],
   mapping: MAPPING,
   budgets: new Map([['2026-10', 400], ['2026-11', 400]]),
 }

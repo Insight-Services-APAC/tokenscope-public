@@ -29,7 +29,7 @@ export interface SpendSource {
   interactions: SQL
 }
 
-const COLS = `u.teammate_id, u.project_id, u.tool, u.activity, u.basis, u.model, u.usage_provenance, u.model_gap_reason, u.tokens, u.cost_usd, u.unpriced_tokens, u.unpriced_records`
+const COLS = `u.teammate_id, u.project_id, u.tool, u.activity, u.basis, u.model, u.usage_provenance, u.model_gap_reason, u.tokens, u.cost_usd, u.credits, u.unpriced_tokens, u.unpriced_records`
 
 // why(invariant): a region or Business Unit read takes the report's own clamp, applied inside every arm so the settled rollup, the live lane and the archived days all answer to it.
 function clampRowsSql(scope: UsageScope, window: SpendWindow, gate: RollupGate | null): SQL {
@@ -129,12 +129,16 @@ export async function readGroups(
   outer: Record<string, SQL> = {},
   // why(perf): a condition on the groups (alias `f`, dimensions as `f.d_<name>`): the ones it holds for come back a second time without the dimensions, so a read by day and model also answers by model from the same scan.
   across: SQL | null = null,
+  // why(invariant): each is an amount on a row, added up over a group's rows; it comes back in `agg` beside the flags, so no name is in both.
+  sums: Record<string, SQL> = {},
 ): Promise<RawGroup[]> {
   const src = resolveSource(q.scope, q.window, purpose)
   const names = Object.keys(dims)
   const dimCols = names.map((n) => sql`${dims[n]!} AS ${sql.raw(`d_${n}`)}`)
   const flagNames = Object.keys(flags)
   const flagCols = flagNames.map((n) => sql`, bool_or(${flags[n]!}) AS ${sql.raw(`a_${n}`)}`)
+  const sumNames = Object.keys(sums)
+  const sumCols = sumNames.map((n) => sql`, SUM(${sums[n]!}) AS ${sql.raw(`a_${n}`)}`)
   const ordinals = (n: number): SQL => sql.raw(Array.from({ length: n }, (_, i) => String(i + 1)).join(', '))
   const people = q.scope.people
   const outerNames = Object.keys(outer)
@@ -145,7 +149,7 @@ export async function readGroups(
            COALESCE(SUM(f.interactions), 0)::text AS interactions,
            COALESCE(SUM(f.unpriced), 0)::text AS unpriced,
            COALESCE(SUM(f.unpriced_records), 0)::text AS unpriced_records,
-           array_agg(DISTINCT f.tool) AS tools${sql.raw(flagNames.map((n) => `, bool_or(f.a_${n})::text AS a_${n}`).join(''))},
+           array_agg(DISTINCT f.tool) AS tools${sql.raw(flagNames.map((n) => `, bool_or(f.a_${n})::text AS a_${n}`).join(''))}${sql.raw(sumNames.map((n) => `, COALESCE(SUM(f.a_${n}), 0)::text AS a_${n}`).join(''))},
            ${sql.raw(second ? 'TRUE' : 'FALSE')} AS across
       FROM fine f${second ? sql` WHERE ${across!}` : sql``}
      GROUP BY ${ordinals(names.length + 3)}`
@@ -157,7 +161,7 @@ export async function readGroups(
              SUM(u.tokens) AS tokens,
              SUM(${src.interactions}) AS interactions,
              SUM(u.unpriced_tokens) AS unpriced,
-             SUM(u.unpriced_records) AS unpriced_records${sql.join(flagCols, sql``)}
+             SUM(u.unpriced_records) AS unpriced_records${sql.join([...flagCols, ...sumCols], sql``)}
         FROM ${src.rows} u${people ? sql` JOIN teammate t ON t.id = u.teammate_id` : sql``}
        WHERE ${src.where} AND ${extraWhere}${people ? sql` AND ${people}` : sql``}
        GROUP BY ${ordinals(names.length + 4)}
@@ -188,7 +192,7 @@ export async function readGroups(
     unpriced: num(r.unpriced),
     unpricedRecords: num(r.unpriced_records),
     tools: (r.tools as string[] | null) ?? [],
-    agg: Object.fromEntries(flagNames.map((n) => [n, (r[`a_${n}`] as string | null) ?? null])),
+    agg: Object.fromEntries([...flagNames, ...sumNames].map((n) => [n, (r[`a_${n}`] as string | null) ?? null])),
     outer: Object.fromEntries(outerNames.map((n) => [n, (r[`o_${n}`] as string | null) ?? null])),
     ...(r.across === true ? { across: true } : {}),
     }

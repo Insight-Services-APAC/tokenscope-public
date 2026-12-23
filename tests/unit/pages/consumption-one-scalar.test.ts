@@ -170,8 +170,9 @@ const STUBS = {
   SessionDetailDrawer: true,
   ActivityCard: { template: '<div data-testid="activity-card-stub" />' },
   ActivityDetailDrawer: { props: ['activity'], template: '<div data-testid="act-drawer" :data-activity="activity ?? \'\'" />' },
-  HomeNeedsTaggingPanel: true,
+  NeedsTaggingPanel: true,
   HomeTagSessionDialog: true,
+  MyCampaigns: true,
   ProviderDayDetailDrawer: true,
   UiToolPill: true,
   UsageModelBadge: true,
@@ -207,7 +208,10 @@ async function mountPage(data = fixture(), askedLane?: 'usage' | 'chargeback') {
   }))
   requestedLane = ''
   stubServerClock()
-  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
+  vi.stubGlobal('useRoute', () => ({ params: {}, query: {}, hash: '' }))
+  vi.stubGlobal('useRouter', () => ({ replace: vi.fn() }))
+  vi.stubGlobal('useNuxtData', () => ({ data: ref(null) }))
+  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {}, execute: async () => {} }))
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: { value?: Record<string, unknown> } }) => {
     const q = computed(() => opts?.query?.value ?? {})
     const isMain = url.startsWith('/api/v1/me/usage')
@@ -226,6 +230,8 @@ async function mountPage(data = fixture(), askedLane?: 'usage' | 'chargeback') {
       refresh: vi.fn(),
       pending: ref(false),
       error: ref(null),
+      status: ref('success'),
+      execute: vi.fn(),
     }
   })
   const Parent = defineComponent({
@@ -233,6 +239,10 @@ async function mountPage(data = fixture(), askedLane?: 'usage' | 'chargeback') {
     template: '<Suspense><ConsumptionPage /></Suspense>',
   })
   const w = mount(Parent, { global: { stubs: STUBS, mocks: FORMAT_MOCKS } })
+  await flushPromises()
+  for (const sel of ['[data-testid^="tool-toggle-"]', '[data-testid="advice-toggle"]']) {
+    for (const b of w.findAll(sel)) await b.trigger('click')
+  }
   await flushPromises()
   return { w, laneRef, returnedLane }
 }
@@ -262,77 +272,11 @@ describe('/usage — one quantity, labelled (ADR 0012 D1/D3)', () => {
   })
 })
 
-describe('/usage — the quota tile and the figure beside it share operands (D4)', () => {
-  it("the quota tile's value is the headline's OWN run rate, never the other lane's", async () => {
-    const { w } = await mountPage()
-    const tile = w.find('[data-testid="me-tile-quota"]')
-    expect(tile.text()).toContain('13,692.70')
-    expect(tile.text()).not.toContain('2,899.40')
-    expect(w.find('[data-testid="mtd-scalar"]').text()).toContain('6,846.35')
-  })
-
-  it('spells the quota operands out on the tile, so the quotient can be checked', async () => {
-    const { w } = await mountPage()
-    const tile = w.find('[data-testid="me-tile-quota"]').text()
-    expect(tile).toContain('3,100.00')
-    expect(tile).toContain('100.00')
-    expect(tile).toContain('3,000.00')
-  })
-})
-
-describe('/usage — quota state is a state, in the right tense (defect 3)', () => {
-  it('says the quota IS exhausted, with the overage — not "on pace to exhaust"', async () => {
-    const { w } = await mountPage()
-    const line = w.find('[data-testid="quota-exhausted"]')
-    expect(line.exists()).toBe(true)
-    expect(line.text()).toContain('is exhausted')
-    expect(line.text()).toContain('3,746.35')
-    expect(w.find('[data-testid="quota-exhaustion"]').exists()).toBe(false)
-    expect(w.text()).not.toContain('on pace to exhaust')
-  })
-
-  it('still says "on pace to exhaust ~<date>" when the quota has NOT been passed', async () => {
-    const { w } = await mountPage(
-      fixture({
-        headline: usageHeadline({ quotaState: { state: 'projected', date: '2026-07-28' } }),
-      }),
-    )
-    expect(w.find('[data-testid="quota-exhaustion"]').text()).toContain('28 Jul')
-    expect(w.find('[data-testid="quota-exhausted"]').exists()).toBe(false)
-  })
-
-  it('says nothing at all when this month’s pace will not reach the quota', async () => {
-    const { w } = await mountPage(
-      fixture({ headline: usageHeadline({ quotaState: { state: 'not-at-this-pace' } }) }),
-    )
-    expect(w.find('[data-testid="quota-exhaustion"]').exists()).toBe(false)
-    expect(w.find('[data-testid="quota-exhausted"]').exists()).toBe(false)
-  })
-})
-
-describe('/usage — the quota tile on the last day of the month (defect 4)', () => {
-  it('stops projecting: the figure is the month-to-date itself, said as "so far"', async () => {
-    const { w } = await mountPage(
-      fixture({ headline: usageHeadline({ isProjection: false, quotaState: { state: 'not-at-this-pace' } }) }),
-    )
-    const tile = w.find('[data-testid="me-tile-quota"]')
-    expect(tile.text()).toContain('6,846.35')
-    expect(tile.text()).not.toContain('13,692.70')
-    expect(tile.text()).toContain('so far')
-  })
-
-  it('does NOT call the month finished — `is_projection` goes false at 00:00 UTC', async () => {
-    const { w } = await mountPage(
-      fixture({ headline: usageHeadline({ isProjection: false, quotaState: { state: 'not-at-this-pace' } }) }),
-    )
+describe('/usage — the month is never called finished (defect 4)', () => {
+  it('claims no final figure on the last day, when `is_projection` is already false', async () => {
+    const { w } = await mountPage(fixture({ headline: usageHeadline({ isProjection: false }) }))
     const text = w.text().toLowerCase()
-    for (const claim of [
-      'month ends today',
-      'nothing left to project',
-      "month's spend",
-      'month total',
-      'final total',
-    ]) {
+    for (const claim of ['month ends today', 'nothing left to project', "month's spend", 'month total', 'final total']) {
       expect(text).not.toContain(claim)
     }
   })
@@ -358,14 +302,6 @@ describe('/usage — the lens is selectable and says so (D2)', () => {
     expect(scalar.attributes('data-mtd-scalar')).toBe('chargeback')
     expect(scalar.text()).toContain('6.12')
     expect(w.find('[data-testid="mtd-basis"]').text()).toContain('chargeback')
-  })
-
-  it('the quota tile is "—" under the chargeback lens, WITH the reason (T15)', async () => {
-    const { w } = await mountPage(chargebackFixture())
-    const tile = w.find('[data-testid="me-tile-quota"]')
-    expect(tile.text()).toContain('—')
-    expect(tile.find('[data-testid="kpi-delta-empty"]').text()).toContain('attributed usage')
-    expect(tile.find('[data-testid="kpi-delta-empty"]').text()).toContain('chargeback lens')
   })
 })
 
@@ -506,9 +442,7 @@ describe('/usage — the two retired cards (owner ruling 2026-08-05)', () => {
     expect(w.text()).not.toContain('What kind of AI work drove this')
     expect(w.text()).not.toContain('never summed across groups')
     expect(w.find('[data-testid="trend-card"]').exists()).toBe(true)
-    expect(w.find('[data-testid="top-models-card"]').exists()).toBe(true)
-    expect(w.find('[data-testid="engagement-claude"]').exists()).toBe(true)
-    expect(w.find('[data-testid="engagement-copilot"]').exists()).toBe(true)
+    expect(w.find('[data-testid="tool-table"]').exists()).toBe(true)
   })
 
   it('the ONE-SCALAR rule still holds with both cards gone', async () => {

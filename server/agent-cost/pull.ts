@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { AgentCostConfig } from './config'
-import { createBlobReader, type BlobReader, type TokenProvider } from './blob'
+import { CONTAINER_NOT_FOUND, createBlobReader, type BlobReader, type TokenProvider } from './blob'
 import {
   aggregateMonth,
   deliveryOf,
@@ -109,7 +109,11 @@ export async function pullAgentCost(db: Db, config: AgentCostConfig, opts: Agent
       break
     }
     if (agg.kind !== 'ok') {
-      fail(agg)
+      // why(invariant): a month whose files are bad is passed over and the other months are read; a refusal, a limit or a missing container is about the whole export.
+      const fileGone = agg.kind === 'missing' && agg.detail !== CONTAINER_NOT_FOUND
+      const thisMonthOnly = fileGone || agg.kind === 'schema' || agg.kind === 'failed'
+      if (!thisMonthOnly || out.outcome === 'ok') fail(fileGone ? { kind: 'failed', detail: `a file of the export from ${month.monthFrom} was not found` } : agg)
+      if (thisMonthOnly) continue
       break
     }
     out.monthsRead++
@@ -125,7 +129,7 @@ export async function pullAgentCost(db: Db, config: AgentCostConfig, opts: Agent
     }
   }
 
-  if (out.stoppedBy === 'deadline') out.detail = 'The read ran out of time; the next run continues.'
+  if (out.stoppedBy === 'deadline' && out.outcome === 'ok') out.detail = 'The read ran out of time; the next run continues.'
   const complete = out.outcome === 'ok' && out.stoppedBy === undefined
   if (complete) {
     const holds = new Map<string, string>()

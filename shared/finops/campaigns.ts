@@ -74,7 +74,6 @@ export type CampaignAudience =
   | { kind: 'project'; projectId: string }
   | { kind: 'group'; managerOid: string }
 
-export type ShownAudience = Exclude<CampaignAudience, { kind: 'group' }> | { kind: 'group'; managerOid: string | null }
 
 export interface DayRange {
   from: string
@@ -218,7 +217,7 @@ export interface CampaignSummary {
   target: CampaignTarget
   startDay: string
   decisionDay: string
-  audience: ShownAudience
+  audience: CampaignAudience
   owner: { teammateId: string; name: string }
   locked: boolean
   archivedAt: string | null

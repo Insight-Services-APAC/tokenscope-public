@@ -220,16 +220,14 @@ describe('region report, usage lens', () => {
     expect(r.headlineUsd).toBe(REGION_A_TOTAL)
   })
 
-  it('a second region’s admin sees only their own region, however the request is worded', async () => {
+  it('a second region’s admin starts on their own region, with nobody from another in it, and can open the other', async () => {
     const own = await run(regionHandler, adminB(), { ...JULY, region: regionB })
     expect(own.headlineUsd).toBe(REGION_B_TOTAL)
     expect(JSON.stringify(own)).not.toContain('Cee Eo')
     expect(own.rows.find((x) => x.key === 'oid-bx')!.usd).toBe(100)
     await expect(run(regionHandler, adminB(), { ...JULY, region: regionB, parent: 'oid-ceo' })).rejects.toMatchObject({ statusCode: 404 })
-    const asked = await run(regionHandler, adminB(), { ...JULY, region: regionA }).catch((e: unknown) => e)
-    if (asked instanceof Error || (asked && (asked as { statusCode?: number }).statusCode)) return
-    expect((asked as ReportingLineReport).headlineUsd).not.toBe(REGION_A_TOTAL)
-    expect(JSON.stringify(asked)).not.toContain('Emp Three')
+    const other = await run(regionHandler, adminB(), { ...JULY, region: regionA })
+    expect(other.headlineUsd).toBe(REGION_A_TOTAL)
   })
 
   it('all regions adds the other region and still adds up', async () => {
@@ -238,10 +236,11 @@ describe('region report, usage lens', () => {
     expect(r.rows.find((x) => x.key === 'oid-ceo')!.usd).toBe(168)
   })
 
-  it('all regions is refused to a region admin without the whole-company grant, in both lenses', async () => {
-    await expect(run(regionHandler, adminA(), { ...JULY, region: 'all' })).rejects.toMatchObject({ statusCode: 403 })
-    await expect(run(regionHandler, adminB(), { ...JULY, region: 'all', lane: 'chargeback' })).rejects.toMatchObject({ statusCode: 403 })
-    await expect(run(regionHandler, adminB(), { ...JULY, region: 'all', axis: 'job-function' })).rejects.toMatchObject({ statusCode: 403 })
+  it('all regions opens for a region admin and is refused to a developer without the whole-company grant, in both lenses', async () => {
+    expect((await run(regionHandler, adminA(), { ...JULY, region: 'all' })).headlineUsd).toBe(REGION_A_TOTAL + REGION_B_TOTAL)
+    await expect(run(regionHandler, mgrASess(), { ...JULY, region: 'all' })).rejects.toMatchObject({ statusCode: 403 })
+    await expect(run(regionHandler, mgrASess(), { ...JULY, region: 'all', lane: 'chargeback' })).rejects.toMatchObject({ statusCode: 403 })
+    await expect(run(regionHandler, mgrASess(), { ...JULY, region: 'all', axis: 'job-function' })).rejects.toMatchObject({ statusCode: 403 })
   })
 
   it('all regions names the other region’s people to the whole-company reader, and only them', async () => {
@@ -255,7 +254,7 @@ describe('region report, usage lens', () => {
 describe('the rows that are not a person, each with its own reason', () => {
   const window = () => resolveReportWindow({ month: '2026-07' })
   const usd = (...pairs: Array<[string, number]>) =>
-    sql.join(pairs.map(([tid, n]) => sql`SELECT ${tid}::uuid AS tid, ${n}::numeric AS usd`), sql` UNION ALL `)
+    sql.join(pairs.map(([tid, n]) => sql`SELECT ${tid}::uuid AS tid, ${n}::numeric AS usd, TRUE AS priced, 0 AS unpriced`), sql` UNION ALL `)
   const visibleIn = (region: string) =>
     sql`SELECT vt.entra_oid AS oid FROM teammate vt WHERE vt.region_id = ${region}::uuid`
   let strayB = ''
@@ -546,8 +545,12 @@ describe('Business Unit report', () => {
     expect(sum(r) + (r.people.restUsd ?? 0)).toBeCloseTo(REGION_A_TOTAL, 6)
   })
 
+  it('opens for a region admin of another region, as the unit’s own report does', async () => {
+    expect((await run(ccHandler, adminB(), JULY, { ccId: unitA })).headlineUsd).toBe(REGION_A_TOTAL)
+  })
+
   it('a Business Unit that does not exist, or is not the caller’s, answers 403 (no existence oracle)', async () => {
-    await expect(run(ccHandler, adminB(), JULY, { ccId: unitA })).rejects.toMatchObject({ statusCode: 403 })
+    await expect(run(ccHandler, e3Sess(), JULY, { ccId: unitA })).rejects.toMatchObject({ statusCode: 403 })
     await expect(run(ccHandler, platform(), JULY, { ccId: '9a1e0000-0000-4000-8000-0000000000ff' })).rejects.toMatchObject({ statusCode: 403 })
   })
 })

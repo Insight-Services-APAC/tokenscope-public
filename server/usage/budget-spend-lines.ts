@@ -7,6 +7,8 @@ import { allocateCents } from '../../shared/usage/allocate-cents'
 import { PROVIDER_CAPABILITIES, sourcesOfTool } from '../../shared/usage/provider-capabilities'
 import { SURFACE_SPLIT_TOOLS, placementBasisLateral, spendBySurface, type SurfacePersonDay } from './spend'
 import { liveOf } from './m365-lane'
+import { codexMissingRate } from './codex-pricing'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import {
   BUDGET_LINES_LIMIT,
   budgetLineHow,
@@ -33,6 +35,8 @@ export interface BudgetSpendLinesWho {
   selfOnly: boolean
   peopleGrant: boolean
   inScope: SQL
+  // why(invariant): one person's lines, newest first; whose lines the viewer may see is decided as without it, so asking for someone else gives nothing.
+  person?: string
 }
 
 function budgetRowsSql(projectId: string, bound: SQL, restrict: SQL, win: { startIso: string; endIso: string }): SQL {
@@ -52,13 +56,13 @@ function budgetRowsSql(projectId: string, bound: SQL, restrict: SQL, win: { star
   return sql`
     SELECT ar.teammate_id, ar.claude_session_id, COALESCE(ar.claude_session_id, ar.instance_id::text) AS k,
            ar.tool, ar.ts_event, COALESCE(ar.tokens, 0)::bigint AS tokens, ar.activity,
-           ${basisOf} AS basis, ar.cost_usd::numeric AS cost, ${inWin} AS in_win
+           ${basisOf} AS basis, ar.cost_usd::numeric AS cost, ${inWin} AS in_win, COALESCE(${codexMissingRate}, FALSE) AS unpriced
       FROM attribution_record ar
      WHERE ar.project_id = ${p} AND ${bound} AND ${restrict} AND ${common}
     UNION ALL
     SELECT ar.teammate_id, ar.claude_session_id, COALESCE(ar.claude_session_id, ar.instance_id::text),
            ar.tool, ar.ts_event, COALESCE(sh.tokens, 0)::bigint, ar.activity,
-           'default', sh.cost_usd::numeric, ${inWin}
+           'default', sh.cost_usd::numeric, ${inWin}, COALESCE(${codexMissingRate}, FALSE)
       FROM attribution_record ar
      CROSS JOIN LATERAL (
        SELECT ef.shares
@@ -107,7 +111,13 @@ function budgetRowsSql(projectId: string, bound: SQL, restrict: SQL, win: { star
        AND ${bound} AND ${restrict} AND ${common}`
 }
 
-const money = (v: unknown): string => Number(v ?? 0).toFixed(2)
+// why(invariant): with usage that had no price the amount is a floor, so it is rounded down; the page then says "at least", or Unknown when nothing is left.
+const money = (v: unknown, unpriced = false): string => (unpriced ? codexLowerBoundUsd(Number(v ?? 0)) : Number(v ?? 0)).toFixed(2)
+const exactUsd = (v: unknown): string => Number(v ?? 0).toFixed(6)
+const amountOf = (stated: unknown, exact: unknown, unpriced: boolean) => {
+  const cost_usd = money(unpriced ? exact : stated, unpriced)
+  return { cost_usd, exact_usd: exactUsd(exact), unpriced, under_cent: !unpriced && cost_usd === '0.00' && Number(exact ?? 0) > 0 }
+}
 
 interface HeadRow extends Record<string, unknown> {
   teammate_id: string
@@ -119,7 +129,9 @@ interface HeadRow extends Record<string, unknown> {
   last_at: string
   usd: string
   tokens: string
+  unpriced: boolean
   all_usd: string
+  all_unpriced: boolean
 }
 
 interface SourceRow extends Record<string, unknown> {
@@ -132,7 +144,9 @@ interface SourceRow extends Record<string, unknown> {
   activity: string | null
   usd: string
   tokens: string
+  unpriced: boolean
   all_usd: string
+  all_unpriced: boolean
 }
 
 type SurfaceCells = Map<string, Array<{ s: string; w: number }>>
@@ -162,15 +176,17 @@ export async function fetchBudgetSpendLines(
   projectId: string,
   who: BudgetSpendLinesWho,
   limit: number = BUDGET_LINES_LIMIT,
-): Promise<{ lines: BudgetSpendLine[]; more: boolean; listedUsd: number; totalUsd: number }> {
+): Promise<{ lines: BudgetSpendLine[]; more: boolean; listedUsd: number; totalUsd: number; totalUnpriced: boolean }> {
   const win = who.window
   const viewer = who.selfOnly ? 'self' : 'manager'
   const inRange = sql`ar.ts_event >= ${win.startIso}::timestamptz AND ar.ts_event < ${win.endIso}::timestamptz`
-  const allowed = (id: SQL) =>
+  const { person } = who
+  const visible = (id: SQL) =>
     who.selfOnly
       ? sql`${id} = ${who.viewerId}::uuid`
       : sql`(${id} = ${who.viewerId}::uuid OR (${who.peopleGrant} AND ${who.inScope}))`
-  const rows = budgetRowsSql(projectId, inRange, sql`TRUE`, win)
+  const allowed = (id: SQL) => (person ? sql`(${id} = ${person}::uuid AND ${visible(id)})` : visible(id))
+  const rows = budgetRowsSql(projectId, inRange, person ? sql`ar.teammate_id = ${person}::uuid` : sql`TRUE`, win)
   const heads = [
     ...(await tx.execute<HeadRow>(sql`
       WITH r AS (${rows}),
@@ -180,18 +196,18 @@ export async function fetchBudgetSpendLines(
                r.k, MIN(r.claude_session_id) AS session_id, MIN(r.tool) AS tool,
                to_char(MIN(r.ts_event) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS first_at,
                to_char(MAX(r.ts_event) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS last_at,
-               SUM(r.cost) AS usd, SUM(r.tokens) AS tokens
+               SUM(r.cost) AS usd, SUM(r.tokens) AS tokens, bool_or(r.unpriced) AS unpriced
           FROM r
           JOIN teammate t ON t.id = r.teammate_id
          WHERE NOT COALESCE(t.provisional, FALSE) AND ${allowed(sql`r.teammate_id`)}
          GROUP BY r.teammate_id, 2, r.k
       )
       SELECT g.teammate_id, g.label, g.k, g.session_id, g.tool, g.first_at, g.last_at,
-             g.usd::text AS usd, g.tokens::text AS tokens,
+             g.usd::text AS usd, g.tokens::text AS tokens, g.unpriced, bool_or(g.unpriced) OVER () AS all_unpriced,
              -- why(invariant): the window total over the people the viewer may see, listed or not, is the sum of the same groups the list is cut from; read beside the page, it must equal the page's people spend.
              SUM(g.usd) OVER ()::text AS all_usd
         FROM g
-       ORDER BY g.usd DESC, g.k
+       ORDER BY ${person ? sql`g.last_at DESC` : sql`g.usd DESC`}, g.k
        LIMIT ${limit + 1}`)),
   ]
   const sessionsAllUsd = Number(heads[0]?.all_usd ?? 0)
@@ -204,7 +220,7 @@ export async function fetchBudgetSpendLines(
       scope: {
         projectIds: [projectId],
         sourceDays: true,
-        people: who.selfOnly ? sql`t.id = ${who.viewerId}::uuid` : sql`(t.id = ${who.viewerId}::uuid OR (${who.peopleGrant} AND ${who.inScope}))`,
+        people: allowed(sql`t.id`),
       },
       window: win,
       // why(perf): the lines never disclose the archive floor, so the surface read does not spend a statement on it.
@@ -218,7 +234,8 @@ export async function fetchBudgetSpendLines(
                COALESCE(NULLIF(t.display_name, ''), t.email) AS label,
                u.tool, u.usage_provenance AS prov, (u.ts_event AT TIME ZONE 'UTC')::date AS day,
                u.basis AS vbasis, u.activity,
-               SUM(u.cost_usd) AS usd, COALESCE(SUM(u.tokens), 0) AS tokens
+               SUM(u.cost_usd) AS usd, COALESCE(SUM(u.tokens), 0) AS tokens,
+               COALESCE(bool_or(u.unpriced_tokens > 0 OR u.unpriced_records > 0), FALSE) AS unpriced
           FROM ${LANE} u
           JOIN teammate t ON t.id = u.teammate_id
          WHERE ${laneOwnOnProjectSql(projectId, sql`u`)}
@@ -233,7 +250,7 @@ export async function fetchBudgetSpendLines(
           ${placementBasisLateral(projectId, { teammate: sql`g.teammate_id::uuid`, tool: sql`g.tool`, day: sql`g.day` })}
       ),
       b AS (
-        SELECT e.teammate_id, e.label, e.tool, e.prov, e.day::text AS day, e.activity, e.usd, e.tokens,
+        SELECT e.teammate_id, e.label, e.tool, e.prov, e.day::text AS day, e.activity, e.usd, e.tokens, e.unpriced,
                CASE WHEN e.raw_basis IN ('person-tag', 'repo-claim', 'repo-binding', 'launch', 'default-project') THEN e.raw_basis
                     WHEN e.vbasis = 'own-default' THEN 'default'
                     WHEN e.vbasis = 'before-basis' THEN 'earlier'
@@ -243,16 +260,16 @@ export async function fetchBudgetSpendLines(
       ),
       l AS (
         SELECT b.*, SUM(b.usd) OVER (PARTITION BY b.teammate_id, b.tool, b.prov, b.basis, b.day) AS line_usd,
-               SUM(b.usd) OVER () AS all_usd
+               SUM(b.usd) OVER () AS all_usd, bool_or(b.unpriced) OVER () AS all_unpriced
           FROM b
       ),
       ranked AS (
         SELECT l.*, l.tool = ANY(${sql.param([...SURFACE_SPLIT_TOOLS])}::text[]) AS splits,
                -- why(invariant): a day of a source that splits by surface is cut into surface lines after this ranking, so it is never cut here; the others are ranked among themselves, since an unsplit line is exactly its day.
-               dense_rank() OVER (PARTITION BY l.tool = ANY(${sql.param([...SURFACE_SPLIT_TOOLS])}::text[]) ORDER BY l.line_usd DESC, l.teammate_id, l.tool, l.prov, l.basis, l.day) AS rk
+               dense_rank() OVER (PARTITION BY l.tool = ANY(${sql.param([...SURFACE_SPLIT_TOOLS])}::text[]) ORDER BY ${person ? sql`l.day DESC` : sql`l.line_usd DESC`}, l.teammate_id, l.tool, l.prov, l.basis, l.day) AS rk
           FROM l
       )
-      SELECT teammate_id, label, tool, prov, basis, day, activity, usd::text AS usd, tokens::text AS tokens, all_usd::text AS all_usd
+      SELECT teammate_id, label, tool, prov, basis, day, activity, usd::text AS usd, tokens::text AS tokens, unpriced, all_usd::text AS all_usd, all_unpriced
         FROM ranked WHERE splits OR rk <= ${limit + 1}`)
   const [sourceList, surfaceSplit] = await Promise.all([sourceRead, surfaceRead])
   const sourceRows = [...sourceList]
@@ -266,7 +283,7 @@ export async function fetchBudgetSpendLines(
     sessionHeads.length === 0
       ? []
       : [
-          ...(await tx.execute<{ teammate_id: string; k: string; activity: string | null; basis: BudgetLineBasis; in_win: boolean; usd: string }>(sql`
+          ...(await tx.execute<{ teammate_id: string; k: string; activity: string | null; basis: BudgetLineBasis; in_win: boolean; usd: string; unpriced: boolean }>(sql`
             WITH r AS (${budgetRowsSql(
               projectId,
               sql`TRUE`,
@@ -274,7 +291,7 @@ export async function fetchBudgetSpendLines(
               sql`ar.teammate_id = ANY(${sql.param(people)}::uuid[]) AND ${conversationKeysMatchSql(keys)} AND ar.ts_event >= (${win.endIso}::timestamptz - interval '13 months')`,
               win,
             )})
-            SELECT r.teammate_id::text AS teammate_id, r.k, r.activity, r.basis, r.in_win, SUM(r.cost)::text AS usd
+            SELECT r.teammate_id::text AS teammate_id, r.k, r.activity, r.basis, r.in_win, SUM(r.cost)::text AS usd, bool_or(r.unpriced) AS unpriced
               FROM r
              GROUP BY r.teammate_id, r.k, r.activity, r.basis, r.in_win`)),
         ]
@@ -287,13 +304,15 @@ export async function fetchBudgetSpendLines(
   const finish = (
     base: Omit<BudgetSpendLine, 'activities' | 'bases' | 'how' | 'teammate_id' | 'display_name' | 'surface_label' | 'tool_label' | 'source_label'>,
     acts: Map<string | null, number>,
+    actsUnpriced: ReadonlySet<string | null>,
     bases: Map<string | null, number>,
     teammateId: string,
     name: string,
   ): BudgetSpendLine => {
+    // why(invariant): in a line rounded down its parts are rounded down too, so no part states more than the line.
     const activities: BudgetLineActivity[] = [...acts]
       .sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
-      .map(([activity, v]) => ({ activity, cost_usd: money(v) }))
+      .map(([activity, v]) => ({ activity, cost_usd: money(v, base.unpriced), exact_usd: exactUsd(v), unpriced: actsUnpriced.has(activity) }))
     const basisParts: BudgetLineBasisPart[] = [...bases]
       .sort((a, b) => b[1] - a[1])
       .map(([basis, v]) => ({ basis: basis as BudgetLineBasis, cost_usd: money(v) }))
@@ -317,11 +336,15 @@ export async function fetchBudgetSpendLines(
   const lines: BudgetSpendLine[] = sessionHeads.map((h) => {
     const acts = new Map<string | null, number>()
     const bases = new Map<string | null, number>()
+    const actsUnpriced = new Set<string | null>()
     let lifetime = 0
+    let lifetimeUnpriced = false
     for (const d of by.get(`${h.teammate_id}|${h.k}`) ?? []) {
       const v = Number(d.usd)
       lifetime += v
+      if (d.unpriced) lifetimeUnpriced = true
       if (!d.in_win) continue
+      if (d.unpriced) actsUnpriced.add(d.activity === '' ? null : d.activity)
       sumInto(acts, d.activity === '' ? null : d.activity, v)
       sumInto(bases, d.basis, v)
     }
@@ -329,14 +352,15 @@ export async function fetchBudgetSpendLines(
       {
         kind: 'session', session_id: h.session_id, key: h.k, tool: h.tool, source: 'session-telemetry',
         first_at: h.first_at, last_at: h.last_at, day: null, surface: null,
-        cost_usd: money(h.usd), tokens: Number(h.tokens), lifetime_cost_usd: money(lifetime),
+        ...amountOf(h.usd, h.usd, h.unpriced),
+        tokens: Number(h.tokens), lifetime_cost_usd: money(lifetime, lifetimeUnpriced), lifetime_unpriced: lifetimeUnpriced,
       },
-      acts, bases, h.teammate_id, h.label,
+      acts, actsUnpriced, bases, h.teammate_id, h.label,
     )
   })
 
   // why(invariant): a Copilot day is one line per surface; amounts stay unrounded until every group of the day is in its line, then the day's cents are cut across its surface lines, so the lines add to the day exactly.
-  type Src = { head: SourceRow; surface: string | null; usd: number; tokens: number; acts: Map<string | null, number>; bases: Map<string | null, number> }
+  type Src = { head: SourceRow; surface: string | null; usd: number; raw: number; tokens: number; unpriced: boolean; acts: Map<string | null, number>; actsUnpriced: Set<string | null>; bases: Map<string | null, number> }
   const sourceLines = new Map<string, Src>()
   const dayTotal = new Map<string, number>()
   const dayLines = new Map<string, string[]>()
@@ -352,9 +376,14 @@ export async function fetchBudgetSpendLines(
     dayTotal.set(dayKey, (dayTotal.get(dayKey) ?? 0) + total)
     for (const c of cut) {
       const key = `${dayKey}|${c.surface ?? ''}`
-      const cur = sourceLines.get(key) ?? { head: r, surface: c.surface, usd: 0, tokens: 0, acts: new Map(), bases: new Map() }
+      const cur = sourceLines.get(key) ?? { head: r, surface: c.surface, usd: 0, raw: 0, tokens: 0, unpriced: false, acts: new Map(), actsUnpriced: new Set(), bases: new Map() }
       if (!sourceLines.has(key)) dayLines.set(dayKey, [...(dayLines.get(dayKey) ?? []), key])
       cur.usd += c.usd
+      cur.raw += c.usd
+      if (r.unpriced) {
+        cur.unpriced = true
+        cur.actsUnpriced.add(r.activity === '' ? null : r.activity)
+      }
       cur.tokens += c.tokens
       sumInto(cur.acts, r.activity === '' ? null : r.activity, c.usd)
       sumInto(cur.bases, r.basis, c.usd)
@@ -371,20 +400,31 @@ export async function fetchBudgetSpendLines(
         {
           kind: 'source-day', session_id: null, key, tool: s.head.tool, source: budgetLineSourceOf(s.head.prov),
           first_at: null, last_at: null, day: s.head.day, surface: s.surface,
-          cost_usd: money(s.usd), tokens: s.tokens, lifetime_cost_usd: money(s.usd),
+          // why(invariant): the cent cut rounds to the nearest cent, so a floor is taken from the amount before it.
+          ...amountOf(s.usd, s.raw, s.unpriced),
+          tokens: s.tokens, lifetime_cost_usd: money(s.unpriced ? s.raw : s.usd, s.unpriced), lifetime_unpriced: s.unpriced,
         },
-        s.acts, s.bases, s.head.teammate_id, s.head.label,
+        s.acts, s.actsUnpriced, s.bases, s.head.teammate_id, s.head.label,
       ),
     )
   }
 
-  lines.sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd) || a.key.localeCompare(b.key))
+  const byCost = (a: BudgetSpendLine, b: BudgetSpendLine) => Number(b.exact_usd) - Number(a.exact_usd) || a.key.localeCompare(b.key)
+  const dayOf = (l: BudgetSpendLine): string => (l.last_at ?? l.day ?? '').slice(0, 10)
+  const byNewest = (a: BudgetSpendLine, b: BudgetSpendLine) =>
+    dayOf(b).localeCompare(dayOf(a)) || (b.last_at ?? '').localeCompare(a.last_at ?? '') || byCost(a, b)
+  lines.sort(person ? byNewest : byCost)
   const more = heads.length > limit || lines.length > limit
   const listed = lines.slice(0, limit)
+  const listedExact = listed.reduce((a, l) => a + Number(l.exact_usd), 0)
+  const total = sessionsAllUsd + sourceAllUsd
+  const totalUnpriced = Boolean(heads[0]?.all_unpriced || sourceRows[0]?.all_unpriced)
   return {
     lines: listed,
     more,
-    listedUsd: listed.reduce((a, l) => a + Number(l.cost_usd), 0),
-    totalUsd: sessionsAllUsd + sourceAllUsd,
+    // why(invariant): from the exact amounts, like the total, so the two agree when every line is listed.
+    listedUsd: listed.some((l) => l.unpriced) ? codexLowerBoundUsd(listedExact) : listedExact,
+    totalUsd: totalUnpriced ? codexLowerBoundUsd(total) : total,
+    totalUnpriced,
   }
 }

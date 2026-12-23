@@ -3,8 +3,6 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import {
   DOLLAR_LEVERS,
-  FINOPS_MIN_GROUP,
-  FOLDED_UNITS_NAME,
   LEVER_NAMES,
   LICENCE_LEVER_NAMES,
   PRACTICE_LEVERS,
@@ -37,7 +35,6 @@ import { isPreviewOn } from '../db/preview-features'
 import { unusedSeats } from '../governance/unused-seats'
 import { livePrices, priceFor } from '../m365/prices'
 import { seatReadState, seatUnits } from '../m365/seats'
-import { GOV_FINOPS_NAMED_PEOPLE, resolveGovernanceSetting } from '../utils/governance-settings'
 import { measuredSavings } from './campaign-links'
 import { leverWindow, pendingPersonIds } from './snapshot'
 
@@ -46,10 +43,6 @@ type Db = PostgresJsDatabase<typeof schema>
 export const HISTORY_DAYS = 90
 export const PEOPLE_LIST_LIMIT = 100
 const GITHUB_IDLE_DAYS = 30
-
-export async function namedPeopleOn(db: Db): Promise<boolean> {
-  return (await resolveGovernanceSetting(db, GOV_FINOPS_NAMED_PEOPLE)) === 1
-}
 
 export async function latestLeverDay(db: Db, settledThrough: string): Promise<string | null> {
   const [row] = [
@@ -96,7 +89,7 @@ export interface PersonLeverRow extends Record<string, unknown> {
 
 export const FRONTIER_FINDINGS = sql`jsonb_path_query_array(f.findings, '$[*] ? (@.id == "frontier-overreliance" || @.id == "subagents-on-frontier")')`
 
-// why(rls): RLS is inert on the owner connection, so the region filter is written here; the FinOps role reads the whole organisation by design.
+// why(rls): RLS is inert on the owner connection, so the region filter is written here; the FinOps area reads the whole organisation by design.
 async function personRows(db: Db, day: string, regionId: string | null): Promise<PersonLeverRow[]> {
   return [
     ...(await db.execute<PersonLeverRow>(sql`
@@ -367,33 +360,8 @@ const addRange = (a: UsdRange, high: number): UsdRange => ({
   high: a.high + high,
 })
 
-// why(rbac): with names off, every group under the minimum folds into one row, and while that row holds fewer than the minimum the smallest shown group joins it, so no row describes fewer than five people.
-export function foldedGroups(groups: { key: string; people: number }[], namedPeople: boolean): Set<string> {
-  const folded = new Set<string>()
-  if (namedPeople) return folded
-  let inFold = 0
-  for (const g of groups)
-    if (g.people < FINOPS_MIN_GROUP) {
-      folded.add(g.key)
-      inFold += g.people
-    }
-  const shown = groups
-    .filter((g) => !folded.has(g.key))
-    .sort((a, b) => a.people - b.people || a.key.localeCompare(b.key))
-  for (const g of shown) {
-    if (inFold === 0 || inFold >= FINOPS_MIN_GROUP) break
-    folded.add(g.key)
-    inFold += g.people
-  }
-  return folded
-}
-
-// why(invariant): units are built from the same person rows and licence seats as the headline, and small units fold into one row when names are off, so the rows always add up to the headline.
-export function unitRows(
-  people: PersonLeverRow[],
-  licence: LicenceByUnit[],
-  namedPeople: boolean,
-): UnitRow[] {
+// why(invariant): units are built from the same person rows and licence seats as the headline, so the rows always add up to it.
+export function unitRows(people: PersonLeverRow[], licence: LicenceByUnit[]): UnitRow[] {
   interface Acc {
     unitId: string | null
     name: string
@@ -440,48 +408,16 @@ export function unitRows(
       : LICENCE_LEVER_NAMES[best as LicenceLever]
   }
 
-  const out: UnitRow[] = []
-  const other: Acc = {
-    unitId: null,
-    name: FOLDED_UNITS_NAME,
-    people: new Set(),
-    range: { low: 0, high: 0 },
-    byLever: new Map(),
-  }
-  const folded = foldedGroups(
-    [...units].map(([key, u]) => ({ key, people: u.people.size })),
-    namedPeople,
-  )
-  let small = 0
-  for (const [key, u] of units) {
-    const kind = u.unitId === null ? 'unplaced' : 'unit'
-    if (folded.has(key)) {
-      small += 1
-      for (const p of u.people) other.people.add(p)
-      other.range = { low: other.range.low + u.range.low, high: other.range.high + u.range.high }
-      for (const [k, v] of u.byLever) other.byLever.set(k, (other.byLever.get(k) ?? 0) + v)
-      continue
-    }
-    out.push({
+  return [...units.values()]
+    .map((u): UnitRow => ({
       unitId: u.unitId,
       name: u.name,
-      kind,
+      kind: u.unitId === null ? 'unplaced' : 'unit',
       people: u.people.size,
       range: u.range,
       topLever: top(u.byLever),
-    })
-  }
-  out.sort((a, b) => b.range.high - a.range.high || a.name.localeCompare(b.name))
-  if (small > 0)
-    out.push({
-      unitId: null,
-      name: other.name,
-      kind: 'other-small',
-      people: other.people.size,
-      range: other.range,
-      topLever: top(other.byLever),
-    })
-  return out
+    }))
+    .sort((a, b) => b.range.high - a.range.high || a.name.localeCompare(b.name))
 }
 
 interface ProjectAggRow extends Record<string, unknown> {
@@ -498,8 +434,7 @@ async function projectRows(
   db: Db,
   day: string,
   regionId: string | null,
-  namedPeople: boolean,
-): Promise<{ rows: ProjectRow[]; hidden: number }> {
+): Promise<ProjectRow[]> {
   const rows = await db.execute<ProjectAggRow>(sql`
     SELECT p.id::text AS project_id, p.code, p.display_name AS name, ou.display_name AS unit_name,
            count(DISTINCT f.teammate_id)::int AS members,
@@ -512,25 +447,15 @@ async function projectRows(
      GROUP BY p.id, p.code, p.display_name, ou.display_name
      ORDER BY sum(f.combined_high_usd) DESC, p.code
   `)
-  const out: ProjectRow[] = []
-  let hidden = 0
-  for (const r of rows) {
-    const members = Number(r.members)
-    if (!namedPeople && members < FINOPS_MIN_GROUP) {
-      hidden += 1
-      continue
-    }
-    out.push({
-      projectId: r.project_id,
-      code: r.code,
-      name: r.name,
-      unitName: r.unit_name,
-      members,
-      spendUsd: n(r.spend_usd),
-      range: rangeFromHigh(n(r.combined_high_usd)),
-    })
-  }
-  return { rows: out, hidden }
+  return [...rows].map((r) => ({
+    projectId: r.project_id,
+    code: r.code,
+    name: r.name,
+    unitName: r.unit_name,
+    members: Number(r.members),
+    spendUsd: n(r.spend_usd),
+    range: rangeFromHigh(n(r.combined_high_usd)),
+  }))
 }
 
 // why(perf): the history line reads the one total each finished day stored, never the person rows behind it.
@@ -545,27 +470,23 @@ async function history(db: Db, day: string, regionId: string | null): Promise<Hi
   return [...rows].map((r) => ({ day: r.day, ...rangeFromHigh(n(r.high)) }))
 }
 
-// why(perf): the switch, the latest snapshot day and the region list are one statement, so the export stays inside the volume gate's statement ceiling.
+// why(perf): the latest snapshot day, the people pending and the region list are one statement, so the export stays inside the volume gate's statement ceiling.
 async function finopsContext(
   db: Db,
   settledThrough: string,
   regionId: string | null,
 ): Promise<{
-  namedPeople: boolean
   leverDay: string | null
   peoplePending: number
   regions: { id: string; name: string }[]
 }> {
   const [row] = [
     ...(await db.execute<{
-      named: boolean | null
       lever_day: string | null
       pending: number | null
       regions: { id: string; name: string }[] | null
     }>(sql`
-      SELECT (SELECT gs.value_numeric = 1 FROM governance_setting gs
-                WHERE gs.key = ${GOV_FINOPS_NAMED_PEOPLE} AND gs.scope_type = 'platform') AS named,
-             (SELECT max(day)::text FROM finops_lever_run WHERE day <= ${settledThrough}::date) AS lever_day,
+      SELECT (SELECT max(day)::text FROM finops_lever_run WHERE day <= ${settledThrough}::date) AS lever_day,
              (SELECT count(*)::int
                 FROM (${pendingPersonIds(sql`(SELECT max(day) FROM finops_lever_run WHERE day <= ${settledThrough}::date)`)}) p
                 JOIN teammate t ON t.id = p.id
@@ -576,7 +497,6 @@ async function finopsContext(
     `)),
   ]
   return {
-    namedPeople: row?.named === true,
     leverDay: row?.lever_day ?? null,
     peoplePending: Number(row?.pending ?? 0),
     regions: row?.regions ?? [],
@@ -610,7 +530,7 @@ export async function opportunities(
   regionId: string | null,
   opts: { forExport?: boolean } = {},
 ): Promise<OpportunitiesData> {
-  const { namedPeople, leverDay, peoplePending, regions } = await finopsContext(
+  const { leverDay, peoplePending, regions } = await finopsContext(
     db,
     clock.settledThrough,
     regionId,
@@ -618,9 +538,7 @@ export async function opportunities(
   const licence = await licenceLevers(db, clock, regionId)
   const people = leverDay ? await personRows(db, leverDay, regionId) : []
   const screen = leverDay !== null && !opts.forExport
-  const projects = screen
-    ? await projectRows(db, leverDay, regionId, namedPeople)
-    : { rows: [], hidden: 0 }
+  const projects = screen ? await projectRows(db, leverDay, regionId) : []
   const hist = screen ? await history(db, leverDay, regionId) : []
 
   // why(invariant): a campaign's saving is measured over its whole audience, so it is quoted for the organisation only, never cut down to a region.
@@ -631,7 +549,6 @@ export async function opportunities(
   const body: OpportunitiesBody = {
     clock: finopsClock(clock, leverDay),
     scope: { regionId, regions },
-    namedPeople,
     spendUsd: people.reduce((a, r) => a + n(r.spend_usd), 0),
     peopleCount: people.length,
     peoplePending,
@@ -641,10 +558,9 @@ export async function opportunities(
     kpis: kpisOf(people),
     practiceLevers: practiceLeverRows(people),
     licenceLevers: licence.rows,
-    units: unitRows(people, licence.byUnit, namedPeople),
-    projects: projects.rows,
-    hiddenSmallProjects: projects.hidden,
-    people: namedPeople ? personRowsForList(people) : null,
+    units: unitRows(people, licence.byUnit),
+    projects,
+    people: personRowsForList(people),
   }
   return { body, people, licence: licence.rows }
 }

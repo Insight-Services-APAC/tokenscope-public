@@ -2,19 +2,22 @@
 import { computed } from 'vue'
 import type { AiBudgetSummary } from '#shared/ai-budget/types'
 import { fmtUtcDay } from '../../composables/useFormat'
-import { buildStacked, compactUsd, TOOL_ORDER } from './chart-geometry'
+import { buildStacked, compactUsd, stackOrder } from './chart-geometry'
 import { TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{ summary: AiBudgetSummary; label: string }>()
 
 const LAYOUT = { width: 760, height: 330, left: 52, right: 56, top: 18, bottom: 28 }
 
+const openaiBilled = computed(() => props.summary.codex === null)
+const order = computed(() => stackOrder(openaiBilled.value))
 const chart = computed(() =>
   buildStacked({
     year: props.summary.year,
     days: props.summary.chart.days,
     forecast: props.summary.chart.forecast,
     budgetYearUsd: props.summary.budget.year_usd,
+    openaiBilled: openaiBilled.value,
     today: props.summary.clock.today,
     layout: LAYOUT,
   }),
@@ -24,7 +27,7 @@ const kindNote = (t: string) => {
   const x = props.summary.tools.find((y) => y.tool === t)
   return x?.indicative ? 'indicative, not billed' : x?.estimated ? 'estimated' : ''
 }
-const present = computed(() => TOOL_ORDER.filter((t) => props.summary.tools.some((x) => x.tool === t)))
+const present = computed(() => order.value.filter((t) => props.summary.tools.some((x) => x.tool === t)))
 const hasForecast = computed(() => props.summary.chart.forecast.length > 0)
 const baseY = computed(() => LAYOUT.height - LAYOUT.bottom)
 </script>
@@ -65,7 +68,7 @@ const baseY = computed(() => LAYOUT.height - LAYOUT.bottom)
         <line :x1="LAYOUT.left" :x2="LAYOUT.width - LAYOUT.right" :y1="tk.y" :y2="tk.y" stroke="currentColor" stroke-opacity="0.12" />
         <text :x="LAYOUT.left - 6" :y="tk.y + 4" text-anchor="end" font-size="11" fill="currentColor" fill-opacity="0.75">{{ compactUsd(tk.value) }}</text>
       </g>
-      <g v-for="t in TOOL_ORDER" :key="t">
+      <g v-for="t in order" :key="t">
         <path v-if="chart.settledAreas[t]" :d="chart.settledAreas[t]" :fill="TOOL_COLOUR[t]" fill-opacity="0.9" />
         <path v-if="chart.partialAreas[t]" :d="chart.partialAreas[t]" :fill="TOOL_COLOUR[t]" fill-opacity="0.45" data-testid="ai-budget-chart-partial" />
         <path v-if="chart.partialAreas[t]" :d="chart.partialAreas[t]" fill="url(#ai-budget-hatch)" />

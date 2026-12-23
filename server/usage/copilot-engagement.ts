@@ -82,6 +82,19 @@ function sharesOf(weights: Map<string, number>): Array<{ key: string; sharePct: 
     .map(([key, w]) => ({ key, sharePct: Number(((w / total) * 100).toFixed(1)) }))
 }
 
+const reportedDays = (teammateId: string, window: SpendWindow) => sql`
+      FROM reconciliation_record r
+     WHERE r.provider = 'github'
+       AND r.scope = 'teammate'
+       AND r.teammate_id = ${teammateId}::uuid
+       AND r.status NOT IN ('rejected', 'superseded')
+       AND (r.period_date::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
+       AND (r.period_date::timestamp AT TIME ZONE 'UTC') < ${window.endIso}::timestamptz`
+
+// why(invariant): the page shows a Copilot row exactly when the opened row would have a day to describe, so both read the same days.
+export const copilotReportedSql = (teammateId: string, window: SpendWindow) =>
+  sql`EXISTS (SELECT 1 ${reportedDays(teammateId, window)})`
+
 export async function copilotEngagement(
   tx: Tx,
   teammateId: string,
@@ -90,14 +103,7 @@ export async function copilotEngagement(
 ): Promise<CopilotEngagement | null> {
   const rows = await tx.execute<{ raw: unknown }>(sql`
     SELECT DISTINCT ON (r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id)
-           r.raw
-      FROM reconciliation_record r
-     WHERE r.provider = 'github'
-       AND r.scope = 'teammate'
-       AND r.teammate_id = ${teammateId}::uuid
-       AND r.status NOT IN ('rejected', 'superseded')
-       AND (r.period_date::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
-       AND (r.period_date::timestamp AT TIME ZONE 'UTC') < ${window.endIso}::timestamptz
+           r.raw${reportedDays(teammateId, window)}
      ORDER BY r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id,
               CASE r.status WHEN 'applied' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END,
               r.computed_at DESC

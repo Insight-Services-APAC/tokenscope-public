@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import UsageDayPanel from '../../../app/components/usage/DayPanel.vue'
 import ChartsTrendArea from '../../../app/components/charts/TrendArea.vue'
@@ -44,7 +44,7 @@ function one(
 const RESPONSE: UsageDayResponse = {
   day: DAY,
   still_filling: false,
-  total_usd: '63.20',
+  total_usd: '63.20', day_usd: '63.20', rest_usd: '0.00',
   truncated: false,
   sessions: [
     one(1, 'Work laptop', '14:10', '15:40', [part('HARBOUR', 'Harbour Portal', '20.00')]),
@@ -61,6 +61,7 @@ beforeEach(() => {
   fetchMock = vi.fn(async () => RESPONSE)
   vi.stubGlobal('$fetch', fetchMock)
 })
+enableAutoUnmount(afterEach)
 afterEach(() => {
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -73,6 +74,15 @@ async function panel(props: Record<string, unknown> = {}) {
 }
 
 describe('day panel', () => {
+  it('a session with unpriced usage makes its cost and the day a floor, and says so', async () => {
+    fetchMock.mockResolvedValue({ ...RESPONSE, sessions: RESPONSE.sessions.map((s, i) => (i === 3 ? { ...s, incomplete: true } : s)) })
+    const w = await panel()
+    expect(w.get('[data-testid="day-incomplete"]').text()).toContain('no price yet')
+    await w.get('[data-testid="day-view-toggle"]').trigger('click')
+    expect(w.get('[data-testid="day-table-total"]').text()).toBe('at least $63.20')
+    expect(w.findAll('[data-testid="day-table-row"]').filter((r) => r.text().includes('at least'))).toHaveLength(1)
+  })
+
   it('asks for the one day and shows the eyebrow with the UTC day and who sees it', async () => {
     const w = await panel()
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/me/usage/day', { query: { day: DAY } })
@@ -136,7 +146,7 @@ describe('day panel', () => {
   it('colours a session on two projects by its largest part and counts both parts in the legend and the table', async () => {
     fetchMock.mockResolvedValueOnce({
       ...RESPONSE,
-      total_usd: '30.00',
+      total_usd: '30.00', day_usd: '30.00',
       sessions: [
         one(1, null, '09:00', '10:00', [part('HARBOUR', 'Harbour Portal', '10.000000'), part('ATLAS', 'Atlas Migration', '20.000000')]),
       ],
@@ -200,7 +210,7 @@ describe('day panel', () => {
     fetchMock.mockResolvedValueOnce({
       ...RESPONSE,
       sessions: [{ ...one(5, null, '09:00', '11:00', []), cost_usd: '0' }],
-      total_usd: '0.00',
+      total_usd: '0.00', day_usd: '0.00',
     })
     const w = await panel()
     await w.get('[data-testid="day-view-toggle"]').trigger('click')
@@ -211,7 +221,7 @@ describe('day panel', () => {
   it('draws the open span faint and solid marks only where the session had usage, each labelled with its cost', async () => {
     fetchMock.mockResolvedValueOnce({
       ...RESPONSE,
-      total_usd: '3.00',
+      total_usd: '3.00', day_usd: '3.00',
       sessions: [
         one(1, null, '00:00', '23:59', [part('HARBOUR', 'Harbour Portal', '3.00')], [
           { start_min: 540, cost_usd: '1.000000' },
@@ -234,7 +244,7 @@ describe('day panel', () => {
   it('shares the session cents out across its marks, so the marks add up to the session figure', async () => {
     fetchMock.mockResolvedValueOnce({
       ...RESPONSE,
-      total_usd: '0.01',
+      total_usd: '0.01', day_usd: '0.01',
       sessions: [
         one(1, null, '09:00', '09:50', [part('HARBOUR', 'Harbour Portal', '0.012')], [
           { start_min: 540, cost_usd: '0.004000' },
@@ -286,16 +296,88 @@ describe('day panel', () => {
     expect(windows[0]).toBe('08:00 to 08:15 UTC, $1.00')
   })
 
+  it('a session with no price for part of it states its parts as floors, rounded down', async () => {
+    const s = { ...one(1, null, '14:00', '14:30', [part('HARBOUR', 'Harbour', '1.006'), part(null, null, '0')], [{ start_min: 840, cost_usd: '1.006000' }, { start_min: 855, cost_usd: '0.000000' }]), cost_usd: '1.00', incomplete: true as const }
+    fetchMock.mockResolvedValue({ ...RESPONSE, sessions: [s, one(4, null, '17:00', '17:30', [part('ATLAS', 'Atlas', '3.10')])], total_usd: '4.10', day_usd: '4.10', day_incomplete: true })
+    const w = await panel()
+    const legend = w.get('[data-testid="day-legend"]').text().replace(/\s+/g, ' ')
+    expect(legend).toContain('Harbour at least $1.00')
+    expect(legend).toContain('Atlas $3.10')
+    expect(legend).toContain('Unknown')
+    expect(legend).not.toContain('$0.00')
+    await w.get('[data-testid="day-view-toggle"]').trigger('click')
+    expect(w.get('[data-testid="day-table-project"]').text()).toBe('Several projects: Harbour at least $1.00, No project Unknown')
+    expect(w.findAll('[data-testid="day-table-windows"] li').map((l) => l.text().split('UTC, ')[1])).toEqual(['at least $1.00', 'Unknown', '$1.55', '$1.55'])
+  })
+
   it('says so when sessions were open but none recorded usage', async () => {
-    fetchMock.mockResolvedValueOnce({ ...RESPONSE, sessions: [one(1, null, '00:00', '23:59', [])], total_usd: '0.00' })
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, sessions: [one(1, null, '00:00', '23:59', [])], total_usd: '0.00', day_usd: '0.00' })
     const w = await panel()
     expect(w.get('[data-testid="day-panel-lead"]').text()).toBe('No session recorded usage on this day.')
     expect(w.findAll('[data-testid="day-mark"]')).toHaveLength(0)
     expect(w.findAll('[data-testid="day-bar"]')).toHaveLength(1)
   })
 
+  it("adds up to the chart's amount: what no session holds is said to come from a provider's record", async () => {
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, day_usd: '77.46', rest_usd: '14.26' })
+    const w = await panel()
+    expect(w.get('[data-testid="day-rest"]').text()).toBe("$77.46 on this day: $63.20 in these sessions and $14.26 from a provider's own record, not from a session on a device.")
+    await w.get('[data-testid="day-view-toggle"]').trigger('click')
+    expect(w.get('[data-testid="day-table"] tfoot').text()).toContain('These sessions')
+  })
+
+  it.each([
+    ['no session at all', { sessions: [], total_usd: '0.00', day_usd: '4.50', rest_usd: '4.50' }, "$4.50 on this day, all from a provider's own record and not from a session on a device."],
+    ['sessions left out of a long day', { truncated: true, day_usd: '70.20', rest_usd: '7.00' }, "$70.20 on this day: $7.00 of it is in sessions not shown here or in a provider's own record."],
+    ['usage with no price', { day_incomplete: true, day_usd: '65.20', rest_usd: '1.99' }, "at least $65.20 on this day: $63.20 in these sessions and at least $1.99 from a provider's own record, not from a session on a device."],
+  ])('states the rest of a day with %s', async (_n, over, want) => {
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, ...over })
+    expect((await panel()).get('[data-testid="day-rest"]').text().toLowerCase()).toBe(want.toLowerCase())
+  })
+
+  it('reads the day again when the person comes back to the tab, and keeps it on screen if that fails', async () => {
+    fetchMock.mockResolvedValueOnce(RESPONSE)
+    const w = await panel()
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, day_usd: '77.46', rest_usd: '14.26' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(w.get('[data-testid="day-rest"]').text()).toContain('$77.46')
+    fetchMock.mockRejectedValueOnce(new Error('down'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(w.find('[data-testid="day-panel-error"]').exists()).toBe(false)
+    expect(w.get('[data-testid="day-rest"]').text()).toContain('$77.46')
+  })
+
+  it('says that a provider recorded usage with no price, though it adds no amount', async () => {
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, day_incomplete: true })
+    const w = await panel()
+    expect(w.find('[data-testid="day-rest"]').exists()).toBe(false)
+    expect(w.get('[data-testid="day-unpriced"]').text()).toContain('has no price yet')
+  })
+
+  it("shares out the projects' cents from the sessions' total, so they add up to it", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ...RESPONSE,
+      sessions: [
+        one(1, null, '09:00', '10:00', [part('HARBOUR', 'Harbour Portal', '10.004')]),
+        one(2, null, '11:00', '12:00', [part('ATLAS', 'Atlas Migration', '5.004')]),
+        one(3, null, '13:00', '14:00', [part(null, null, '1.004')]),
+      ],
+      total_usd: '16.01',
+      day_usd: '16.01',
+    })
+    const shown = (await panel()).get('[data-testid="day-legend"]').text().match(/\d+\.\d\d/g)!.map(Number)
+    expect(shown).toHaveLength(3)
+    expect(shown.reduce((a, n) => a + Math.round(n * 100), 0)).toBe(1601)
+  })
+
+  it('says nothing of a rest when the sessions are the whole day', async () => {
+    expect((await panel()).find('[data-testid="day-rest"]').exists()).toBe(false)
+  })
+
   it('says so for a day with no sessions and draws no lanes', async () => {
-    fetchMock.mockResolvedValueOnce({ ...RESPONSE, sessions: [], total_usd: '0.00' })
+    fetchMock.mockResolvedValueOnce({ ...RESPONSE, sessions: [], total_usd: '0.00', day_usd: '0.00' })
     const w = await panel()
     expect(w.get('[data-testid="day-panel-lead"]').text()).toBe('No sessions were recorded on this day.')
     expect(w.find('[data-testid="day-lanes"]').exists()).toBe(false)

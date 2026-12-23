@@ -460,6 +460,13 @@ describe('TagSessionDialog — bulk', () => {
     expect(w.text()).toContain('$39.94')
   })
 
+  it('a selection or a session with no price never reads $0.00', () => {
+    expect(mountDialog({ ...bulkTarget, price_incomplete: true }).text()).toContain('at least $39.94')
+    const w = mountDialog({ ...sessionTarget, cost_usd: '0.0000', price_incomplete: true })
+    expect(w.get('[data-testid="tag-session-spend"]').text()).toContain('No price yet')
+    expect(w.text()).not.toContain('$0.00')
+  })
+
   it('refuses to save with both axes empty', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('$fetch', fetchMock)

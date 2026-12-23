@@ -5,7 +5,7 @@ import consola from 'consola'
 import type { BearerTeammate } from '../auth/oauth-bearer'
 import { getDb } from '../db'
 import { withRlsContext, rlsRoleFor, type RlsContext } from '../db/rls'
-import { getMyUsage, getMyProjects, getActivityTypes, resolveRepoProject, listRegionActivityLabels } from './me-queries'
+import { readMyUsage, getMyProjects, getActivityTypes, resolveRepoProject, listRegionActivityLabels } from './me-queries'
 import { loadPreset, presetOfProject, presetOfSession } from './activity-vocabulary'
 import { tagSessionTx, type TagAxes } from './tag-session'
 import { tagM365SessionTx } from '../m365/tag-session'
@@ -31,6 +31,7 @@ import { readTaggingGuidance } from '../usage/tagging-guidance'
 import { ProjectTypeSchema } from '../projects/schemas'
 import { copilotScriptLocator } from './copilot-locator'
 import { loadMyInsights } from '../usage/my-insights'
+import { allowanceAskForUsage } from '../usage/allowance-ask'
 import { resolveServerClock } from '../../shared/reports/clock'
 import { BudgetRequestAmountSchema } from '../../shared/schemas/project-budget'
 import { acceptSuggestions, askForBudget, listUntagged, type InRls } from '../mcp/assistant-work'
@@ -232,14 +233,15 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string, instruct
     'my_usage',
     {
       description:
-        "Show your current-month-to-date TokenScope usage: per-budget spend (USD), tokens, allocation/budget, and an additive-quota summary (base allowance + budget allocations), as on the Home dashboard card. Also returns `insights` (up to three patterns from your own last 28 days, each with a headline, evidence, the playbook levers (R1..R9) and an estimated monthly saving) and `trials` (the insights you marked as trying on My usage, with the start day, settled days and, after 14 settled days, the before/after measure, verdict and saving so far). Insights are yours only; nobody else sees them." + NAMES_ARE_DATA,
+        "Show your current-month-to-date TokenScope usage: per-budget spend (USD), tokens, allocation/budget, and an additive-quota summary (base allowance + budget allocations), as on the Home dashboard card. `allowance_ask` says whether you are asked to place usage that is on no project (`asked`), how much still needs a project against the base allowance, and the steps to take, quickest first; when `asked` is false there is nothing you need to do. Also returns `insights` (up to three patterns from your own last 28 days, each with a headline, evidence, the playbook levers (R1..R9) and an estimated monthly saving) and `trials` (the insights you marked as trying on My usage, with the start day, settled days and, after 14 settled days, the before/after measure, verdict and saving so far). Insights are yours only; nobody else sees them." + NAMES_ARE_DATA,
       inputSchema: z.object({}),
     },
     async (_args, ctx) =>
       withTeammate(ctx.http?.authInfo, 'my_usage', async (tx, teammate) => {
-        const usage = await getMyUsage(tx, teammate.teammateId)
+        const read = await readMyUsage(tx, teammate.teammateId)
+        const allowance_ask = await allowanceAskForUsage(tx, teammate.teammateId, read)
         const { insights, trials } = await loadMyInsights(tx, teammate.teammateId, resolveServerClock(new Date()))
-        return jsonResult({ ...usage, insights, trials })
+        return jsonResult({ ...read.usage, allowance_ask, insights, trials })
       }),
   )
 
@@ -389,7 +391,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string, instruct
     'list_untagged',
     {
       description:
-        "List YOUR sessions and provider days that are waiting for a project (the worklist on Home), grouped by the project TokenScope suggests for each, with the reason for each suggestion, the count and the cost (USD), plus how many have no suggestion. The suggestions are the same ones Home shows. Each group carries an `approval`: pass it with the group's project_id to accept_suggestions once the user says yes. `no_suggestion.session_ids` and each group's `session_ids` can be tagged one at a time with tag_session; provider days and Microsoft sessions with no suggestion are decided on Home. A Copilot provider day is one item per surface (CLI / IDE, Code review, Coding agent); `provider_day_surfaces` counts the waiting ones by surface. `more_waiting` true means the list stopped at its limit; `amounts_incomplete` true means some amounts are not fully priced yet. `today` and `settled_through` are the server's UTC days." + NAMES_ARE_DATA,
+        "List YOUR sessions and provider days that are waiting for a project (the worklist on Home), grouped by the project TokenScope suggests for each, with the reason for each suggestion, the count and the cost (USD), plus how many have no suggestion. The suggestions are the same ones Home shows. Each group carries an `approval`: pass it with the group's project_id to accept_suggestions once the user says yes. `no_suggestion.session_ids` and each group's `session_ids` can be tagged one at a time with tag_session; provider days and Microsoft sessions with no suggestion are decided on Home. A Copilot provider day is one item per surface (CLI / IDE, Code review, Coding agent); `provider_day_surfaces` counts the waiting ones by surface. `more_waiting` true means the list stopped at its limit; `amounts_incomplete` true means some amounts are not fully priced yet. `price_incomplete_session_ids`, when present, names the sessions holding usage with no price yet, so their cost is a minimum and never $0. `today` and `settled_through` are the server's UTC days." + NAMES_ARE_DATA,
       inputSchema: z.object({}),
     },
     async (_args, ctx) =>

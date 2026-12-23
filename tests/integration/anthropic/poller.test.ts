@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { AnthropicAnalyticsClient } from '../../../server/anthropic/client'
+import { AnthropicHttpError } from '../../../server/anthropic/keyed-fetch'
 import { runAnalyticsPoll, runAnalyticsPollReconciledOrgs } from '../../../server/workers/analytics-poller'
 import { runReconciliation } from '../../../server/workers/reconciliation'
 import * as schema from '../../../drizzle/schema'
@@ -406,3 +407,72 @@ describe('runAnalyticsPollReconciledOrgs — multi-org (slice 6)', () => {
 })
 
 void projectId
+
+describe('one day the provider fails on', () => {
+  const DAYS = ['2026-02-01', '2026-02-02', '2026-02-03']
+  const usageOf = (day: string) => ({
+    has_more: false,
+    data: [{
+      date: day,
+      actor: { type: 'user_actor', email_address: 'priya.iyer@example.com' },
+      customer_type: 'api',
+      model_breakdown: [{ model: 'claude-sonnet-4-6', tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 }, estimated_cost: { currency: 'USD', amount: 1 } }],
+    }],
+  })
+  const clientFailing = (bad: (day: string) => boolean, asked: string[] = [], error = new Error('HTTP 500')) =>
+    ({
+      getClaudeCodeUsage: async ({ startingAt }: { startingAt: string }) => {
+        asked.push(startingAt)
+        if (bad(startingAt)) throw error
+        return usageOf(startingAt)
+      },
+    }) as unknown as AnthropicAnalyticsClient
+  const held = async () =>
+    (await t.client<{ d: string }[]>`SELECT date::text AS d FROM actual_spend WHERE teammate_id = ${priyaId}::uuid AND date BETWEEN '2026-02-01' AND '2026-02-28' ORDER BY 1`).map((r) => r.d)
+
+  it('is passed over: the days around it are stored, and the pull still ends as failed naming it', async () => {
+    await expect(runAnalyticsPoll(t.db, clientFailing((d) => d === DAYS[1]), { startingAt: DAYS[0]!, endingAt: DAYS[2]! })).rejects.toThrow(
+      `1 of 3 days could not be read; the newest is ${DAYS[1]}: HTTP 500`,
+    )
+    expect(await held()).toEqual([DAYS[0], DAYS[2]])
+    await t.client`DELETE FROM actual_spend WHERE date BETWEEN '2026-02-01' AND '2026-02-28'`
+  })
+
+  it('a day that breaks half way saves no part of it as the bill of somebody without an account', async () => {
+    const email = 'nobody.half@example.com'
+    const client = {
+      getClaudeCodeUsage: async ({ startingAt }: { startingAt: string }) => {
+        const whole = { ...usageOf(startingAt).data[0]!, actor: { type: 'user_actor', email_address: email } }
+        return { has_more: false, data: startingAt === DAYS[1] ? [whole, { ...whole, actor: null }] : [whole] }
+      },
+    } as unknown as AnthropicAnalyticsClient
+    await expect(runAnalyticsPoll(t.db, client, { startingAt: DAYS[0]!, endingAt: DAYS[2]! })).rejects.toThrow(/1 of 3 days/)
+    const rows = await t.client<{ d: string }[]>`SELECT date::text AS d FROM pending_placement WHERE identity_email = ${email} ORDER BY 1`
+    expect(rows.map((r) => r.d)).toEqual([DAYS[0], DAYS[2]])
+    await t.client`DELETE FROM pending_placement WHERE identity_email = ${email}`
+  })
+
+  it('three in a row stop the pull', async () => {
+    const asked: string[] = []
+    await expect(runAnalyticsPoll(t.db, clientFailing(() => true, asked), { startingAt: '2026-02-01', endingAt: '2026-02-10' })).rejects.toThrow(/3 of 10 days could not be read, and 7 were not asked for/)
+    expect(asked).toEqual(['2026-02-10', '2026-02-09', '2026-02-08'])
+  })
+
+  it.each([401, 403, 429])('HTTP %i is about every day, so it ends the pull at once and keeps the days read before it', async (status) => {
+    const asked: string[] = []
+    const client = clientFailing((d) => d < '2026-02-10', asked, new AnthropicHttpError('Anthropic claude_code usage report', status))
+    await expect(runAnalyticsPoll(t.db, client, { startingAt: '2026-02-01', endingAt: '2026-02-10' })).rejects.toThrow(
+      `1 of 10 days could not be read, and 8 were not asked for after HTTP ${status}; the newest is 2026-02-09`,
+    )
+    expect(asked).toEqual(['2026-02-10', '2026-02-09'])
+    expect(await held()).toEqual(['2026-02-10'])
+    await t.client`DELETE FROM actual_spend WHERE date BETWEEN '2026-02-01' AND '2026-02-28'`
+  })
+
+  it('old days that keep failing do not hold back the newest', async () => {
+    const old = ['2026-02-01', '2026-02-02', '2026-02-03']
+    await expect(runAnalyticsPoll(t.db, clientFailing((d) => old.includes(d)), { startingAt: '2026-02-01', endingAt: '2026-02-05' })).rejects.toThrow(/3 of 5 days could not be read/)
+    expect(await held()).toEqual(['2026-02-04', '2026-02-05'])
+    await t.client`DELETE FROM actual_spend WHERE date BETWEEN '2026-02-01' AND '2026-02-28'`
+  })
+})

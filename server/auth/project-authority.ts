@@ -86,3 +86,25 @@ export async function assertProjectManagerOrAdmin(
   }
   throw notAuthorised()
 }
+
+function onlyAnAdmin(title: string, detail: string) {
+  return createError({
+    statusCode: 403,
+    statusMessage: 'Forbidden',
+    data: { type: 'https://tokenscope.example.com/errors/project-authority', title, status: 403, detail },
+  })
+}
+
+export function pmCannotProvision() {
+  return onlyAnAdmin(
+    'Only an admin can add this person',
+    'As the project manager you can add people who already use TokenScope. Ask an admin to add someone from the directory.',
+  )
+}
+
+export function pmCannotPromote() {
+  return onlyAnAdmin(
+    'Only an admin can make this person a manager',
+    'They have not signed in to TokenScope yet. Ask an admin, or ask them to sign in once.',
+  )
+}

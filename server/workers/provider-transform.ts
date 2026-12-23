@@ -165,10 +165,12 @@
  */
 import { sql } from 'drizzle-orm'
 import { consola } from 'consola'
+import { describeError } from '../utils/redact-probe-error'
 import { centsStringToUsd } from '../anthropic/enterprise-client'
 import { mapProductToTool } from '../../shared/usage/surface'
 import { advisoryXactLock } from '../db/advisory-lock'
 import { SOURCE_PREFIX } from './analytics-poller'
+import { failureClass } from './copilot-pool-bill'
 import { announceRemovedProviderDays } from '../usage/removed-provider-days'
 import { recordSourceObserved } from '../usage/source-observation'
 import {
@@ -739,6 +741,7 @@ export async function runProviderTransform(
    */
   const sources = opts.source ? [opts.source] : await discoverSources(db, opts)
 
+  const failures: string[] = []
   for (const source of sources) {
     /*
      * ONE TRANSACTION PER SOURCE, holding that source's advisory lock for its
@@ -746,10 +749,18 @@ export async function runProviderTransform(
      * whole new one, never a mix. Per-source rather than one big transaction so
      * a failure on one provider org cannot roll back another's completed work.
      */
-    const perSource = await db.transaction(async (tx) => {
-      await tx.execute(advisoryXactLock('providerTransform', source))
-      return transformSource(tx as unknown as Db, source, opts)
-    })
+    let perSource: Awaited<ReturnType<typeof transformSource>>
+    try {
+      perSource = await db.transaction(async (tx) => {
+        await tx.execute(advisoryXactLock('providerTransform', source))
+        return transformSource(tx as unknown as Db, source, opts)
+      })
+    } catch (err) {
+      if (sources.length === 1) throw err
+      consola.warn(`[provider-transform] ${source} failed: ${describeError(err)}`)
+      failures.push(`${source}: ${failureClass(err)}`)
+      continue
+    }
     result.sourcesProcessed += 1
     result.sourceRowsRead += perSource.sourceRowsRead
     result.providerRowsConsidered += perSource.providerRowsConsidered
@@ -761,6 +772,9 @@ export async function runProviderTransform(
     result.deriveMs += perSource.deriveMs
     result.writeMs += perSource.writeMs
   }
+
+  // why(invariant): every other source is written before the run fails, so one bad source neither stops the rest nor passes unseen.
+  if (failures.length > 0) throw new Error(`${failures.length} of ${sources.length} sources failed; the others were written. ${failures.join('; ')}`)
 
   return result
 }

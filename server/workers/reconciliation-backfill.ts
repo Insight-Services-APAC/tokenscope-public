@@ -90,6 +90,28 @@ function addDays(iso: string, n: number): string {
   return d.toISOString().slice(0, 10)
 }
 
+function daysOf(from: string, to: string): string[] {
+  const out: string[] = []
+  for (let d = from; d <= to; d = addDays(d, 1)) out.push(d)
+  return out
+}
+
+function dayRuns(days: readonly string[]): string {
+  const runs: { from: string; to: string }[] = []
+  for (const d of days) {
+    const last = runs.at(-1)
+    if (last && addDays(last.to, 1) === d) last.to = d
+    else runs.push({ from: d, to: d })
+  }
+  return runs.map((r) => (r.from === r.to ? r.from : `${r.from} to ${r.to}`)).join(', ')
+}
+
+// why(invariant): a day can fail for one person and be read whole for the others, so the message says only that the usage left out is unchanged, not the day.
+export function incompleteDaysMessage(days: readonly string[], unasserted: number): string {
+  const which = days.length === 0 ? `${unasserted} login-day(s) whole` : `${days.length === 1 ? '1 day' : `${days.length} days`} whole: ${dayRuns(days)}`
+  return `GitHub did not return ${which}. The usage it left out is unchanged in TokenScope; request the backfill again`
+}
+
 export async function runReconciliationBackfill(
   db: Db,
   opts?: { now?: Date; runId?: string | null; budgetMs?: number; billingClient?: BillingReportClient },
@@ -154,6 +176,8 @@ export async function runReconciliationBackfill(
         assertions: pulled.assertions,
       })
       rowsThisRun += r.recordsWritten
+      // why(invariant): the count is for the slice, so a slice is one day (BACKFILL_CHUNK_DAYS) for its days to be named.
+      const missed = r.unasserted > 0 ? daysOf(cursor, sliceEnd) : []
       cursor = addDays(sliceEnd, 1)
       const months = [...new Set(r.changedDays.map(monthStartOf))]
       // why(invariant): a backfill runs in slices across worker runs, so what each slice learns is kept on the request until it finishes.
@@ -161,6 +185,7 @@ export async function runReconciliationBackfill(
         UPDATE reconciliation_backfill_request
         SET cursor_date = ${cursor}::date, rows_written = rows_written + ${r.recordsWritten}, claimed_at = now(),
             unasserted = unasserted + ${r.unasserted},
+            incomplete_days = ARRAY(SELECT DISTINCT d FROM unnest(incomplete_days || ${sql.param(missed)}::text[]::date[]) AS d ORDER BY d),
             changed_months = ARRAY(SELECT DISTINCT m FROM unnest(changed_months || ${sql.param(months)}::text[]::date[]) AS m ORDER BY m)
         WHERE id = ${req.id}::uuid`)
       if (Date.now() >= deadline) break
@@ -179,8 +204,8 @@ export async function runReconciliationBackfill(
       await reconcileUnaccountedUsage(db, window)
       await detectOverEmission(db, { ...window, dispatchPersonalPrompts: false })
       const [kept] = [
-        ...(await db.execute<{ unasserted: number; changed_months: string[] }>(sql`
-          SELECT unasserted, changed_months::text[] AS changed_months
+        ...(await db.execute<{ unasserted: number; changed_months: string[]; incomplete_days: string[] }>(sql`
+          SELECT unasserted, changed_months::text[] AS changed_months, incomplete_days::text[] AS incomplete_days
             FROM reconciliation_backfill_request WHERE id = ${req.id}::uuid`)),
       ]
       const unasserted = Number(kept?.unasserted ?? 0)
@@ -190,7 +215,7 @@ export async function runReconciliationBackfill(
           : { monthsRecomputed: [] }
       // why(invariant): a backfill never reports success over days it could not fetch whole; what it did replace is still carried downstream above.
       if (unasserted > 0) {
-        const message = `${unasserted} login-day(s) were not returned whole by GitHub and were left as stored; request the backfill again`
+        const message = incompleteDaysMessage(kept?.incomplete_days ?? [], unasserted)
         await db.execute(sql`
           UPDATE reconciliation_backfill_request SET status = 'failed', finished_at = now(), error = ${message}
           WHERE id = ${req.id}::uuid`)

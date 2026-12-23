@@ -119,7 +119,8 @@ describe('external-review gate', () => {
     const diffs: Record<string, string> = {
       'origin/feat..HEAD': z('app/a.vue', 'server/b.ts', 'scripts/c.mjs', 'app/revert.vue'),
       'fork..origin/main': z('app/a.vue', 'server/b.ts'),
-      'origin/main..HEAD': z('server/b.ts', 'scripts/c.mjs', 'app/own.vue'),
+      'origin/main..HEAD': z('server/b.ts', 'scripts/c.mjs', 'app/own.vue', 'infra/newer-on-main.bicep'),
+      'fork..HEAD': z('server/b.ts', 'scripts/c.mjs', 'app/own.vue'),
     }
     const git = (args: string[]) => {
       if (args[0] === 'merge-base') return 'fork'
@@ -131,6 +132,7 @@ describe('external-review gate', () => {
     expect(newCodeFiles('origin/main', git)).toEqual(['server/b.ts', 'scripts/c.mjs', 'app/own.vue'])
     expect(newCodeFiles('origin/feat', () => { throw new Error('no origin/main') })).toBeNull()
     expect(newCodeFiles('origin/feat', (a: string[]) => (a[0] === 'merge-base' ? '' : z('app/a.vue')))).toBeNull()
+    expect(newCodeFiles('origin/main', (a: string[]) => (a[0] === 'merge-base' ? '' : z('app/a.vue')))).toBeNull()
   })
 
   it('decide: nothing new is allowed; something new still needs the review; unknown falls back', () => {
@@ -208,6 +210,90 @@ describe('external-review gate', () => {
       write('app/b.vue', 'b1\n')
       g('commit', '-q', '-am', 'revert the feat change')
       expect(newCodeFiles('origin/feat', inRepo)).toEqual(['app/b.vue'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('in a real repository: files main changed after the branch left it are not the branch’s', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gate-behind-'))
+    const g = (...args: string[]) => {
+      const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+      return r.stdout.trim()
+    }
+    const write = (p: string, s: string) => {
+      spawnSync('mkdir', ['-p', join(dir, p, '..')])
+      writeFileSync(join(dir, p), s)
+    }
+    const inRepo = (args: string[]) => g(...args)
+    try {
+      g('init', '-q', '-b', 'main')
+      g('config', 'user.email', 't@x.test')
+      g('config', 'user.name', 't')
+      write('server/usage/a.ts', 'a1\n')
+      write('app/b.vue', 'b1\n')
+      g('add', '.')
+      g('commit', '-q', '-m', 'base')
+      g('checkout', '-q', '-b', 'feat')
+      write('app/b.vue', 'b-feat\n')
+      g('commit', '-q', '-am', 'feat change')
+      g('checkout', '-q', 'main')
+      write('server/usage/a.ts', 'a-main\n')
+      g('commit', '-q', '-am', 'another PR merged')
+      g('update-ref', 'refs/remotes/origin/main', 'HEAD')
+      g('checkout', '-q', 'feat')
+      expect(newCodeFiles('origin/main', inRepo)).toEqual(['app/b.vue'])
+      write('server/usage/a.ts', 'a-feat\n')
+      g('commit', '-q', '-am', 'a risky change of its own')
+      expect(newCodeFiles('origin/main', inRepo)).toEqual(['app/b.vue', 'server/usage/a.ts'])
+      write('server/usage/a.ts', 'a-main\n')
+      g('commit', '-q', '-am', 'the same content main has')
+      expect(newCodeFiles('origin/main', inRepo)).toEqual(['app/b.vue'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('in a real repository: what a conflict with main was resolved to counts as the branch’s own', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gate-conflict-'))
+    const run = (...args: string[]) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+    const g = (...args: string[]) => {
+      const r = run(...args)
+      if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+      return r.stdout.trim()
+    }
+    const file = 'server/usage/a.ts'
+    const write = (s: string) => {
+      spawnSync('mkdir', ['-p', join(dir, file, '..')])
+      writeFileSync(join(dir, file), s)
+    }
+    try {
+      g('init', '-q', '-b', 'main')
+      g('config', 'user.email', 't@x.test')
+      g('config', 'user.name', 't')
+      write('base\n')
+      g('add', '.')
+      g('commit', '-q', '-m', 'base')
+      g('checkout', '-q', '-b', 'feat')
+      write('feat\n')
+      g('commit', '-q', '-am', 'feat change')
+      const feat = g('rev-parse', 'HEAD')
+      g('checkout', '-q', 'main')
+      write('main\n')
+      g('commit', '-q', '-am', 'another PR merged')
+      g('update-ref', 'refs/remotes/origin/main', 'HEAD')
+      const resolvedTo = (content: string) => {
+        g('checkout', '-q', '-B', 'feat', feat)
+        expect(run('merge', 'origin/main').status, 'the merge must conflict').toBe(1)
+        write(content)
+        g('commit', '-q', '-am', 'merge main')
+        return newCodeFiles('origin/main', (args: string[]) => g(...args))
+      }
+      expect(resolvedTo('neither side\n')).toEqual([file])
+      expect(resolvedTo('feat\n'), 'main’s change dropped').toEqual([file])
+      expect(resolvedTo('base\n'), 'both changes dropped').toEqual([file])
+      expect(resolvedTo('main\n')).toEqual([])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

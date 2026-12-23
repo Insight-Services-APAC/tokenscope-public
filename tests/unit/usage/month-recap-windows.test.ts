@@ -61,6 +61,17 @@ describe('recap compares complete months', () => {
   })
 })
 
+describe('a month with usage that has no price', () => {
+  it('says "at least", rounded down, also when none of it is on a project', async () => {
+    daily.mockResolvedValue({ totalUsd: 12.608, activeDays: 12, frontierDay: '2026-11-30', unpriced: true })
+    const { tx } = fakeTx()
+    const r = await buildMonthRecap(tx, T, { now: '2026-12-02T10:00:00.000Z', today: '2026-12-02', settledThrough: '2026-12-01' })
+    expect(r).toMatchObject({ show: true, total_usd: '12.60', change_pct: null })
+    expect(r.show && r.habits.map((h) => h.id)).not.toContain('on-project')
+    expect(r.show && r.sentence).toContain('You spent at least $12 on AI tools')
+  })
+})
+
 describe('session statistics leave out disowned sessions, as the usage total does', () => {
   it('the economics query excludes open api-uncorroborated quarantine', async () => {
     const { tx, queries } = fakeTx()

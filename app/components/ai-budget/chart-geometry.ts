@@ -1,8 +1,9 @@
 import type { BudgetToolKey } from '#shared/schemas/ai-budget'
 import type { ChartDay, ForecastLine } from '#shared/ai-budget/types'
 
-// why(invariant): the stack is the spend the total counts; indicative Codex usage is not in that total, so it is not stacked (its card and table column show it).
-export const TOOL_ORDER: BudgetToolKey[] = ['anthropic', 'github', 'microsoft']
+// why(invariant): the stack is the spend the total counts: OpenAI once its bill is read, and never indicative Codex usage, which is not in that total (its card and table column show it).
+export const TOOL_ORDER: BudgetToolKey[] = ['anthropic', 'github', 'openai', 'microsoft']
+export const stackOrder = (openaiBilled: boolean): BudgetToolKey[] => TOOL_ORDER.filter((t) => t !== 'openai' || openaiBilled)
 
 const CUM = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
 
@@ -79,17 +80,19 @@ export function buildStacked(args: {
   days: ChartDay[]
   forecast: ForecastLine[]
   budgetYearUsd: number | null
+  openaiBilled?: boolean
   today: string
   layout: ChartLayout
 }): StackedChart {
   const { year, days, forecast, budgetYearUsd, today, layout } = args
+  const order = stackOrder(args.openaiBilled === true)
   const len = daysInYear(year)
   const plotW = layout.width - layout.left - layout.right
   const plotH = layout.height - layout.top - layout.bottom
   const xOf = (day: string) => layout.left + ((dayOfYear(day) - 1) / len) * plotW
   const endX = layout.left + plotW
 
-  const val = (d: ChartDay, t: BudgetToolKey): number => (t === 'anthropic' ? d.anthropic : t === 'github' ? d.github : (d.microsoft ?? 0))
+  const val = (d: ChartDay, t: BudgetToolKey): number => d[t] ?? 0
   const lastDay = days[days.length - 1]
   const fcPoints = new Map<BudgetToolKey, Map<string, number>>()
   for (const f of forecast) fcPoints.set(f.tool, new Map(f.points.map((p) => [p.day, p.cumulative_usd])))
@@ -101,15 +104,15 @@ export function buildStacked(args: {
       anthropic: lastDay?.anthropic ?? 0,
       github: lastDay?.github ?? 0,
       microsoft: lastDay?.microsoft ?? 0,
-      openai: 0,
+      openai: lastDay?.openai ?? 0,
     }
     for (const d of fcDays) {
-      for (const k of TOOL_ORDER) {
+      for (const k of order) {
         const v = fcPoints.get(k)?.get(d)
         if (v !== undefined) carry[k] = v
       }
       let lo = 0
-      for (const k of TOOL_ORDER) {
+      for (const k of order) {
         if (k === t) break
         lo += carry[k]
       }
@@ -119,8 +122,8 @@ export function buildStacked(args: {
   }
 
   const budgetMax = Math.max(0, budgetYearUsd ?? 0, ...days.map((d) => d.budget_line_usd ?? 0))
-  const stackMax = Math.max(0, ...days.map((d) => TOOL_ORDER.reduce((s, t) => s + val(d, t), 0)))
-  const fcMax = Math.max(0, ...TOOL_ORDER.map((t) => Math.max(0, ...tops(t).map((p) => p.hi))))
+  const stackMax = Math.max(0, ...days.map((d) => order.reduce((s, t) => s + val(d, t), 0)))
+  const fcMax = Math.max(0, ...order.map((t) => Math.max(0, ...tops(t).map((p) => p.hi))))
   const yMax = niceCeil(Math.max(budgetMax, stackMax, fcMax))
   const yOf = (v: number) => layout.top + plotH - (v / yMax) * plotH
   const ticks = [0, 1, 2, 3, 4].map((i) => ({ value: (yMax / 4) * i, y: yOf((yMax / 4) * i) }))
@@ -129,8 +132,8 @@ export function buildStacked(args: {
   const partial = days.filter((d) => !d.settled)
   const partialFrom = settled.length > 0 ? [settled[settled.length - 1]!, ...partial] : partial
   const bounds = (list: ChartDay[], t: BudgetToolKey) => {
-    const idx = TOOL_ORDER.indexOf(t)
-    const lo = (d: ChartDay) => TOOL_ORDER.slice(0, idx).reduce((s, k) => s + val(d, k), 0)
+    const idx = order.indexOf(t)
+    const lo = (d: ChartDay) => order.slice(0, idx).reduce((s, k) => s + val(d, k), 0)
     return {
       top: list.map((d) => ({ x: xOf(d.day), y: yOf(lo(d) + val(d, t)) })),
       bottom: list.map((d) => ({ x: xOf(d.day), y: yOf(lo(d)) })),
@@ -139,13 +142,13 @@ export function buildStacked(args: {
   const settledAreas = {} as Record<BudgetToolKey, string>
   const partialAreas = {} as Record<BudgetToolKey, string>
   const forecastLines = {} as Record<BudgetToolKey, string>
-  for (const t of TOOL_ORDER) {
+  for (const t of order) {
     const s = bounds(settled, t)
     settledAreas[t] = areaOf(s.top, s.bottom)
     const p = bounds(partial.length > 0 ? partialFrom : [], t)
     partialAreas[t] = areaOf(p.top, p.bottom)
     const fcTops = tops(t)
-    const from = lastDay ? [{ x: xOf(lastDay.day), y: yOf(TOOL_ORDER.slice(0, TOOL_ORDER.indexOf(t) + 1).reduce((a, k) => a + val(lastDay, k), 0)) }] : []
+    const from = lastDay ? [{ x: xOf(lastDay.day), y: yOf(order.slice(0, order.indexOf(t) + 1).reduce((a, k) => a + val(lastDay, k), 0)) }] : []
     forecastLines[t] = fcTops.length > 0 && fcPoints.has(t) ? pathOf([...from, ...fcTops.map((p2) => ({ x: xOf(p2.day), y: yOf(p2.hi) }))]) : ''
   }
 

@@ -412,8 +412,8 @@ never waived by a personal declaration"*, `:194`). Accepted as-is: the signal is
 advisory and costs nobody money.
 
 **Copilot never uses a rate card at all.** Its cost is `nano_aiu × 1e-11` at a
-fixed $0.01/credit (`azure-monitor-reader.ts:294`, `:317-332`). No Copilot
-rate card exists (`drizzle/migrations/0037_…sql` removes the seeded one).
+fixed $0.01/credit (`azure-monitor-reader.ts:294`, `:317-332`). The Copilot
+card the `rate-refresh` worker keeps holds reference prices that no cost reads.
 
 ---
 

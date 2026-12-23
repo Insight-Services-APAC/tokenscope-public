@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import type { KindOfWork } from '../../shared/ai-budget/types'
-import { providerPredicate } from '../billed/billed-classes'
+import { usageOfFamily } from '../../shared/usage/provider-capabilities'
 import { rollupLive } from '../usage/m365-lane'
 import { ACTIVITY_ROLLUP_JOIN, activityKey, activityLabel, activityRollupText } from '../usage/activity-key'
 
@@ -44,7 +44,7 @@ export async function claudePeopleActive(tx: Tx, month: string): Promise<number>
       SELECT COUNT(DISTINCT r.teammate_id)::int AS n
         FROM ${rollupLive} r
        WHERE r.day >= ${w.from}::date AND r.day < ${w.to}::date
-         AND ${providerPredicate('anthropic', sql`r.tool`)} AND r.cost_usd > 0`)),
+         AND ${usageOfFamily('claude', sql`r.tool`)} AND r.cost_usd > 0`)),
   ]
   return row?.n ?? 0
 }

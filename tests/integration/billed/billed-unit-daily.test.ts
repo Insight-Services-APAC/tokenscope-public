@@ -150,7 +150,7 @@ describe('equality with the live finance functions', () => {
 
     const anthropic = await billedTotal(tx, MAY, 'anthropic')
     const github = await billedTotal(tx, MAY, 'github')
-    const check = await fetchFinanceBillCheck(tx, MAY_WIN)
+    const check = await fetchFinanceBillCheck(tx, MAY_WIN, { today: '2026-12-22' })
     expect(anthropic.billedUsd + github.billedUsd).toBeCloseTo(check.chargebackUsd, 6)
     expect(anthropic.billedUsd).toBeCloseTo(116, 6)
     expect(github.billedUsd).toBeCloseTo(365, 6)
@@ -199,7 +199,7 @@ describe('provider corrections and moves', () => {
     await t.client`
       UPDATE copilot_pool_bill SET license_net_usd = 250 WHERE provider_org_id = ${ORG}::uuid`
     await run()
-    const check = await fetchFinanceBillCheck(tx, MAY_WIN)
+    const check = await fetchFinanceBillCheck(tx, MAY_WIN, { today: '2026-12-22' })
     const a = await billedTotal(tx, MAY, 'anthropic')
     const g = await billedTotal(tx, MAY, 'github')
     expect(a.billedUsd + g.billedUsd).toBeCloseTo(check.chargebackUsd, 6)

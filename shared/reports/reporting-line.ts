@@ -1,3 +1,4 @@
+import type { ChargeGap } from '../usage/charge-gap'
 import type { BilledLaneMeta, ChargebackCoverage, DriverRow, PeoplePageMeta } from './types'
 import type { PlacementClocks } from '../placement/precedence'
 
@@ -82,11 +83,15 @@ export interface ReportingLinePerson {
   label: string
 }
 
+// why(invariant): usd is null when the provider priced none of the group's charge; chargeIncomplete says it is only the priced part.
+export type ReportingLineRow = Omit<DriverRow, 'usd'> & { usd: number | null; chargeIncomplete?: ChargeGap }
+
 export interface ReportingLineReport {
   axis: ReportingLineAxis
   lens: 'usage' | 'chargeback'
-  rows: DriverRow[]
-  headlineUsd: number
+  rows: ReportingLineRow[]
+  headlineUsd: number | null
+  chargeIncomplete?: ChargeGap
   people: PeoplePageMeta
   parent: ReportingLinePerson | null
   trail: ReportingLinePerson[]

@@ -132,7 +132,12 @@ const assertWellFormed = (r: SeasonalityResp) => {
 }
 
 describe('GET /reports/across-regions/seasonality — whole-company heatmap', () => {
-  for (const role of ['admin', 'manager', 'developer'] as const) {
+  it('a region admin reads every region', async () => {
+    const r = (await regionSeasonality(evAll(sess('admin', regionA), 'month=2026-07'))) as unknown as SeasonalityResp
+    expect(sumCells(r)).toBe(173)
+  })
+
+  for (const role of ['manager', 'developer'] as const) {
     it(`a ${role} is FORBIDDEN (403) — whole-company-only, same gate as the index`, async () => {
       await expect(regionSeasonality(evAll(sess(role, regionA), 'month=2026-07'))).rejects.toMatchObject({ statusCode: 403 })
     })

@@ -83,7 +83,7 @@ describe('the agents section and a late day', () => {
       project: { code: 'A', display_name: 'A' },
       today: '2026-12-01',
       people: [{ month: '2026-11', activity: null, costUsd: 10 }],
-      unpricedMonths: [],
+      unpricedMonths: [], lowerBoundMonths: [],
       mapping: [],
       budgets: new Map(),
       agent: {

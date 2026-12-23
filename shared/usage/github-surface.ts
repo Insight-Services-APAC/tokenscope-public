@@ -6,6 +6,9 @@ export const COPILOT_AGENT_TOOL = 'copilot-agent'
 // why(provider): the wire splits App from CLI for tokens but not money, so copilot-app rides the copilot lane.
 export const COPILOT_APP_TOOL = 'copilot-app'
 
+// why(provider): these tools reach the reconciliation one row per person, day and surface, and a person's default Copilot project places those rows and nothing else.
+export const COPILOT_SURFACE_VIEW_TOOLS: readonly string[] = [COPILOT_CLI_TOOL, COPILOT_AGENT_TOOL]
+
 export const COPILOT_LICENSE_LANE = 'copilot-license'
 export const COPILOT_USAGE_LANE = 'copilot-usage'
 export const COPILOT_UNCLASSIFIED_LANE = 'copilot-unclassified'

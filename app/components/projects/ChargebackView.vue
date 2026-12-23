@@ -94,8 +94,8 @@ function barWidth(usd: string): string {
 <template>
   <div class="space-y-5" data-testid="proj-chargeback">
     <p class="text-[12px] text-carbon-3" data-testid="proj-cb-hidden-cards">
-      Model mix, activity mix, burn vs allocation, velocity and untagged pressure measure
-      attributed usage, not the bill, so they are hidden under chargeback.
+      The budget, tools, kinds of work and sessions measure attributed usage, not the bill, so
+      they are hidden under chargeback.
     </p>
 
     <section class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3" data-testid="proj-cb-band">
@@ -116,7 +116,7 @@ function barWidth(usd: string): string {
     <div class="space-y-1 text-[12px] text-carbon-2">
       <p data-testid="proj-cb-copilot-note">Copilot is billed per Business Unit, not per project.</p>
       <p data-testid="proj-cb-untagged-note">
-        Untagged spend is not on any project until it is tagged in the worklist.
+        Untagged spend is not on any project until someone tags it from their to-do list.
       </p>
     </div>
 

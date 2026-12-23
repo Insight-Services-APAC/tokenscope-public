@@ -3,7 +3,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent, onBeforeMount, ref } from 'vue'
 import { useM365 } from '../../../app/composables/useM365'
-import HomeLine from '../../../app/components/m365/HomeLine.vue'
 import MyUsageCard from '../../../app/components/m365/MyUsageCard.vue'
 import PeopleSettingsCard from '../../../app/components/m365/PeopleSettingsCard.vue'
 
@@ -38,13 +37,11 @@ const m365Calls = () => started.filter((u) => u.includes('/m365'))
 
 describe('no /m365 request while the preview is off', () => {
   for (const [label, caps] of [['no capabilities yet', undefined], ['the switch off', ['ai-budget']]] as const) {
-    it(`HomeLine and the My usage card start no read: ${label}`, async () => {
+    it(`the My usage card starts no read: ${label}`, async () => {
       features = caps as string[] | undefined
-      const a = mount(HomeLine)
       const b = mount(MyUsageCard, { ...stubs, props: {} })
       await flushPromises()
       expect(m365Calls()).toEqual([])
-      expect(a.element.nodeType).toBe(Node.COMMENT_NODE)
       expect(b.find('[data-testid^="m365-"]').exists()).toBe(false)
     })
   }
@@ -59,11 +56,9 @@ describe('no /m365 request while the preview is off', () => {
 
   it('they read once the switch is on', async () => {
     features = ['m365-copilot']
-    bodies['/api/v1/m365/summary'] = { connected: true, serviceCredits: 10, missingDays: 0 }
-    mount(HomeLine)
     mount(MyUsageCard, { ...stubs, props: {} })
     await flushPromises()
-    expect(m365Calls()).toEqual(expect.arrayContaining(['/api/v1/m365/summary', '/api/v1/me/m365', '/api/v1/me/m365/balance']))
+    expect(m365Calls()).toEqual(expect.arrayContaining(['/api/v1/me/m365', '/api/v1/me/m365/balance']))
   })
 })
 

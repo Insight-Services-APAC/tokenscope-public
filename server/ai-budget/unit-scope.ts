@@ -1,4 +1,4 @@
-// why(rbac): the preview switch answers 404 before anything is read; the unit is resolved by the Business Unit report scope (owner of it, or its region for a region admin, or the whole company for a platform admin or finance), so a unit outside the viewer's scope answers 403 like a missing one.
+// why(rbac): the preview switch answers 404 before anything is read; the unit is resolved by the Business Unit report scope (an owner or manager for their own units, the whole company for admins, region admins and whole-company grants), so a unit outside the viewer's scope answers 403 like a missing one.
 import type { H3Event } from 'h3'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { requireAuth } from '../auth/rbac'

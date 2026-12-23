@@ -19,6 +19,11 @@ function newer(a, b) {
   return false
 }
 
+export function newerVersion(a, b) {
+  const than = semver(b)
+  return !!than && newer(semver(a), than)
+}
+
 export function staleInstall({ pluginRoot, configDir }) {
   const root = real(pluginRoot)
   const cache = real(join(configDir, 'plugins', 'cache'))

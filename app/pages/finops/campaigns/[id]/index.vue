@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { FINOPS_MIN_GROUP } from '#shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE } from '#shared/finops/levers'
 import { MEASURE_LABELS, campaignWindows, type CampaignDetailBody } from '#shared/finops/campaigns'
 import AdminConfirmActionDialog from '../../../../components/admin/ConfirmActionDialog.vue'
 import { mutationErrorDetail } from '../../../../composables/useApiError'
@@ -154,8 +154,8 @@ async function setArchived(archive: boolean) {
         </template>
         {{ MEMBERSHIP_NOTE }}
       </p>
-      <UiWarning v-if="r && r.audience.members < FINOPS_MIN_GROUP" class="mb-3" data-testid="campaign-under-five">
-        The audience has fewer than {{ FINOPS_MIN_GROUP }} people today ({{ r.audience.members }}), so My usage shows its members the campaign without group figures.
+      <UiWarning v-if="r && r.audience.members < CAMPAIGN_MIN_AUDIENCE" class="mb-3" data-testid="campaign-under-five">
+        The audience has fewer than {{ CAMPAIGN_MIN_AUDIENCE }} people today ({{ r.audience.members }}), so My usage shows its members the campaign without group figures.
       </UiWarning>
 
       <FinopsCampaignFacts :campaign="c" :result="r" :clock="data.clock" class="mb-3" />

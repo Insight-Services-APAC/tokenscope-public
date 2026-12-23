@@ -17,14 +17,22 @@ export function reportingNavEntry(verdict: ReportingVerdict | null | undefined):
   }
 }
 
+function beforeAdmin(base: readonly NavLink[], entry: NavLink): NavLink[] {
+  const adminIdx = base.findIndex((l) => l.to === '/admin')
+  return adminIdx === -1
+    ? [...base, entry]
+    : [...base.slice(0, adminIdx), entry, ...base.slice(adminIdx)]
+}
+
 export function withReportingEntry(
   base: readonly NavLink[],
   verdict: ReportingVerdict | null | undefined,
 ): NavLink[] {
   const entry = reportingNavEntry(verdict)
-  if (!entry) return [...base]
-  const adminIdx = base.findIndex((l) => l.to === '/admin')
-  return adminIdx === -1
-    ? [...base, entry]
-    : [...base.slice(0, adminIdx), entry, ...base.slice(adminIdx)]
+  return entry ? beforeAdmin(base, entry) : [...base]
+}
+
+// why(rbac): the server says who holds FinOps access; anything but true, an older session payload included, shows no link.
+export function withFinopsEntry(base: readonly NavLink[], opens: boolean | null | undefined): NavLink[] {
+  return opens === true ? beforeAdmin(base, { to: '/finops', label: 'FinOps' }) : [...base]
 }

@@ -129,7 +129,12 @@ describe('GET /reports/region (region=all) — providerSplit', () => {
 })
 
 describe('GET /reports/region/trend (region=all) — RBAC + day-grain vendor-stacked shape', () => {
-  for (const role of ['admin', 'manager', 'developer'] as const) {
+  it('a region admin reads every region', async () => {
+    const r = (await trendHandler(evAll(sess('admin', regionA), 'month=2026-07'))) as unknown as TrendResp
+    expect(r.series.reduce((a, p) => a + p.value, 0)).toBe(65)
+  })
+
+  for (const role of ['manager', 'developer'] as const) {
     it(`a ${role} is FORBIDDEN (403) — same gate as the across index`, async () => {
       await expect(trendHandler(evAll(sess(role, regionA), 'month=2026-07'))).rejects.toMatchObject({ statusCode: 403 })
     })

@@ -4,7 +4,7 @@ import { closeOutCsv } from '../../../server/projects/close-out'
 import { CLOSE_OUT_CSV_HEADER, type ProjectCloseOutResponse } from '../../../shared/schemas/project-close-out'
 import { monthRangeUtc } from '../../../server/utils/period'
 
-const person = (id: string, costUsd: number) => ({ teammateId: id, displayName: `Person ${id}`, email: `${id}@x.test`, costUsd, tokens: 0, activeDays: 1, lastEvent: null })
+const person = (id: string, costUsd: number, unpriced = false) => ({ teammateId: id, displayName: `Person ${id}`, email: `${id}@x.test`, costUsd, tokens: 0, activeDays: 1, lastEvent: null, ...(unpriced ? { unpriced } : {}) })
 
 describe('compareWindows', () => {
   const aug = monthRangeUtc('2026-08')
@@ -52,6 +52,17 @@ describe('largestMover', () => {
     expect(largestMover(pairMembers([person('a', 200), person('b', 200)], [person('a', 100), person('b', 100)]))).toBeNull()
     expect(largestMover(pairMembers([person('a', 50)], [person('a', 100)]))).toBeNull()
     expect(largestMover(pairMembers([person('a', 50)], []))).toBeNull()
+  })
+
+  it("names nobody while anyone's usage has no price, on either side, that person or another", () => {
+    const now = [person('a', 300), person('b', 110)]
+    const before = [person('a', 100), person('b', 100)]
+    expect(largestMover(pairMembers(now, before))).not.toBeNull()
+    expect(largestMover(pairMembers(now, [person('a', 100, true), person('b', 100)]))).toBeNull()
+    expect(largestMover(pairMembers([person('a', 300, true), person('b', 110)], before))).toBeNull()
+    expect(largestMover(pairMembers([person('a', 300), person('b', 110, true)], before))).toBeNull()
+    expect(largestMover(pairMembers([...now, person('new', 0, true)], before))).toBeNull()
+    expect(largestMover(pairMembers(now, [...before, person('gone', 0, true)]))).toBeNull()
   })
 
   it('counts a person who only spent in the earlier window towards the totals', () => {

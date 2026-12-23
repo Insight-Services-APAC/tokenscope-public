@@ -662,8 +662,26 @@ describe("a person's part of a project budget", () => {
     await t.client`INSERT INTO project_assignment (project_id, teammate_id, effective, role)
       VALUES (${id}::uuid, ${PM}::uuid, '[2026-01-01T00:00:00Z,2026-10-10T00:00:00Z)', 'member')`
     await mkAllocation(id, 1000)
-    expect(await bucketOf(MEMBER2, 'BR-S2')).toMatchObject({ usd: '1000.00', share: 'even' })
+    expect(await bucketOf(MEMBER2, 'BR-S2'), 'the only one left has all of it').toMatchObject({ usd: '1000.00', share: 'sole' })
     expect(await bucketOf(PM, 'BR-S2')).toMatchObject({ usd: '0.00', share: 'unset' })
+  })
+
+  it('a quota is a limit while every budget in it is the person\'s own or set by a manager, and a guide once one is shared', async () => {
+    const own = await mkProject('BR-S5')
+    await assign(own, OUTSIDER, 'member')
+    await mkAllocation(own, 1000)
+    const split = await mkProject('BR-S6', { mode: 'per_dev_fixed' })
+    await assign(split, OUTSIDER, 'member')
+    await assign(split, MEMBER, 'member')
+    await mkAllocation(split, 900)
+    await mkAllocation(split, 400, OUTSIDER)
+    const before = await bucketOf(OUTSIDER, 'BR-S5')
+    expect(before).toMatchObject({ usd: '1000.00', share: 'sole' })
+    expect(before.usage.quota_is_guide).toBe(false)
+    await assign(own, MEMBER, 'member')
+    const after = await bucketOf(OUTSIDER, 'BR-S5')
+    expect(after).toMatchObject({ usd: '500.00', share: 'even' })
+    expect(after.usage.quota_is_guide).toBe(true)
   })
 
   it('a split gives each person the amount set, and nobody left out the whole budget', async () => {

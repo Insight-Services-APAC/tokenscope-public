@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import { toolLabel } from '#shared/usage/surface'
 import M365DiagnosticsRow from '../../components/m365/DiagnosticsRow.vue'
 import { statsWindowLabel, analyzeLabel } from '~/utils/db-stats-labels'
@@ -15,6 +16,7 @@ import { workRollup, workerCountersInWords, type AreaStatus } from '#shared/diag
 import { directoryReadWords } from '#shared/admin/directory-read-health'
 import { workerLabel } from '#shared/workers/worker-labels'
 import { blankIfEmpty } from '#shared/admin/names'
+import { chargeText, OPENAI_PARTLY_PRICED, sumCharges, type Gap } from '../../components/reporting/charge-text'
 
 const { timeZone: viewerZone } = useViewerZone()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
@@ -584,8 +586,9 @@ function gapDays(hours: number): string {
 
 interface UnhomedCauseRow {
   cause: UnhomedCause
-  usd: string
-  countKind: 'teammates' | 'org-units' | 'provider-organisations'
+  usd: string | null
+  chargeIncomplete?: ChargeGap
+  countKind: 'teammates' | 'org-units' | 'provider-organisations' | 'days'
   count: number
   secondaryCount: number | null
   secondaryKind: 'teammates' | 'regions' | null
@@ -596,7 +599,8 @@ interface UnhomedWorklistRow {
   label: string
   sublabel: string | null
   region: string | null
-  usd: string
+  usd: string | null
+  chargeIncomplete?: ChargeGap
   headcount: number | null
 }
 interface UnhomedWorklist {
@@ -604,22 +608,25 @@ interface UnhomedWorklist {
   rows: UnhomedWorklistRow[]
   shown: number
   total: number
-  shownUsd: string
-  bucketUsd: string
+  shownUsd: string | null
+  bucketUsd: string | null
+  chargeIncomplete?: ChargeGap
 }
 interface UnhomedMonthRow {
   month: string
   state: 'measured' | 'no-spend' | 'not-measured'
   unhomedUsd: string | null
   chargeableUsd: string | null
+  chargeIncomplete?: ChargeGap
+  unhomedIncomplete?: ChargeGap
   sharePct: number | null
   recorded: boolean | null
   selected: boolean
   partial: boolean
 }
 interface UnhomedProbe {
-  unhomedUsd: string
-  chargeableUsd: string
+  unhomedUsd: string | null
+  chargeableUsd: string | null
   sourceRows: number
   causes: UnhomedCauseRow[]
   residualUsd: string
@@ -642,6 +649,7 @@ interface AbDecompositionResp {
   window: { from: string; to: string }
   sectionA: string
   sectionB: string
+  chargeIncomplete?: ChargeGap
   delta: string
   terms: Record<AbDecompositionTermName, string>
   termOrder: readonly AbDecompositionTermName[]
@@ -659,7 +667,7 @@ interface AbDecompositionResp {
   unhomedHistoryMonths: number
   visibility: {
     personas: { key: string; label: string; scopes: string[] }[]
-    elevated: { teammates: number; operational: number; finance: number }
+    elevated: { teammates: number; operational: number; finance: number; finops: number }
   }
 }
 
@@ -693,6 +701,7 @@ const AB_TERM_LABELS: Record<AbDecompositionTermName, string> = {
   licenceLanes: 'Copilot licence lanes',
   copilotAgentUsage: 'Copilot coding-agent lane',
   copilotUsageGap: 'Copilot usage grain gap',
+  openaiGap: 'OpenAI charge against Codex usage',
   quarantine: 'Quarantined sessions',
   floor: 'Reconciliation floor',
   chargebackExemptUsage: 'Chargeback-exempt usage',
@@ -708,6 +717,8 @@ const AB_TERM_HINTS: Record<AbDecompositionTermName, string> = {
     'Coding-agent spend, billed inside the pooled Copilot invoice but invisible to the usage rollups by design: it emits no telemetry and is never taggable. A genuine completeness hole rather than a measurement artefact, so it is named here instead of being folded into the line below.',
   copilotUsageGap:
     'What remains of the pooled enterprise invoice once the coding-agent lane above is named, measured against per-user usage. Mostly the pooled-vs-per-user grain difference, but not only that: a Copilot user with no teammate mapping is skipped before any usage row is written, so their spend is billed here and invisible to attributed usage. That amount cannot be computed from stored data (it exists only in the live provider roster) — see Unresolved Copilot users for it.',
+  openaiGap:
+    "What is charged of OpenAI's bill, less the Codex usage TokenScope attributed at its own rates. Negative while OpenAI is not charged. When it is, it holds ChatGPT use, the amount matched to nobody, and the difference between OpenAI's prices and TokenScope's.",
   quarantine:
     'Spend a developer disowned. Always zero here, but not by being absent from both sides: where the provider API corroborates the same day, reconciliation returns the amount to attributed usage and chargeback bills it, so it cancels; where nothing corroborates it, it enters neither. The amount is shown below.',
   floor: 'Where OTel over-reads the API, the floor keeps attributed usage high. Negative by construction.',
@@ -721,11 +732,8 @@ const AB_TERM_HINTS: Record<AbDecompositionTermName, string> = {
     'The opposite direction: attributed usage already carries more than the API now reports, typically late telemetry arriving after a day was reconciled. Shown separately from the lag above because the two cancel if summed, and they call for different responses.',
 }
 
-function abUsd(v: string | undefined): string {
-  if (v === undefined) return ''
-  const n = Number(v)
-  const sign = n < 0 ? '−' : ''
-  return `${sign}$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+function abUsd(v: string | null | undefined, incomplete?: Gap): string {
+  return v === undefined ? '' : chargeText(v === null ? null : Number(v), incomplete)
 }
 
 const UNHOMED_LABELS: Record<UnhomedCause, string> = {
@@ -733,6 +741,7 @@ const UNHOMED_LABELS: Record<UnhomedCause, string> = {
   'region-no-unit': 'Teammate is in a region but not in a unit',
   'no-cost-owning-ancestor': 'Unit has no Business Unit above it',
   'pooled-copilot': 'Pooled Copilot spend with no Business Unit',
+  'openai-unmatched': 'OpenAI bill not matched to a person',
 }
 const UNHOMED_HINTS: Record<UnhomedCause, string> = {
   'no-region':
@@ -743,6 +752,8 @@ const UNHOMED_HINTS: Record<UnhomedCause, string> = {
     'These people are in a real unit, but neither it nor anything above it at any depth is both a Business Unit and active. The tree is fine; the Business Unit flag is missing, or the unit that carried it has been retired.',
   'pooled-copilot':
     'COPILOT invoice lines billed to the enterprise as a pool rather than to a person, whose provider organisation is not homed to a Business Unit. This is not a placement failure and placing people will not move it — the organisation is what needs homing. Copilot is the only pooled provider this bucket covers: another one would not appear here, it would land in the residual and suppress this whole breakdown.',
+  'openai-unmatched':
+    'OpenAI’s daily total less what the people matched in TokenScope account for. It has no person, so it has no Business Unit. It can be negative when the people add up to more than the total.',
 }
 const PERSONA_LABEL = Object.fromEntries(
   REPORT_VISIBILITY_PERSONAS.map((p) => [p.key, p.label]),
@@ -750,7 +761,7 @@ const PERSONA_LABEL = Object.fromEntries(
 
 const ORG_WIDE_LABEL = PERSONA_LABEL['platform-admin']
 
-const UNHOMED_ACTIONS: Record<UnhomedCause, { action: string; owner: string }> = {
+const UNHOMED_ACTIONS: Record<UnhomedCause, { action: string; owner: string; link?: { to: string; label: string } }> = {
   'no-region': {
     action:
       'Give the person a region, or add a directory region rule / region leader so the re-enrichment worker heals the whole population in bulk.',
@@ -769,11 +780,17 @@ const UNHOMED_ACTIONS: Record<UnhomedCause, { action: string; owner: string }> =
     action: 'Home the provider organisation to a Business Unit, on the reconciliation surface.',
     owner: ORG_WIDE_LABEL,
   },
+  'openai-unmatched': {
+    action: 'Make sure each OpenAI workspace member has a TokenScope account under the same email address.',
+    owner: ORG_WIDE_LABEL,
+    link: { to: '/admin/users', label: 'Match accounts by email →' },
+  },
 }
 const UNHOMED_COUNT_NOUNS: Record<UnhomedCauseRow['countKind'], [string, string]> = {
   teammates: ['person', 'people'],
   'org-units': ['unit', 'units'],
   'provider-organisations': ['organisation', 'organisations'],
+  days: ['day', 'days'],
 }
 const UNHOMED_SECONDARY_NOUNS: Record<'teammates' | 'regions', [string, string]> = {
   teammates: ['person', 'people'],
@@ -791,6 +808,10 @@ function unhomedCounts(c: UnhomedCauseRow): string {
 }
 
 const unhomedProbe = computed(() => abData.value?.unhomed ?? null)
+
+// why(invariant): a cause with no price is not a cause with no spend.
+const causeIsZero = (c: UnhomedCauseRow): boolean => !c.chargeIncomplete && c.usd !== null && Number(c.usd) === 0
+const unhomedIncomplete = computed(() => sumCharges((unhomedProbe.value?.causes ?? []).map((c) => ({ usd: c.usd === null ? null : Number(c.usd), incomplete: c.chargeIncomplete }))).incomplete)
 
 const unhomedReconciles = computed(() => unhomedProbe.value?.reconciles === true)
 
@@ -2406,16 +2427,19 @@ const anyAreaProblem = computed(() =>
               <div>
                 <p class="text-xs text-carbon-3">Chargeable</p>
                 <p class="text-sm font-bold text-carbon" data-testid="admin-diag-ab-section-b">
-                  {{ abUsd(abData.sectionB) }}
+                  {{ abUsd(abData.sectionB, abData.chargeIncomplete) }}
                 </p>
               </div>
               <div>
                 <p class="text-xs text-carbon-3">Delta</p>
                 <p class="text-sm font-bold text-carbon" data-testid="admin-diag-ab-delta">
-                  {{ abUsd(abData.delta) }}
+                  {{ abUsd(abData.delta, abData.chargeIncomplete) }}
                 </p>
               </div>
             </div>
+            <p v-if="abData.chargeIncomplete" class="text-xs text-carbon-2 mb-3" data-testid="admin-diag-ab-partly-priced">
+              {{ OPENAI_PARTLY_PRICED }} The residual uses only the priced part.
+            </p>
 
             <table class="w-full text-xs mb-3">
               <thead>
@@ -2531,8 +2555,9 @@ const anyAreaProblem = computed(() =>
             </p>
 
             <p class="text-xs text-carbon-3 mt-2" data-testid="admin-diag-ab-unhomed">
-              <template v-if="Number(abData.diagnostics.unhomedChargeUsd) !== 0">
-                {{ abUsd(abData.diagnostics.unhomedChargeUsd) }} of chargeable spend has no
+              <template v-if="unhomedIncomplete || Number(abData.diagnostics.unhomedChargeUsd) !== 0">
+                <template v-if="unhomedIncomplete && Number(abData.diagnostics.unhomedChargeUsd) === 0">An unknown amount</template>
+                <template v-else>{{ abUsd(abData.diagnostics.unhomedChargeUsd, unhomedIncomplete) }}</template> of chargeable spend has no
                 Business Unit. It is inside the chargeable total above, so it does not affect the
                 residual, but it disappears from every per-Business Unit view.
               </template>
@@ -2607,17 +2632,17 @@ const anyAreaProblem = computed(() =>
                         v-for="c in unhomedProbe.causes.filter((x) => x.placementFailure)"
                         :key="c.cause"
                         class="border-t border-calm-2"
-                        :data-state="Number(c.usd) === 0 ? 'zero' : 'measured'"
+                        :data-state="causeIsZero(c) ? 'zero' : 'measured'"
                         :data-testid="`admin-diag-unhomed-cause-${c.cause}`"
                       >
                         <td class="py-1 pr-3">{{ UNHOMED_LABELS[c.cause] }}</td>
-                        <td class="py-1 pr-3 text-right font-mono">{{ abUsd(c.usd) }}</td>
+                        <td class="py-1 pr-3 text-right font-mono">{{ abUsd(c.usd, c.chargeIncomplete) }}</td>
                         <td class="py-1 pr-3 text-carbon-3">
-                          <template v-if="Number(c.usd) === 0">none</template>
+                          <template v-if="causeIsZero(c)">none</template>
                           <template v-else>{{ unhomedCounts(c) }}</template>
                         </td>
                         <td class="py-1 text-carbon-3">
-                          <template v-if="Number(c.usd) === 0">
+                          <template v-if="causeIsZero(c)">
                             No spend reached this cause this month.
                           </template>
                           <template v-else>
@@ -2625,6 +2650,7 @@ const anyAreaProblem = computed(() =>
                             <span class="block mt-0.5 text-carbon-2">
                               Fix: {{ UNHOMED_ACTIONS[c.cause].action }}
                               <strong>Owner: {{ UNHOMED_ACTIONS[c.cause].owner }}.</strong>
+                              <NuxtLink v-if="UNHOMED_ACTIONS[c.cause].link" :to="UNHOMED_ACTIONS[c.cause].link!.to" class="font-semibold text-brand-harmony underline">{{ UNHOMED_ACTIONS[c.cause].link!.label }}</NuxtLink>
                             </span>
                           </template>
                         </td>
@@ -2634,20 +2660,20 @@ const anyAreaProblem = computed(() =>
                       <tr
                         v-for="c in unhomedProbe.causes.filter((x) => !x.placementFailure)"
                         :key="c.cause"
-                        :data-state="Number(c.usd) === 0 ? 'zero' : 'measured'"
+                        :data-state="causeIsZero(c) ? 'zero' : 'measured'"
                         :data-testid="`admin-diag-unhomed-cause-${c.cause}`"
                       >
                         <td class="py-1 pr-3">
                           {{ UNHOMED_LABELS[c.cause] }}
                           <span class="block text-[10px] text-carbon-3">not a placement failure</span>
                         </td>
-                        <td class="py-1 pr-3 text-right font-mono">{{ abUsd(c.usd) }}</td>
+                        <td class="py-1 pr-3 text-right font-mono">{{ abUsd(c.usd, c.chargeIncomplete) }}</td>
                         <td class="py-1 pr-3 text-carbon-3">
-                          <template v-if="Number(c.usd) === 0">none</template>
+                          <template v-if="causeIsZero(c)">none</template>
                           <template v-else>{{ unhomedCounts(c) }}</template>
                         </td>
                         <td class="py-1 text-carbon-3">
-                          <template v-if="Number(c.usd) === 0">
+                          <template v-if="causeIsZero(c)">
                             No spend reached this cause this month.
                           </template>
                           <template v-else>
@@ -2655,6 +2681,7 @@ const anyAreaProblem = computed(() =>
                             <span class="block mt-0.5 text-carbon-2">
                               Fix: {{ UNHOMED_ACTIONS[c.cause].action }}
                               <strong>Owner: {{ UNHOMED_ACTIONS[c.cause].owner }}.</strong>
+                              <NuxtLink v-if="UNHOMED_ACTIONS[c.cause].link" :to="UNHOMED_ACTIONS[c.cause].link!.to" class="font-semibold text-brand-harmony underline">{{ UNHOMED_ACTIONS[c.cause].link!.label }}</NuxtLink>
                             </span>
                           </template>
                         </td>
@@ -2697,11 +2724,11 @@ const anyAreaProblem = computed(() =>
                       {{ UNHOMED_LABELS[w.cause] }} —
                       <template v-if="w.shown < w.total">
                         top {{ w.shown }} of {{ w.total }} ·
-                        {{ abUsd(w.shownUsd) }} of {{ abUsd(w.bucketUsd) }} shown
+                        {{ abUsd(w.shownUsd, w.chargeIncomplete) }} of {{ abUsd(w.bucketUsd, w.chargeIncomplete) }} shown
                       </template>
                       <template v-else>
                         all {{ w.total }} ·
-                        {{ abUsd(w.shownUsd) }} of {{ abUsd(w.bucketUsd) }} shown
+                        {{ abUsd(w.shownUsd, w.chargeIncomplete) }} of {{ abUsd(w.bucketUsd, w.chargeIncomplete) }} shown
                       </template>
                     </p>
                     <table class="w-full text-[11px]">
@@ -2721,7 +2748,7 @@ const anyAreaProblem = computed(() =>
                               {{ plural(row.headcount, ['person', 'people']) }}
                             </template>
                           </td>
-                          <td class="py-1 text-right font-mono">{{ abUsd(row.usd) }}</td>
+                          <td class="py-1 text-right font-mono">{{ abUsd(row.usd, row.chargeIncomplete) }}</td>
                         </tr>
                       </tbody>
                     </table>
@@ -2807,7 +2834,8 @@ const anyAreaProblem = computed(() =>
                     missing, never how many people that is or whether anyone occupies them.
                     {{ abData.visibility.elevated.teammates }} teammates hold elevated grants
                     ({{ abData.visibility.elevated.operational }} operational,
-                    {{ abData.visibility.elevated.finance }} finance) — on top of this baseline.
+                    {{ abData.visibility.elevated.finance }} finance,
+                    {{ abData.visibility.elevated.finops }} FinOps) — on top of this baseline.
                     <NuxtLink
                       to="/admin/policies/report-access"
                       class="text-brand-harmony hover:underline"
@@ -2858,9 +2886,10 @@ const anyAreaProblem = computed(() =>
                         </td>
                         <td class="py-1 pr-3">
                           <template v-if="h.state === 'measured'">
-                            {{ abUsd(h.unhomedUsd ?? undefined) }} unhomed of
-                            {{ abUsd(h.chargeableUsd ?? undefined) }}
+                            {{ abUsd(h.unhomedUsd, h.unhomedIncomplete) }} unhomed of
+                            {{ abUsd(h.chargeableUsd, h.chargeIncomplete) }}
                             <template v-if="h.sharePct !== null">({{ h.sharePct.toFixed(1) }}%)</template>
+                            <template v-else-if="h.chargeIncomplete || h.unhomedIncomplete">· share unknown: OpenAI gave no price for some of it</template>
                             <template v-else>· share undefined: this month’s chargeable nets to $0.00</template>
                             <span v-if="h.partial" class="text-carbon-3">· month still in progress</span>
                           </template>
@@ -3225,6 +3254,9 @@ const anyAreaProblem = computed(() =>
         </template>
       </UiCard>
           </div>
+        </AdminHealthFold>
+        <AdminHealthFold :title="'Page and request times'" :status="'unknown'" :lazy="true" testid="admin-support-request-times">
+          <AdminRequestTimes />
         </AdminHealthFold>
         <AdminHealthFold :title="'Database performance'" :status="'unknown'"  testid="admin-support-dbperf">
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">

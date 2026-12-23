@@ -97,12 +97,6 @@ const DIAL_META: Record<string, { label: string; explanation: string; suffix: st
       'The plugin reads branch names, commit subjects, file paths and command names, never prompts or code, and records the kind of work. No model, no tokens. On by default; when it starts, and your own rules, are on Settings, Classification. Each person can turn it off for their own sessions from /tokenscope:status.',
     suffix: '',
   },
-  'finops.named_people': {
-    label: 'FinOps sees named people',
-    explanation:
-      "When on, people with the FinOps role see each person's practice insights by name, every opening is recorded in the audit trail, and My usage tells each person. When off, FinOps sees Business Units, projects and groups of five or more people only.",
-    suffix: '',
-  },
 }
 
 // why(invariant): the date the detection switch turns on from belongs to the Classification page, where the switch and the date change together.

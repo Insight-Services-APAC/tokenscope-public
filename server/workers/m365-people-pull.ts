@@ -6,7 +6,7 @@ import { PreviewSwitchedOffError } from '../db/preview-features'
 import { assertM365RunStillValid, m365RunStart, M365TenantChangedError, type M365RunToken, type M365Tenant } from '../m365/run-guard'
 import { WORKER_GRAPH_RETRIES } from '../azure/directory'
 import * as m365 from '../azure/m365-cost'
-import { answeredState, daysToPull, expiredMissingDays, missingState, type DayState, type HeldDay } from '../m365/days'
+import { answeredState, daysToPull, M365_FAILURES_IN_A_ROW_STOP, expiredMissingDays, missingState, type DayState, type HeldDay } from '../m365/days'
 import { breaksUsageDownSql } from '../db/person-facts'
 import { loadDirectoryRoster, type DirectoryRoster } from '../reconciliation/directory-roster'
 import { restorePerson, restoreRemovedPeople } from '../identity/removed-person'
@@ -30,12 +30,12 @@ export const M365_MISSING_RETRY_DAYS = 14
 
 export interface M365PeoplePullResult {
   skipped?: 'switch-off' | 'not-connected' | 'waiting-retry-after'
-  days: { asked: number; written: number; unchanged: number; missing: number }
+  days: { asked: number; written: number; unchanged: number; missing: number; failed: number }
   people: { named: number; created: number; notIngested: number; removed: number }
-  sessions: { read: number; kept: number; overrun: number; pending: number }
+  sessions: { read: number; kept: number; overrun: number; pending: number; failed: number }
   limits: LimitsOutcome | 'not-due' | 'not-read'
   nearLimit?: { open: number; cleared: number }
-  stoppedBy?: 'throttled' | 'deadline'
+  stoppedBy?: 'throttled' | 'deadline' | 'failures in a row'
 }
 
 export interface M365PeoplePullOptions {
@@ -55,9 +55,9 @@ export function peopleHash(rows: ReadonlyArray<{ userId: string; consumedQuantit
 export async function runM365PeoplePull(db: Db, opts: M365PeoplePullOptions = {}): Promise<M365PeoplePullResult> {
   const now = opts.now ?? Date.now
   const result: M365PeoplePullResult = {
-    days: { asked: 0, written: 0, unchanged: 0, missing: 0 },
+    days: { asked: 0, written: 0, unchanged: 0, missing: 0, failed: 0 },
     people: { named: 0, created: 0, notIngested: 0, removed: 0 },
-    sessions: { read: 0, kept: 0, overrun: 0, pending: 0 },
+    sessions: { read: 0, kept: 0, overrun: 0, pending: 0, failed: 0 },
     limits: 'not-read',
   }
   const start = await m365RunStart(db)
@@ -143,10 +143,12 @@ async function pullPeopleDays(
   const short = [...held.values()].filter((h) => h.notIngested > 0 && (h.state === 'complete' || h.state === 'provisional')).map((h) => h.day)
   const days = [...new Set([...daysToPull(today, [...held.values()], now()), ...short])].sort().reverse()
 
+  let failedInARow = 0
+  let failure: string | null = null
   for (const day of days) {
     if (now() >= deadline) {
       result.stoppedBy = 'deadline'
-      return
+      break
     }
     result.days.asked++
     const out = await m365.userUsage(day, call)
@@ -163,9 +165,13 @@ async function pullPeopleDays(
       return
     }
     if (out.kind === 'failed') {
-      await readStatus(db, token, 'people', { permission: 'error', error: out.detail })
-      return
+      result.days.failed++
+      failure = `${day}: ${out.detail}`
+      if (++failedInARow < M365_FAILURES_IN_A_ROW_STOP) continue
+      result.stoppedBy = 'failures in a row'
+      break
     }
+    failedInARow = 0
     const h = held.get(day)
     if (out.kind === 'missing') {
       result.days.missing++
@@ -306,7 +312,9 @@ async function pullPeopleDays(
     })
     held.set(day, { day, state: next.state, firstMissingAt: null, pullHash: hash, agreeCount: next.agreeCount, notIngested: notIngested.length })
   }
-  await readGood(db, token, 'people')
+  // why(invariant): the read's status keeps the day that failed, so an admin sees it although the other days arrived. A run that stopped part-way counts as good for the days it got, or a first pull would hide what it saved.
+  if (days.length === 0 || result.days.asked > result.days.failed) await readGood(db, token, 'people')
+  if (failure) await readStatus(db, token, 'people', { permission: 'error', error: failure })
 }
 
 async function findPeople(db: Db, oids: readonly string[], roster: DirectoryRoster | null): Promise<Map<string, string>> {
@@ -408,7 +416,12 @@ async function readSessions(
         ORDER BY day DESC LIMIT ${M365_SESSION_READS_PER_RUN})`)),
   ].slice(0, M365_SESSION_READS_PER_RUN)
   let anyGood = false
+  let failedInARow = 0
+  let failure: string | null = null
+  // why(invariant): the heaviest days come first and are often one person's, so a person who fails is asked once per run and counts once; five of their days are not five failures in a row.
+  const failedPeople = new Set<string>()
   for (const q of queue) {
+    if (failedPeople.has(q.teammate_id)) continue
     if (now() >= deadline) {
       result.stoppedBy = 'deadline'
       break
@@ -416,6 +429,7 @@ async function readSessions(
     const services: Record<string, number> = {}
     const sessions: m365.UserSessionRow[] = []
     let missing = false
+    let failed = false
     for (const oid of q.ms_user_ids) {
       const svc = await m365.userServices(oid, q.day, call)
       const ses = svc.kind === 'ok' ? await m365.userSessions(oid, q.day, call) : svc
@@ -433,10 +447,11 @@ async function readSessions(
           return
         }
         if (o.kind === 'failed') {
-          await readStatus(db, token, 'sessions', { permission: 'error', error: o.detail })
-          return
+          failed = true
+          failure = `one person on ${q.day}: ${o.detail}`
         }
       }
+      if (failed) break
       if (svc.kind === 'missing' || ses.kind === 'missing') {
         missing = true
         continue
@@ -444,6 +459,14 @@ async function readSessions(
       if (svc.kind === 'ok') for (const s of svc.rows) services[s.id] = (services[s.id] ?? 0) + s.consumedQuantity
       if (ses.kind === 'ok') sessions.push(...ses.rows)
     }
+    if (failed) {
+      failedPeople.add(q.teammate_id)
+      result.sessions.failed++
+      if (++failedInARow < M365_FAILURES_IN_A_ROW_STOP) continue
+      result.stoppedBy = 'failures in a row'
+      break
+    }
+    failedInARow = 0
     anyGood = true
     result.sessions.read++
     const kept = sessions.filter((s) => s.consumedQuantity >= settings.askDial)
@@ -512,6 +535,7 @@ async function readSessions(
     })
   }
   if (anyGood) await readGood(db, token, 'sessions')
+  if (failure) await readStatus(db, token, 'sessions', { permission: 'error', error: failure })
 }
 
 

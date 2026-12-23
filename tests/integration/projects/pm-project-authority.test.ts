@@ -217,6 +217,32 @@ describe('existing routes: today’s gate OR PM of this project (A1)', () => {
     expect(await status(call(assignmentsGet as Handler, as(MEMBER), { id: P }, undefined, 'GET'))).toBe(403)
   })
 
+  it('an older member known only from a bill becomes PM only through an admin, tied to their directory account', async () => {
+    const older = async (email: string) => {
+      const [row] = await t.client<{ id: string }[]>`
+        INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+        SELECT 'bill:' || gen_random_uuid(), ${email}, ${email}, 'developer', region_id, org_unit_id FROM teammate WHERE id = ${OUTSIDER}::uuid
+        RETURNING id::text AS id`
+      await t.client`
+        INSERT INTO project_assignment (project_id, teammate_id, effective, role, source)
+        VALUES (${P}::uuid, ${row!.id}::uuid, tstzrange(now() - interval '1 day', NULL, '[)'), 'member', 'manual')`
+      return row!.id
+    }
+    const now = async (id: string) =>
+      (await t.client<{ oid: string; role: string }[]>`
+        SELECT t.entra_oid AS oid, a.role FROM teammate t JOIN project_assignment a ON a.teammate_id = t.id WHERE t.id = ${id}::uuid`)[0]!
+    const promote = (who: string, id: string) => call(assignmentPatch as Handler, as(who), { id: P, teammateId: id }, { role: 'manager' }, 'PATCH')
+    const known = await older('tom.becker@example.com')
+    const unknown = await older('left@x.test')
+
+    await expect(promote(PM_DEV, known)).rejects.toMatchObject({ statusCode: 403, data: { title: 'Only an admin can make this person a manager' } })
+    expect(await status(promote(ADMIN, unknown))).toBe(422)
+    expect(await now(unknown)).toMatchObject({ oid: expect.stringMatching(/^bill:/), role: 'member' })
+    await promote(ADMIN, known)
+    expect(await now(known)).toMatchObject({ oid: expect.stringMatching(/^dir-oid-/), role: 'manager' })
+    await t.client`DELETE FROM project_assignment WHERE teammate_id IN (${known}::uuid, ${unknown}::uuid)`
+  })
+
   it('A2: a caller admitted only as PM cannot provision from the directory or adopt a bill: placeholder', async () => {
     expect(await status(call(assignmentsPost as Handler, as(PM_DEV), { id: P }, { oid: 'dir-oid-0001' }))).toBe(403)
     expect(await status(call(assignmentsPost as Handler, as(PM_DEV), { id: P }, { teammate_id: PLACEHOLDER }))).toBe(403)

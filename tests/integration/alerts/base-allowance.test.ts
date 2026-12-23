@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { evaluateBaseAllowance } from '../../../server/alerts/base-allowance'
+import { reportCondition, startRun } from '../../../server/alerts/engine'
 import { runBudgetAlert } from '../../../server/workers/budget-alert'
 import { getUnallocatedSummary } from '../../../server/utils/me-queries'
 
@@ -65,41 +66,59 @@ beforeEach(async () => {
 })
 
 describe('the base-allowance alert', () => {
-  it('opens one item at 80%, rewords it past 100% without a second one, and clears when tagging brings it under 80%', async () => {
-    await spend(PERSON, '85.00', new Date('2026-05-10T10:00:00Z'))
+  it('opens one item over the allowance, keeps it one as the figure grows, and clears when tagging brings it back', async () => {
+    await spend(PERSON, '105.00', new Date('2026-05-10T10:00:00Z'))
     const first = await evaluateBaseAllowance(t.db, MAY)
     expect(first.open).toBe(1)
     const [c1] = await conditions(PERSON)
     expect(c1).toMatchObject({ subject_key: 'base-allowance:' + PERSON + ':2026-05', open: true })
-    expect(c1!.facts).toMatchObject({ over: false, month: '2026-05', allowanceUsd: 100, unallocatedUsd: 85 })
-    expect(String(c1!.facts.line)).toContain('tag it to a project')
+    expect(c1!.facts).toMatchObject({ month: '2026-05', allowanceUsd: 100, unallocatedUsd: 105, openUsd: 105, steps: ['ask-to-be-added', 'tag-items'], href: '/projects' })
+    expect(String(c1!.facts.line)).toContain('Nothing is blocked. First, ask a project manager to add you')
+    expect(String(c1!.facts.line)).toMatch(/Last, tag what is left[^.]*\.$/)
 
     await spend(PERSON, '20.00', new Date('2026-05-11T10:00:00Z'))
     await evaluateBaseAllowance(t.db, MAY)
     const rows = await conditions(PERSON)
     expect(rows).toHaveLength(1)
     expect(rows[0]!.id).toBe(c1!.id)
-    expect(rows[0]!.facts).toMatchObject({ over: true, unallocatedUsd: 105 })
+    expect(rows[0]!.facts).toMatchObject({ unallocatedUsd: 125, openUsd: 125 })
 
     const [p] = await t.db.insert(schema.project).values({ code: 'BAA-1', codeHash: 'h-baa-1', displayName: 'BAA One', type: 'billable', regionId, costOwningUnitId: unitId }).returning({ id: schema.project.id })
-    await t.client`UPDATE attribution_record SET project_id = ${p!.id}::uuid WHERE teammate_id = ${PERSON}::uuid AND cost_usd = 85`
+    await t.client`UPDATE attribution_record SET project_id = ${p!.id}::uuid WHERE teammate_id = ${PERSON}::uuid AND cost_usd = 105`
     const after = await evaluateBaseAllowance(t.db, MAY)
     expect(after.cleared).toBe(1)
     expect((await conditions(PERSON))[0]!.open).toBe(false)
   })
 
-  it('uses the figure Home uses, and exactly the allowance is near, not over', async () => {
+  it('uses the figure Home uses, and exactly the allowance opens nothing while one cent over does', async () => {
     await spend(PERSON, '100.00', new Date('2026-05-10T10:00:00Z'))
+    await evaluateBaseAllowance(t.db, MAY)
+    expect(await conditions(PERSON)).toHaveLength(0)
+    await spend(PERSON, '0.01', new Date('2026-05-10T11:00:00Z'))
     await evaluateBaseAllowance(t.db, MAY)
     const { unallocated } = await getUnallocatedSummary(t.db, PERSON, '2026-05-01T00:00:00.000Z', 100, MAY.toISOString(), null)
     const [c] = await conditions(PERSON)
+    expect(c!.facts.unallocatedUsd).toBe(100.01)
     expect(c!.facts.unallocatedUsd).toBe(Number(unallocated.total_cost_usd))
-    expect(c!.facts.over).toBe(false)
   })
 
-  it('gives nothing to a person under 80%, and clears at the month end (the UTC month the server ships)', async () => {
-    await spend(QUIET, '79.00', new Date('2026-05-10T10:00:00Z'))
-    await spend(PERSON, '90.00', new Date('2026-05-10T10:00:00Z'))
+  it('an item the 80% rule opened clears by itself on the next run', async () => {
+    await spend(PERSON, '85.00', new Date('2026-05-10T10:00:00Z'))
+    await startRun(t.db)
+    await reportCondition(
+      t.db,
+      'base-allowance',
+      { key: `base-allowance:${PERSON}:2026-05`, teammateId: PERSON, regionId },
+      { line: 'Your usage on no project is 85% of the $100.00 base allowance', href: '/#worklist', month: '2026-05', unallocatedUsd: 85, allowanceUsd: 100, over: false },
+    )
+    expect((await conditions(PERSON))[0]!.open).toBe(true)
+    expect(await evaluateBaseAllowance(t.db, MAY)).toMatchObject({ open: 0, cleared: 1, failed: 0 })
+    expect((await conditions(PERSON))[0]!.open).toBe(false)
+  })
+
+  it('gives nothing to a person under the allowance, 80% of it included, and clears at the month end (the UTC month the server ships)', async () => {
+    await spend(QUIET, '99.00', new Date('2026-05-10T10:00:00Z'))
+    await spend(PERSON, '110.00', new Date('2026-05-10T10:00:00Z'))
     await evaluateBaseAllowance(t.db, MAY)
     expect(await conditions(QUIET)).toHaveLength(0)
     expect((await conditions(PERSON))[0]!.open).toBe(true)
@@ -118,7 +137,7 @@ describe('the base-allowance alert', () => {
   })
 
   it('runs inside the hourly budget-alert worker, with no worker of its own', async () => {
-    await spend(PERSON, '90.00', new Date('2026-05-10T10:00:00Z'))
+    await spend(PERSON, '110.00', new Date('2026-05-10T10:00:00Z'))
     const res = await runBudgetAlert(t.db, { now: MAY })
     expect(res.baseAllowance.open).toBeGreaterThanOrEqual(1)
     expect((await conditions(PERSON)).some((c) => c.open)).toBe(true)

@@ -214,11 +214,6 @@
       "count": 3
     }
   },
-  "plugin/scripts/status.mjs": {
-    "tokenscope/catch-returns-default": {
-      "count": 1
-    }
-  },
   "plugin/scripts/statusline.mjs": {
     "tokenscope/catch-returns-default": {
       "count": 3
@@ -374,11 +369,6 @@
       "count": 1
     }
   },
-  "server/reconciliation/placement-check-read.ts": {
-    "tokenscope/bounded-array-bind": {
-      "count": 1
-    }
-  },
   "server/reconciliation/placement-provenance.ts": {
     "tokenscope/bounded-array-bind": {
       "count": 1
@@ -396,16 +386,11 @@
   },
   "server/reporting/cost-centres.ts": {
     "tokenscope/bounded-array-bind": {
-      "count": 2
+      "count": 1
     }
   },
   "server/reporting/engine/people-page.ts": {
     "tokenscope/catch-returns-default": {
-      "count": 1
-    }
-  },
-  "server/reporting/engine/pooled-chargeback-axis.ts": {
-    "tokenscope/bounded-array-bind": {
       "count": 1
     }
   },
@@ -483,9 +468,6 @@
     }
   },
   "server/usage/unhomed-causes.ts": {
-    "tokenscope/bounded-array-bind": {
-      "count": 1
-    },
     "tokenscope/catch-returns-default": {
       "count": 1
     }

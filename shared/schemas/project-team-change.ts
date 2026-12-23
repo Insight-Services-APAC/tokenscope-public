@@ -2,7 +2,9 @@ export interface TeamMemberChange {
   previous_usd: string
   current_usd: string
   change_pct: number | null
-  change_usd: string
+  // why(invariant): null, as change_pct is, when `incomplete`: some usage on either side has no price, so the amounts are floors and no change is known.
+  change_usd: string | null
+  incomplete?: true
 }
 
 // why(rbac): built only for a viewer who may see per-person figures on the project; for anyone else the block is absent.

@@ -14,6 +14,8 @@ export interface RankedRowSegment {
 export interface RankedRow {
   label: string
   value: number
+  // why(invariant): the row's own words for its value, for an amount that is a lower bound.
+  valueText?: string
   meta?: unknown
   segments?: RankedRowSegment[]
 }
@@ -43,6 +45,8 @@ const emit = defineEmits<{ select: [row: RankedRow] }>()
 const { baseOption, magnitudeColor, readVar } = useChartTheme()
 
 const fmt = (v: number) => (props.valueFormat ? props.valueFormat(v) : String(v))
+
+const rowText = (r: RankedRow | undefined) => r?.valueText ?? fmt(r?.value ?? 0)
 
 const displayRows = computed<RankedRow[]>(() => {
   const rows = props.rows
@@ -126,7 +130,7 @@ const option = computed<ECOption>(() => {
               position: 'right' as const,
               color: carbon,
               fontSize: 12,
-              formatter: (p: { dataIndex?: number }) => fmt(rows[p.dataIndex ?? -1]?.value ?? 0),
+              formatter: (p: { dataIndex?: number }) => rowText(rows[p.dataIndex ?? -1]),
             }
           : { show: false },
       cursor: props.clickable ? 'pointer' : 'default',
@@ -152,7 +156,7 @@ const option = computed<ECOption>(() => {
             .join('<br/>')
           return (
             `<b>${escapeHtml(row.label)}</b><br/>${segLines}` +
-            `<br/><b>Total&nbsp;&nbsp;${escapeHtml(fmt(row.value))}</b>`
+            `<br/><b>Total&nbsp;&nbsp;${escapeHtml(rowText(row))}</b>`
           )
         },
       },
@@ -168,8 +172,8 @@ const option = computed<ECOption>(() => {
     tooltip: {
       ...(baseOption({ tooltipTrigger: 'item' }).tooltip as Record<string, unknown>),
       formatter: (raw: unknown) => {
-        const p = raw as { name?: string; value?: unknown; marker?: string }
-        const v = typeof p.value === 'number' ? fmt(p.value) : ''
+        const p = raw as { name?: string; value?: unknown; marker?: string; dataIndex?: number }
+        const v = typeof p.value === 'number' ? (rows[p.dataIndex ?? -1]?.valueText ?? fmt(p.value)) : ''
         return (
           `${p.marker ?? ''}${escapeHtml(p.name ?? '')}` +
           `&nbsp;&nbsp;<b>${escapeHtml(v)}</b>`
@@ -189,7 +193,7 @@ const option = computed<ECOption>(() => {
           position: 'right',
           color: carbon,
           fontSize: 12,
-          formatter: (p) => fmt(Number(p.value ?? 0)),
+          formatter: (p) => rows[p.dataIndex]?.valueText ?? fmt(Number(p.value ?? 0)),
         },
         cursor: props.clickable ? 'pointer' : 'default',
         emphasis: { focus: 'self' },

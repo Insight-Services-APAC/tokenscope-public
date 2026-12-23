@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
+import { grantReportAccess } from '../helpers/report-access'
 import type { Session } from '../../../server/utils/auth'
 import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { leverWindow, runFinopsLevers, snapshotPerson } from '../../../server/finops/snapshot'
@@ -44,10 +45,7 @@ const call = async <T>(
   (await (h as (e: unknown) => Promise<unknown>)(
     routeEvent({ method: 'GET', session: s, ...opts }),
   )) as T
-const finops = () => sess('fin', 'finops')
-const setNames = async (on: boolean) => {
-  await t.client`UPDATE governance_setting SET value_numeric = ${on ? 1 : 0} WHERE key = 'finops.named_people' AND scope_type = 'platform'`
-}
+const finops = () => sess('fin', 'developer')
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -83,7 +81,7 @@ beforeAll(async () => {
     ['p4', 'developer', 'big'],
     ['p5', 'developer', 'squad'],
     ['p6', 'developer', 'small'],
-    ['fin', 'finops', 'big'],
+    ['fin', 'developer', 'big'],
     ['plat', 'platform-admin', 'big'],
     ['reg', 'admin', 'big'],
     ['mgr', 'manager', 'big'],
@@ -97,6 +95,7 @@ beforeAll(async () => {
       { id: string }[]
     >`SELECT id::text AS id FROM teammate WHERE email=${key + '@f.test'}`
   }
+  await grantReportAccess(t.client, ids.fin!, 'finops')
   const mkProject = async (code: string) =>
     (
       await t.client<{ id: string }[]>`
@@ -160,7 +159,6 @@ describe('finops-levers worker', () => {
 
   // why(invariant): a day is shown only once every pending person was tried in one run, and anyone still pending for the shown day (a failed snapshot, or someone whose first usage arrived after the run) is warned about in every view that holds them, in the export and on their own page.
   it('runs the whole completion table: budget out, a failure then budget out, some failed, a retry fixing one then out of time, a retry still failing, usage arriving late, a clean retry', async () => {
-    await setNames(true)
     try {
       await completionTable()
     } finally {
@@ -168,7 +166,6 @@ describe('finops-levers worker', () => {
       await t.client`DELETE FROM usage_rollup_daily WHERE teammate_id = ${ids.dev!}::uuid`
       await t.client`DELETE FROM finops_lever_day WHERE teammate_id = ${ids.dev!}::uuid`
       await runFinopsLevers(t.db)
-      await setNames(false)
     }
     const [run] = await t.client<{ people: number }[]>`SELECT people FROM finops_lever_run WHERE day = ${day}::date`
     expect(run!.people).toBe(6)
@@ -202,13 +199,11 @@ describe('finops-levers worker', () => {
     await t.client`INSERT INTO attribution_aggregate
         (scope_type, scope_id, period_start, period_end, period_kind, tool, model, token_type, query_source, total_tokens, total_cost_usd, record_count)
       VALUES ('teammate', ${standIn}::uuid, ${day}::date::timestamp AT TIME ZONE 'UTC', (${day}::date + 1)::timestamp AT TIME ZONE 'UTC', 'day', 'claude-code', 'claude-opus-4', 'output', 'repl_main_thread', 1000, 100, 1)`
-    await setNames(true)
     try {
       expect((await runFinopsLevers(t.db, { budgetMs: -1 })).remaining).toBe(0)
       expect((await call<OpportunitiesBody>(opportunitiesHandler, finops())).peoplePending).toBe(0)
       await expect(call(personHandler, finops(), { params: { id: standIn } })).rejects.toMatchObject({ statusCode: 404 })
     } finally {
-      await setNames(false)
       await t.client`DELETE FROM attribution_aggregate WHERE scope_id = ${standIn}::uuid`
       await t.client`DELETE FROM teammate WHERE id = ${standIn}::uuid`
     }
@@ -251,14 +246,8 @@ describe('finops-levers worker', () => {
       call<OpportunitiesBody>(opportunitiesHandler, finops(), region ? { query: { region } } : {})
     const pendingPage = async (key: string) =>
       !(await call<PersonOpportunitiesBody>(personHandler, finops(), { params: { id: ids[key]! } })).workedOut
-    const projectPendingWithNamesOffSoNoOpeningIsAudited = async (id: string) => {
-      await setNames(false)
-      try {
-        return (await call<ProjectOpportunitiesBody>(projectHandler, finops(), { params: { id } })).peoplePending
-      } finally {
-        await setNames(true)
-      }
-    }
+    const projectPending = async (id: string) =>
+      (await call<ProjectOpportunitiesBody>(projectHandler, finops(), { params: { id } })).peoplePending
     const exported = async () => {
       const lines = (await call<string>(exportHandler, sess('plat', 'platform-admin'))).split('\n').filter(Boolean)
       const lever = FOCUS_COLUMNS.indexOf('x_Lever')
@@ -273,7 +262,7 @@ describe('finops-levers worker', () => {
       step: string
       before?: () => Promise<void>
       opts: Parameters<typeof runFinopsLevers>[1] | null
-      result: Partial<{ people: number; peopleFailed: number; remaining: number }>
+      result: Partial<{ people: number; peopleFailed: number; remaining: number; partsFailed: number; firstPartFailure: string }>
       row: { people: number } | null
       shown: boolean
       warned: number
@@ -293,7 +282,7 @@ describe('finops-levers worker', () => {
       {
         step: 'a failure, then budget out',
         opts: { snapshot: failFirstThenOutOfTime },
-        result: { people: 0, peopleFailed: 1, remaining: 6 },
+        result: { people: 0, peopleFailed: 1, remaining: 6, partsFailed: 1, firstPartFailure: 'People whose savings failed: 1' },
         row: null,
         shown: false,
         warned: 0,
@@ -303,7 +292,7 @@ describe('finops-levers worker', () => {
       {
         step: 'two fail',
         opts: { snapshot: failing(['p1', 'p2']) },
-        result: { people: 4, peopleFailed: 2, remaining: 0 },
+        result: { people: 4, peopleFailed: 2, remaining: 0, partsFailed: 1, firstPartFailure: 'People whose savings failed: 2' },
         row: { people: 4 },
         shown: true,
         warned: 2,
@@ -343,7 +332,7 @@ describe('finops-levers worker', () => {
       {
         step: 'clean retry',
         opts: {},
-        result: { people: 1, peopleFailed: 0, remaining: 0 },
+        result: { people: 1, peopleFailed: 0, remaining: 0, partsFailed: 0 },
         row: { people: 6 },
         shown: true,
         warned: 0,
@@ -394,8 +383,8 @@ describe('finops-levers worker', () => {
         inRegion: (await screen(regionId)).peoplePending,
         otherRegion: (await screen(otherRegionId)).peoplePending,
         pendingPages: pages,
-        bigProject: await projectPendingWithNamesOffSoNoOpeningIsAudited(bigProject),
-        smallProject: await projectPendingWithNamesOffSoNoOpeningIsAudited(smallProject),
+        bigProject: await projectPending(bigProject),
+        smallProject: await projectPending(smallProject),
         exported: s.shown ? await exported() : null,
       }).toEqual({
         step: s.step,
@@ -436,22 +425,41 @@ describe('FinOps route guards', () => {
   }
 })
 
-describe('Opportunities with named people off', () => {
-  it('shows ranges and units, but no person list, and folds so no row has under five people', async () => {
-    await setNames(false)
+describe('Opportunities', () => {
+  it('shows ranges, every Business Unit apart and every project, adding up to the headline, and names people', async () => {
     const body = await call<OpportunitiesBody>(opportunitiesHandler, finops())
-    expect(body.namedPeople).toBe(false)
-    expect(body.people).toBeNull()
     expect(body.headline.high).toBeGreaterThan(0)
     expect(body.headline.low).toBeCloseTo(body.headline.high / 2, 4)
-    expect(body.units.map((u) => u.kind)).toEqual(['other-small'])
-    expect(body.units.every((u) => u.people >= 5)).toBe(true)
+    expect(body.units.map((u) => [u.name, u.kind, u.people])).toEqual([
+      ['Unit big', 'unit', 5],
+      ['Unit small', 'unit', 1],
+    ])
     expect(body.history.map((h) => h.day)).toEqual([day])
     expect(body.history[0]!.high).toBeCloseTo(body.headline.high, 4)
     const unitTotal = body.units.reduce((a, u) => a + u.range.high, 0)
     expect(unitTotal).toBeCloseTo(body.headline.high, 4)
-    expect(JSON.stringify(body)).not.toContain('Person p1')
-    expect(body.projects.map((p) => p.projectId)).toEqual([bigProject])
+    expect(body.projects.map((p) => [p.projectId, p.members]).sort()).toEqual([[bigProject, 5], [smallProject, 1]].sort())
+    expect(body.people.map((p) => p.name).sort()).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((k) => `Person ${k}`))
+  })
+
+  it('answers the same whatever a leftover finops.named_people setting row says', async () => {
+    const answers = async () => {
+      const [screen, project] = [
+        await call<OpportunitiesBody>(opportunitiesHandler, finops()),
+        await call<ProjectOpportunitiesBody>(projectHandler, finops(), { params: { id: smallProject } }),
+      ]
+      return { units: screen.units, projects: screen.projects, people: screen.people, members: project.members }
+    }
+    const without = await answers()
+    try {
+      for (const value of [0, 1]) {
+        await t.client`DELETE FROM governance_setting WHERE key = 'finops.named_people'`
+        await t.client`INSERT INTO governance_setting (key, scope_type, scope_id, value_numeric) VALUES ('finops.named_people', 'platform', NULL, ${value})`
+        expect(await answers(), `row = ${value}`).toEqual(without)
+      }
+    } finally {
+      await t.client`DELETE FROM governance_setting WHERE key = 'finops.named_people'`
+    }
   })
 
   it('lets an Admin in too', async () => {
@@ -459,50 +467,16 @@ describe('Opportunities with named people off', () => {
     expect(body.clock.leverDay).toBe(day)
   })
 
-  it('refuses to open a person', async () => {
-    await expect(call(personHandler, finops(), { params: { id: ids.p1! } })).rejects.toMatchObject({
-      statusCode: 403,
-    })
-  })
-
-  it('gives project totals only, and hides a project under five people', async () => {
-    const big = await call<ProjectOpportunitiesBody>(projectHandler, finops(), {
-      params: { id: bigProject },
-    })
-    expect(big.suppressed).toBe(false)
-    expect(big.members).toBeNull()
-    expect(big.combined!.high).toBeGreaterThan(0)
-    const small = await call<ProjectOpportunitiesBody>(projectHandler, finops(), {
-      params: { id: smallProject },
-    })
-    expect(small.suppressed).toBe(true)
-    expect(small.combined).toBeNull()
-    const audit = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'finops-project-opened'`
-    expect(audit).toHaveLength(0)
-  })
-
-  it('exports by Business Unit, names nobody, and records the export', async () => {
+  it('exports people by name, and records the export', async () => {
+    const exports = () => t.client<{ payload: Record<string, unknown> }[]>`
+      SELECT payload FROM audit_event WHERE event_type = 'finops-exported' AND actor_teammate_id = ${ids.fin!}::uuid`
+    const before = (await exports()).length
     const csv = await call<string>(exportHandler, finops())
     expect(csv.split('\n')[0]).toContain('ChargePeriodStart,ChargePeriodEnd,BillingCurrency')
-    expect(csv).not.toContain('Person p1')
-    const audit = await t.client<{ payload: { namedPeople: boolean } }[]>`
-      SELECT payload FROM audit_event WHERE event_type = 'finops-exported' AND actor_teammate_id = ${ids.fin!}::uuid`
-    expect(audit).toHaveLength(1)
-    expect(audit[0]!.payload.namedPeople).toBe(false)
-  })
-})
-
-describe('Opportunities with named people on', () => {
-  it('lists people and every unit apart', async () => {
-    await setNames(true)
-    const body = await call<OpportunitiesBody>(opportunitiesHandler, finops())
-    expect(body.namedPeople).toBe(true)
-    expect(body.people!.length).toBe(6)
-    expect(body.units.map((u) => u.kind)).toEqual(['unit', 'unit'])
-    expect(body.units.map((u) => [u.name, u.people])).toEqual([
-      ['Unit big', 5],
-      ['Unit small', 1],
-    ])
+    expect(csv).toContain('Person p1')
+    const after = await exports()
+    expect(after).toHaveLength(before + 1)
+    expect(after.at(-1)!.payload).toMatchObject({ leverDay: day })
   })
 
   it('opens a person and records the opening', async () => {
@@ -545,7 +519,7 @@ describe('Opportunities with named people on', () => {
     const marker = [
       {
         id: 'stored-marker',
-        headline: 'Stored with the snapshot',
+        headline: '98% of your classified spend runs on one model. You wrote it, so you pay.',
         levers: ['R3'],
         range: { low: 1, high: 2 },
       },
@@ -559,21 +533,32 @@ describe('Opportunities with named people on', () => {
       const body = await call<PersonOpportunitiesBody>(personHandler, finops(), {
         params: { id: ids.p1! },
       })
-      expect(body.findings).toEqual(marker)
+      expect(body.findings).toEqual([{ ...marker[0]!, headline: '98% of their classified spend runs on one model. They wrote it, so they pay.' }])
     } finally {
       await t.client`UPDATE finops_lever_day SET findings = ${JSON.stringify(before!.findings)}::jsonb
         WHERE day = ${day}::date AND teammate_id = ${ids.p1!}::uuid AND project_id IS NULL`
     }
   })
 
-  it('shows project members', async () => {
+  it('shows the members of a project of any size, and records each opening', async () => {
+    const opened = () => t.client<{ subject_id: string; actor: string }[]>`
+      SELECT subject_id::text, actor_teammate_id::text AS actor FROM audit_event
+       WHERE event_type = 'finops-project-opened' ORDER BY ts_recorded, id`
+    const before = (await opened()).length
     const big = await call<ProjectOpportunitiesBody>(projectHandler, finops(), {
       params: { id: bigProject },
     })
-    expect(big.members!.length).toBe(5)
-    const audit = await t.client<{ subject_id: string; actor: string }[]>`
-      SELECT subject_id::text, actor_teammate_id::text AS actor FROM audit_event WHERE event_type = 'finops-project-opened'`
-    expect(audit).toEqual([{ subject_id: bigProject, actor: ids.fin }])
+    expect(big.members.length).toBe(5)
+    expect(big.combined.high).toBeGreaterThan(0)
+    const small = await call<ProjectOpportunitiesBody>(projectHandler, finops(), {
+      params: { id: smallProject },
+    })
+    expect(small.members.length).toBe(1)
+    expect(small.combined.high).toBeGreaterThan(0)
+    expect((await opened()).slice(before)).toEqual([
+      { subject_id: bigProject, actor: ids.fin },
+      { subject_id: smallProject, actor: ids.fin },
+    ])
   })
 
   it('returns 404 for an unknown person and 400 for a bad id', async () => {

@@ -19,7 +19,7 @@ const PAGES = [
   'app/pages/allocations/index.vue',
   'app/pages/allocations/[id].vue',
 ]
-const COMPONENT_DIRS = ['home', 'me', 'account', 'activity', 'projects', 'ui', 'charts', 'inbox', 'allocator']
+const COMPONENT_DIRS = ['home', 'usage', 'me', 'account', 'activity', 'projects', 'ui', 'charts', 'inbox', 'allocator']
 const COMPONENTS: string[] = ['app/components/reporting/CoverageMarker.vue']
 
 function personalFiles(): string[] {

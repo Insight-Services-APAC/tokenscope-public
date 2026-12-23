@@ -34,6 +34,10 @@ export interface ToolForecastInput {
   year: number
   today: string
   settledDays: readonly string[]
+  // why(provider): days that have no bill to wait for, because the tool was not billed in dollars then: neither a gap nor a day to forecast.
+  noBillDays?: readonly string[]
+  // why(provider): the tool's bill is not read any more, so what is billed so far is all there will be and no later day gets an average.
+  ended?: boolean
   dailyMeteredUsd: ReadonlyMap<string, number>
   monthBills: ReadonlyMap<string, MonthBill>
   seats: { count: number; priceUsd: number | null } | null
@@ -71,6 +75,9 @@ function monthsOf(year: number): string[] {
 
 const daysIn = (month: string): number => utcDaysInMonth(`${month}-01`)
 
+// why(invariant): the days of a month an amount per day is counted over. Every average of a bill uses it, so a day with no bill to wait for never lowers one or gets one.
+export const billedDaysIn = (month: string, noBillDays: readonly string[] = []): number => daysIn(month) - new Set(noBillDays.filter((d) => d.startsWith(month))).size
+
 function month(m: string, state: ForecastMonth['state'], f: Omit<ForecastMonth, 'month' | 'state' | 'total_usd'>): ForecastMonth {
   return { month: m, state, ...f, total_usd: round2(f.metered_usd + f.fixed_usd + f.other_usd) }
 }
@@ -91,15 +98,16 @@ export function billedMonthsOf(bills: ReadonlyMap<string, MonthBill>, today: str
 export function laterMonthBasis(
   monthBills: ReadonlyMap<string, MonthBill>,
   currentMonth: string,
+  noBillDays?: readonly string[],
 ): { completeMonths: string[]; laterMean: number | null; incomplete: string[] } {
   const closedMonths = [...monthBills.keys()].filter((m) => m < currentMonth).sort()
-  const completeMonths = closedMonths.filter((m) => monthBills.get(m)?.complete === true).slice(-FORECAST_LATER_MONTHS)
+  const completeMonths = closedMonths.filter((m) => monthBills.get(m)?.complete === true && billedDaysIn(m, noBillDays) > 0).slice(-FORECAST_LATER_MONTHS)
   const incomplete: string[] = []
   for (const m of closedMonths.slice(-FORECAST_LATER_MONTHS)) {
     if (monthBills.get(m)?.complete !== true) incomplete.push(`${m}: the bill is incomplete, so the month is left out of the later-month basis`)
   }
   const laterMean =
-    completeMonths.length === 0 ? null : completeMonths.reduce((a, m) => a + (monthBills.get(m)?.meteredUsd ?? 0), 0) / completeMonths.length
+    completeMonths.length === 0 ? null : completeMonths.reduce((a, m) => a + ((monthBills.get(m)?.meteredUsd ?? 0) * daysIn(m)) / billedDaysIn(m, noBillDays), 0) / completeMonths.length
   return { completeMonths, laterMean, incomplete }
 }
 
@@ -112,28 +120,32 @@ export function forecastTool(input: ToolForecastInput): ToolForecast {
   const settled = [...new Set(input.settledDays)].filter((d) => (input.windowAcrossYear || d.startsWith(`${input.year}-`)) && isSettledDay(d, today)).sort()
   const last14 = settled.slice(-FORECAST_MIN_SETTLED_DAYS)
   const notStarted = input.year > Number(today.slice(0, 4))
-  const noBill = input.billReceived === false
-  const enough = !notStarted && !noBill && last14.length >= FORECAST_MIN_SETTLED_DAYS
+  const noBillYet = input.billReceived === false
+  const ended = input.ended === true && !noBillYet && input.year === Number(today.slice(0, 4))
+  const enough = ended || (!notStarted && !noBillYet && last14.length >= FORECAST_MIN_SETTLED_DAYS)
   const settledThrough = settled.at(-1) ?? null
   const incomplete: string[] = []
   if (input.seats && input.seats.priceUsd === null) incomplete.push('no seat price on the rate plan')
-  if (noBill && !notStarted) incomplete.push(`${input.label}: no bill received for ${input.year}`)
+  if (noBillYet && !notStarted) incomplete.push(`${input.label}: no bill received for ${input.year}`)
 
-  const mean = enough ? last14.reduce((a, d) => a + (input.dailyMeteredUsd.get(d) ?? 0), 0) / last14.length : null
+  const mean = ended ? 0 : enough ? last14.reduce((a, d) => a + (input.dailyMeteredUsd.get(d) ?? 0), 0) / last14.length : null
 
-  const { completeMonths, laterMean, incomplete: laterIncomplete } = laterMonthBasis(input.monthBills, currentMonth)
-  incomplete.push(...laterIncomplete)
+  const { completeMonths, laterMean, incomplete: laterIncomplete } = laterMonthBasis(input.monthBills, currentMonth, input.noBillDays)
+  if (!ended) incomplete.push(...laterIncomplete)
   const seatMonthly = seatMonthlyOf(input.seats)
 
-  const basisCurrent = enough
-    ? `Mean of the last ${last14.length} settled, complete days (${last14[0]} to ${last14.at(-1)}) times the days after the last settled day.`
-    : notStarted
-      ? 'The year has not started: no forecast.'
-      : noBill
-        ? 'No bill received yet: no forecast.'
-        : `Fewer than ${FORECAST_MIN_SETTLED_DAYS} settled, complete days (${settled.length}): no forecast.`
-  const basisLater =
-    completeMonths.length === 0
+  const basisCurrent = ended
+    ? `${input.label}'s bill is not read any more, so the forecast is what was billed so far.`
+    : enough
+      ? `Mean of the last ${last14.length} settled, complete days (${last14[0]} to ${last14.at(-1)}) times the days after the last settled day.`
+      : notStarted
+        ? 'The year has not started: no forecast.'
+        : noBillYet
+          ? 'No bill received yet: no forecast.'
+          : `Fewer than ${FORECAST_MIN_SETTLED_DAYS} settled, complete days (${settled.length}): no forecast.`
+  const basisLater = ended
+    ? ''
+    : completeMonths.length === 0
       ? enough
         ? 'No complete month yet: the same 14-day mean times the days in the month.'
         : 'No complete month and too few settled days.'
@@ -158,19 +170,20 @@ export function forecastTool(input: ToolForecastInput): ToolForecast {
       const so = bill?.seatUsd ?? 0
       const fixed = so > 0 ? so : seatMonthly
       const other = bill?.otherUsd ?? 0
-      if (mean === null || settledThrough === null) {
+      if (ended || mean === null || settledThrough === null) {
         months.push(
           month(m, 'current', {
             metered_usd: bill?.meteredUsd ?? 0,
             fixed_usd: so,
             other_usd: other,
             billed_found: bill !== undefined,
-            basis: 'Billed so far; no forecast.',
+            basis: ended ? 'Billed so far; nothing more is read.' : 'Billed so far; no forecast.',
           }),
         )
         continue
       }
       const settledSet = new Set(settled)
+      const noBill = (input.noBillDays ?? []).filter((d) => !settledSet.has(d))
       let actual = 0
       let settledInMonth = 0
       for (const d of settled) {
@@ -182,12 +195,12 @@ export function forecastTool(input: ToolForecastInput): ToolForecast {
       const gaps: string[] = []
       for (let n = 1; n <= upTo; n++) {
         const d = `${m}-${String(n).padStart(2, '0')}`
-        if (!settledSet.has(d)) gaps.push(d)
+        if (!settledSet.has(d) && !noBill.includes(d)) gaps.push(d)
       }
       if (gaps.length > 0) {
         incomplete.push(`${gaps.length} day${gaps.length === 1 ? '' : 's'} of ${m} up to ${settledThrough} ${gaps.length === 1 ? 'is' : 'are'} not covered by a successful pull; forecast at the mean, not counted as spend`)
       }
-      const remaining = daysIn(m) - settledInMonth
+      const remaining = billedDaysIn(m, noBill) - settledInMonth
       months.push(
         month(m, 'current', {
           metered_usd: round2(actual + mean * remaining),
@@ -200,14 +213,14 @@ export function forecastTool(input: ToolForecastInput): ToolForecast {
     } else if (!enough) {
       months.push(month(m, 'projected', { metered_usd: 0, fixed_usd: 0, other_usd: 0, billed_found: false, basis: 'No forecast.' }))
     } else {
-      const metered = laterMean ?? (mean as number) * daysIn(m)
+      const metered = ended ? 0 : laterMean ?? (mean as number) * daysIn(m)
       months.push(
         month(m, 'projected', {
           metered_usd: round2(metered),
           fixed_usd: round2(seatMonthly),
           other_usd: 0,
           billed_found: false,
-          basis: laterMean === null ? 'Fourteen-day mean.' : 'Mean of complete months.',
+          basis: ended ? 'Not read any more.' : laterMean === null ? 'Fourteen-day mean.' : 'Mean of complete months.',
         }),
       )
     }
@@ -218,7 +231,7 @@ export function forecastTool(input: ToolForecastInput): ToolForecast {
     label: input.label,
     estimated: input.estimated,
     status: enough ? 'forecast' : 'none',
-    reason: enough ? null : notStarted ? 'year-not-started' : noBill ? 'no-bill' : settled.length === 0 ? 'no-settled-days-in-window' : 'fewer-than-14-settled-days',
+    reason: enough ? null : notStarted ? 'year-not-started' : noBillYet ? 'no-bill' : settled.length === 0 ? 'no-settled-days-in-window' : 'fewer-than-14-settled-days',
     settled_day_count: settled.length,
     settled_through: settledThrough,
     daily_mean_usd: mean === null ? null : round2(mean),

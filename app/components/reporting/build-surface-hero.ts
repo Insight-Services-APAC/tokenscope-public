@@ -23,7 +23,7 @@ export function buildSurfaceHero(
     .map((s) => ({
       lane: s.key,
       label: s.name,
-      value: s.data.reduce((a, p) => a + p.y, 0),
+      value: s.data.reduce((a, p) => a + (p.y ?? 0), 0),
     }))
     .filter((s) => s.value !== 0)
   return {

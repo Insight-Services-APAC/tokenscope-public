@@ -8,6 +8,7 @@ import { resetReportCache, reportCacheStats } from '../../../server/reporting/re
 import type { Session } from '../../../server/utils/auth'
 
 import projectReport from '../../../server/api/v1/reports/project/[code].get'
+import toolModels from '../../../server/api/v1/reports/project/[code]/tool-models.get'
 import meProject from '../../../server/api/v1/me/projects/[code]/index.get'
 import teammateReport from '../../../server/api/v1/reports/teammate/[id]/index.get'
 
@@ -39,8 +40,7 @@ interface NamedRow {
   can_drill: boolean
 }
 interface ProjectBody {
-  budget: { window_cost_usd: string; allocation_usd: string; burn_per_day_usd: string }
-  mix: { by_model: { cost_usd: string }[] }
+  budget: { window_cost_usd: string; allocation_usd: string }
   contribution: {
     named: NamedRow[]
     remainder: { members: number; label: string; cost_usd: string }
@@ -182,7 +182,7 @@ describe('T34 — named rows + ONE remainder = the whole project (C3)', () => {
     const body = (await projectReport(
       ev(ownerSess(), MONTH, { code: 'PROJ-DELIVERYX' }),
     )) as unknown as {
-      budget: { window_cost_usd: string; allocation_usd: string; burn_per_day_usd: string }
+      budget: { window_cost_usd: string; allocation_usd: string }
       contribution: {
         named: { teammate_id: string; display_name: string; cost_usd: string; is_active: boolean }[]
         remainder: { members: number; label: string; cost_usd: string }
@@ -251,9 +251,12 @@ describe('r3-H2 — unconfirmed identities are never manager-facing figures', ()
     expect(body.contribution.remainder.members).toBe(1)
   })
 
-  it('the model mix divides by the SAME money the headline states', async () => {
+  it('the models behind the tools add up to the SAME money the headline states', async () => {
     const body = await read(ownerSess(), MONTH)
-    const mixSum = body.mix.by_model.reduce((a, m) => a + Number(m.cost_usd), 0)
+    const models = (await toolModels(
+      ev(ownerSess(), MONTH, { code: 'PROJ-DELIVERYX' }) as unknown as Parameters<typeof toolModels>[0],
+    )) as unknown as { tools: { models: { usd: string }[] }[] }
+    const mixSum = models.tools.flatMap((x) => x.models).reduce((a, m) => a + Number(m.usd), 0)
     expect(mixSum).toBeCloseTo(Number(body.budget.window_cost_usd), 6)
   })
 

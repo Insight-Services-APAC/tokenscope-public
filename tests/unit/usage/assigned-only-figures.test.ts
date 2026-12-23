@@ -58,42 +58,25 @@ describe('buildMeHeadline: usage on assigned projects is in the figure and outsi
   })
 })
 
-describe('buildMeHeadline: the quota is a Claude limit with the ai-budget preview on (issue 849)', () => {
-  const claude = (usd: string, assigned?: string, attributed = '450.00') =>
-    buildMeHeadline({} as never, {
+describe('buildMeHeadline: the quota is one figure for every tool', () => {
+  it('names no tool, and carries no counted figure when nothing is assigned', async () => {
+    const h = await headline()
+    expect('basis' in h.quota!).toBe(false)
+    expect('counted' in h.quota!).toBe(false)
+  })
+
+  it('a guide is never called exhausted or running out', async () => {
+    const h = await buildMeHeadline({} as never, {
       teammateId: '9a1e0000-0000-4000-8000-000000000001',
       lane: 'usage',
-      attributedUsageUsd: attributed,
-      quotaUsageUsd: usd,
-      ...(assigned !== undefined ? { quotaAssignedUsd: assigned } : {}),
+      attributedUsageUsd: '900.00',
       baseAllowanceUsd: '100.00',
       allocationUsd: '300.00',
+      quotaIsGuide: true,
       quotaUsd: '400.00',
-      assignedUsageUsd: '200.00',
       now: NOW,
     })
-
-  it('spend on other tools never moves it, and the basis says Claude', async () => {
-    const h = await claude('300.00')
-    expect(h.mtd_usd).toBe('450.00')
-    expect(h.quota!.basis).toBe('claude')
-    expect(h.quota!.projection).toEqual({ state: 'projected', date: '2026-06-14' })
-    expect(h.quota!.counted).toMatchObject({ usd: '300.00', assigned_usd: '0.00' })
-    expect(h.quota!.counted!.run_rate.projected_month_end_usd).toBe('900.00')
-    expect((await claude('500.00')).quota!.projection).toEqual({ state: 'exhausted', over_usd: '100.00' })
-  })
-
-  it('subtracts only Claude\'s own assigned usage, never another tool\'s', async () => {
-    const h = await claude('500.00', '60.00')
-    expect(h.quota!.counted!.usd).toBe('440.00')
-    expect(h.quota!.counted!.assigned_usd).toBe('60.00')
-    expect(h.quota!.projection).toEqual({ state: 'exhausted', over_usd: '40.00' })
-  })
-
-  it('with the preview off the quota is exactly as before: no basis, no counted when nothing is assigned', async () => {
-    const h = await headline()
-    expect(h.quota!.basis).toBeUndefined()
-    expect('counted' in h.quota!).toBe(false)
+    expect(h.quota!.projection).toEqual({ state: 'shared' })
   })
 })
 
@@ -127,6 +110,15 @@ describe('buildMeHeroTiles: the budgeted tile', () => {
     expect(t.assigned_usd).toBe('300.00')
     expect(t.no_budget_usd).toBe('20.00')
     expect(t.value_usd).toBe('100.00')
+  })
+
+  it('compares no charge with another when either has no price, and says why', () => {
+    const tile = (total: { usd: number | null; complete: boolean }, prev: { usd: number | null; complete: boolean }) =>
+      buildMeHeroTiles(input({ lane: 'chargeback', previous: { days: [], totalUsd: 1, tokens: 0, activeDays: 1, frontierDay: null }, chargeable: { total, byDay: new Map(), prev } }))[0]!
+    const full = { usd: 20, complete: true }
+    expect(tile(full, { usd: 10, complete: true })).toMatchObject({ value_usd: '20.00', delta_pct: 1 })
+    expect(tile(full, { usd: 10, complete: false })).toMatchObject({ delta_pct: null, delta_empty_reason: 'no comparison: OpenAI gave no price for some usage' })
+    expect(tile({ usd: null, complete: false }, full)).toMatchObject({ value_usd: null, charge_incomplete: true, delta_pct: null })
   })
 
   it('sends no key when there is none', () => {

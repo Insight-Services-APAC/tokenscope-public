@@ -16,7 +16,7 @@ import {
   type PlacementGroupKey,
 } from '../../shared/placement/placement-check-filter'
 import { PLACEMENT_FIRST_VIEW, buildPlacementCheckPage, type PlacementCheckView } from './placement-check-page'
-import { GITHUB_FIREWALL_EXCLUSIONS } from '../../shared/usage/github-surface'
+import { billRowsSql } from '../usage/spend/billed'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import type { MatchMode, RegionAttributeKey } from '../../shared/placement/region-attributes'
 import { provenanceOf } from './placement-provenance'
@@ -73,17 +73,8 @@ export async function loadNames(db: Pick<Db, 'execute'>): Promise<Names> {
 }
 
 function spendSql(today: string) {
-  const firewall = sql.join(
-    GITHUB_FIREWALL_EXCLUSIONS.map((tool) => sql`${tool}`),
-    sql`, `,
-  )
-  return sql`
-    SELECT b.teammate_id, SUM(b.bill_usd) AS usd
-    FROM v_finance_bill_chargeback b
-    WHERE b.period_date >= ${shiftUtcDay(today, 1 - PLACEMENT_SPEND_DAYS)}::date
-      AND b.period_date < ${shiftUtcDay(today, 1)}::date
-      AND (b.tool NOT IN (${firewall}) OR b.tool IS NULL)
-    GROUP BY b.teammate_id`
+  const window = { from: shiftUtcDay(today, 1 - PLACEMENT_SPEND_DAYS), to: shiftUtcDay(today, 1) }
+  return billRowsSql({ basis: 'charged', provider: 'anthropic', window, groupBy: ['person'] })
 }
 
 export async function loadEvidenceRows(db: Pick<Db, 'execute'>, opts: { today: string | null }): Promise<EvidenceRow[]> {

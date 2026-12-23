@@ -4,6 +4,7 @@ import { formatMonthWords } from '#shared/format/month-words'
 import { coverageStateWords } from '#shared/inbox/coverage-states'
 import { aiBudgetHref } from '#shared/alerts/budget-links'
 import type { KnownInboxCategory } from '#shared/inbox/categories'
+import { ALLOWANCE_STEP_COPY, allowanceItemSteps, allowanceStepSentences, knownAllowanceSteps } from '#shared/usage/allowance-ask-copy'
 import type { InboxItem } from './types'
 
 export const MISSING = 'not recorded on this alert'
@@ -206,25 +207,30 @@ export function drawerCopy(
       }
     }
     case 'base-allowance': {
-      const used = num(b, 'unallocatedUsd')
+      const open = num(b, 'openUsd')
+      const total = num(b, 'unallocatedUsd')
       const cap = num(b, 'allowanceUsd')
-      const over = b.over === true
+      const steps = allowanceItemSteps(knownAllowanceSteps(b.steps))
+      const answered = open !== null && total !== null && total > open
+        ? ` You used ${usd(total)} on no project in all; the rest needs nothing from you.`
+        : ''
       return {
         sections: [
           {
             heading: 'What happened',
-            text: `${over ? 'Your usage on no project has passed' : 'Your usage on no project is close to'} the base allowance in ${utcMonth(str(b, 'month'))}: ${usd(used)} against ${usd(cap)}.`,
+            // why(invariant): an item from before the open part existed knows only the total, so it does not say how much needs a project.
+            text: `${open === null ? `You used ${usd(total)} on no project in ${utcMonth(str(b, 'month'))}` : `${usd(open)} of your usage in ${utcMonth(str(b, 'month'))} still needs a project`}. Your base allowance is ${usd(cap)}.${answered}`,
           },
           {
             heading: 'What it means',
-            text: 'The base allowance is what you can use outside a project budget. It is soft: it alerts and never blocks, and your work carries on. This item stays one item: it changes its wording when you pass the allowance, and leaves when the figure falls below 80% or the month (UTC) ends.',
+            text: 'The base allowance is what you can use outside a project, on all your AI tools together. It is soft: it alerts and never blocks, and your work carries on. This item leaves when what still needs a project is at the allowance or below, nothing you can do would change it, or the month (UTC) ends. Usage you gave an activity or said is not for a project, and tools a default project or an assignment covers, need no project. An activity set automatically does not count.',
           },
           {
             heading: 'What to do',
-            text: 'Tag the work to the project it belongs to, in the worklist on your Home page. If you have no project for it, ask for a project budget: your projects are under My projects, where you can also request a new project.',
+            steps: allowanceStepSentences(steps).map((text) => ({ text })),
           },
         ],
-        link: { label: 'Open My projects', to: '/projects' },
+        link: allowanceLinks(b)[1],
       }
     }
     case 'added-to-project': {
@@ -406,7 +412,7 @@ export function drawerCopy(
     case 'ops-alert':
       return admin(
         `The service condition ${str(b, 'condition') ?? MISSING} is ${str(b, 'severity') ?? MISSING}.`,
-        opsConditionMeaning(str(b, 'condition')),
+        opsConditionMeaning(str(b, 'condition'), str(b, 'reason')),
         'This alert closes by itself when the condition recovers.',
         b,
       )
@@ -564,8 +570,13 @@ function admin(
   }
 }
 
+// why(invariant): the item's own steps, in the order they are asked: the first that has a page is the button, the next is the link in the body.
+function allowanceLinks(body: Record<string, unknown> | null | undefined): DrawerAction[] {
+  return allowanceItemSteps(knownAllowanceSteps(body?.steps)).flatMap((s) => ALLOWANCE_STEP_COPY[s].link ?? [])
+}
+
 export function primaryAction(
-  item: Pick<InboxItem, 'category' | 'target_allocation_id' | 'target_project_code'>,
+  item: Pick<InboxItem, 'category' | 'target_allocation_id' | 'target_project_code'> & { body?: Record<string, unknown> | null },
 ): DrawerAction | null {
   const project = item.target_project_code ? `/projects/${encodeURIComponent(item.target_project_code)}` : null
   switch (item.category as KnownInboxCategory) {
@@ -588,7 +599,7 @@ export function primaryAction(
     case 'm365-near-limit':
       return { label: 'Open My usage', to: MY_USAGE }
     case 'base-allowance':
-      return { label: 'Tag in the worklist', to: WORKLIST }
+      return allowanceLinks(item.body)[0] ?? null
     case 'read-path-stale':
     case 'joiner-selection-cap':
     case 'attribution-gap':
@@ -615,7 +626,7 @@ export function primaryAction(
   }
 }
 
-export function opsConditionMeaning(condition: string | null): string {
+export function opsConditionMeaning(condition: string | null, reason: string | null = null): string {
   switch (condition) {
     case 'telemetry-read':
       return 'TokenScope cannot read the usage devices send, so new sessions are not recorded until it can. Nothing already recorded is lost.'
@@ -632,6 +643,9 @@ export function opsConditionMeaning(condition: string | null): string {
     case 'channel-test':
       return 'This is the test message sent when TokenScope is deployed, to prove alerts reach you. Nothing is wrong.'
     default:
+      if (condition?.startsWith('worker:') && reason === 'worker-partly-failing') {
+        return `The background job ${condition.slice('worker:'.length)} still runs, but part of its work keeps failing, so some figures or people matches are late or missing. Admin, Workers shows which part, on the run's warnings.`
+      }
       if (condition?.startsWith('worker:')) {
         return `The background job ${condition.slice('worker:'.length)} keeps failing, so the work it does (an alert, a rollup or a provider read) is late or missing.`
       }

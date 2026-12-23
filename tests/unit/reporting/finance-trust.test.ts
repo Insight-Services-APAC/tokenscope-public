@@ -67,6 +67,25 @@ describe('buildFinanceTrust', () => {
     expect(t.rows.map((r) => r.missing)).toEqual([null, null])
   })
 
+  it('never calls the picture complete while people use Codex and no OpenAI bill is read', () => {
+    const t = buildFinanceTrust(input({ openaiUnread: true }))
+    expect(t.nothingMissing).toBe(false)
+    expect(t.headline).toBe("TokenScope explains 100% of the bills it can read in November 2026. It can't read OpenAI's.")
+  })
+
+  it('says a read OpenAI bill is outside the check', () => {
+    const t = buildFinanceTrust(input({ bill: bill({ openai: { readUsd: 90, readComplete: true, chargedUsd: 0, chargedComplete: true } }) }))
+    expect(t.explainedPct).toBe(100)
+    expect(t.headline).toContain("OpenAI's priced usage is not in this check")
+    expect(t.nothingMissing).toBe(true)
+  })
+
+  it('is not complete when OpenAI was not read on some days', () => {
+    const t = buildFinanceTrust(input({ bill: bill({ openai: { readUsd: 90, readComplete: false, chargedUsd: 0, chargedComplete: true, unreadDays: ['2026-11-10', '2026-11-11'] } }) }))
+    expect(t.nothingMissing).toBe(false)
+    expect(t.headline).toContain('It was not read in full for 2 days.')
+  })
+
   it('never says nothing is missing for a month whose Copilot account detail is past the archive floor', () => {
     const t = buildFinanceTrust(input({ extras: extras({ githubRetired: true }) }))
     expect(t.nothingMissing).toBe(false)

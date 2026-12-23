@@ -54,6 +54,7 @@ export interface SpendRow {
   sources: SourceKey[]
   qualifiers?: string[]
   partial?: boolean
+  leavesOutPrice?: boolean
   provenances?: Record<string, number>
 }
 

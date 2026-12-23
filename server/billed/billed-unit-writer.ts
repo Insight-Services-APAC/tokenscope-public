@@ -6,6 +6,9 @@ import { companyChargeback } from '../m365/company'
 import { livePrices } from '../m365/prices'
 import { BILLED_OTHER_TOOL } from './billed-classes'
 import { recordBilledCoverage } from './billed-settled'
+import { billRowsSql } from '../usage/spend/billed'
+import { shiftUtcDay, utcMonthEnd } from '../../shared/reports/clock'
+import { OPENAI_BILL_PROVIDER, UNLISTED_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -42,6 +45,11 @@ export async function markBilledPlacementMoves(db: Db): Promise<number> {
         SELECT DISTINCT date_trunc('month', a.date)::date, 'bill'
           FROM actual_spend a
           JOIN changed c ON c.teammate_id = a.teammate_id AND c.known
+        UNION
+        SELECT date_trunc('month', o.usage_day)::date, 'bill'
+          FROM openai_workspace_bill_day o
+          JOIN openai_workspace_user u ON u.connection_id = o.connection_id AND u.provider_user_id = o.provider_user_id
+          JOIN changed c ON c.teammate_id = u.teammate_id AND c.known
         ON CONFLICT (month, scope) DO UPDATE SET marked_at = statement_timestamp()
         RETURNING 1
       ),
@@ -81,6 +89,10 @@ export async function markMicrosoftMonths(db: Db, now: Date): Promise<number> {
   return Number([...rows][0]?.n ?? 0)
 }
 
+function monthWindow(start: string): { from: string; to: string } {
+  return { from: start, to: shiftUtcDay(utcMonthEnd(start), 1) }
+}
+
 async function rebuildBillMonth(tx: Db, start: string): Promise<void> {
   await tx.execute(sql`
     DELETE FROM billed_unit_daily
@@ -88,30 +100,20 @@ async function rebuildBillMonth(tx: Db, start: string): Promise<void> {
        AND ((grain = 'day' AND day >= ${start}::date AND day < (${start}::date + interval '1 month')::date)
          OR (grain = 'month' AND day = ${start}::date))`)
 
-  // why(invariant): GROUP BY the output columns by position, because a bound parameter repeated in the select and the GROUP BY is two different expressions to Postgres.
+  // why(invariant): the second arm is OpenAI's, whose rows are what was read, charged or not; an amount it did not price is stored as 0, with complete and unpriced as the bill view has them.
   await tx.execute(sql`
-    INSERT INTO billed_unit_daily (day, grain, tool, cost_class, region_id, cost_owning_unit_id, amount_usd)
-    SELECT b.period_date, 'day', COALESCE(b.tool, ${BILLED_OTHER_TOOL}), 'metered',
-           b.region_id, b.cost_owning_unit_id, SUM(b.bill_usd)
-      FROM v_finance_bill_chargeback b
-     WHERE b.period_date >= ${start}::date AND b.period_date < (${start}::date + interval '1 month')::date
-     GROUP BY 1, 3, 5, 6`)
+    INSERT INTO billed_unit_daily (day, grain, tool, cost_class, region_id, cost_owning_unit_id, amount_usd, complete, unpriced, charged)
+    SELECT b.day, 'day', COALESCE(b.product, ${BILLED_OTHER_TOOL}), 'metered', b.region_id, b.cost_owning_unit_id, b.usd, TRUE, 0, TRUE
+      FROM (${billRowsSql({ basis: 'charged', held: 'person', provider: UNLISTED_BILL_PROVIDER, window: monthWindow(start), groupBy: ['day', 'product', 'region', 'unit'] })}) b
+    UNION ALL
+    SELECT o.day, 'day', o.product, 'metered', o.region_id, o.cost_owning_unit_id, COALESCE(o.usd, 0), o.priced, o.unpriced, o.chargeable
+      FROM (${billRowsSql({ basis: 'billed', provider: OPENAI_BILL_PROVIDER, window: monthWindow(start), groupBy: ['day', 'product', 'region', 'unit', 'chargeable'] })}) o`)
 
   await tx.execute(sql`
-    WITH seats AS (
-      SELECT cost_owning_unit_id, SUM(seats) AS seats
-        FROM copilot_pool_bill WHERE month = ${start}::date GROUP BY cost_owning_unit_id
-    )
     INSERT INTO billed_unit_daily (day, grain, tool, cost_class, region_id, cost_owning_unit_id, amount_usd, seats)
-    SELECT p.period_month, 'month', p.tool,
-           CASE p.tool WHEN 'copilot-license' THEN 'seat' WHEN 'copilot-usage' THEN 'metered' ELSE 'unclassified' END,
-           p.region_id, p.cost_owning_unit_id, SUM(p.charge_usd),
-           CASE WHEN p.tool = 'copilot-license' THEN MAX(s.seats) END
-      FROM v_finance_copilot_pool_chargeback p
-      LEFT JOIN seats s ON s.cost_owning_unit_id IS NOT DISTINCT FROM p.cost_owning_unit_id
-     WHERE p.period_month = ${start}::date
-     GROUP BY p.period_month, p.tool, p.region_id, p.cost_owning_unit_id
-    HAVING SUM(p.charge_usd) <> 0 OR (p.tool = 'copilot-license' AND COALESCE(MAX(s.seats), 0) > 0)`)
+    SELECT b.month, 'month', b.product, b.cost_class, b.region_id, b.cost_owning_unit_id, b.usd, b.seats
+      FROM (${billRowsSql({ basis: 'charged', held: 'pool', window: monthWindow(start), groupBy: ['month', 'product', 'costClass', 'region', 'unit'] })}) b
+     WHERE b.usd <> 0 OR COALESCE(b.seats, 0) > 0`)
 }
 
 async function rebuildMicrosoftMonth(tx: Db, start: string): Promise<void> {

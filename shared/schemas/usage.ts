@@ -177,6 +177,7 @@ export const MemberContribution = z.object({
   active_days: z.number(),
   cost_per_active_day: z.string(),
   last_event: z.string().nullable(),
+  lower_bound: z.literal(true).optional(),
 })
 export type MemberContribution = z.infer<typeof MemberContribution>
 
@@ -251,6 +252,8 @@ export const RecentUsage = z.object({
   total_tokens: z.number(),
   active_days: z.number(),
   cost_per_active_day: z.string().nullable(),
+  // why(invariant): present when some of the window's usage has no price, so its amounts are floors.
+  incomplete: z.literal(true).optional(),
   series: z.array(DaySpend),
   by_model: z.array(ModelSpend),
 })

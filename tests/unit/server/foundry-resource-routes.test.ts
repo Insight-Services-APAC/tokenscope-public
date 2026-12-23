@@ -38,8 +38,8 @@ vi.mock('../../../server/agent-cost/project-agent-cost', () => ({
   })),
 }))
 vi.mock('../../../server/usage/project-agent-reads', () => ({
-  completeProjectSpendByMonthActivity: vi.fn(async () => ({ rows: [], unpricedMonths: [] })),
-  fetchProjectOlderMonthActivity: vi.fn(async () => ({ rows: [], unpricedMonths: [] })),
+  completeProjectSpendByMonthActivity: vi.fn(async () => ({ rows: [], unpricedMonths: [], lowerBoundMonths: [] })),
+  fetchProjectOlderMonthActivity: vi.fn(async () => ({ rows: [], unpricedMonths: [], lowerBoundMonths: [] })),
   fetchProjectMonthlyBudgets: vi.fn(async () => new Map()),
 }))
 vi.mock('../../../server/usage/rollup-gate', () => ({ resolveProjectOwnGate: vi.fn(async () => ({})) }))

@@ -121,11 +121,13 @@ export async function buildProjectCostFeed(tx: Tx, scope: SystemScope, req: Feed
   const notOnAProjectReason: NotOnAProjectReason | null =
     scope.kind !== 'regions' ? 'project_scope' : req.project !== null ? 'filtered' : req.after !== null ? 'see_first_page' : null
   if (notOnAProjectReason === null && scope.kind === 'regions') {
-    const n = await fetchBilledNotOnAProject(tx, scope.regionIds, window, { githubChargeback: copilotChargebackEnabled() })
+    const n = await fetchBilledNotOnAProject(tx, scope.regionIds, window, { githubChargeback: copilotChargebackEnabled(), today: resolveServerClock(req.now).today })
     notOnAProject = {
       anthropic_usd: usd(n.anthropicUsd),
       github_usd: usd(n.githubUsd),
-      billed_usd: usd(n.anthropicUsd + n.githubUsd),
+      // why(invariant): present only when OpenAI is charged; null is a charge of unknown size, and not complete means billed_usd is at least what is shown.
+      ...(n.openai ? { openai_usd: n.openai.usd === null ? null : usd(n.openai.usd), openai_complete: n.openai.complete } : {}),
+      billed_usd: usd(n.anthropicUsd + n.githubUsd + (n.openai?.usd ?? 0)),
       github_chargeback_enabled: n.githubChargebackEnabled,
       github_partial_months: n.githubPartialMonths,
     }

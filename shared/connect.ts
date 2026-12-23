@@ -3,6 +3,9 @@ import { z } from 'zod'
 export const CONNECT_CLIENTS = ['claude-code', 'copilot-cli', 'codex'] as const
 export type ConnectClient = (typeof CONNECT_CLIENTS)[number]
 
+// why(invariant): the first release that holds a client's plugin; a fixed branch or tag older than it cannot install that client.
+export const CLIENT_FIRST_RELEASE: Partial<Record<ConnectClient, string>> = { codex: '1.0.12' }
+
 export const CLAUDE_PLUGIN_DEFAULT_ORIGIN = ''
 export const COPILOT_PLUGIN_BUNDLED_ORIGIN = 'https://tokenscope.example.com'
 

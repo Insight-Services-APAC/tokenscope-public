@@ -31,6 +31,7 @@ const WINDOW_ROWS = [
   { id: MINE_SESSION, window_idx: 40, cost: '10.002' },
   { id: MINE_SESSION, window_idx: 41, cost: '31.006' },
 ]
+let windowRows: Array<Record<string, unknown>> = WINDOW_ROWS
 
 vi.mock('../../../server/db/request-rls', () => ({
   withRequestRls: vi.fn(async (_e: unknown, fn: (tx: unknown) => unknown) =>
@@ -39,7 +40,7 @@ vi.mock('../../../server/db/request-rls', () => ({
         const built = dialect.sqlToQuery(q)
         sent.push({ sql: built.sql, params: built.params })
         if (built.sql.includes('instance_attestation')) return [{ instance_id: INSTANCE, display_name: 'Work laptop' }]
-        if (built.sql.includes('window_idx')) return WINDOW_ROWS
+        if (built.sql.includes('window_idx')) return windowRows
         if (built.sql.includes('WITH cells')) return PART_ROWS
         if (built.sql.includes('MIN(s.first_event)')) return SPANS
         return KEYS
@@ -47,6 +48,9 @@ vi.mock('../../../server/db/request-rls', () => ({
     }),
   ),
 }))
+
+const readSpend = vi.fn(async (_tx: unknown, _who: string, _window: { startIso: string; endIso: string }) => ({ windowUsd: '55.27', totalUsd: 55.269, unpriced: false }))
+vi.mock('../../../server/usage/me-recent-spend', () => ({ meRecentSpend: readSpend }))
 
 const { default: dayGet } = await import('../../../server/api/v1/me/usage/day.get')
 
@@ -90,6 +94,7 @@ const call = (query: string, who = ME) => (dayGet as Handler)(ev(query, who)) as
 describe('GET /api/v1/me/usage/day', () => {
   beforeEach(() => {
     sent.length = 0
+    windowRows = WINDOW_ROWS
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-12-08T12:00:00Z'))
   })
@@ -113,7 +118,7 @@ describe('GET /api/v1/me/usage/day', () => {
             { project_code: null, cost_usd: '11.004000' },
           ],
         },
-        { session_id: SMALL_SESSION, device_name: null, cost_usd: '0.01' },
+        { session_id: SMALL_SESSION, device_name: null, cost_usd: '0.00', under_cent: true },
       ],
     })
   })
@@ -159,6 +164,26 @@ describe('GET /api/v1/me/usage/day', () => {
     expect(ledger.params).toContain('2026-12-01T00:00:00.000Z')
     expect(ledger.params).toContain('2026-12-02T00:00:00.000Z')
     expect(ledger.sql).not.toMatch(/now\(\)|CURRENT_DATE/i)
+  })
+
+  it("carries the day's whole amount, read for the caller over the one UTC day, and up to now for today", async () => {
+    expect(await call(`day=2026-12-01&teammate_id=${OTHER}`)).toMatchObject({ day_usd: '55.27' })
+    expect(readSpend.mock.lastCall!.slice(1, 3)).toEqual([ME, { startIso: '2026-12-01T00:00:00.000Z', endIso: '2026-12-02T00:00:00.000Z' }])
+    await call('day=2026-12-08')
+    expect(readSpend.mock.lastCall![2]).toEqual({ startIso: '2026-12-08T00:00:00.000Z', endIso: '2026-12-08T12:00:00.000Z' })
+  })
+
+  it('rounds the day down when some of it has no price', async () => {
+    readSpend.mockResolvedValueOnce({ windowUsd: '55.27', totalUsd: 55.269, unpriced: true })
+    expect(await call('day=2026-12-01')).toMatchObject({ day_usd: '55.26', rest_usd: '14.25', day_incomplete: true })
+  })
+
+  it('rounds an incomplete session, the sessions and the day down together, and a complete one as before', async () => {
+    windowRows = [{ ...WINDOW_ROWS[0]!, unpriced: true }]
+    readSpend.mockResolvedValueOnce({ windowUsd: '41.02', totalUsd: 41.018, unpriced: false })
+    const r = await call('day=2026-12-01')
+    expect((r.sessions as Array<{ cost_usd: string; incomplete?: true }>).map((s) => [s.cost_usd, s.incomplete])).toEqual([['41.00', true], ['0.00', undefined]])
+    expect(r).toMatchObject({ total_usd: '41.01', day_usd: '41.01', day_incomplete: true })
   })
 
   it("labels today's day as still filling", async () => {

@@ -15,7 +15,6 @@ export const GOV_PROJECTS_PM_OWN_REGION_ONLY = 'projects.pm_own_region_only'
 export const GOV_WORK_ASSISTANT_SOURCE = WORK_SOURCE_SWITCH_KEYS.assistant
 export const GOV_WORK_DETECTION_SOURCE = WORK_SOURCE_SWITCH_KEYS.detection
 export const GOV_WORK_DETECTION_ON_FROM = DETECTION_ON_FROM_KEY
-export const GOV_FINOPS_NAMED_PEOPLE = 'finops.named_people'
 
 export type GovernanceSettingKey =
   | typeof GOV_VELOCITY_SPIKE_THRESHOLD
@@ -27,7 +26,6 @@ export type GovernanceSettingKey =
   | typeof GOV_WORK_ASSISTANT_SOURCE
   | typeof GOV_WORK_DETECTION_SOURCE
   | typeof GOV_WORK_DETECTION_ON_FROM
-  | typeof GOV_FINOPS_NAMED_PEOPLE
 
 export const GOVERNANCE_SETTING_BOUNDS: Record<
   GovernanceSettingKey,
@@ -38,7 +36,6 @@ export const GOVERNANCE_SWITCH_KEYS: readonly GovernanceSettingKey[] = [
   GOV_PROJECTS_PM_OWN_REGION_ONLY,
   GOV_WORK_ASSISTANT_SOURCE,
   GOV_WORK_DETECTION_SOURCE,
-  GOV_FINOPS_NAMED_PEOPLE,
 ]
 
 export const GOVERNANCE_PLATFORM_ONLY_KEYS: readonly GovernanceSettingKey[] = [
@@ -47,7 +44,6 @@ export const GOVERNANCE_PLATFORM_ONLY_KEYS: readonly GovernanceSettingKey[] = [
   GOV_RECONCILIATION_LAG_BUFFER_HOURS,
   GOV_PROJECTS_PM_OWN_REGION_ONLY,
   GOV_WORK_DETECTION_ON_FROM,
-  GOV_FINOPS_NAMED_PEOPLE,
 ]
 
 export const GOVERNANCE_SETTING_KEYS = Object.keys(

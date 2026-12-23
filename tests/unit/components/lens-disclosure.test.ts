@@ -244,3 +244,31 @@ describe('the disclosure never instructs a reader to do something the product re
     )
   })
 })
+
+describe('a charge OpenAI gave no price for', () => {
+  const line = (over: Record<string, unknown>) =>
+    mount(LensDisclosure, {
+      props: {
+        variant: 'line',
+        disclosure: {
+          attributed_usage_usd: '40.00', provider_reported_usd: '0.00', chargeable_usd: '12.00', declared_personal: [], declared_personal_usage_usd: '0.00', tool_gaps: [],
+          cost_centre: 'Example unit', billing_states: [], ...over,
+        } as never,
+      },
+      global: { mocks: { fmtUsd }, stubs: { NuxtLink: passThrough('link') } },
+    })
+
+  it('says at least, or an unknown amount, and never that none of it reaches the unit', () => {
+    const words = (over: Record<string, unknown>) => norm(line(over).get('[data-testid="chargeable-line"]').text())
+    expect(words({})).toBe('$12.00 of this month reaches Example unit')
+    expect(words({ charge_incomplete: true })).toBe('At least $12.00 of this month reaches Example unit')
+    expect(words({ chargeable_usd: null, charge_incomplete: true })).toBe('An unknown amount of this month reaches Example unit')
+  })
+
+  it('names OpenAI as the one that bills Codex', async () => {
+    const w = line({ charge_incomplete: true, billing_states: [{ tool: 'codex', label: 'OpenAI Codex', state: 'charged', usd: null, charge_incomplete: true, subscription_type: null }] })
+    await w.get('[data-testid="chargeable-info-toggle"]').trigger('click')
+    expect(w.get('[data-testid="billing-state-charged-codex"]').text()).toBe('Unknown')
+    expect(norm(w.get('[data-testid="chargeable-breakdown"]').text())).toContain('priced by OpenAI and charged to Example unit')
+  })
+})

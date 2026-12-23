@@ -53,12 +53,18 @@ export interface OutlookKindRow {
   activity: string | null
   label: string
   cost_usd: string
+  lower_bound?: true
+  // why(invariant): priced, and less than the cent the amount can state, so it is not read as free.
+  under_cent?: true
 }
 
 export interface OutlookToolRow {
   tool: string
   label: string
   total_usd: string
+  // why(invariant): some of this tool's usage had no price, so its amount is a floor, as its models are when the row is opened.
+  lower_bound?: true
+  under_cent?: true
   bases: { basis: OutlookBasis; label: string; cost_usd: string }[]
 }
 

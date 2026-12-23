@@ -58,3 +58,9 @@ export const finopsLeverRun = pgTable('finops_lever_run', {
   people: integer('people').notNull(),
   history: jsonb('history').notNull(),
 })
+
+export const finopsPracticeDay = pgTable('finops_practice_day', {
+  day: date('day').primaryKey(),
+  computedAt: timestamp('computed_at', { withTimezone: true }).notNull().defaultNow(),
+  body: jsonb('body').notNull(),
+})

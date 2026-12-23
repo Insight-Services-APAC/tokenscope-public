@@ -6,7 +6,6 @@ import OrgSetupMoveConfirm from './OrgSetupMoveConfirm.vue'
 import { apiErrorDetail, isConfirmedRejection } from '../../composables/useApiError'
 import { fmtTimeAgo } from '../../composables/useFormat'
 import { applyShownRows, readApplySet } from '../../utils/placement-apply'
-import { looseFetch } from '../../utils/loose-fetch'
 import {
   decisionData,
   groupLink,
@@ -58,7 +57,7 @@ async function setCadence(c: ReadCadence) {
   cadenceBusy.value = true
   cadenceError.value = null
   try {
-    await looseFetch('/api/v1/admin/org-setup/settings', { method: 'PUT', body: { readCadence: c } })
+    await $fetch('/api/v1/admin/org-setup/settings', { method: 'PUT', body: { readCadence: c } })
     await props.refreshAll()
   } catch (e: unknown) {
     cadenceError.value = apiErrorDetail(e, 'Could not change how often the directory is read.')
@@ -182,7 +181,7 @@ function createTeam(d: OrgSetupDecision) {
   if (!name) return
   return act(d, async () => {
     const data = decisionData(d)
-    const res = await looseFetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', {
+    const res = await $fetch<OrgSetupUnitsResponse>('/api/v1/admin/org-setup/units', {
       method: 'POST',
       body: { items: [{ ownerOid: data.oid, name, regionId: data.regionId, parentUnitId: data.parentUnitId }] },
     })
@@ -195,7 +194,7 @@ function createTeam(d: OrgSetupDecision) {
 
 function dismiss(d: OrgSetupDecision) {
   return act(d, async () => {
-    await looseFetch('/api/v1/admin/org-setup/dismissals', { method: 'POST', body: { kind: d.kind, subjectKey: d.subjectKey } })
+    await $fetch('/api/v1/admin/org-setup/dismissals', { method: 'POST', body: { kind: d.kind, subjectKey: d.subjectKey } })
     return null
   })
 }

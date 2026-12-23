@@ -27,6 +27,7 @@ const SESSION_SPLIT = randomUUID()
 const SESSION_MIDNIGHT = randomUUID()
 const SESSION_OTHERS = randomUUID()
 const SESSION_LONG = randomUUID()
+const SESSION_UNPRICED = randomUUID()
 const SESSION_SPANNING = randomUUID()
 const SESSION_DEFAULT = randomUUID()
 
@@ -69,7 +70,7 @@ async function seedDevice(instance: string, teammateId: string, email: string) {
     VALUES ('${instance}','oid-${instance}','${email}','${teammateId}','claude-code','tok-${instance}', now(), '${regionId}','${ouId}','unassigned')`)
 }
 
-async function seedEvent(instance: string, teammateId: string, conv: string, projectId: string | null, when: Date, cost: string) {
+async function seedEvent(instance: string, teammateId: string, conv: string, projectId: string | null, when: Date, cost: string, metadata?: Record<string, unknown>, tokens = 1000n) {
   await t.db.insert(schema.attributionRecord).values({
     instanceId: instance,
     claudeSessionId: conv,
@@ -82,13 +83,14 @@ async function seedEvent(instance: string, teammateId: string, conv: string, pro
     tool: 'claude-code',
     model: 'claude-sonnet-4-6',
     tokenType: 'output',
-    tokens: 1000n,
+    tokens,
     costUsd: cost,
     rateCardId: rateCard!.id,
     rateCardVersion: rateCard!.version,
     fidelityTier: 'tier-2',
     costBasis: 'telemetry-only',
     tsEvent: when,
+    metadata,
   })
 }
 
@@ -238,6 +240,41 @@ describe('GET /api/v1/me/usage/day', () => {
       const row = activity.rows.find((r) => r.id === id)!
       const marks = day.sessions.find((x) => x.session_id === id)!.windows.reduce((a, w) => a + Number(w.cost_usd), 0)
       expect(marks.toFixed(2)).toBe(Number(row.cost_usd).toFixed(2))
+    }
+  })
+
+  it('marks only the session some of whose usage that day has no price', async () => {
+    const conv = randomUUID()
+    const day = shiftUtcDay(resolveServerClock(new Date()).today, -20)
+    await seedEvent(MY_DEVICE, meId, conv, null, new Date(`${day}T10:00:00Z`), '1.00')
+    await seedEvent(MY_DEVICE, meId, SESSION_UNPRICED, null, new Date(`${day}T11:00:00Z`), '0', { cost_availability: 'rate-unavailable' }, 0n)
+    const body = await readDay(day, mine())
+    expect(body.sessions.map((s) => [s.session_id, s.incomplete]).sort()).toEqual([[conv, undefined], [SESSION_UNPRICED, true]].sort())
+    expect(body).toMatchObject({ total_usd: '1.00', day_usd: '1.00', day_incomplete: true })
+  })
+
+  it("states the day's whole amount: the sessions, and a provider's record beside them", async () => {
+    const whole = await readDay(DAY, mine())
+    expect(whole.day_usd).toBe(whole.total_usd)
+    await t.db.insert(schema.unaccountedUsage).values({ teammateId: otherId, regionId, orgUnitId: ouId, day: DAY, tool: 'copilot-cli', costUsd: '4.500000' })
+    const other = await readDay(DAY, theirs())
+    expect(other.total_usd).toBe('9.99')
+    expect(other).toMatchObject({ day_usd: '14.49', rest_usd: '4.50' })
+  })
+
+  it('leaves out a session the person disowned, as the day itself does, so the provider part is still stated', async () => {
+    const conv = randomUUID()
+    await seedEvent(OTHER_DEVICE, otherId, conv, null, at(DAY, '16:00'), '20.000000')
+    await t.client`INSERT INTO session_quarantine
+        (conversation_id, instance_id, teammate_id, region_id, org_unit_id, session_ts_start, session_ts_end, instance_ts_start, reason)
+      VALUES (${conv}, ${OTHER_DEVICE}::uuid, ${otherId}::uuid, ${regionId}::uuid, ${ouId}::uuid, now(), now(), now(), 'api-uncorroborated')`
+    try {
+      const other = await readDay(DAY, theirs())
+      expect(other.sessions.map((s) => s.session_id)).toEqual([SESSION_OTHERS])
+      expect(other).toMatchObject({ total_usd: '9.99', day_usd: '14.49', rest_usd: '4.50' })
+    } finally {
+      await t.client`DELETE FROM session_quarantine WHERE conversation_id = ${conv}`
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id = ${conv}`
     }
   })
 

@@ -47,7 +47,7 @@ describe('buildWeeklyLanes — fold + partial-week rules (I1)', () => {
   it('CONSERVATION: Σ(rendered series, incl. partial week) == Σ(input cells), cent-exact', () => {
     const cells = makeCells()
     const b = buildWeeklyLanes(cells, { from: FROM, to: TO, today: TODAY })
-    const rendered = b.series.reduce((a, s) => a + s.data.reduce((x, p) => x + p.y, 0), 0)
+    const rendered = b.series.reduce((a, s) => a + s.data.reduce((x, p) => x + (p.y ?? 0), 0), 0)
     const input = cells.reduce((a, c) => a + c.usd, 0)
     expect(cents(rendered)).toBe(cents(input))
     expect(cents(b.totalUsd)).toBe(cents(input))
@@ -84,7 +84,7 @@ describe('buildWeeklyLanes — fold + partial-week rules (I1)', () => {
   it('share band: each data week sums to EXACTLY 100.00 (allocate-cents, not naive rounding)', () => {
     const b = buildWeeklyLanes(makeCells(), { from: FROM, to: TO, today: TODAY })
     for (const [wi, w] of b.weeks.entries()) {
-      const shares = b.shareSeries.map((s) => s.data[wi]!.y)
+      const shares = b.shareSeries.map((s) => s.data[wi]!.y ?? 0)
       const weekHasData = b.series.some((s) => (s.data[wi]?.y ?? 0) !== 0)
       const sum = shares.reduce((a, v) => a + v, 0)
       if (weekHasData) {
@@ -210,7 +210,7 @@ describe('weekly regrouping — the I4 grain-conservation test', () => {
         chargeUsd: daily.filter((p) => p.day === day).reduce((a, p) => a + p.chargeUsd, 0),
       }))
     const weekly = buildChargebackLaneTrendWeekly(daily, totalSeries, TODAY)
-    const weeklySum = weekly.series.reduce((a, s) => a + s.data.reduce((x, p) => x + p.y, 0), 0)
+    const weeklySum = weekly.series.reduce((a, s) => a + s.data.reduce((x, p) => x + (p.y ?? 0), 0), 0)
     const dailySum = daily.reduce((a, p) => a + p.chargeUsd, 0)
     expect(cents(weeklySum)).toBe(cents(dailySum))
     const cellsByWeek = groupLaneDaysToWeeks(daily)

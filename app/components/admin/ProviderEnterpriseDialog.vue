@@ -4,6 +4,7 @@ import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { fmtUtcDayLong } from '../../composables/useFormat'
 import { OPENAI_BILLING_PLANS, type OpenaiBillingPlan } from '#shared/admin/openai-billing-plan'
 import { openaiBillingPlanWords, openaiModeWords } from '#shared/admin/provider-words'
 
@@ -20,11 +21,14 @@ export interface EnterpriseEditTarget {
   overageAllocationPolicy: string
   githubAppId: string | null
   openaiBillingPlan?: OpenaiBillingPlan | null
+  openaiChargedFrom?: string | null
 }
 
 const props = defineProps<{
   target: EnterpriseEditTarget | null
   open: boolean
+  // why(invariant): the first day of this UTC month by the server's clock, from which the charging switch acts.
+  chargingMonthStart?: string | null
 }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
@@ -45,6 +49,8 @@ const overageAllocationPolicy = ref<'consumption-share' | 'excess-share' | 'exce
 const githubAppId = ref('')
 const saving = ref(false)
 const error = ref<string | null>(null)
+// why(invariant): the month the server gave when it refused a save because the month had moved since the list was read.
+const movedMonth = ref<string | null>(null)
 
 const firstField = ref<HTMLElement | null>(null)
 const dialogEl = ref<HTMLElement | null>(null)
@@ -77,12 +83,32 @@ watch(
     githubAppId.value = t?.githubAppId ?? ''
     openaiBillingPlan.value = t?.openaiBillingPlan ?? 'unconfirmed'
     error.value = null
+    movedMonth.value = null
   },
   { immediate: true },
 )
 
 const showCopilotBilling = computed(() => provider.value === 'github')
 const isOpenai = computed(() => provider.value === 'openai')
+const canCharge = computed(() => openaiBillingPlan.value === 'enterprise-usd')
+const charges = computed({
+  get: () => canCharge.value && billing.value === 'billed',
+  set: (on: boolean) => {
+    billing.value = on ? 'billed' : 'tracked'
+  },
+})
+const wasCharging = computed(() => props.target?.billing === 'billed')
+const shownMonth = computed(() => movedMonth.value ?? props.chargingMonthStart ?? null)
+const switchesCharging = computed(() => isOpenai.value && isEdit.value && charges.value !== wasCharging.value)
+const chargingNote = computed(() => {
+  const month = shownMonth.value ? fmtUtcDayLong(shownMonth.value) : 'the first day of this month'
+  if (wasCharging.value && charges.value) {
+    return props.target?.openaiChargedFrom ? `Charged from ${fmtUtcDayLong(props.target.openaiChargedFrom)}.` : 'Charged.'
+  }
+  if (wasCharging.value && !canCharge.value) return 'Stops charging from the day you save this plan. Earlier days keep what they were charged.'
+  if (wasCharging.value) return `Stops charging from ${month}. Earlier months keep what they were charged.`
+  return `Charges from ${month}. Earlier months don't change.`
+})
 const openaiIdInvalid = computed(
   () => isOpenai.value && externalId.value.trim().length > 0 && !WORKSPACE_ID_RE.test(externalId.value.trim()),
 )
@@ -142,6 +168,11 @@ watch(
   },
 )
 
+function movedTo(e: unknown): string | null {
+  const month = (e as { data?: { data?: { chargingMonthStart?: unknown } } } | null)?.data?.data?.chargingMonthStart
+  return typeof month === 'string' ? month : null
+}
+
 async function save() {
   if (!canSubmit.value) return
   saving.value = true
@@ -160,7 +191,9 @@ async function save() {
     includedAllowanceUsd: allowance,
     overageAllocationPolicy: showCopilotBilling.value ? overageAllocationPolicy.value : undefined,
     githubAppId: appId,
-    ...(isOpenai.value ? { openaiBillingPlan: openaiBillingPlan.value } : { billing: billing.value }),
+    ...(isOpenai.value ? { openaiBillingPlan: openaiBillingPlan.value } : {}),
+    ...(!isOpenai.value ? { billing: billing.value } : isEdit.value ? { billing: charges.value ? 'billed' : 'tracked' } : {}),
+    ...(switchesCharging.value && canCharge.value && shownMonth.value ? { chargingMonthStart: shownMonth.value } : {}),
   }
   try {
     if (isEdit.value && props.target) {
@@ -176,6 +209,12 @@ async function save() {
     }
     emit('saved')
   } catch (e: unknown) {
+    const moved = movedTo(e)
+    if (moved) {
+      movedMonth.value = moved
+      error.value = `A new month has started, so nothing was saved. OpenAI's bill would now ${charges.value ? 'be charged' : 'stop being charged'} from ${fmtUtcDayLong(moved)}. Save again to confirm.`
+      return
+    }
     error.value = apiErrorDetail(e, isEdit.value ? 'Enterprise update failed.' : 'Enterprise creation failed.')
     consola.warn('provider-enterprise save failed', e)
   } finally {
@@ -314,6 +353,25 @@ async function save() {
               enterprise, not the org.
             </p>
           </div>
+        </div>
+
+        <div v-if="isOpenai && isEdit" class="mt-3 rounded-md border border-calm-2 px-3 py-2.5" data-testid="pe-openai-charging">
+          <label for="pe-openai-charge" class="flex items-start gap-2.5 text-[13px] font-semibold text-carbon">
+            <input
+              id="pe-openai-charge"
+              v-model="charges"
+              type="checkbox"
+              role="switch"
+              :disabled="!canCharge"
+              aria-describedby="pe-openai-charge-note"
+              class="mt-0.5 h-5 w-5 shrink-0 accent-brand-harmony"
+              data-testid="pe-openai-charge"
+            >
+            Charge OpenAI's bill to Business Units
+          </label>
+          <p id="pe-openai-charge-note" class="mt-1 text-[12px] text-carbon-2" data-testid="pe-openai-charge-note">
+            {{ chargingNote }} Only for the Enterprise dollar plan.
+          </p>
         </div>
 
         <div class="mt-3">

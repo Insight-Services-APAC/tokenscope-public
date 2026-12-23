@@ -7,7 +7,7 @@ import { csvEscape } from '../../../../../utils/csv-escape'
 import { connectedTenant } from '../../../../../m365/tenant'
 import { addDays } from '../../../../../m365/days'
 import { limitCountFor, regionLimitPeople } from '../../../../../m365/limit-count'
-import { microsoftAccess, requireDownload } from '../../../../../m365/microsoft-page'
+import { auditMicrosoftRead, microsoftAccess } from '../../../../../m365/microsoft-page'
 
 export default defineEventHandler(async (event) => {
   await requireM365Preview(event)
@@ -15,12 +15,11 @@ export default defineEventHandler(async (event) => {
   const monthStart = `${clock.today.slice(0, 7)}-01`
   const lastDay = addDays(clock.today, -1)
   return await withRequestRls(event, async (tx) => {
-    const access = await microsoftAccess(event, tx)
-    requireDownload(access)
+    const { session } = await microsoftAccess(event, tx)
     if ((await connectedTenant(tx)) === null || lastDay < monthStart) {
       throw createError({ statusCode: 409, statusMessage: 'Conflict', data: { detail: 'There are no Microsoft limits to count yet.' } })
     }
-    const count = await limitCountFor(tx, regionLimitPeople(access.regionId, monthStart), monthStart, lastDay, clock.now)
+    const count = await limitCountFor(tx, regionLimitPeople(null, monthStart), monthStart, lastDay, clock.now)
     if (!count) throw createError({ statusCode: 409, statusMessage: 'Conflict', data: { detail: 'Microsoft limits have not been read yet.' } })
     const holders = count.holders.filter((h) => h.budgetLeft)
     const names = new Map<string, { name: string; email: string; unit: string | null }>()
@@ -31,6 +30,7 @@ export default defineEventHandler(async (event) => {
          WHERE t.id = ANY(${sql.param(holders.map((h) => h.teammateId))}::uuid[])`)
       for (const r of rows) names.set(r.id, { name: r.name ?? r.email, email: r.email, unit: r.unit })
     }
+    await auditMicrosoftRead(event, tx, session, 'microsoft-limits-exported', { people: holders.length })
     setHeader(event, 'content-type', 'text/csv; charset=utf-8')
     setHeader(event, 'content-disposition', `attachment; filename="tokenscope-microsoft-limits-${clock.today}.csv"`)
     return (

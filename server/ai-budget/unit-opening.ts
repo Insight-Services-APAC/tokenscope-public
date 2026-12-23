@@ -31,7 +31,7 @@ import {
   type UsageToolKey,
 } from '../../shared/ai-budget/unit-opening'
 import { assignUnitPeopleHref } from '../../shared/reports/unit-people'
-import { providerPredicate } from '../billed/billed-classes'
+import { usageOfFamily } from '../../shared/usage/provider-capabilities'
 import { ccRollupClamp, ccRollupFrom } from '../reporting/cost-centres'
 import { m365UnpricedMonthSql, rollupLive } from '../usage/m365-lane'
 import { loadUnitUsageMonth, usageToolCase } from './unit-usage-forecast'
@@ -163,7 +163,7 @@ async function readMovers(tx: Tx, unitId: string, w: ChangeWindow, nowIso: strin
     WITH base AS (
       SELECT r.project_id, r.model, r.cost_usd, r.tokens, r.cache_read_tokens, r.teammate_id,
              (r.day >= ${w.from}::date AND r.day < ${w.to}::date) AS is_now,
-             ${providerPredicate('anthropic', sql`r.tool`)} AS is_claude
+             ${usageOfFamily('claude', sql`r.tool`)} AS is_claude
         FROM ${rollupLive} r ${placedInUnit(unitId)}
        WHERE r.tool <> ${M365_COPILOT_TOOL}
          AND ((r.day >= ${w.from}::date AND r.day < ${w.to}::date) OR (r.day >= ${w.prevFrom}::date AND r.day < ${w.prevTo}::date))

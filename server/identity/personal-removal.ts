@@ -212,6 +212,10 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
           SELECT 1 FROM openai_workspace_user x
           JOIN openai_workspace_daily_usage d USING (connection_id, provider_user_id)
           WHERE x.teammate_id = t.id AND d.usage_day >= ${cutoff})
+        OR EXISTS (
+          SELECT 1 FROM openai_workspace_user x
+          JOIN openai_workspace_bill_day b USING (connection_id, provider_user_id)
+          WHERE x.teammate_id = t.id AND b.usage_day >= ${cutoff})
         OR EXISTS (SELECT 1 FROM provider_usage_fact x WHERE x.teammate_id = t.id AND x.date >= ${cutoff})
         OR EXISTS (SELECT 1 FROM reconciliation_record x WHERE x.teammate_id = t.id AND x.period_date >= ${cutoff})
         OR EXISTS (SELECT 1 FROM work_stretch x WHERE x.teammate_id = t.id AND x.ts_from >= ${cutoffTs})

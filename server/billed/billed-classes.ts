@@ -1,9 +1,15 @@
 import { sql, type SQL } from 'drizzle-orm'
-import { GITHUB_ALL_CHARGEBACK_LANES, GITHUB_FIREWALL_EXCLUSIONS } from '../../shared/usage/github-surface'
-import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
+import { GITHUB_FIREWALL_EXCLUSIONS } from '../../shared/usage/github-surface'
 import { laneListSql } from '../../shared/usage/vendor'
+import {
+  BILL_PROVIDERS,
+  UNLISTED_BILL_PROVIDER,
+  billProviderCaseSql,
+  billProviderOfRow,
+  type BillProvider,
+} from '../../shared/usage/provider-capabilities'
 
-export type BilledProvider = 'anthropic' | 'github' | 'microsoft'
+export type BilledProvider = BillProvider
 
 export type BilledCostClass = 'metered' | 'seat' | 'unclassified' | 'indicative' | 'company-line'
 
@@ -20,23 +26,22 @@ export type BilledCoverageProvider = (typeof BILLED_COVERAGE_PROVIDERS)[number]
 
 export const BILLED_OTHER_TOOL = 'other'
 
-export function providerOfBilledTool(tool: string): BilledProvider {
-  if (tool === M365_COPILOT_TOOL) return 'microsoft'
-  if ((GITHUB_ALL_CHARGEBACK_LANES as readonly string[]).includes(tool)) return 'github'
-  return 'anthropic'
-}
+export const providerOfBilledTool = (tool: string): BilledProvider => billProviderOfRow(tool)
+
+export const billedProviderCaseSql = (column: SQL): SQL => billProviderCaseSql(column)
 
 export function providerPredicate(provider: BilledProvider, column: SQL = sql`a.tool`): SQL {
-  const github = laneListSql(GITHUB_ALL_CHARGEBACK_LANES)
-  if (provider === 'github') return sql`${column} IN (${github})`
-  if (provider === 'microsoft') return sql`${column} = ${M365_COPILOT_TOOL}`
-  return sql`${column} NOT IN (${laneListSql(GITHUB_FIREWALL_EXCLUSIONS)}) AND ${column} <> ${M365_COPILOT_TOOL}`
+  if (provider === UNLISTED_BILL_PROVIDER) {
+    const listed = [...GITHUB_FIREWALL_EXCLUSIONS, ...BILL_PROVIDERS.openai.products, ...BILL_PROVIDERS.microsoft.products]
+    return sql`${column} NOT IN (${laneListSql(listed)})`
+  }
+  return sql`${column} IN (${laneListSql(BILL_PROVIDERS[provider].products)})`
 }
 
 export function isChargeableRow(
-  row: { costClass: BilledCostClass; provider: BilledProvider },
+  row: { costClass: BilledCostClass; provider: BilledProvider; charged?: boolean },
   copilotMode: 'pool-utilisation' | 'chargeback',
 ): boolean {
-  if (!CHARGEABLE_CLASSES.includes(row.costClass)) return false
+  if (!CHARGEABLE_CLASSES.includes(row.costClass) || row.charged === false) return false
   return row.provider !== 'github' || copilotMode === 'chargeback'
 }

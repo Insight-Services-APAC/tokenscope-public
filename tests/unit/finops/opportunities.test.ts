@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 
 import {
-  foldedGroups,
   kpisOf,
   mainLever,
   modelRoutingBasis,
@@ -15,7 +14,6 @@ import { focusCsv, FOCUS_COLUMNS } from '../../../server/finops/focus-csv'
 import {
   anomalyTone,
   cacheHitTone,
-  FOLDED_UNITS_NAME,
   modelFitTone,
   rangeFromHigh,
 } from '../../../shared/finops/levers'
@@ -30,8 +28,6 @@ import {
   type InsightCell,
   type RateLineLite,
 } from '../../../server/usage/insights'
-import { canViewFinops } from '../../../shared/auth/roles'
-import { canAssignRole, canModifyHolderOf } from '../../../server/auth/admin-guards'
 
 vi.mock('../../../server/db/preview-features', () => ({ isPreviewOn: vi.fn() }))
 
@@ -149,50 +145,22 @@ describe('unitRows', () => {
   ]
   const total = (rows: ReturnType<typeof unitRows>) => rows.reduce((a, u) => a + u.range.high, 0)
 
-  it('adds up to the headline with names off, folding until no row has under five people', () => {
-    const rows = unitRows(people, licence, false)
+  it('keeps every unit apart, however few people it has, and adds up to the headline', () => {
+    const rows = unitRows(people, licence)
     expect(total(rows)).toBe(50 + 7 + 3 + 19)
-    expect(rows.map((r) => r.kind)).toEqual(['other-small'])
-    expect(rows[0]!.people).toBe(7)
-    expect(rows[0]!.name).toBe(FOLDED_UNITS_NAME)
-  })
-
-  it('keeps a large unit apart when the small ones already make five', () => {
-    const more = [...people, ...['h', 'i', 'j'].map((id) => row(id, 'tiny', 1))]
-    const rows = unitRows(more, licence, false)
-    expect(rows.map((r) => [r.kind, r.people])).toEqual([
-      ['unit', 5],
-      ['other-small', 5],
+    expect(rows.map((r) => [r.name, r.kind, r.people])).toEqual([
+      ['Unit big', 'unit', 5],
+      ['Unit small', 'unit', 1],
+      ['Not placed in a Business Unit', 'unplaced', 1],
     ])
   })
 
-  it('keeps every unit apart with names on, still adding up', () => {
-    const rows = unitRows(people, licence, true)
-    expect(total(rows)).toBe(79)
-    expect(rows.map((r) => r.kind).sort()).toEqual(['unit', 'unit', 'unplaced'])
-  })
-
   it('names the top lever, licence levers included', () => {
-    const rows = unitRows(people, licence, true)
+    const rows = unitRows(people, licence)
     expect(rows.find((r) => r.unitId === 'small')!.topLever).toBe(
       'Licence: idle GitHub Copilot seats',
     )
     expect(rows.find((r) => r.unitId === 'big')!.topLever).toBe('R1 Model routing')
-  })
-})
-
-describe('foldedGroups', () => {
-  const g = (key: string, people: number) => ({ key, people })
-  it('folds nothing with names on', () => {
-    expect(foldedGroups([g('a', 1), g('b', 2)], true).size).toBe(0)
-  })
-  it('folds small groups, then the smallest shown group while the fold is under five', () => {
-    expect([...foldedGroups([g('a', 10), g('b', 6), g('c', 2), g('d', 1)], false)].sort()).toEqual(['b', 'c', 'd'])
-    expect([...foldedGroups([g('a', 10), g('c', 3), g('d', 2)], false)].sort()).toEqual(['c', 'd'])
-    expect(foldedGroups([g('a', 10), g('b', 5)], false).size).toBe(0)
-  })
-  it('folds a group with no people (licence only) without topping up', () => {
-    expect([...foldedGroups([g('a', 10), g('l', 0)], false)]).toEqual(['l'])
   })
 })
 
@@ -375,25 +343,18 @@ describe('FOCUS export', () => {
   ]
 
   it('uses the FOCUS column names', () => {
-    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: false })
+    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, peoplePending: 0 })
     expect(csv.split('\n')[0]).toBe(FOCUS_COLUMNS.join(','))
     expect(csv).toContain('2026-11-20T00:00:00Z,2026-12-18T00:00:00Z,USD')
   })
 
-  it('names nobody with names off, and folds small units', () => {
-    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: false })
-    expect(csv).not.toContain('Person a')
-    expect(csv).toContain(FOLDED_UNITS_NAME)
-  })
-
-  it('folds people with no Business Unit too when names are off', () => {
-    const withUnplaced = [...people, row('g', null, 4)]
-    const csv = focusCsv({ leverDay: '2026-12-17', rows: withUnplaced, licence, namedPeople: false })
-    expect(csv).not.toContain('Not placed in a Business Unit')
+  it('gives every Business Unit its own rows, a one-person unit and people with none included', () => {
+    const csv = focusCsv({ leverDay: '2026-12-17', rows: [...people, row('g', null, 4)], licence, peoplePending: 0 })
+    for (const name of ['Unit big', 'Unit small', 'Not placed in a Business Unit']) expect(csv).toContain(name)
   })
 
   it('carries each dollar of spend once in EffectiveCost', () => {
-    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: true })
+    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, peoplePending: 0 })
     const cost = FOCUS_COLUMNS.indexOf('EffectiveCost')
     const sum = csv
       .trim()
@@ -404,8 +365,8 @@ describe('FOCUS export', () => {
     expect(sum).toBeCloseTo(spend + 30, 6)
   })
 
-  it('names people with names on and marks per-lever rows as overlapping', () => {
-    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: true })
+  it('names people and marks per-lever rows as overlapping', () => {
+    const csv = focusCsv({ leverDay: '2026-12-17', rows: people, licence, peoplePending: 0 })
     expect(csv).toContain('Person a')
     expect(csv).toContain('Levers overlap, do not add')
     expect(csv).toContain('Microsoft 365 Copilot')
@@ -414,29 +375,13 @@ describe('FOCUS export', () => {
   it('says the figures are incomplete while people are pending, as its second line, and adds no cost', () => {
     const lever = FOCUS_COLUMNS.indexOf('x_Lever')
     const cost = FOCUS_COLUMNS.indexOf('EffectiveCost')
-    const complete = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: true, peoplePending: 0 })
+    const complete = focusCsv({ leverDay: '2026-12-17', rows: people, licence, peoplePending: 0 })
     expect(complete.split('\n').some((l) => l.split(',')[lever] === 'incomplete')).toBe(false)
-    const short = focusCsv({ leverDay: '2026-12-17', rows: people, licence, namedPeople: true, peoplePending: 2 })
+    const short = focusCsv({ leverDay: '2026-12-17', rows: people, licence, peoplePending: 2 })
     const second = short.split('\n')[1]!.split(',')
     expect(second[lever]).toBe('incomplete')
     expect(Number(second[cost])).toBe(0)
     expect(short.split('\n')[1]).toContain('Savings for 2 people are not worked out yet')
     expect(short.split('\n').length).toBe(complete.split('\n').length + 1)
-  })
-})
-
-describe('FinOps role', () => {
-  it('admits finops and Admins only', () => {
-    expect(canViewFinops('finops')).toBe(true)
-    expect(canViewFinops('platform-admin')).toBe(true)
-    expect(canViewFinops('admin')).toBe(false)
-    expect(canViewFinops('manager')).toBe(false)
-    expect(canViewFinops(null)).toBe(false)
-  })
-
-  it('is granted and taken away by an Admin only', () => {
-    expect(canAssignRole('platform-admin', 'finops')).toBe(true)
-    expect(canAssignRole('admin', 'finops')).toBe(false)
-    expect(canModifyHolderOf('admin', 'finops')).toBe(false)
   })
 })

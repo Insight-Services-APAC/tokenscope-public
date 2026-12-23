@@ -62,8 +62,8 @@ describe('every key Home and My usage share is read through SHARED_READ', () => 
     }
   })
 
-  it('the activity card and both pages read my projects through the one shared key', () => {
-    for (const f of ['app/components/me/ActivityCard.vue', 'app/pages/index.vue', 'app/pages/usage/index.vue']) {
+  it('the activity card and the tagging parts read my projects through the one shared key', () => {
+    for (const f of ['app/components/me/ActivityCard.vue', 'app/components/usage/TagDialog.vue', 'app/components/usage/AllowanceAsk.vue']) {
       const src = read(f)
       expect(src).toContain('useMyProjects()')
       expect(src).not.toContain("'/api/v1/me/projects'")

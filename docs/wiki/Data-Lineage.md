@@ -65,8 +65,8 @@ named.** `v_complete_usage` has no session axis, so anything counting
 CONVERSATIONS cannot come from it. The consumption perf gate
 (`tests/unit/server/consumption-perf-gate.test.ts`) therefore sanctions exactly
 two exceptions — `server/usage/project-detail.ts` (a project's untagged
-pressure) and `server/usage/session-economics.ts` (the My-usage per-conversation
-distribution) — each ONE query, scoped to its subject and bounded on **both**
+pressure) and `server/usage/session-economics.ts` (session counts and
+the typical session of a tool opened on My usage) — each ONE query, scoped to its subject and bounded on **both**
 sides of `ts_event`; a lower bound alone is not a window. Because the ledger is
 arm 1, both see OTel only: a provider-recorded day is not a conversation and
 never enters them.
@@ -241,7 +241,7 @@ richer than "credits only".
 Two consumers read the raw record, both by key and neither copying it
 into a second store: the billed lane's GitHub arm
 (`provider-transform-github.ts` → `provider_usage_fact`) and the My-usage
-engagement card (`server/usage/copilot-engagement.ts`, over the engagement
+GitHub Copilot row, when it opens (`server/usage/copilot-engagement.ts`, over the engagement
 fields above). `ai_adoption_phase` is a provider-assigned per-user cohort score
 and is deliberately left unread.
 

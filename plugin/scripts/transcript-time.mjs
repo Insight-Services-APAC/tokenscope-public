@@ -44,7 +44,7 @@ export function readToolCalls(transcriptPath, offset = 0, rules = WORK_RULES) {
   const quiet = new Set(rules.quietTools)
   const calls = []
   const failed = new Set()
-  const done = new Set()
+  const done = new Map()
   let lineStart = from
   for (const line of text.split('\n')) {
     const at0 = lineStart
@@ -60,7 +60,7 @@ export function readToolCalls(transcriptPath, offset = 0, rules = WORK_RULES) {
     if (!Array.isArray(content)) continue
     for (const b of content) {
       if (entry.type === 'user' && b?.type === 'tool_result' && typeof b.tool_use_id === 'string') {
-        done.add(b.tool_use_id)
+        done.set(b.tool_use_id, entry.timestamp)
         if (b.is_error === true) failed.add(b.tool_use_id)
       }
       if (entry.type !== 'assistant' || b?.type !== 'tool_use' || typeof b.name !== 'string' || typeof b.id !== 'string') continue
@@ -80,6 +80,7 @@ export function readToolCalls(transcriptPath, offset = 0, rules = WORK_RULES) {
   for (const c of calls) {
     c.failed = failed.has(c.id)
     c.done = done.has(c.id)
+    if (c.done) c.to = done.get(c.id)
   }
   return { calls, offset: from + Buffer.byteLength(text, 'utf8'), full: size - from > CALLS_MAX_BYTES }
 }

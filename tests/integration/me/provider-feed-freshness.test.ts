@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
-import { getMyProviderFeedFreshness } from '../../../server/utils/me-queries'
+import { getMyProviderFeedFreshness, getMyProviderMonth } from '../../../server/usage/spend'
 import {
   ACTUAL_SPEND_PULL_REACH_DAYS,
   GITHUB_USAGE_PULL_REACH_DAYS,
@@ -17,10 +17,10 @@ let teammateId = ''
 const SOURCE = 'anthropic-analytics-api:feed-test'
 const DAY_MINUTES = 24 * 60
 
-async function claudeDay(daysAgo: number, writtenDaysAgo: number): Promise<void> {
+async function claudeDay(daysAgo: number, writtenDaysAgo: number, tool = 'claude-code'): Promise<void> {
   await t.client.unsafe(`
     INSERT INTO actual_spend (teammate_id, date, tool, input_tokens, output_tokens, cost_usd, source, pulled_at)
-    VALUES ('${teammateId}'::uuid, (now() AT TIME ZONE 'UTC')::date - ${daysAgo}, 'claude-code', 1, 1, 1,
+    VALUES ('${teammateId}'::uuid, (now() AT TIME ZONE 'UTC')::date - ${daysAgo}, '${tool}', 1, 1, 1,
             '${SOURCE}', now() - interval '${writtenDaysAgo} days')`)
 }
 
@@ -34,7 +34,24 @@ async function githubDay(daysAgo: number, writtenDaysAgo: number): Promise<void>
             now() - interval '${writtenDaysAgo} days')`)
 }
 
-const minutes = () => getMyProviderFeedFreshness(t.db as never, teammateId)
+const minutes = async () => (await getMyProviderFeedFreshness(t.db as never, teammateId)).minutes
+// why(invariant): both pages must name the same late provider, so each case reads My usage's and Home's.
+async function late() {
+  const now = new Date()
+  const onUsage = await getMyProviderFeedFreshness(t.db as never, teammateId, now)
+  const onHome = await getMyProviderMonth(t.db as never, teammateId, now)
+  expect(onHome.lateFeeds).toEqual(onUsage.lateFeeds)
+  expect(onHome.githubLastDay).toBe(onUsage.githubLastDay)
+  return onUsage.lateFeeds
+}
+async function pulled(source: string, daysAgo: number): Promise<void> {
+  await recordSourceObserved(t.db, 'pull', source)
+  await t.client`UPDATE provider_source_observation SET observed_at = now() - make_interval(days => ${daysAgo}, mins => 5) WHERE source = ${source} AND kind = 'pull'`
+}
+const connect = async (mode: 'reconciled' | 'indicative') => {
+  await t.client`UPDATE provider_org SET reconciliation_mode = ${mode} WHERE external_org_id = 'feed-test'`
+  await t.client`UPDATE provider_enterprise SET reconciliation_mode = ${mode} WHERE external_id = 'feed-ent'`
+}
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -48,6 +65,8 @@ beforeAll(async () => {
     .values({ entraOid: 'oid-pff', email: 'pff@example.com', regionId: r!.id, orgUnitId: ou!.id })
     .returning()
   teammateId = tm!.id
+  await t.db.insert(schema.providerOrg).values({ provider: 'anthropic', externalOrgId: 'feed-test', displayName: 'Feed org', reconciliationMode: 'reconciled' })
+  await t.db.insert(schema.providerEnterprise).values({ provider: 'github', externalId: 'feed-ent', displayName: 'Feed enterprise', reconciliationMode: 'reconciled' })
 }, 180_000)
 
 afterAll(async () => {
@@ -118,5 +137,71 @@ describe('getMyProviderFeedFreshness', () => {
   it('the reach covers the Claude poller\'s re-pull window and the seat row dated the first of the month', () => {
     expect(ACTUAL_SPEND_PULL_REACH_DAYS).toBeGreaterThanOrEqual(ANTHROPIC_REVISION_WINDOW_DAYS)
     expect(ACTUAL_SPEND_PULL_REACH_DAYS).toBeGreaterThanOrEqual(31)
+  })
+})
+
+describe('the last day GitHub reported for the person', () => {
+  it('is their newest GitHub day on both pages, and none without one', async () => {
+    await claudeDay(1, 1)
+    await late()
+    expect((await getMyProviderMonth(t.db as never, teammateId, new Date())).githubLastDay).toBeNull()
+    await githubDay(9, 9)
+    await githubDay(4, 4)
+    await late()
+    const [d] = await t.client<{ day: string }[]>`SELECT ((now() AT TIME ZONE 'UTC')::date - 4)::text AS day`
+    expect((await getMyProviderMonth(t.db as never, teammateId, new Date())).githubLastDay).toBe(d!.day)
+  })
+})
+
+describe('the late feeds the two pages name', () => {
+  const GITHUB = githubUsageSource('feed-ent')
+  beforeEach(() => connect('reconciled'))
+
+  it('someone who has not used Copilot for days is not told it is late: its source was pulled a moment ago', async () => {
+    await githubDay(9, 9)
+    await pulled(GITHUB, 0)
+    expect(await late()).toEqual([])
+  })
+
+  it('a GitHub pull that stopped two days ago names GitHub Copilot, two days', async () => {
+    await githubDay(3, 3)
+    await pulled(GITHUB, 2)
+    expect(await late()).toEqual([{ name: 'GitHub Copilot', days: 2, since: expect.any(String) }])
+  })
+
+  it('Claude Code alone never makes Claude late: its money comes from the device', async () => {
+    await claudeDay(3, 3)
+    await pulled(SOURCE, 3)
+    expect(await late()).toEqual([])
+  })
+
+  it('Claude usage only Anthropic reports makes some of Claude late, and the latest provider comes first', async () => {
+    await claudeDay(3, 3, 'claude-ai')
+    await pulled(SOURCE, 4)
+    await githubDay(3, 3)
+    await pulled(GITHUB, 2)
+    expect(await late()).toEqual([{ name: 'Claude', part: true, days: 4, since: expect.any(String) }, { name: 'GitHub Copilot', days: 2, since: expect.any(String) }])
+  })
+
+  it('a feed down for weeks is still named to someone who used it before it stopped, and never to someone long gone by then', async () => {
+    await githubDay(41, 41)
+    await pulled(GITHUB, 40)
+    expect(await late()).toEqual([{ name: 'GitHub Copilot', days: 40, since: expect.any(String) }])
+    await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+    await githubDay(40 + ACTUAL_SPEND_PULL_REACH_DAYS + 2, 41)
+    expect(await late()).toEqual([])
+  })
+
+  it('names nothing when no pull was ever recorded, the source is no longer connected, or the last use is long past', async () => {
+    await githubDay(3, 3)
+    expect(await late()).toEqual([])
+    await pulled(GITHUB, 2)
+    await connect('indicative')
+    expect(await late()).toEqual([])
+    await connect('reconciled')
+    expect(await late()).toHaveLength(1)
+    await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+    await githubDay(ACTUAL_SPEND_PULL_REACH_DAYS + 4, 3)
+    expect(await late()).toEqual([])
   })
 })

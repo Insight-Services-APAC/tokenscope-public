@@ -28,6 +28,11 @@ param topupWarnUsd = 50000
 // "Year to date" follow it. This is the install default; a platform admin can change it in Admin, Settings.
 // param fyStartMonth = 7
 
+// Optional: once a day the app reads list prices from a public price file on the internet and keeps the
+// organisation rate cards up to date. Turn it off, or point it at your own copy of the file.
+// param rateRefreshEnabled = false
+// param rateRefreshUrl = 'https://<host>/<path>/model_prices_and_context_window.json'
+
 // ── Secrets: read from the environment, never written here ───────────────
 // Source your secrets file first (docs/DEPLOY-AZURE.md §Secrets). A missing
 // required variable stops the apply with an error naming it.

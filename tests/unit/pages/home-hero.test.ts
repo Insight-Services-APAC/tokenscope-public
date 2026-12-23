@@ -7,8 +7,6 @@ import LensDisclosure from '../../../app/components/me/LensDisclosure.vue'
 import UiFreshness from '../../../app/components/ui/Freshness.vue'
 import { stubServerClock } from '../../helpers/server-clock'
 
-vi.mock('../../../app/composables/useActivityFirstPage', () => ({ useActivityFirstPage: () => ({}) }))
-
 const COST_CENTRE = 'APAC · CTO'
 const CHARGEABLE = '5.12'
 const PROVIDER_REPORTED = '1449.70'
@@ -135,37 +133,26 @@ const passThrough = (tag: string) => ({
   template: `<div data-stub="${tag}"><slot /><slot name="actions" /></div>`,
 })
 
-const STUBS = {
-  UiPageHead: {
-    props: ['title', 'sub', 'eyebrow', 'crumbs'],
-    template:
-      '<div data-stub="page-head"><h1>{{ title }}</h1><p>{{ sub }}</p><slot name="actions" /></div>',
-  },
+const STUBS: Record<string, unknown> = {
+  UiPageHead: { props: ['title'], template: '<h1>{{ title }}</h1>' },
   UiCard: passThrough('card'),
   UiEyebrow: passThrough('eyebrow'),
-  UiBadge: {
-    props: ['kind', 'dot'],
-    template: '<span data-stub="badge" :data-kind="kind"><slot /></span>',
-  },
+  UiBadge: { props: ['kind'], template: '<span :data-kind="kind"><slot /></span>' },
   UiButton: passThrough('button'),
-  UiEmptyState: true,
   UiFetchErrorBanner: true,
   UiFreshness,
-  UiPbar: { props: ['pct', 'guide'], template: '<div data-testid="pbar" :data-pct="pct" :data-guide="String(!!guide)" />' },
-  UiToolPill: true,
-  NuxtLink: passThrough('link'),
+  UiPbar: { props: { pct: null, guide: Boolean }, template: '<div data-testid="pbar" :data-pct="pct" :data-guide="String(!!guide)" />' },
+  NuxtLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
   Icon: true,
-  UsageModelBadge: true,
-  HomeRecentSpendStrip: true,
-  HomeNeedsTaggingPanel: true,
-  HomeOtherSurfacesPanel: true,
-  HomeTagSessionDialog: true,
+  HomeTagSavedNote: true,
   SessionDetailDrawer: true,
   ActivityDetailDrawer: true,
   ProviderDayDetailDrawer: true,
-  ActivityCard: { template: '<div data-testid="activity-card-stub" />' },
-  HomeToolStatusStrip: { template: '<div data-testid="tool-status-stub" />' },
   ConnectClientDialog: true,
+  RecentSpend: true,
+  RecapCard: { template: '<div data-testid="recap-card-stub" />' },
+  RecapLine: { emits: ['expand'], template: '<button data-testid="recap-line-stub" @click="$emit(`expand`)" />' },
+  AllowanceAsk: { props: ['ask', 'atLeast'], template: '<div data-testid="ask-stub" :data-at-least="String(!!atLeast)">{{ ask.steps.join(",") }}</div>' },
   MeLensDisclosure: LensDisclosure,
 }
 
@@ -181,27 +168,45 @@ const FORMAT_MOCKS = {
 }
 
 let sentQuery: unknown
+let onVisible: () => unknown = () => {}
+const refreshed: string[] = []
 
-async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<string, unknown> = {}) {
+interface Lazy { data?: unknown; status?: 'success' | 'pending' | 'error'; live?: Record<string, unknown> }
+
+async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<string, unknown> = {}, lazy: Record<string, Lazy> = {}, hash = '') {
   for (const [k, v] of Object.entries(FORMAT_MOCKS)) vi.stubGlobal(k, v)
   vi.stubGlobal('useSession', () => ({
     session: ref({ teammateId: 't1', displayName: 'Priya Nair' }),
     ensure: async () => {},
   }))
-  vi.stubGlobal('usePersonalLens', () => ref('usage'))
-  vi.stubGlobal('useRefreshOnVisible', () => {})
+  vi.stubGlobal('useRefreshOnVisible', (fn: () => unknown) => { onVisible = fn })
+  refreshed.length = 0
+  vi.stubGlobal('useRoute', () => ({ params: {}, query: {}, hash }))
+  const navigate = vi.fn()
+  vi.stubGlobal('navigateTo', navigate)
   stubServerClock('2026-11-11T10:00:00Z')
   const fixture = baseFixture() as unknown as Deep
-  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
+  const lazyReads: Record<string, Lazy> = {
+    '/api/v1/me/inbox?ack_state=unread&limit=1': { data: { items: [], total: 0 } },
+    '/api/v1/me/instances': { data: { instances: [] } },
+    ...lazy,
+  }
+  vi.stubGlobal('useLazyFetch', (url: string) => {
+    const r = lazyReads[url]
+    if (r?.live) return r.live
+    const status = r?.status ?? (r ? 'success' : 'error')
+    return { data: ref(r?.data ?? null), error: ref(status === 'error' ? { statusCode: 404 } : null), status: ref(status), refresh: async () => { refreshed.push(url) } }
+  })
   patch(fixture)
   sentQuery = undefined
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: unknown; default?: () => unknown }) => {
-    const isHome = url === '/api/v1/me/home' || url.startsWith('/api/v1/me/home?')
+    const isHome = url === '/api/v1/me/home'
     if (isHome) sentQuery = opts?.query
     return {
       data: isHome ? ref(fixture) : isRef(reads[url]) ? reads[url] : ref(url in reads ? reads[url] : (opts?.default?.() ?? {})),
       refresh: vi.fn(),
       pending: ref(false),
+      status: ref('success'),
       error: ref(null),
     }
   })
@@ -211,282 +216,540 @@ async function mountPage(patch: (f: Deep) => void = () => {}, reads: Record<stri
   })
   const w = mount(Parent, { global: { stubs: STUBS, mocks: FORMAT_MOCKS } })
   await flushPromises()
-  return w
+  return Object.assign(w, { navigate })
 }
 
-function widthOf(style: string | undefined): number {
-  const m = /width:\s*([\d.]+)%/.exec(style ?? '')
-  return m ? Number(m[1]) : Number.NaN
-}
+const headline = (w: Awaited<ReturnType<typeof mountPage>>) => w.get('[data-testid="hero-line"]').text().replace(/\s+/g, ' ')
 
 afterEach(() => vi.unstubAllGlobals())
 
-describe('dashboard — the band header', () => {
-  it('carries the month, the month TOTAL and the day of the month', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="month-band"]').text()).toContain('July 2026')
-    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$967.15')
-    expect(w.find('[data-testid="month-band-basis"]').text()).toBe(
-      'attributed usage · month to date · day 14 of 31',
-    )
-  })
-
-  it('the total IS project spend plus unallocated — the identity, not a third number', async () => {
+describe('Home: the one sentence', () => {
+  it('says the month and the total, projects plus what is on none', async () => {
     const f = baseFixture()
-    const expected = Number(f.total_cost_usd) + Number(f.unallocated.total_cost_usd)
-    expect(expected).toBeCloseTo(967.15, 2)
+    expect(Number(f.total_cost_usd) + Number(f.unallocated.total_cost_usd)).toBeCloseTo(967.15, 2)
     const w = await mountPage()
-    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$967.15')
+    expect(headline(w)).toContain("You've used $967.15 so far in July.")
+    const scalars = w.findAll('[data-mtd-scalar]')
+    expect(scalars).toHaveLength(1)
+    expect(scalars[0]!.attributes('data-mtd-scalar')).toBe('usage')
+    expect(sentQuery).toBeUndefined()
   })
 
-  it('moves with the parts — more unallocated moves the band', async () => {
+  it('never says "Nothing needs you" while the server has not answered the allowance question', async () => {
+    const w = await mountPage()
+    expect(w.text()).not.toContain('Nothing needs you')
+    expect(w.find('[data-testid="ask-stub"]').exists()).toBe(false)
+  })
+
+  it('asks for the stopped tools and the inbox again too when the person comes back to the tab', async () => {
+    await mountPage()
+    await onVisible()
+    expect(refreshed).toEqual(expect.arrayContaining(['/api/v1/me/instances', '/api/v1/me/inbox?ack_state=unread&limit=1']))
+  })
+
+  const notAsked = (f: Deep) => {
+    f.allowance_ask = { asked: false, allowance_usd: '100.00', open_usd: '0.00', steps: [] }
+    f.coverage = { applicable: false, denominator: null, connected: 0, nonConnected: 0, stale: false }
+  }
+
+  const overQuiet = (f: Deep) => {
+    notAsked(f)
+    f.allowance_ask = { asked: false, allowance_usd: '100.00', open_usd: '144.95', steps: [] }
+  }
+
+  it('says over the allowance with nothing to do as a quiet line, and then not "Nothing needs you"', async () => {
+    const w = await mountPage(overQuiet)
+    const line = w.get('[data-testid="over-allowance-quiet"]')
+    expect(line.text()).toBe("Over the allowance. There's nothing you need to do.")
+    expect(line.find('a, button').exists()).toBe(false)
+    expect(line.classes().join(' ')).not.toContain('rag')
+    expect(w.get('[data-testid="hero-unallocated-state"]').text()).toBe('allowance $100.00')
+    expect(w.text()).not.toContain('Nothing needs you')
+    expect(w.find('[data-testid="ask-stub"]').exists()).toBe(false)
+  })
+
+  it('still counts what else is waiting beside that line', async () => {
+    const w = await mountPage(overQuiet, {}, { '/api/v1/me/inbox?ack_state=unread&limit=1': { data: { items: [], total: 1 } } })
+    expect(headline(w)).toContain('One thing needs you.')
+    expect(w.find('[data-testid="over-allowance-quiet"]').exists()).toBe(true)
+  })
+
+  it('says it once every source has answered and none has anything', async () => {
+    expect(headline(await mountPage(notAsked))).toContain('Nothing needs you.')
+  })
+
+  it.each([
+    ['the inbox', { '/api/v1/me/inbox?ack_state=unread&limit=1': { status: 'pending' as const } }],
+    ['the tools', { '/api/v1/me/instances': { status: 'error' as const } }],
+  ])('leaves it out while %s have not answered', async (_n, lazy) => {
+    expect((await mountPage(notAsked, {}, lazy)).text()).not.toContain('Nothing needs you')
+  })
+
+  it('never says it while usage is arriving late', async () => {
     const w = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '244.95'
-      u.untagged_cost_usd = '138.07'
+      notAsked(f)
+      f.attribution_stall = { since: '2026-12-15', sessions: 1 }
     })
-    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$1,067.15')
+    expect(w.text()).not.toContain('Nothing needs you')
+    expect(headline(w)).toContain('at least $967.15')
+    expect(w.find('[data-testid="incomplete-note"]').exists()).toBe(false)
+  })
+
+  it('a check for late usage that failed is not a check that found none: "at least", never "Nothing needs you"', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      f.attribution_stall = { readFailed: true }
+    })
+    expect(headline(w)).toContain('at least $967.15')
+    expect(w.text()).not.toContain('Nothing needs you')
+  })
+
+  it('has one page heading, the statement under it, and says what needs you in a region that was already there', async () => {
+    const w = await mountPage(notAsked, {}, { '/api/v1/me/instances': { status: 'pending' } })
+    expect(w.findAll('h1').map((h) => h.text())).toEqual(['Hello Priya.'])
+    expect(w.get('[data-testid="hero-summary"] h2').text()).toContain("You've used")
+    const waiting = w.get('[data-testid="needs-you"]')
+    expect(waiting.attributes('role')).toBe('status')
+    expect(waiting.text()).toBe('')
+    const settled = await mountPage(notAsked)
+    expect(settled.get('[data-testid="needs-you"]').text()).toBe('Nothing needs you.')
+    expect(settled.get('[data-testid="hero-summary"] h2').text()).not.toContain('Nothing needs you')
+  })
+
+  it('states only the amount when the allowance answer could not be read, however far over it looks', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      f.allowance_ask = null
+      ;(f.unallocated as Deep).total_cost_usd = '900.00'
+    })
+    const text = w.get('[data-testid="hero-summary"]').text()
+    expect(w.get('[data-testid="not-on-a-project"]').text()).toContain('$900.00')
+    expect(text).not.toMatch(/over the allowance|over your|nothing you need|nothing needs/i)
+    expect(w.find('[data-testid="allowance-bar"]').exists()).toBe(false)
+    expect(w.find('[data-testid="ask-stub"]').exists()).toBe(false)
+  })
+
+  it('takes the answer from the server alone: not over by its word, whatever the amounts beside it say', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      ;(f.unallocated as Deep).total_cost_usd = '900.00'
+      ;(f.unallocated as Deep).over_soft_cap = true
+    })
+    expect(w.find('[data-testid="over-allowance-quiet"]').exists()).toBe(false)
+    expect(headline(w)).toContain('Nothing needs you.')
+    expect(w.get('[data-testid="allowance-bar"]').attributes('data-guide')).toBe('true')
+  })
+
+  it.each([
+    ['not sent', undefined],
+    ['not read', { applicable: false, denominator: null, connected: 0, stale: false, readFailed: true }],
+    ['incomplete', { applicable: true, denominator: 2, connected: 1, stale: false }],
+    ['unknown', { applicable: true, denominator: null, connected: 1, stale: true }],
+  ])('Copilot coverage %s: "at least", the badge and no "Nothing needs you", only for someone with Copilot usage of their own', async (_n, coverage) => {
+    const page = (own: boolean) => mountPage((f) => {
+      notAsked(f)
+      f.coverage = coverage
+      f.own_copilot_usage = own
+    })
+    const theirs = await page(true)
+    expect(headline(theirs)).toContain('at least $967.15')
+    expect(theirs.text()).not.toContain('Nothing needs you')
+    expect(theirs.find('[data-testid="me-copilot-coverage"]').exists()).toBe(true)
+    const other = await page(false)
+    expect(headline(other)).toContain("You've used $967.15")
+    expect(headline(other)).toContain('Nothing needs you.')
+    expect(other.find('[data-testid="me-copilot-coverage"]').exists()).toBe(false)
+  })
+
+  it('leaves it out when a figure is missing a price, and says "at least" beside it', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      f.codex = { pricing: 'rate-unavailable' }
+    })
+    expect(headline(w)).toContain('at least $967.15')
+    expect(w.text()).not.toContain('Nothing needs you')
+    expect(w.get('[data-testid="incomplete-note"]').text()).toContain('no price yet')
+  })
+
+  it('counts a waiting inbox item and a stopped tool, and shows a line for each', async () => {
+    const w = await mountPage(notAsked, {}, {
+      '/api/v1/me/inbox?ack_state=unread&limit=1': { data: { items: [], total: 1 } },
+      '/api/v1/me/instances': {
+        data: { instances: [{ instance_id: 'i1', tool: 'claude-code', display_name: 'laptop', last_emission: '2026-11-05T01:00:00Z', revoked: false, state: 'cannot-send' }] },
+      },
+    })
+    expect(headline(w)).toContain('2 things need you.')
+    expect(w.get('[data-testid="inbox-waiting"]').text()).toContain('1 thing is waiting')
+    expect(w.get('[data-testid="stopped-tool-i1"]').text()).toContain("Claude Code's figures run to 4 Nov. It stopped sending from laptop.")
+  })
+
+  const device = (over: Deep = {}) => ({
+    instance_id: '77d7c923-0000-4000-8000-000000000001', tool: 'claude-code', display_name: 'laptop',
+    last_emission: '2026-07-10T01:00:00Z', revoked: false, state: 'cannot-send', ...over,
+  })
+  const devices = (...instances: Deep[]) => ({ '/api/v1/me/instances': { data: { instances } } })
+
+  it('with a stopped tool the total is "at least" for the month, and the day is on the tool\'s own line', async () => {
+    const w = await mountPage(notAsked, {}, devices(device()))
+    expect(headline(w)).toContain("You've used at least $967.15 so far in July.")
+    expect(headline(w)).not.toMatch(/\d Jul/)
+    expect(w.get('[data-testid^="stopped-tool-"]').text()).toContain("Claude Code's figures run to 9 Jul.")
+    expect(w.find('[data-testid="incomplete-note"]').exists()).toBe(false)
+  })
+
+  it('with two stopped tools each line gives its own last whole day, across a month too', async () => {
+    const second = device({ instance_id: '9a1e0000-0000-4000-8000-000000000002', last_emission: '2026-07-01T01:00:00Z' })
+    const w = await mountPage(notAsked, {}, devices(device(), second))
+    expect(headline(w)).toContain('at least $967.15 so far in July.')
+    expect(w.findAll('[data-testid^="stopped-tool-"]').map((l) => l.text().match(/run to (.+?)\./)![1])).toEqual(['9 Jul', '30 Jun'])
+  })
+
+  it('a check of the tools that failed leaves the total "at least" too', async () => {
+    expect(headline(await mountPage(notAsked, {}, { '/api/v1/me/instances': { status: 'error' } }))).toContain('at least $967.15')
+  })
+
+  it.each([['before this month', '2026-06-20T01:00:00Z'], ['on no known day', null]])('stopped %s: still "at least", with no day claimed', async (_n, last) => {
+    expect(headline(await mountPage(notAsked, {}, devices(device({ last_emission: last }))))).toContain('at least $967.15 so far in July.')
+  })
+
+  it('names the tool once for a device with no name, and links to the devices', async () => {
+    const line = (await mountPage(notAsked, {}, devices(device({ display_name: null })))).get('[data-testid^="stopped-tool-"]')
+    expect(line.text()).toContain('Device 77d7c923')
+    expect(line.text().match(/Claude Code/g)).toHaveLength(1)
+    expect(line.get('a').attributes('href')).toBe('/account#your-devices')
+  })
+
+  it.each([
+    ['sending', {}],
+    ['idle', {}],
+    ['idle', { last_emission: null }],
+    ['not-in-use', {}],
+    ['revoked', { revoked: true }],
+    ['cannot-send', { revoked: true }],
+  ])('a device that is %s (%j) raises no line and leaves the total firm', async (state, over) => {
+    const w = await mountPage(notAsked, {}, devices(device({ state, ...over })))
+    expect(w.find('[data-testid^="stopped-tool-"]').exists()).toBe(false)
+    expect(headline(w)).toContain("You've used $967.15 so far in July. Nothing needs you.")
+  })
+
+  it('says it could not check the tools, announces it, and Try again repeats that read until it answers', async () => {
+    const line = '[data-testid="tools-check-failed"]'
+    expect((await mountPage(notAsked)).find(line).exists()).toBe(false)
+    expect((await mountPage(notAsked, {}, { '/api/v1/me/instances': { status: 'pending' } })).find(line).exists()).toBe(false)
+    const read = { status: ref('error'), error: ref<unknown>({ statusCode: 500 }), data: ref<unknown>(null) }
+    let settle = () => {}
+    const refresh = vi.fn(() => new Promise<void>((done) => (settle = done)))
+    const w = await mountPage(notAsked, {}, { '/api/v1/me/instances': { live: { ...read, refresh } } })
+    expect(w.get(`${line} [role="alert"]`).text()).toBe("Couldn't check your tools.")
+    expect(w.text()).not.toContain('Nothing needs you')
+    const again = w.get('[data-testid="tools-check-again"]')
+    expect(again.text()).toBe('Try again')
+    await again.trigger('click')
+    await again.trigger('click')
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(w.get(`${line} [role="alert"]`).text()).toBe('Checking your tools…')
+    settle()
+    await flushPromises()
+    expect(w.get(`${line} [role="alert"]`).text()).toBe("Couldn't check your tools.")
+    await again.trigger('click')
+    Object.assign(read.status, { value: 'success' })
+    read.error.value = null
+    read.data.value = { instances: [] }
+    settle()
+    await flushPromises()
+    expect(w.find(line).exists()).toBe(false)
+    expect(headline(w)).toContain('Nothing needs you.')
+  })
+
+  it('names the provider whose figures are late, and then says neither a firm total nor "Nothing needs you"', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      f.late_feeds = [{ name: 'GitHub Copilot', days: 2 }]
+    })
+    expect(w.get('[data-testid="late-feeds"]').text()).toBe("GitHub Copilot's figures are 2 days late. There's nothing for you to do.")
+    expect(headline(w)).toContain('at least $967.15 so far in July.')
+    expect(w.text()).not.toContain('Nothing needs you')
+    expect((await mountPage(notAsked)).find('[data-testid="late-feeds"]').exists()).toBe(false)
+  })
+
+  const noneYet = (f: Deep) => {
+    notAsked(f)
+    f.total_cost_usd = '0.00'
+    f.buckets = []
+    ;(f.unallocated as Deep).total_cost_usd = '0.00'
+  }
+  it.each([['who has used tools before', true], ['who never has', false]])('figures only late and nothing recorded, for a person %s: says so, then the late line', async (_n, ever) => {
+    const w = await mountPage((f) => {
+      noneYet(f)
+      f.has_ever_emitted = ever
+      f.late_feeds = [{ name: 'GitHub Copilot', days: 2 }]
+    })
+    expect(headline(w)).toBe('No usage recorded yet in July.')
+    expect(w.get('[data-testid="late-feeds"]').text()).toContain('2 days late')
+    expect(w.text()).not.toContain('at least $0.00')
+    expect(w.text()).not.toContain('Nothing needs you')
+  })
+
+  it('a tool that stopped with nothing recorded this month never reads "at least $0.00"', async () => {
+    const w = await mountPage(noneYet, {}, devices(device()))
+    expect(headline(w)).toContain('No usage recorded yet in July.')
+    expect(w.text()).not.toContain('at least $0.00')
+  })
+
+  it('marks the total and only the project whose usage has no price', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      const [first, second] = f.buckets as Deep[]
+      first!.at_least_usd = '362.02'
+      Object.assign(second!, { cost_usd: '0.00', at_least_usd: '0.00' })
+    })
+    expect(headline(w)).toContain('at least $')
+    expect(w.get('[data-testid="incomplete-note"]').text()).toContain('no price yet')
+    const priced = w.get('[data-testid="usage-bucket-apac-internal-projects"]')
+    expect(priced.text()).toContain('at least $362.02')
+    expect(priced.find('[data-testid="pbar"]').exists()).toBe(false)
+    const none = w.get('[data-testid="usage-bucket-tokenscope-public"]').text()
+    expect(none).toContain('Unknown')
+    expect(none).not.toContain('$0.00')
+    const other = w.get('[data-testid="usage-bucket-tuckwell-support"]')
+    expect(other.text()).toContain('$101.71')
+    expect(other.text()).not.toContain('at least')
+    expect(other.find('[data-testid="pbar"]').exists()).toBe(true)
+    expect(w.get('[data-testid="not-on-a-project"]').text()).not.toContain('at least')
+  })
+
+  it('usage on no project, some of it with no price: a floor, no bar, and no word on being within the allowance', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      Object.assign(f.unallocated as Deep, { total_cost_usd: '40.01', at_least_usd: '40.00' })
+    })
+    expect(w.get('[data-testid="not-on-a-project"]').text()).toContain('at least $40.00')
+    expect(w.find('[data-testid="allowance-bar"]').exists()).toBe(false)
+    expect(headline(w)).toContain('at least $862.21')
+    const text = w.get('[data-testid="hero-summary"]').text()
+    expect(text).not.toMatch(/within|under your|left of|over the allowance|nothing needs you|nothing you need/i)
+  })
+
+  it('a total that is a floor is the one rounded down, so it is never above the rows under it', async () => {
+    const w = await mountPage((f) => {
+      f.total_floor_usd = '862.20'
+      Object.assign(f.unallocated as Deep, { total_cost_usd: '40.01', at_least_usd: '40.00' })
+    })
+    expect(headline(w)).toContain('at least $862.20')
+  })
+
+  it('usage on no project, none of it with a price: Unknown, never $0.00', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      Object.assign(f.unallocated as Deep, { total_cost_usd: '0.00', at_least_usd: '0.00' })
+    })
+    const row = w.get('[data-testid="not-on-a-project"]').text()
+    expect(row).toContain('Unknown')
+    expect(row).not.toContain('$0.00')
+    expect(w.find('[data-testid="allowance-bar"]').exists()).toBe(false)
+    expect(headline(w)).toContain('at least $822.20')
+    expect(w.text()).not.toContain('Nothing needs you')
+  })
+
+  it('a first month with only unpriced usage is not "No usage yet"', async () => {
+    const w = await mountPage((f) => {
+      notAsked(f)
+      f.has_ever_emitted = false
+      f.total_cost_usd = '0.00'
+      f.buckets = []
+      Object.assign(f.unallocated as Deep, { total_cost_usd: '0.00', at_least_usd: '0.00' })
+    })
+    expect(headline(w)).toBe('Your usage in July has no price yet.')
+    expect(w.get('[data-testid="hero-summary"]').text()).not.toContain('at least $0.00')
+    expect(w.find('[data-testid="incomplete-note"]').exists()).toBe(false)
+    expect(w.get('[data-testid="not-on-a-project"]').text()).toContain('Unknown')
+  })
+
+  it('unpriced usage with the priced part alone over the allowance: over, and asked only when the server asks', async () => {
+    const floor = (f: Deep) => Object.assign(f.unallocated as Deep, { at_least_usd: '144.95' })
+    const quiet = await mountPage((f) => {
+      overQuiet(f)
+      floor(f)
+    })
+    expect(quiet.get('[data-testid="over-allowance-quiet"]').text()).toBe("Over the allowance. There's nothing you need to do.")
+    expect(quiet.get('[data-testid="not-on-a-project"]').text()).toContain('at least $144.95')
+    expect(quiet.find('[data-testid="allowance-bar"]').exists()).toBe(false)
+    expect(quiet.find('[data-testid="ask-stub"]').exists()).toBe(false)
+    const asked = await mountPage((f) => {
+      floor(f)
+      f.allowance_ask = { asked: true, allowance_usd: '100.00', open_usd: '144.95', steps: ['tag-items'] }
+    })
+    expect(asked.get('[data-testid="ask-stub"]').attributes('data-at-least')).toBe('true')
+    expect(asked.find('[data-testid="over-allowance-quiet"]').exists()).toBe(false)
+  })
+
+  it('explains the allowance once: the ask says it, so the statement does not', async () => {
+    const w = await mountPage((f) => {
+      f.allowance_ask = { asked: true, steps: ['tag-items'] }
+    })
+    expect(w.find('[data-testid="ask-stub"]').exists()).toBe(true)
+    expect(w.find('[data-testid="allowance-meaning"]').exists()).toBe(false)
+  })
+
+  it('shows the ask, and counts it, only when the server asks', async () => {
+    const w = await mountPage((f) => {
+      f.allowance_ask = { asked: true, steps: ['default-project', 'tag-items'] }
+    })
+    expect(w.get('[data-testid="ask-stub"]').text()).toBe('default-project,tag-items')
+    expect(headline(w)).toContain('One thing needs you.')
   })
 })
 
-describe('dashboard — the budgeted card', () => {
-  it('the figure is the spend that HAS a budget, over the allocations', async () => {
+describe('Home: one list, projects then what is on none', () => {
+  it('lists projects with the fullest first, then Not on a project against the allowance', async () => {
     const w = await mountPage()
-    const figure = w.find('[data-testid="hero-primary-figure"]')
-    expect(figure.text()).toContain('$822.20')
-    expect(figure.text()).toContain('$3,000.00')
-    expect(figure.attributes('data-mtd-scalar')).toBe('usage')
-    expect(w.text()).toContain('Budgeted · 4 budgets')
+    const list = w.get('[data-testid="project-bucket-list"]')
+    expect(list.findAll('li')).toHaveLength(4)
+    expect(list.findAll('li')[0]!.text()).toContain('APAC Internal Projects')
+    const rest = w.get('[data-testid="not-on-a-project"]')
+    expect(rest.text()).toContain('$144.95')
+    expect(w.get('[data-testid="hero-unallocated-state"]').text()).toBe('allowance $100.00')
+    expect(w.get('[data-testid="allowance-meaning"]').text()).toContain('Going over blocks nothing')
+    expect(w.find('[data-testid="even-share-meaning"]').exists()).toBe(false)
   })
 
-  it('names spend on projects with no budget separately, and it foots', async () => {
+  it('the total moves with what is on no project', async () => {
     const w = await mountPage((f) => {
-      ;(f.buckets as unknown[]).push(bucket('skunkworks', 'Skunkworks', '23.10', '0.00'))
-      f.total_cost_usd = '845.30'
+      ;(f.unallocated as Deep).total_cost_usd = '244.95'
     })
-    expect(w.find('[data-testid="hero-primary-figure"]').text()).toContain('$822.20')
-    expect(w.find('[data-testid="hero-no-budget-spend"]').text()).toBe(
-      'plus $23.10 on projects with no budget set for you',
-    )
-    expect(822.2 + 23.1).toBeCloseTo(845.3, 2)
-    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$990.25')
-    expect(w.text()).toContain('Budgeted · 4 budgets')
+    expect(headline(w)).toContain('$1,067.15')
   })
 
-  it('with NO budget anywhere, the figure is project spend — not a forced $0.00', async () => {
+  it('a share set to $0 is still a share; no share set and no budget say so', async () => {
     const w = await mountPage((f) => {
       f.buckets = [
-        bucket('mga', 'Migration Assist', '23.41', '0.00'),
+        bucket('zero', 'Set to nothing', '5.00', '0.00', { budget_share: 'set' }),
+        bucket('unset', 'Left out', '5.00', '0.00', { budget_share: 'unset' }),
+        bucket('none', 'No budget', '5.00', '0.00'),
       ] as unknown as typeof f.buckets
-      f.total_cost_usd = '23.41'
-      f.total_allocation_usd = '0.00'
     })
-    expect(w.text()).toContain('On projects · 0 budgets')
-    expect(w.text()).not.toContain('Budgeted · 0 budgets')
-    const figure = w.find('[data-testid="hero-primary-figure"]')
-    expect(figure.text()).toContain('$23.41')
-    expect(figure.text()).toContain('no budget allocated')
-    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
+    expect(w.get('[data-testid="usage-bucket-zero"]').text()).toContain('your part $0.00')
+    expect(w.get('[data-testid="usage-bucket-unset"]').text()).toContain('no share set for you')
+    expect(w.get('[data-testid="usage-bucket-none"]').text()).toContain('no budget set')
+    expect(w.find('[data-testid="pace-none"]').exists()).toBe(false)
   })
 
-  it('says nothing about no-budget spend when there is none', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
+  it('gives no pace verdict on day 1, and "On pace to exceed" once there are days behind it', async () => {
+    const at = (day: number) =>
+      mountPage((f) => {
+        f.buckets = [bucket('p', 'P', '379.83', '1000.00')]
+        ;(f.headline as Deep).run_rate = runRate('379.83', day)
+      })
+    expect((await at(1)).find('[data-testid="pace-p"]').exists()).toBe(false)
+    expect((await at(3)).get('[data-testid="pace-p"]').text()).toBe('On pace to exceed')
   })
 
-  it('the share sub-line is percent-of-allocated and the day, in that order', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-budgeted-share"]').text()).toBe(
-      '27% of allocated · day 14 of 31',
-    )
+  it('with some usage unpriced it projects no pace, and says "Over" only once the priced part is over', async () => {
+    const at = (cost: string, floor: string) =>
+      mountPage((f) => {
+        f.buckets = [bucket('p', 'P', cost, '1000.00', { at_least_usd: floor })]
+        ;(f.headline as Deep).run_rate = runRate(cost, 3)
+      })
+    expect((await at('379.83', '379.82')).find('[data-testid="pace-p"]').exists()).toBe(false)
+    expect((await at('1200.01', '1200.00')).get('[data-testid="pace-p"]').text()).toBe('Over')
   })
 
-  it('an even share is named as one, with no pace verdict; an amount a manager set keeps its verdict', async () => {
+  it('shows the allowance beside the amount while there is one', async () => {
+    const w = await mountPage((f) => {
+      ;(f.unallocated as Deep).total_cost_usd = '40.00'
+    })
+    expect(w.get('[data-testid="hero-unallocated-state"]').text()).toBe('allowance $100.00')
+  })
+
+  it.each([['0', 0], ['"0.00"', '0.00'], ['missing', undefined]])('with an allowance of %s, shows the name and the amount alone', async (_n, cap) => {
+    const w = await mountPage((f) => {
+      ;(f.unallocated as Deep).soft_cap_usd = cap
+      f.allowance_ask = { asked: false, allowance_usd: cap, open_usd: '144.95', steps: [] }
+    })
+    expect(w.get('[data-testid="not-on-a-project"]').text().replace(/\s+/g, ' ')).toBe('Not on a project$144.95')
+    expect(w.get('[data-testid="not-on-a-project"]').find('[role="progressbar"], .rounded').exists()).toBe(false)
+    expect(w.find('[data-testid="allowance-bar"]').exists()).toBe(false)
+    expect(w.get('[data-testid="hero-summary"]').text().toLowerCase()).not.toContain('allowance')
+  })
+
+  it('an even share is named as one, with no verdict; an amount a manager set keeps "Over"', async () => {
     const w = await mountPage((f) => {
       f.buckets = [
         bucket('even', 'Shared one', '900.00', '300.00', { budget_share: 'even' }),
         bucket('set', 'Split one', '900.00', '300.00', { budget_share: 'set' }),
         bucket('left-out', 'Left out', '5.00', '0.00', { budget_share: 'unset' }),
-        bucket('zero', 'Set to nothing', '5.00', '0.00', { budget_share: 'set' }),
       ] as unknown as typeof f.buckets
-      ;(f as Deep).quota_is_guide = true
     })
-    const list = w.find('[data-testid="project-bucket-list"]').text()
-    expect(list).toContain('/ $300.00 even share')
+    const list = w.get('[data-testid="project-bucket-list"]').text()
+    expect(list).toContain('even share $300.00')
+    expect(list).toContain('your part $300.00')
     expect(list).toContain('no share set for you')
-    expect(list).toContain('/ $0.00')
-    expect(list).not.toContain('no budget')
     expect(w.find('[data-testid="pace-even"]').exists()).toBe(false)
-    expect(w.find('[data-testid="pace-projection-even"]').exists()).toBe(false)
-    expect(w.find('[data-testid="pace-set"]').exists()).toBe(true)
-    expect(w.find('[data-testid="hero-budgeted-share"]').text()).toContain('of your share')
-    expect(w.findAll('[data-testid="pbar"]').map((b) => b.attributes('data-guide')), 'the headline, then the even and the set row').toEqual(['true', 'true', 'false'])
-    expect(w.find('[data-testid="hero-primary-figure"]').text(), 'a $0 share is a share').toContain('$1,805.00')
-    expect(w.find('[data-testid="hero-no-budget-spend"]').text()).toContain('$5.00')
+    expect(w.get('[data-testid="pace-set"]').text()).toBe('Over')
+    expect(w.findAll('[data-testid="pbar"]').map((b) => b.attributes('data-guide'))).toEqual(['true', 'false'])
+    expect(w.get('[data-testid="even-share-meaning"]').text()).toContain("It's a guide, not a limit.")
   })
 
-  it('a person whose only share was set to $0 reads their spend against it, not "no budget allocated"', async () => {
+  it("a project's only member sees its budget and is warned as they pass it, never an even share", async () => {
     const w = await mountPage((f) => {
-      f.buckets = [bucket('zero', 'Set to nothing', '5.00', '0.00', { budget_share: 'set' })] as unknown as typeof f.buckets
-      ;(f as Deep).total_allocation_usd = '0.00'
+      f.buckets = [bucket('solo', 'Only me', '2100.00', '1000.00', { budget_share: 'sole' })] as unknown as typeof f.buckets
     })
-    expect(w.find('[data-testid="hero-primary-figure"]').text().replace(/\s+/g, ' ')).toBe('$5.00 / $0.00')
-    expect(w.text()).not.toContain('no budget allocated')
-    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
+    const row = w.get('[data-testid="usage-bucket-solo"]')
+    expect(row.text()).toContain('budget $1,000.00')
+    expect(row.text()).not.toContain('even share')
+    expect(w.get('[data-testid="pace-solo"]').text()).toBe('Over')
+    expect(w.findAll('[data-testid="pbar"]').map((b) => b.attributes('data-guide'))).toEqual(['false'])
+    expect(w.find('[data-testid="even-share-meaning"]').exists()).toBe(false)
   })
 
-  it('projects the month end from the figure above it', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-projection"]').text()).toBe('≈$1,820.59 by month end')
-  })
-
-  it('withholds the projection before day 3', async () => {
+  it('says "assigned" where the budget would be for a project the reader is only assigned to', async () => {
     const w = await mountPage((f) => {
-      ;(f.headline as Deep).run_rate = runRate('126.61', 1)
+      ;(f.buckets as unknown[]).push(bucket('q3', 'Q3 Results', '300.00', '0.00', { source: 'contributed', assigned_only: true }))
     })
-    expect(w.find('[data-testid="hero-projection"]').text()).toBe('too early to project')
+    expect(w.get('[data-testid="bucket-assigned-q3"]').text()).toBe('assigned')
+    expect(w.get('[data-testid="usage-bucket-q3"]').find('[data-testid="contributed-badge"]').exists()).toBe(false)
   })
 
-  it('drops the aggregate token count', async () => {
+  it('has no tagged card, no Activity table and no Still undecided list', async () => {
     const w = await mountPage()
-    const hero = w.find('[data-testid="hero-figures"]')
-    expect(hero.text()).not.toContain('564240000')
-    expect(hero.text().toLowerCase()).not.toContain('tokens')
+    for (const gone of ['spill-card', 'activity-card', 'untagged-card']) {
+      expect(w.find(`[data-testid="${gone}"]`).exists(), gone).toBe(false)
+    }
+    expect(w.get('[data-testid="connect-another"]').attributes('href')).toBe('/account#connect-a-tool')
+    expect(w.find('[data-testid="my-team-line"]').exists()).toBe(false)
   })
 
-  it('has no status pill — the projection is the health signal', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-status"]').exists()).toBe(false)
-  })
-})
-
-describe('dashboard — the unallocated card', () => {
-  it('draws tagged and untagged as SEPARATE segments against one scale', async () => {
-    const w = await mountPage()
-    const tagged = widthOf(w.find('[data-testid="unallocated-bar-tagged"]').attributes('style'))
-    const untagged = widthOf(w.find('[data-testid="unallocated-bar-untagged"]').attributes('style'))
-    expect(tagged).toBeCloseTo((106.88 / 144.95) * 100, 1)
-    expect(untagged).toBeCloseTo((38.07 / 144.95) * 100, 1)
+  it('offers the team line only to a person who has a team', async () => {
+    const w = await mountPage(() => {}, {}, { '/api/v1/me/reporting-lines': { data: { hasReports: true } } })
+    expect(w.get('[data-testid="my-team-line"]').attributes('href')).toBe('/usage#my-team')
   })
 
-  it('is NEVER solid amber when every unallocated dollar is decided', async () => {
-    const w = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.tagged_cost_usd = '144.95'
-      u.untagged_cost_usd = '0.00'
-      u.needs_tagging_count = 0
+  it('sends an old /#worklist link to the list on My usage', async () => {
+    expect((await mountPage(() => {}, {}, {}, '#worklist')).navigate).toHaveBeenCalledWith('/usage#worklist', { replace: true })
+    expect((await mountPage()).navigate).not.toHaveBeenCalled()
+  })
+
+  it('says which day a default project counts from, in the month it was set, and who assigned the reader', async () => {
+    const shares = [{ projectId: 'p', projectName: 'Harbour', pct: 100, projectEnded: false }]
+    const w = await mountPage(() => {}, {}, {
+      '/api/v1/me/default-project': { data: { defaults: [{ tool: '*', fromDay: '2026-11-09', shares }], choices: [] } },
+      '/api/v1/me/assignments': { data: { assignments: [{ id: 'a1', shares, by: 'Noah', fromDay: '2026-11-01', toDay: null, viaUnit: null, tools: null }], earliestDay: '2026-09-01' } },
     })
-    expect(widthOf(w.find('[data-testid="unallocated-bar-untagged"]').attributes('style'))).toBe(0)
-    expect(
-      widthOf(w.find('[data-testid="unallocated-bar-tagged"]').attributes('style')),
-    ).toBeCloseTo(100, 1)
-    expect(w.find('[data-testid="hero-unallocated-state"]').text()).toBe(
-      'Above the cap · $0.00 undecided',
-    )
+    expect(w.get('[data-testid="default-set-line"]').text()).toContain('From 9 Nov, new usage you do not tag goes to Harbour.')
+    expect(w.get('[data-testid="assignment-line"]').text()).toContain('Noah put your AI usage on Harbour')
   })
 
-  it('marks the soft cap only when the total is past it', async () => {
-    const over = await mountPage()
-    const tick = over.find('[data-testid="unallocated-soft-cap-tick"]')
-    expect(tick.exists()).toBe(true)
-    expect(tick.attributes('style')).toContain('left: 68.9')
-
-    const under = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '45.00'
-      u.tagged_cost_usd = '30.00'
-      u.untagged_cost_usd = '15.00'
-      u.over_soft_cap = false
+  it('names the tool a default is for, so two defaults never claim the same usage', async () => {
+    const shares = (projectName: string) => [{ projectId: projectName, projectName, pct: 100, projectEnded: false }]
+    const w = await mountPage(() => {}, {}, {
+      '/api/v1/me/default-project': {
+        data: { defaults: [{ tool: '*', fromDay: '2026-11-09', shares: shares('Harbour') }, { tool: 'codex', fromDay: '2026-11-10', shares: shares('Atlas') }], choices: [] },
+      },
     })
-    expect(under.find('[data-testid="unallocated-soft-cap-tick"]').exists()).toBe(false)
-  })
-
-  it('names the split, then says where the total stands against the cap', async () => {
-    const over = await mountPage()
-    expect(over.text()).toContain('tagged $106.88')
-    expect(over.text()).toContain('untagged $38.07')
-    expect(over.find('[data-testid="hero-unallocated-state"]').text()).toBe(
-      'Above the cap · $38.07 undecided',
-    )
-
-    const within = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '45.00'
-      u.tagged_cost_usd = '30.00'
-      u.untagged_cost_usd = '15.00'
-      u.over_soft_cap = false
-    })
-    expect(within.find('[data-testid="hero-unallocated-state"]').text()).toBe(
-      'Within your allowance',
-    )
-
-    const none = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '0.00'
-      u.tagged_cost_usd = '0.00'
-      u.untagged_cost_usd = '0.00'
-      u.needs_tagging_count = 0
-      u.over_soft_cap = false
-    })
-    expect(none.find('[data-testid="hero-unallocated-state"]').text()).toBe(
-      'Nothing outside a budget this month',
-    )
-  })
-
-  it('a ZERO soft cap is not an allowance you are inside, nor a cap you are above', async () => {
-    const w = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '10.00'
-      u.untagged_cost_usd = '10.00'
-      u.tagged_cost_usd = '0.00'
-      u.soft_cap_usd = '0.00'
-      u.over_soft_cap = false
-    })
-    const state = w.find('[data-testid="hero-unallocated-state"]').text()
-    expect(state).toBe('No allowance configured')
-    expect(state).not.toContain('Above the cap')
-    expect(state).not.toContain('Within your allowance')
-  })
-
-  it('still names the dismissed and no-session parts, so the four foot to the total', async () => {
-    const w = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.total_cost_usd = '154.77'
-      u.dismissed_cost_usd = '0.52'
-      u.dismissed_count = 1
-      u.untaggable_cost_usd = '9.30'
-      u.untaggable_count = 2
-    })
-    expect(w.find('[data-testid="hero-dismissed"]').text()).toContain('0.52')
-    const chip = w.find('[data-testid="hero-untaggable"]')
-    expect(chip.text()).toContain('no session')
-    expect(chip.text()).toContain('9.30')
-    expect(chip.text().toLowerCase()).not.toContain('taggable')
-    expect(chip.attributes('title')).toContain('base allowance')
-    expect(106.88 + 38.07 + 0.52 + 9.3).toBeCloseTo(154.77, 2)
-  })
-})
-
-describe('dashboard — one lens, and no lens control', () => {
-  it('never asks the endpoint for a lane', async () => {
-    await mountPage()
-    expect(sentQuery).toBeUndefined()
-  })
-
-  it('renders no lens toggle and exactly one money scalar in the card', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="lane-toggle"]').exists()).toBe(false)
-    expect(w.find('[data-testid="lens-switching"]').exists()).toBe(false)
-    expect(w.find('[data-testid="hero-chargeback"]').exists()).toBe(false)
-    const scalars = w.findAll('[data-mtd-scalar]')
-    expect(scalars).toHaveLength(1)
-    expect(scalars[0]!.attributes('data-mtd-scalar')).toBe('usage')
-  })
-
-  it('the lists under the hero still name their lens', async () => {
-    const w = await mountPage()
-    expect(w.text()).toContain('Attributed usage against your share of each budget')
-    expect(w.text()).toContain('Attributed usage categorised with an activity')
+    expect(w.findAll('[data-testid="default-set-line"]').map((l) => l.text())).toEqual([
+      'From 9 Nov, new usage you do not tag in your other tools goes to Harbour. Earlier days do not move.',
+      'From 10 Nov, new OpenAI Codex usage you do not tag goes to Atlas. Earlier days do not move.',
+    ])
   })
 })
 
@@ -583,116 +846,6 @@ describe('dashboard — RENDERING what reaches the cost centre (given states)', 
   })
 })
 
-describe('dashboard — the per-project pill', () => {
-  it('reads the pace, not the raw percent', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="pace-apac-internal-projects"]').text()).toBe('Healthy')
-    expect(w.find('[data-testid="pace-apac-q2-presales"]').text()).toBe('Not started')
-    expect(w.find('[data-testid="pace-apac-q2-presales"]').attributes('data-kind')).toBe('neutral')
-    expect(w.find('[data-testid^="pace-projection-"]').exists()).toBe(false)
-  })
-
-  it('does NOT project on day 1 — the pill takes the hero\'s day floor', async () => {
-    const w = await mountPage((f) => {
-      f.buckets = [bucket('tokenscope-public', 'TokenScope Support', '126.61', '1000.00')]
-      f.total_cost_usd = '126.61'
-      f.total_allocation_usd = '1000.00'
-      ;(f.headline as Deep).run_rate = runRate('126.61', 1)
-    })
-    expect(w.find('[data-testid="pace-tokenscope-public"]').text()).toBe('Too early')
-    expect(w.find('[data-testid="pace-tokenscope-public"]').attributes('data-kind')).toBe('neutral')
-  })
-
-  it("turns 'On pace to exceed' on a pace that will not last the month, once there are days behind it", async () => {
-    const w = await mountPage((f) => {
-      f.buckets = [bucket('tokenscope-public', 'TokenScope Support', '379.83', '1000.00')]
-      f.total_cost_usd = '379.83'
-      f.total_allocation_usd = '1000.00'
-      ;(f.headline as Deep).run_rate = runRate('379.83', 3)
-    })
-    expect(w.find('[data-testid="pace-tokenscope-public"]').text()).toBe('On pace to exceed')
-    expect(w.find('[data-testid="pace-tokenscope-public"]').attributes('data-kind')).toBe('rag-amber')
-    expect(w.find('[data-testid="pace-projection-tokenscope-public"]').text()).toBe(
-      'on pace for ~$3,924.91 by 31 July',
-    )
-  })
-
-  it("prints the row's OWN landing under the pill, not the portfolio's", async () => {
-    const w = await mountPage((f) => {
-      f.buckets = [
-        bucket('tokenscope-public', 'TokenScope Support', '379.83', '1000.00'),
-        bucket('apac-internal-projects', 'APAC Internal Projects', '200.00', '1000.00'),
-      ]
-      f.total_cost_usd = '579.83'
-      f.total_allocation_usd = '2000.00'
-      ;(f.headline as Deep).run_rate = runRate('579.83', 3)
-    })
-    const a = w.find('[data-testid="pace-projection-tokenscope-public"]').text()
-    const b = w.find('[data-testid="pace-projection-apac-internal-projects"]').text()
-    expect(a).toBe('on pace for ~$3,924.91 by 31 July')
-    expect(b).toBe('on pace for ~$2,066.67 by 31 July')
-    for (const line of [a, b]) expect(line).not.toContain('$5,991.58')
-  })
-
-  it('leaves the no-budget row exactly as it was — text, not a pill', async () => {
-    const w = await mountPage((f) => {
-      ;(f.buckets as unknown[]).push(bucket('skunkworks', 'Skunkworks', '23.10', '0.00'))
-      f.total_cost_usd = '845.30'
-    })
-    expect(w.find('[data-testid="pace-skunkworks"]').exists()).toBe(false)
-    expect(w.find('[data-testid="usage-bucket-skunkworks"]').text()).toContain('no budget set')
-  })
-})
-
-describe('dashboard — the parts this change did not touch', () => {
-  it('keeps the freshness line, without the ingestion caveat', async () => {
-    const w = await mountPage()
-    expect(w.text()).toContain('Updated 1 min ago')
-    expect(w.text()).not.toContain('Anthropic actuals lag')
-  })
-
-  it('hides the freshness line for a person who never sent device usage (issue 892)', async () => {
-    const w = await mountPage((f) => {
-      f.has_ever_emitted = false
-      f.freshness_minutes_ago = null
-    })
-    expect(w.find('[data-testid="freshness"]').exists()).toBe(false)
-    expect(w.text()).not.toContain('freshness unknown')
-  })
-
-  it('keeps the freshness line when the emission signal is unanswered (issue 892)', async () => {
-    const w = await mountPage((f) => {
-      delete f.has_ever_emitted
-    })
-    expect(w.find('[data-testid="freshness"]').exists()).toBe(true)
-  })
-
-  it('keeps a stale line for a person who sent usage and then stopped (issue 892)', async () => {
-    const w = await mountPage((f) => {
-      f.freshness_minutes_ago = 32 * 60
-    })
-    expect(w.find('[data-testid="freshness"]').attributes('data-tier')).toBe('stale')
-    expect(w.text()).toContain('Updated 32 h ago')
-  })
-
-  it('does not hedge the primary figure', async () => {
-    const w = await mountPage()
-    const text = w.text().toLowerCase()
-    for (const hedge of ['notional', 'not real spend', 'hypothetical', 'does not count']) {
-      expect(text).not.toContain(hedge)
-    }
-    expect(w.text()).toContain('token spend')
-  })
-
-  it('shows the tools status strip, the tagged card and the Activity table', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="tool-status-stub"]').exists()).toBe(true)
-    expect(w.find('[data-testid="connect-claude"]').exists()).toBe(false)
-    expect(w.find('[data-testid="activity-card-stub"]').exists()).toBe(true)
-    expect(w.find('[data-testid="spill-card"]').exists()).toBe(true)
-  })
-})
-
 describe('dashboard — the onboarding CTA is an OTel-emission question', () => {
   it('an established emitter never sees it', async () => {
     const w = await mountPage()
@@ -726,10 +879,29 @@ describe('dashboard — the onboarding CTA is an OTel-emission question', () => 
     expect(w.find('[data-testid="onboarding-cta"]').text()).not.toContain('No usage yet')
   })
 
+  it.each([
+    ['only on no project', () => {}, 'Your provider reports $144.95 this month'],
+    ['partly unpriced', (f: Deep) => { (f.unallocated as Deep).at_least_usd = '144.95' }, 'Your provider reports at least $144.95 this month'],
+    ['all unpriced', (f: Deep) => { Object.assign(f.unallocated as Deep, { total_cost_usd: '0.00', at_least_usd: '0.00' }) }, 'Your provider reports usage this month that has no price yet.'],
+    ['only late', (f: Deep) => { (f.unallocated as Deep).total_cost_usd = '0.00'; f.late_feeds = [{ name: 'GitHub Copilot', days: 2 }] }, 'What is missing is the'],
+  ])('someone whose provider usage is %s is never told there is none to see', async (_n, patch, words) => {
+    const w = await mountPage((f) => {
+      f.has_ever_emitted = false
+      f.total_cost_usd = '0.00'
+      f.buckets = []
+      patch(f)
+    })
+    expect(w.find('[data-testid="onboarding-headline-new"]').exists()).toBe(false)
+    const text = w.get('[data-testid="onboarding-cta"]').text().replace(/\s+/g, ' ')
+    expect(text).toContain(words)
+    expect(text).not.toContain('$0.00')
+  })
+
   it('a genuinely new teammate still gets the plain invitation', async () => {
     const w = await mountPage((f) => {
       f.has_ever_emitted = false
       f.total_cost_usd = '0.00'
+      ;(f.unallocated as Deep).total_cost_usd = '0.00'
       f.buckets = []
       f.surfaces = []
     })
@@ -759,65 +931,33 @@ describe('over-emission flags (#617)', () => {
   })
 })
 
-describe('dashboard: the part that cannot be changed (issue 676)', () => {
-  it('is named with its amount when the server sends it', async () => {
-    const w = await mountPage((f) => {
-      const u = f.unallocated as Deep
-      u.frozen_cost_usd = '4.20'
-      u.frozen_count = 1
+describe('Home: freshness and lens', () => {
+  it('keeps the freshness line, and hides it for a person who never sent device usage (issue 892)', async () => {
+    const w = await mountPage()
+    expect(w.get('[data-testid="freshness"]').text()).toContain('Updated 1 min ago')
+    expect(w.find('[data-testid="lane-toggle"]').exists()).toBe(false)
+    const never = await mountPage((f) => {
+      f.has_ever_emitted = false
+      f.freshness_minutes_ago = null
     })
-    const chip = w.find('[data-testid="hero-frozen"]')
-    expect(chip.text()).toContain("can't be changed")
-    expect(chip.text()).toContain('4.20')
-    expect(chip.attributes('title')).toContain('budget that has ended')
+    expect(never.find('[data-testid="freshness"]').exists()).toBe(false)
   })
 
-  it('is absent when the server sends nothing (the preview off, or none)', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-frozen"]').exists()).toBe(false)
-  })
-})
-
-describe('dashboard: a project the reader is only assigned to (issue 676)', () => {
-  const withAssigned = (f: Deep) => {
-    ;(f.buckets as unknown[]).push(
-      bucket('q3-results', 'Q3 Results Briefing', '300.00', '0.00', { source: 'contributed', assigned_only: true }),
-    )
-    f.total_cost_usd = '1122.20'
-    f.assigned_cost_usd = '300.00'
-  }
-
-  it('says "assigned" where the budget would be: no budget figure, no "no budget", no pill', async () => {
-    const w = await mountPage(withAssigned)
-    const row = w.find('[data-testid="usage-bucket-q3-results"]')
-    expect(row.text()).toContain('$300.00')
-    expect(w.find('[data-testid="bucket-assigned-q3-results"]').text()).toBe('assigned')
-    expect(row.text()).not.toContain('no budget')
-    expect(row.text()).not.toContain('/ $')
-    expect(w.find('[data-testid="pace-q3-results"]').exists()).toBe(false)
-    expect(row.find('[data-testid="contributed-badge"]').exists()).toBe(false)
+  it('keeps it when the emission signal is unanswered, and shows a stale one as stale', async () => {
+    const w = await mountPage((f) => {
+      delete f.has_ever_emitted
+      f.freshness_minutes_ago = 32 * 60
+    })
+    expect(w.get('[data-testid="freshness"]').attributes('data-tier')).toBe('stale')
   })
 
-  it('is its own line under the budgeted figure, and the three parts foot to project spend', async () => {
-    const w = await mountPage(withAssigned)
-    expect(w.find('[data-testid="hero-primary-figure"]').text()).toContain('$822.20')
-    expect(w.find('[data-testid="hero-no-budget-spend"]').exists()).toBe(false)
-    expect(w.find('[data-testid="hero-assigned-spend"]').text()).toBe('plus $300.00 on assigned projects')
-    expect(w.text()).toContain('Budgeted · 4 budgets')
-    expect(w.find('[data-testid="month-band-total"]').text()).toBe('$1,267.15')
-  })
-
-  it('is absent when no bucket is one', async () => {
-    const w = await mountPage()
-    expect(w.find('[data-testid="hero-assigned-spend"]').exists()).toBe(false)
+  it('does not hedge the figure', async () => {
+    const text = (await mountPage()).text().toLowerCase()
+    for (const hedge of ['notional', 'not real spend', 'hypothetical', 'does not count']) expect(text).not.toContain(hedge)
   })
 })
 
-describe("Home: last month's review, placed by the server's first view", () => {
-  const RECAP_STUBS = {
-    HomeRecapCard: { props: ['recap'], template: '<div data-testid="recap-card-stub" />' },
-    HomeRecapLine: { emits: ['expand'], template: '<button data-testid="recap-line-stub" @click="$emit(`expand`)" />' },
-  }
+describe("Home: last month's review", () => {
   const shown = (firstView: boolean) => ({
     show: true, month: '2026-10', previous_month: '2026-09', first_view: firstView, total_usd: '10.00',
     previous_total_usd: null, change_pct: null, thin: true, habits: [], tone: 'first', sentence: 'You spent $10 on AI tools.', experiments: [],
@@ -825,31 +965,26 @@ describe("Home: last month's review, placed by the server's first view", () => {
   async function mountWithRecap(recap: Ref<unknown>) {
     const posts: Array<[string, unknown]> = []
     vi.stubGlobal('$fetch', vi.fn(async (url: string, opts?: { body?: unknown }) => { posts.push([url, opts?.body]); return {} }))
-    Object.assign(STUBS, RECAP_STUBS)
     const w = await mountPage(() => {}, { '/api/v1/me/recap': recap })
     return { w, posts }
   }
-  const before = (html: string, a: string, b: string) => html.indexOf(a) >= 0 && html.indexOf(a) < html.indexOf(b)
 
-  it('a first visit shows the full review above the figures, records seen once, and stays open after a refresh', async () => {
+  it('a first visit shows the full review, records seen once, and stays open after a refresh', async () => {
     const recap = ref<unknown>(shown(true))
     const { w, posts } = await mountWithRecap(recap)
-    expect(w.find('[data-testid="recap-line-stub"]').exists()).toBe(false)
-    expect(before(w.html(), 'recap-card-stub', 'hero-summary')).toBe(true)
+    expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(true)
     expect(posts).toEqual([['/api/v1/me/recap/seen', { month: '2026-10' }]])
     recap.value = shown(false)
     await flushPromises()
     expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(true)
-    expect(w.find('[data-testid="recap-line-stub"]').exists()).toBe(false)
     expect(posts).toHaveLength(1)
   })
 
-  it('a later visit shows one line below the figures, and Show the review opens it there', async () => {
+  it('a later visit shows one line, and Show the review opens it', async () => {
     const { w, posts } = await mountWithRecap(ref<unknown>(shown(false)))
     expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(false)
-    expect(before(w.html(), 'hero-summary', 'recap-line-stub')).toBe(true)
     expect(posts).toEqual([])
     await w.get('[data-testid="recap-line-stub"]').trigger('click')
-    expect(before(w.html(), 'hero-summary', 'recap-card-stub')).toBe(true)
+    expect(w.find('[data-testid="recap-card-stub"]').exists()).toBe(true)
   })
 })

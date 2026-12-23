@@ -137,6 +137,18 @@ describe('GET /api/v1/me/m365', () => {
     }
   })
 
+  it('stays per person when the last read had a day that failed, and says which day is missing', async () => {
+    await t.client`UPDATE m365_read_status SET permission = 'error', last_error = ${`${D4}: HTTP 500`} WHERE read = 'people'`
+    try {
+      const b = await my()
+      expect(b.coverage).toBe('per-person')
+      expect(b.credits).toBe(3500)
+      expect(b.days.find((d) => d.day === D4)).toEqual({ day: D4, state: 'missing', credits: null })
+    } finally {
+      await t.client`UPDATE m365_read_status SET permission = 'granted', last_error = NULL WHERE read = 'people'`
+    }
+  })
+
   it('refuses a malformed window', async () => {
     expect(await status(my(ANNA, { month: '2026-13' }))).toBe(400)
   })

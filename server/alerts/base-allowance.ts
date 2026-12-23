@@ -4,6 +4,8 @@ import { consola } from 'consola'
 import { clearUnseen, reportCondition, startRun } from './engine'
 import { baseAllowanceUsd } from '../utils/base-allowance'
 import { getUnallocatedSummary } from '../utils/me-queries'
+import { readAllowanceAsk } from '../usage/allowance-ask'
+import { ALLOWANCE_STEP_COPY, allowanceAskLine, allowanceItemSteps } from '../../shared/usage/allowance-ask-copy'
 import { resolveEveryoneGate, resolveRollupCoverage, resolveRollupGate } from '../usage/rollup-gate'
 import { liveOf } from '../usage/m365-lane'
 import { m365SessionCostSql } from '../m365/sessions'
@@ -12,39 +14,20 @@ import { resolveServerClock } from '../../shared/reports/clock'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
-export const BASE_ALLOWANCE_NEAR_SHARE = 0.8
 const KIND = 'base-allowance' as const
 // why(invariant): the coverage read asks about one person's queued work; the everyone gate reads that itself, so no real person is named.
 const NO_PERSON = '00000000-0000-0000-0000-000000000000'
 
-export type AllowanceState = 'under' | 'near' | 'over'
-
-// why(invariant): Home's "Above the cap" compares the same figure with '>', so a person at exactly the allowance is near, not over; whole cents keep the 80% line out of float error.
-export function allowanceState(unallocatedUsd: number, allowanceUsd: number): AllowanceState {
-  const used = Math.round(unallocatedUsd * 100)
-  const cap = Math.round(allowanceUsd * 100)
-  if (cap <= 0) return 'under'
-  if (used > cap) return 'over'
-  return used * 5 >= cap * 4 ? 'near' : 'under'
-}
-
-export function allowanceLine(state: 'near' | 'over', unallocatedUsd: number, allowanceUsd: number): string {
-  const usd = (n: number) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
-  return state === 'over'
-    ? `Your usage on no project is ${usd(unallocatedUsd)} this month, over the ${usd(allowanceUsd)} base allowance. Nothing is blocked: tag it to a project, or ask for a project budget`
-    : `Your usage on no project is ${Math.floor((unallocatedUsd / allowanceUsd) * 100)}% of the ${usd(allowanceUsd)} base allowance this month. Nothing is blocked: tag it to a project, or ask for a project budget`
-}
-
 // why(invariant): the resolved view rounds each row to six decimals before it is summed, so each row may read up to this much lower than the per-person figure.
 const ROW_ROUNDING_USD = 0.000001
 
-// why(perf): only people whose usage on no project this month could reach the near line need the per-person read (about 13 ms each); reading everyone took 143 s a pass on the 14,000-person volume estate, and the month of the resolved view alone took most of the 94 s left. Settled days come from the rollup (built from that same view, one row per person, day and dimension), the unsettled tail and the people the rollup cannot vouch for from the view. The sum is an upper bound of what the per-person read finds (its shares only shrink a row's cost, and the view already carries the unaccounted and Microsoft session rows), and half the near line is kept as slack for rows priced a little differently.
+// why(perf): only people whose usage on no project this month could pass the allowance need the per-person read (about 13 ms each); reading everyone took 143 s a pass on the 14,000-person volume estate, and the month of the resolved view alone took most of the 94 s left. Settled days come from the rollup (built from that same view, one row per person, day and dimension), the unsettled tail and the people the rollup cannot vouch for from the view. The sum is an upper bound of what the per-person read finds (its shares only shrink a row's cost, and the view already carries the unaccounted and Microsoft session rows), and what is open is never more than that figure; half the allowance is kept as slack for rows priced a little differently.
 async function candidates(
   db: Db,
   window: { startIso: string; endIso: string },
   allowanceUsd: number,
 ): Promise<Array<{ teammate_id: string; region_id: string | null }>> {
-  const floorUsd = allowanceUsd * BASE_ALLOWANCE_NEAR_SHARE * 0.5
+  const floorUsd = allowanceUsd * 0.5
   // why(invariant): the gate and the sums read one snapshot, so a tag written between them cannot leave the rollup vouching for a day the view has since moved past.
   return db.transaction(async (tx) => candidatesIn(tx as unknown as Db, window, floorUsd), { isolationLevel: 'repeatable read', accessMode: 'read only' })
 }
@@ -115,28 +98,31 @@ export async function evaluateBaseAllowance(db: Db, now: Date): Promise<BaseAllo
       const key = `${KIND}:${teammateId}:${month}`
       try {
         // why(invariant): the person's gate and the figure it governs are one snapshot, as the candidate read is.
-        const { unallocated } = await db.transaction(
+        const ask = await db.transaction(
           async (tx) => {
             const rdb = tx as unknown as Db
             const gate = await resolveRollupGate(rdb, window, window.endIso, teammateId)
-            return getUnallocatedSummary(rdb, teammateId, window.startIso, allowance, window.endIso, gate)
+            const { unallocated, openSpend } = await getUnallocatedSummary(
+              rdb, teammateId, window.startIso, allowance, window.endIso, gate, clock.now,
+            )
+            return readAllowanceAsk(rdb, teammateId, { month, allowanceUsd: allowance, totalUsd: unallocated.total_cost_usd, open: openSpend })
           },
           { isolationLevel: 'repeatable read', accessMode: 'read only' },
         )
-        const total = Number(unallocated.total_cost_usd)
-        const state = allowanceState(total, allowance)
-        if (state === 'under') continue
+        if (!ask.asked) continue
+        const steps = allowanceItemSteps(ask.steps)
         await reportCondition(
           db,
           KIND,
           { key, teammateId, regionId },
           {
-            line: allowanceLine(state, total, allowance),
-            href: '/#worklist',
+            line: allowanceAskLine(ask),
+            href: steps.map((step) => ALLOWANCE_STEP_COPY[step].link?.to).find((to) => to !== undefined),
             month,
-            unallocatedUsd: total,
+            openUsd: Number(ask.open_usd),
+            unallocatedUsd: Number(ask.total_usd),
             allowanceUsd: allowance,
-            over: state === 'over',
+            steps,
             as_of: clock.now,
           },
         )

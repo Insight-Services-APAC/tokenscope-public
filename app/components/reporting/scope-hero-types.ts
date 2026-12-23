@@ -1,3 +1,4 @@
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import type { ChargeDailyPoint, DailyMetric, Forecast, UsageBudgetCoverage } from '#shared/reports/types'
 
 export interface ScopePerPerson {
@@ -18,7 +19,9 @@ export interface ScopeHeroReport {
   }
   kpis: {
     genuineUsd: number
-    chargeableUsd: number
+    chargeableUsd: number | null
+    openaiChargeableUsd?: number | null
+    chargeIncomplete?: ChargeGap
     activeUsers: number
     momDeltaPct: number | null
     chargeMomDeltaPct: number | null

@@ -18,6 +18,7 @@ import {
 } from './drill-contract'
 import type { FinanceReport, FinanceDrill as FinanceDrillData, FinancePagedPeople } from './finance-report-types'
 import { billMonthsWindow, publishPrintFacts } from './print-facts'
+import { openaiCharged } from './finance/openai-words'
 import UsageLateLine from './UsageLateLine.vue'
 
 const props = withDefaults(
@@ -79,6 +80,7 @@ const indexEmpty = computed(() => {
     r.cous.length === 0 &&
     r.billCheck.chargebackUsd === 0 &&
     r.billCheck.billUsd === 0 &&
+    !r.openai &&
     r.exemptGap.indicativeUsageUsd === 0
   )
 })
@@ -98,6 +100,11 @@ const drillEmpty = computed(
 const drillData = computed(() => Boolean(props.drill) && !drillErr.value && !drillEmpty.value)
 
 const copilotPending = computed(() => props.report?.copilot.pending ?? false)
+// why(rbac): an amount with no person has no region either, so a region's own table never holds it.
+const openaiUnmatched = computed(() => {
+  const r = props.report
+  return r && !r.region && r.openai?.state === 'read' && openaiCharged(r.billCheck) ? r.openai.unmatched : null
+})
 const unclassifiedWarning = computed(() => props.report?.copilot.unclassifiedWarning ?? false)
 </script>
 
@@ -149,9 +156,9 @@ const unclassifiedWarning = computed(() => props.report?.copilot.unclassifiedWar
           Unclassified lines stay excluded from every chargeable figure — classify the SKU and re-run the month.
         </div>
 
-        <FinanceBillCheck :check="report.billCheck" :copilot-pending="copilotPending" />
+        <FinanceBillCheck :check="report.billCheck" :copilot-pending="copilotPending" :openai="report.openai" />
 
-        <FinanceBillCompare :check="report.billCheck" :copilot-pending="copilotPending" />
+        <FinanceBillCompare :check="report.billCheck" :copilot-pending="copilotPending" :openai="report.openai" />
 
         <FinanceExemptGap :gap="report.exemptGap" :copilot-pending="copilotPending" />
 
@@ -164,6 +171,8 @@ const unclassifiedWarning = computed(() => props.report?.copilot.unclassifiedWar
 
         <FinanceCouTable
           :cous="report.cous"
+          :openai-unmatched="openaiUnmatched"
+          :openai-total-complete="report.region ? null : (report.billCheck.openai?.chargedComplete ?? null)"
           :copilot-pending="copilotPending"
           :can-fix-homing="props.canFixHoming"
           @drill="emit('drill', $event)"

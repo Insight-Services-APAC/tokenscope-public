@@ -314,6 +314,36 @@ describe('PATCH /api/v1/admin/users/:id — role change', () => {
     expect(audit[0]!.payload.targetEmail).toBe('dev-a@wvi.test')
   })
 
+  it('a person known only from a bill gets a role only with a directory account behind the address, and loses one without', async () => {
+    const handler = await loadHandler()
+    const billOnly = async (email: string, role: string) => {
+      const [row] = await t.client<{ id: string }[]>`
+        INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+        SELECT 'bill:' || gen_random_uuid(), ${email}, ${email}, ${role}, region_id, org_unit_id FROM teammate WHERE id = ${devAId}::uuid
+        RETURNING id::text AS id`
+      return row!.id
+    }
+    const give = (id: string, role: string) =>
+      handler(makeEvent({ method: 'PATCH', path: `/api/v1/admin/users/${id}`, body: { role }, routerParams: { id }, initialSession: orgWideSession() }) as never)
+    const now = async (id: string) => (await t.client<{ oid: string; role: string }[]>`SELECT entra_oid AS oid, role FROM teammate WHERE id = ${id}::uuid`)[0]!
+    const known = await billOnly('sasha.kumar@example.com', 'developer')
+    const unknown = await billOnly('left@wvi.test', 'developer')
+    const older = await billOnly('older@wvi.test', 'manager')
+    try {
+      await give(known, 'manager')
+      expect(await now(known)).toEqual({ oid: 'dir-oid-0001', role: 'manager' })
+
+      await expect(give(unknown, 'manager')).rejects.toMatchObject({ statusCode: 422 })
+      expect(await now(unknown)).toMatchObject({ oid: expect.stringMatching(/^bill:/), role: 'developer' })
+
+      await give(older, 'developer')
+      expect(await now(older)).toMatchObject({ oid: expect.stringMatching(/^bill:/), role: 'developer' })
+    } finally {
+      await t.db.execute(sql`TRUNCATE TABLE audit_event RESTART IDENTITY CASCADE`)
+      await t.client`DELETE FROM teammate WHERE id IN (${known}::uuid, ${unknown}::uuid, ${older}::uuid)`
+    }
+  })
+
   it('region admin modifying a RETIRED-role holder → 403 + role unchanged + no audit', async () => {
     await t.db.execute(sql`UPDATE teammate SET role = 'global-finops' WHERE id = ${devAId}::uuid`)
     const handler = await loadHandler()

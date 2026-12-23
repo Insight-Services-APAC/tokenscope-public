@@ -21,6 +21,8 @@ interface MailDiag {
     heldByCap: number | null
     heldByDailyLimit?: number | null
     deferred: number | null
+    setAside?: number | null
+    peopleSkipped?: number | null
     expired: number | null
     stoppedBy: { reason: MailStopReason; detail: string; route: 'acs' | 'smtp' } | null
   } | null
@@ -88,6 +90,8 @@ const run = computed(() => {
   if (r.heldByCap) parts.push(`${r.heldByCap} held by the five-a-day limit`)
   if (r.heldByDailyLimit) parts.push(`${r.heldByDailyLimit} held by the daily limit`)
   if (r.deferred) parts.push(`${r.deferred} waiting for the next run`)
+  if (r.setAside) parts.push(`${r.setAside} waiting an hour before the next try`)
+  if (r.peopleSkipped) parts.push(`mail for ${r.peopleSkipped} ${r.peopleSkipped === 1 ? 'person' : 'people'} could not be written`)
   if (r.expired) parts.push(`${r.expired} dropped after waiting two days`)
   return `Last run ${r.at ? fmtTimeAgo(r.at) : 'not finished'}: ${parts.join(', ')}.`
 })

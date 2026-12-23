@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { isPlatformAdmin } from '../../shared/auth/roles'
 import type {
@@ -7,13 +7,9 @@ import type {
   FinanceTrustRow,
 } from '../../shared/reports/finance-trust'
 import { shiftUtcDay } from '../../shared/reports/clock'
-import { laneListSql } from '../../shared/usage/vendor'
 import { PROVIDER_ARCHIVE_FLOOR_SQL } from '../usage/provider-retention'
-import {
-  COPILOT_UNCLASSIFIED_LANE,
-  GITHUB_ALL_CHARGEBACK_LANES,
-  GITHUB_FIREWALL_EXCLUSIONS,
-} from '../../shared/usage/github-surface'
+import { COPILOT_UNCLASSIFIED_LANE } from '../../shared/usage/github-surface'
+import { billRowsSql, type BillQuery } from '../usage/spend/billed'
 import type { BilledSettled } from '../billed/billed-settled'
 import type { FinanceBillCheck } from './finance'
 
@@ -67,6 +63,9 @@ interface GithubRow {
 
 // why(perf): one statement of scalar subqueries holds every read this section adds beyond the bill check, so the route stays inside the statement budget.
 export async function fetchFinanceTrustExtras(tx: Tx, start: string, end: string): Promise<FinanceTrustExtras> {
+  const month = { from: start, to: end, months: true }
+  const unhomed = (only: Pick<BillQuery, 'provider' | 'chargeable'>): SQL =>
+    billRowsSql({ basis: 'charged', window: month, ...only, scope: { where: sql`u.cost_owning_unit_id IS NULL` }, groupBy: ['provider'] })
   const [r] = [
     ...(await tx.execute<ExtrasRow>(sql`
       SELECT public.m365_usage_visible() AS m365_on,
@@ -93,17 +92,12 @@ export async function fetchFinanceTrustExtras(tx: Tx, start: string, end: string
                        ORDER BY SUM(cost_usd) DESC
                        LIMIT 20) g) AS github,
              (${start}::date < ${PROVIDER_ARCHIVE_FLOOR_SQL}) AS github_retired,
-             (SELECT COALESCE(SUM(charge_usd), 0)::text FROM v_finance_chargeback_month
-               WHERE cost_owning_unit_id IS NULL
-                 AND (tool NOT IN (${laneListSql(GITHUB_FIREWALL_EXCLUSIONS)}) OR tool IS NULL)
-                 AND period_month >= ${start}::date AND period_month < ${end}::date) AS anthropic_unallocated,
-             (SELECT COALESCE(SUM(charge_usd), 0)::text FROM v_finance_chargeback_month
-               WHERE cost_owning_unit_id IS NULL
-                 AND tool IN (${laneListSql(GITHUB_ALL_CHARGEBACK_LANES)}) AND tool <> ${COPILOT_UNCLASSIFIED_LANE}
-                 AND period_month >= ${start}::date AND period_month < ${end}::date) AS copilot_unallocated,
-             (SELECT COALESCE(SUM(charge_usd), 0)::text FROM v_finance_chargeback_month
-               WHERE tool = ${COPILOT_UNCLASSIFIED_LANE}
-                 AND period_month >= ${start}::date AND period_month < ${end}::date) AS copilot_unclassified`)),
+             (SELECT COALESCE(SUM(c.usd), 0)::text
+                FROM (${unhomed({ provider: 'anthropic' })}) c) AS anthropic_unallocated,
+             (SELECT COALESCE(SUM(c.usd), 0)::text
+                FROM (${unhomed({ provider: 'github', chargeable: true })}) c) AS copilot_unallocated,
+             (SELECT COALESCE(SUM(c.usd), 0)::text
+                FROM (${billRowsSql({ basis: 'charged', window: month, products: [COPILOT_UNCLASSIFIED_LANE], groupBy: ['product'] })}) c) AS copilot_unclassified`)),
   ]
   const rawGithub = r?.github ?? []
   const githubRows: GithubRow[] = typeof rawGithub === 'string' ? JSON.parse(rawGithub) : rawGithub
@@ -131,6 +125,8 @@ export interface FinanceTrustInput {
   settled: BilledSettled
   extras: FinanceTrustExtras
   role: string
+  // why(provider): people used Codex in the month and no OpenAI bill was read, so the picture must not be called complete.
+  openaiUnread?: boolean
 }
 
 const EPS = 0.005
@@ -337,10 +333,20 @@ export function buildFinanceTrust(input: FinanceTrustInput): FinanceTrust {
     headline = `TokenScope explains ${explainedPct}% of what the providers billed in ${month}. Still to fix: ${pending[0]!.label}.`
   }
 
+  const missed = bill.openai?.unreadDays?.length ?? 0
+  const complete = nothingMissing && !input.openaiUnread && missed === 0
+  if (input.openaiUnread) {
+    headline = nothingMissing && explainedPct !== null
+      ? `TokenScope explains ${explainedPct}% of the bills it can read in ${month}. It can't read OpenAI's.`
+      : `${headline} It can't read OpenAI's bill.`
+  } else if (bill.openai) {
+    headline = `${headline} OpenAI's priced usage is not in this check, because TokenScope does not read OpenAI's invoice.${missed ? ` It was not read in full for ${missed} ${missed === 1 ? 'day' : 'days'}.` : ''}`
+  }
+
   return {
     headline,
     explainedPct,
-    nothingMissing,
+    nothingMissing: complete,
     rows,
     givingBack: {
       text: "Your project cost, by day, tool and project and never by person, can be pulled into your own systems, so it can be joined to Microsoft's analytics on the project.",

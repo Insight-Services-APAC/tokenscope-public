@@ -22,6 +22,10 @@ export type BudgetLineSource = (typeof BUDGET_LINE_SOURCES)[number]
 export interface BudgetLineActivity {
   activity: string | null
   cost_usd: string
+  // why(invariant): to six decimals, for a subtotal over unpriced usage: a floor over amounts already rounded to the cent could pass what is known.
+  exact_usd: string
+  // why(invariant): true when some of the usage had no price, so cost_usd is a floor; with 0.00 the cost is unknown.
+  unpriced: boolean
 }
 
 export interface BudgetLineBasisPart {
@@ -45,8 +49,14 @@ export interface BudgetSpendLine {
   surface: string | null
   surface_label: string | null
   cost_usd: string
+  // why(invariant): true when some of the line's usage had no price, so cost_usd is a floor; with 0.00 the cost is unknown.
+  unpriced: boolean
+  // why(invariant): true when the whole line is priced and its amount is stated as 0.00 though it cost something, so it is not read as free.
+  under_cent: boolean
+  exact_usd: string
   tokens: number
   lifetime_cost_usd: string
+  lifetime_unpriced: boolean
   activities: BudgetLineActivity[]
   bases: BudgetLineBasisPart[]
   how: string
@@ -59,6 +69,8 @@ export interface BudgetSpendLinesResponse {
   more: boolean
   limit: number
   total_usd: string
+  // why(invariant): true when any line in the window, listed or not, has usage with no price, so total_usd is a floor.
+  total_unpriced: boolean
   listed_usd: string
   viewer: 'manager' | 'self'
 }

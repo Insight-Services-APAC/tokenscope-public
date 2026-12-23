@@ -1,14 +1,16 @@
 <script setup lang="ts">
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import { computed } from 'vue'
 import UiCard from '../../ui/Card.vue'
 import ChartRankedBar from '../charts/ChartRankedBar.client.vue'
 import UnallocatedRemediationLink from '../UnallocatedRemediationLink.vue'
 import { fmtUsd } from '../../../composables/useFormat'
+import { partialText } from '../charge-text'
 import { UNALLOCATED_KEY } from '#shared/reports/unallocated'
 
 const props = withDefaults(
   defineProps<{
-    rows: { key: string; label: string; value: number }[]
+    rows: { key: string; label: string; value: number | null; chargeIncomplete?: ChargeGap }[]
     canFixHoming?: boolean
     canSeeFinance?: boolean
   }>(),
@@ -16,8 +18,13 @@ const props = withDefaults(
 )
 
 const barRows = computed(() =>
-  props.rows.map((r) => ({ label: r.label, value: r.value, meta: r.key })),
+  props.rows.flatMap((r) => {
+    if (r.value === null) return []
+    const { text } = partialText(r.value, r.chargeIncomplete)
+    return [{ label: r.label, value: r.value, meta: r.key, ...(text ? { valueText: text } : {}) }]
+  }),
 )
+const notRanked = computed(() => props.rows.filter((r) => r.value === null).map((r) => r.label))
 const hasUnallocated = computed(() => props.rows.some((r) => r.key === UNALLOCATED_KEY && r.value !== 0))
 </script>
 
@@ -41,8 +48,11 @@ const hasUnallocated = computed(() => props.rows.some((r) => r.key === UNALLOCAT
         :value-format="(v) => fmtUsd(v)"
       />
     </ClientOnly>
-    <p v-else class="text-xs text-carbon-3 italic py-8 text-center" data-testid="regional-chargeback-empty">
+    <p v-else-if="!notRanked.length" class="text-xs text-carbon-3 italic py-8 text-center" data-testid="regional-chargeback-empty">
       No chargeback recorded for this region and period yet.
+    </p>
+    <p v-if="notRanked.length" class="mt-2 text-[12px] text-carbon-2" data-testid="regional-chargeback-not-ranked">
+      Not in the chart, because the amount is unknown: {{ notRanked.join(', ') }}.
     </p>
   </UiCard>
 </template>

@@ -6,6 +6,7 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { readValidated } from '../../../../utils/validated-body'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
+import { ensureRealIdentity } from '../../../../auth/ensure-real-identity'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { displayText } from '#shared/schemas/display-text'
 import { clientAddress } from '../../../../utils/client-address'
@@ -57,11 +58,15 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    // why(security): a place on the list given to a bare address would pass to whoever holds that address at the first sign-in, so it is tied to a directory account first.
+    const real = await ensureRealIdentity(tx, body.teammate_id, caller.teammateId, 'project-manager-grant')
+    const teammateId = real.teammateId
+
     let id: string | undefined
     try {
       const rows = await tx.execute<{ id: string }>(sql`
         INSERT INTO project_manager_grant (teammate_id, granted_by, note)
-        VALUES (${body.teammate_id}::uuid, ${caller.teammateId}::uuid, ${body.note ?? null})
+        VALUES (${teammateId}::uuid, ${caller.teammateId}::uuid, ${body.note ?? null})
         ON CONFLICT (teammate_id) WHERE revoked_at IS NULL DO NOTHING
         RETURNING id::text AS id
       `)
@@ -81,12 +86,12 @@ export default defineEventHandler(async (event) => {
       eventType: 'project-manager-granted',
       actorTeammateId: caller.teammateId,
       subjectKind: 'teammate',
-      subjectId: body.teammate_id,
-      payload: { grant_id: id, email: target.email, note: body.note ?? null },
+      subjectId: teammateId,
+      payload: { grant_id: id, email: real.email, note: body.note ?? null },
       ipAddress: ip,
       userAgent: ua,
     })
 
-    return { id, teammate_id: body.teammate_id }
+    return { id, teammate_id: teammateId }
   })
 })

@@ -4,6 +4,8 @@ export const RUN_STOPPING_REASONS: readonly MailRefusalReason[] = ['temporary', 
 
 export class MailRefusal extends Error {
   replyCode?: string
+  // why(invariant): a "not now" to one recipient is about that address until it repeats; a "not now" to the login, the sender or the connection is about the route.
+  oneRecipient = false
   constructor(
     readonly reason: MailRefusalReason,
     // why(security): detail is a status or error code only; the relay's reply text can echo the address or a credential.
@@ -16,7 +18,11 @@ export class MailRefusal extends Error {
 }
 
 export function stopsTheRun(e: unknown): e is MailRefusal {
-  return e instanceof MailRefusal && RUN_STOPPING_REASONS.includes(e.reason)
+  return e instanceof MailRefusal && !e.oneRecipient && RUN_STOPPING_REASONS.includes(e.reason)
+}
+
+export function setsTheMailAside(e: unknown): e is MailRefusal {
+  return e instanceof MailRefusal && e.oneRecipient && e.reason === 'temporary'
 }
 
 function numericCode(e: MailRefusal): string | null {

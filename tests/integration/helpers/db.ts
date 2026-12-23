@@ -172,6 +172,8 @@ export async function startTestDb(): Promise<TestDb> {
     .withUsername('tokenscope')
     .withPassword('tokenscope')
     .withAutoRemove(true)
+    // why(perf): a throwaway database survives no crash, so it skips the disk flushes, with the settings ci.yml uses.
+    .withCommand(['postgres', '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off'])
 
   const sessionLabel = process.env.TOKENSCOPE_TEST_SESSION ?? `pid-${process.pid}`
   builder = builder.withLabels({

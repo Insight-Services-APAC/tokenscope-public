@@ -1,5 +1,8 @@
 // @vitest-environment node
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as schema from '../../../drizzle/schema'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
@@ -102,7 +105,8 @@ describe('backfill endpoint (POST/GET)', () => {
     expect(res.externalRef).toBe('ent-bf')
     const [row] = await t.client<{ status: string; end_date: string }[]>`SELECT status, end_date::text AS end_date FROM reconciliation_backfill_request WHERE provider='github' AND external_ref='ent-bf'`
     expect(row!.status).toBe('pending')
-    expect(row!.end_date).toBe(daysAgo(0))
+    // why(provider): GitHub has no finished report for the day still running, so its window ends yesterday.
+    expect(row!.end_date).toBe(daysAgo(1))
   })
 
   it('rejects a non-admin (developer) with 403', async () => {
@@ -137,12 +141,25 @@ describe('backfill endpoint (POST/GET)', () => {
     await expect(backfillPost(ev({ method: 'POST', session: finops(), body: { targetKind: 'enterprise', targetId: entReconciledId, startDate: daysAgo(10) } }))).rejects.toMatchObject({ statusCode: 409 })
   })
 
-  it('accepts startDate == today (a valid 1-day window)', async () => {
-    const res = (await backfillPost(ev({ method: 'POST', session: finops(), body: { targetKind: 'enterprise', targetId: entReconciledId, startDate: daysAgo(0) } }))) as { status: string }
-    expect(res.status).toBe('pending')
+  it('GitHub: a backfill from yesterday is a valid 1-day window, and one for today only is refused with the reason and queues nothing', async () => {
+    const asked = (startDate: string) => backfillPost(ev({ method: 'POST', session: finops(), body: { targetKind: 'enterprise', targetId: entReconciledId, startDate } }))
+    await expect(asked(daysAgo(0))).rejects.toMatchObject({ statusCode: 400, data: { detail: expect.stringContaining(`Start on ${daysAgo(1)} or earlier`) } })
+    const none = await t.client`SELECT 1 FROM reconciliation_backfill_request`
+    expect(none).toHaveLength(0)
+    await asked(daysAgo(1))
     const [row] = await t.client<{ start_date: string; end_date: string }[]>`SELECT start_date::text AS start_date, end_date::text AS end_date FROM reconciliation_backfill_request WHERE external_ref='ent-bf'`
-    expect(row!.start_date).toBe(daysAgo(0))
-    expect(row!.end_date).toBe(daysAgo(0))
+    expect(row).toEqual({ start_date: daysAgo(1), end_date: daysAgo(1) })
+  })
+
+  it('Anthropic: a backfill still runs to today, and one for today only is still accepted', async () => {
+    const [org] = await t.db.insert(schema.providerOrg).values({ provider: 'anthropic', externalOrgId: 'org-bf-ant', displayName: 'BF Ant', reconciliationMode: 'reconciled', billing: 'tracked' }).returning()
+    try {
+      const res = (await backfillPost(ev({ method: 'POST', session: finops(), body: { targetKind: 'org', targetId: org!.id, startDate: daysAgo(0) } }))) as { startDate: string; endDate: string }
+      expect(res).toMatchObject({ startDate: daysAgo(0), endDate: daysAgo(0) })
+    } finally {
+      await t.client`DELETE FROM reconciliation_backfill_request`
+      await t.client`DELETE FROM provider_org WHERE id = ${org!.id}::uuid`
+    }
   })
 
   it('GET lists recent requests', async () => {
@@ -343,7 +360,7 @@ describe('reconciliation-backfill: a corrected Copilot day and the months it cha
   })
   afterEach(() => { ADAPTER_FACTORIES.github = realGithub })
 
-  it('15. a login-day GitHub did not return whole fails the backfill with the count', async () => {
+  it('15. a finished day GitHub did not return whole fails the backfill and is named', async () => {
     const day = daysAgo(10)
     injectAdapter(day, '34.00', { fail: true })
     await enqueueDay(day)
@@ -354,7 +371,51 @@ describe('reconciliation-backfill: a corrected Copilot day and the months it cha
     expect(res.unasserted).toBe(1)
     const [row] = await t.client<{ status: string; error: string }[]>`SELECT status, error FROM reconciliation_backfill_request WHERE external_ref = 'ent-bf'`
     expect(row!.status).toBe('failed')
-    expect(row!.error).toMatch(/^1 login-day/)
+    expect(row!.error).toBe(`GitHub did not return 1 day whole: ${day}. The usage it left out is unchanged in TokenScope; request the backfill again`)
+  })
+
+  it('migration 0272 cuts a queued request back to the last finished day and fails a running one whose incomplete days were not kept, keeping its count; a second run changes nothing', async () => {
+    const put = (provider: string, ref: string, status: string, start: string, end: string, cursor: string | null, unasserted: number) =>
+      t.client`INSERT INTO reconciliation_backfill_request (provider, target_kind, external_ref, start_date, end_date, status, cursor_date, unasserted)
+        VALUES (${provider}, ${provider === 'github' ? 'enterprise' : 'org'}, ${ref}, ${start}::date, ${end}::date, ${status}, ${cursor}::date, ${unasserted})`
+    await put('github', 'm-queued', 'pending', daysAgo(5), daysAgo(0), null, 0)
+    await put('github', 'm-running', 'running', daysAgo(5), daysAgo(0), daysAgo(2), 3)
+    await put('github', 'm-done', 'failed', daysAgo(5), daysAgo(0), null, 1)
+    await put('anthropic', 'm-ant', 'pending', daysAgo(5), daysAgo(0), null, 0)
+    const file = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../drizzle/migrations/0272_backfill_incomplete_days.sql'), 'utf8')
+    const rows = async () => [...(await t.client<{ ref: string; end: string; cur: string | null; n: number; status: string; again: boolean }[]>`
+      SELECT external_ref AS ref, end_date::text AS end, cursor_date::text AS cur, unasserted AS n, status, COALESCE(error LIKE '%request the backfill again', FALSE) AS again FROM reconciliation_backfill_request WHERE external_ref LIKE 'm-%' ORDER BY 1`)]
+    await t.client.unsafe(file)
+    const after = await rows()
+    expect(after).toEqual([
+      { ref: 'm-ant', end: daysAgo(0), cur: null, n: 0, status: 'pending', again: false },
+      { ref: 'm-done', end: daysAgo(0), cur: null, n: 1, status: 'failed', again: false },
+      { ref: 'm-queued', end: daysAgo(1), cur: null, n: 0, status: 'pending', again: false },
+      { ref: 'm-running', end: daysAgo(1), cur: daysAgo(2), n: 3, status: 'failed', again: true },
+    ])
+    await t.client.unsafe(file)
+    expect(await rows()).toEqual(after)
+  })
+
+  it('15. over several days and several worker runs, only the days that were not whole are named', async () => {
+    const bad = [daysAgo(12), daysAgo(10)]
+    ADAPTER_FACTORIES.github = (() => ({
+      pull: async () => [],
+      pullWithAssertions: async (w: { startDate: string }) => ({
+        lines: [],
+        assertions: { enterpriseRef: 'ent-bf', asserted: new Map(), failed: bad.includes(w.startDate) ? 3 : 0 } satisfies LoginDayAssertions,
+      }),
+    })) as unknown as typeof realGithub
+    await t.client`
+      INSERT INTO reconciliation_backfill_request (provider, target_kind, external_ref, display_name, start_date, end_date)
+      VALUES ('github', 'enterprise', 'ent-bf', 'BF Ent', ${daysAgo(13)}::date, ${daysAgo(9)}::date)`
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let res = await runReconciliationBackfill(t.db, { budgetMs: 0, billingClient: noBill })
+    for (let i = 0; i < 6 && res.status === 'running'; i++) res = await runReconciliationBackfill(t.db, { budgetMs: 0, billingClient: noBill })
+    warn.mockRestore()
+    expect(res).toMatchObject({ status: 'failed', unasserted: 6 })
+    const [row] = await t.client<{ error: string }[]>`SELECT error FROM reconciliation_backfill_request WHERE external_ref = 'ent-bf'`
+    expect(row!.error).toContain(`GitHub did not return 2 days whole: ${bad.join(', ')}. `)
   })
 
   it('15. a clean backfill runs the transform over its window and succeeds', async () => {

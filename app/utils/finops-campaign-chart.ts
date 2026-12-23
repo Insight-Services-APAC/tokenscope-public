@@ -18,7 +18,7 @@ export interface Scale {
 
 const NICE_STEPS = [1, 2, 2.5, 5, 10]
 
-function niceStep(span: number, count: number): number {
+export function niceStep(span: number, count: number): number {
   const raw = span / count
   const mag = 10 ** Math.floor(Math.log10(raw))
   const step = NICE_STEPS.find((s) => s * mag >= raw) ?? 10
@@ -50,12 +50,14 @@ export function valueScale(measure: CampaignMeasure, values: (number | null)[]):
   return { min, max, ticks }
 }
 
-// why(invariant): a day with no usage has no share, and most teams do not work weekends; the line runs across a weekend and a holiday beside it, and breaks where usage really stopped.
-const BRIDGED_IDLE_DAYS = 3
+// why(invariant): a day with no value has no point, and most teams do not work weekends; the line runs across a weekend and a holiday beside it, and breaks where the values really stopped.
+const BRIDGED_DAYS = 3
 
-export function polylineRuns(
-  points: SeriesPoint[],
-  key: 'audience' | 'rest',
+type DayValues<K extends string> = { day: string } & { [P in K]: number | null }
+
+export function polylineRuns<K extends string>(
+  points: readonly DayValues<K>[],
+  key: K,
   x: (day: string) => number,
   y: (v: number) => number,
 ): string[] {
@@ -63,9 +65,9 @@ export function polylineRuns(
   let current: string[] = []
   let lastDay: string | null = null
   for (const p of points) {
-    const v = p[key]
+    const v: number | null = p[key]
     if (v === null) continue
-    if (lastDay !== null && daysBetween(lastDay, p.day) - 1 > BRIDGED_IDLE_DAYS) {
+    if (lastDay !== null && daysBetween(lastDay, p.day) - 1 > BRIDGED_DAYS) {
       runs.push(current)
       current = []
     }
@@ -76,9 +78,9 @@ export function polylineRuns(
   return runs.map((r) => r.join(' '))
 }
 
-export function lastKnown(points: SeriesPoint[], key: 'audience' | 'rest'): { day: string; value: number } | null {
+export function lastKnown<K extends string>(points: readonly DayValues<K>[], key: K): { day: string; value: number } | null {
   for (let i = points.length - 1; i >= 0; i--) {
-    const v = points[i]![key]
+    const v: number | null = points[i]![key]
     if (v !== null) return { day: points[i]!.day, value: v }
   }
   return null

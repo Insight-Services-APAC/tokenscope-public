@@ -1,9 +1,18 @@
+import { codexLowerBoundUsd } from '#shared/usage/openai-surface'
 import type { UsdRange } from '#shared/finops/levers'
 import type { LicenceLeverRow, LicenceUnavailable } from '#shared/finops/opportunities'
 import { monthShort } from '#shared/format/month-words'
 
 export function usdWhole(n: number): string {
   return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
+}
+
+// why(invariant): a figure that leaves out usage with no price is a floor: rounded down, never up past what is known, and never "at least $0"
+export function usdWholeOrFloor(n: number, lowerBound: boolean | undefined): string {
+  if (!lowerBound) return usdWhole(n)
+  if (n >= 1) return `at least ${usdWhole(Math.floor(n))}`
+  const floor = codexLowerBoundUsd(n)
+  return floor === 0 ? 'Unknown' : `at least ${usdCents(floor)}`
 }
 
 export function formatRange(r: UsdRange | null | undefined): string {

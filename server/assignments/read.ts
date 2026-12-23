@@ -394,6 +394,7 @@ export interface ProjectAssignedLine extends AssignmentLabel {
   costUsd: number
   tokens: number
   lastEvent: string | null
+  unpriced: boolean
 }
 
 export interface ProjectAssignedOther {
@@ -401,6 +402,7 @@ export interface ProjectAssignedOther {
   costUsd: number
   tokens: number
   lastEvent: string | null
+  unpriced: boolean
 }
 
 export interface ProjectAssignedView {
@@ -430,6 +432,7 @@ export async function projectAssignedLines(
       costUsd: a.costUsd,
       tokens: a.tokens,
       lastEvent: a.lastEvent,
+      unpriced: a.unpriced === true,
     }
   })
   // why(security): hidden lines are ordered by start day and id, never by dollars, so the order cannot reveal a hidden amount.
@@ -458,6 +461,7 @@ export async function projectAssignedLines(
       costUsd: hidden.reduce((a, l) => a + l.costUsd, 0),
       tokens: hidden.reduce((a, l) => a + l.tokens, 0),
       lastEvent: hidden.reduce<string | null>((a, l) => (l.lastEvent && (!a || l.lastEvent > a) ? l.lastEvent : a), null),
+      unpriced: hidden.some((l) => l.unpriced),
     },
   }
 }

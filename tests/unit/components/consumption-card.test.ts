@@ -23,6 +23,21 @@ describe('the budget editor states an incomplete total as a lower bound', () => 
     expect(w.find('[data-testid="consumption-lower-bound"]').text()).toContain('no price yet')
   })
 
+  it('the bar takes a neutral colour below the warning level and tells a screen reader "at least"', () => {
+    const bar = (w: ReturnType<typeof card>) => w.find('[role="progressbar"]')
+    const low = bar(card({ usedUsd: 30.08, totalUsd: 100, lowerBound: true }))
+    expect(low.attributes('aria-valuetext')).toBe('at least 30%')
+    expect(low.html()).toContain('bg-carbon-3')
+    expect(low.html()).not.toContain('brand-harmony')
+    expect(bar(card({ usedUsd: 0, totalUsd: 100, lowerBound: true })).attributes('aria-valuetext')).toBe('Unknown share')
+    const over = bar(card({ usedUsd: 130, totalUsd: 100, lowerBound: true }))
+    expect(over.html()).toContain('to-rag-red')
+    expect(over.attributes('aria-valuetext')).toBe('at least 130%')
+    const exact = bar(card({ usedUsd: 30.08, totalUsd: 100 }))
+    expect(exact.html()).toContain('brand-harmony')
+    expect(exact.attributes('aria-valuetext')).toBeUndefined()
+  })
+
   it('a lower bound over the budget is still over it, by at least that much', () => {
     const w = card({ usedUsd: 130, totalUsd: 100, lowerBound: true })
     expect(w.find(badge).exists()).toBe(true)

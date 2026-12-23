@@ -21,7 +21,7 @@ describe('SELECTABLE_ROLES excludes every retired role', () => {
     expect(SELECTABLE_ROLES).not.toContain('admin')
   })
   it('keeps every other role', () => {
-    expect([...SELECTABLE_ROLES].sort()).toEqual(['developer', 'finops', 'manager', 'platform-admin'])
+    expect([...SELECTABLE_ROLES].sort()).toEqual(['developer', 'manager', 'platform-admin'])
   })
 })
 

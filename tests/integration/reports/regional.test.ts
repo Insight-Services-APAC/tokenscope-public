@@ -221,11 +221,11 @@ describe('GET /reports/region — RBAC scope matrix', () => {
     expect(r.kpis.genuineUsd).toBe(50)
   })
 
-  it('a region admin is forced to their own region; the ?region= param is IGNORED', async () => {
+  it('a region admin starts on their own region and can open another', async () => {
     const own = (await regionalHandler(ev(adminA(), 'month=2026-07'))) as unknown as RegionalResp
     expect(own.kpis.genuineUsd).toBe(50)
-    const widened = (await regionalHandler(ev(sess('admin', 'a', regionA), `month=2026-07&region=${regionB}`))) as unknown as RegionalResp
-    expect(widened.kpis.genuineUsd).toBe(50)
+    const other = (await regionalHandler(ev(adminA(), `month=2026-07&region=${regionB}`))) as unknown as RegionalResp
+    expect(other.kpis.genuineUsd).toBe(8)
   })
 
   it('platform-admin gets a picker and can switch to ANY region', async () => {
@@ -242,9 +242,11 @@ describe('GET /reports/region — RBAC scope matrix', () => {
     ).rejects.toMatchObject({ statusCode: 404 })
   })
 
-  it('anti-IDOR: a region admin drilling a FOREIGN-region `ou` → 403', async () => {
+  it('anti-IDOR: a manager drilling a FOREIGN-region `ou` → 403; a region admin may', async () => {
+    const r = (await regionalHandler(ev(adminA(), `ou=${unitB}&month=2026-07`))) as unknown as RegionalResp
+    expect(r.drill?.ouId).toBe(unitB)
     await expect(
-      regionalHandler(ev(adminA(), `ou=${unitB}`)),
+      regionalHandler(ev(sess('manager', 'a', regionA), `ou=${unitB}`)),
     ).rejects.toMatchObject({ statusCode: 403 })
   })
 
@@ -533,13 +535,13 @@ describe('GET /reports/meta — granted scopes + floors + copilot mode', () => {
     expect(m.region).toEqual({ landing: 'own-region', allRegions: false })
   })
 
-  it('an admin is granted region + cost-centre (NOT finance — D-Q5 global-only; no All-regions width)', async () => {
+  it('a region admin is granted region + cost-centre (NOT finance), every region included, starting on their own', async () => {
     const m = (await metaHandler(ev(adminA()))) as unknown as MetaResp
     expect(m.scopes).toEqual(expect.arrayContaining(['region', 'cost-centre']))
     expect(m.scopes).not.toContain('finance')
     expect(m.scopes).not.toContain('across')
     expect(m.scopes).not.toContain('regional')
-    expect(m.region).toEqual({ landing: 'own-region', allRegions: false })
+    expect(m.region).toEqual({ landing: 'own-region', allRegions: true })
   })
 
   it('platform-admin is granted every scope; floors span the lanes; copilot defaults to pool-utilisation', async () => {

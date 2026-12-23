@@ -49,8 +49,7 @@ function ev(query = 'month=2026-08') {
 
 type Page = {
   budget: { window_cost_usd: string; agent_cost_usd?: string }
-  agent?: { cost_usd: string; daily: { day: string; cost_usd: string }[]; still_filling: string[]; filling_estimate_usd: string }
-  hero: { deltas: { spend_pct: number | null; burn_pct: number | null; compare_days?: number | null } }
+  team: { change?: { members: Record<string, { change_pct: number | null }>; mover_sentence: string | null } }
 }
 const page = () => (projectPage as (e: never) => Promise<Page>)(ev())
 
@@ -109,11 +108,10 @@ afterEach(() => {
 })
 
 describe('one comparison on the project page (issue 985)', () => {
-  it('a one-member project: the spend tile and the team table give the same change, and no mover sentence', async () => {
+  it('a one-member project has its change on the row, and no mover sentence', async () => {
     await people('2026-08-08T10:00:00Z', '50.000000')
     try {
-      const p = (await page()) as Page & { team: { change?: { members: Record<string, { change_pct: number | null }>; mover_sentence: string | null } } }
-      expect(p.hero.deltas.spend_pct).toBe(0.5)
+      const p = await page()
       expect(p.team.change!.members[dev]!.change_pct).toBe(50)
       expect(p.team.change!.mover_sentence).toBeNull()
     } finally {
@@ -121,18 +119,6 @@ describe('one comparison on the project page (issue 985)', () => {
     }
   })
 
-  it('sub-cent spend: the settled side is read exactly, not the total less the still-filling day rounded to cents', async () => {
-    await people('2026-07-06T10:00:00Z', '0.001000')
-    await people('2026-08-06T10:00:00Z', '0.001000')
-    await people('2026-08-11T09:00:00Z', '0.006000')
-    try {
-      const p = await page()
-      expect(p.hero.deltas.compare_days).toBe(10)
-      expect(p.hero.deltas.spend_pct).toBe(0)
-    } finally {
-      await t.client`DELETE FROM attribution_record WHERE ts_event IN ('2026-07-06T10:00:00Z'::timestamptz, '2026-08-06T10:00:00Z'::timestamptz, '2026-08-11T09:00:00Z'::timestamptz)`
-    }
-  })
 })
 
 describe('the member project page and agent run cost', () => {
@@ -142,74 +128,14 @@ describe('the member project page and agent run cost', () => {
     const p = await page()
     expect(p.budget.window_cost_usd).toBe('100.00')
     expect(p.budget).not.toHaveProperty('agent_cost_usd')
-    expect(p).not.toHaveProperty('agent')
   })
 
-  it('on: the agent part rides beside the budget total, with its daily line', async () => {
+  it('on: the agent part rides beside the budget total', async () => {
     process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
     await costDay('2026-08-05', 40)
     await status('2026-08-10')
     const p = await page()
     expect(p.budget.window_cost_usd).toBe('140.00')
     expect(p.budget.agent_cost_usd).toBe('40.00')
-    expect(p.agent).toEqual({ cost_usd: '40.00', daily: [{ day: '2026-08-05', cost_usd: '40.0000' }], still_filling: [], filling_estimate_usd: '0.00' })
-  })
-
-  it('on: undelivered recent days are reported as still filling, with the outlook estimate', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-08-05', 40)
-    await status('2026-08-08')
-    const p = await page()
-    expect(p.agent!.still_filling).toEqual(['2026-08-09', '2026-08-10'])
-    expect(p.agent!.filling_estimate_usd).toBe('10.00')
-  })
-
-  it('on: unchanged people spend plus rising agent cost is a positive month-on-month change', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-08-05', 40)
-    await status('2026-08-10')
-    const p = await page()
-    expect(p.hero.deltas.spend_pct).toBe(0.4)
-  })
-
-  it('on: last month agent cost is part of the earlier side of the comparison', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-07-03', 50)
-    await costDay('2026-08-05', 40)
-    await status('2026-08-10')
-    const p = await page()
-    expect(p.hero.deltas.spend_pct).toBe(Number(((140 - 150) / 150).toFixed(4)))
-  })
-
-  it('on: agent cost after the last people event is not a growth on one side only', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-07-09', 40)
-    await costDay('2026-08-09', 40)
-    await status('2026-08-10')
-    const p = await page()
-    expect(p.hero.deltas.spend_pct).toBe(0)
-    expect(p.hero.deltas.burn_pct).toBe(0)
-  })
-
-  it('on: both sides cover the same settled days, so agent cost on any of them counts (issue 985)', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-07-03', 100)
-    await costDay('2026-08-05', 100)
-    await costDay('2026-08-09', 500)
-    await status('2026-08-10')
-    const p = await page()
-    expect(p.hero.deltas.spend_pct).toBe(Number(((100 + 100 + 500 - 200) / 200).toFixed(4)))
-    expect(p.hero.deltas.compare_days).toBe(10)
-  })
-
-  it('on: settled days after the last people event count on both sides, the still-filling day on neither (issue 985)', async () => {
-    process.env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL = ON
-    await costDay('2026-07-08', 50)
-    await costDay('2026-08-08', 100)
-    await costDay('2026-07-11', 300)
-    await costDay('2026-08-11', 300)
-    await status('2026-08-11')
-    const p = await page()
-    expect(p.hero.deltas.spend_pct).toBe(Number(((200 - 150) / 150).toFixed(4)))
   })
 })

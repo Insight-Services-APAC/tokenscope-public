@@ -114,7 +114,7 @@ describe('recording a month', () => {
                WHERE c.period_month = s.period_month AND (c.tool <> 'copilot-unclassified' OR c.tool IS NULL)) AS units
         FROM reporting_snapshot s WHERE s.period_month = ${MONTH + '-01'}::date`
     expect(row!.units_recorded).toBe(true)
-    expect(Number(row!.units)).toBeCloseTo(snapshot.chargeableUsd, 6)
+    expect(Number(row!.units)).toBeCloseTo(snapshot.chargeableUsd!, 6)
     expect(Number(row!.units)).toBeCloseTo(10, 2)
   })
 
@@ -183,6 +183,7 @@ describe('the delta', () => {
     expect(d.snapshot.chargeableUsd).toBeCloseTo(10, 2)
     expect(d.current.chargeableUsd).toBeCloseTo(15, 2)
     expect(d.deltaUsd!.chargeable).toBeCloseTo(5, 2)
+    expect(d.snapshot).not.toHaveProperty('chargeableIncomplete')
   })
 
   it('a verdict flip shows up even though neither total moved on its own', async () => {

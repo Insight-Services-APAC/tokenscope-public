@@ -7,6 +7,7 @@ import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { evaluateRoleChange, canAssignRole, canModifyHolderOf } from '../../../../auth/admin-guards'
 import { recordAuditEvent } from '../../../../db/audit'
+import { isUntiedOid, tieRowToAccount } from '../../../../auth/ensure-real-identity'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
 import { ROLES, isRole, isUngrantableRole, roleLabel, type Role } from '../../../../../shared/auth/roles'
 import { revokeInteractiveCredentialsOf } from '../../../../auth/emit-revocation'
@@ -16,6 +17,7 @@ const Body = z.object({
 })
 
 interface TargetRow extends Record<string, unknown> {
+  entra_oid: string
   id: string
   region_id: string
   email: string
@@ -37,7 +39,7 @@ export default defineEventHandler(async (event) => {
 
   const result = await withRequestRls(event, async (tx) => {
     const targetRows = await tx.execute<TargetRow>(sql`
-      SELECT id::text AS id, region_id::text AS region_id, email, role
+      SELECT id::text AS id, region_id::text AS region_id, email, role, entra_oid
       FROM teammate WHERE id = ${teammateId}::uuid LIMIT 1
     `)
     const target = [...targetRows][0]
@@ -104,6 +106,11 @@ export default defineEventHandler(async (event) => {
           reason: verdict.reason,
         },
       })
+    }
+
+    // why(security): a role given to a bare address would pass to whoever holds that address at the first sign-in, so it is tied to a directory account first; taking a role away needs no account.
+    if (newRole !== 'developer' && isUntiedOid(target.entra_oid)) {
+      await tieRowToAccount(tx, target.id, caller.teammateId, 'role-grant')
     }
 
     await recordAuditEvent(tx, {

@@ -29,7 +29,7 @@ export const PERSONAL_LENS_COPY: Readonly<Record<SpendLens, SpendLensCopy>> = {
     qualifier: 'billed',
     basis: 'chargeback · what cross-charges to your Business Unit · month to date',
     caption:
-      'What your usage cross-charges to your Business Unit. Anthropic bills per person, so this is your Anthropic chargeable spend. Copilot is billed pooled per Business Unit and has no per-person charge.',
+      'What your usage cross-charges to your Business Unit. Claude is billed per person. OpenAI is included only when your organisation charges its bill. Copilot is billed pooled per Business Unit and has no per-person charge.',
   },
 } as const
 

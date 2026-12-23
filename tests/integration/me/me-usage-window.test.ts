@@ -7,6 +7,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import usageHandler from '../../../server/api/v1/me/usage.get'
+import toolHandler from '../../../server/api/v1/me/usage/tool.get'
 import { getMyUsage } from '../../../server/utils/me-queries'
 
 let t: TestDb
@@ -428,25 +429,26 @@ describe('/me/usage — the chip operands follow the RESOLVED window (r3-M6)', (
 })
 
 describe('/me/usage — the new card legs + the D23 retirement (T24 server half)', () => {
-  it('carries residency / economics / model mix / engagement, window-scoped', async () => {
+  it('carries the model mix, and one tool\'s residency and engagement when it is opened, window-scoped', async () => {
     const p = (await usageHandler(ev('window=30&month=2026-07'))) as Payload
+    const claude = (await toolHandler(ev('tool=claude&month=2026-07'))) as Payload
+    for (const gone of ['context_residency', 'session_economics', 'engagement']) expect(gone in p, gone).toBe(false)
 
-    expect((p.context_residency as Payload).segments).toEqual([
+    expect((claude.context_residency as Payload).segments).toEqual([
       { band: '0-200k', costUsd: 6 },
       { band: '200k+', costUsd: 2 },
     ])
-    expect((p.session_economics as Payload).sessions).toBe(3)
-    expect((p.session_economics as Payload).arm).toBe('otel')
+    expect(claude.sessions).toBe(3)
     const mm = p.model_mix as Payload
     expect((mm.rows as Payload[]).map((r) => [r.key, r.cost_usd])).toEqual([
       ['claude-opus-5', '13.00'],
       ['claude-sonnet-5', '5.00'],
     ])
     expect(mm.total_usd).toBe('18.00')
-    const eng = p.engagement as Payload
-    expect(eng.claude).toMatchObject({ sessions: 3, active_days: 3, web_searches: 7 })
-    expect(eng.copilot).toBeNull()
-    expect(JSON.stringify(eng.claude)).not.toMatch(/loc/i)
+    expect(claude.claude).toMatchObject({ sessions: 3, active_days: 3, web_searches: 7 })
+    expect(JSON.stringify(claude.claude)).not.toMatch(/loc/i)
+    expect(p.copilot_reported).toBe(false)
+    expect(((await toolHandler(ev('tool=github-copilot&month=2026-07'))) as Payload).copilot).toBeNull()
   })
 
   it('the cache and aux legs are GONE; the kept legs survive', async () => {
@@ -499,8 +501,8 @@ describe('Codex provider-recorded remainder', () => {
   })
 })
 
-describe('/me/usage — engagement counts each tool’s own sessions', () => {
-  it('the Claude card counts Claude sessions only; Codex gets its own leg; none without Codex usage', async () => {
+describe('/me/usage/tool — counts each tool’s own sessions', () => {
+  it('an opened tool counts its own sessions only, by day and in all', async () => {
     const tool = async (name: string, rows: Array<{ conv: string | null; ts: string }>) => {
       const instanceId = randomUUID()
       await t.db.insert(schema.instanceAttestation).values({
@@ -534,8 +536,8 @@ describe('/me/usage — engagement counts each tool’s own sessions', () => {
         })
       }
     }
-    const before = (await usageHandler(ev('window=30&month=2026-03'))) as Payload
-    expect(before.engagement.codex).toBeUndefined()
+    const opened = async (name: string) => (await toolHandler(ev(`tool=${name}&month=2026-03`))) as Payload
+    expect(await opened('codex')).toMatchObject({ usd: '0.00', sessions: null, median_usd: null, models: [], days: [] })
 
     await tool('claude-code', [
       { conv: randomUUID(), ts: '2026-03-03T10:00:00.000Z' },
@@ -552,9 +554,11 @@ describe('/me/usage — engagement counts each tool’s own sessions', () => {
       { conv: randomUUID(), ts: '2026-03-09T10:00:00.000Z' },
     ])
 
-    const p = (await usageHandler(ev('window=30&month=2026-03'))) as Payload
-    expect(p.session_economics.sessions).toBe(8)
-    expect(p.engagement.claude.sessions).toBe(2)
-    expect(p.engagement.codex).toEqual({ sessions: 3, active_days: 2 })
+    const claude = await opened('claude')
+    expect([claude.sessions, claude.claude.sessions, claude.active_days]).toEqual([2, 2, 2])
+    expect((await opened('github-copilot')).sessions).toBe(3)
+    const codex = await opened('codex')
+    expect([codex.sessions, codex.active_days, codex.median_usd]).toEqual([3, 2, 1])
+    expect(codex.days.map((x: Payload) => [x.day, x.sessions, x.projects])).toEqual([['2026-03-09', 1, []], ['2026-03-08', 2, []]])
   })
 })

@@ -126,7 +126,8 @@ const showIdle = () => loadIdle()
         <template v-if="seatsRead.data.value.priced">Idle cost at your seat price for {{ seatsRead.data.value.month }}: estimated, indicative, never charged. <EstimatedBadge /></template>
         <template v-else>No seat price for {{ seatsRead.data.value.month }}, so no idle cost. Set one under Admin, Rate cards.</template>
       </p>
-      <div v-if="!seatsRead.data.value.namesHidden" class="mt-3">
+      <p v-if="!seatsRead.data.value.namesHidden && seatsRead.data.value.reportRefreshDate === null" class="text-xs text-carbon-3 mt-3" data-testid="m365-idle-unknown">Who holds an idle seat is not known: Microsoft’s last usage report was empty.</p>
+      <div v-else-if="!seatsRead.data.value.namesHidden" class="mt-3">
         <UiButton v-if="idle === null" size="sm" kind="ghost" :disabled="idleBusy" data-testid="m365-show-idle" @click="showIdle">Show idle seat holders</UiButton>
         <p v-if="idleError" class="text-xs text-rag-red" role="alert">{{ idleError }}</p>
         <form v-if="idle !== null && (idleTotal > idle.length || idleSearch)" class="flex gap-2 items-center mb-2" role="search" @submit.prevent="loadIdle()">
@@ -151,7 +152,7 @@ const showIdle = () => loadIdle()
       </div>
     </template>
 
-    <NuxtLink v-if="data.canOpenFullPage" to="/reporting/microsoft" class="inline-block mt-3 mr-4 text-xs font-semibold text-brand-harmony" data-testid="m365-open-full">See Microsoft 365 Copilot in full</NuxtLink>
+    <NuxtLink v-if="data.canOpenFullPage" to="/finops/microsoft" class="inline-block mt-3 mr-4 text-xs font-semibold text-brand-harmony" data-testid="m365-open-full">See Microsoft 365 Copilot in full</NuxtLink>
     <NuxtLink v-if="canSeeFinance" to="/reporting?scope=finance" class="inline-block mt-3 text-xs font-semibold text-brand-harmony">Microsoft 365 on Finance</NuxtLink>
   </UiCard>
 </template>

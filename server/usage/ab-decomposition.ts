@@ -14,8 +14,15 @@ import {
   GITHUB_USAGE_VIEW_TOOLS,
   COPILOT_CLI_TOOL,
   COPILOT_AGENT_TOOL,
+  COPILOT_LICENSE_LANE,
+  COPILOT_USAGE_LANE,
 } from '../../shared/usage/github-surface'
+import { BILL_PROVIDERS, OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
+import { laneListSql } from '../../shared/usage/vendor'
 import { liveOf } from './m365-lane'
+import { billRowsSql } from './spend/billed'
+import { chargeOf, incompleteFlag } from './spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
 
 export { AB_DECOMPOSITION_TERMS } from '../../shared/usage/ab-decomposition-terms'
 export type { AbDecompositionTermName } from '../../shared/usage/ab-decomposition-terms'
@@ -31,6 +38,8 @@ export interface AbDecompositionWindow {
 export interface AbDecompositionResult {
   sectionA: string
   sectionB: string
+  // why(invariant): set when OpenAI priced only part of section B, so B, the delta and the residual are only the priced part.
+  chargeIncomplete?: ChargeGap
   delta: string
   terms: Record<AbDecompositionTermName, string>
   residual: string
@@ -68,17 +77,19 @@ export async function computeAbDecomposition(
 
   consola.debug('[ab-decomposition] Computing for window', { startIso, endIso })
 
-  const [sectionARow] = await db.execute<{ total: string }>(sql`
-    SELECT COALESCE(SUM(cost_usd), 0)::numeric(14,6)::text AS total
+  const [sectionARow] = await db.execute<{ total: string; openai: string }>(sql`
+    SELECT COALESCE(SUM(cost_usd), 0)::numeric(14,6)::text AS total,
+           COALESCE(SUM(cost_usd) FILTER (WHERE tool IN (${laneListSql(BILL_PROVIDERS[OPENAI_BILL_PROVIDER].products)})), 0)::numeric(14,6)::text AS openai
     FROM ${liveOf('v_complete_usage')} AS v_complete_usage
     WHERE ts_event >= ${startIso}::timestamptz AND ts_event < ${endIso}::timestamptz
       AND tool IS DISTINCT FROM ${M365_COPILOT_TOOL}
   `)
   const sectionA = orZero(sectionARow?.total)
 
-  const [sectionBRow] = await db.execute<{ total: string; unhomed: string }>(sql`
+  const [sectionBRow] = await db.execute<{ total: string; unhomed: string; priced: boolean | null; unpriced: string | null }>(sql`
     SELECT COALESCE(SUM(m.chargeable_usd), 0)::numeric(14,6)::text AS total,
-           COALESCE(SUM(m.unhomed_usd), 0)::numeric(14,6)::text   AS unhomed
+           COALESCE(SUM(m.unhomed_usd), 0)::numeric(14,6)::text   AS unhomed,
+           bool_and(m.chargeable_priced) AS priced, SUM(m.chargeable_unpriced)::text AS unpriced
     FROM (${unhomedByMonthSql(startIso, endIso)}) m
   `)
   const sectionB = orZero(sectionBRow?.total)
@@ -89,16 +100,20 @@ export async function computeAbDecomposition(
   `)
   const delta = orZero(deltaRow?.delta)
 
+  const [openaiGapRow] = await db.execute<{ total: string }>(sql`
+    SELECT (COALESCE(SUM(b.usd), 0) - ${orZero(sectionARow?.openai)}::numeric(14,6))::numeric(14,6)::text AS total
+      FROM (${billRowsSql({ basis: 'charged', provider: OPENAI_BILL_PROVIDER, window: { from: startIso, to: endIso }, groupBy: ['product'] })}) b
+  `)
+  const openaiGap = orZero(openaiGapRow?.total)
+
   const nonCodeTools = [...NON_CODE_CLAUDE_TOOLS]
   const nonCodeToolsList = sql.join(
     nonCodeTools.map((t) => sql`${t}`),
     sql`, `,
   )
   const [nonCodeBRow] = await db.execute<{ total: string }>(sql`
-    SELECT COALESCE(SUM(bill_usd), 0)::numeric(14,6)::text AS total
-    FROM v_finance_bill_chargeback
-    WHERE tool IN (${nonCodeToolsList})
-      AND period_date >= ${startIso}::date AND period_date < ${endIso}::date
+    SELECT COALESCE(SUM(b.usd), 0)::numeric(14,6)::text AS total
+    FROM (${billRowsSql({ basis: 'charged', held: 'person', products: nonCodeTools, window: { from: startIso, to: endIso }, groupBy: ['product'] })}) b
   `)
   const [nonCodeARow] = await db.execute<{ total: string }>(sql`
     SELECT COALESCE(SUM(a.cost_usd), 0)::numeric(14,6)::text AS total
@@ -128,18 +143,14 @@ export async function computeAbDecomposition(
   const nonCodeSurfacesRaw = orZero(nonCodeRawRow?.total)
 
   const [licenceRow] = await db.execute<{ total: string }>(sql`
-    SELECT COALESCE(SUM(charge_usd), 0)::numeric(14,6)::text AS total
-    FROM v_finance_copilot_pool_chargeback
-    WHERE tool = 'copilot-license'
-      AND period_month >= ${startIso}::date AND period_month < ${endIso}::date
+    SELECT COALESCE(SUM(b.usd), 0)::numeric(14,6)::text AS total
+    FROM (${billRowsSql({ basis: 'charged', held: 'pool', products: [COPILOT_LICENSE_LANE], window: { from: startIso, to: endIso }, groupBy: ['product'] })}) b
   `)
   const licenceLanes = orZero(licenceRow?.total)
 
   const [copUsageBRow] = await db.execute<{ total: string }>(sql`
-    SELECT COALESCE(SUM(charge_usd), 0)::numeric(14,6)::text AS total
-    FROM v_finance_copilot_pool_chargeback
-    WHERE tool = 'copilot-usage'
-      AND period_month >= ${startIso}::date AND period_month < ${endIso}::date
+    SELECT COALESCE(SUM(b.usd), 0)::numeric(14,6)::text AS total
+    FROM (${billRowsSql({ basis: 'charged', held: 'pool', products: [COPILOT_USAGE_LANE], window: { from: startIso, to: endIso }, groupBy: ['product'] })}) b
   `)
   const [copUsageARow] = await db.execute<{ total: string }>(sql`
     SELECT COALESCE(SUM(cost_usd), 0)::numeric(14,6)::text AS total
@@ -275,6 +286,7 @@ export async function computeAbDecomposition(
     licenceLanes,
     copilotAgentUsage,
     copilotUsageGap,
+    openaiGap,
     quarantine,
     floor,
     chargebackExemptUsage,
@@ -305,6 +317,7 @@ export async function computeAbDecomposition(
   return {
     sectionA,
     sectionB,
+    ...incompleteFlag(chargeOf(sectionB, sectionBRow?.priced, sectionBRow?.unpriced)),
     delta,
     terms,
     residual,

@@ -71,7 +71,7 @@ async function remove(b: RepoBinding) {
   <div data-testid="manage-repositories-body">
     <h3 class="text-sm font-bold text-carbon mb-1">Repositories</h3>
     <p class="text-[11px] text-carbon-3 mb-3 leading-relaxed" data-testid="manage-repositories-note">
-      A repository belongs to one project at a time. A binding feeds the By repository card on the project page, and while the organisation's
+      A repository belongs to one project at a time. A binding feeds Copilot by repository on the project page, and while the organisation's
       auto-classification is on it places the project members' new work from the repository here. A change applies to new work only. Any member
       can bind a repository nobody has bound; only a manager or an admin can remove one.
     </p>

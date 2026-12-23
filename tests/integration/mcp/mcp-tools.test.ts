@@ -15,6 +15,9 @@ import tokenHandler from '../../../server/api/v1/oauth/token.post'
 import mcpHandler from '../../../server/api/v1/mcp/[...]'
 import { issueEmitCredential } from '../../../server/auth/emit-credential'
 import { refreshAccessToken } from '../../../server/auth/oauth'
+import { readMyUsage } from '../../../server/utils/me-queries'
+import { allowanceAskForUsage } from '../../../server/usage/allowance-ask'
+import type { AllowanceAsk } from '../../../shared/usage/allowance-ask'
 
 let t: TestDb
 let regionId: string
@@ -251,6 +254,24 @@ describe('MCP tools (authed, in-memory protocol)', () => {
     expect(Number(body.buckets[0]!.allocation_total_usd)).toBe(250)
     expect(Number(body.total_allocation_usd)).toBe(250)
     await client.close()
+  })
+
+  it('my_usage returns the shared allowance answer, from the caller\'s own read', async () => {
+    for (const who of [teammateId, otherTeammateId]) {
+      const client = await connectClient(bearerTeammate({ teammateId: who }))
+      const body = parseToolJson(await client.callTool({ name: 'my_usage', arguments: {} })) as {
+        month_to_date: string
+        base_allowance_usd: string
+        unallocated: { total_cost_usd: string }
+        allowance_ask: AllowanceAsk
+      }
+      const read = await readMyUsage(t.db as never, who)
+      expect(body.allowance_ask).toEqual(await allowanceAskForUsage(t.db as never, who, read))
+      expect(body.allowance_ask).toMatchObject({
+        month: body.month_to_date, allowance_usd: body.base_allowance_usd, total_usd: body.unallocated.total_cost_usd,
+      })
+      await client.close()
+    }
   })
 
   it('my_usage also returns the caller\'s own insights and trials, as My usage does', async () => {

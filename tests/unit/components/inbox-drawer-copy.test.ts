@@ -300,6 +300,7 @@ describe('inbox copy fixes (#587)', () => {
       expect(means).toBe(opsConditionMeaning(condition))
     }
     expect(opsConditionMeaning('worker:budget-alert')).toContain('budget-alert')
+    expect(opsConditionMeaning('worker:copilot-pool-bill', 'worker-partly-failing')).toMatch(/copilot-pool-bill still runs, but part of its work keeps failing/)
     expect(opsConditionMeaning('worker-duration')).toContain('can still finish')
     expect(opsConditionMeaning('attribution-stall')).toContain('cannot be measured')
     expect(opsConditionMeaning('attribution-stall')).not.toContain('still')

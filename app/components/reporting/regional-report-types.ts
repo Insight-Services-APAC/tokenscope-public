@@ -1,3 +1,4 @@
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import type { SpendLens } from '#shared/usage/lens'
 import type { RegionOption } from '../ui/RegionSelector.vue'
 import type { ScopePerPerson } from './scope-hero-types'
@@ -30,7 +31,9 @@ export interface RegionalReport {
   drill: { ouId: string; code: string; displayName: string } | null
   kpis: {
     genuineUsd: number
-    chargeableUsd: number
+    chargeableUsd: number | null
+    openaiChargeableUsd?: number | null
+    chargeIncomplete?: ChargeGap
     anthropicChargeableUsd: number
     tokens: number
     activeUsers: number
@@ -62,7 +65,7 @@ export interface RegionalReport {
     spendClass: SpendClass
     isDefault: boolean
   }[]
-  chargebackByCostCentre: { key: string; label: string; value: number }[]
+  chargebackByCostCentre: { key: string; label: string; value: number | null; chargeIncomplete?: ChargeGap }[]
   vendorSplit: { claudeUsd: number; copilotUsd: number; codexUsd: number; otherUsd: number } | null
   exceptions: {
     teammateId: string

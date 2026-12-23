@@ -71,3 +71,25 @@ export const openaiWorkspaceDailyUsage = pgTable(
     }).onDelete('cascade'),
   ],
 )
+
+export const openaiWorkspaceBillDay = pgTable(
+  'openai_workspace_bill_day',
+  {
+    connectionId: uuid('connection_id')
+      .notNull()
+      .references(() => providerEnterprise.id, { onDelete: 'cascade' }),
+    usageDay: date('usage_day').notNull(),
+    providerUserId: text('provider_user_id').notNull(),
+    billingPlan: text('billing_plan').notNull(),
+    totalCostUsd: numeric('total_cost_usd'),
+    codexCostUsd: numeric('codex_cost_usd'),
+    otherCostUsd: numeric('other_cost_usd'),
+    charged: boolean('charged').notNull().default(false),
+    pulledAt: timestamp('pulled_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.connectionId, t.usageDay, t.providerUserId] }),
+    index('openai_workspace_bill_day_day_idx').on(t.usageDay),
+    index('openai_workspace_bill_day_user_idx').on(t.connectionId, t.providerUserId),
+  ],
+)

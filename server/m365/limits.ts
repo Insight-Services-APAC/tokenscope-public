@@ -51,21 +51,23 @@ export async function pullLimits(db: Db, token: M365RunToken, call: Call): Promi
   const grouped = policies.filter((p) => p['@odata.type'] === '#microsoft.graph.selectedGroupsSpendingPolicy')
   const members = new Map<string, Set<string>>()
   let groups: 'none' | 'ok' | 'denied' | 'failed' = grouped.length === 0 ? 'none' : 'ok'
-  try {
-    for (const p of grouped) {
+  // why(invariant): a policy whose groups cannot be read keeps the members it had, so one bad group does not take everybody's limit away; the read is marked partial.
+  const unread: string[] = []
+  for (const p of grouped) {
+    try {
       const set = new Set<string>()
       for (const g of await need(db, token, 'policy_groups', await m365.policyGroups(p.id, call))) {
         for (const u of await need(db, token, 'policy_groups', await m365.groupUserIds(g.id, call))) set.add(u.id)
       }
       members.set(p.id, set)
+    } catch (e) {
+      if (!(e instanceof Stop)) throw e
+      if (e.outcome === 'throttled') return 'throttled'
+      groups = e.outcome === 'denied' ? 'denied' : 'failed'
+      unread.push(p.id)
     }
-    if (grouped.length > 0) await readGood(db, token, 'policy_groups')
-  } catch (e) {
-    if (!(e instanceof Stop)) throw e
-    if (e.outcome === 'throttled') return 'throttled'
-    groups = e.outcome === 'denied' ? 'denied' : 'failed'
-    members.clear()
   }
+  if (grouped.length > 0 && unread.length === 0) await readGood(db, token, 'policy_groups')
 
   const policyRows = policies.map((p) => ({
     id: p.id,
@@ -80,6 +82,10 @@ export async function pullLimits(db: Db, token: M365RunToken, call: Call): Promi
 
   await db.transaction(async (tx) => {
     await assertM365RunStillValid(tx, token)
+    const kept = [
+      ...(await tx.execute<{ policy_id: string; teammate_id: string }>(sql`
+        SELECT policy_id, teammate_id::text AS teammate_id FROM m365_policy_member WHERE policy_id = ANY(${sql.param(unread)}::text[])`)),
+    ]
     await tx.execute(sql`DELETE FROM m365_policy`)
     await tx.execute(sql`
       INSERT INTO m365_policy (id, kind, display_name, status, period_limit, per_user_limit, read_at)
@@ -101,6 +107,10 @@ export async function pullLimits(db: Db, token: M365RunToken, call: Call): Promi
         LEFT JOIN m365_person_map pm ON pm.ms_user_id = m.ms_user_id
         LEFT JOIN teammate t ON t.entra_oid = m.ms_user_id AND NOT t.provisional
        WHERE COALESCE(pm.teammate_id, t.id) IS NOT NULL
+      ON CONFLICT DO NOTHING`)
+    await tx.execute(sql`
+      INSERT INTO m365_policy_member (policy_id, teammate_id)
+      SELECT policy_id, teammate_id FROM jsonb_to_recordset(${JSON.stringify(kept)}::jsonb) AS k(policy_id text, teammate_id uuid)
       ON CONFLICT DO NOTHING`)
   })
   await recordRead(db, token, 'ok', groups, null)

@@ -276,6 +276,10 @@ database has a private endpoint and no public rule.
    left out, it is 1, January). Quarters and year to date follow it; an Admin can
    still change it later in Admin, Settings, Thresholds & lifecycle.
 
+   Optional: `param rateRefreshEnabled = false` turns off the daily read of list prices from a
+   public price file on the internet, and `param rateRefreshUrl` points it at your own copy
+   ([CONFIGURATION.md, Tuning](CONFIGURATION.md#tuning-all-optional-sensible-defaults)).
+
 5. **Wire the public host, sign-in and the workers.** In `my.bicepparam` set:
 
    ```
@@ -374,8 +378,9 @@ that combination before deploying anything.
 ### Additional prerequisites
 
 - **Outbound traffic.** The app and its worker jobs call Entra ID, Azure
-  Monitor, the provider APIs and (with Front Door Premium) the Front Door
-  endpoint; the build subnet reaches GitHub and base-image registries. Azure is
+  Monitor, the provider APIs, the public price file
+  (`raw.githubusercontent.com`, unless `rateRefreshEnabled = false`) and (with
+  Front Door Premium) the Front Door endpoint; the build subnet reaches GitHub and base-image registries. Azure is
   retiring default outbound access for new subnets, so give the Container Apps
   and build subnets a NAT gateway (`natGatewayId`) or a route through your
   firewall (`subnetRouteTableId`). A landing-zone NSG goes in

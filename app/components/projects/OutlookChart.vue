@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type { OutlookBudgetChange, OutlookChart } from '#shared/schemas/project-outlook'
 import { monthShort } from '#shared/format/month-words'
+import { useChartWidth } from '../../composables/useChartWidth'
 import { compactUsd } from '../ai-budget/chart-geometry'
 import { codexUsdText } from '../ai-budget/view-state'
 import { buildOutlookGeometry } from './outlook-geometry'
 
 const props = defineProps<{ chart: OutlookChart; usedUsd: string; budgetUsd: string | null; lowerBound?: boolean }>()
 
-const LAYOUT = { width: 560, height: 280, left: 52, right: 16, top: 18, bottom: 34 }
-const g = computed(() => buildOutlookGeometry(props.chart, LAYOUT))
-const baseY = LAYOUT.height - LAYOUT.bottom
-const todayLabelX = computed(() => (g.value.todayX > LAYOUT.width - 120 ? g.value.todayX - 8 : g.value.todayX + 8))
-const todayAnchor = computed(() => (g.value.todayX > LAYOUT.width - 120 ? 'end' : 'start'))
+const CHAR_PX = 6.6
+const LABEL_ABOVE = 12
+const LABEL_BELOW = 3
+const box = ref<HTMLElement | null>(null)
+const boxWidth = useChartWidth(box)
+const LAYOUT = computed(() => ({ width: Math.min(560, boxWidth.value), height: 280, left: 52, right: 16, top: 18, bottom: 34 }))
+const g = computed(() => buildOutlookGeometry(props.chart, LAYOUT.value))
+const baseY = computed(() => LAYOUT.value.height - LAYOUT.value.bottom)
 const wholeUsd = (v: string | number) => `$${Math.round(Number(v)).toLocaleString('en-US')}`
 // why(invariant): a lower bound is rounded down, never up past what is known, and under a dollar it keeps its cents or reads Unknown, so the label never says "at least $0".
 const spentLabel = (usd: number) => {
@@ -20,6 +24,23 @@ const spentLabel = (usd: number) => {
   return usd < 1 ? codexUsdText(usd, true) : `at least ${wholeUsd(Math.floor(usd))}`
 }
 const usedLabel = computed(() => spentLabel(Number(props.usedUsd)))
+const todayText = computed(() => `${usedLabel.value} ${props.chart.labels.today}`)
+// why(invariant): the label stands right of today's line, else left of it, else over it, wherever it is whole: a long amount on a narrow chart fits on neither side in the middle of a month.
+const todayLabel = computed(() => {
+  const x = g.value.todayX
+  const wide = todayText.value.length * CHAR_PX * 1.15
+  const edge = LAYOUT.value.width
+  if (x + 8 + wide <= edge) return { x: x + 8, anchor: 'start', left: x + 8 }
+  if (x - 8 - wide >= 0) return { x: x - 8, anchor: 'end', left: x - 8 - wide }
+  return { x: edge, anchor: 'end', left: edge - wide }
+})
+const flatBudgetText = computed(() => (props.budgetUsd ? `Budget ${wholeUsd(props.budgetUsd)}` : 'Budget'))
+// why(invariant): the budget's label goes under its line where it would run into today's label at the top of the chart.
+const flatBudgetY = computed(() => {
+  const over = (g.value.budgetY ?? 0) - 6
+  const right = LAYOUT.value.left + 4 + flatBudgetText.value.length * CHAR_PX * 1.1
+  return Math.abs(over - (LAYOUT.value.top + 10)) < LABEL_ABOVE + LABEL_BELOW && right > todayLabel.value.left ? over + 6 + LABEL_ABOVE + 2 : over
+})
 // why(invariant): a budget whose period ended or began was asked for and approved by nobody, so those cells stay empty and the change says what happened instead
 const periodEdge = (c: OutlookBudgetChange) => c.kind === 'ended' || c.kind === 'started'
 const askedWords = (c: OutlookBudgetChange) => (periodEdge(c) ? '' : c.via === 'request' ? (c.asked_by ?? 'not recorded') : 'no request, set directly')
@@ -40,16 +61,13 @@ const changeWords = (c: OutlookBudgetChange) =>
     ? `${c.label}: ${c.kind === 'ended' ? 'Budget period ended' : 'Budget period began'}, ${moved(c)}.`
     : `${c.label}: ${moved(c)}. Asked by: ${askedWords(c)}. Approved by: ${approvedWords(c)}.`
 const kindWords = (c: OutlookBudgetChange) => (c.kind === 'ended' ? 'Budget period ended' : c.kind === 'started' ? 'Budget period began' : '')
-const markAnchor = (x: number) => (x > LAYOUT.width - 150 ? 'end' : 'start')
-const CHAR_PX = 6.6
+const markAnchor = (x: number) => (x > LAYOUT.value.width - 150 ? 'end' : 'start')
 // why(invariant): a change on the chart's last day gets no label of its own: the axis already names that day and the list under the chart gives the amount, and a label there lands on the axis label
 const labelled = (c: OutlookBudgetChange) => c.x < props.chart.days_total - 1
 const markText = (c: OutlookBudgetChange) => `${signedUsd(c.amount_usd)}, ${c.label}`
 // why(invariant): a mark paints to 7.25 px (r 6 plus half its 2.5 stroke); labels keep a further 1.25 px clear of it
 const MARK_R = 6 + 2.5
-const LABEL_ABOVE = 12
-const LABEL_BELOW = 3
-const plotY = (y: number) => Math.min(baseY - LABEL_BELOW, Math.max(LAYOUT.top + LABEL_ABOVE, y))
+const plotY = (y: number) => Math.min(baseY.value - LABEL_BELOW, Math.max(LAYOUT.value.top + LABEL_ABOVE, y))
 // why(invariant): the line's "Budget" label takes the first place that touches no change mark and stays inside the plot: over its line at the right edge, then left of the marks there, then higher or lower at either, nearest first; with no such place it stays at the right edge inside the plot
 const budgetLabel = computed(() => {
   const end = g.value.budgetEnd
@@ -57,11 +75,11 @@ const budgetLabel = computed(() => {
   const text = `Budget ${wholeUsd(end.usd)}`
   const width = text.length * CHAR_PX * 1.1
   const marks = g.value.budgetMarks
-  const edge = LAYOUT.width - LAYOUT.right - 2
+  const edge = LAYOUT.value.width - LAYOUT.value.right - 2
   const fits = (right: number, y: number) =>
-    right - width >= LAYOUT.left + 2 &&
-    y - LABEL_ABOVE >= LAYOUT.top &&
-    y + LABEL_BELOW <= baseY &&
+    right - width >= LAYOUT.value.left + 2 &&
+    y - LABEL_ABOVE >= LAYOUT.value.top &&
+    y + LABEL_BELOW <= baseY.value &&
     marks.every((m) => m.x + MARK_R < right - width || m.x - MARK_R > right || m.y + MARK_R < y - LABEL_ABOVE || m.y - MARK_R > y + LABEL_BELOW)
   const home = end.y - 6
   let shifted = edge
@@ -69,7 +87,7 @@ const budgetLabel = computed(() => {
     if (m.x + MARK_R >= shifted - width && m.x - MARK_R <= shifted && m.y + MARK_R >= home - LABEL_ABOVE && m.y - MARK_R <= home + LABEL_BELOW) shifted = m.x - MARK_R - 2
   }
   const candidates: [number, number][] = [[edge, home], [shifted, home]]
-  for (let step = 1; step * 4 <= LAYOUT.height; step++) {
+  for (let step = 1; step * 4 <= LAYOUT.value.height; step++) {
     candidates.push([edge, home - step * 4], [edge, home + step * 4], [shifted, home - step * 4], [shifted, home + step * 4])
   }
   const [x, y] = candidates.find(([r, yy]) => fits(r, yy)) ?? [edge, plotY(home)]
@@ -84,13 +102,13 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
   const left = markAnchor(m.x) === 'end' ? m.x - 9 - width : m.x + 9
   const clear = (y: number) =>
     left + width <= label.left || left >= label.x || y + LABEL_BELOW <= label.y - LABEL_ABOVE || y - LABEL_ABOVE >= label.y + LABEL_BELOW
-  const inPlot = (y: number) => y - LABEL_ABOVE >= LAYOUT.top && y + LABEL_BELOW <= baseY
+  const inPlot = (y: number) => y - LABEL_ABOVE >= LAYOUT.value.top && y + LABEL_BELOW <= baseY.value
   return [above, m.y + 20, label.y - LABEL_ABOVE - LABEL_BELOW - 2].find((y) => clear(y) && inPlot(y)) ?? above
 }
 </script>
 
 <template>
-  <figure class="m-0" data-testid="outlook-chart">
+  <figure ref="box" class="m-0" data-testid="outlook-chart">
     <ul class="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-carbon-2 mb-2 list-none p-0" aria-label="Chart key">
       <li class="inline-flex items-center gap-1.5">
         <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="var(--color-brand-harmony, currentColor)" stroke-width="3" /></svg>
@@ -131,14 +149,14 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
       </g>
       <g v-else-if="g.budgetY !== null">
         <line :x1="LAYOUT.left" :x2="LAYOUT.width - LAYOUT.right" :y1="g.budgetY" :y2="g.budgetY" stroke="var(--color-brand-heart, currentColor)" stroke-width="2" stroke-dasharray="6 4" data-testid="outlook-budget-line" />
-        <text :x="LAYOUT.left + 4" :y="g.budgetY - 6" font-size="12" fill="var(--color-brand-heart, currentColor)">Budget {{ budgetUsd ? `$${Math.round(Number(budgetUsd)).toLocaleString('en-US')}` : '' }}</text>
+        <text :x="LAYOUT.left + 4" :y="flatBudgetY" font-size="12" fill="var(--color-brand-heart, currentColor)" data-testid="outlook-flat-budget">{{ flatBudgetText }}</text>
       </g>
       <path v-if="g.settledPath" :d="g.settledPath" fill="none" stroke="var(--color-brand-harmony, currentColor)" stroke-width="3" />
       <path v-if="g.partialPath" :d="g.partialPath" fill="none" stroke="var(--color-brand-harmony, currentColor)" stroke-width="3" stroke-dasharray="2 3" data-testid="outlook-partial" />
       <path v-if="g.forecastPath" :d="g.forecastPath" fill="none" stroke="var(--color-brand-harmony, currentColor)" stroke-width="3" stroke-dasharray="3 6" data-testid="outlook-forecast" />
       <circle :cx="g.todayDot.x" :cy="g.todayDot.y" r="5" fill="var(--color-brand-harmony, currentColor)" />
       <line :x1="g.todayX" :x2="g.todayX" :y1="LAYOUT.top" :y2="baseY" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="2 3" />
-      <text :x="todayLabelX" :y="LAYOUT.top + 10" :text-anchor="todayAnchor" font-size="12" font-weight="700" fill="currentColor">{{ usedLabel }} {{ chart.labels.today === 'today' ? 'today' : chart.labels.today }}</text>
+      <text :x="todayLabel.x" :y="LAYOUT.top + 10" :text-anchor="todayLabel.anchor" font-size="12" font-weight="700" fill="currentColor" data-testid="outlook-today">{{ todayText }}</text>
       <text :x="g.startX" :y="LAYOUT.height - 12" font-size="11" fill="currentColor" fill-opacity="0.75">{{ chart.labels.start }}</text>
       <text :x="g.endX" :y="LAYOUT.height - 12" text-anchor="end" font-size="11" fill="currentColor" fill-opacity="0.75">{{ chart.labels.end }}</text>
     </svg>

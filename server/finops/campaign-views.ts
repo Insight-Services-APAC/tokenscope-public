@@ -4,7 +4,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { teammate } from '../../drizzle/schema'
 import { finopsAnnotation, finopsCampaign, finopsCampaignResult } from '../../drizzle/schema/finops-campaign'
-import { FINOPS_MIN_GROUP, LEVER_NAMES } from '../../shared/finops/levers'
+import { CAMPAIGN_MIN_AUDIENCE, LEVER_NAMES } from '../../shared/finops/levers'
 import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
 import {
   MY_USAGE_DAYS_AFTER_DECISION,
@@ -22,7 +22,6 @@ import {
   type MeasureReading,
   type MyCampaignCard,
   type MyCampaignsBody,
-  type ShownAudience,
 } from '../../shared/finops/campaigns'
 import { toCampaignRow, type CampaignRow } from './campaign-rows'
 import { campaignMemberCount, campaignsContaining, describeAudience, describeCampaignAudiences } from './campaign-audience'
@@ -30,7 +29,6 @@ import { computeInSavepoint } from './campaign-result'
 import { readResultBody } from './campaign-result-body'
 import { campaignStarted, UNKNOWN_PERSON } from './campaign-store'
 import { finopsNotFound } from './guard'
-import { namedPeopleOn } from './opportunities'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -41,30 +39,16 @@ export const AUDIENCE_GONE =
   "This campaign's audience no longer exists (its region, Business Unit, project or manager was removed), so its result cannot be worked out."
 export const NOT_WORKED_OUT = 'The result of this campaign could not be worked out just now. Try again later.'
 export const NOT_STORED_BEFORE_ARCHIVE = 'No result was stored before this campaign was archived, so none is shown.'
-export const UNNAMED_REPORTING_LINE = 'A reporting line'
 
-// why(security): a reporting line is known by its manager, a person, so its label follows F1's named-people switch for every caller, Admins included: off, no manager is named.
-export function audienceLabel(ref: Pick<AudienceRef, 'kind' | 'id' | 'name' | 'gone'>, namedPeople: boolean): string {
-  if (ref.kind !== 'group' || ref.gone || ref.id === null) return ref.name
-  return namedPeople ? `Reporting line of ${ref.name}` : UNNAMED_REPORTING_LINE
+export function audienceLabel(ref: Pick<AudienceRef, 'kind' | 'id' | 'name' | 'gone'>): string {
+  return ref.kind !== 'group' || ref.gone || ref.id === null ? ref.name : `Reporting line of ${ref.name}`
 }
 
-// why(security): the manager's directory id names them as surely as their name does, so it goes out only where the name would.
-function shownAudience(audience: CampaignAudience, namedPeople: boolean): ShownAudience {
-  return audience.kind === 'group' && !namedPeople ? { kind: 'group', managerOid: null } : audience
-}
-
-function labelled(result: CampaignResult, namedPeople: boolean): CampaignResult {
-  const a = result.audience
-  const id = a.kind === 'group' && !namedPeople ? null : a.id
-  return { ...result, audience: { ...a, id, name: audienceLabel(a, namedPeople) } }
+function labelled(result: CampaignResult): CampaignResult {
+  return { ...result, audience: { ...result.audience, name: audienceLabel(result.audience) } }
 }
 
 const isGone = (result: CampaignResult | null): boolean => result?.audience.gone === true
-
-async function namesShownFor(db: Db, audiences: readonly CampaignAudience[]): Promise<boolean> {
-  return audiences.some((a) => a.kind === 'group') ? await namedPeopleOn(db) : false
-}
 
 export function campaignClock(clock: ServerClock): CampaignClock {
   return { today: clock.today, settledThrough: clock.settledThrough }
@@ -74,7 +58,6 @@ export function campaignSummary(
   row: CampaignRow,
   ownerName: string | null,
   clock: CampaignClock,
-  namedPeople: boolean,
 ): CampaignSummary {
   return {
     id: row.id,
@@ -87,7 +70,7 @@ export function campaignSummary(
     target: { value: row.targetValue, byDay: row.targetDay },
     startDay: row.startDay,
     decisionDay: row.decisionDay,
-    audience: shownAudience(row.audience, namedPeople),
+    audience: row.audience,
     owner: { teammateId: row.ownerTeammateId, name: ownerName ?? UNKNOWN_PERSON },
     locked: campaignStarted(row.startDay, clock.today),
     archivedAt: row.archivedAt,
@@ -106,13 +89,12 @@ export function listRow(
   cached: CampaignResult | null,
   audience: AudienceRef | null,
   clock: CampaignClock,
-  namedPeople: boolean,
 ): CampaignListRow {
   const usable = isGone(cached) ? null : cached
   const ref = usable?.audience ?? (isGone(cached) ? null : audience)
   return {
-    campaign: campaignSummary(row, ownerName, clock, namedPeople),
-    audienceName: ref ? audienceLabel(ref, namedPeople) : UNKNOWN_AUDIENCE,
+    campaign: campaignSummary(row, ownerName, clock),
+    audienceName: ref ? audienceLabel(ref) : UNKNOWN_AUDIENCE,
     members: ref?.members ?? null,
     dayIndex: campaignWindows(row.startDay, clock.settledThrough).dayIndex,
     latest: usable ? latestReading(usable) : null,
@@ -147,7 +129,6 @@ export async function campaignList(db: Db, serverClock: ServerClock): Promise<Ca
   const campaigns: CampaignListRow[] = []
   const archived: CampaignListRow[] = []
   const parsed = rows.map((hit) => ({ hit, row: toCampaignRow(hit.campaign) }))
-  const namedPeople = await namesShownFor(db, parsed.map((p) => p.row.audience))
   const withCache = parsed.map(({ hit, row }) => ({ hit, row, cached: readCached(row.id, hit.body) }))
   const live = await describeCampaignAudiences(
     db,
@@ -156,7 +137,7 @@ export async function campaignList(db: Db, serverClock: ServerClock): Promise<Ca
   )
   for (const { hit, row, cached } of withCache) {
     const audience = cached ? null : (live.get(row.id) ?? null)
-    const listed = listRow(row, hit.ownerName, cached, audience, clock, namedPeople)
+    const listed = listRow(row, hit.ownerName, cached, audience, clock)
     ;(row.archivedAt === null ? campaigns : archived).push(listed)
   }
   return { clock, campaigns, archived }
@@ -193,8 +174,7 @@ export async function campaignDetail(db: Db, id: string, serverClock: ServerCloc
     result = null
     unknown = AUDIENCE_GONE
   }
-  const namedPeople = await namesShownFor(db, [row.audience])
-  if (result) result = labelled(result, namedPeople)
+  if (result) result = labelled(result)
   const chart = campaignWindows(row.startDay, clock.settledThrough).chart
   const notes = await db
     .select({
@@ -218,7 +198,7 @@ export async function campaignDetail(db: Db, id: string, serverClock: ServerCloc
     .orderBy(asc(finopsAnnotation.day), asc(finopsAnnotation.createdAt), asc(finopsAnnotation.id))
   return {
     clock,
-    campaign: campaignSummary(row, hit.ownerName, clock, namedPeople),
+    campaign: campaignSummary(row, hit.ownerName, clock),
     result,
     resultUnknown: unknown,
     annotations: notes.map((n) => ({
@@ -251,7 +231,7 @@ export function myAudienceLabel(audience: CampaignAudience, cached: CampaignResu
 
 // why(security): the group's figures pool its members today; under five, one person's could be picked out, so the live count decides, not the count stored with the result.
 export function groupWithheld(cached: CampaignResult | null, membersNow: number): MyCampaignCard['groupWithheld'] {
-  if (membersNow < FINOPS_MIN_GROUP) return 'under-five'
+  if (membersNow < CAMPAIGN_MIN_AUDIENCE) return 'under-five'
   return cached === null || isGone(cached) ? 'no-result' : null
 }
 

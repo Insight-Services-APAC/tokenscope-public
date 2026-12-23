@@ -1,11 +1,12 @@
 import { shiftUtcDay, utcMonthEnd } from '../../shared/reports/clock'
 import { historiesAt, replayBudget, type BudgetState, type PoolAllocationHistory } from './budget-replay'
 import { resolveReportWindow } from '../reporting/params'
+import { centsUsd, partCents, toCents } from '../usage/spend/cents'
 import { formatMonthWords } from '../../shared/format/month-words'
 import { githubSurfaceAdapter } from '../../shared/usage/github-surface'
 import { M365_COPILOT_TOOL, MICROSOFT_LANE_LABEL } from '../../shared/usage/microsoft-surface'
 import { toolLabel } from '../../shared/usage/surface'
-import { AI_TOOL_LABEL } from '../../shared/usage/me-ai-budget'
+import { AI_TOOL_LABEL, aiToolClassOf } from '../../shared/usage/me-ai-budget'
 import { codexLowerBoundPct, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import {
   OUTLOOK_BASES,
@@ -49,8 +50,8 @@ export interface OutlookReads {
   budgetUsd: number
   budgetHistory?: readonly PoolAllocationHistory[]
   denseFrom?: string
-  kinds: readonly { activity: string | null; costUsd: number }[]
-  tools: readonly { tool: string; basis: string; costUsd: number }[]
+  kinds: readonly { activity: string | null; costUsd: number; unpriced?: boolean }[]
+  tools: readonly { tool: string; basis: string; costUsd: number; unpriced?: boolean }[]
   dollarsIncomplete: string | null
   agentIncomplete?: boolean
   incompleteReasons?: string[]
@@ -155,6 +156,8 @@ const money = (n: number): string => n.toFixed(2)
 export const atLeastWords = (n: number): string => `at least ${usdWords(n >= 100 ? Math.floor(n) : codexLowerBoundUsd(n))}`
 
 // why(invariant): with under one known cent, "at least $0" and "at least 0%" would read as a figure, so the spend is said not to be known, as the Codex card says Unknown.
+export const incompleteUnknownSentence = (name: string, when: string, leftOut: string): string => `${name}'s AI spend ${when} is not known yet. The total is incomplete, so ${leftOut}.`
+
 export function unknownSpendSentence(name: string, when: string, budgetUsd: number): string {
   return `${name}'s AI spend ${when} is not known yet: it has usage with no price. ${budgetUsd > 0 ? `Its AI budget for that time is ${usdWords(budgetUsd)}.` : 'No AI budget is set for that time.'}`
 }
@@ -164,7 +167,8 @@ function requestsClause(count: number): string {
 }
 
 function incompleteSentenceOf(name: string, sinceLabel: string, used: number, waiting: number, ended: boolean): string {
-  const parts = [`${name} has spent at least ${usdWords(used)} ${sinceLabel}. The total is incomplete, so no budget status or forecast is shown.`]
+  const leftOut = 'no budget status or forecast is shown'
+  const parts = [codexLowerBoundUsd(used) === 0 ? incompleteUnknownSentence(name, sinceLabel, leftOut) : `${name} has spent ${atLeastWords(used)} ${sinceLabel}. The total is incomplete, so ${leftOut}.`]
   if (waiting > 0 && !ended) parts.push(requestsClause(waiting))
   return parts.join(' ')
 }
@@ -248,6 +252,7 @@ export function buildOutlook(args: {
   // why(invariant): rule D11, the same gate Summary and the budget-alert worker apply: any known gap in the dollars (an unpriced Microsoft 365 month or an agent run cost gap) states no budget status, forecast or verdict.
   const incomplete = !!reads.agentIncomplete || !!reads.dollarsIncomplete
   const lowerBound = !incomplete && !!reads.lowerBound
+  const floored = (n: number): number => (incomplete || lowerBound ? codexLowerBoundUsd(n) : n)
 
   const agentDaily = reads.agent?.daily ?? new Map<string, number>()
   const stillFilling = new Set(reads.agent?.stillFilling ?? [])
@@ -288,7 +293,7 @@ export function buildOutlook(args: {
   const paceAt = (x: number) => (hasBudget && !incomplete ? (budget * x) / daysTotal : null)
   const table = marks.map((x) => ({
     label: dayWords(shiftUtcDay(frame.from, x - 1)),
-    spent_usd: money(lowerBound ? codexLowerBoundUsd(cum[x] ?? 0) : (cum[x] ?? 0)),
+    spent_usd: money(floored(cum[x] ?? 0)),
     pace_usd: paceAt(x) === null ? null : money(paceAt(x)!),
   }))
 
@@ -324,37 +329,49 @@ export function buildOutlook(args: {
       end: frame.kind === 'month' ? `month end, ${dayWords(frame.to, false)}` : `end, ${endLabel}`,
     },
     aria_label: incomplete
-      ? `${name}: AI spend ${sinceLabel} is at least ${usdWords(used)}, and the total is incomplete.`
+      ? `${name}: AI spend ${sinceLabel} is ${atLeastWords(used)}, and the total is incomplete.`
       : `${name}: AI spend ${sinceLabel} is ${spendUnknown ? 'not known yet' : lowerBound ? atLeastWords(used) : usdWords(used)} with ${timeGonePct}% of the ${frame.kind === 'month' ? 'month' : 'time'} gone${
       hasBudget || budgetSteps ? `, against a ${budgetWords} budget${budgetChanges.length > 0 ? ` that changed ${budgetChanges.length === 1 ? 'once' : `${budgetChanges.length} times`}` : ''}` : ', with no budget set'
     }${forecast !== null ? `, forecast ${usdWords(forecast)} at the end` : ''}.`,
     table,
   }
 
-  const by_kind: OutlookKindRow[] = reads.kinds
-    .map((k) => ({ activity: k.activity, label: k.activity ?? OUTLOOK_NO_KIND_LABEL, cost_usd: money(k.costUsd) }))
-    .sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd))
+  // why(invariant): kinds and tools are each cut to the people's total to the cent, so either list adds up to it; the tools are cut by the row the page shows and only then by their older names, as their models are, so a row and its models agree.
+  const cut = <T extends { usd: number }>(rows: T[], keyOf: (r: T) => string, total?: number) =>
+    toCents(rows, keyOf, total).map((r) => ({ ...r, usd: r.cents / 100, whole: r.usd, under: r.cents === 0 && r.usd > 0 }))
+  const by_kind: OutlookKindRow[] = cut(reads.kinds.map((k) => ({ activity: k.activity, label: k.activity ?? OUTLOOK_NO_KIND_LABEL, usd: k.costUsd, unpriced: k.unpriced === true })), (k) => k.label)
+    .map((k) => ({ activity: k.activity, label: k.label, cost_usd: money(k.unpriced ? codexLowerBoundUsd(k.whole) : k.usd), ...(k.unpriced ? { lower_bound: true as const } : k.under ? { under_cent: true as const } : {}) }))
+    .sort((x, y) => Number(y.cost_usd) - Number(x.cost_usd))
 
-  const toolMap = new Map<string, Map<OutlookBasis, number>>()
-  for (const r of reads.tools) {
-    const bases = toolMap.get(r.tool) ?? new Map<OutlookBasis, number>()
-    const b = basisOf(r.basis)
-    bases.set(b, (bases.get(b) ?? 0) + r.costUsd)
-    toolMap.set(r.tool, bases)
+  const sumBy = <T extends { usd: number }>(rows: readonly T[], keyOf: (r: T) => string): { key: string; usd: number }[] => {
+    const sums = new Map<string, number>()
+    for (const r of rows) sums.set(keyOf(r), (sums.get(keyOf(r)) ?? 0) + r.usd)
+    return [...sums].map(([key, usd]) => ({ key, usd }))
   }
-  const by_tool: OutlookToolRow[] = [...toolMap.entries()]
-    .map(([tool, bases]) => ({
-      tool,
-      label: projectToolLabel(tool),
-      total: [...bases.values()].reduce((a, v) => a + v, 0),
-      bases: OUTLOOK_BASES.filter((b) => (bases.get(b) ?? 0) !== 0).map((b) => ({
-        basis: b,
-        label: OUTLOOK_BASIS_LABEL[b],
-        cost_usd: money(bases.get(b)!),
-      })),
-    }))
-    .sort((a, b) => b.total - a.total)
-    .map(({ total, ...row }) => ({ ...row, total_usd: money(total) }))
+  const byKey = (r: { key: string }): string => r.key
+  const toolRows = reads.tools.map((r) => ({ tool: r.tool, basis: basisOf(r.basis), usd: r.costUsd, unpriced: r.unpriced === true }))
+  const unpricedTools = new Set(reads.tools.filter((r) => r.unpriced).map((r) => r.tool))
+  const by_tool: OutlookToolRow[] = cut(sumBy(toolRows, (r) => aiToolClassOf(r.tool)), byKey)
+    .flatMap((c) => cut(sumBy(toolRows.filter((r) => aiToolClassOf(r.tool) === c.key), (r) => r.tool), byKey, c.usd))
+    .map(({ key: tool, usd }) => {
+      const mine = toolRows.filter((r) => r.tool === tool)
+      const floor = unpricedTools.has(tool)
+      const bases = partCents(sumBy(mine, (r) => r.basis), byKey, usd, floor)
+      const whole = mine.reduce((n, r) => n + r.usd, 0)
+      return {
+        tool,
+        label: projectToolLabel(tool),
+        total_usd: money(floor ? codexLowerBoundUsd(whole) : usd),
+        ...(floor ? { lower_bound: true as const } : usd === 0 && whole > 0 ? { under_cent: true as const } : {}),
+        bases: OUTLOOK_BASES.flatMap((basis) => {
+          const at = bases.find((x) => x.key === basis)
+          // why(invariant): a way in that brought only usage with no price is listed, and reads Unknown.
+          const listed = at && (at.cents !== 0 || mine.some((r) => r.basis === basis && r.unpriced))
+          return listed ? [{ basis, label: OUTLOOK_BASIS_LABEL[basis], cost_usd: centsUsd(at.cents) }] : []
+        }),
+      }
+    })
+    .sort((x, y) => Number(y.total_usd) - Number(x.total_usd))
 
   const requestTotal = (pending ?? []).reduce((a, r) => a + Number(r.amount_usd), 0)
   // why(invariant): a request is an amount a month and an approved one becomes a top-up from this UTC month to the end of the baseline in force now, so it adds that amount in each frame month from this one on that the baseline overlaps; with none, approving does not help this frame and nothing is claimed.
@@ -370,7 +387,7 @@ export function buildOutlook(args: {
           leaves_line: leavesLine(frame.kind, pending.length, requestTotal, leaves),
         }
 
-  const parts = reads.agent ? partsOf(reads.kinds, reads.agent) : null
+  const parts = reads.agent ? partsOf(reads.kinds, reads.agent, !!reads.agentIncomplete) : null
   return {
     project: { id: args.project.id, code: args.project.code, display_name: name, ended },
     frame: {
@@ -386,7 +403,7 @@ export function buildOutlook(args: {
       ...(args.rangeNote ? { range_note: rangeNoteOf(frame) } : {}),
     },
     sentence,
-    used_usd: money(lowerBound ? codexLowerBoundUsd(used) : used),
+    used_usd: money(floored(used)),
     budget_usd: hasBudget ? money(budget) : null,
     used_pct: usedPct,
     time_gone_pct: timeGonePct,
@@ -570,13 +587,15 @@ function tableMarks(frame: OutlookFrame, daysGone: number, daysTotal: number): n
 }
 
 // why(invariant): the parts are the same dollars as the total, grouped, so they add up to it: each kind of work lands in exactly one part, a kind not in the list lands in "kind of work not given", and the agents' run cost is its own part.
-export function partsOf(kinds: OutlookReads['kinds'], agent: NonNullable<OutlookReads['agent']>): CostPartRow[] {
+export function partsOf(kinds: OutlookReads['kinds'], agent: NonNullable<OutlookReads['agent']>, agentIncomplete = false): CostPartRow[] {
+  const floors = new Set<string>(agentIncomplete ? ['run'] : [])
   const sums = { build: 0, support: 0, run: agent.runUsd, 'not-given': 0 }
   for (const k of kinds) {
     const p = partOfKind(k.activity, agent.mapping)
     sums[p === 'not-given' ? 'not-given' : p] += k.costUsd
+    if (k.unpriced) floors.add(p)
   }
-  return (['build', 'support', 'run', 'not-given'] as const).map((part) => ({ part, label: COST_PART_LABEL[part], cost_usd: money(sums[part]) }))
+  return (['build', 'support', 'run', 'not-given'] as const).map((part) => ({ part, label: COST_PART_LABEL[part], cost_usd: money(floors.has(part) ? codexLowerBoundUsd(sums[part]) : sums[part]), ...(floors.has(part) ? { lower_bound: true as const } : sums[part] > 0 && money(sums[part]) === '0.00' ? { under_cent: true as const } : {}) }))
 }
 
 function agentPace(

@@ -63,6 +63,8 @@ export interface FeedProject {
 export interface FeedNotOnAProject {
   anthropic_usd: string
   github_usd: string
+  openai_usd?: string | null
+  openai_complete?: boolean
   billed_usd: string
   github_chargeback_enabled: boolean
   github_partial_months: string[]

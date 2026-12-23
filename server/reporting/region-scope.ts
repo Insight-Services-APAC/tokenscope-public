@@ -59,7 +59,7 @@ export async function resolveRegionRequest(
     const { session, grants } = await requireReportScope(event, tx, 'region', {
       width: 'all-regions',
     })
-    const grant = regionScopeGrant(grants)
+    const grant = regionScopeGrant(grants, session.role)
     return {
       width: 'all-regions',
       grant,
@@ -70,14 +70,13 @@ export async function resolveRegionRequest(
   const caller = await requireRole(
     event,
     'developer',
-    'finops',
     'manager',
     'admin',
     'platform-admin',
   )
   // why(rbac): gate the tab first; a caller with regional false holds no region, and resolveRegionalScope would give them the home region.
   const { grants } = await requireReportScope(event, tx, 'region', { width: 'region' })
-  const grant = regionScopeGrant(grants)
+  const grant = regionScopeGrant(grants, caller.role)
   const scope = await resolveRegionalScope(
     tx,
     caller,

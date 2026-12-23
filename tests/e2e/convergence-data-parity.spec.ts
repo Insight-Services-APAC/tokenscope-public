@@ -12,8 +12,7 @@ test.describe('Convergence — data parity across surfaces', () => {
     const hero = page.locator('[data-testid="hero-summary"]')
     await expect(hero).toContainText('$12,710.00')
     await expect(hero).toContainText('$12,500.00')
-    await expect(hero).toContainText('102% of allocated')
-    await expect(page.locator('[data-testid="hero-status"]')).toHaveText('Over')
+    await expect(page.locator('[data-testid="pace-CSL-AII"]')).toHaveText('Over')
 
     await expect(page.locator('main')).not.toContainText('vs last month')
 

@@ -199,7 +199,7 @@ describe('GET /admin/diagnostics/ab-decomposition', () => {
     type VisRes = {
       visibility: {
         personas: { key: string; label: string; scopes: string[] }[]
-        elevated: { teammates: number; operational: number; finance: number }
+        elevated: { teammates: number; operational: number; finance: number; finops: number }
       }
     }
     const res = (await handler(
@@ -220,17 +220,17 @@ describe('GET /admin/diagnostics/ab-decomposition', () => {
     expect(gfoScopes).toContain('Region (all regions + every region)')
     expect(gfoScopes).toContain('Business Units (all)')
     expect(gfoScopes).toContain('Finance (whole company)')
-    expect(res.visibility.elevated).toEqual({ teammates: 0, operational: 0, finance: 0 })
+    expect(res.visibility.elevated).toEqual({ teammates: 0, operational: 0, finance: 0, finops: 0 })
   })
 
   it('elevated counts ACTIVE grants live — the one fact baselineGrants cannot show', async () => {
     await t.client`INSERT INTO report_access_grant (teammate_id, permission, granted_by)
-      VALUES (${adminId}::uuid, 'operational', NULL), (${adminId}::uuid, 'finance', NULL)`
+      VALUES (${adminId}::uuid, 'operational', NULL), (${adminId}::uuid, 'finance', NULL), (${adminId}::uuid, 'finops', NULL)`
     try {
       const res = (await handler(
         ev({ session: sess('platform-admin', adminId), query: { from: '2026-05' } }),
-      )) as { visibility: { elevated: { teammates: number; operational: number; finance: number } } }
-      expect(res.visibility.elevated).toEqual({ teammates: 1, operational: 1, finance: 1 })
+      )) as { visibility: { elevated: { teammates: number; operational: number; finance: number; finops: number } } }
+      expect(res.visibility.elevated).toEqual({ teammates: 1, operational: 1, finance: 1, finops: 1 })
     } finally {
       await t.client`DELETE FROM report_access_grant WHERE teammate_id = ${adminId}::uuid`
     }

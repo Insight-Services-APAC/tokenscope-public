@@ -30,7 +30,6 @@ let couB = ''
 let adminId = ''
 let ownerId = ''
 let plainDevId = ''
-let finopsRoleId = ''
 let finopsId = ''
 let platformId = ''
 let finopsOwnerId = ''
@@ -131,7 +130,6 @@ beforeAll(async () => {
   adminId = await mkTeammate(regionA, couA, 'admin@a.test', 'admin')
   ownerId = await mkTeammate(regionA, couA, 'owner@a.test', 'developer')
   plainDevId = await mkTeammate(regionA, couA, 'plaindev@a.test', 'developer')
-  finopsRoleId = await mkTeammate(regionA, couA, 'finopsrole@a.test', 'finops')
   finopsId = await mkTeammate(regionA, couA, 'finops@a.test', 'platform-admin')
   platformId = await mkTeammate(regionA, couA, 'platform@a.test', 'platform-admin')
   finopsOwnerId = await mkTeammate(regionA, couA, 'finopsowner@a.test', 'platform-admin')
@@ -183,19 +181,6 @@ describe('the endpoint matrix — persona × grant state', () => {
     await forbidden(projectDepth(ev(plainDevSess(), 'month=2026-07', { code: 'RV-PROJ' })))
   })
 
-  it('the FinOps role keeps a developer\'s own-region report and its export', async () => {
-    await clearGrants()
-    const s = { teammateId: finopsRoleId, email: 'finopsrole@a.test', displayName: 'FR', role: 'finops', regionId: regionA, orgPath: 'a', issuedAt: new Date().toISOString() } as unknown as Session
-    await ok(regionIndex(ev(s, 'month=2026-07')))
-    await ok(acrossDrivers(ev(s, 'month=2026-07')))
-    await ok(reportsExport(ev(s, 'scope=region&report=drivers&month=2026-07')))
-    await expectAll(regionCallsAll(s), false)
-    await expectAll(financeCalls(s), false)
-    await forbidden(regionIndex(ev(s, `month=2026-07&ou=${couB}`)))
-    await forbidden(reportsExport(ev(s, `scope=region&report=drivers&month=2026-07&ou=${couB}`)))
-    await forbidden(reportsExport(evAll(s, 'scope=region&report=drivers&month=2026-07')))
-  })
-
   it('owner (developer + active cou_owner), no grants: old "standard" owner expectations', async () => {
     await clearGrants()
     await expectAll(regionCallsAll(ownerSess()), false)
@@ -216,14 +201,20 @@ describe('the endpoint matrix — persona × grant state', () => {
     await ok(projectDepth(ev(session(), 'month=2026-07', { code: 'RV-PROJ' })))
   }
 
-  it('admin (region admin), no grants: own region + owned BUs, but NOT whole-company or finance', async () => {
+  it('admin (region admin), no grants: every region, Business Unit and project, but NOT the finance pack', async () => {
     await clearGrants()
-    await expectAll(regionCallsAll(adminSess()), false)
+    await expectAll(regionCallsAll(adminSess()), true)
     await ok(regionIndex(ev(adminSess(), 'month=2026-07')))
-    await expectAll(financeCalls(adminSess()), false)
-    await ok(costCentresIndex(ev(adminSess(), 'month=2026-07')))
+    await ok(regionIndex(ev(adminSess(), `month=2026-07&region=${regionB}`)))
+    await ok(regionIndex(ev(adminSess(), `month=2026-07&region=${regionB}&ou=${couB}`)))
+    await ok(costCentreDrill(ev(adminSess(), 'month=2026-07', { ccId: couB })))
+    const list = (await costCentresIndex(ev(adminSess(), 'month=2026-07'))) as unknown as { cards: { id: string }[] }
+    expect(list.cards.map((c) => c.id)).toEqual(expect.arrayContaining([couA, couB]))
     await ok(teammateDrill(ev(adminSess(), `src=cc:${couA}&month=2026-07`, { id: subjectId })))
     await ok(projectDepth(ev(adminSess(), 'month=2026-07', { code: 'RV-PROJ' })))
+    await ok(projectDepth(ev(adminSess(), 'month=2026-07', { code: 'RV-FOREIGN' })))
+    await ok(reportsExport(ev(adminSess(), `scope=region&report=drivers&month=2026-07&region=${regionB}`)))
+    await expectAll(financeCalls(adminSess()), false)
   })
 
   it('platform-admin, no grants: FULL company access by role', async () => {
@@ -250,6 +241,14 @@ describe('the endpoint matrix — persona × grant state', () => {
     expect(m.scopes).toEqual(['region', 'cost-centre', 'finance'])
     expect(m.defaultScope).toBe('region')
     expect(m.region).toEqual({ landing: 'all-regions', allRegions: true })
+    expect(m.permissions).toBeUndefined()
+  })
+
+  it('/reports/meta, region admin with no grant: every region on offer, starting on their own, and no finance tab', async () => {
+    await clearGrants()
+    const m = (await metaHandler(ev(adminSess()))) as unknown as MetaShape
+    expect(m.scopes).toEqual(['region', 'cost-centre'])
+    expect(m.region).toEqual({ landing: 'own-region', allRegions: true })
     expect(m.permissions).toBeUndefined()
   })
 
@@ -283,7 +282,7 @@ describe('the endpoint matrix — persona × grant state', () => {
     await expectAll(financeCalls(plainDevSess()), false)
   })
 
-  it('admin (region admin) + operational: the grant WIDENS a region-bound role cross-region', async () => {
+  it('admin (region admin) + operational: the same reach as the role alone, and still no finance pack', async () => {
     await clearGrants()
     await grantReportAccess(t.client, adminId, 'operational')
     try {
@@ -297,12 +296,12 @@ describe('the endpoint matrix — persona × grant state', () => {
     }
   })
 
-  it('admin (region admin) + finance: reaches the finance pack, and STAYS region-bound elsewhere', async () => {
+  it('admin (region admin) + finance: adds the finance pack to every region', async () => {
     await clearGrants()
     await grantReportAccess(t.client, adminId, 'finance')
     try {
       await expectAll(financeCalls(adminSess()), true)
-      await expectAll(regionCallsAll(adminSess()), false)
+      await expectAll(regionCallsAll(adminSess()), true)
       await ok(regionIndex(ev(adminSess(), 'month=2026-07')))
     } finally {
       await clearGrants()
@@ -317,9 +316,13 @@ describe('the endpoint matrix — persona × grant state', () => {
     await ok(regionIndex(ev(plainDevSess(), 'month=2026-07')))
   })
 
-  it('plain dev + both: the full set', async () => {
+  it.each([
+    ['operational and finance', ['operational', 'finance']],
+    ['finops alone', ['finops']],
+    ['all three', ['operational', 'finance', 'finops']],
+  ] as const)('plain dev + %s: the full set', async (_name, permissions) => {
     await clearGrants()
-    await grantReportAccess(t.client, plainDevId)
+    await grantReportAccess(t.client, plainDevId, ...permissions)
     await expectAll(regionCallsAll(plainDevSess()), true)
     await expectAll(financeCalls(plainDevSess()), true)
     await ok(costCentresIndex(ev(plainDevSess(), 'month=2026-07')))
@@ -327,7 +330,7 @@ describe('the endpoint matrix — persona × grant state', () => {
     await ok(projectDepth(ev(plainDevSess(), 'month=2026-07', { code: 'RV-PROJ' })))
   })
 
-  it('platform-admin + both (the backfill-equivalent state): old org-wide expectations, byte-identical', async () => {
+  it('platform-admin + every grant (the backfill-equivalent state): old org-wide expectations, byte-identical', async () => {
     await clearGrants()
     await grantReportAccess(t.client, finopsId)
     await expectAll(regionCallsAll(finopsSess()), true)
@@ -509,7 +512,8 @@ describe('sg-L11 successor: DROP TABLE report_access_grant → degrade to the RO
     await ok(regionIndex(evAll(finopsSess(), 'month=2026-07')))
     await ok(financeIndex(ev(finopsSess(), 'month=2026-06')))
     await ok(regionIndex(ev(adminSess(), 'month=2026-07')))
-    await forbidden(regionIndex(evAll(adminSess(), 'month=2026-07')))
+    await ok(regionIndex(evAll(adminSess(), 'month=2026-07')))
+    await forbidden(regionIndex(evAll(plainDevSess(), 'month=2026-07')))
     await forbidden(financeIndex(ev(adminSess(), 'month=2026-06')))
   })
 })

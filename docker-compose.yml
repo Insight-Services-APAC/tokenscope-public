@@ -21,6 +21,10 @@
 #     AZURE_TENANT_ID: <tenant id>
 #     AZURE_CLIENT_ID: <service principal application id>
 #     AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET}   # from your shell or an env file, never written here
+#
+# Optional list price refresh (docs/CONFIGURATION.md, Tuning), on unless turned off. In the same service of your own:
+#     NUXT_RATE_REFRESH_ENABLED: 'false'   # no internet access, or you keep the rate cards by hand
+#     NUXT_RATE_REFRESH_URL: https://<host>/<path>/model_prices_and_context_window.json   # your own copy of the price file
 
 name: tokenscope
 

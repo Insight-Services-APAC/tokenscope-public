@@ -30,6 +30,10 @@ export interface UsageDaySession {
   first_at: string
   last_at: string
   cost_usd: string
+  // why(invariant): present when some of the session's usage on this day has no price, so its amounts are floors.
+  incomplete?: true
+  // why(invariant): it cost something, though its cents came out at zero, so it never reads as $0.00.
+  under_cent?: true
   projects: UsageDayProjectPart[]
   windows: UsageDayWindow[]
 }
@@ -39,5 +43,10 @@ export interface UsageDayResponse {
   still_filling: boolean
   sessions: UsageDaySession[]
   total_usd: string
+  // why(invariant): the day's own amount, the one the chart shows; what it holds beyond the sessions came from a provider's record.
+  day_usd: string
+  day_incomplete?: true
+  // why(invariant): what the day holds beyond the sessions listed. With some of it unpriced it is a floor of its own, cut from the exact amounts: the difference of two floors could claim a cent that is not known.
+  rest_usd: string
   truncated: boolean
 }

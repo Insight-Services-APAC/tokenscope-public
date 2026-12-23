@@ -3,6 +3,7 @@ import { getCurrentInstance } from 'vue'
 import { CODEX_LABEL, CODEX_TOOL } from '#shared/usage/openai-surface'
 import { toolLabel } from '#shared/usage/surface'
 import { githubSurfaceAdapter } from '#shared/usage/github-surface'
+import { microsoftSurfaceAdapter } from '#shared/usage/microsoft-surface'
 import { formatMonthWords } from '#shared/format/month-words'
 
 const EM_DASH = '—'
@@ -159,6 +160,12 @@ export function fmtUtcDay(day: string | null | undefined, opts: { year?: boolean
   }, ms)
 }
 
+export function fmtUtcDayLong(day: string): string {
+  const ms = Date.parse(`${day.slice(0, 10)}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return day
+  return formatMonthWords('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }, ms)
+}
+
 export function fmtSpanDuration(firstIso: string | null | undefined, lastIso: string | null | undefined): string {
   const a = parseInstantMs(firstIso)
   const b = parseInstantMs(lastIso)
@@ -207,9 +214,15 @@ const GITHUB_TOOL_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
   githubSurfaceAdapter.lanes.flatMap((l) => l.tools.map((t) => [t, l.label])),
 )
 
+const MICROSOFT_TOOL_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  microsoftSurfaceAdapter.lanes.flatMap((l) => l.tools.map((t) => [t, l.label])),
+)
+
 export function clientMeta(tool: string): { icon: string; name: string } {
   const t = (tool || '').toLowerCase()
   if (t === CODEX_TOOL) return { icon: 'simple-icons:openai', name: CODEX_LABEL }
+  const ms = MICROSOFT_TOOL_LABELS[t]
+  if (ms) return { icon: 'logos:microsoft-icon', name: ms }
   const gh = GITHUB_TOOL_LABELS[t]
   if (gh) return { icon: 'logos:github-copilot', name: gh }
   if (t.includes('copilot') || t === 'cop') return { icon: 'logos:github-copilot', name: 'Copilot' }

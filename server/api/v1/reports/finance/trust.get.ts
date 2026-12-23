@@ -7,6 +7,7 @@ import { withReportCache, identityKey, normalizedQuery } from '../../../../repor
 import { resolveReportWindow, DATE_REGEX } from '../../../../reporting/params'
 import { fetchFinanceBillCheck, fetchFinanceMicrosoft, lastCompleteMonth } from '../../../../reporting/finance'
 import { buildFinanceTrust, fetchFinanceTrustExtras } from '../../../../reporting/finance-trust'
+import { codexUsageBetween } from '../../../../ai-budget/forecast-loader'
 import { billedSettled } from '../../../../billed/billed-settled'
 import { MONTH_REGEX } from '../../../../utils/period'
 import { requestClock } from '../../../../utils/request-clock'
@@ -53,12 +54,13 @@ export default defineEventHandler(async (event) => {
       withRequestRls(event, async (tx) => {
         const extras = await fetchFinanceTrustExtras(tx, start, end)
         // why(perf): the extras statement already says whether Microsoft is visible, so the bill check skips its own tenant probe and the Microsoft read runs once, only when it is.
-        const bill = await fetchFinanceBillCheck(tx, win, { microsoft: false })
+        const bill = await fetchFinanceBillCheck(tx, win, { microsoft: false, today: clock.today })
         if (extras.m365On) {
           const microsoft = await fetchFinanceMicrosoft(tx, start, end)
           if (microsoft) bill.microsoft = microsoft
         }
         const settled = await billedSettled(tx, now, { from: start, to: end })
+        const codex = bill.openai ? null : await codexUsageBetween(tx, start, end)
         return {
           ...buildFinanceTrust({
             windowLabel: windowLabel(win.monthStr, win.from, win.to),
@@ -67,6 +69,7 @@ export default defineEventHandler(async (event) => {
             settled,
             extras,
             role: session.role,
+            openaiUnread: codex !== null && (codex.usd !== 0 || codex.unpriced),
           }),
         }
       }),

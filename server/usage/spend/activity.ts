@@ -2,6 +2,7 @@ import { sql, type SQL } from 'drizzle-orm'
 import { activityKey, activityLabel } from '../activity-key'
 import { ladderSharesSql } from '../ladder'
 import { num } from '../complete-spend'
+import { rowLeavesOutPriceSql } from '../m365-lane'
 import { PROVIDER_CAPABILITIES } from '../../../shared/usage/provider-capabilities'
 import { byUsdDesc, foldGroups, readFloor, readGroups, type SpendTx } from './core'
 import type { SpendQuery, SpendResult, SpendRow } from './types'
@@ -43,7 +44,7 @@ export async function spendByActivity(tx: SpendTx, q: SpendQuery): Promise<Spend
   if (q.scope.projectIds?.length === 0) return { rows: [], floor: await readFloor(tx, q.window, q.archivedThrough) }
   const dflt = REVIEW.defaultActivity
   const [raw, floor] = await Promise.all([
-    readGroups(tx, q, { activity: activityKey(sql`u.activity`) }, 'plain', sql`TRUE`, {}, {
+    readGroups(tx, q, { activity: activityKey(sql`u.activity`) }, 'plain', sql`TRUE`, { unpriced: rowLeavesOutPriceSql() }, {
       label: activityLabel(sql`g.d_activity`),
       ...(dflt ? { dflt_label: activityLabel(sql`${dflt}::text`), review_usd: defaultableReviewSql(q) } : {}),
     }),
@@ -56,6 +57,8 @@ export async function spendByActivity(tx: SpendTx, q: SpendQuery): Promise<Spend
     label: g.dims.activity ? (g.outer.label ?? g.dims.activity) : NO_ACTIVITY_LABEL,
     dims: { activity: g.dims.activity },
   }))
+  const gaps = new Set(raw.filter((g) => g.agg.unpriced === 'true').map((g) => g.dims.activity ?? NO_ACTIVITY_KEY))
+  for (const r of rows) if (gaps.has(r.key)) r.leavesOutPrice = true
 
   const none = rows.find((r) => r.key === NO_ACTIVITY_KEY)
   const moved = dflt && none ? Math.min(reviewUsd, none.usd) : 0
@@ -104,11 +107,11 @@ export async function spendDefaultActivityMove(tx: SpendTx, q: SpendQuery): Prom
 }
 
 // why(invariant): only money moves, and no more than the row with no kind of work holds, so the default changes a row's kind and never the total.
-export function applyDefaultActivityMove<T extends { activity: string | null; costUsd: number }>(
+export function applyDefaultActivityMove<T extends { activity: string | null; costUsd: number; unpriced?: boolean }>(
   kinds: readonly T[],
   move: DefaultActivityMove | null,
-): Array<{ activity: string | null; costUsd: number }> {
-  const out = kinds.map((k) => ({ activity: k.activity, costUsd: k.costUsd }))
+): Array<{ activity: string | null; costUsd: number; unpriced?: boolean }> {
+  const out: Array<{ activity: string | null; costUsd: number; unpriced?: boolean }> = kinds.map((k) => ({ activity: k.activity, costUsd: k.costUsd, ...(k.unpriced ? { unpriced: true } : {}) }))
   const none = out.find((k) => k.activity === null)
   const m = move && none ? Math.min(move.usd, none.costUsd) : 0
   if (!move || !none || m <= 0) return out
@@ -116,5 +119,5 @@ export function applyDefaultActivityMove<T extends { activity: string | null; co
   const target = out.find((k) => k.activity === move.label)
   if (target) target.costUsd += m
   else out.push({ activity: move.label, costUsd: m })
-  return out.filter((k) => k.activity !== null || k.costUsd !== 0)
+  return out.filter((k) => k.activity !== null || k.costUsd !== 0 || k.unpriced === true)
 }

@@ -196,7 +196,12 @@ export function newCodeFiles(base, git = gitDefault) {
           .filter(Boolean),
       )
     const vsBase = changed(base, 'HEAD')
-    if (base === 'origin/main') return [...vsBase]
+    if (base === 'origin/main') {
+      const leftMain = git(['merge-base', base, 'HEAD'])
+      if (!leftMain) return null
+      const own = changed(leftMain, 'HEAD')
+      return [...vsBase].filter((f) => own.has(f))
+    }
     const forkPoint = git(['merge-base', base, 'origin/main'])
     if (!forkPoint) return null
     const mainChanged = changed(forkPoint, 'origin/main')
@@ -234,14 +239,18 @@ function judge(command, extra = {}) {
   const newCode = newCodeFiles(base)
   const newRisk = Array.isArray(newCode) ? newCode.filter(isRiskPath) : null
   const text = existsSync(ledger) ? readFileSync(ledger, 'utf8') : ''
+  const head = codeFingerprint('HEAD')
+  const reviewed = reviewedFingerprints(text)
+  // why(perf): each earlier review costs a git process and the hook has 20 s, so the newest are tried first and none when this exact code is reviewed.
+  const earlier = () => parseLedger(text).map((e) => e.sha).filter(Boolean).reverse()
   const d = decide({
     command,
-    head: codeFingerprint('HEAD'),
+    head,
     base: codeFingerprint(base),
-    reviewed: reviewedFingerprints(text),
+    reviewed,
     newCode,
     newRisk,
-    coveredEarlier: newRisk?.length ? earlierReviewCovers(parseLedger(text).map((e) => e.sha).filter(Boolean), newRisk) : false,
+    coveredEarlier: newRisk?.length && !reviewed.has(head) ? earlierReviewCovers(earlier(), newRisk) : false,
     ...extra,
   })
   return { d, base, newCode, newRisk }

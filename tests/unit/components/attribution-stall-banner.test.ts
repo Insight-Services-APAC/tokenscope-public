@@ -20,6 +20,13 @@ describe('UiAttributionStallBanner', () => {
     expect(banner.attributes('role')).toBe('status')
   })
 
+  it('a check that failed says so, and names no instant', () => {
+    const w = mount(AttributionStallBanner, { props: { stall: { readFailed: true } } })
+    expect(w.get('[data-testid="attribution-stall-banner"]').text()).toBe(
+      "Couldn't check whether all your usage has arrived. Recent spend may be missing from these figures.",
+    )
+  })
+
   it('renders NOTHING on null — the banner auto-clears with the signal', () => {
     const w = mount(AttributionStallBanner, { props: { stall: null } })
     expect(w.find('[data-testid="attribution-stall-banner"]').exists()).toBe(false)

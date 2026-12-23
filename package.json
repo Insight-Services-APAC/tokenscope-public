@@ -1,6 +1,6 @@
 {
   "name": "tokenscope",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "private": true,
   "type": "module",
   "description": "TokenScope — Usage-Based Token Attribution Platform (Insight). Slogan: Trust the developer. Track every token. Let the budget do the teaching.",
@@ -63,7 +63,7 @@
     "consola": "^3.4.2",
     "drizzle-orm": "^0.45.4",
     "echarts": "^6.1.0",
-    "nodemailer": "^10.6.2",
+    "nodemailer": "^10.6.11",
     "nuxt": "^4.7.1",
     "nuxt-echarts": "^1.1.0",
     "nuxt-oidc-auth": "1.0.0-beta.13",

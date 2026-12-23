@@ -10,6 +10,7 @@ import DateRangeControl from './DateRangeControl.vue'
 import LaneToggle from './LaneToggle.vue'
 import UsageOnlyCard from './UsageOnlyCard.vue'
 import ChargebackSplitCard from './ChargebackSplitCard.vue'
+import { openaiProvisional } from './charge-text'
 import ChargebackTrendCard from './ChargebackTrendCard.vue'
 import ReportHeaderNotes from './ReportHeaderNotes.vue'
 import ExportCsvButton from './ExportCsvButton.vue'
@@ -191,7 +192,7 @@ function openingGroups(r: NonNullable<typeof props.report>, chargeback: boolean)
   if (drill.value) return []
   if (chargeback) {
     if (r.copilot?.partialMonthUnavailable === true) return []
-    return r.chargebackByCostCentre.map((g) => ({ label: g.label, value: g.value, isDefault: g.key === '__unallocated' }))
+    return r.chargebackByCostCentre.map((g) => ({ label: g.label, value: g.value, incomplete: Boolean(g.chargeIncomplete), isDefault: g.key === '__unallocated' }))
   }
   return r.practices.map((g) => ({ label: g.label, value: g.value, isDefault: g.isDefault || g.key === 'unattributed' }))
 }
@@ -205,6 +206,7 @@ const openingSentence = computed(() => {
     name: r.budgetCoverage?.scopeLabel ?? r.drill?.displayName ?? r.region?.displayName ?? 'This region',
     lens: chargeback ? 'chargeback' : 'usage',
     totalUsd: chargeback ? r.kpis.chargeableUsd : r.kpis.genuineUsd,
+    incomplete: chargeback && Boolean(r.kpis.chargeIncomplete),
     changePct: range ? null : chargeback ? r.kpis.chargeMomDeltaPct : r.kpis.momDeltaPct,
     activeUsers: r.kpis.activeUsers,
     monthLabel: monthLabel(r.meta.month),
@@ -378,6 +380,7 @@ function driversDrillable(row: DriverRow): DrillTarget | null {
           <ChargebackSplitCard
             :split="report.chargebackProviderSplit"
             :donut="chargebackDonut"
+            :openai-provisional="openaiProvisional(report.meta)"
             :lane-mode="chargebackLaneMode"
           />
           <slot name="chargeback-aside" />

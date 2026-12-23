@@ -110,6 +110,7 @@ describe('OpsAlertReason — the CLOSED reason vocabulary (D1)', () => {
         'coverage-unknown-bearer-fresh',
         'workers-failing',
         'worker-failing',
+        'worker-partly-failing',
         'near-dispatch-budget',
         'ingestion-near-cap',
         'items-aged',

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { consola } from 'consola'
+import { DrizzleQueryError } from 'drizzle-orm/errors'
 import { classifyProbeError, describeError } from '../../../server/utils/redact-probe-error'
 
 afterEach(() => {
@@ -14,6 +15,18 @@ function syntheticConnectionError(code: string, host: string, port: number): Err
 function syntheticPostgresError(code: string, message: string, extra: Record<string, unknown> = {}): Error {
   return Object.assign(new Error(message), { name: 'PostgresError', code, ...extra })
 }
+
+describe('describeError on a failed statement', () => {
+  it('names the statement and the cause, never the parameters', () => {
+    const err = new DrizzleQueryError('INSERT INTO alert_mail_outbox (subject) VALUES ($1)', ['Dear Ada,\nparams: your budget'], syntheticPostgresError('22001', 'value too long'))
+    const said = describeError(err)
+    expect(said).toContain('INSERT INTO alert_mail_outbox')
+    expect(said).toContain('[22001] ')
+    expect(said).toContain('value too long')
+    expect(said).not.toContain('Dear Ada')
+    expect(said).not.toContain('your budget')
+  })
+})
 
 describe('classifyProbeError — redaction', () => {
   it('a synthetic postgres-js connection error carrying host/port maps to a reason code, and NO substring of the input appears in the output', () => {

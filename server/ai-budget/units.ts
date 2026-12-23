@@ -18,10 +18,13 @@ import {
 } from '../billed/billed-unit-reader'
 import { billedMicrosoftMonthly } from '../billed/billed-series'
 import { isChargeableRow } from '../billed/billed-classes'
+import { BILL_PROVIDERS, OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 import type { AiBudgetAudience } from './audience'
 import { periodRange, readProjectBudgets, readUnitBudgets } from './budget-reader'
-import { loadForecastContext } from './forecast-loader'
-import { clockOf, monthTotal, round2, statusOf } from './summary'
+import { loadForecastContext, type ToolRun } from './forecast-loader'
+import { openaiUnread, openaiUnreadNotes } from '../usage/spend/openai-unread'
+import { clockOf, incompletenessOf, monthTotal, round2, spendFlag, statusOf, type Incompleteness } from './summary'
+import { addCharges, billCharge, chargeGap, knownCharge, type Charge } from '../usage/spend/charge'
 import { monthWindow, unitTopPeople, unitTopProjects } from './usage-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -34,7 +37,7 @@ export const UNIT_LENS_NOTE =
 
 const BILLED_AND_INDICATIVE = ['metered', 'seat', 'unclassified', 'indicative'] as const
 
-const TOOL_OF: Record<BilledUnitRow['provider'], BudgetToolKey> = { anthropic: 'anthropic', github: 'github', microsoft: 'microsoft' }
+const TOOL_OF: Record<BilledUnitRow['provider'], BudgetToolKey> = { anthropic: 'anthropic', github: 'github', microsoft: 'microsoft', openai: 'openai' }
 const labelOf = (k: BudgetToolKey): string => BUDGET_TOOLS.find((t) => t.key === k)!.label
 
 function figureClass(provider: BilledUnitRow['provider'], mode: AiBudgetUnits['copilot_mode']): FigureClass {
@@ -43,8 +46,16 @@ function figureClass(provider: BilledUnitRow['provider'], mode: AiBudgetUnits['c
   return 'billed-homed'
 }
 
+// why(provider): the cost of the days OpenAI's bill was not read for.
+const NOT_READ: Charge = { usd: null, complete: false }
+
+const rounded = (c: Charge): Charge => ({ ...c, usd: c.usd === null ? null : round2(c.usd) })
+const rowsCharge = (rows: readonly BilledUnitRow[]): Charge => {
+  return rounded(addCharges(...rows.map((r) => billCharge(r.provider, r.amountUsd, r.complete, r.unpriced))))
+}
+
 export function figuresOf(rows: readonly BilledUnitRow[], mode: AiBudgetUnits['copilot_mode']): UnitFigure[] {
-  const by = new Map<BudgetToolKey, UnitFigure & { chargeableUsd: number }>()
+  const by = new Map<BudgetToolKey, UnitFigure & { usd: number; chargeableUsd: number; uncharged?: true }>()
   for (const r of rows) {
     const tool = TOOL_OF[r.provider]
     const f = by.get(tool) ?? {
@@ -61,17 +72,39 @@ export function figuresOf(rows: readonly BilledUnitRow[], mode: AiBudgetUnits['c
     f.usd += r.amountUsd
     if (r.provider !== 'microsoft' && isChargeableRow(r, mode)) f.chargeableUsd += r.amountUsd
     if (r.costClass === 'unclassified') f.unclassified_usd += r.amountUsd
-    f.complete = f.complete && r.complete
+    // why(invariant): a unit never holds the remainder, so nothing cancels a person of its own without a price.
+    f.complete = f.complete && r.complete && r.unpriced === 0
+    if (r.charged === false) f.uncharged = true
     by.set(tool, f)
   }
   return [...by.values()]
-    .map(({ chargeableUsd, ...f }) => ({
+    .map(({ chargeableUsd, uncharged, ...f }) => ({
       ...f,
-      usd: round2(f.usd),
+      usd: billCharge(f.tool, round2(f.usd), f.complete).usd,
       unclassified_usd: round2(f.unclassified_usd),
-      chargeable: !f.estimated && Math.abs(chargeableUsd - f.usd) < 0.005,
+      chargeable: !f.estimated && !uncharged && Math.abs(chargeableUsd - f.usd) < 0.005,
     }))
     .sort((a, b) => a.tool.localeCompare(b.tool))
+}
+
+// why(invariant): a unit that used Codex on a day no bill was read for has at least what was read, or an unknown amount when that is nothing.
+function withUnread(figures: UnitFigure[], mode: AiBudgetUnits['copilot_mode']): UnitFigure[] {
+  const tool = TOOL_OF[OPENAI_BILL_PROVIDER]
+  const have = figures.find((f) => f.tool === tool) ?? {
+    tool, label: labelOf(tool), class: figureClass(OPENAI_BILL_PROVIDER, mode), usd: null,
+    chargeable: false, estimated: false, complete: false, unclassified_usd: 0,
+  }
+  const unread = { ...have, usd: billCharge(tool, have.usd ?? 0, false).usd, complete: false }
+  return [...figures.filter((f) => f.tool !== tool), unread].sort((a, b) => a.tool.localeCompare(b.tool))
+}
+
+// why(invariant): the unit's forecast is scaled by its tool's, which can go either way when days were filled in. runs is null when what is spent decides alone: there is no forecast, or it already passes the budget.
+export function unitIncompleteness(
+  figures: readonly Pick<UnitFigure, 'tool' | 'complete'>[],
+  runs: readonly Pick<ToolRun, 'tool' | 'gapsOnlyAdd'>[] | null,
+): Incompleteness {
+  return incompletenessOf(figures.filter((f) => !f.complete).map((f) =>
+    BILL_PROVIDERS[f.tool].unpricedLines && (runs === null || runs.find((r) => r.tool === f.tool)?.gapsOnlyAdd === true)))
 }
 
 interface UnitMeta {
@@ -163,25 +196,32 @@ export async function buildUnits(tx: Tx, a: UnitsArgs): Promise<UnitsResult> {
     return spent > 0 ? total / spent : null
   }
 
-  const ids = new Set<string>([...byUnit.keys(), ...unitBudgets.keys()])
   const incompleteAll: string[] = []
+  // why(provider): a workspace's gap belongs to no unit, so it marks no figure; an owner still gets its note, because their units may have used it.
+  const unreadBill = await openaiUnread(tx, { ...window, today: clock.today }, a.audience.kind === 'owner' ? a.audience.unitIds : null, true)
+  incompleteAll.push(...openaiUnreadNotes(unreadBill))
+  const unreadUnits = [...(unreadBill?.units ?? [])].filter((u): u is string => u !== null)
+  const ids = new Set<string>([...byUnit.keys(), ...unitBudgets.keys(), ...unreadUnits])
   const units: UnitRow[] = []
   for (const id of ids) {
     const meta = metaAll.get(id) ?? extra.get(id)
     if (!meta) continue
-    const figures = figuresOf(byUnit.get(id) ?? [], a.copilotMode)
-    const billed = round2(figures.filter((f) => !f.estimated).reduce((s, f) => s + f.usd, 0))
-    const indicative = round2(figures.filter((f) => f.estimated).reduce((s, f) => s + f.usd, 0))
+    const read = figuresOf(byUnit.get(id) ?? [], a.copilotMode)
+    const missing = read.filter((f) => !f.complete)
+    const figures = unreadBill?.units.has(id) ? withUnread(read, a.copilotMode) : read
+    const billed = rounded(addCharges(...figures.filter((f) => !f.estimated).map((f) => billCharge(f.tool, f.usd ?? 0, f.complete))))
+    const indicative = round2(figures.filter((f) => f.estimated).reduce((s, f) => s + (f.usd ?? 0), 0))
     const own = unitBudgets.get(id) ?? null
     const projectSum = projectBudgets.get(id) ?? null
     let forecast: number | null = null
     if (forecastMonth) {
       const parts = figures.map((f) => ({ f, k: apportion(f.tool) }))
-      forecast = parts.length > 0 && parts.every((p) => p.k !== null) ? round2(parts.reduce((s, p) => s + p.f.usd * (p.k as number), 0)) : null
+      forecast = parts.length > 0 && parts.every((p) => p.k !== null && p.f.usd !== null) ? round2(parts.reduce((s, p) => s + (p.f.usd as number) * (p.k as number), 0)) : null
     }
-    const spent = round2(billed + indicative)
-    const incomplete = figures.some((f) => !f.complete)
-    if (incomplete) incompleteAll.push(`${meta.name}: a figure depends on a missing day or price`)
+    const total = addCharges(billed, knownCharge(indicative))
+    const spent = round2(total.usd ?? 0)
+    const incomplete = unitIncompleteness(figures, own !== null && spent > own ? null : (ctx?.runs ?? null))
+    if (missing.length > 0) incompleteAll.push(`${meta.name}: a figure depends on a missing day or price`)
     const withheld = owner && currentMonthView && own !== null && spent <= own
     const st =
       own === null
@@ -195,9 +235,10 @@ export async function buildUnits(tx: Tx, a: UnitsArgs): Promise<UnitsResult> {
       name: meta.name,
       owners: meta.owners,
       figures,
-      billed_usd: billed,
+      billed_usd: billed.usd,
       indicative_usd: indicative,
-      spent_usd: spent,
+      spent_usd: total.usd === null ? null : spent,
+      ...spendFlag(total),
       own_budget_usd: own,
       project_budgets_usd: own === null ? projectSum : null,
       project_budgets_label: own === null && projectSum !== null ? 'project budgets (usage)' : null,
@@ -206,7 +247,7 @@ export async function buildUnits(tx: Tx, a: UnitsArgs): Promise<UnitsResult> {
       over_by_usd: st.over_by_usd,
     })
   }
-  units.sort((x, y) => y.spent_usd - x.spent_usd || x.name.localeCompare(y.name))
+  units.sort((x, y) => (y.spent_usd ?? 0) - (x.spent_usd ?? 0) || x.name.localeCompare(y.name))
 
   let unallocated: UnallocatedLine[] | null = null
   let reconciliation: ToolReconciliation[] | null = null
@@ -214,16 +255,23 @@ export async function buildUnits(tx: Tx, a: UnitsArgs): Promise<UnitsResult> {
   if (!owner) {
     unallocated = []
     reconciliation = []
-    for (const provider of ['anthropic', 'github'] as const) {
+    const withOpenai = unreadBill !== null || rows.some((r) => r.provider === OPENAI_BILL_PROVIDER)
+    for (const provider of ['anthropic', 'github', ...(withOpenai ? [OPENAI_BILL_PROVIDER] : [])] as const) {
       const tool = TOOL_OF[provider]
       const un = unallocatedRows.filter((r) => r.provider === provider)
-      const unUsd = round2(un.reduce((s, r) => s + r.amountUsd, 0))
-      const unitsUsd = round2(rows.filter((r) => r.provider === provider && r.unitId !== null).reduce((s, r) => s + r.amountUsd, 0))
+      const unread = provider === OPENAI_BILL_PROVIDER ? unreadBill : null
+      const unallocatedSpend = addCharges(rowsCharge(un), unread?.units.has(null) ? NOT_READ : undefined)
+      const inUnits = addCharges(rowsCharge(rows.filter((r) => r.provider === provider && r.unitId !== null)), unread && unreadUnits.length > 0 ? NOT_READ : undefined)
+      const all = rounded(addCharges(inUnits, unallocatedSpend))
       unallocated.push({
-        tool, label: labelOf(tool), usd: unUsd, class: figureClass(provider, a.copilotMode), estimated: false,
-        funding_report_behind: false, signed_usd: null,
+        tool, label: labelOf(tool), usd: unallocatedSpend.usd, class: figureClass(provider, a.copilotMode), estimated: false,
+        funding_report_behind: false, signed_usd: null, ...spendFlag(unallocatedSpend),
       })
-      reconciliation.push({ tool, label: labelOf(tool), total_usd: round2(unitsUsd + unUsd), units_usd: unitsUsd, unallocated_usd: unUsd })
+      reconciliation.push({
+        tool, label: labelOf(tool), total_usd: all.usd, units_usd: inUnits.usd, unallocated_usd: unallocatedSpend.usd, ...spendFlag(all),
+        ...(chargeGap(inUnits) ? { units_incomplete: chargeGap(inUnits) } : {}),
+        ...(chargeGap(unallocatedSpend) ? { unallocated_incomplete: chargeGap(unallocatedSpend) } : {}),
+      })
     }
     if (a.microsoftOn) {
       const line = msMonths.filter((m) => m.lineUsd !== null)
@@ -243,10 +291,11 @@ export async function buildUnits(tx: Tx, a: UnitsArgs): Promise<UnitsResult> {
         units_usd: unitsUsd, unallocated_usd: un,
       })
     }
-    const billedAll = round2(rows.filter((r) => r.provider !== 'microsoft').reduce((s, r) => s + r.amountUsd, 0))
+    const billedAll = rounded(addCharges(rowsCharge(rows.filter((r) => r.provider !== 'microsoft')), unreadBill ? NOT_READ : undefined))
     const indicativeAll = round2(units.reduce((s, u) => s + u.indicative_usd, 0))
     const budgetSum = round2([...unitBudgets.values()].reduce((s, v) => s + v, 0))
-    totals = { billed_usd: billedAll, indicative_usd: indicativeAll, spent_usd: round2(billedAll + indicativeAll), budget_usd: unitBudgets.size > 0 ? budgetSum : null }
+    const spentAll = addCharges(billedAll, knownCharge(indicativeAll))
+    totals = { billed_usd: billedAll.usd, indicative_usd: indicativeAll, spent_usd: spentAll.usd === null ? null : round2(spentAll.usd), ...spendFlag(spentAll), budget_usd: unitBudgets.size > 0 ? budgetSum : null }
   }
 
   let selected: UnitPanel | null = null

@@ -56,6 +56,17 @@ describe('diffRecordedMonth', () => {
     expect(out.map((u) => u.couId)).toEqual([B, A])
   })
 
+  it('an amount that had no price is unknown then, with no difference, and the change is flagged', () => {
+    const then = { ...row(A, 'A', {}), chargeableUsd: null, openaiUsd: null, openaiComplete: false }
+    const now = { ...row(A, 'A', { openai: 9 }), openaiUsd: 9, openaiComplete: true }
+    const out = diffRecordedMonth([then], [now])
+    expect(out[0]).toMatchObject({ thenUsd: null, nowUsd: 9, diffUsd: null, chargeIncomplete: true })
+    expect(diffRecordedMonth([then], [then])).toEqual([])
+    const csv = changedSinceRecordedCsv({ recordedAt: '2026-12-01T00:00:00Z', lastLandedAt: null, units: out, totalDiffUsd: null }, '2026-11')
+    expect(csv).toContain('OpenAI gave no price for part of the charge of A')
+    expect(csv).toContain('unknown')
+  })
+
   it('treats the unallocated bucket as one unit', () => {
     const out = diffRecordedMonth([row(null, 'Unallocated', { claude: 1 })], [row(null, 'Unallocated', { claude: 4 })])
     expect(out).toHaveLength(1)

@@ -149,6 +149,8 @@ export default defineEventHandler(async (event) => {
           genuineUsd: kpis.genuineUsd,
           chargeableUsd: kpis.chargeableUsd,
           anthropicChargeableUsd: kpis.anthropicChargeableUsd,
+          ...(kpis.openaiChargeableUsd === undefined ? {} : { openaiChargeableUsd: kpis.openaiChargeableUsd }),
+          ...(kpis.chargeIncomplete ? { chargeIncomplete: kpis.chargeIncomplete } : {}),
           tokens: kpis.tokens,
           activeUsers: kpis.activeUsers,
           momDeltaPct: kpis.momDeltaPct,
@@ -170,6 +172,8 @@ export default defineEventHandler(async (event) => {
         },
         chargebackProviderSplit: {
           anthropicUsd: kpis.anthropicChargeableUsd,
+          ...(kpis.openaiChargeableUsd === undefined ? {} : { openaiUsd: kpis.openaiChargeableUsd }),
+          ...(kpis.chargeIncomplete ? { chargeIncomplete: kpis.chargeIncomplete } : {}),
           copilotUsd:
             copilotChargeback && !kpis.copilotPartialMonthUnavailable
               ? kpis.copilotChargeableUsd
@@ -261,6 +265,8 @@ export default defineEventHandler(async (event) => {
         genuineUsd: kpis.genuineUsd,
         chargeableUsd: kpis.chargeableUsd,
         anthropicChargeableUsd: kpis.anthropicChargeableUsd,
+        ...(kpis.openaiChargeableUsd === undefined ? {} : { openaiChargeableUsd: kpis.openaiChargeableUsd }),
+        ...(kpis.chargeIncomplete ? { chargeIncomplete: kpis.chargeIncomplete } : {}),
         tokens: kpis.tokens,
         activeUsers: kpis.activeUsers,
         momDeltaPct: kpis.momDeltaPct,
@@ -281,6 +287,8 @@ export default defineEventHandler(async (event) => {
       },
       chargebackProviderSplit: {
         anthropicUsd: kpis.anthropicChargeableUsd,
+        ...(kpis.openaiChargeableUsd === undefined ? {} : { openaiUsd: kpis.openaiChargeableUsd }),
+        ...(kpis.chargeIncomplete ? { chargeIncomplete: kpis.chargeIncomplete } : {}),
         copilotUsd:
           copilotChargeback && !kpis.copilotPartialMonthUnavailable
             ? kpis.copilotChargeableUsd

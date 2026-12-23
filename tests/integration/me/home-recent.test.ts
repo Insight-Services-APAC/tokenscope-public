@@ -61,7 +61,9 @@ const sess = (teammateId: string): Session =>
   }) as unknown as Session
 
 const now = new Date()
-const anchorMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12)
+const midnightMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+// why(invariant): today's usage must already have happened, or a run before noon UTC finds it missing.
+const anchorMs = Math.max(midnightMs, Math.min(midnightMs + 12 * 3_600_000, now.getTime() - 60_000))
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -155,9 +157,8 @@ describe('/api/v1/me/home/recent', () => {
     expect(res.window_days).toBe(30)
     expect(Number(res.total_cost_usd)).toBeCloseTo(0.4, 2)
     expect(res.total_tokens).toBe(140_000)
-    expect(res.active_days).toBe(2)
-    expect(res.cost_per_active_day).not.toBeNull()
-    expect(Number(res.cost_per_active_day)).toBeCloseTo(0.2, 2)
+    expect(res.active_days).toBe(1)
+    expect(res.cost_per_active_day).toBe('0.10')
     expect(res.series.length).toBe(2)
     expect(res.by_model[0]!.model).toBe('claude-fable-5')
     expect(res.by_model.length).toBe(2)
@@ -171,11 +172,27 @@ describe('/api/v1/me/home/recent', () => {
   it('honours the 7-day window and defaults are within range', async () => {
     const res = await recentHandler(ev(sess(devId), 7))
     expect(res.window_days).toBe(7)
-    expect(res.active_days).toBe(2)
+    expect(res.series).toHaveLength(2)
+  })
+
+  it('counts a day only a provider recorded, as My usage does', async () => {
+    const res = await recentHandler(ev(sess(emptyId), 30))
+    expect(res.series).toEqual([{ day: new Date(anchorMs).toISOString().slice(0, 10), cost_usd: '4.50', tokens: 0 }])
+    expect(res.total_cost_usd).toBe('4.50')
+    expect([res.active_days, res.cost_per_active_day]).toEqual([0, null])
+  })
+
+  it('reads every day the chart draws: thirty finished days and today', async () => {
+    const at = (back: number) => new Date(anchorMs - back * 86_400_000).toISOString().slice(0, 10)
+    await t.db.insert(schema.unaccountedUsage).values(
+      [30, 31].map((back) => ({ teammateId: emptyId, regionId, orgUnitId, day: at(back), tool: 'copilot-cli', costUsd: '1.000000' })),
+    )
+    const res = await recentHandler(ev(sess(emptyId), 30))
+    expect(res.series.map((d) => d.day)).toEqual([at(30), at(0)])
   })
 
   it('empty teammate: zero totals, no active days, null intensity', async () => {
-    const res = await recentHandler(ev(sess(emptyId), 30))
+    const res = await recentHandler(ev(sess(randomUUID()), 30))
     expect(Number(res.total_cost_usd)).toBe(0)
     expect(res.total_tokens).toBe(0)
     expect(res.active_days).toBe(0)

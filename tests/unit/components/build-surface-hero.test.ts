@@ -37,7 +37,7 @@ describe('buildSurfaceHero — I1 conservation', () => {
   it('hero Σ == Σ(input cells) cent-exact; partial week INCLUDED in the bars', () => {
     const cells = makeCells()
     const hero = buildSurfaceHero(cells, { from: FROM, to: TO, today: TODAY })
-    const rendered = hero.series.reduce((a, s) => a + s.data.reduce((x, p) => x + p.y, 0), 0)
+    const rendered = hero.series.reduce((a, s) => a + s.data.reduce((x, p) => x + (p.y ?? 0), 0), 0)
     const input = cells.reduce((a, c) => a + c.usd, 0)
     expect(cents(rendered)).toBe(cents(input))
     expect(hero.inProgressWeek).toBe('2026-07-06')

@@ -57,6 +57,10 @@ import { PgDialect } from 'drizzle-orm/pg-core'
 import { sessionRowsSql } from '../../../server/usage/session-rows'
 import { reconcileUnaccountedUsage } from '../../../server/usage/unaccounted-reconciliation'
 import { runUsageRollup, NARROW_REFRESH_DAYS } from '../../../server/workers/usage-rollup'
+import { resolveServerClock } from '../../../shared/reports/clock'
+import { sumRegions } from '../../../server/finops/practice-measures'
+import { computePracticeDay } from '../../../server/finops/practice-store'
+import { FINOPS_RUN_BUDGET_MS } from '../../../server/finops/snapshot'
 import { runUsageReconciliation, ALWAYS_RECONCILED_PRIOR_DAYS } from '../../../server/workers/usage-reconciliation'
 import { evaluateNearLimits } from '../../../server/m365/near-limit'
 import { runBudgetAlert } from '../../../server/workers/budget-alert'
@@ -306,6 +310,38 @@ describe('volume gate: the usage reconciliation at this size', () => {
       expect(run.ms).toBeLessThanOrEqual(DAY_BUDGET_MS)
     },
   )
+})
+
+describe('volume gate: the practice figures at this size', () => {
+  // why(perf): a Practice day that is not finished when the run's time is up saves nothing, so one day must fit well inside it.
+  const DAY_LIMIT_MS = FINOPS_RUN_BUDGET_MS / 2
+
+  const day = resolveServerClock(new Date()).settledThrough
+
+  beforeAll(async () => {
+    await t.client`
+      INSERT INTO attribution_aggregate
+        (scope_type, scope_id, period_start, period_end, period_kind, tool, model, token_type, query_source, total_tokens, total_cost_usd, record_count)
+      SELECT 'teammate', ar.teammate_id, date_trunc('day', ar.ts_event, 'UTC'), date_trunc('day', ar.ts_event, 'UTC') + interval '1 day', 'day',
+             ar.tool, ar.model, ar.token_type, ar.query_source, SUM(ar.tokens), SUM(ar.cost_usd), COUNT(*)
+        FROM attribution_record ar
+       WHERE ar.ts_event >= ((${day}::date - 27)::timestamp AT TIME ZONE 'UTC') AND ar.ts_event < ((${day}::date + 1)::timestamp AT TIME ZONE 'UTC')
+       GROUP BY 2, 3, 4, ar.tool, ar.model, ar.token_type, ar.query_source`
+    await t.client.unsafe('ANALYZE attribution_aggregate')
+  }, 5 * 60_000)
+  afterAll(async () => {
+    await t.client`TRUNCATE attribution_aggregate`
+  }, 60_000)
+
+  it("works out one day inside half of the worker's run", async () => {
+    const t0 = performance.now()
+    const point = await computePracticeDay(t.db, day, Date.now() + FINOPS_RUN_BUDGET_MS)
+    const ms = Math.round(performance.now() - t0)
+    const people = point ? sumRegions(point, null).people : null
+    console.warn(`[volume-gate] practice day ${JSON.stringify({ day, ms, people })}`)
+    expect(people).toBeGreaterThan(3_500)
+    expect(ms).toBeLessThanOrEqual(DAY_LIMIT_MS)
+  }, FINOPS_RUN_BUDGET_MS + 30_000)
 })
 
 describe('volume gate: background work does only what changed', () => {
@@ -1375,7 +1411,7 @@ describe('volume gate: admin alert kinds before and after issue 693', () => {
               INSERT INTO over_emission (teammate_id, region_id, org_unit_id, day, tool, otel_usd, api_usd, over_usd,
                                          state, resolved_at, resolved_by, resolved_over_usd)
               SELECT p.teammate_id, tm.region_id, tm.org_unit_id, ${fx.lastUsageDay}::date - 1, 'claude-code',
-                     12, 2, 10, 'escalated', now(), p.teammate_id, 10
+                     12, 2, 10, 'escalated', now() - p.n * interval '1 second', p.teammate_id, 10
                 FROM volume_seed_person p JOIN teammate tm ON tm.id = p.teammate_id
                WHERE p.n % 50 = 0
               RETURNING 1

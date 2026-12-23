@@ -5,6 +5,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { allocation, project } from '../../drizzle/schema'
 import { recordAuditEvent, type AuditActor } from '../db/audit'
+import { ensureRealIdentity, isUntiedOid } from '../auth/ensure-real-identity'
 import { assertOrgUnitInRegion } from '../db/org-units'
 import { translatePgConstraintError } from '../utils/pg-constraint-error'
 import type { ProjectCreatorActor } from '../auth/org-roles'
@@ -59,6 +60,7 @@ export interface CreateProjectResult {
   project: { id: string; code: string; isOnboarded: boolean }
   allocation: { id: string } | null
   pmAssignmentId: string | null
+  pmTeammateId: string | null
 }
 
 function problem(statusCode: number, title: string, detail: string): never {
@@ -80,15 +82,26 @@ function auditActor(actor: ProjectCreatorActor): AuditActor {
     : { actorSystem: `connector:${actor.connectorId}` }
 }
 
-async function assertAssignableTeammate(tx: Tx, teammateId: string): Promise<{ email: string }> {
-  const rows = await tx.execute<{ email: string; is_active: boolean; provisional: boolean }>(sql`
-    SELECT email, is_active, provisional FROM teammate WHERE id = ${teammateId}::uuid LIMIT 1
+// why(security): a project given to a bare address would pass to whoever holds that address at the first sign-in, so an admin's pick is tied to a directory account; anyone else can only pick a person who has one.
+async function assignableManager(
+  tx: Tx,
+  teammateId: string,
+  actor: ProjectCreatorActor,
+  source: CreateProjectSource,
+): Promise<{ id: string; email: string }> {
+  const rows = await tx.execute<{ email: string; is_active: boolean; provisional: boolean; entra_oid: string }>(sql`
+    SELECT email, is_active, provisional, entra_oid FROM teammate WHERE id = ${teammateId}::uuid LIMIT 1
   `)
   const row = [...rows][0]
   if (!row || !row.is_active || row.provisional) {
     problem(422, 'Invalid project manager', 'The project manager must be an existing, active teammate.')
   }
-  return { email: row.email }
+  if (!isUntiedOid(row.entra_oid)) return { id: teammateId, email: row.email }
+  if (source === 'pmo' || actor.kind !== 'teammate') {
+    problem(422, 'Invalid project manager', 'This person has not signed in to TokenScope yet. Pick someone who has, or ask an admin to add them.')
+  }
+  const real = await ensureRealIdentity(tx, teammateId, actor.teammateId, 'project-create')
+  return { id: real.teammateId, email: real.email }
 }
 
 export async function createProject(
@@ -138,7 +151,7 @@ export async function createProject(
     }
   }
 
-  const pm = input.pm_teammate_id ? await assertAssignableTeammate(tx, input.pm_teammate_id) : null
+  const pm = input.pm_teammate_id ? await assignableManager(tx, input.pm_teammate_id, actor, ctx.source) : null
 
   let created: { id: string; code: string } | undefined
   try {
@@ -181,17 +194,17 @@ export async function createProject(
       region_id: input.region_id,
       cost_owning_unit_id: input.cost_owning_unit_id,
       source: ctx.source,
-      ...(input.pm_teammate_id ? { pm_teammate_id: input.pm_teammate_id } : {}),
+      ...(pm ? { pm_teammate_id: pm.id } : {}),
       ...(input.end_date ? { end_date: input.end_date } : {}),
       ...(input.allow_burned_code ? { allow_burned_code: true } : {}),
     },
   })
 
   let pmAssignmentId: string | null = null
-  if (input.pm_teammate_id && pm) {
+  if (pm) {
     const rows = await tx.execute<{ id: string }>(sql`
       INSERT INTO project_assignment (project_id, teammate_id, effective, role, source)
-      VALUES (${projectId}::uuid, ${input.pm_teammate_id}::uuid, tstzrange(now(), NULL, '[)'), 'manager', 'manual')
+      VALUES (${projectId}::uuid, ${pm.id}::uuid, tstzrange(now(), NULL, '[)'), 'manager', 'manual')
       RETURNING id::text AS id
     `)
     pmAssignmentId = [...rows][0]!.id
@@ -200,7 +213,7 @@ export async function createProject(
       eventType: 'project-member-added',
       subjectKind: 'project',
       subjectId: projectId,
-      payload: { teammate_id: input.pm_teammate_id, email: pm.email, role: 'manager', source: ctx.source },
+      payload: { teammate_id: pm.id, email: pm.email, role: 'manager', source: ctx.source },
     })
   }
 
@@ -236,5 +249,6 @@ export async function createProject(
     project: { id: projectId, code: created!.code, isOnboarded: !!input.budget },
     allocation: baseline,
     pmAssignmentId,
+    pmTeammateId: pm?.id ?? null,
   }
 }

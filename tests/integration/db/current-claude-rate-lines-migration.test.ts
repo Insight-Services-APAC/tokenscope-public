@@ -5,6 +5,7 @@ import postgres from 'postgres'
 import { applyMigrations, startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 
 const MIGRATION = '0260_current_claude_rate_lines.sql'
+const NEXT = '0261_instance_usage_import.sql'
 const CLAUDE = 'anthropic:claude-code'
 const NEW_MODELS = ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5']
 const UNITS = ['cache-read', 'cache-write', 'input', 'output']
@@ -103,7 +104,7 @@ beforeAll(async () => {
 
   linesBefore = new Map(await Promise.all(Object.values(CARD).map(async (id) => [id, await lineCount(id)] as const)))
 
-  await applyMigrations(db, { from: MIGRATION })
+  await applyMigrations(db, { from: MIGRATION, before: NEXT })
 }, 240_000)
 
 afterAll(async () => {
@@ -190,7 +191,7 @@ describe('0260 adds the current Claude list lines to the cards the costing worke
   it('adds nothing and audits nothing when it runs again', async () => {
     const lines = await db`SELECT rate_card_id::text, unit, model, unit_cost_usd::text FROM rate_line ORDER BY rate_card_id, unit, model`
     const audits = await db`SELECT id::text FROM audit_event ORDER BY id`
-    await applyMigrations(db, { from: MIGRATION })
+    await applyMigrations(db, { from: MIGRATION, before: NEXT })
     expect(await db`SELECT rate_card_id::text, unit, model, unit_cost_usd::text FROM rate_line ORDER BY rate_card_id, unit, model`).toEqual(lines)
     expect(await db`SELECT id::text FROM audit_event ORDER BY id`).toEqual(audits)
   })

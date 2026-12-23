@@ -9,6 +9,7 @@ import { HOLDING_UNIT_TYPE } from '../../../../shared/placement/holding-nodes'
 import { PLACEMENT_FILTERS, type PlacementFilter } from '../../../../shared/placement/placement-filter'
 import { PEOPLE_KIND_FILTERS } from '../../../../shared/people/people-kind'
 import { hasSignedInSql, listedPersonSql } from '../../../db/person-facts'
+import { billRowsSql } from '../../../usage/spend/billed'
 
 const Query = z.object({
   region: z.string().uuid(),
@@ -32,7 +33,8 @@ interface Row extends Record<string, unknown> {
   department: string | null
   company_name: string | null
   directory_captured_at: string | null
-  spend_usd: string
+  spend_usd: string | null
+  spend_incomplete: boolean
 }
 
 function currentMonthWindow(now = new Date()): { startIso: string; endIso: string } {
@@ -78,15 +80,12 @@ export default defineEventHandler(async (event) => {
              t.metadata->'directory'->>'department' AS department,
              t.metadata->'directory'->>'companyName' AS company_name,
              t.metadata->'directory'->>'capturedAt' AS directory_captured_at,
-             COALESCE(sp.usd, 0)::numeric(14,6)::text AS spend_usd
+             CASE WHEN sp.complete IS FALSE AND COALESCE(sp.usd, 0) = 0 THEN NULL ELSE COALESCE(sp.usd, 0)::numeric(14,6)::text END AS spend_usd,
+             (sp.complete IS FALSE) AS spend_incomplete
       FROM teammate t
       JOIN org_unit ou ON ou.id = t.org_unit_id
       LEFT JOIN LATERAL (
-        SELECT SUM(b.bill_usd) AS usd
-        FROM v_finance_bill_chargeback b
-        WHERE b.teammate_id = t.id
-          AND b.period_date >= ${window.startIso}::date
-          AND b.period_date <  ${window.endIso}::date
+        ${billRowsSql({ basis: 'charged', held: 'person', window: { from: window.startIso, to: window.endIso }, scope: { teammateId: sql`t.id` }, groupBy: [] })}
       ) sp ON TRUE
       WHERE t.region_id = ${query.region}::uuid
         AND t.is_active = TRUE
@@ -117,7 +116,8 @@ export default defineEventHandler(async (event) => {
   })
 
   return {
-    teammates: rows,
+    // why(invariant): spend_usd is null when OpenAI priced none of it, and spend_incomplete is there only when it lacks a price.
+    teammates: rows.map(({ spend_incomplete, ...r }) => (spend_incomplete ? { ...r, spend_incomplete: true as const } : r)),
     total,
     unfiltered_total: unfilteredTotal,
     placement: query.placement,

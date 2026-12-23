@@ -206,6 +206,12 @@ describe('NeedsTaggingPanel — an empty list is not automatically good news', (
     expect(w.find('[data-testid="worklist-unknown"]').exists()).toBe(false)
   })
 
+  it('says it is loading, not that nothing needs tagging, before the list has arrived', () => {
+    const w = mountPanel({ ...empty, summary: { ...SUMMARY, needs_tagging_count: 0 }, loading: true })
+    expect(w.find('[data-testid="worklist-loading"]').text()).toBe('Loading…')
+    expect(w.find('[data-testid="worklist-empty"]').exists()).toBe(false)
+  })
+
   it('says it does not know when the worklist failed to load', () => {
     const w = mountPanel({ ...empty, summary: { ...SUMMARY, needs_tagging_count: 0 }, loadFailed: true })
     expect(w.find('[data-testid="worklist-empty"]').exists()).toBe(false)
@@ -301,6 +307,38 @@ describe('NeedsTaggingPanel — the queue is shown, not described', () => {
     expect(split).toContain('Earlier months')
     expect(split).toContain('$37.94')
     expect(split).toContain('3')
+  })
+
+  it('a total that holds an item with no price is "at least", and so is a selection of it', async () => {
+    const unpriced: WorklistM365Session = {
+      id: '9a1e0000-0000-4000-8000-000000000031', day: '2026-07-22', tool: 'm365-copilot', credits: '12.0000', cost_usd: '0.0000',
+      dollars_incomplete: 'No credit price is set for 2026-07.', first_at: null, last_at: null, assign_url: '/x',
+    }
+    const w = mountPanel({ m365Sessions: [unpriced] })
+    expect(w.get('[data-testid="undecided-total"]').text()).toBe('at least $39.94')
+    await w.get('[data-testid="worklist-select-all"]').setValue(true)
+    expect(w.get('[data-testid="worklist-action-bar"]').text()).toContain('at least $39.94')
+    const floor = mountPanel({ summary: { ...SUMMARY, at_least: true } })
+    expect(floor.get('[data-testid="undecided-split"]').text()).toContain('at least $39.94')
+    expect(mountPanel().get('[data-testid="undecided-split"]').text()).not.toContain('at least')
+    expect(floor.find('[data-testid="undecided-split"] [role="img"]').exists()).toBe(false)
+    expect(mountPanel().find('[data-testid="undecided-split"] [role="img"]').exists()).toBe(true)
+  })
+
+  it('a session with no price never reads $0.00: the row, a selection of it and the tag dialog say so', async () => {
+    const none = { ...session('conv-none', '0.0000'), tool: 'codex', price_incomplete: true as const }
+    const part = { ...session('conv-part', '2.4567'), tool: 'codex', price_incomplete: true as const }
+    const w = mountPanel({ sessions: [none, part], unaccounted: [] })
+    expect(w.get('[data-testid="untagged-conv-none"]').text()).toContain('No price yet')
+    expect(w.get('[data-testid="untagged-conv-part"]').text()).toContain('at least $2.45')
+    expect(w.get('[data-testid="sessions-subtotal"]').text()).toBe('2 · at least $2.45')
+    expect(w.text()).not.toContain('$0.00')
+    expect(w.get('[data-testid="dismiss-conv-none"]').attributes('title')).toBe('Dismiss: leave it unallocated on your Business Unit')
+    expect(w.find('[data-testid="worklist-select-small"]').exists()).toBe(false)
+    await w.get('[data-testid="select-conv-none"]').setValue(true)
+    expect(w.get('[data-testid="worklist-action-bar"]').text()).toContain('1 selected · No price yet')
+    await w.get('[data-testid="select-conv-part"]').setValue(true)
+    expect(w.get('[data-testid="worklist-action-bar"]').text()).toContain('2 selected · at least $2.45')
   })
 
   it('says nothing about a backlog when the list holds only this month', () => {
@@ -545,11 +583,11 @@ describe('NeedsTaggingPanel: Microsoft 365 Copilot sessions (#709)', () => {
     })
   })
 
-  it('a session of a month with no credit price reads "not priced yet", never $0.00, and is not small (D11)', async () => {
+  it('a session of a month with no credit price reads "No price yet", never $0.00, and is not small (D11)', async () => {
     const unpriced = { ...m365(M1, '2026-07-24', '5.0000', '0.0000', null), dollars_incomplete: 'dollars incomplete: no credit price for 2026-07' }
     const w = mountPanel({ m365Sessions: [unpriced] })
     const row = w.find(`[data-testid="m365-untagged-${M1}"]`)
-    expect(row.text()).toContain('not priced yet')
+    expect(row.text()).toContain('No price yet')
     expect(row.text()).not.toContain('$0.00')
     await w.find('[data-testid="worklist-select-small"]').trigger('click')
     expect(w.find(`[data-testid="select-m365-${M1}"]`).element).toHaveProperty('checked', false)

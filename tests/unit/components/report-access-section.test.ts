@@ -213,7 +213,7 @@ describe('ReportAccessSection', () => {
     await wrapper.find('[data-testid="report-access-hit-9a1e0000-0000-4000-8000-000000000023"]').trigger('click')
 
     const options = wrapper.findAll('input[name="report-access-permission"]').map((o) => o.attributes('value'))
-    expect(options).toEqual(['operational', 'finance'])
+    expect(options).toEqual(['operational', 'finance', 'finops'])
     expect(wrapper.find('[data-testid="report-access-permission-revoke-all"]').exists()).toBe(false)
   })
 

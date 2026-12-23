@@ -14,6 +14,12 @@ export function m365UnpricedCreditsSql(day: SQL, credits: SQL = m365CreditsSql()
   return whenCreditsUnpriced(day, credits, credits)
 }
 
+// why(invariant): the one test for "this lane row (alias u) leaves out usage with no price", tokens and records a rate card could not price and Microsoft credits in a month with no credit price; a sum over such a row is a floor.
+export function rowLeavesOutPriceSql(): SQL {
+  return sql`(COALESCE(u.unpriced_tokens, 0) + COALESCE(u.unpriced_records, 0) > 0
+              OR COALESCE(${m365UnpricedCreditsSql(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}, 0) > 0)`
+}
+
 export function m365UnpricedMonthSql(day: SQL, credits: SQL = m365CreditsSql()): SQL {
   return whenCreditsUnpriced(day, credits, sql`to_char(${day}, 'YYYY-MM')`)
 }

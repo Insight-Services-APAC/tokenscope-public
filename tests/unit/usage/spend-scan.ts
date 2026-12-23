@@ -11,7 +11,7 @@ const SPEND_TABLES = [
 ]
 
 // why(invariant): these derive spend from the tables above and are read as spend; the list is reviewed and extended when a view is added.
-export const DERIVED_SPEND_SOURCES = ['billed_unit_daily', 'v_teammate_usage_daily']
+export const DERIVED_SPEND_SOURCES = ['billed_unit_daily', 'v_bill_line', 'v_teammate_usage_daily']
 const DERIVED_PATTERNS = ['v_finance_[a-z_]+']
 
 const camel = (s: string): string => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())

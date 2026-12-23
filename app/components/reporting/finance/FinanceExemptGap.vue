@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import UiCard from '../../ui/Card.vue'
+import { computed } from 'vue'
 import { fmtUsd } from '../../../composables/useFormat'
+import { chargeText } from '../charge-text'
 import FinanceKpiTile from './FinanceKpiTile.vue'
 import type { FinanceExemptGap } from '../finance-report-types'
 
-defineProps<{
+const props = defineProps<{
   gap: FinanceExemptGap
   copilotPending: boolean
 }>()
+
+// why(invariant): the charge is at least what is known, so what is left of the usage is at most the difference.
+const gapText = computed(() => {
+  const { gapUsd, chargeIncomplete } = props.gap
+  if (gapUsd === null) return 'Unknown'
+  return chargeIncomplete ? `at most ${fmtUsd(gapUsd)}` : fmtUsd(gapUsd)
+})
 </script>
 
 <template>
@@ -22,8 +31,8 @@ defineProps<{
 
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <FinanceKpiTile label="Indicative usage" :value="fmtUsd(gap.indicativeUsageUsd)" sub="attributed usage" />
-      <FinanceKpiTile label="Chargeable" :value="fmtUsd(gap.chargebackUsd)" sub="charged back" />
-      <FinanceKpiTile label="Gap" :value="fmtUsd(gap.gapUsd)" sub="usage the bill does not charge" />
+      <FinanceKpiTile label="Chargeable" :value="chargeText(gap.chargebackUsd, gap.chargeIncomplete)" sub="charged back" />
+      <FinanceKpiTile label="Gap" :value="gapText" sub="usage the bill does not charge" />
     </div>
 
     <p

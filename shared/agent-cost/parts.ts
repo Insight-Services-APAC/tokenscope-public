@@ -13,4 +13,6 @@ export interface CostPartRow {
   part: CostPartKey
   label: string
   cost_usd: string
+  lower_bound?: true
+  under_cent?: true
 }

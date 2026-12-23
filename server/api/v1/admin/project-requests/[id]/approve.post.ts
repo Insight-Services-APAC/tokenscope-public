@@ -64,7 +64,7 @@ export default defineEventHandler(async (event) => {
     )
     const projectId = created.project.id
 
-    if (req.requester_teammate_id !== final.pm_teammate_id) {
+    if (req.requester_teammate_id !== created.pmTeammateId) {
       await tx.execute(sql`
         INSERT INTO project_assignment (project_id, teammate_id, effective, role, source)
         VALUES (${projectId}::uuid, ${req.requester_teammate_id}::uuid, tstzrange(now(), NULL, '[)'), 'member', 'manual')
@@ -99,7 +99,7 @@ export default defineEventHandler(async (event) => {
           proposed_pm_teammate_id: req.proposed_pm_teammate_id,
           budget_usd: req.budget_usd,
         },
-        after: { status: 'approved', ...final, project_id: projectId },
+        after: { status: 'approved', ...final, pm_teammate_id: created.pmTeammateId, project_id: projectId },
         context: { note: body.note ?? null },
       },
       ipAddress: ip,

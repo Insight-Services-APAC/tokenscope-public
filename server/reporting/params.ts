@@ -1,3 +1,4 @@
+import { incompleteFlag, knownCharge, type Charge } from '../usage/spend/charge'
 import { z } from 'zod'
 import { createError } from 'h3'
 import {
@@ -200,8 +201,11 @@ export function buildSeasonality(
   return { weeks, cells }
 }
 
-export function fillDowBuckets(byDow: Map<number, number>): ChargeDowBucket[] {
-  return Array.from({ length: 7 }, (_, dow) => ({ dow, chargeUsd: byDow.get(dow) ?? 0 }))
+export function fillDowBuckets(byDow: Map<number, Charge>): ChargeDowBucket[] {
+  return Array.from({ length: 7 }, (_, dow) => {
+    const c = byDow.get(dow) ?? knownCharge(0)
+    return { dow, chargeUsd: c.usd, ...incompleteFlag(c) }
+  })
 }
 
 const WEEKLY_LANE_ORDER = new Map<string, number>(VENDOR_LANES.map((l, i) => [l, i]))

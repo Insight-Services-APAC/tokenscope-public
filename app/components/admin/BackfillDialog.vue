@@ -4,6 +4,7 @@ import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { reportsFinishedDaysOnly } from '#shared/usage/provider-family'
 
 export interface BackfillTarget {
   targetKind: 'org' | 'enterprise'
@@ -28,7 +29,8 @@ function ymdDaysAgo(daysAgo: number): string {
   return utc.toISOString().slice(0, 10)
 }
 
-const today = computed(() => ymdDaysAgo(0))
+const finishedDaysOnly = computed(() => props.target !== null && reportsFinishedDaysOnly(props.target.provider))
+const lastDay = computed(() => ymdDaysAgo(finishedDaysOnly.value ? 1 : 0))
 const minDate = computed(() => ymdDaysAgo(MAX_BACKFILL_DAYS))
 const startDate = ref('')
 const saving = ref(false)
@@ -53,7 +55,7 @@ useModalA11y({
 const canSubmit = computed(() => {
   if (saving.value) return false
   if (!startDate.value) return false
-  if (startDate.value < minDate.value || startDate.value > today.value) return false
+  if (startDate.value < minDate.value || startDate.value > lastDay.value) return false
   return true
 })
 
@@ -118,13 +120,13 @@ async function save() {
             v-model="startDate"
             type="date"
             :min="minDate"
-            :max="today"
+            :max="lastDay"
             class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md font-mono focus:border-brand-harmony"
             data-testid="bf-start-date"
           >
           <p class="text-[11px] text-carbon-3 mt-1">
-            Pulls this scope's provider usage from the chosen date to today, so older days surface as
-            unaccounted usage to tag. Up to 90 days.
+            Pulls this scope's provider usage from the chosen date to {{ finishedDaysOnly ? 'yesterday (UTC)' : 'today' }}, so older days surface as
+            unaccounted usage to tag. Up to 90 days.<template v-if="finishedDaysOnly"> Today is left to the daily sync, because GitHub reports a day once it is over.</template>
           </p>
         </div>
 

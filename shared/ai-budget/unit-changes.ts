@@ -43,6 +43,7 @@ export interface UnitChangeSeriesMonth {
   month: string
   kind: 'actual' | 'forecast'
   actualUsd: number | null
+  spendIncomplete?: true
   baseUsd: number | null
   withChangesUsd: number | null
   budgetUsd: number | null

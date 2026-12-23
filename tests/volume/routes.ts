@@ -29,7 +29,8 @@ export interface GateRoute {
   load: () => Promise<RouteModule>
   request: (fx: VolumeFixture) => GateRequest
   env?: Record<string, string>
-  peopleList?: true
+  // why(invariant): a name is the answer's list of people, for a route whose people carry longer lists of their own; true counts the longest list anywhere.
+  peopleList?: true | 'rows'
   exportCeiling?: { rows: number; bytes: number; ms: number }
   timeCeilingMs?: number
   explainReads?: true
@@ -80,8 +81,13 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/teammate: export': { requests: 1, statements: 8, reads: 8 },
   // why(perf): the outlook's batched read carries the budget history behind the budget line's steps, one read more in the same statement here and on the close-out and statement below.
   // why(perf): the project page's model, kind-of-work and tool reads go through the spend read layer, one grouped read each over the same lane, so a page makes a few more statements and names the lane's relations in each, instead of one hand-batched read.
-  'reports/project': { requests: 2, statements: 17, reads: 23 },
+  'reports/project': { requests: 2, statements: 15, reads: 21 },
   'reports/project: spend lines': { requests: 1, statements: 8, reads: 8 },
+  // why(perf): one opened tool row and one opened person row, each read only when it is opened.
+  'reports/project: a tool opened': { requests: 1, statements: 7, reads: 8 },
+  'me/project: a tool opened': { requests: 1, statements: 5, reads: 6 },
+  'me/project: a tool opened, whole life': { requests: 1, statements: 4, reads: 5 },
+  'me/project: a person opened': { requests: 1, statements: 6, reads: 6 },
   'reports/business-units': { requests: 1, statements: 9, reads: 9 },
   'reports/business-unit': { requests: 3, statements: 28, reads: 45 },
   // why(perf): the drill loads both Burn splits so switching them is instant, two reads more than before.
@@ -91,21 +97,26 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/business-unit: more over soft cap': { requests: 1, statements: 4, reads: 4 },
   'reports/export: business unit people': { requests: 1, statements: 7, reads: 7 },
   'reports/export: business unit drivers people': { requests: 1, statements: 9, reads: 9 },
-  'reports/finance': { requests: 3, statements: 24, reads: 24 },
-  'reports/finance: business unit': { requests: 1, statements: 9, reads: 9 },
+  // why(perf): the page and its trust check each read the period's Codex usage once when no OpenAI bill was read, so neither calls the picture complete: 2 statements and reads more.
+  'reports/finance': { requests: 3, statements: 26, reads: 26 },
+  // why(perf): the unit's charged OpenAI bill is one grouped read of its own, one statement and read more.
+  'reports/finance: business unit': { requests: 1, statements: 10, reads: 10 },
   'reports/finance: business unit, more people': { requests: 1, statements: 6, reads: 6 },
   // why(perf): the Daily spend chart and its totals now read the spend layer (mix, daily, by-model series and the Copilot surfaces each read the archive floor beside their rows) where they read the aggregate in three reads, and the chart takes a gate of its own: 3 reads more, no statement more.
   'me/usage': { requests: 1, statements: 10, reads: 48 },
   'me/usage: whole seed range': { requests: 1, statements: 10, reads: 45 },
+  // why(perf): one opened tool row, read only when it is opened.
+  'me/usage: a tool opened': { requests: 1, statements: 7, reads: 11 },
   // why(perf): the owner's cards for the seed's whole range: 12 reads and the request's setting statement, counted from the route.
   'me/cost-centres: whole seed range': { requests: 1, statements: 13, reads: 13 },
   // why(perf): the worklist reads its repo groups and the detection switch in its last wave (issue 1119), two reads more and no statement.
-  // why(perf): Home makes My usage's live copy of today's rows (the copy and its check), two statements and reads more, so its gated readers stop each reading the view.
-  home: { requests: 5, statements: 22, reads: 40 },
+  // why(perf): Home makes My usage's live copy of today's rows (the copy and its check), two statements and reads more, so its gated readers stop each reading the view; its daily chart reads the spend layer, as My usage's does, and checks that the rollup is current, one statement and read more.
+  // why(perf): Home reads Copilot coverage, so it never claims "Nothing needs you" over incomplete figures, and takes "has this person ever sent usage" from the summary's own last-event read, so its reads do not rise.
+  home: { requests: 5, statements: 23, reads: 41 },
   'me/activity: export': { requests: 1, statements: 42, reads: 42 },
   'me/project team: export': { requests: 1, statements: 5, reads: 5 },
-  // why(perf): the project page loads its detail and its outlook; each is held to the 12-statement ceiling, so the page is held to both at once. Its reads are counted: CI measured 24 and 12, and the detail's money by model now comes out of the day series' read, one less.
-  'my project': { requests: 2, statements: 24, reads: 35 },
+  // why(perf): the project page loads its detail and its outlook, 4 and 5 statements over 18 and 12 reads; who and what is behind a row is read when the row is opened.
+  'my project': { requests: 2, statements: 9, reads: 30 },
   // why(perf): the recap is held to the 12-statement ceiling; its reads include the disowned-session ledger read that keeps the habit cells equal to the totals.
   'me/recap': { requests: 1, statements: 12, reads: 13 },
   // why(perf): measured by CI: 6 statements and 16 reads for the close-out and the same for its export.
@@ -121,6 +132,9 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'finops: opportunities': { requests: 1, statements: 12, reads: 12 },
   'finops: money by work': { requests: 1, statements: 12, reads: 12 },
   'finops: export': { requests: 1, statements: 12, reads: 12 },
+  // why(perf): Practice reads fourteen stored rows and the region names; nothing is worked out on the request.
+  'finops: practice': { requests: 1, statements: 4, reads: 4 },
+  'finops: practice export': { requests: 1, statements: 5, reads: 4 },
   // why(perf): the campaign list and the campaign form are held to the 12-statement route ceiling each until CI measures their real counts.
   'finops: campaigns': { requests: 1, statements: 12, reads: 12 },
   'finops: campaign form': { requests: 1, statements: 12, reads: 12 },
@@ -129,6 +143,8 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'chrome: alert counts, platform admin': { requests: 1, statements: 2, reads: 2 },
   'chrome: alert counts, manager': { requests: 1, statements: 2, reads: 2 },
   'my-projects: alert list': { requests: 1, statements: 2, reads: 2 },
+  // why(perf): one statement over the cards. The fixture's cards price none of its usage, so a question to the whole ledger about each card shows up here (issue 1314).
+  'admin/rate-cards': { requests: 1, statements: 1, reads: 1 },
   'admin/usage-flags': { requests: 1, statements: 4, reads: 4 },
   'admin/personal-removal': { requests: 1, statements: 6, reads: 6 },
 }
@@ -414,6 +430,17 @@ export const GATE_ROUTES: GateRoute[] = [
     }),
   },
   {
+    id: 'reports/project/[code]/tool-models',
+    family: 'region',
+    page: 'reports/project: a tool opened',
+    file: 'server/api/v1/reports/project/[code]/tool-models.get.ts',
+    load: () => import('../../server/api/v1/reports/project/[code]/tool-models.get'),
+    request: (fx) => ({
+      session: admin(fx),
+      params: { code: fx.people.heavy.projectCode ?? '' },
+    }),
+  },
+  {
     id: 'reports/project/[code]/outlook',
     family: 'region',
     page: 'reports/project',
@@ -607,6 +634,15 @@ export const GATE_ROUTES: GateRoute[] = [
     explainReads: true,
   },
   {
+    id: 'me/usage/tool',
+    family: 'my-usage',
+    page: 'me/usage: a tool opened',
+    file: 'server/api/v1/me/usage/tool.get.ts',
+    load: () => import('../../server/api/v1/me/usage/tool.get'),
+    request: (fx) => ({ session: fx.sessions.heavy, query: { tool: 'claude' } }),
+    explainReads: true,
+  },
+  {
     // why(perf): a range from the seed's first day, so its older days lie past the 62-day sweep horizon, the shape of This quarter and Year to date; it is held to the month view's statements and reads.
     id: 'me/usage (whole seed range)',
     statementRatchet: 10,
@@ -725,6 +761,41 @@ export const GATE_ROUTES: GateRoute[] = [
     }),
     explainReads: true,
     timeCeilingMs: 1_300,
+  },
+  {
+    id: 'me/projects/[code]/tool-models',
+    family: 'my-usage',
+    page: 'me/project: a tool opened',
+    file: 'server/api/v1/me/projects/[code]/tool-models.get.ts',
+    load: () => import('../../server/api/v1/me/projects/[code]/tool-models.get'),
+    request: (fx) => ({
+      session: fx.sessions.heavy,
+      params: { code: fx.people.heavy.projectCode ?? '' },
+    }),
+  },
+  {
+    id: 'me/projects/[code]/tool-models (whole life)',
+    endedProject: true,
+    family: 'my-usage',
+    page: 'me/project: a tool opened, whole life',
+    file: 'server/api/v1/me/projects/[code]/tool-models.get.ts',
+    load: () => import('../../server/api/v1/me/projects/[code]/tool-models.get'),
+    request: (fx) => ({
+      session: fx.sessions.heavy,
+      params: { code: fx.people.heavy.projectCode ?? '' },
+    }),
+  },
+  {
+    id: 'me/projects/[code]/spend-lines: one person',
+    family: 'my-usage',
+    page: 'me/project: a person opened',
+    file: 'server/api/v1/me/projects/[code]/spend-lines.get.ts',
+    load: () => import('../../server/api/v1/me/projects/[code]/spend-lines.get'),
+    request: (fx) => ({
+      session: fx.sessions.heavy,
+      query: { ...lastMonth(fx), person: fx.sessions.heavy.teammateId },
+      params: { code: fx.people.heavy.projectCode ?? '' },
+    }),
   },
   {
     id: 'me/projects/[code]/outlook',
@@ -859,6 +930,25 @@ export const GATE_ROUTES: GateRoute[] = [
     exportCeiling: { rows: 2_000, bytes: 600_000, ms: 4_000 },
   },
   {
+    id: 'finops/practice',
+    finopsSnapshot: true,
+    family: 'finance',
+    page: 'finops: practice',
+    file: 'server/api/v1/finops/practice/index.get.ts',
+    load: () => import('../../server/api/v1/finops/practice/index.get'),
+    request: (fx) => ({ session: admin(fx) }),
+  },
+  {
+    id: 'finops/practice/export',
+    finopsSnapshot: true,
+    family: 'finance',
+    page: 'finops: practice export',
+    file: 'server/api/v1/finops/practice/export.get.ts',
+    load: () => import('../../server/api/v1/finops/practice/export.get'),
+    request: (fx) => ({ session: admin(fx) }),
+    exportCeiling: { rows: 600, bytes: 200_000, ms: 2_000 },
+  },
+  {
     id: 'finops/campaigns',
     finopsCampaign: true,
     family: 'finance',
@@ -913,9 +1003,17 @@ export const GATE_ROUTES: GateRoute[] = [
     request: (fx) => ({ session: fx.alertManager!, query: { menu: 'my-projects' } }),
   },
   {
+    id: 'admin/rate-cards',
+    family: 'admin-people',
+    page: 'admin/rate-cards',
+    file: 'server/api/v1/admin/rate-cards/index.get.ts',
+    load: () => import('../../server/api/v1/admin/rate-cards/index.get'),
+    request: (fx) => ({ session: admin(fx) }),
+  },
+  {
     id: 'admin/usage-flags',
     alertVolume: true,
-    peopleList: true,
+    peopleList: 'rows',
     family: 'admin-people',
     page: 'admin/usage-flags',
     file: 'server/api/v1/admin/usage-flags.get.ts',
@@ -1133,6 +1231,16 @@ export const TODAY_HEAVY_GATE_ROUTES: GateRoute[] = [
     file: 'server/api/v1/me/usage.get.ts',
     load: () => import('../../server/api/v1/me/usage.get'),
     request: (fx) => ({ session: todayHeavy(fx) }),
+    explainReads: true,
+    timeCeilingMs: 1_500,
+  },
+  {
+    id: 'me/usage/tool (heavy live day)',
+    family: 'my-usage',
+    page: 'me/usage: heavy live day, a tool opened',
+    file: 'server/api/v1/me/usage/tool.get.ts',
+    load: () => import('../../server/api/v1/me/usage/tool.get'),
+    request: (fx) => ({ session: todayHeavy(fx), query: { tool: 'claude' } }),
     explainReads: true,
     timeCeilingMs: 1_500,
   },
@@ -1464,7 +1572,7 @@ export const PREVIEW_FIRST_LOAD: Record<string, { requests: number; statements: 
 }
 
 export const M365_FIRST_LOAD: Record<string, { requests: number; statements: number; reads: number }> = {
-  'm365: microsoft page': { requests: 1, statements: 12, reads: 30 },
+  'm365: microsoft page': { requests: 2, statements: 24, reads: 40 },
 }
 
 export const M365_GATE_ROUTES: GateRoute[] = [
@@ -1502,7 +1610,27 @@ export const M365_GATE_ROUTES: GateRoute[] = [
     file: 'server/api/v1/m365/microsoft.get.ts',
     load: () => import('../../server/api/v1/m365/microsoft.get'),
     request: (fx) => ({ session: admin(fx) }),
+    // why(perf): the page reads everything from one snapshot, and the statement that asks for it is the one more than the ceiling.
+    statementRatchet: 13,
     timeCeilingMs: 1_500,
+  },
+  {
+    id: 'm365/microsoft/credits',
+    family: 'business-units',
+    page: 'm365: microsoft page',
+    file: 'server/api/v1/m365/microsoft/credits.get.ts',
+    load: () => import('../../server/api/v1/m365/microsoft/credits.get'),
+    request: (fx) => ({ session: admin(fx) }),
+    timeCeilingMs: 1_500,
+  },
+  {
+    id: 'm365/microsoft/export',
+    family: 'business-units',
+    page: 'm365: microsoft seats download',
+    file: 'server/api/v1/m365/microsoft/export.get.ts',
+    load: () => import('../../server/api/v1/m365/microsoft/export.get'),
+    request: (fx) => ({ session: admin(fx) }),
+    exportCeiling: { rows: 2_000, bytes: 300_000, ms: 2_000 },
   },
   {
     id: 'm365/microsoft/idle-seats/export',
@@ -1606,12 +1734,15 @@ export const M365_GATE_ROUTES: GateRoute[] = [
 
 export const GATED_FILES = [
   'server/api/v1/me/usage.get.ts',
+  'server/api/v1/me/usage/tool.get.ts',
   'server/api/v1/me/home.get.ts',
   'server/api/v1/me/home/recent.get.ts',
   'server/api/v1/me/sessions/untagged.get.ts',
   'server/api/v1/me/activity/export.get.ts',
   'server/api/v1/me/projects/[code]/team/export.get.ts',
   'server/api/v1/me/projects/[code]/outlook.get.ts',
+  'server/api/v1/me/projects/[code]/tool-models.get.ts',
+  'server/api/v1/me/projects/[code]/spend-lines.get.ts',
   'server/api/v1/me/recap.get.ts',
   'server/api/v1/me/campaigns.get.ts',
   'server/api/v1/me/projects/[code]/close-out/index.get.ts',
@@ -1626,6 +1757,7 @@ export const GATED_FILES = [
   'server/api/v1/me/alerts.get.ts',
   'server/api/v1/admin/usage-flags.get.ts',
   'server/api/v1/admin/personal-removal.get.ts',
+  'server/api/v1/admin/rate-cards/index.get.ts',
 ] as const
 
 export const NOT_GATED: Record<string, string> = {

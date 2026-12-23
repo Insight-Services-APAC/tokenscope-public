@@ -48,6 +48,8 @@ import {
   type SpanCostPlan,
   type SpanRow,
 } from '../usage/span-costing'
+import { WHOLE_PROMPT_INPUT_TOOL } from '../../shared/usage/provider-capabilities'
+import { REPORTED_INPUT_KEY, withFreshCopilotInput, type FreshInputRecord } from '../usage/copilot-fresh-input'
 import { describeError } from '../utils/redact-probe-error'
 
 export interface TelemetryOnlyRegionDay {
@@ -874,10 +876,11 @@ export async function runReadJoiner(
 
   const attributeUsage = async (
     session: SessionRow,
-    usage: UsageRecord[],
+    sent: UsageRecord[],
     emittedInstanceId: string | null,
     checkProjectFallback: boolean,
   ): Promise<void> => {
+    const usage: FreshInputRecord[] = session.tool === WHOLE_PROMPT_INPUT_TOOL ? withFreshCopilotInput(sent) : sent
     const attemptRungs: CostingRungCounts = emptyCostingRungCounts()
     let attemptSkipped = 0
     let enterpriseAddresses = enterpriseAddressSets.get(session.teammate_id)
@@ -902,7 +905,7 @@ export async function runReadJoiner(
 
     const answers = new Map<string, SessionAnswer>()
     const UNTAGGED_KEY = '__untagged__'
-    const groups = new Map<string, UsageRecord[]>()
+    const groups = new Map<string, FreshInputRecord[]>()
     const firstFingerprint = new Map<string, string>()
     const firstAt = new Map<string, number>()
     for (const rec of usage) {
@@ -1130,7 +1133,7 @@ export async function runReadJoiner(
       let groupNewRows = 0
       let auditsFlushed = false
 
-      const writeUnits: UsageRecord[][] = []
+      const writeUnits: FreshInputRecord[][] = []
       if (isCopilot) {
         for (const rec of groupUsage) writeUnits.push([rec])
       } else {
@@ -1244,6 +1247,7 @@ export async function runReadJoiner(
           const metaObj: Record<string, unknown> = {}
           if (rec.backfill) metaObj.backfill = true
           if (rec.imported) metaObj.import = true
+          if (rec.reportedInputTokens !== undefined) metaObj[REPORTED_INPUT_KEY] = rec.reportedInputTokens
           if (!isCodex && rec.lawCostUsd !== undefined) metaObj.law_cost_usd = rec.lawCostUsd
           if (rateCardRowUsd !== null) metaObj.rate_card_cost_usd = rateCardRowUsd
           if (isCodex && card === null && reportedCodexSource === undefined) metaObj.cost_availability = 'rate-unavailable'

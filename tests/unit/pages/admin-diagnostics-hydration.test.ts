@@ -15,6 +15,7 @@ import AdminHealthFold from '../../../app/components/admin/HealthFold.vue'
 import AlertsAlertList from '../../../app/components/alerts/AlertList.vue'
 import AdminMailStatusLine from '../../../app/components/admin/MailStatusLine.vue'
 import AdminArrivalsTodayLine from '../../../app/components/admin/ArrivalsTodayLine.vue'
+import AdminRequestTimes from '../../../app/components/admin/RequestTimes.vue'
 
 vi.mock('../../../app/composables/useViewerZone', async () => {
   const { ref } = await import('vue')
@@ -59,7 +60,7 @@ async function serverThenBrowser(features: string[], role = 'platform-admin') {
   const problems: string[] = []
   const make = () => {
     const app = createSSRApp({ render: () => h(Page) })
-    const parts = { UiCard, UiEyebrow, UiBadge, UiButton, UiPageHead, UiFetchErrorBanner, AdminPageSkeleton, AdminHealthFold, AlertsAlertList, AdminMailStatusLine, AdminArrivalsTodayLine }
+    const parts = { UiCard, UiEyebrow, UiBadge, UiButton, UiPageHead, UiFetchErrorBanner, AdminPageSkeleton, AdminHealthFold, AlertsAlertList, AdminMailStatusLine, AdminArrivalsTodayLine, AdminRequestTimes }
     for (const [name, c] of Object.entries(parts)) app.component(name, c as never)
     app.component('NuxtLink', { template: '<a><slot /></a>' })
     app.component('AlertsSendToPerson', { template: '<span />' })

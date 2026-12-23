@@ -13,8 +13,8 @@ const props = defineProps<{
 }>()
 
 const CLIENT_LABEL: Record<ConnectGuideKind, { name: string; icon: string; accent: string; testid: string }> = {
-  'claude-desktop': { name: 'Claude Desktop', icon: 'logos:claude-icon', accent: '#D97757', testid: 'connect-claude-desktop' },
-  'claude-cli': { name: 'Claude Code CLI', icon: 'logos:claude-icon', accent: '#D97757', testid: 'connect-claude-code' },
+  'claude-desktop': { name: 'Claude Desktop', icon: 'logos:claude-icon', accent: '#A84F2E', testid: 'connect-claude-desktop' },
+  'claude-cli': { name: 'Claude Code CLI', icon: 'logos:claude-icon', accent: '#A84F2E', testid: 'connect-claude-code' },
   'copilot-cli': { name: 'Copilot CLI', icon: 'logos:github-copilot', accent: '#3e332d', testid: 'connect-copilot-cli' },
   codex: { name: 'OpenAI Codex', icon: 'simple-icons:openai', accent: '#0b7a5f', testid: 'connect-codex' },
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { keyedFetch } from './keyed-fetch'
+import { AnthropicHttpError, keyedFetch } from './keyed-fetch'
 import { readRawPage, paramPairsOf, pathOf, type RawPage } from '../utils/raw-page'
 
 export function daysInclusive(start: string, end: string): string[] {
@@ -150,7 +150,7 @@ export class AnthropicAnalyticsClient {
     for (let i = 0; i < MAX_PAGES; i++) {
       const res = await this.get(page ? `${base}&page=${encodeURIComponent(page)}` : base)
       if (!res.ok) {
-        throw new Error(`Anthropic claude_code usage report HTTP ${res.status}`)
+        throw new AnthropicHttpError('Anthropic claude_code usage report', res.status)
       }
       const parsed = UsageReport.parse(await res.json())
       data.push(...parsed.data)

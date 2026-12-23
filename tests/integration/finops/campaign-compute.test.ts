@@ -542,7 +542,7 @@ describe('the disowned-session read for many people gives each person the verdic
 describe('refreshCampaignResults and the finops-levers worker', () => {
   it('writes the missing F1 rows for people changed, then stores the result; an archived campaign is never refreshed', async () => {
     const first = await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)
-    expect(first).toEqual({ refreshed: 1, peopleSnapshotted: 3 })
+    expect(first).toEqual({ refreshed: 1, peopleSnapshotted: 3, campaignsFailed: 0 })
     const stored = await readCampaignResult(t.db, C_UNIT)
     expect(stored!.computedThrough).toBe('2026-12-19')
     expect(stored!.checkpoints[0]!.peopleChanged).toEqual({ available: true, changed: 2, had: 3, audience: 5 })
@@ -550,17 +550,17 @@ describe('refreshCampaignResults and the finops-levers worker', () => {
   })
 
   it('leaves a result that is current and complete alone, and refreshes one that is behind', async () => {
-    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 0, peopleSnapshotted: 0 })
+    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 0 })
     const stale = await computeCampaignResult(t.db, (await readCampaign(t.db, C_UNIT))!, resolveServerClock(new Date('2026-12-02T05:00:00Z')))
     await storeCampaignResult(t.db, C_UNIT, stale)
     expect((await readCampaignResult(t.db, C_UNIT))!.computedThrough).toBe('2026-12-01')
-    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 1, peopleSnapshotted: 0 })
+    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 1, peopleSnapshotted: 0, campaignsFailed: 0 })
     expect((await readCampaignResult(t.db, C_UNIT))!.computedThrough).toBe('2026-12-19')
   })
 
   it('stops before starting work once the deadline has passed', async () => {
     await storeCampaignResult(t.db, C_UNIT, await computeCampaignResult(t.db, (await readCampaign(t.db, C_UNIT))!, resolveServerClock(new Date('2026-12-02T05:00:00Z'))))
-    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() - 1)).toEqual({ refreshed: 0, peopleSnapshotted: 0 })
+    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() - 1)).toEqual({ refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 0 })
     expect((await readCampaignResult(t.db, C_UNIT))!.computedThrough).toBe('2026-12-01')
   })
 
@@ -569,7 +569,7 @@ describe('refreshCampaignResults and the finops-levers worker', () => {
     let calls = 0
     const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => (++calls <= 2 ? deadline - 1 : deadline))
     try {
-      expect(await refreshCampaignResults(t.db, DAY_30_REACHED, deadline)).toEqual({ refreshed: 0, peopleSnapshotted: 0 })
+      expect(await refreshCampaignResults(t.db, DAY_30_REACHED, deadline)).toEqual({ refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 0 })
     } finally {
       clockSpy.mockRestore()
     }
@@ -588,7 +588,7 @@ describe('refreshCampaignResults and the finops-levers worker', () => {
     await t.client`UPDATE finops_campaign_result SET body = '{"computedThrough": "2026-12-19", "checkpoints": null}'::jsonb
                     WHERE campaign_id = ${C_UNIT}::uuid`
     expect(await readCampaignResult(t.db, C_UNIT)).toBeNull()
-    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 1, peopleSnapshotted: 0 })
+    expect(await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)).toEqual({ refreshed: 1, peopleSnapshotted: 0, campaignsFailed: 0 })
     expect((await readCampaignResult(t.db, C_UNIT))!.computedThrough).toBe('2026-12-19')
   })
 
@@ -607,5 +607,25 @@ describe('refreshCampaignResults and the finops-levers worker', () => {
     }
     expect(await storeIfCurrent(t.db, before, result)).toBe(true)
     expect(await storedThrough()).toBe('2026-12-01')
+  })
+
+  it('a campaign that fails is counted once and named, also when its people fail before its result does', async () => {
+    const refuse = (table: string) =>
+      t.client.unsafe(`CREATE TRIGGER refuse_for_test BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION refuse_for_test()`)
+    await t.client.unsafe(`CREATE FUNCTION refuse_for_test() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'refused for nobody@example.com'; END $f$`)
+    try {
+      await refuse('finops_campaign_result')
+      const one = await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)
+      expect(one).toMatchObject({ refreshed: 0, campaignsFailed: 1 })
+      expect(one.firstFailure).toBe('Campaign Unit campaign: code P0001')
+
+      await t.client`DELETE FROM finops_lever_day`
+      await refuse('finops_lever_day')
+      const both = await refreshCampaignResults(t.db, DAY_30_REACHED, Date.now() + 120_000)
+      expect(both).toMatchObject({ refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 1 })
+      expect(both.firstFailure).toMatch(/^Campaign Unit campaign: \d+ person-days could not be written$/)
+    } finally {
+      await t.client.unsafe('DROP FUNCTION refuse_for_test() CASCADE')
+    }
   })
 })

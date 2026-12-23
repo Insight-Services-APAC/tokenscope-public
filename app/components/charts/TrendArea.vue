@@ -6,6 +6,7 @@ import ChartsViewSwitch from './ViewSwitch.vue'
 import ChartsDayHits from './DayHits.vue'
 import { pickDay } from '../../composables/useDayHits'
 import { niceMax, padDays } from '../../composables/useChartScale'
+import { chartFont, useChartWidth } from '../../composables/useChartWidth'
 import { dayAxis } from '#shared/reports/day-axis'
 
 const props = withDefaults(
@@ -20,8 +21,9 @@ const props = withDefaults(
     offerTable?: boolean
     selectable?: boolean
     openDay?: string | null
+    peakLabel?: boolean
   }>(),
-  { height: 160, format: undefined, partialDay: null, emptyLabel: undefined, offerTable: false, selectable: false, openDay: null },
+  { height: 160, format: undefined, partialDay: null, emptyLabel: undefined, offerTable: false, selectable: false, openDay: null, peakLabel: false },
 )
 const emit = defineEmits<{ 'select-day': [day: string] }>()
 
@@ -31,8 +33,10 @@ const fmtAxis = (v: number) =>
   props.format ? props.format(v) : v >= 10 ? `$${Math.round(v)}` : `$${v.toFixed(2)}`
 const fmtPoint = (v: number) => (props.format ? props.format(v) : fmtUsd(v))
 
-const W = 720
-const PAD = { top: 10, right: 8, bottom: 22, left: 46 }
+const box = ref<HTMLElement | null>(null)
+const W = useChartWidth(box)
+const axisFont = computed(() => chartFont(W.value))
+const PAD = { top: props.peakLabel ? 20 : 10, right: 8, bottom: 22, left: 46 }
 
 const rows = computed(() => props.series.map((s) => ({ day: s.day, value: Number(s.cost_usd) })))
 const dense = computed(() =>
@@ -57,7 +61,7 @@ const max = computed(() =>
 )
 const hasData = computed(() => dense.value.some((d) => d.value > 0) || (partial.value?.value ?? 0) > 0)
 
-const innerW = computed(() => W - PAD.left - PAD.right)
+const innerW = computed(() => W.value - PAD.left - PAD.right)
 const innerH = computed(() => props.height - PAD.top - PAD.bottom)
 const axisLen = computed(() => dense.value.length + (partial.value ? 1 : 0))
 const x = (i: number) =>
@@ -97,16 +101,38 @@ const hits = computed(() => {
   })
 })
 
+// why(invariant): only a settled day can be the highest; the day still filling is not compared.
+const peak = computed(() => {
+  if (!props.peakLabel) return null
+  let at = -1
+  dense.value.forEach((d, i) => {
+    if (d.value > 0 && (at < 0 || d.value > dense.value[at]!.value)) at = i
+  })
+  if (at < 0) return null
+  const d = dense.value[at]!
+  const px = x(at)
+  return {
+    day: d.day,
+    x: px,
+    y: y(d.value) - 8,
+    anchor: px < W.value * 0.25 ? 'start' : px > W.value * 0.75 ? 'end' : 'middle',
+    text: `${fmtUtcDay(d.day)} ${fmtPoint(d.value)}${props.selectable ? ', open this day' : ''}`,
+  }
+})
+
 const xLabels = computed(() => {
   const d = dense.value
   if (!d.length) return []
   const idx = [...new Set([0, Math.floor(d.length / 2), d.length - 1])]
-  return idx.map((i) => ({ i, label: fmtUtcDay(d[i]!.day) }))
+  const labels = idx.map((i) => ({ i, label: fmtUtcDay(d[i]!.day) }))
+  // why(invariant): the axis ends on the day still filling, so that end says it is not finished.
+  if (partial.value) labels[labels.length - 1] = { i: d.length, label: `${fmtUtcDay(partial.value.day)}, so far` }
+  return labels
 })
 </script>
 
 <template>
-  <div data-testid="trend-area">
+  <div ref="box" data-testid="trend-area">
     <ChartsViewSwitch v-if="offerTable && hasData" v-model="view" label="Show daily spend as" />
     <svg
       v-if="hasData && view === 'chart'"
@@ -127,7 +153,7 @@ const xLabels = computed(() => {
         v-for="g in gridLines"
         :key="'t' + g.f"
         :x="PAD.left - 6" :y="g.yv + 3"
-        text-anchor="end" class="fill-carbon-3" font-size="9" pointer-events="none"
+        text-anchor="end" class="fill-carbon-3" :font-size="axisFont" pointer-events="none"
       >{{ fmtAxis(max * g.f) }}</text>
       <path :d="areaPath" fill="var(--brand-harmony)" opacity="0.10" />
       <path :d="linePath" fill="none" stroke="var(--brand-harmony)" stroke-width="2" />
@@ -136,7 +162,18 @@ const xLabels = computed(() => {
           <title>{{ hoverDay(d.day) }}: {{ fmtPoint(d.value) }}</title>
         </circle>
       </g>
+      <text
+        v-if="peak"
+        :x="peak.x" :y="peak.y" :text-anchor="peak.anchor"
+        class="fill-carbon" font-size="11" font-weight="700" pointer-events="none"
+        data-testid="trend-area-peak"
+      >{{ peak.text }}</text>
       <g v-if="partial" :data-partial-day="partial.day" data-testid="trend-area-partial">
+        <line
+          :x1="x(dense.length - 1)" :x2="x(dense.length)"
+          :y1="y(dense[dense.length - 1]?.value ?? 0)" :y2="y(partial.value)"
+          stroke="var(--brand-harmony)" stroke-width="1.5" stroke-opacity="0.55" stroke-dasharray="3 3"
+        />
         <line
           :x1="x(dense.length)" :x2="x(dense.length)"
           :y1="y(partial.value) - 4" :y2="y(partial.value) + 4"
@@ -149,7 +186,7 @@ const xLabels = computed(() => {
         v-for="l in xLabels"
         :key="l.i"
         :x="x(l.i)" :y="height - 6"
-        text-anchor="middle" class="fill-carbon-3" font-size="9" pointer-events="none"
+        :text-anchor="l.i === axisLen - 1 ? 'end' : l.i === 0 ? 'start' : 'middle'" class="fill-carbon-3" :font-size="axisFont" pointer-events="none"
       >{{ l.label }}</text>
       <ChartsDayHits
         v-if="selectable"

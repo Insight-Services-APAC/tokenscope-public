@@ -9,6 +9,7 @@ import { recordAuditEvent } from '../../../../db/audit'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { reconciliationBackfillRequest } from '../../../../../drizzle/schema'
 import { isRealUtcDay } from '#shared/schemas/activity'
+import { reportsFinishedDaysOnly } from '#shared/usage/provider-family'
 import { clientAddress } from '../../../../utils/client-address'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -37,6 +38,12 @@ function utcMidnight(d: Date): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()))
 }
 
+function dayBefore(d: Date): string {
+  const prev = new Date(d)
+  prev.setUTCDate(prev.getUTCDate() - 1)
+  return prev.toISOString().slice(0, 10)
+}
+
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
   assertSameOrigin(event)
@@ -45,7 +52,7 @@ export default defineEventHandler(async (event) => {
   const ua = getHeader(event, 'user-agent') ?? null
 
   const today = utcMidnight(new Date())
-  const endDate = today.toISOString().slice(0, 10)
+  const todayIso = today.toISOString().slice(0, 10)
   const start = new Date(`${body.startDate}T00:00:00.000Z`)
   if (Number.isNaN(start.getTime())) badRequest(`startDate '${body.startDate}' is not a valid date`)
   if (start.getTime() > today.getTime()) badRequest('startDate cannot be in the future')
@@ -82,6 +89,9 @@ export default defineEventHandler(async (event) => {
       externalRef = row.external_id
       displayName = row.display_name
     }
+    // why(invariant): a day the provider cannot report yet is left to the daily sync, or every backfill would end as failed over it.
+    const endDate = reportsFinishedDaysOnly(provider) ? dayBefore(today) : todayIso
+    if (body.startDate > endDate) badRequest(`GitHub has no finished report for today (${todayIso}, UTC) yet. Start on ${endDate} or earlier; the daily sync brings today in.`)
 
     const inflight = await tx.execute<{ id: string }>(sql`
       SELECT id::text AS id FROM reconciliation_backfill_request

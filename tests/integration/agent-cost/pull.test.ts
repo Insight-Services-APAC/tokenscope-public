@@ -16,6 +16,7 @@ const DIR = 'exports/agents/20261101-20261130/'
 interface Blob {
   body: string
   lastModified: string
+  gone?: boolean
 }
 let t: TestDb
 let server: Server
@@ -57,7 +58,7 @@ beforeAll(async () => {
       return res.end(`<?xml version="1.0"?><EnumerationResults><Blobs>${items}${p}</Blobs><NextMarker /></EnumerationResults>`)
     }
     const b = blobs.get(decodeURIComponent(u.pathname.replace(/^\/agent-exports\//, '')))
-    if (!b) {
+    if (!b || b.gone) {
       res.writeHead(404)
       return res.end()
     }
@@ -182,6 +183,26 @@ describe('agent cost pull', () => {
     const r = await run()
     expect(r).toMatchObject({ outcome: 'schema', detail: 'export format must be CSV' })
     expect(await days()).toHaveLength(0)
+  })
+
+  it('one month whose files are bad is passed over: the other month is read, and the run says so', async () => {
+    const bad = `exports/agents/20261201-20261231/run-0009/part_0_0001.parquet`
+    blobs.set(bad, { body: 'PAR1', lastModified: 'Sat, 05 Dec 2026 06:00:00 GMT' })
+    blobs.set('exports/agents/20261201-20261231/run-0009/manifest.json', { body: manifest('run-0009', '2026-12-05T06:00:00Z', bad), lastModified: 'Sat, 05 Dec 2026 06:01:00 GMT' })
+    putRun('run-0001', '2026-11-05T06:00:00Z', clean(fx('ea-actual-cost.csv')), 'Thu, 05 Nov 2026 06:01:00 GMT')
+    const r = await run()
+    expect(r).toMatchObject({ outcome: 'schema', detail: 'export format must be CSV', monthsFound: 2, monthsRead: 1 })
+    expect((await days()).length).toBeGreaterThan(0)
+  })
+
+  it('an export file removed between the listing and its read is a fault of that month only: the other month is read', async () => {
+    const gone = 'exports/agents/20261201-20261231/run-0009/part_0_0001.csv'
+    blobs.set(gone, { body: 'x', lastModified: 'Sat, 05 Dec 2026 06:00:00 GMT', gone: true })
+    blobs.set('exports/agents/20261201-20261231/run-0009/manifest.json', { body: manifest('run-0009', '2026-12-05T06:00:00Z', gone), lastModified: 'Sat, 05 Dec 2026 06:01:00 GMT' })
+    putRun('run-0001', '2026-11-05T06:00:00Z', clean(fx('ea-actual-cost.csv')), 'Thu, 05 Nov 2026 06:01:00 GMT')
+    const r = await run()
+    expect(r).toMatchObject({ outcome: 'failed', monthsFound: 2, monthsRead: 1 })
+    expect(r.detail).toContain('a file of the export from 2026-12-01 was not found')
   })
 
   describe('reading a month replaces it', () => {

@@ -275,13 +275,13 @@ export const ALERT_KINDS = [
   aboutYou({
     kind: 'base-allowance',
     type: 'condition',
-    label: 'Near your base allowance',
-    dealtWith: 'you tag enough of the usage to a project to fall below 80% of the allowance, or the month ends',
+    label: 'Over your base allowance',
+    dealtWith: 'the usage that still needs a project is at the allowance or below, nothing you can do would change it, or the month ends. Usage you gave an activity or said is not for a project needs none, and neither does a tool that a default project or an assignment covers',
     audience: 'self',
     severity: 'attention',
     emailAtOnce: false,
     period: 'month',
-    titleMany: 'Near your base allowance ({n} months)',
+    titleMany: 'Over your base allowance ({n} months)',
   }),
   aboutYou({
     kind: 'went-silent',

@@ -37,9 +37,18 @@ export interface FinopsLeversResult {
   remaining: number
   campaignsRefreshed: number
   campaignPeopleSnapshotted: number
+  partsFailed: number
+  firstPartFailure?: string
 }
 
 export const FINOPS_RUN_BUDGET_MS = 150_000
+
+function failedParts(people: number, campaigns: { campaignsFailed: number; firstFailure?: string } = { campaignsFailed: 0 }) {
+  return {
+    partsFailed: (people > 0 ? 1 : 0) + campaigns.campaignsFailed,
+    firstPartFailure: people > 0 ? `People whose savings failed: ${people}` : campaigns.firstFailure,
+  }
+}
 const BATCH = 200
 
 export function leverWindow(day: string): { startIso: string; endIso: string; firstDay: string } {
@@ -78,7 +87,7 @@ async function pendingPeople(db: Db, day: string, limit: number, skip: ReadonlyS
   return [...rows].map((r) => r.teammate_id).filter((id) => !skip.has(id)).slice(0, limit)
 }
 
-async function countPending(db: Db, day: string): Promise<number> {
+export async function countPending(db: Db, day: string): Promise<number> {
   const [row] = [
     ...(await db.execute<{ n: string }>(sql`
       SELECT count(*)::text AS n FROM (${pendingPersonIds(sql`${day}::date`)}) p
@@ -238,7 +247,7 @@ async function completeDay(db: Db, day: string): Promise<void> {
 
 export async function runFinopsLevers(
   db: Db,
-  opts?: { now?: Date; budgetMs?: number; snapshot?: typeof snapshotPerson },
+  opts?: { now?: Date; budgetMs?: number; snapshot?: typeof snapshotPerson; campaigns?: boolean },
 ): Promise<FinopsLeversResult> {
   const started = Date.now()
   const budget = opts?.budgetMs ?? FINOPS_RUN_BUDGET_MS
@@ -263,6 +272,7 @@ export async function runFinopsLevers(
           remaining: await countPending(db, day),
           campaignsRefreshed: 0,
           campaignPeopleSnapshotted: 0,
+          ...failedParts(failed.size),
         }
       try {
         projectRows += await snapshot(db, teammateId, day, catalog)
@@ -275,7 +285,7 @@ export async function runFinopsLevers(
   }
   await completeDay(db, day)
   // why(invariant): campaigns are refreshed only after the day is whole, in the time the run has left, so a campaign never reads a day F1 is still writing.
-  const campaigns = await refreshCampaignResults(db, clock, started + budget)
+  const campaigns = opts?.campaigns === false ? { refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 0 } : await refreshCampaignResults(db, clock, started + budget)
   return {
     leverDay: day,
     people,
@@ -284,5 +294,6 @@ export async function runFinopsLevers(
     remaining: 0,
     campaignsRefreshed: campaigns.refreshed,
     campaignPeopleSnapshotted: campaigns.peopleSnapshotted,
+    ...failedParts(failed.size, campaigns),
   }
 }

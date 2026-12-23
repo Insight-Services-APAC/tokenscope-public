@@ -26,6 +26,6 @@ export async function reportCoverageMeta(db: Db): Promise<ReportCoverageMeta> {
     }
     return { applicable: true, denominator: denominatorKnown ? denominator : null, connected, nonConnected, stale }
   } catch {
-    return { applicable: false, denominator: null, connected: 0, nonConnected: 0, stale: false }
+    return { applicable: false, denominator: null, connected: 0, nonConnected: 0, stale: false, readFailed: true }
   }
 }

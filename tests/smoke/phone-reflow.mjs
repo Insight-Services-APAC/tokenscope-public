@@ -16,8 +16,8 @@ const PLAN = [
   {
     persona: 'developer',
     routes: [
-      { path: '/', ready: '[data-testid="hero-summary"]', also: '[data-testid="activity-card"] table' },
-      { path: '/usage', ready: '[data-testid="my-consumption"]', also: '[data-testid="activity-card"] table' },
+      { path: '/', ready: '[data-testid="hero-summary"]', also: '[data-testid="recent-spend"]' },
+      { path: '/usage', ready: '[data-testid="my-consumption"]', open: '[data-testid="activity-open"]', also: '[data-testid="activity-card"] table' },
       { path: '/projects', ready: '[data-testid="my-projects"]' },
     ],
   },
@@ -40,7 +40,7 @@ try {
     await page.goto(`${baseUrl}/login`, { waitUntil: 'networkidle' })
     await page.click(`[data-testid="persona-${persona}"]`)
     await page.waitForURL((u) => !u.pathname.endsWith('/login'), { timeout: 30000 })
-    for (const { path: route, ready, also } of routes) {
+    for (const { path: route, ready, open, also } of routes) {
       const res = await page.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle', timeout: 60000 })
       const landed = new URL(page.url())
       const wanted = new URL(`${baseUrl}${route}`)
@@ -54,6 +54,12 @@ try {
         continue
       }
       await page.waitForLoadState('networkidle')
+      if (open) {
+        await page.click(open)
+        // why(invariant): the network is already idle when the click starts its read, so wait for what the click opens.
+        if (also) await page.waitForSelector(also, { state: 'visible', timeout: 20000 }).catch(() => null)
+        await page.waitForLoadState('networkidle')
+      }
       const settled = await page
         .waitForFunction(() => !document.querySelector('main [aria-busy="true"]'), null, { timeout: 15000 })
         .then(() => true, () => false)

@@ -9,7 +9,7 @@ const props = withDefaults(
     sub?: string
     note?: string
     noteSeparated?: boolean
-    spark?: number[]
+    spark?: (number | null)[]
     sparkSpan?: number
     sparkPartial?: boolean
     sparkColor?: string

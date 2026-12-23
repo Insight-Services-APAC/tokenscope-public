@@ -188,7 +188,7 @@ function desktopGuide(c: ConnectConfig): Guide {
     cmdTestidPrefix: 'desktop-install-cmd',
     icon: 'logos:claude-icon',
     name: 'Claude Desktop',
-    accent: '#D97757',
+    accent: '#A84F2E',
   }
   const served = c.claudeMarketplaceUrl
   if (!served) {
@@ -370,7 +370,7 @@ function claudeGuide(c: ConnectConfig): Guide {
     cmdTestidPrefix: 'install-cmd',
     icon: 'logos:claude-icon',
     name: 'Claude Code CLI',
-    accent: '#D97757',
+    accent: '#A84F2E',
     lead: ['Do every step in Claude Code, in a terminal.'],
     prerequisites: CLAUDE_PREREQUISITES,
     steps: numbered(steps),

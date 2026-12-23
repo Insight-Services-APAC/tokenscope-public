@@ -39,7 +39,6 @@ interface Row {
   assigned?: true
 }
 interface Quota {
-  basis?: string
   total_usd: string
   base_allowance_usd: string
   allocation_usd: string
@@ -330,16 +329,16 @@ describe('Home', () => {
     expect(a.headline.quota.counted).toMatchObject({ usd: '40.00', assigned_usd: '40.00' })
   })
 
-  it("the quota subtracts only Claude's own assigned usage, never another tool's (the real SQL)", async () => {
-    const a = await usage('mixed')
-    expect(a.headline.mtd_usd).toBe('120.00')
-    expect(a.headline.quota.counted).toMatchObject({ usd: '20.00', assigned_usd: '30.00' })
+  it('the quota is one figure for every tool: assigned usage of each tool is left out of it, on both pages', async () => {
+    for (const a of [await usage('mixed'), await home('mixed')]) {
+      expect(a.headline.mtd_usd).toBe('120.00')
+      expect(a.headline.quota.counted).toMatchObject({ usd: '20.00', assigned_usd: '100.00' })
+    }
   })
 
   it('a person with nothing assigned gets no such keys', async () => {
     const a = await home('other')
     expect('assigned_cost_usd' in a).toBe(false)
-    expect(a.headline.quota.basis).toBe('claude')
-    expect(a.headline.quota.counted).toMatchObject({ assigned_usd: '0.00' })
+    expect('counted' in a.headline.quota).toBe(false)
   })
 })

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
 import {
+  REPORT_ACCESS_PERMISSIONS,
   REPORT_VISIBILITY_PERSONAS,
   WHO_SEES_WHAT_REGION_BASELINE,
   WHO_SEES_WHAT_REGION_ELEVATED,
@@ -28,7 +29,11 @@ const PERMISSION_SUBSETS: ReportAccessPermission[][] = [
   [],
   ['operational'],
   ['finance'],
+  ['finops'],
   ['operational', 'finance'],
+  ['operational', 'finops'],
+  ['finance', 'finops'],
+  ['operational', 'finance', 'finops'],
 ]
 
 const EVERY_CALLER = ROLES.flatMap((role: Role) =>
@@ -64,7 +69,7 @@ describe('every (role × ownership × permission-subset) lands on exactly one sc
 describe('the Region tab always resolves exactly one landing WIDTH', () => {
   for (const { role, ownsCostCentre, permissions } of EVERY_CALLER) {
     it(`${role} × owns=${ownsCostCentre} × [${permissions.join(',')}]`, () => {
-      const rg = regionScopeGrant(effectiveReportGrants({ role, ownsCostCentre, permissions }))
+      const rg = regionScopeGrant(effectiveReportGrants({ role, ownsCostCentre, permissions }), role)
       if (rg.tab) {
         expect(rg.landing).not.toBeNull()
         expect(['all-regions', 'own-region']).toContain(rg.landing)
@@ -82,17 +87,18 @@ describe('the Region tab always resolves exactly one landing WIDTH', () => {
 describe('regionScopeGrant — pinned to the hand-written WHO_SEES_WHAT_REGION_BASELINE / _ELEVATED tables', () => {
   for (const persona of REPORT_VISIBILITY_PERSONAS) {
     it(`${persona.key} baseline matches the table`, () => {
-      const got = regionScopeGrant(baselineOf(persona.role, persona.ownsCostCentre))
+      const got = regionScopeGrant(baselineOf(persona.role, persona.ownsCostCentre), persona.role)
       expect(got).toEqual(WHO_SEES_WHAT_REGION_BASELINE[persona.key])
     })
 
-    it(`${persona.key} elevated (both permissions) matches the table`, () => {
+    it(`${persona.key} elevated (every permission) matches the table`, () => {
       const got = regionScopeGrant(
         effectiveReportGrants({
           role: persona.role,
           ownsCostCentre: persona.ownsCostCentre,
-          permissions: ['operational', 'finance'],
+          permissions: REPORT_ACCESS_PERMISSIONS,
         }),
+        persona.role,
       )
       expect(got).toEqual(WHO_SEES_WHAT_REGION_ELEVATED[persona.key])
     })
@@ -106,6 +112,27 @@ describe('regionScopeGrant — pinned to the hand-written WHO_SEES_WHAT_REGION_B
         expect(cell.landing, `${persona.key} has no landing`).not.toBeNull()
       }
     }
+  })
+})
+
+describe('a region admin starts on their own region, whatever they hold', () => {
+  for (const permissions of PERMISSION_SUBSETS) {
+    it(`[${permissions.join(',')}] keeps every region on offer`, () => {
+      const g = effectiveReportGrants({ role: 'admin', ownsCostCentre: false, permissions })
+      expect(regionScopeGrant(g, 'admin')).toEqual({
+        tab: true,
+        allRegions: true,
+        crossRegion: true,
+        ownRegion: true,
+        landing: 'own-region',
+      })
+    })
+  }
+
+  it('changes the landing only: the same grant without the role lands on all regions', () => {
+    const g = effectiveReportGrants({ role: 'admin', ownsCostCentre: false, permissions: [] })
+    expect(regionScopeGrant(g)).toEqual({ ...regionScopeGrant(g, 'admin'), landing: 'all-regions' })
+    expect(regionScopeGrant(g, 'platform-admin').landing).toBe('all-regions')
   })
 })
 
@@ -153,7 +180,7 @@ const SELECTOR_TABLE: Array<{
 describe('§6 grant table — the selector options ARE the grant', () => {
   for (const row of SELECTOR_TABLE) {
     it(row.name, () => {
-      const g: ReportScopeGrants = { ...row.grants, costCentre: false, finance: false, teammate: false, project: 'membership' }
+      const g: ReportScopeGrants = { ...row.grants, costCentre: false, finance: false, finops: false, teammate: false, project: 'membership' }
       expect(regionScopeGrant(g)).toEqual(row.expected)
     })
   }
@@ -167,7 +194,7 @@ describe('§6 grant table — the selector options ARE the grant', () => {
 
   it('no option is offered that the grant does not back', () => {
     for (const row of SELECTOR_TABLE) {
-      const g: ReportScopeGrants = { ...row.grants, costCentre: false, finance: false, teammate: false, project: 'membership' }
+      const g: ReportScopeGrants = { ...row.grants, costCentre: false, finance: false, finops: false, teammate: false, project: 'membership' }
       const rg = regionScopeGrant(g)
       expect(rg.allRegions).toBe(g.across === true)
       expect(rg.crossRegion).toBe(g.regional === 'all-regions')
@@ -192,6 +219,7 @@ describe('grantsToScopes — ONE Region line, never a retired Across one', () =>
         regional: 'all-regions',
         costCentre: false,
         finance: false,
+        finops: false,
         teammate: 'people-scope',
         project: 'region-wide',
       }),
@@ -202,6 +230,7 @@ describe('grantsToScopes — ONE Region line, never a retired Across one', () =>
         regional: 'all-regions',
         costCentre: false,
         finance: false,
+        finops: false,
         teammate: 'people-scope',
         project: 'region-wide',
       }),
@@ -212,6 +241,7 @@ describe('grantsToScopes — ONE Region line, never a retired Across one', () =>
         regional: 'own-region',
         costCentre: false,
         finance: false,
+        finops: false,
         teammate: false,
         project: 'membership',
       }),
@@ -222,6 +252,7 @@ describe('grantsToScopes — ONE Region line, never a retired Across one', () =>
         regional: false,
         costCentre: false,
         finance: false,
+        finops: false,
         teammate: false,
         project: 'membership',
       }),

@@ -111,6 +111,12 @@ describe('the chart geometry', () => {
     expect(c.budgetFuture).not.toBe('')
   })
 
+  it('stacks OpenAI only once its bill is read', () => {
+    const args = { year: 2026, days: days.map((d) => ({ ...d, openai: 400 })), forecast: [], budgetYearUsd: null, today: '2026-10-28', layout }
+    expect(buildStacked({ ...args, openaiBilled: true }).yMax).toBeGreaterThanOrEqual(565)
+    expect(buildStacked(args).yMax).toBeLessThan(400)
+  })
+
   it('has no partial area when every day is settled', () => {
     const c = buildStacked({ year: 2026, days: days.map((d) => ({ ...d, settled: true })), forecast: [], budgetYearUsd: null, today: '2026-10-28', layout })
     expect(c.hasPartial).toBe(false)

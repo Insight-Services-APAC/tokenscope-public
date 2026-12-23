@@ -122,13 +122,14 @@ export default defineEventHandler(async (event) => {
         ...(await db.execute<{ present: boolean }>(sql`
           SELECT to_regclass('report_access_grant') IS NOT NULL AS present`)),
       ]
-      let elevated = { teammates: 0, operational: 0, finance: 0 }
+      let elevated = { teammates: 0, operational: 0, finance: 0, finops: 0 }
       if (present?.present) {
         const [counts] = [
-          ...(await db.execute<{ teammates: string; operational: string; finance: string }>(sql`
+          ...(await db.execute<{ teammates: string; operational: string; finance: string; finops: string }>(sql`
             SELECT COUNT(DISTINCT teammate_id)::text AS teammates,
                    COUNT(*) FILTER (WHERE permission = 'operational')::text AS operational,
-                   COUNT(*) FILTER (WHERE permission = 'finance')::text AS finance
+                   COUNT(*) FILTER (WHERE permission = 'finance')::text AS finance,
+                   COUNT(*) FILTER (WHERE permission = 'finops')::text AS finops
             FROM report_access_grant
             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`)),
         ]
@@ -136,6 +137,7 @@ export default defineEventHandler(async (event) => {
           teammates: Number(counts?.teammates ?? 0),
           operational: Number(counts?.operational ?? 0),
           finance: Number(counts?.finance ?? 0),
+          finops: Number(counts?.finops ?? 0),
         }
       }
       const visibility = {

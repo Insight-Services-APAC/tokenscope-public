@@ -5,6 +5,7 @@ import { isPlatformAdmin, isReportingRole, type Role } from '../../shared/auth/r
 import { effectiveReportGrants } from '../../shared/auth/report-visibility'
 import { UNASSIGNED_REGION_CODE } from '../../shared/placement/holding-nodes'
 import { holdingRegionMatters, reportTabsFor } from '../../shared/nav/report-tabs'
+import type { Session } from '../utils/auth'
 import { isPreviewOn } from '../db/preview-features'
 import { computeOwnsCostCentre, resolveReportPermissions } from './report-scope'
 
@@ -18,6 +19,13 @@ export interface ReportingNav {
 // why(invariant): managers, admins and platform admins always hold the Business Unit or whole-company tab, so the role alone answers and no query is needed.
 export function reportingNavFromRoleAlone(role: string | null | undefined): ReportingNav | null {
   return isReportingRole(role) ? { visible: true, scope: null } : null
+}
+
+// why(rbac): menu and page gate only, read from the same grants requireFinops enforces; owning a Business Unit never opens the FinOps area.
+export async function resolveFinopsNav(event: H3Event, tx: Tx, session: Pick<Session, 'teammateId' | 'role'>): Promise<boolean> {
+  if (isPlatformAdmin(session.role)) return true
+  const permissions = await resolveReportPermissions(event, tx, session.teammateId)
+  return effectiveReportGrants({ role: session.role, ownsCostCentre: false, permissions }).finops
 }
 
 export async function isInHoldingRegion(tx: Tx, regionId: string | null | undefined): Promise<boolean> {

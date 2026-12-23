@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
+import { advanceCopilotInputHandoff, finishCopilotInputStretch } from '../usage/copilot-fresh-input'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -22,9 +23,32 @@ interface DayRow extends Record<string, unknown> {
   day: string
 }
 
+// why(invariant): the totals come first, in a rollup of their own, so a run cut off at its time limit has always worked out its own days. A correction step that fails, or a corrected stretch that cannot be recomputed, is logged and tried again on the next run.
+export async function runScheduledAggregateRollup(
+  db: Db,
+  steps: { advance: typeof advanceCopilotInputHandoff; rollup: typeof runAggregateRollup } = { advance: advanceCopilotInputHandoff, rollup: runAggregateRollup },
+): Promise<AggregateRollupResult> {
+  const result = await steps.rollup(db)
+  try {
+    const { recompute } = await steps.advance(db)
+    if (recompute) {
+      await steps.rollup(db, { onlyDays: recompute })
+      await finishCopilotInputStretch(db, recompute)
+    }
+  } catch (err) {
+    console.error('[aggregate-rollup] the Copilot input correction failed', { error: err instanceof Error ? err.message : String(err) })
+  }
+  return result
+}
+
 export async function runAggregateRollup(
   db: Db,
-  opts: { lookbackDays?: number; backfillDays?: number; freezeFloorDays?: number | null } = {},
+  opts: {
+    lookbackDays?: number
+    backfillDays?: number
+    freezeFloorDays?: number | null
+    onlyDays?: { from: string; before: string }
+  } = {},
 ): Promise<AggregateRollupResult> {
   const lookbackDays = opts.lookbackDays ?? DEFAULT_LOOKBACK_DAYS
   const backfillDays = opts.backfillDays ?? DEFAULT_BACKFILL_DAYS
@@ -55,7 +79,15 @@ export async function runAggregateRollup(
     windowDays = Math.max(lookbackDays, sinceDays)
   }
 
-  const dayRows = isBackfill
+  const dayRows = opts.onlyDays
+    ? await db.execute<DayRow>(sql`
+        SELECT DISTINCT ((ar.ts_event AT TIME ZONE 'UTC')::date)::text AS day
+        FROM attribution_record ar
+        WHERE ar.ts_event >= (${opts.onlyDays.from}::timestamp AT TIME ZONE 'UTC')
+          AND ar.ts_event < (${opts.onlyDays.before}::timestamp AT TIME ZONE 'UTC')
+        ${floorPredicate}
+      `)
+    : isBackfill
     ? await db.execute<DayRow>(sql`
         SELECT DISTINCT ((ar.ts_event AT TIME ZONE 'UTC')::date)::text AS day
         FROM attribution_record ar

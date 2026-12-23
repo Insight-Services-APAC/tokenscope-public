@@ -12,8 +12,8 @@ const codex = computed(() => isEnabled('codex'))
 </script>
 
 <template>
-  <UiCard data-testid="use-in-repo">
-    <UiEyebrow>Use in a repo</UiEyebrow>
+  <details class="rounded-lg border border-calm-2 bg-white px-4 py-2.5" data-testid="use-in-repo">
+    <summary class="cursor-pointer text-sm font-semibold text-carbon">Use in a repo</summary>
     <p class="text-sm text-carbon-2 mt-1">
       To put a repo's AI work on {{ name }}, run the command for your tool in the repo and pick
       <strong>{{ name }}</strong> (code <code class="text-[11px] bg-calm/40 px-1 rounded" data-testid="use-in-repo-code">{{ code }}</code>).
@@ -33,5 +33,5 @@ const codex = computed(() => isEnabled('codex'))
       <p class="text-[12px] font-semibold text-carbon">OpenAI Codex</p>
       <UiCodeBlock class="mt-1" :code="CODEX_REPO_TAG_COMMAND" data-testid="use-in-repo-command-codex" />
     </div>
-  </UiCard>
+  </details>
 </template>

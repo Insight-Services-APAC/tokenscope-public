@@ -1,14 +1,15 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
-import { providerPredicate, type BilledCostClass, type BilledProvider } from './billed-classes'
+import { billedProviderCaseSql, providerPredicate, type BilledCostClass, type BilledProvider } from './billed-classes'
 import type { BilledWindow } from './billed-unit-reader'
+import { UNLISTED_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
 export interface BilledMonthRow {
   month: string
-  provider: 'anthropic' | 'github'
+  provider: Exclude<BilledProvider, 'microsoft'>
   costClass: BilledCostClass
   usd: number
   seats: number | null
@@ -19,15 +20,15 @@ export interface BilledMonthRow {
 export async function billedMonthly(db: Db, window: BilledWindow): Promise<BilledMonthRow[]> {
   const rows = await db.execute<{
     month: string
-    provider: 'anthropic' | 'github'
+    provider: BilledMonthRow['provider']
     cost_class: BilledCostClass
     usd: string
     seats: string | null
     complete: boolean
   }>(sql`
     SELECT to_char(date_trunc('month', b.day), 'YYYY-MM') AS month,
-           CASE WHEN ${providerPredicate('github', sql`b.tool`)} THEN 'github' ELSE 'anthropic' END AS provider,
-           b.cost_class, SUM(b.amount_usd)::text AS usd, MAX(b.seats)::text AS seats, bool_and(b.complete) AS complete
+           ${billedProviderCaseSql(sql`b.tool`)} AS provider,
+           b.cost_class, SUM(b.amount_usd)::text AS usd, MAX(b.seats)::text AS seats, bool_and(b.complete) AND SUM(b.unpriced) = 0 AS complete
       FROM billed_unit_daily b
      WHERE b.day >= ${window.from}::date AND b.day < ${window.to}::date
        AND b.cost_class IN ('metered', 'seat', 'unclassified')
@@ -47,18 +48,19 @@ export async function billedMonthly(db: Db, window: BilledWindow): Promise<Bille
 export interface BilledDayRow {
   day: string
   usd: number
+  complete: boolean
 }
 
-// why(rbac): company-wide Anthropic day rows for the platform audience only.
-export async function billedAnthropicDaily(db: Db, window: BilledWindow): Promise<BilledDayRow[]> {
-  const rows = await db.execute<{ day: string; usd: string }>(sql`
-    SELECT b.day::text AS day, SUM(b.amount_usd)::text AS usd
+// why(rbac): one provider's company-wide day rows, for the platform audience only; Anthropic unless named.
+export async function billedDaily(db: Db, window: BilledWindow, provider: BilledProvider = UNLISTED_BILL_PROVIDER): Promise<BilledDayRow[]> {
+  const rows = await db.execute<{ day: string; usd: string; complete: boolean }>(sql`
+    SELECT b.day::text AS day, SUM(b.amount_usd)::text AS usd, bool_and(b.complete) AND SUM(b.unpriced) = 0 AS complete
       FROM billed_unit_daily b
      WHERE b.day >= ${window.from}::date AND b.day < ${window.to}::date
        AND b.grain = 'day' AND b.cost_class = 'metered'
-       AND ${providerPredicate('anthropic' satisfies BilledProvider, sql`b.tool`)}
+       AND ${providerPredicate(provider, sql`b.tool`)}
      GROUP BY b.day ORDER BY b.day`)
-  return [...rows].map((r) => ({ day: r.day, usd: Number(r.usd) }))
+  return [...rows].map((r) => ({ day: r.day, usd: Number(r.usd), complete: r.complete }))
 }
 
 export interface MicrosoftMonthRow {

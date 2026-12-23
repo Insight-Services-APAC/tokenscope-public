@@ -249,7 +249,7 @@ const hitPct = computed(() => {
           </p>
           <template v-else>
             <p class="text-carbon-2 m-0" data-testid="session-detail-typical-line">
-              Your median session in {{ typicalMonthLabel }} cost {{ fmtUsd(detail.typical.median_usd ?? '0') }} and one in ten cost {{ fmtUsd(detail.typical.p90_usd ?? '0') }} or more, across {{ detail.typical.sessions }} sessions.
+              Your median session in {{ typicalMonthLabel }} cost {{ fmtSessionUsd(detail.typical.median_usd ?? '0') }} and one in ten cost {{ fmtSessionUsd(detail.typical.p90_usd ?? '0') }} or more, across {{ detail.typical.sessions }} sessions.
               <template v-if="detail.typical.position">{{ POSITION_WORDS[detail.typical.position] }}</template>
               <span v-if="spansMonths" data-testid="session-detail-typical-month-cost">
                 This session ran into another month, so this compares its {{ fmtUsd(detail.typical.month_cost_usd) }} in {{ typicalMonthLabel }}, not its {{ fmtUsd(detail.cost_usd) }} in all.

@@ -557,6 +557,23 @@ const CATALOG: Record<string, CatalogEntry> = {
         : 'an upgrade added list prices to a rate card'
     },
   },
+  'rate-refresh-applied': {
+    area: 'Usage and spend',
+    automatic: true,
+    text: () => 'the list price refresh wrote a new version of a rate card',
+  },
+  'rate-refresh-held': {
+    area: 'Usage and spend',
+    automatic: true,
+    text: () => 'the list price refresh held a price change for an Admin to look at',
+  },
+  'rate-refresh-model-dropped': {
+    area: 'Usage and spend',
+    automatic: true,
+    text: () => 'a model left the public price file and kept its last prices',
+  },
+  'rate-refresh-accepted': { area: 'Usage and spend', text: () => 'accepted a held list price change' },
+  'rate-refresh-dismissed': { area: 'Usage and spend', text: () => 'dismissed a held list price change' },
   'm365-price-set': { area: 'Usage and spend', text: () => 'set a Microsoft 365 price' },
   'm365-price-retired': { area: 'Usage and spend', text: () => 'retired a Microsoft 365 price' },
   'personal-subscription-declared': {
@@ -593,7 +610,31 @@ const CATALOG: Record<string, CatalogEntry> = {
   },
   'finops-exported': {
     area: 'Usage and spend',
-    text: (c) => (c.payload.namedPeople === true ? 'exported the FinOps savings, naming people' : 'exported the FinOps savings by Business Unit'),
+    text: (c) => (c.payload.namedPeople === false ? 'exported the FinOps savings by Business Unit' : 'exported the FinOps savings, naming people'),
+  },
+  'finops-practice-exported': {
+    area: 'Usage and spend',
+    text: () => 'exported the FinOps practice figures, naming nobody',
+  },
+  'microsoft-idle-seats-exported': {
+    area: 'Usage and spend',
+    text: () => 'exported the idle Microsoft 365 Copilot seats, naming people',
+  },
+  'microsoft-idle-seats-opened': {
+    area: 'Usage and spend',
+    text: () => 'opened the names of people with an idle Microsoft 365 Copilot seat',
+  },
+  'microsoft-limits-exported': {
+    area: 'Usage and spend',
+    text: () => 'exported the people at their Microsoft limit, naming them',
+  },
+  'microsoft-seats-exported': {
+    area: 'Usage and spend',
+    text: () => 'exported the Microsoft 365 Copilot seats by Business Unit',
+  },
+  'microsoft-limit-people-opened': {
+    area: 'Usage and spend',
+    text: () => 'opened the names of people at their Microsoft limit in a Business Unit',
   },
   'finops-campaign-created': {
     area: 'Usage and spend',

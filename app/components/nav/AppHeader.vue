@@ -2,11 +2,11 @@
 
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { consola } from 'consola'
-import { withReportingEntry } from '#shared/nav/reporting-entry'
-import { isNavLinkActive } from '#shared/nav/active-link'
+import { withFinopsEntry, withReportingEntry } from '#shared/nav/reporting-entry'
+import { isNavLinkActive, navPathFor } from '#shared/nav/active-link'
 import { roleLabel } from '#shared/auth/roles'
 import { alertMenusForNavLink, countOnlyKeysForNavLink, navLinkTarget } from '#shared/alerts/menus'
-import { earlyFetchOption } from '../../utils/early-fetch'
+import { useInboxUnread } from '../../composables/useInboxUnread'
 
 const { session, devLogin, logout, stopImpersonating } = useSession()
 const router = useRouter()
@@ -120,17 +120,7 @@ const userInitials = computed(() => {
   return ((parts[0]?.[0] ?? '?') + (parts[1]?.[0] ?? '')).toUpperCase()
 })
 
-const { data: inbox, refresh: refreshInboxCount } = useLazyFetch<{
-  items: unknown[]
-  total: number
-}>('/api/v1/me/inbox?ack_state=unread&limit=1', {
-  key: 'inbox-open-count',
-  server: false,
-  $fetch: earlyFetchOption,
-  default: () => ({ items: [], total: 0 }),
-  watch: [session],
-})
-const unreadCount = computed(() => inbox.value?.total ?? 0)
+const { unread: unreadCount, refresh: refreshInboxCount } = useInboxUnread()
 const route = useRoute()
 
 const { countOf, refresh: refreshAlertCountsHere } = useAlertCounts()
@@ -145,7 +135,7 @@ watch(() => route.fullPath, () => {
   navOpen.value = false
 })
 
-const isActive = (to: string) => isNavLinkActive(route.path, to)
+const isActive = (to: string) => isNavLinkActive(navPathFor(route.path, session.value?.finops === true), to)
 
 const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: boolean }>> = {
   developer: [
@@ -158,12 +148,6 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
     { to: '/projects', label: 'My projects' },
     { to: '/usage', label: 'My usage' },
   ],
-  finops: [
-    { to: '/', label: 'Home' },
-    { to: '/projects', label: 'My projects' },
-    { to: '/usage', label: 'My usage' },
-    { to: '/finops', label: 'FinOps' },
-  ],
   admin: [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
@@ -174,7 +158,6 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
     { to: '/usage', label: 'My usage' },
-    { to: '/finops', label: 'FinOps' },
     { to: '/admin', label: 'Admin' },
   ],
 }
@@ -183,7 +166,7 @@ const navLinks = computed(() => {
   const r = session.value?.role ?? 'developer'
   const base = NAV_BY_ROLE[r] ?? NAV_BY_ROLE.developer ?? []
 
-  return withReportingEntry(base, session.value?.reporting)
+  return withReportingEntry(withFinopsEntry(base, session.value?.finops), session.value?.reporting)
 })
 </script>
 

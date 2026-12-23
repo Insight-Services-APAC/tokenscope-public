@@ -1,10 +1,15 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sessionRowsSql } from './session-rows'
+import { sessionCostText } from './breakdowns'
+import { sessionPriceMayBeMissingSql, sessionPriceMayBePartial } from '../../shared/usage/provider-capabilities'
 import { CACHE_WRITE_DOMINATES_SHARE, ECON_MIN_SESSIONS, typicalPosition } from '../../shared/usage/session-economics'
 import type { SessionTypical } from '../../shared/schemas/usage'
+import { cleanDisplayText, PROJECT_NAME_MAX } from '../../shared/schemas/display-text'
 import type { RollupGate } from './rollup-gate'
 import type { SpendWindow } from './complete-spend'
+import { spendByTool } from './spend'
+import type { ServerClock } from '../../shared/reports/clock'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -13,8 +18,6 @@ export interface SessionEconomics {
   medianUsd: number | null
   p90Usd: number | null
   topShare: { n: number; pct: number | null }
-  // why(invariant): a per-tool card reads its counts from the same rows and quarantine rule as the headline, in the same statement, never the all-tool figure.
-  byTool: ToolSessionCount[]
   arm: 'otel'
 }
 
@@ -28,11 +31,27 @@ export function notQuarantinedSql(teammateId: string, conv = sql`sr.conv`) {
        AND sq.resolved_at IS NULL AND sq.reason = 'api-uncorroborated')`
 }
 
-export interface ToolSessionCount {
-  tool: string
+export interface ToolSessions {
   sessions: number
+  medianUsd: number | null
   activeDays: number
+  days: Array<{ day: string; sessions: number; projects: string[] }>
 }
+
+const keptSql = (teammateId: string, window: SpendWindow, gate: RollupGate | null, tools?: readonly string[]) => sql`
+      SELECT sr.conv, sr.day, sr.tool, sr.project_id, sr.cost_usd
+        FROM (${sessionRowsSql({ teammateId, window, gate })}) sr
+       WHERE ${notQuarantinedSql(teammateId)}${tools === undefined ? sql`` : sql` AND sr.tool = ANY(${sql.param(tools)}::text[])`}`
+
+const convSql = sql`
+      SELECT k.conv, SUM(k.cost_usd) AS cost_usd,
+             SUM(k.cost_usd) = 0 AND bool_or(k.tool IN (${sessionPriceMayBeMissingSql()})) AS unpriced
+        FROM kept k
+       GROUP BY k.conv`
+
+// why(invariant): what a typical session costs is said only when every session has a price; one without would count as $0 and pull the figure down.
+const typicalSql = (share: number) => sql`CASE WHEN bool_or(unpriced) THEN NULL
+           ELSE percentile_cont(${sql.raw(String(share))}) WITHIN GROUP (ORDER BY cost_usd)::numeric(14, 6) END::text`
 
 interface EconRow extends Record<string, unknown> {
   sessions: string
@@ -40,7 +59,6 @@ interface EconRow extends Record<string, unknown> {
   p90_usd: string | null
   total_usd: string | null
   top_usd: string | null
-  by_tool: { tool: string; sessions: number; days: number }[] | null
 }
 
 export async function sessionEconomics(
@@ -52,32 +70,23 @@ export async function sessionEconomics(
 ): Promise<SessionEconomics> {
   const rows = await tx.execute<EconRow>(sql`
     WITH kept AS MATERIALIZED (
-      SELECT sr.conv, sr.day, sr.tool, sr.cost_usd
-        FROM (${sessionRowsSql({ teammateId, window, gate })}) sr
-       WHERE ${notQuarantinedSql(teammateId)}${tool === undefined ? sql`` : sql` AND sr.tool = ${tool}`}
+${keptSql(teammateId, window, gate, tool === undefined ? undefined : [tool])}
     ),
-    conv AS (
-      SELECT k.conv AS conversation_id, SUM(k.cost_usd) AS cost_usd
-        FROM kept k
-       GROUP BY k.conv
-    )
+    conv AS (${convSql})
     SELECT
       COUNT(*)::text                                                        AS sessions,
-      percentile_cont(0.5) WITHIN GROUP (ORDER BY cost_usd)::numeric(14, 6)::text AS median_usd,
-      percentile_cont(0.9) WITHIN GROUP (ORDER BY cost_usd)::numeric(14, 6)::text AS p90_usd,
+      ${typicalSql(0.5)} AS median_usd,
+      ${typicalSql(0.9)} AS p90_usd,
       SUM(cost_usd)::text                                                   AS total_usd,
       (SELECT SUM(top.cost_usd)
          FROM (SELECT c2.cost_usd FROM conv c2
-               ORDER BY c2.cost_usd DESC LIMIT ${TOP_SHARE_N}) top)::text   AS top_usd,
-      (SELECT json_agg(json_build_object('tool', t.tool, 'sessions', t.sessions, 'days', t.days))
-         FROM (SELECT k.tool, COUNT(DISTINCT k.conv)::int AS sessions, COUNT(DISTINCT k.day)::int AS days
-                 FROM kept k WHERE k.tool IS NOT NULL GROUP BY k.tool) t)        AS by_tool
+               ORDER BY c2.cost_usd DESC LIMIT ${TOP_SHARE_N}) top)::text   AS top_usd
       FROM conv
   `)
   const row = [...rows][0]
   const sessions = row ? Number(row.sessions) : 0
   if (!row || sessions === 0) {
-    return { sessions: 0, medianUsd: null, p90Usd: null, topShare: { n: TOP_SHARE_N, pct: null }, byTool: [], arm: 'otel' }
+    return { sessions: 0, medianUsd: null, p90Usd: null, topShare: { n: TOP_SHARE_N, pct: null }, arm: 'otel' }
   }
   const total = row.total_usd === null ? 0 : Number(row.total_usd)
   const top = row.top_usd === null ? 0 : Number(row.top_usd)
@@ -89,8 +98,51 @@ export async function sessionEconomics(
       n: TOP_SHARE_N,
       pct: total > 0 ? Number(((top / total) * 100).toFixed(1)) : null,
     },
-    byTool: (row.by_tool ?? []).map((t) => ({ tool: t.tool, sessions: Number(t.sessions), activeDays: Number(t.days) })),
     arm: 'otel',
+  }
+}
+
+interface ToolSessionsRow extends Record<string, unknown> {
+  sessions: number
+  median_usd: string | null
+  days: Array<{ day: string; sessions: number; projects: string[] | null }> | null
+}
+
+// why(invariant): one tool's sessions come from the same rows and quarantine rule as the all-tool figure, so the opened row and the session page count alike.
+export async function toolSessions(
+  tx: Tx,
+  teammateId: string,
+  tools: readonly string[],
+  window: SpendWindow,
+  gate: RollupGate | null = null,
+): Promise<ToolSessions> {
+  if (tools.length === 0) return { sessions: 0, medianUsd: null, activeDays: 0, days: [] }
+  const rows = await tx.execute<ToolSessionsRow>(sql`
+    WITH kept AS MATERIALIZED (${keptSql(teammateId, window, gate, tools)}
+    ),
+    conv AS (${convSql}),
+    per_day AS (
+      SELECT k.day::text AS day, COUNT(DISTINCT k.conv)::int AS sessions,
+             array_agg(DISTINCT p.display_name ORDER BY p.display_name) FILTER (WHERE p.id IS NOT NULL) AS projects
+        FROM kept k
+        LEFT JOIN project p ON p.id = k.project_id
+       GROUP BY k.day
+    )
+    SELECT (SELECT COUNT(*) FROM conv)::int AS sessions,
+           (SELECT ${typicalSql(0.5)} FROM conv) AS median_usd,
+           (SELECT json_agg(json_build_object('day', d.day, 'sessions', d.sessions, 'projects', d.projects)) FROM per_day d) AS days
+  `)
+  const row = [...rows][0]
+  const days = (row?.days ?? []).map((d) => ({
+    day: d.day,
+    sessions: Number(d.sessions),
+    projects: (d.projects ?? []).map((name) => cleanDisplayText(name, PROJECT_NAME_MAX)),
+  }))
+  return {
+    sessions: Number(row?.sessions ?? 0),
+    medianUsd: row?.median_usd == null ? null : Number(row.median_usd),
+    activeDays: days.length,
+    days,
   }
 }
 
@@ -100,6 +152,7 @@ export async function sessionTypical(
   teammateId: string,
   a: {
     month: string
+    clock: ServerClock
     window: SpendWindow
     gate: RollupGate | null
     costUsd: number
@@ -109,8 +162,14 @@ export async function sessionTypical(
     tool: string
     cacheWriteUsd: number | null
   },
-): Promise<SessionTypical> {
+): Promise<SessionTypical | null> {
   const econ = await sessionEconomics(tx, teammateId, a.window, a.gate, a.tool)
+  if (econ.sessions >= ECON_MIN_SESSIONS && econ.medianUsd === null) return null
+  // why(invariant): a session can mix requests with a price and without, so its sum above $0 does not say it is whole; the tool's own amount says whether any is missing.
+  if (econ.sessions >= ECON_MIN_SESSIONS && sessionPriceMayBePartial(a.tool)) {
+    const spend = await spendByTool(tx, { scope: { teammateId, gate: a.gate }, window: a.window, clock: a.clock, archivedThrough: Promise.resolve(null) })
+    if (spend.rows.some((r) => r.unpriced && r.names.includes(a.tool))) return null
+  }
   const enough = econ.sessions >= ECON_MIN_SESSIONS && econ.medianUsd !== null && econ.p90Usd !== null
   const wholeCost = a.lifetimeCostUsd ?? a.costUsd
   const dominates =
@@ -121,8 +180,8 @@ export async function sessionTypical(
     spans_months: a.spansMonths,
     sessions: econ.sessions,
     enough,
-    median_usd: enough ? econ.medianUsd!.toFixed(2) : null,
-    p90_usd: enough ? econ.p90Usd!.toFixed(2) : null,
+    median_usd: enough ? sessionCostText(econ.medianUsd!) : null,
+    p90_usd: enough ? sessionCostText(econ.p90Usd!) : null,
     position: enough ? typicalPosition(a.costUsd, econ.medianUsd!, econ.p90Usd!) : null,
     cache_write_dominates: dominates,
   }

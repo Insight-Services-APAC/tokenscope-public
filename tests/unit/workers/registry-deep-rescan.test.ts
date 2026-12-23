@@ -166,6 +166,8 @@ describe('registry azure-monitor-read — selection cap-hit + recovery threading
       rejectedSourceRunId: 0,
       rejectedEmittingEmail: 0,
       rejectedOrganizationId: 0,
+      rejectedQuerySource: 0,
+      rejectedAmount: 0,
     })
     expect(res.devicesSelected).toBe(0)
     expect(res.devicesAttempted).toBe(0)

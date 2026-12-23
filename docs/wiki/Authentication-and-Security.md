@@ -151,11 +151,14 @@ keep refreshing a fresh access token indefinitely.
 |---|---|---|
 | `developer` | Developer | Own data |
 | `manager` | Manager | Own org subtree (allocations within the org path) |
-| `admin` | **Region admin (retired)** | **Can no longer be granted**: there is one admin role, Admin. `canAssignRole` refuses it and it is not in `SELECTABLE_ROLES`. A remaining holder administers a single home region (region-scoped). |
-| `finance` | **Finance (retired)** | **Unassignable** — in the `ROLES` enum only for exhaustiveness and old rows; **excluded from `SELECTABLE_ROLES`**, never offered in role dropdowns and assigned to no one. Region-scoped finance is served by `admin`; org-wide finance by `platform-admin`. |
+| `admin` | **Region admin (retired)** | **Can no longer be granted**: there is one admin role, Admin. `canAssignRole` refuses it and it is not in `SELECTABLE_ROLES`. A remaining holder administers a single home region: every admin write checks it. Reports are wider: they read every region's, starting on their own, but not the finance pack or the FinOps area without a grant. |
+| `finance` | **Finance (retired)** | **Unassignable** — in the `ROLES` enum only for exhaustiveness and old rows; **excluded from `SELECTABLE_ROLES`**, never offered in role dropdowns and assigned to no one. The finance pack opens for `platform-admin` or a `finance` or `finops` report access grant. |
 | `global-finops` | **Global finance (retired)** | **Unassignable.** In **no** capability set; in the enum for old rows only. Company-wide report access is a per-teammate `report_access_grant` (mig 0129) and needs no role. |
-| `finops` | **FinOps** | Read-only over usage data and settings, organisation-wide, and only for the FinOps area (`/finops`, `/api/v1/finops/**`), checked by `requireFinops` (`server/finops/guard.ts`) and `canViewFinops` (`shared/auth/roles.ts`). Its only writes are FinOps campaigns (create, edit, archive, restore) and their chart notes (add, remove), each audited in the same transaction (`finops-campaign-*`, `finops-annotation-*`); Admins may do the same and nobody else can. Outside it, the holder keeps what a developer has, including the Regional report of their own region and its export, and passes no wider gate: its database scope is a developer's (`rlsRoleFor`). Only an Admin may grant it or change its holder (`canAssignRole`, `canModifyHolderOf`). Sees people's names only when the platform switch `finops.named_people` is 1; each person opened writes `finops-person-opened`, and each export writes `finops-exported`. |
 | `platform-admin` | **Admin** | The one admin role. Cross-region; satisfies every gate, the FinOps area included. |
+
+The `finops` role is gone (mig 0268): each holder became a `developer` with a
+[`finops` report access grant](#report-access-grants). The value is out of the
+enum, and a CHECK on `teammate.role` refuses it; old audit rows show it as "FinOps (retired)".
 
 > **Two vocabularies, one spelling.** The string `global-finops` also appears as
 > the value of the `app.user_role` GUC (`server/db/rls.ts`, `worker-db.ts`, and
@@ -172,6 +175,7 @@ reads as a live role.
 
 - `requireRole(event, ...allowed)` — variadic; permits if role ∈ `allowed`. `platform-admin` short-circuits every check. `403` RFC-9457 on denial.
 - `requireRegionScope(event, regionId)` — binds an `admin` to their home region; `platform-admin` are region-unbounded.
+  Every admin write route makes this check, or is listed with the reason it needs none; a test reads the routes from disk and fails on a new one that does neither (`tests/helpers/admin-write-routes.ts`).
 
 Per-resource scope helpers — the data-scope boundary:
 
@@ -257,10 +261,10 @@ Two halves prevent that:
 ### Report access grants
 
 The full RBAC above decides *what a role can ever see*, and the admin roles see
-reports **by their role**: a region `admin` sees their own region, and
-`platform-admin` sees the whole company (all regions, all
-Business Units, the finance pack). On top of that, an admin can **widen** a named
-teammate whose baseline lacks that scope — a region admin included — to
+reports **by their role**: a region `admin` reads every region and every
+Business Unit, starting on their own region, and `platform-admin` sees the whole
+company (the same, plus the finance pack and the FinOps area). On top of that, an admin can **widen** a named
+teammate whose baseline lacks that scope (a region admin for finance or FinOps, for example) to
 company-wide reporting — per-teammate, revocable, optionally-expiring rows
 (`report_access_grant`, mig 0129), without touching anyone's platform role.
 There is no per-person deny: admins are trusted and spend is not sensitive, so
@@ -269,8 +273,8 @@ the `revoke-all` lever mig 0130 added was removed by mig 0158 (owner ruling
 
 **To grant report access** (requires Admin — the
 roster is org-wide only): **Admin → Settings → Report access** → search the
-teammate by name or email → pick the permission (*Operational reporting* or
-*Finance reporting*, table below) → optionally set an expiry → confirm. It is enforced on the teammate's very next report request; the
+teammate by name or email → pick the permission (*Operational reporting*,
+*Finance reporting* or *FinOps reporting*, table below) → optionally set an expiry → confirm. It is enforced on the teammate's very next report request; the
 *Reporting* entry appears (or disappears) in their navigation on their next page
 load (the shell caches report metadata for up to an hour). Revoke a specific
 grant row from the same roster — one click; an expired grant stays listed as
@@ -279,35 +283,57 @@ grant row from the same roster — one click; an expired grant stays listed as
 roles already see reports by role, so an Admin needs no self-grant; the
 grants are the per-person widenings on top.
 
-- **Two positive permissions** (`shared/auth/report-visibility.ts`,
+- **Three positive permissions** (`shared/auth/report-visibility.ts`,
   `REPORT_ACCESS_PERMISSIONS`):
 
   | Value | Effect |
   |---|---|
   | `operational` | Widen to the whole-company reporting surface: cross-region access, every region, every Business Unit — including their billed-spend figures. |
-  | `finance` | Widen to the whole-company finance pack (`/reporting?scope=finance`) alone. Names the PACK, not the retired `finance` role. |
+  | `finance` | Widen to the whole-company finance pack (`/reporting?scope=finance`). Names the PACK, not the retired `finance` role. With the `m365-copilot` preview on it also opens the Microsoft 365 page (`/finops/microsoft`) for the whole company, with its lists of people by name. |
+  | `finops` | Everything `operational` and `finance` open, plus the FinOps area (`/finops`, `/api/v1/finops/**`): savings by Business Unit, project and named person, and campaigns. With the `m365-copilot` preview on, that includes the Microsoft 365 page and its lists of people by name. |
 
-  The two positive grants are independent — a caller can hold either, both, or
-  neither, and a grant never implies its counterpart. Neither changes the
-  holder's platform role.
+  A caller can hold any of them; `operational` and `finance` never imply each
+  other, and `finops` includes both. None changes the holder's platform role, so
+  a Manager keeps their team beside a `finops` grant.
+- **The FinOps area** is checked by `requireFinops` (`server/finops/guard.ts`) on
+  every request: `platform-admin`, or an active `finops` grant. It is read-only
+  over usage data and settings; its only writes are campaigns (create, edit,
+  archive, restore) and their chart notes (add, remove), each audited in the same
+  transaction (`finops-campaign-*`, `finops-annotation-*`). People are named.
+  Each person opened writes `finops-person-opened`, each project
+  `finops-project-opened`, each export `finops-exported` (Practice, which names
+  nobody, `finops-practice-exported`), and My usage tells
+  everyone that Admins and the FinOps team can see their practice insights.
+- **The Microsoft 365 page** (`/finops/microsoft`, `/api/v1/m365/microsoft/**`,
+  behind the `m365-copilot` preview) has its own gate, `microsoftAccess`
+  (`server/m365/microsoft-page.ts`): the admin roles, or an active `finance` or
+  `finops` grant. Each of them reads the whole company and may download the lists
+  that name people. A region admin and a `finance` grant holder reach it from
+  Reporting and do not get the FinOps tab. The downloads write
+  `microsoft-seats-exported`, `microsoft-idle-seats-exported` and
+  `microsoft-limits-exported`. "See who" on a Business Unit's page (the people at
+  their Microsoft limit) is for the admin roles, in any region, and writes
+  `microsoft-limit-people-opened` with how many names it gave. The older idle
+  seat list behind the Microsoft card in Reporting (`/api/v1/m365/seats/idle`) is
+  for the admin roles, a region admin's own region only, and writes
+  `microsoft-idle-seats-opened` for each page of names.
 - **Baseline + grant.** `effectiveReportGrants(role, ownsCostCentre,
   permissions)` is a role-shaped **baseline**
   (`developer`/`finance` own-region only, Business Unit tab via ownership;
-  `manager`/`admin` own-region + subtree Business Units; `platform-admin` the
-  WHOLE COMPANY — all regions, all Business Units, finance)
+  `manager` own-region + subtree Business Units; `admin` all regions and all
+  Business Units; `platform-admin` the same plus finance and FinOps)
   widened **field-wise** by whichever positive permissions the caller's active
   grants buy. A static **WHO-SEES-WHAT
   matrix** export (baseline and fully-elevated, per persona) drives both the
   admin-pane preview and the tests, so the preview can never drift from the gate.
 - **Admins see reports by role.** `platform-admin`
   sees the whole company by role — no grant needed — and a
-  region `admin` sees their own region by role. There is no cross-region widening
-  for a region admin (the anti-IDOR clamp stays): "all reports" is delivered to
-  the ORG-WIDE roles. The org-wide baseline uses `costCentre: 'all'`, which the
+  region `admin` reads every region's reports by role, landing on their own. That
+  is a read only: every admin write keeps `requireRegionScope`, and the finance
+  pack and the FinOps area need a grant. The all-company baseline uses `costCentre: 'all'`, which the
   resolvers treat as the explicit unbounded path — a literal `TRUE` visibility
   predicate — never the `orgSubtreeScopePredicate` GUC arm, so the leak class
-  that arm could open is designed out. A region admin is widened only by
-  an explicit `operational` (cross-region) or `finance` grant.
+  that arm could open is designed out.
 - **Two further grant columns — the DRILL contract.** `ReportScopeGrants` also
   carries `teammate` (`'people-scope' | false`) and `project`
   (`'membership' | 'member-in-scope' | 'region-wide' | false`), in the same
@@ -351,7 +377,8 @@ grants are the per-person widenings on top.
   Every deny on an unclamped scope (the whole-company region width +
   `/reports/finance`) is audited (`report-scope-denied`, payload carrying
   `permissions`) — those have no in-query backstop, so the audit *is* the
-  record. Opening a NAMED individual's reports-depth page is audited on every
+  record. Opening a NAMED individual's reports-depth page, or one person's
+  sessions on a project's reports-depth page, is audited on every
   request (`report-teammate-viewed`; its CSV export writes the distinct
   `report-teammate-export`), disclosed on the page itself, and served
   `Cache-Control: no-store` so a browser-cache hit can never absorb a view or a
@@ -362,7 +389,8 @@ grants are the per-person widenings on top.
 - **The cost-centre scope block is the grant's own output.** The cost-centre
   report returns the centres a caller may look at, and it is exactly the list
   `fetchVisibleCostCentres` produced: the org-subtree predicate OR an active
-  `cou_owner` row (or every centre under an active `operational` grant). Each
+  `cou_owner` row (or every centre for the admin roles and under an active
+  `operational` or `finops` grant). Each
   option reports `owned` — which arm admitted it — so the page can land the
   reader on the centre they OWN rather than on whichever sorts first, without
   the browser ever evaluating a grant.

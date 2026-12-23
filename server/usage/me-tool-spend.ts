@@ -2,8 +2,6 @@ import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import { aiToolClassOf, type AiToolClass } from '../../shared/usage/me-ai-budget'
-import { previewSwitches } from '../db/preview-features'
-import { assignedOnlySql } from './assigned-only'
 import { m365CreditsSql, m365UnpricedCreditsSql, rollupLive, liveOf } from './m365-lane'
 import { settledArm, splitBounds, type RollupGate } from './rollup-gate'
 import { liveRows } from './me-live-copy'
@@ -115,39 +113,4 @@ export async function myToolProjectSpend(
     }
   }
   return [...merged.values()]
-}
-
-// why(invariant): the quota is a Claude limit (spec: My usage reads it against Claude only), so the quota pace tile measures Claude spend, the same figure the Claude card shows, never the all-tools total. Only Claude's OWN spend on assigned projects is left out of it: assigned usage of another tool says nothing about the Claude quota.
-export async function myClaudeQuotaSpend(
-  tx: Tx,
-  teammateId: string,
-  window: SpendWindow,
-  gate: RollupGate | null,
-): Promise<{ usd: string; assignedUsd: string }> {
-  const rows = (await myToolProjectSpend(tx, teammateId, window, gate, { withM365: false })).filter((r) => r.tool === 'claude')
-  const total = rows.reduce((a, r) => a + r.usd, 0)
-  const ids = [...new Set(rows.map((r) => r.projectId).filter((id): id is string => id !== null))]
-  let assigned = 0
-  if (ids.length > 0) {
-    const found = await tx.execute<{ id: string }>(sql`
-      SELECT p.id::text AS id
-        FROM project p
-       WHERE p.id::text = ANY(${sql.param(ids)}::text[])
-         AND ${assignedOnlySql(teammateId, sql`p.id`)}
-    `)
-    const assignedIds = new Set([...found].map((r) => r.id))
-    assigned = rows.filter((r) => r.projectId !== null && assignedIds.has(r.projectId)).reduce((a, r) => a + r.usd, 0)
-  }
-  return { usd: total.toFixed(2), assignedUsd: assigned.toFixed(2) }
-}
-
-export async function myClaudeQuotaSpendIfPreview(
-  tx: Tx,
-  teammateId: string,
-  window: SpendWindow,
-  gate: RollupGate | null,
-): Promise<{ usd: string; assignedUsd: string } | null> {
-  const switches = await previewSwitches(tx)
-  if (!switches['ai-budget']) return null
-  return myClaudeQuotaSpend(tx, teammateId, window, gate)
 }

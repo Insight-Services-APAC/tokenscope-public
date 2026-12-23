@@ -492,6 +492,25 @@ describe('scoping', () => {
   })
 })
 
+describe('one source that fails', () => {
+  it('leaves the others written, and the run fails naming it', async () => {
+    await poll({ '2026-08-01': { usage: [usageRow({ outTok: 10 })], cost: [costRow({ cents: '100' })] } })
+    await t.client`
+      INSERT INTO actual_spend (teammate_id, date, source, tool, cost_usd, input_tokens, output_tokens, raw_payload)
+      SELECT teammate_id, date, replace(source, ${ORG}, 'a-bad-org'), tool, cost_usd, input_tokens, output_tokens, raw_payload FROM actual_spend`
+    await t.client.unsafe(`
+      CREATE FUNCTION ptx_refuse() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'refused for the test'; END $f$;
+      CREATE TRIGGER ptx_refuse BEFORE INSERT ON provider_usage_fact FOR EACH ROW WHEN (NEW.source LIKE '%a-bad-org') EXECUTE FUNCTION ptx_refuse()`)
+    try {
+      await expect(runProviderTransform(t.db, { startingAt: '2026-08-01', endingAt: '2026-08-01' })).rejects.toThrow(/1 of 2 sources failed.*a-bad-org/)
+      const written = await t.client<{ source: string }[]>`SELECT DISTINCT source FROM provider_usage_fact`
+      expect(written.map((r) => r.source)).toEqual([SOURCE])
+    } finally {
+      await t.client.unsafe('DROP TRIGGER ptx_refuse ON provider_usage_fact; DROP FUNCTION ptx_refuse()')
+    }
+  })
+})
+
 describe('the rate card never reaches the billed lane', () => {
   it('an unparseable amount is skipped, never priced and never coerced to zero', async () => {
     await poll({

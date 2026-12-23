@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 import InfoDot from '../ui/InfoDot.vue'
 import { CLAUDE_FAMILY_TOOLS } from '#shared/usage/surface'
+import { BILL_PROVIDERS, billProviderOfRow } from '#shared/usage/provider-capabilities'
+import { chargeText } from '../reporting/charge-text'
 
 export interface DeclaredPersonal {
   tool: string
@@ -25,14 +27,16 @@ export interface BillingState {
   tool: string
   label: string
   state: 'declared-personal' | 'exempt' | 'charged'
-  usd: string
+  usd: string | null
+  charge_incomplete?: true
   subscription_type: string | null
 }
 
 export interface LensDisclosureData {
   attributed_usage_usd: string
   provider_reported_usd: string
-  chargeable_usd: string
+  chargeable_usd: string | null
+  charge_incomplete?: true
   declared_personal: DeclaredPersonal[]
   declared_personal_usage_usd: string
   tool_gaps: ToolGap[]
@@ -65,7 +69,13 @@ const anyDeclarable = computed(() =>
 
 const costCentre = computed(() => d.value?.cost_centre ?? null)
 const billingStates = computed(() => d.value?.billing_states ?? [])
-const reachesUsd = computed(() => Number(d.value?.chargeable_usd ?? 0))
+const amountText = (usd: string | null, incomplete?: boolean) => chargeText(usd === null ? null : Number(usd), incomplete)
+// why(invariant): a charge with no price reaches the unit all the same: it is an unknown amount, not none.
+const reaches = computed(() => Number(d.value?.chargeable_usd ?? 0) > 0 || d.value?.charge_incomplete === true)
+const reachesText = computed(() => {
+  const words = amountText(d.value?.chargeable_usd ?? null, d.value?.charge_incomplete)
+  return words === 'Unknown' ? 'An unknown amount' : words.replace(/^at/, 'At')
+})
 
 function whyText(b: BillingState): string {
   if (b.state === 'declared-personal') {
@@ -74,9 +84,11 @@ function whyText(b: BillingState): string {
   if (b.state === 'exempt') {
     return `your ${b.label} usage is on a provider agreement that is not charged on: real usage, no money. That is a property of the agreement, not of ${b.label}.`
   }
+  const { label: provider, invoice } = BILL_PROVIDERS[billProviderOfRow(b.tool)]
+  const billed = invoice ? 'invoiced by' : 'priced by'
   return costCentre.value
-    ? `invoiced by Anthropic and charged to ${costCentre.value}.`
-    : 'invoiced by Anthropic. Your placement resolves to no Business Unit, so it is not yet charged to one.'
+    ? `${billed} ${provider} and charged to ${costCentre.value}.`
+    : `${billed} ${provider}. Your placement resolves to no Business Unit, so it is not yet charged to one.`
 }
 
 const popoverOpen = ref(false)
@@ -98,8 +110,8 @@ const popoverOpen = ref(false)
         i
       </button>
       <span data-testid="chargeable-line">
-        <template v-if="reachesUsd > 0 && costCentre">{{ fmtUsd(d.chargeable_usd) }} of this month reaches {{ costCentre }}</template>
-        <template v-else-if="reachesUsd > 0">{{ fmtUsd(d.chargeable_usd) }} of this month is chargeable, but your placement resolves to no Business Unit</template>
+        <template v-if="reaches && costCentre">{{ reachesText }} of this month reaches {{ costCentre }}</template>
+        <template v-else-if="reaches">{{ reachesText }} of this month is chargeable, but your placement resolves to no Business Unit</template>
         <template v-else-if="costCentre">None of this month reaches {{ costCentre }}</template>
         <template v-else>Nothing this month is chargeable to a Business Unit</template>
       </span>
@@ -117,7 +129,7 @@ const popoverOpen = ref(false)
             style="font-variant-numeric: tabular-nums"
             :data-testid="`billing-state-${b.state}-${b.tool}`"
           >
-            {{ fmtUsd(b.usd) }}
+            {{ amountText(b.usd, b.charge_incomplete) }}
           </dt>
           <dd class="m-0">
             <span class="font-bold text-carbon">{{ b.label }}</span> : {{ whyText(b) }}
@@ -141,7 +153,7 @@ const popoverOpen = ref(false)
   >
     <span class="block space-y-2">
       <span class="block" data-testid="lens-disclosure-lead">
-        Chargeback follows the provider bill: usage with no invoice behind it is not charged to a
+        Chargeback follows the provider bill: usage with no provider bill behind it is not charged to a
         Business Unit{{ costCentre ? ` (yours is ${costCentre})` : '' }}.
         <NuxtLink to="/help#not-the-providers-number" class="underline" data-testid="help-link-not-providers">Why is my number not the provider's?</NuxtLink>
       </span>

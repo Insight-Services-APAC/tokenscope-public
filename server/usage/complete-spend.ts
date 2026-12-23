@@ -102,7 +102,7 @@ import type { ProjectModelRow } from '../../shared/schemas/usage'
 import { INGEST_ONLY_USAGE_TOOLS } from '../../shared/usage/surface'
 import { laneListSql } from '../../shared/usage/vendor'
 import type { M365Disclosure } from '../../shared/usage/microsoft-surface'
-import { m365CreditsSql, m365DisclosureOf, rollupLive, liveOf } from './m365-lane'
+import { m365CreditsSql, m365DisclosureOf, rollupLive, liveOf, rowLeavesOutPriceSql } from './m365-lane'
 import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
@@ -187,6 +187,7 @@ export interface ProjectMemberSpend {
   tokens: number
   activeDays: number
   lastEvent: string | null
+  unpriced?: boolean
 }
 
 /**
@@ -203,6 +204,7 @@ export interface ProjectAssignedSpend {
   tokens: number
   /** The latest instant of that usage (the page's data frontier counts it). */
   lastEvent: string | null
+  unpriced?: boolean
 }
 
 /** One activity slice of a project — same lane, same window, finer grain. */
@@ -1563,6 +1565,7 @@ export async function completeProjectSpendByMember(
     tokens: string
     active_days: string
     last_event: string | null
+    unpriced: boolean | null
   }>(sql`
     SELECT u.teammate_id::text AS teammate_id,
            MAX(t.display_name) AS display_name,
@@ -1575,7 +1578,8 @@ export async function completeProjectSpendByMember(
              sql`u.teammate_id`,
              sql`MAX(u.ts_event) FILTER (WHERE ${src.exact})`,
              sql`MAX((u.ts_event AT TIME ZONE 'UTC')::date) FILTER (WHERE NOT (${src.exact}))`,
-           )}::text AS last_event
+           )}::text AS last_event,
+           bool_or(${rowLeavesOutPriceSql()}) AS unpriced
       FROM ${src.rows} u
       JOIN teammate t ON t.id = u.teammate_id
      WHERE ${src.where}
@@ -1591,6 +1595,7 @@ export async function completeProjectSpendByMember(
     tokens: num(r.tokens),
     activeDays: num(r.active_days),
     lastEvent: r.last_event,
+    ...(r.unpriced ? { unpriced: true } : {}),
   }))
 }
 
@@ -1618,6 +1623,7 @@ export async function completeProjectPeople(
     active_days: string | null
     last_event: string | null
     people: number | null
+    unpriced: boolean | null
   }>(sql`
     WITH person_day AS (
       -- Per person and UTC day first, by hashing (issue 741): the active days are then a
@@ -1630,6 +1636,7 @@ export async function completeProjectPeople(
              SUM(u.cost_usd) AS cost_usd,
              SUM(u.tokens) AS tokens,
              MAX(u.ts_event) AS last_event,
+             bool_or(${rowLeavesOutPriceSql()}) AS unpriced,
              -- A member's day cells from the member gate (issue 768) carry the day, not an
              -- instant: kept apart so the member line can look its instant up.
              MAX(u.ts_event) FILTER (WHERE ${src.exact}) AS last_exact,
@@ -1645,6 +1652,7 @@ export async function completeProjectPeople(
              COALESCE(SUM(tokens), 0) AS tokens,
              COUNT(*) AS active_days,
              MAX(last_event) AS last_event,
+             bool_or(unpriced) AS unpriced,
              MAX(last_exact) AS last_exact,
              MAX(day) FILTER (WHERE cell_day) AS last_cell_day
         FROM person_day
@@ -1654,7 +1662,7 @@ export async function completeProjectPeople(
            c.cost_usd::text AS cost_usd, c.tokens::text AS tokens,
            c.active_days::text AS active_days,
            ${memberLastEventSql(projectId, sql`c.teammate_id`, sql`c.last_exact`, sql`c.last_cell_day`)}::text AS last_event,
-           NULL::int AS people, c.cost_usd AS sort_usd
+           NULL::int AS people, c.unpriced, c.cost_usd AS sort_usd
       FROM cell c
       JOIN teammate t ON t.id = c.teammate_id
      WHERE NOT c.assigned
@@ -1662,7 +1670,7 @@ export async function completeProjectPeople(
     SELECT 'assigned', c.assignment_id::text, NULL, NULL,
            SUM(c.cost_usd)::text, SUM(c.tokens)::text,
            NULL, MAX(c.last_event)::text,
-           COUNT(DISTINCT c.teammate_id)::int, SUM(c.cost_usd)
+           COUNT(DISTINCT c.teammate_id)::int, bool_or(c.unpriced), SUM(c.cost_usd)
       FROM cell c
      WHERE c.assigned
      GROUP BY c.assignment_id
@@ -1680,6 +1688,7 @@ export async function completeProjectPeople(
         tokens: num(r.tokens),
         activeDays: num(r.active_days),
         lastEvent: r.last_event,
+        ...(r.unpriced ? { unpriced: true } : {}),
       })
     else
       assigned.push({
@@ -1688,6 +1697,7 @@ export async function completeProjectPeople(
         costUsd: num(r.cost_usd),
         tokens: num(r.tokens),
         lastEvent: r.last_event,
+        ...(r.unpriced ? { unpriced: true } : {}),
       })
   }
   return { members, assigned }
@@ -1740,7 +1750,7 @@ export function teammateRowsSql(
   // why(invariant): below the provider archive floor the lane holds no model detail, so those days are read from the rollup, which keeps its model rows; the lane and the live view are read only from the floor up.
   const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
   const archivedArm = sql`
-        SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+        SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd, r.credits,
                r.unpriced_tokens, r.unpriced_records, r.record_count AS interactions,
                (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
           FROM ${rollupLive} r
@@ -1750,14 +1760,14 @@ export function teammateRowsSql(
            AND (r.day::timestamp AT TIME ZONE 'UTC') <  ${window.endIso}::timestamptz`
   const rows = gate && mb
     ? sql`(
-        ${settledArm(mb, sql`SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+        ${settledArm(mb, sql`SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd, r.credits,
                r.unpriced_tokens, r.unpriced_records, r.record_count AS interactions,
                (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
           FROM ${rollupLive} r
          WHERE r.day >= ${mb.rollupFrom}::date
            AND r.day <= ${mb.rollupTo}::date
            AND r.day >= ${PROVIDER_ARCHIVE_FLOOR_SQL}`)}
-        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
+        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.credits,
                v.unpriced_tokens, v.unpriced_records, (v.share_rank = 1)::int AS interactions, v.ts_event
           FROM ${liveRows(gate, teammateId, mb.liveFrom, window.endIso)} v
          WHERE v.ts_event >= ${mb.liveFrom}::timestamptz
@@ -1766,7 +1776,7 @@ export function teammateRowsSql(
         UNION ALL${archivedArm}
       )`
     : sql`(
-        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
+        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.credits,
                v.unpriced_tokens, v.unpriced_records, (v.share_rank = 1)::int AS interactions, v.ts_event
           FROM ${LANE} v
          WHERE v.teammate_id = ${teammateId}::uuid

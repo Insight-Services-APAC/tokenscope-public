@@ -344,6 +344,87 @@ describe('OpenAI workspace settings', () => {
     expect(picker.enterprises).not.toContainEqual(expect.objectContaining({ provider: 'openai' }))
   })
 
+  it('turns charging on and off from the month it is done, on the dollar plan only, and audits it', async () => {
+    const w = await createWorkspace('9a1e0000-0000-4000-8000-000000000005')
+    const patch = (body: Record<string, unknown>, session = finops()) =>
+      entPatch(ev({ method: 'PATCH', session, params: { id: w.id }, body }))
+    await expect(createWorkspace('9a1e0000-0000-4000-8000-000000000006', { billing: 'billed', openaiBillingPlan: 'enterprise-usd' })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(patch({ billing: 'billed' })).rejects.toMatchObject({ statusCode: 400 })
+    await patch({ openaiBillingPlan: 'enterprise-usd' })
+    await expect(patch({ billing: 'billed' }, adminA())).rejects.toMatchObject({ statusCode: 403 })
+    await t.client`INSERT INTO openai_workspace_bill_day (connection_id, usage_day, provider_user_id, billing_plan, total_cost_usd, pulled_at)
+      SELECT ${w.id}::uuid, d::date, '', 'enterprise-usd', 1, now()
+        FROM unnest(ARRAY[date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 day', date_trunc('month', now() AT TIME ZONE 'UTC')]) d`
+    const charged = async () =>
+      (await t.client`SELECT charged FROM openai_workspace_bill_day WHERE connection_id = ${w.id}::uuid ORDER BY usage_day`).map((r) => r.charged)
+
+    await patch({ billing: 'billed' })
+    expect(await charged()).toEqual([false, true])
+    await expect(patch({ openaiBillingPlan: 'enterprise-credits' })).rejects.toMatchObject({ statusCode: 400 })
+    await patch({ billing: 'tracked' })
+    expect(await charged()).toEqual([false, false])
+    const audit = await t.client<{ from: string }[]>`SELECT payload->>'charging_from' AS from FROM audit_event
+      WHERE event_type = 'provider-enterprise-updated' AND subject_id = ${w.id}::uuid AND payload ? 'charging_from'`
+    expect(audit.map((a) => a.from)).toEqual(Array(2).fill(`${new Date().toISOString().slice(0, 7)}-01`))
+  })
+
+  it('moving a charged workspace off the dollar plan ends the charge that day and keeps the month so far', async () => {
+    const w = await createWorkspace('9a1e0000-0000-4000-8000-000000000008')
+    const patch = (body: Record<string, unknown>, today: string) => {
+      const e = ev({ method: 'PATCH', session: finops(), params: { id: w.id }, body })
+      ;(e as unknown as { context: Record<string, unknown> }).context.serverClock = { now: `${today}T09:00:00.000Z`, today, settledThrough: today }
+      return entPatch(e)
+    }
+    await patch({ openaiBillingPlan: 'enterprise-usd' }, '2026-12-01')
+    await patch({ billing: 'billed' }, '2026-12-01')
+    await t.client`INSERT INTO openai_workspace_bill_day (connection_id, usage_day, provider_user_id, billing_plan, total_cost_usd, charged, pulled_at)
+      VALUES (${w.id}::uuid, '2026-12-19', '', 'enterprise-usd', 1, true, now())`
+    expect(await patch({ billing: 'tracked', openaiBillingPlan: 'enterprise-credits' }, '2026-12-20')).toMatchObject({ chargingFrom: '2026-12-20' })
+    const [stored] = await t.client`SELECT openai_charged::text AS days, (SELECT bool_and(charged) FROM openai_workspace_bill_day WHERE connection_id = ${w.id}::uuid) AS kept
+      FROM provider_enterprise WHERE id = ${w.id}::uuid`
+    expect(stored).toEqual({ days: '{[2026-12-01,2026-12-20)}', kept: true })
+  })
+
+  it('keeps the days a dollar bill is due for, from the day of one switch to the day of the next', async () => {
+    const w = await createWorkspace('9a1e0000-0000-4000-8000-000000000009')
+    const due = async (body: Record<string, unknown>, today: string) => {
+      const e = ev({ method: 'PATCH', session: finops(), params: { id: w.id }, body })
+      ;(e as unknown as { context: Record<string, unknown> }).context.serverClock = { now: `${today}T09:00:00.000Z`, today, settledThrough: today }
+      await entPatch(e)
+      return (await t.client`SELECT openai_bill_due::text AS days FROM provider_enterprise WHERE id = ${w.id}::uuid`)[0]!.days
+    }
+    await due({ reconciliationMode: 'indicative', openaiBillingPlan: 'unconfirmed' }, '2026-11-01')
+    expect(await due({ openaiBillingPlan: 'enterprise-usd' }, '2026-12-01')).toBe('{}')
+    expect(await due({ reconciliationMode: 'reconciled' }, '2026-12-02')).toBe('{[2026-12-02,)}')
+    expect(await due({ displayName: 'Renamed' }, '2026-12-05')).toBe('{[2026-12-02,)}')
+    expect(await due({ openaiBillingPlan: 'enterprise-credits' }, '2026-12-20')).toBe('{[2026-12-02,2026-12-20)}')
+    expect(await due({ openaiBillingPlan: 'enterprise-usd' }, '2027-01-10')).toBe('{[2026-12-02,2026-12-20),[2027-01-10,)}')
+    expect(await due({ reconciliationMode: 'indicative' }, '2027-01-15')).toBe('{[2026-12-02,2026-12-20),[2027-01-10,2027-01-15)}')
+  })
+
+  it('refuses the charging switch when the month it was shown for has passed, and acts on the month of the request', async () => {
+    const w = await createWorkspace('9a1e0000-0000-4000-8000-000000000007')
+    const patch = (body: Record<string, unknown>) => {
+      const e = ev({ method: 'PATCH', session: finops(), params: { id: w.id }, body })
+      ;(e as unknown as { context: Record<string, unknown> }).context.serverClock = { now: '2027-02-01T00:00:05.000Z', today: '2027-02-01', settledThrough: '2027-01-31' }
+      return entPatch(e)
+    }
+    const stored = async () =>
+      (await t.client`SELECT billing, display_name AS name, openai_charged::text AS charged FROM provider_enterprise WHERE id = ${w.id}::uuid`)[0]
+    await patch({ openaiBillingPlan: 'enterprise-usd' })
+    const before = await stored()
+    await expect(patch({ billing: 'billed', displayName: 'Renamed', chargingMonthStart: '2027-01-01' })).rejects.toMatchObject({
+      statusCode: 409, data: { chargingMonthStart: '2027-02-01' },
+    })
+    expect(await stored()).toEqual(before)
+
+    expect(await patch({ billing: 'billed', chargingMonthStart: '2027-02-01' })).toMatchObject({ chargingFrom: '2027-02-01' })
+    expect((await stored())!.charged).toContain('2027-02-01')
+    expect(await patch({ billing: 'billed', chargingMonthStart: '2027-01-01' })).not.toHaveProperty('chargingFrom')
+    expect(await patch({ billing: 'tracked' })).toMatchObject({ chargingFrom: '2027-02-01' })
+    await expect(patch({ chargingMonthStart: '2027-02-01' })).rejects.toMatchObject({ statusCode: 400 })
+  })
+
   it('rejects unsupported plans, mismatched fields and a regional write', async () => {
     for (const plan of ['business', 'business-standard', 'business-premium', 'business-legacy-codex']) {
       await expect(createWorkspace('9a1e0000-0000-4000-8000-000000000003', { openaiBillingPlan: plan })).rejects.toMatchObject({ statusCode: 400 })
@@ -632,6 +713,45 @@ describe('provider_org CRUD (both providers) + api_kind CHECK + linkage', () => 
     const res = (await entDelete(ev({ method: 'DELETE', session: finops(), params: { id: ghEntId } }))) as { deleted: boolean }
     expect(res.deleted).toBe(true)
     expect(await auditCount('provider-enterprise-deleted', ghEntId)).toBe(1)
+  })
+})
+
+describe('deleting an OpenAI workspace', () => {
+  afterAll(async () => {
+    await t.client`DELETE FROM provider_enterprise WHERE provider = 'openai'`
+  })
+
+  const workspace = async (n: number) => {
+    const id = `9a1e0000-0000-4000-8000-0000000002${String(n).padStart(2, '0')}`
+    await t.client`INSERT INTO provider_enterprise (id, provider, external_id, display_name, reconciliation_mode, openai_billing_plan)
+      VALUES (${id}, 'openai', ${id}, 'Example workspace', 'indicative', 'enterprise-usd')`
+    return id
+  }
+  const bill = (id: string, charged: boolean) => t.client`
+    INSERT INTO openai_workspace_bill_day (connection_id, usage_day, provider_user_id, billing_plan, total_cost_usd, charged, pulled_at)
+    VALUES (${id}, '2026-11-03', '', 'enterprise-usd', 5, ${charged}, now())`
+  const remove = (id: string) => entDelete(ev({ method: 'DELETE', session: finops(), params: { id } })) as Promise<{ deleted: boolean }>
+  const rows = async (id: string) => (await t.client`SELECT COUNT(*)::int AS n FROM openai_workspace_bill_day WHERE connection_id = ${id}`)[0]!.n
+
+  it('is refused once its bill was charged, and says to stop the reading instead', async () => {
+    const id = await workspace(1)
+    await bill(id, true)
+    await expect(remove(id)).rejects.toMatchObject({ statusCode: 409, data: { title: 'Workspace has charged costs', detail: expect.stringContaining('Local usage only') } })
+    expect(await rows(id)).toBe(1)
+    expect(await auditCount('provider-enterprise-deleted', id)).toBe(0)
+  })
+
+  it('is refused while charging is on, before any bill row', async () => {
+    const id = await workspace(2)
+    await t.client`UPDATE provider_enterprise SET openai_charged = '{[2026-11-01,)}'::datemultirange WHERE id = ${id}`
+    await expect(remove(id)).rejects.toMatchObject({ statusCode: 409 })
+  })
+
+  it('goes through for a workspace never charged, with its rows', async () => {
+    const id = await workspace(3)
+    await bill(id, false)
+    expect((await remove(id)).deleted).toBe(true)
+    expect(await rows(id)).toBe(0)
   })
 })
 

@@ -22,7 +22,9 @@ import {
 } from '../../../../reconciliation/provider-validation'
 import { seedInitialCopilotRatePlan } from '../../../../governance/copilot-rate-plan'
 import { withStatementLimit, ADMIN_INLINE_STATEMENT_LIMIT_MS } from '../../../../db/statement-limit'
+import { recordOpenAiBillDue } from '../../../../reconciliation/openai/charging'
 import { clientAddress } from '../../../../utils/client-address'
+import { requestClock } from '../../../../utils/request-clock'
 
 const Body = z.object({
   provider: enterpriseProviderSchema,
@@ -117,6 +119,8 @@ export default defineEventHandler(async (event) => {
         },
       })
     }
+
+    if (openaiBillingPlan !== null) await recordOpenAiBillDue(tx, created!.id, requestClock(event).today)
 
     const seededRatePlan = await seedInitialCopilotRatePlan(tx, {
       providerEnterpriseId: created!.id,

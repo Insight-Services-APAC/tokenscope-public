@@ -26,13 +26,14 @@ import {
   projectTotalUsd,
 } from '../../../../usage/complete-spend'
 import { fetchProjectAllocation } from '../../../../usage/consumption'
-import { archivedThroughOnce, spendModelMix, toModelRows } from '../../../../usage/spend'
 import { providerStatesForWindow } from '../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
 import { requestClock } from '../../../../utils/request-clock'
 import { parseSpendLens } from '../../../../../shared/usage/lens'
 import { m365IncompleteNote } from '../../../../../shared/usage/microsoft-surface'
+import { codexLowerBoundUsd } from '../../../../../shared/usage/openai-surface'
+import { restOfPeople, statedAmount } from '../../../../../shared/projects/people-list'
 import { m365VisibleNow } from '../../../../m365/tenant'
 import { combinedIncompleteNote } from '../../../../../shared/agent-cost/incomplete-words'
 import { fetchAgentTotalsForProjects } from '../../../../agent-cost/project-agent-totals'
@@ -166,10 +167,9 @@ export default defineEventHandler(async (event) => {
         }
 
         const lastDay = new Date(Date.parse(win.endIso) - 1).toISOString().slice(0, 10)
-        const [spend, allocation, modelMix, contribution, coverage, assignedFreshness, agentTotals] = await Promise.all([
+        const [spend, allocation, contribution, coverage, assignedFreshness, agentTotals] = await Promise.all([
           completeOneProjectSpend(tx, admission.project.id, window, ONE_PROJECT_PAGE),
           fetchProjectAllocation(tx, admission.project.id, window),
-          spendModelMix(tx, { scope: { projectIds: [admission.project.id], read: ONE_PROJECT_PAGE }, window, clock, archivedThrough: archivedThroughOnce(tx) }).then((m) => toModelRows(m.rows)),
           fetchProjectContribution(tx, admission, win, {
             grants,
             teammateId: session.teammateId,
@@ -190,8 +190,11 @@ export default defineEventHandler(async (event) => {
         const agentTotal = agentTotals.get(admission.project.id)
         const windowCostUsd = projectTotalUsd(spend, agentTotal?.costUsd ?? 0)
         const incomplete = combinedIncompleteNote(m365IncompleteNote(spend.m365?.unpricedMonths), agentTotal?.incomplete ?? [])
-        // why(invariant): a rate of a lower bound is one too, so it is rounded down here; the page can't undo a cent rounded up.
-        const burnPerDayUsd = projectTotalUsd({ ...spend, costUsd: windowCostUsd / elapsedDays })
+        const totalFloor = !!incomplete || spend.unpricedLeftOut === true
+        const windowCost = (totalFloor ? codexLowerBoundUsd(windowCostUsd) : windowCostUsd).toFixed(2)
+        const assignedAll = statedAmount(contribution.assigned)
+        const remainder = statedAmount(contribution.remainder)
+        const agentCost = agentTotal ? statedAmount({ usd: agentTotal.costUsd, unpriced: agentTotal.incomplete.length > 0 }) : null
         return {
           project: projectBlock,
           admitted_by: grants.project,
@@ -199,27 +202,27 @@ export default defineEventHandler(async (event) => {
           window: windowBlock,
           lane,
           budget: {
-            window_cost_usd: windowCostUsd.toFixed(2),
+            window_cost_usd: windowCost,
             allocation_usd: allocation.toFixed(2),
-            burn_per_day_usd: incomplete ? null : burnPerDayUsd.toFixed(2),
             ...(incomplete ? { dollars_incomplete: incomplete } : {}),
+            ...((agentTotal?.incomplete.length ?? 0) > 0 ? { agent_incomplete: true as const } : {}),
             ...(spend.unpricedLeftOut ? { lower_bound: true as const } : {}),
             // why(invariant): window_cost_usd stays the budget total; the agents' part rides beside it so the placement bar gives it its own segment. Absent when the source is off or nothing is linked.
-            ...(agentTotal ? { agent_cost_usd: agentTotal.costUsd.toFixed(2) } : {}),
+            ...(agentCost ? { agent_cost_usd: agentCost.cost_usd } : {}),
           },
-          mix: { by_model: modelMix },
           contribution: {
             named: contribution.named.map((r) => ({
               teammate_id: r.teammateId,
               display_name: r.displayName,
-              cost_usd: r.usd.toFixed(2),
+              ...statedAmount(r),
               is_active: r.isActive,
               can_drill: r.canDrill,
             })),
+            rest: restOfPeople(contribution.named, { usd: windowCost, floor: totalFloor }, [remainder.cost_usd, assignedAll.cost_usd, ...(agentCost ? [agentCost.cost_usd] : [])]),
             remainder: {
               members: contribution.remainder.members,
               label: projectRemainderLabel(contribution.remainder.members),
-              cost_usd: contribution.remainder.usd.toFixed(2),
+              ...remainder,
             },
             assigned: assignedLines.map((a) => ({
               assignment_id: a.id,
@@ -229,17 +232,19 @@ export default defineEventHandler(async (event) => {
               from_day: a.fromDay,
               to_day: a.toDay,
               people: a.people,
-              cost_usd: a.amountShown ? a.costUsd.toFixed(2) : null,
+              // why(security): an amount that is withheld says nothing of itself, not even that part of it has no price.
+              ...(a.amountShown ? statedAmount({ usd: a.costUsd, unpriced: a.unpriced }) : { cost_usd: null }),
             })),
             assigned_other: assignedOther
-              ? { assignments: assignedOther.assignments, cost_usd: assignedOther.costUsd.toFixed(2) }
+              ? { assignments: assignedOther.assignments, ...statedAmount({ usd: assignedOther.costUsd, unpriced: assignedOther.unpriced }) }
               : null,
-            assigned_usd: contribution.assigned.usd.toFixed(2),
+            assigned_usd: assignedAll.cost_usd,
+            ...(assignedAll.lower_bound ? { assigned_lower_bound: true as const } : {}),
             assigned_people: contribution.assigned.people,
             assigned_freshness: assignedFreshness
               ? { state: assignedFreshness.state, as_of: assignedFreshness.asOf }
               : null,
-            rows_total_usd: contribution.totalUsd.toFixed(2),
+            rows_total_usd: statedAmount({ usd: contribution.totalUsd, unpriced: [...contribution.named, contribution.remainder, contribution.assigned].some((r) => r.unpriced) }).cost_usd,
           },
           meta: {
             providerStates: providerStatesForWindow(win, now),

@@ -125,7 +125,7 @@ describe('(1) C2 — lanes vs columns identity on the deployed view', () => {
   })
 
   it('Σ=bill still reconciles with unclassified in BOTH operands', async () => {
-    const check = await fetchFinanceBillCheck(tx, WIN)
+    const check = await fetchFinanceBillCheck(tx, WIN, { today: '2026-12-22' })
     expect(check.billUsd).toBeCloseTo(405, 6)
     expect(check.chargebackUsd).toBeCloseTo(405, 6)
     expect(check.matched).toBe(true)
@@ -207,7 +207,7 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
   })
 
   it('finance: fetchFinanceBillCheck carries the per-lane split; exempt-gap caption is whole-truth', async () => {
-    const check = await fetchFinanceBillCheck(tx, WIN)
+    const check = await fetchFinanceBillCheck(tx, WIN, { today: '2026-12-22' })
     expect(check.copilotChargebackUsd).toBeCloseTo(355, 6)
     expect(check.copilotLanes.map((l) => [l.lane, l.usd])).toEqual([
       ['copilot-license', 200],
@@ -230,7 +230,7 @@ describe('(3) per-§B-site NON-ZERO Copilot charge post-split (r1-F4)', () => {
   })
 
   it('finance: the ledger CSV emits one github row per lane, `lane` APPENDED as the LAST column; unclassified is ALWAYS pending', async () => {
-    const check = await fetchFinanceBillCheck(tx, WIN)
+    const check = await fetchFinanceBillCheck(tx, WIN, { today: '2026-12-22' })
     const cous = await fetchFinanceCous(tx, WIN, { copilotChargeback: true })
     const csv = financeLedgerToCsv(cous, {
       month: '2026-05',

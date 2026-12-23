@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import type { Server } from 'node:http'
+import { sql } from 'drizzle-orm'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { createOpenAiShim } from '../../../tools/synthetic-openai-api/server.js'
 import {
@@ -10,6 +11,7 @@ import {
 } from '../../../server/workers/openai-workspace-sync'
 import { createOpenAiWorkspaceClient } from '../../../server/reconciliation/openai/client'
 import { persistOpenAiWorkspaceSlice } from '../../../server/reconciliation/openai/workspace-slice'
+import { deriveRunWarnings, partlyFailedSql } from '../../../server/reconciliation/run-warnings'
 import { getWorker } from '../../../server/workers/registry'
 import { dispatchWorker } from '../../../server/workers/dispatch'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -177,6 +179,7 @@ it('retains the last complete slice on a failed continuation', async () => {
     daysMissingClientBreakdown: 0,
     identityConflicts: 0,
     failures: [{ connectionId: ids.usd, category: 'provider-unavailable', httpStatus: 500 }],
+    partsFailed: 1,
   })
   expect(() => failIfNoOpenAiWorkspaceRead(result)).toThrow(/provider-unavailable \(HTTP 500\)/)
   expect(await read(ids.usd, 'user-synthetic-usd-01')).toEqual(before)
@@ -224,10 +227,14 @@ it('keeps a partial pull visible when another configured workspace has no creden
       workspaces: 2,
       daysWritten: 2,
       failures: [{ connectionId: ids.credits, category: 'configuration' }],
+      partsFailed: 1,
       conditions: {
         openaiPartialPull: { severity: 'warning', count: 1, reason: 'configuration' },
       },
     })
+    expect(deriveRunWarnings(result)).toEqual(['1 part(s) of the run failed'])
+    const [run] = await t.db.execute<{ partly: boolean }>(sql`SELECT ${partlyFailedSql(sql`${JSON.stringify(result)}::text::jsonb`)} AS partly`)
+    expect(run!.partly).toBe(true)
   } finally {
     await t.client`update provider_enterprise set credential_secret_name = 'openai-test' where id = ${ids.credits}`
   }

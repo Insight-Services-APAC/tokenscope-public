@@ -68,6 +68,9 @@ describe('Health alert sentences', () => {
 
   it('a worker condition names the worker in plain words', () => {
     expect(healthAlertSentence(line('ops-alert', { condition: 'worker:alert-mail' }))).toBe('Alert emails has failed repeatedly.')
+    expect(healthAlertSentence(line('ops-alert', { condition: 'worker:alert-mail', reason: 'worker-partly-failing' }))).toBe(
+      'Alert emails still runs, but part of its work keeps failing.',
+    )
   })
 
   it('an unknown condition or kind falls back to the label, never to the code key', () => {

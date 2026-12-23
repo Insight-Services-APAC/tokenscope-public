@@ -3,6 +3,8 @@ import { sql } from 'drizzle-orm'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { completeOneProjectSpend } from '../../../server/usage/complete-spend'
+import { archivedThroughOnce, spendModelMix } from '../../../server/usage/spend'
+import { resolveServerClock } from '../../../shared/reports/clock'
 import { m365ProjectSessions } from '../../../server/usage/m365-project-sessions'
 import { m365IncompleteNote } from '../../../shared/usage/microsoft-surface'
 import { runBudgetAlert } from '../../../server/workers/budget-alert'
@@ -92,6 +94,13 @@ describe('Microsoft 365 Copilot on a project', () => {
     expect(m365IncompleteNote(spend.m365?.unpricedMonths)).toBe(`dollars incomplete: no credit price for ${D1.slice(0, 7)}`)
   })
 
+  it('the model row of Microsoft usage names its source, which marks it a floor in a month with no price', async () => {
+    const mix = async () =>
+      (await spendModelMix(t.db, { scope: { projectIds: [PROJECT] }, window, clock: resolveServerClock(new Date()), archivedThrough: archivedThroughOnce(t.db) })).rows
+    await price(null)
+    expect((await mix()).map((r) => [r.usd, r.sources])).toEqual([[0, ['m365-copilot']]])
+  })
+
   it('the top sessions are the tagged kept ones, biggest first, an unreported time stays null, an overrun day is left out', async () => {
     const rows = await m365ProjectSessions(t.db, PROJECT, window)
     expect(rows.map((r) => r.credits)).toEqual([3000, 1000])
@@ -164,6 +173,8 @@ describe('the velocity warning on an incomplete total (spec D11)', () => {
       await runVelocityWatch(t.db as never, { now })
       expect(await open()).toBe(1)
       await price(0.01)
+      // why(invariant): a run's start is kept to the millisecond, so a second run in the same one would not see the item as older.
+      await new Promise((r) => setTimeout(r, 5))
       await runVelocityWatch(t.db as never, { now })
       expect(await open()).toBe(0)
     } finally {

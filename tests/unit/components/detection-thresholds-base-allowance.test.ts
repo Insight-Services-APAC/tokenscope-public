@@ -127,7 +127,7 @@ describe('Thresholds: the base allowance', () => {
     expect(fetch).not.toHaveBeenCalled()
     await w.get('[data-testid="base-allowance-input"]').setValue('0')
     expect(w.find('[data-testid="base-allowance-problem"]').exists()).toBe(false)
-    expect(w.get('[data-testid="base-allowance-zero"]').text()).toContain('nobody gets the 80% inbox item')
+    expect(w.get('[data-testid="base-allowance-zero"]').text()).toContain('nobody is asked to place their usage')
   })
 
   it('leaves the card out, and keeps the dials, when the server sends none', async () => {

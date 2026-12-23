@@ -51,6 +51,8 @@ export default defineEventHandler(async (event) => {
           heldByCap: num('heldByCap'),
           heldByDailyLimit: num('heldByDailyLimit'),
           deferred: num('deferred'),
+          setAside: num('setAside'),
+          peopleSkipped: num('peopleSkipped'),
           expired: num('expired'),
           stoppedBy,
         }

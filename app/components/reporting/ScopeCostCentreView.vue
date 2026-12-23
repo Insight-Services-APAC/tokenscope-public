@@ -6,6 +6,7 @@ import ReportEmpty from './ReportEmpty.vue'
 import DateRangeControl from './DateRangeControl.vue'
 import LaneToggle from './LaneToggle.vue'
 import ScopeHero from './ScopeHero.vue'
+import { chargeText, sumCharges } from './charge-text'
 import ReportBand from './ReportBand.vue'
 import ActiveUsersTrendCard from './across/ActiveUsersTrendCard.vue'
 import SpendTrendCard from './across/SpendTrendCard.vue'
@@ -200,8 +201,8 @@ const overallUtil = computed(() => {
   if (!s || s.totalAllocationUsd <= 0) return null
   return s.totalBurnUsd / s.totalAllocationUsd
 })
-const totalChargeUsd = computed(() =>
-  (props.report?.cards ?? []).reduce((a, c) => a + c.chargeUsd, 0),
+const totalCharge = computed(() =>
+  sumCharges((props.report?.cards ?? []).map((c) => ({ usd: c.chargeUsd, incomplete: c.chargeIncomplete }))),
 )
 const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartialMonth === true)
 
@@ -316,7 +317,7 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
           <CcKpiTile
             v-if="isChargeback"
             label="Total chargeback"
-            :value="fmtUsd(totalChargeUsd)"
+            :value="chargeText(totalCharge.usd, totalCharge.incomplete)"
             :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL : BU_LABEL_PLURAL}`"
             :hint="`Cost-of-record cross-charged to these ${BU_LABEL_PLURAL}`"
             data-testid="cc-summary-primary"

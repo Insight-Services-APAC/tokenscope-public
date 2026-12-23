@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm'
 import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'
 import { readSecret, readGithubAppKey, readOpenaiAdminKey } from '../../../../reconciliation/credentials'
+import { requestClock } from '../../../../utils/request-clock'
 import type { EnterpriseProvider } from '../../../../reconciliation/provider-validation'
 import type { OpenaiBillingPlan } from '../../../../../shared/admin/openai-billing-plan'
 
@@ -21,6 +22,7 @@ interface Row extends Record<string, unknown> {
   included_allowance_usd: string | null
   openai_last_pulled_at: string | null
   openai_latest_day: string | null
+  openai_charged_from: string | null
   overage_allocation_policy: string
   org_count: string
 }
@@ -45,6 +47,7 @@ export default defineEventHandler(async (event) => {
            pe.included_allowance_usd::text AS included_allowance_usd,
            openai.last_pulled_at::text AS openai_last_pulled_at,
            openai.latest_day AS openai_latest_day,
+           (SELECT lower(r)::text FROM unnest(pe.openai_charged) r WHERE upper_inf(r)) AS openai_charged_from,
            pe.overage_allocation_policy,
            (SELECT COUNT(*) FROM provider_org po WHERE po.provider_enterprise_id = pe.id)::text
              AS org_count
@@ -88,6 +91,7 @@ export default defineEventHandler(async (event) => {
             latestDay: r.openai_latest_day,
           }
         : null,
+      openaiChargedFrom: r.openai_charged_from,
       credentialKind,
       notes: r.notes,
       flatSeatPriceUsd: r.flat_seat_price_usd != null ? Number(r.flat_seat_price_usd) : null,
@@ -102,5 +106,5 @@ export default defineEventHandler(async (event) => {
     }
   })
 
-  return { enterprises, total: enterprises.length, scope: 'full' as const }
+  return { enterprises, total: enterprises.length, scope: 'full' as const, chargingMonthStart: `${requestClock(event).today.slice(0, 7)}-01` }
 })

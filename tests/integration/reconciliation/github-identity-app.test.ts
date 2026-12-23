@@ -85,7 +85,7 @@ describe('syncGithubIdentities (App mode, per-org seats + externalIdentities)', 
       },
     )
     const res = await syncGithubIdentities(t.db, deps(client))
-    expect(res).toEqual({ provider: 'github', upserts: 1 })
+    expect(res).toEqual({ provider: 'github', upserts: 1, failed: [], noCredential: 0 })
 
     const rows = await mapRows()
     expect(rows).toHaveLength(1)

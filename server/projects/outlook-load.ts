@@ -6,6 +6,7 @@ import {
   defaultProjectMoney,
   moveDefaultPlaced,
   spendByActivity,
+  spendByTool,
   spendByToolBasis,
   spendDaily,
   leavesOutUnpriced,
@@ -20,9 +21,11 @@ import {
   fetchProjectFrameBudget,
   fetchProjectOlderSpend,
   fetchProjectOutlookFacts,
+  type ProjectOutlookFactsRow,
 } from '../usage/project-outlook-reads'
 import { listPendingBudgetRequests } from './budget-requests'
-import { OUTLOOK_DENSE_DAYS, buildOutlook, closedMonthFrame, resolveOutlookFrame, resolveRangeFrame, type OutlookWindow } from './outlook'
+import { OUTLOOK_DENSE_DAYS, buildOutlook, closedMonthFrame, resolveOutlookFrame, resolveRangeFrame, type OutlookFrame, type OutlookWindow } from './outlook'
+import { toolModelsOf } from '../usage/me-usage-spend'
 import { timePhase } from '../observability/request-timing'
 import { shiftUtcDay } from '../../shared/reports/clock'
 import { m365IncompleteNoteOf } from '../../shared/usage/microsoft-surface'
@@ -32,6 +35,7 @@ import { fetchProjectAgentCost, toProjectAgentSection } from '../agent-cost/proj
 import { agentCheckWindow, dropDeliveryGap } from '../agent-cost/project-agent-totals'
 import { agentIncompleteWords, combinedIncompleteNote } from '../../shared/agent-cost/incomplete-words'
 import type { ProjectOutlookResponse } from '../../shared/schemas/project-outlook'
+import type { ProjectToolModels } from '../../shared/usage/by-tool'
 import type { batchedReads } from '../db/batched-reads'
 
 type Reads = ReturnType<typeof batchedReads>
@@ -68,6 +72,29 @@ async function fetchFirstAgentCostDay(tx: Reads, projectId: string, settledThrou
   return rows[0]?.day ?? null
 }
 
+// why(invariant): a link can start before the project was created or had any spend of its own, so the frame of a project with an end date starts at the earliest agent cost day too, or those days would drop out of the total; with the source off, or on a month frame, no statement runs and the frame is what it was.
+async function liveFrame(tx: Reads, projectId: string, facts: ProjectOutlookFactsRow, clock: OutlookClock): Promise<OutlookFrame> {
+  const firstAgentDay = agentCostOn() && facts.endDay !== null ? await timePhase('mpo-agent-first', () => fetchFirstAgentCostDay(tx, projectId, clock.settledThrough)) : null
+  const startsAtAgent = firstAgentDay && (!facts.firstSpendDay || firstAgentDay < facts.firstSpendDay)
+  return resolveOutlookFrame(startsAtAgent ? { ...facts, firstSpendDay: firstAgentDay } : facts, clock.today)
+}
+
+// why(invariant): the models behind the outlook's tools are read over the outlook's own frame, so a tool and its models answer for the same days.
+export async function loadProjectToolModels(tx: Reads, projectId: string, clock: OutlookClock, outlookWindow: OutlookWindow): Promise<ProjectToolModels> {
+  const frame = outlookWindow.closedMonth
+    ? closedMonthFrame(outlookWindow.closedMonth)
+    : await liveFrame(tx, projectId, await fetchProjectOutlookFacts(tx, projectId, clock.now), clock)
+  const window: SpendWindow = { startIso: `${frame.from}T00:00:00.000Z`, endIso: `${shiftUtcDay(frame.through, 1)}T00:00:00.000Z` }
+  const own = await resolveProjectOwnGate(tx, clock.now, projectId, [window.startIso])
+  const read = await spendByTool(tx, {
+    scope: { projectIds: [projectId], read: { ...ONE_PROJECT_PAGE, own } },
+    window,
+    clock,
+    archivedThrough: archivedThroughOnce(tx),
+  })
+  return { from: frame.from, to: frame.through, tools: toolModelsOf(read) }
+}
+
 export async function loadProjectOutlook(
   tx: Reads,
   project: OutlookProject,
@@ -82,11 +109,8 @@ export async function loadProjectOutlook(
     decider && !closedMonth ? decider(tx, projectId) : Promise.resolve(false),
     timePhase('mpo-facts', () => fetchProjectOutlookFacts(tx, projectId, clock.now)),
   ])
-  // why(invariant): a link can start before the project was created or had any spend of its own, so the frame of a project with an end date starts at the earliest agent cost day too, or those days would drop out of the total; with the source off, or on a month frame, no statement runs and the frame is what it was.
-  const firstAgentDay = !range && !closedMonth && agentCostOn() && facts.endDay !== null ? await timePhase('mpo-agent-first', () => fetchFirstAgentCostDay(tx, projectId, clock.settledThrough)) : null
-  const frameFacts = firstAgentDay && (!facts.firstSpendDay || firstAgentDay < facts.firstSpendDay) ? { ...facts, firstSpendDay: firstAgentDay } : facts
   // why(invariant): a statement over chosen dates is the project frame bounded by those dates, so its figures are the close-out's for the same range; the caller has already kept the range inside the settled days.
-  const frame = closedMonth ? closedMonthFrame(closedMonth) : range ? resolveRangeFrame(range.from, range.to) : resolveOutlookFrame(frameFacts, clock.today)
+  const frame = closedMonth ? closedMonthFrame(closedMonth) : range ? resolveRangeFrame(range.from, range.to) : await liveFrame(tx, projectId, facts, clock)
   const horizonDay = shiftUtcDay(clock.today, -REFRESH_DAYS)
   const recentFrom = frame.from < horizonDay ? horizonDay : frame.from
   const afterThrough = shiftUtcDay(frame.through, 1)
@@ -137,16 +161,18 @@ export async function loadProjectOutlook(
 
   const daily = new Map(older?.daily ?? [])
   for (const [d, v] of recentDaily?.totals ?? []) daily.set(d, (daily.get(d) ?? 0) + v)
-  const kinds = new Map<string, { activity: string | null; costUsd: number }>()
+  const kinds = new Map<string, { activity: string | null; costUsd: number; unpriced?: boolean }>()
   for (const k of [...(older?.kinds ?? []), ...(recentKinds ?? [])]) {
     const cur = kinds.get(k.activity ?? '') ?? { activity: k.activity, costUsd: 0 }
     cur.costUsd += k.costUsd
+    if (k.unpriced) cur.unpriced = true
     kinds.set(k.activity ?? '', cur)
   }
-  const tools = new Map<string, { tool: string; basis: string; costUsd: number }>()
+  const tools = new Map<string, { tool: string; basis: string; costUsd: number; unpriced?: boolean }>()
   for (const t of [...(older?.tools ?? []), ...(recentTools?.rows ?? [])]) {
     const cur = tools.get(`${t.tool}|${t.basis}`) ?? { tool: t.tool, basis: t.basis, costUsd: 0 }
     cur.costUsd += t.costUsd
+    if (t.unpriced) cur.unpriced = true
     tools.set(`${t.tool}|${t.basis}`, cur)
   }
   const m365Note = m365IncompleteNoteOf(older?.unpricedMonths, recentTools?.unpricedMonths)

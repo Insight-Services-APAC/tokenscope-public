@@ -1,4 +1,6 @@
 import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
+import { emptyPoint, regionOf } from '../../../server/finops/practice-measures'
+import { neededDays } from '../../../server/finops/practice-store'
 import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import type { TestDb } from './db'
@@ -90,8 +92,16 @@ export async function seedFinopsSnapshot(t: VolumeTarget): Promise<{ cleanup: ()
            jsonb_build_object('total', 500000, 'regions', (SELECT jsonb_object_agg(r.id::text, 150000) FROM region r))
       FROM generate_series(${day}::date - 89, ${day}::date, interval '1 day') d`
   await t.client.unsafe('ANALYZE finops_lever_day')
+  const clock = resolveServerClock(new Date())
+  const regions = await t.client<{ id: string }[]>`SELECT id::text AS id FROM region`
+  for (const practiceDay of neededDays(clock)) {
+    const point = emptyPoint()
+    for (const r of regions) Object.assign(regionOf(point, r.id), { people: 4000, spendUsd: 90_000, activeDays: 30_000, classifiedUsd: 80_000, frontierUsd: 50_000, classifiedPeople: 4000 })
+    await t.client`INSERT INTO finops_practice_day (day, body) VALUES (${practiceDay}::date, ${JSON.stringify(point)}::jsonb)`
+  }
   return {
     cleanup: async () => {
+      await t.client`DELETE FROM finops_practice_day`
       await t.client`DELETE FROM finops_lever_day`
       await t.client`DELETE FROM finops_lever_run`
     },

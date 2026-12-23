@@ -28,8 +28,7 @@ import {
   NO_TEAMMATE_DRILL_FACTS,
 } from './teammate-drill-facts'
 import { csvEscape, csvMetaLine } from '../utils/csv-escape'
-import { laneListSql, toolToVendor, VENDOR_LANES, VENDOR_LABELS, type Vendor } from '../../shared/usage/vendor'
-import { GITHUB_CHARGEABLE_LANES } from '../../shared/usage/github-surface'
+import { toolToVendor, VENDOR_LANES, VENDOR_LABELS, type Vendor } from '../../shared/usage/vendor'
 import { PROVIDER_ARCHIVE_FLOOR_SQL } from '../usage/provider-retention'
 import { modelDriverLabel, modelDriverKey } from '../../shared/reports/model-attribution'
 import { forecastForMonth } from '../reports/forecast'
@@ -84,6 +83,9 @@ import { UNTAGGED_KEY, UNTAGGED_LABEL, fetchProjectFacts, projectFactsDims } fro
 import { fetchSplitAxis } from './engine/split-axis'
 import { SPLIT_AXES, isSplitAxis, type SplitAxis } from '../../shared/reports/split-axes'
 import { poolRowsOfWindow } from '../projects/pool-month'
+import { billRowsSql } from '../usage/spend/billed'
+import { addCharges, chargeCsv, chargeOf, incompleteFlag, knownCharge, UNKNOWN_CHARGE, type Charge } from '../usage/spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -153,7 +155,7 @@ export async function fetchVisibleCostCentres(
   }))
 }
 
-export function costCentreScope(ccs: VisibleCostCentre[]): CostCentreScope {
+export function costCentreScope(ccs: VisibleCostCentre[], homeRegionId?: string | null): CostCentreScope {
   const options = ccs.map((c) => ({
     id: c.id,
     displayName: c.displayName,
@@ -161,7 +163,7 @@ export function costCentreScope(ccs: VisibleCostCentre[]): CostCentreScope {
     ...(c.regionName ? { regionName: c.regionName } : {}),
     owned: c.owned,
   }))
-  const landing = ccs.find((c) => c.owned) ?? ccs[0] ?? null
+  const landing = ccs.find((c) => c.owned) ?? ccs.find((c) => c.regionId === homeRegionId) ?? ccs[0] ?? null
   return {
     options,
     defaultCcId: landing?.id ?? null,
@@ -227,7 +229,8 @@ export interface CostCentreCard {
   displayName: string
   regionCode: string
   burnUsd: number
-  chargeUsd: number
+  chargeUsd: number | null
+  chargeIncomplete?: ChargeGap
   allocationUsd: number
   utilisation: number | null
   exhaustionDate: string | null
@@ -249,45 +252,31 @@ async function fetchChargeByCc(
   ccIds: string[],
   window: UsageWindow,
   opts: { copilotChargeback: boolean },
-): Promise<Map<string, number>> {
+): Promise<Map<string, Charge>> {
   if (ccIds.length === 0) return new Map()
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
 
-  const anthropicRows = await tx.execute<{ cc_id: string; anthropic: string }>(sql`
-    SELECT cost_owning_unit_id::text AS cc_id, COALESCE(SUM(bill_usd), 0)::text AS anthropic
-    FROM v_finance_bill_chargeback
-    WHERE cost_owning_unit_id = ANY(${ccIdArray(ccIds)})
-      AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
-    GROUP BY cost_owning_unit_id`)
-  const chargeByCc = new Map<string, number>()
-  for (const r of anthropicRows) chargeByCc.set(r.cc_id, Number(r.anthropic))
+  const personRows = await tx.execute<{ cc_id: string; usd: string | null; priced: boolean; unpriced: string }>(sql`
+    SELECT b.cost_owning_unit_id::text AS cc_id, b.usd::text AS usd, b.priced, b.unpriced
+    FROM (${billRowsSql({ basis: 'charged', held: 'person', window: { from: startDate, to: endDate }, scope: { unitIds: ccIds }, groupBy: ['unit'] })}) b`)
+  const chargeByCc = new Map([...personRows].map((r) => [r.cc_id, chargeOf(r.usd, r.priced, r.unpriced)]))
   return await addCopilotPool(tx, chargeByCc, ccIds, window, opts)
 }
 
-const ccIdArray = (ccIds: string[]) =>
-  sql`ARRAY[${sql.join(
-    ccIds.map((id) => sql`${id}::uuid`),
-    sql`, `,
-  )}]`
-
 async function addCopilotPool(
   tx: Tx,
-  chargeByCc: Map<string, number>,
+  chargeByCc: Map<string, Charge>,
   ccIds: string[],
   window: UsageWindow,
   opts: { copilotChargeback: boolean },
-): Promise<Map<string, number>> {
+): Promise<Map<string, Charge>> {
   if (!(opts.copilotChargeback && isMonthAlignedWindow(window))) return chargeByCc
   const copilotRows = await tx.execute<{ cc_id: string; copilot: string }>(sql`
-    SELECT cost_owning_unit_id::text AS cc_id, COALESCE(SUM(charge_usd), 0)::text AS copilot
-    FROM v_finance_copilot_pool_chargeback
-    WHERE cost_owning_unit_id = ANY(${ccIdArray(ccIds)})
-      AND tool IN (${laneListSql(GITHUB_CHARGEABLE_LANES)})
-      AND period_month >= ${window.startIso.slice(0, 10)}::date AND period_month < ${window.endIso.slice(0, 10)}::date
-    GROUP BY cost_owning_unit_id`)
+    SELECT b.cost_owning_unit_id::text AS cc_id, b.usd::text AS copilot
+    FROM (${billRowsSql({ basis: 'charged', held: 'pool', chargeable: true, window: { from: window.startIso.slice(0, 10), to: window.endIso.slice(0, 10) }, scope: { unitIds: ccIds }, groupBy: ['unit'] })}) b`)
   for (const r of copilotRows) {
-    chargeByCc.set(r.cc_id, (chargeByCc.get(r.cc_id) ?? 0) + Number(r.copilot))
+    chargeByCc.set(r.cc_id, addCharges(chargeByCc.get(r.cc_id), knownCharge(Number(r.copilot))))
   }
   return chargeByCc
 }
@@ -296,14 +285,16 @@ export async function fetchCostCentreCharge(
   tx: Tx,
   ccId: string,
   window: UsageWindow,
-  opts: { copilotChargeback: boolean; anthropicUsd?: number },
-): Promise<{ chargeUsd: number; copilotChargebackPartialMonth: boolean }> {
+  opts: { copilotChargeback: boolean; person?: Charge },
+): Promise<{ chargeUsd: number | null; chargeIncomplete?: ChargeGap; copilotChargebackPartialMonth: boolean }> {
   const byCc =
-    opts.anthropicUsd === undefined
+    opts.person === undefined
       ? await fetchChargeByCc(tx, [ccId], window, opts)
-      : await addCopilotPool(tx, new Map([[ccId, opts.anthropicUsd]]), [ccId], window, opts)
+      : await addCopilotPool(tx, new Map([[ccId, opts.person]]), [ccId], window, opts)
+  const charge = byCc.get(ccId) ?? knownCharge(0)
   return {
-    chargeUsd: byCc.get(ccId) ?? 0,
+    chargeUsd: charge.usd,
+    ...incompleteFlag(charge),
     copilotChargebackPartialMonth: opts.copilotChargeback && !isMonthAlignedWindow(window),
   }
 }
@@ -378,6 +369,7 @@ export async function fetchCostCentreCards(
     const asOfDate = b?.asOf ?? null
     if (asOfDate && (!scopeAsOf || asOfDate > scopeAsOf)) scopeAsOf = asOfDate
     const allocationUsd = allocByCc.get(cc.id) ?? 0
+    const charge = chargeByCc.get(cc.id) ?? knownCharge(0)
 
     const asOf = asOfDate ? new Date(`${asOfDate}T00:00:00.000Z`) : null
     const forecast = monthCtx && !burnIncomplete
@@ -391,7 +383,8 @@ export async function fetchCostCentreCards(
       displayName: cc.displayName,
       regionCode: cc.regionCode,
       burnUsd,
-      chargeUsd: chargeByCc.get(cc.id) ?? 0,
+      chargeUsd: charge.usd,
+      ...incompleteFlag(charge),
       allocationUsd,
       utilisation: allocationUsd > 0 && !burnIncomplete ? burnUsd / allocationUsd : null,
       exhaustionDate: exhaustion,
@@ -1023,21 +1016,25 @@ export function cardsToCsv(
   cards: CostCentreCard[],
   meta: { month: string; asOfDate: string | null },
 ): string {
+  // why(invariant): the column is there only when an amount lacks a price, so the file is otherwise the one people already import.
+  const flagged = cards.some((c) => c.chargeIncomplete)
+  const chargeState = (c: CostCentreCard): string => (!c.chargeIncomplete ? 'complete' : c.chargeUsd === null ? UNKNOWN_CHARGE : 'at least')
   const lines = [
     csvMetaLine(
       `# tokenscope business-units · month=${meta.month} · as_of=${meta.asOfDate ?? 'n/a'}`
     ),
-    'cost_centre,region,burn_usd,charge_usd,allocation_usd,utilisation_pct,exhaustion_date,projected_month_end_usd',
+    `cost_centre,region,burn_usd,charge_usd,allocation_usd,utilisation_pct,exhaustion_date,projected_month_end_usd${flagged ? ',charge_state' : ''}`,
     ...cards.map((c) =>
       [
         csvEscape(c.displayName),
         csvEscape(c.regionCode),
         usd(c.burnUsd),
-        usd(c.chargeUsd),
+        chargeCsv(c.chargeUsd),
         usd(c.allocationUsd),
         c.utilisation != null ? (c.utilisation * 100).toFixed(1) : 'n/a',
         c.exhaustionDate ?? 'n/a',
         c.forecast ? usd(c.forecast.projectedUsd) : 'n/a',
+        ...(flagged ? [chargeState(c)] : []),
       ].join(','),
     ),
   ]
@@ -1192,7 +1189,7 @@ export async function fetchCostCentreUsageWeeklyLanes(
 // why(security): the Business Unit's own clamp and window, so spend grouped by manager or job function is exactly the by-person table's spend (issue 710).
 export function ccReportingLineSource(ccId: string, window: UsageWindow): SQL {
   return sql`
-    SELECT u.teammate_id AS tid, COALESCE(SUM(u.cost_usd), 0) AS usd
+    SELECT u.teammate_id AS tid, COALESCE(SUM(u.cost_usd), 0) AS usd, TRUE AS priced, 0 AS unpriced
     FROM ${ccRollupFrom(ccId)}
     WHERE ${ccRollupClamp(ccId)} AND ${rollupDays(window)}
     GROUP BY u.teammate_id`

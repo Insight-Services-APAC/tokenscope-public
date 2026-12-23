@@ -7,7 +7,9 @@ import {
   assertProjectScopeOrManager,
   isProjectAdmin,
   loadProjectTarget,
+  pmCannotPromote,
 } from '../../../../../../auth/project-authority'
+import { isUntiedOid, tieRowToAccount } from '../../../../../../auth/ensure-real-identity'
 import { assertSameOrigin } from '../../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../../../db/audit'
@@ -66,6 +68,15 @@ export default defineEventHandler(async (event) => {
       !isProjectAdmin(caller, proj.regionId)
     ) {
       throw lastManagerConflict()
+    }
+
+    if (body.role === 'manager' && row.prior_role !== 'manager') {
+      // why(security): a project given to a bare address would pass to whoever holds that address at the first sign-in, so it is tied to a directory account first.
+      const [tm] = [...(await tx.execute<{ entra_oid: string }>(sql`SELECT entra_oid FROM teammate WHERE id = ${teammateId}::uuid`))]
+      if (tm && isUntiedOid(tm.entra_oid)) {
+        if (via === 'project-manager') throw pmCannotPromote()
+        await tieRowToAccount(tx, teammateId, caller.teammateId, 'project-manager-change')
+      }
     }
 
     if (row.prior_role !== body.role) {

@@ -3,7 +3,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import * as schema from '../../../drizzle/schema'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
-import { buildUsageRollup } from '../helpers/usage-rollup'
+import { grantReportAccess } from '../helpers/report-access'
+import { buildUsageRollup, rebuildUsageRollup } from '../helpers/usage-rollup'
 import type { Session } from '../../../server/utils/auth'
 import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { leverWindow } from '../../../server/finops/snapshot'
@@ -19,13 +20,13 @@ const people: { id: string; r: 'a' | 'b' }[] = []
 const day = resolveServerClock(new Date()).settledThrough
 const D = { split: shiftUtcDay(day, -3), app: shiftUtcDay(day, -4), stale: shiftUtcDay(day, -5), first: leverWindow(day).firstDay }
 
-const session = (role: string): Session =>
-  ({ teammateId: people[0]!.id, email: 'p0@mw.test', displayName: 'P0', role, regionId: region.a, orgPath: 'a', issuedAt: new Date().toISOString() }) as unknown as Session
-const get = async (role = 'finops', query: Record<string, string> = {}) =>
-  (await (handler as unknown as (e: unknown) => Promise<unknown>)(routeEvent({ method: 'GET', session: session(role), query }))) as MoneyByWorkBody
+const session = (n: number): Session =>
+  ({ teammateId: people[n]!.id, email: `p${n}@mw.test`, displayName: `P${n}`, role: 'developer', regionId: region.a, orgPath: 'a', issuedAt: new Date().toISOString() }) as unknown as Session
+const HOLDER = 0
+const NO_GRANT = 1
+const get = async (query: Record<string, string> = {}, n = HOLDER) =>
+  (await (handler as unknown as (e: unknown) => Promise<unknown>)(routeEvent({ method: 'GET', session: session(n), query }))) as MoneyByWorkBody
 const rowsOf = (b: MoneyByWorkBody) => Object.fromEntries(b.rows.map((r) => [r.key, [Math.round(r.usd * 100) / 100, r.people]]))
-const names = (on: boolean) =>
-  t.client`UPDATE governance_setting SET value_numeric = ${on ? 1 : 0} WHERE key = 'finops.named_people' AND scope_type = 'platform'`
 
 async function money(n: number, on: string, tool: string, surface: string, usd: string) {
   const p = people[n]!
@@ -53,6 +54,7 @@ beforeAll(async () => {
     const [p] = await t.db.insert(schema.teammate).values({ id: `9a1e0000-0000-4000-8000-0000000e000${n}`, entraOid: `oid-mw-${n}`, email: `p${n}@mw.test`, regionId: region[r], orgUnitId: unit[r] }).returning()
     people.push({ id: p!.id, r })
   }
+  await grantReportAccess(t.client, people[HOLDER]!.id, 'finops')
   for (let n = 0; n < 6; n++) await money(n, D.split, 'claude-code', 'interactive', '10')
   await money(6, D.split, 'claude-code', 'interactive', '100')
   for (let n = 0; n < 5; n++) {
@@ -80,7 +82,6 @@ describe('GET /api/v1/finops/money-by-work', () => {
   })
 
   it('takes review out of the Copilot day, keeps an unpriced day whole, and reads the levers\' own 28 days', async () => {
-    await names(true)
     const b = await get()
     expect(rowsOf(b)).toEqual({ coding: [176, 7], review: [35, 5], agents: [4, 1], knowledge: [5, 1], unsplit: [20, 1] })
     expect(b.rows.at(-1)!.key).toBe('unsplit')
@@ -91,23 +92,18 @@ describe('GET /api/v1/finops/money-by-work', () => {
     expect(b.usd).toBeCloseTo(240, 4)
   })
 
-  it('names off: no row describes fewer than five different people, and the rows still add up', async () => {
-    await names(false)
+  it('shows a kind of work with one person as its own row, and the rows add up', async () => {
     const b = await get()
-    expect(b.rows.every((r) => r.people >= 5)).toBe(true)
+    expect(b.rows.filter((r) => r.people === 1).map((r) => r.key)).toEqual(['knowledge', 'agents', 'unsplit'])
     expect(b.rows.reduce((a, r) => a + r.usd, 0)).toBeCloseTo(b.usd, 4)
-    expect(rowsOf(b)).toEqual({ coding: [176, 7], small: [64, 5] })
   })
 
   it('a region counts the people placed there now', async () => {
-    await names(true)
-    expect(rowsOf(await get('finops', { region: region.b }))).toEqual({ coding: [100, 1] })
-    expect((await get('finops', { region: region.a })).usd).toBeCloseTo(140, 4)
-    await names(false)
+    expect(rowsOf(await get({ region: region.b }))).toEqual({ coding: [100, 1] })
+    expect((await get({ region: region.a })).usd).toBeCloseTo(140, 4)
   })
 
   it('leaves out an enrolment stand-in, whose claimed email is unverified', async () => {
-    await names(true)
     const before = await get()
     await t.client`UPDATE teammate SET provisional = true WHERE id = ${people[5]!.id}::uuid`
     try {
@@ -116,12 +112,11 @@ describe('GET /api/v1/finops/money-by-work', () => {
       expect(b.usd).toBeCloseTo(before.usd - 10, 4)
     } finally {
       await t.client`UPDATE teammate SET provisional = false WHERE id = ${people[5]!.id}::uuid`
-      await names(false)
     }
   })
 
-  it('refuses a developer', async () => {
-    await expect(get('developer')).rejects.toMatchObject({ statusCode: 403 })
+  it('refuses a developer without the FinOps grant', async () => {
+    await expect(get({}, NO_GRANT)).rejects.toMatchObject({ statusCode: 403 })
   })
 })
 
@@ -137,5 +132,54 @@ describe('a review row larger than its Copilot day', () => {
     })
     expect(rows.every((r) => r.usd > 0)).toBe(true)
     expect(rows.filter((r) => r.teammateId === people[4]!.id && r.kind === null).map((r) => r.usd)).toEqual([2])
+  })
+})
+
+describe('OpenAI Codex usage with no price', () => {
+  const INSTANCE = '9a1e0000-0000-4000-8000-0000000e0900'
+  const flags = (b: MoneyByWorkBody) => ({ total: b.lower_bound, rows: Object.fromEntries(b.rows.map((r) => [r.key, r.lower_bound])) })
+
+  it('makes the total and the coding row a floor, for the organisation and its region only; alone, it is a row at 0 that says so', async () => {
+    const [rc] = await t.db.insert(schema.region).values({ code: 'mwc', displayName: 'Region c' }).returning()
+    const [uc] = await t.db.insert(schema.orgUnit).values({ regionId: rc!.id, path: 'c', code: 'c', displayName: 'c', unitType: 'bu', isCostOwningUnit: true }).returning()
+    const [only] = await t.db.insert(schema.teammate).values({ id: '9a1e0000-0000-4000-8000-0000000e0007', entraOid: 'oid-mw-7', email: 'p7@mw.test', regionId: rc!.id, orgUnitId: uc!.id }).returning()
+    await t.db.insert(schema.instanceAttestation).values({
+      instanceId: INSTANCE, principalOid: 'oid-mw-6', teammateId: people[6]!.id, projectCodeHash: 'h-mw', rawProjectCode: 'MW',
+      tool: 'codex', sessionTokenHash: 'tok-mw', tsStart: new Date(`${D.first}T00:00:00Z`), regionId: region.b, orgUnitId: unit.b, costOwningUnitId: unit.b,
+    })
+    const place = [[people[6]!.id, region.b, unit.b], [only!.id, rc!.id, uc!.id]] as const
+    for (const [i, [who, r, u]] of place.entries()) {
+      await t.client`INSERT INTO attribution_record
+          (instance_id, claude_session_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+           tokens, cost_usd, project_basis, fidelity_tier, cost_basis, ts_event, source_run_id, metadata)
+        VALUES (${INSTANCE}::uuid, ${`conv-mw-${i}`}, ${who}::uuid, ${r}::uuid, ${u}::uuid, ${u}::uuid, 'codex', 'gpt-5', 'input',
+                0, '0', 'person-none', 'tier-1', 'estimated', ${`${D.split}T12:00:00Z`}::timestamptz, ${`9a1e0000-0000-4000-8000-0000000e091${i}`}::uuid,
+                ${JSON.stringify({ cost_availability: 'rate-unavailable', openai_credit_micros: 25_000 })}::jsonb)`
+    }
+    await rebuildUsageRollup(t.db)
+    const all = await get()
+    expect(flags(all).total).toBe(true)
+    expect(flags(all).rows).toMatchObject({ coding: true, review: undefined, knowledge: undefined })
+    expect(flags(await get({ region: region.a })).total).toBeUndefined()
+    expect(await get({ region: region.b })).toMatchObject({ usd: 100, lower_bound: true })
+    expect(await get({ region: rc!.id })).toEqual({
+      leverDay: day, usd: 0, people: 1, lower_bound: true, rows: [{ key: 'coding', usd: 0, people: 1, lower_bound: true }],
+    })
+  })
+})
+
+describe('Microsoft 365 credits with no price', () => {
+  it('make knowledge work a floor until a price covers the month', async () => {
+    await t.client`INSERT INTO preview_feature_setting (key, m365_copilot, ai_budget) VALUES ('policy', true, false)
+      ON CONFLICT (key) DO UPDATE SET m365_copilot = true`
+    await t.client`INSERT INTO m365_tenant (tenant_id, display_name) VALUES ('9a1e0000-0000-4000-8000-0000000000f1', 'Fixture') ON CONFLICT DO NOTHING`
+    await t.client`INSERT INTO m365_person_day (teammate_id, day, credits, session_count, region_id, org_unit_id, cost_owning_unit_id, pulled_at)
+      VALUES (${people[4]!.id}::uuid, ${D.split}::date, 500, 1, ${region.a}::uuid, ${unit.a}::uuid, ${unit.a}::uuid, now() - interval '1 hour')`
+    await rebuildUsageRollup(t.db)
+    const knowledge = async () => (await get({ region: region.a })).rows.find((r) => r.key === 'knowledge')
+    expect(await knowledge()).toEqual({ key: 'knowledge', usd: 5, people: 2, lower_bound: true })
+    await t.client`INSERT INTO m365_price (kind, effective_month, usd_per_unit) VALUES ('credit', '2020-01-01', 0.01)`
+    await rebuildUsageRollup(t.db)
+    expect(await knowledge()).toEqual({ key: 'knowledge', usd: 10, people: 2 })
   })
 })

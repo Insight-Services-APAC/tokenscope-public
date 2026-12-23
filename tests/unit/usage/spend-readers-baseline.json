@@ -22,7 +22,7 @@
     },
     "server/ai-budget/unit-forecast.ts": {
       "class": "to-migrate",
-      "count": 2
+      "count": 1
     },
     "server/alerts/base-allowance.ts": {
       "class": "to-migrate",
@@ -72,10 +72,6 @@
         "refs": 1
       }
     },
-    "server/api/v1/admin/rate-cards/index.get.ts": {
-      "class": "to-migrate",
-      "count": 1
-    },
     "server/api/v1/admin/reconciliation/enterprises/[id].patch.ts": {
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
@@ -100,10 +96,6 @@
         "counts": 1
       }
     },
-    "server/api/v1/admin/teammates.get.ts": {
-      "class": "to-migrate",
-      "count": 1
-    },
     "server/api/v1/admin/usage-flags.get.ts": {
       "class": "admin-diag",
       "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
@@ -116,10 +108,6 @@
       "count": 1
     },
     "server/api/v1/me/ai-budget.get.ts": {
-      "class": "to-migrate",
-      "count": 1
-    },
-    "server/api/v1/me/home.get.ts": {
       "class": "to-migrate",
       "count": 1
     },
@@ -143,13 +131,9 @@
       "class": "to-migrate",
       "count": 1
     },
-    "server/api/v1/reports/cost-centres/[ccId]/reporting-lines.get.ts": {
-      "class": "to-migrate",
-      "count": 1
-    },
     "server/api/v1/reports/meta.get.ts": {
       "class": "to-migrate",
-      "count": 3
+      "count": 2
     },
     "server/auth/confirm-instance.ts": {
       "class": "incidental",
@@ -184,7 +168,7 @@
       "labels": {
         "line": 1,
         "markBilledPlacementMoves": 1,
-        "rebuildBillMonth": 6,
+        "rebuildBillMonth": 3,
         "rebuildMicrosoftMonth": 2,
         "rows": 1
       }
@@ -264,7 +248,7 @@
     },
     "server/governance/reporting-snapshot.ts": {
       "class": "to-migrate",
-      "count": 6
+      "count": 4
     },
     "server/identity/personal-removal.ts": {
       "class": "archive",
@@ -336,13 +320,6 @@
         "dims": 1
       }
     },
-    "server/reconciliation/placement-check-read.ts": {
-      "class": "writer",
-      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
-      "labels": {
-        "firewall": 1
-      }
-    },
     "server/reconciliation/placement-store.ts": {
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
@@ -352,35 +329,27 @@
     },
     "server/reporting/across-regions.ts": {
       "class": "to-migrate",
-      "count": 9
+      "count": 5
     },
     "server/reporting/cost-centres.ts": {
       "class": "to-migrate",
-      "count": 13
+      "count": 11
     },
     "server/reporting/engine/billed-axis.ts": {
       "class": "to-migrate",
       "count": 5
     },
-    "server/reporting/engine/chargeback-series.ts": {
-      "class": "to-migrate",
-      "count": 4
-    },
     "server/reporting/engine/drivers.ts": {
       "class": "to-migrate",
       "count": 6
     },
-    "server/reporting/engine/kpis.ts": {
-      "class": "to-migrate",
-      "count": 3
-    },
     "server/reporting/engine/pooled-chargeback-axis.ts": {
       "class": "to-migrate",
-      "count": 3
+      "count": 1
     },
     "server/reporting/engine/reporting-line-axis.ts": {
       "class": "to-migrate",
-      "count": 7
+      "count": 2
     },
     "server/reporting/engine/scope.ts": {
       "class": "incidental",
@@ -391,11 +360,11 @@
     },
     "server/reporting/finance-trust.ts": {
       "class": "to-migrate",
-      "count": 4
+      "count": 1
     },
     "server/reporting/finance.ts": {
       "class": "to-migrate",
-      "count": 11
+      "count": 3
     },
     "server/reporting/month-floor.ts": {
       "class": "to-migrate",
@@ -403,7 +372,7 @@
     },
     "server/reporting/project-chargeback.ts": {
       "class": "to-migrate",
-      "count": 7
+      "count": 6
     },
     "server/reporting/project-depth.ts": {
       "class": "to-migrate",
@@ -411,7 +380,7 @@
     },
     "server/reporting/regional.ts": {
       "class": "to-migrate",
-      "count": 8
+      "count": 5
     },
     "server/reporting/teammate-freshness.ts": {
       "class": "to-migrate",
@@ -430,10 +399,9 @@
         "copilotUsageGap": 1,
         "firewallTools": 1,
         "homingLoss": 2,
-        "licenceLanes": 4,
+        "licenceLanes": 3,
         "nonCodeSurfaces": 3,
-        "nonCodeSurfacesRaw": 1,
-        "nonCodeToolsList": 2,
+        "nonCodeToolsList": 1,
         "quarantine": 1,
         "sectionAReachingExclusions": 1
       }
@@ -484,7 +452,7 @@
     },
     "server/usage/consumption.ts": {
       "class": "to-migrate",
-      "count": 7
+      "count": 5
     },
     "server/usage/context-residency.ts": {
       "class": "to-migrate",
@@ -504,7 +472,7 @@
     },
     "server/usage/freshness.ts": {
       "class": "to-migrate",
-      "count": 3
+      "count": 2
     },
     "server/usage/insights.ts": {
       "class": "to-migrate",
@@ -539,7 +507,7 @@
     },
     "server/usage/me-usage-window.ts": {
       "class": "to-migrate",
-      "count": 6
+      "count": 5
     },
     "server/usage/openai-reconciliation.ts": {
       "class": "writer",
@@ -629,6 +597,14 @@
         "who": 2
       }
     },
+    "server/usage/spend/feeds.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "rows": 1,
+        "providerFeedsSql": 2
+      }
+    },
     "server/usage/spend/surface.ts": {
       "class": "module",
       "reason": "the spend read layer itself",
@@ -657,7 +633,6 @@
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
       "labels": {
-        "(module)": 2,
         "LEGACY_VIEW_EXCLUDED_TOOLS": 2,
         "orphanScope": 5,
         "parentScope": 1,
@@ -672,7 +647,7 @@
     },
     "server/usage/unhomed-causes.ts": {
       "class": "to-migrate",
-      "count": 5
+      "count": 3
     },
     "server/usage/unpriced-tokens-handoff.ts": {
       "class": "writer",
@@ -699,11 +674,11 @@
     },
     "server/utils/me-lens.ts": {
       "class": "to-migrate",
-      "count": 7
+      "count": 5
     },
     "server/utils/me-queries.ts": {
       "class": "to-migrate",
-      "count": 12
+      "count": 9
     },
     "server/utils/stale-dismissals.ts": {
       "class": "writer",
@@ -765,7 +740,7 @@
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
       "labels": {
-        "dayRows": 2,
+        "dayRows": 3,
         "ins": 2,
         "insR": 1,
         "insS": 1,
@@ -994,6 +969,37 @@
       "labels": {
         "rows": 1,
         "placementBasisLateral": 1
+      }
+    },
+    "server/usage/allowance-ask.ts": {
+      "class": "incidental",
+      "reason": "asks who set a row's activity (its work source); reads no amount",
+      "labels": {
+        "automaticActivitySql": 1
+      }
+    },
+    "server/usage/spend/habits.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "gaps": 1,
+        "rows": 2
+      }
+    },
+    "server/usage/copilot-fresh-input.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "until": 4
+      }
+    },
+    "server/usage/spend/billed.ts": {
+      "class": "module",
+      "reason": "the one bill reader",
+      "labels": {
+        "group": 1,
+        "billExistsSql": 1,
+        "billedUnitDays": 1
       }
     }
   }

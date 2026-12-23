@@ -46,6 +46,7 @@ export interface UntaggedSummaryWire {
   no_suggestion: { count: number; cost_usd: string; session_ids: string[]; provider_days: number; microsoft_sessions: number }
   more_waiting: boolean
   amounts_incomplete: boolean
+  price_incomplete_session_ids?: string[]
   provider_day_surfaces?: { surface: CopilotSurface; label: string; provider_days: number; cost_usd: string }[]
   provider_day_surfaces_used?: { surface: CopilotSurface; label: string; provider_days: number }[]
 }
@@ -98,6 +99,7 @@ export function summarizeUntagged(
       approval: groupApproval(g),
     }
   })
+  const unpriced = worklist.sessions.filter((s) => s.price_incomplete).map((s) => s.session_id)
   const waiting = worklist.sessions.length + worklist.unaccounted.length + m365.length
   const suggested = wire.reduce((a, g) => a + g.sessions + g.provider_days, 0)
   return {
@@ -116,7 +118,8 @@ export function summarizeUntagged(
     },
     // why(invariant): each list stops at the same limit, so any one of them full means more may be waiting than is shown.
     more_waiting: [worklist.sessions, worklist.unaccounted, m365].some((l) => l.length >= WORKLIST_LIST_LIMIT),
-    amounts_incomplete: [...worklist.unaccounted, ...m365].some((x) => !!x.dollars_incomplete),
+    amounts_incomplete: unpriced.length > 0 || [...worklist.unaccounted, ...m365].some((x) => !!x.dollars_incomplete),
+    ...(unpriced.length > 0 ? { price_incomplete_session_ids: unpriced } : {}),
     ...surfaceBreakdown(worklist),
   }
 }

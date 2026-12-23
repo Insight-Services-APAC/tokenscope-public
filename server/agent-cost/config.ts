@@ -1,3 +1,11 @@
+import { parseOutboundUrl, type OutboundUrlProblem } from '../utils/outbound-url'
+
+const URL_PROBLEMS: Record<OutboundUrlProblem, string> = {
+  'not-a-url': 'is not a URL',
+  'not-https': 'must be https (http only for localhost)',
+  'has-extras': 'must carry no credentials, query or fragment; access is by managed identity',
+}
+
 export interface AgentCostConfig {
   containerUrl: string
   path: string
@@ -8,24 +16,12 @@ export type AgentCostConfigState =
   | { state: 'invalid'; problem: string }
   | { state: 'on'; config: AgentCostConfig }
 
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
-
 export function agentCostConfigState(env: NodeJS.ProcessEnv = process.env): AgentCostConfigState {
   const raw = (env.NUXT_AGENT_COST_EXPORT_CONTAINER_URL ?? '').trim()
   if (raw === '') return { state: 'off' }
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return { state: 'invalid', problem: 'NUXT_AGENT_COST_EXPORT_CONTAINER_URL is not a URL' }
-  }
-  const local = LOCAL_HOSTS.has(url.hostname)
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
-    return { state: 'invalid', problem: 'NUXT_AGENT_COST_EXPORT_CONTAINER_URL must be https (http only for localhost)' }
-  }
-  if (url.username || url.password || url.search || url.hash) {
-    return { state: 'invalid', problem: 'NUXT_AGENT_COST_EXPORT_CONTAINER_URL must carry no credentials, query or fragment; access is by managed identity' }
-  }
+  const target = parseOutboundUrl(raw)
+  if ('problem' in target) return { state: 'invalid', problem: `NUXT_AGENT_COST_EXPORT_CONTAINER_URL ${URL_PROBLEMS[target.problem]}` }
+  const { url } = target
   const path = (env.NUXT_AGENT_COST_EXPORT_PATH ?? '').trim().replace(/^\/+|\/+$/g, '')
   return { state: 'on', config: { containerUrl: `${url.origin}${url.pathname.replace(/\/+$/, '')}`, path } }
 }

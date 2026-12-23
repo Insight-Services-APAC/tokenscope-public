@@ -23,8 +23,8 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const input = await readValidated(event, Body)
 
-  // why(rbac): a region admin is forced to their own region so a stray body field cannot widen the write.
-  const regionId = caller.role === 'admin' ? caller.regionId : (input.region_id ?? caller.regionId)
+  // why(rbac): another region is refused, not swapped for the caller's own: a swap saves one region's text over another's.
+  const regionId = input.region_id ?? caller.regionId
   await requireRegionScope(event, regionId)
 
   const ip = clientAddress(event) ?? null

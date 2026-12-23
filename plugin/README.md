@@ -116,6 +116,40 @@ is not yet tested with TokenScope, and Claude Code issue [#16870](https://github
 being ignored, including by the Windows desktop app; try one device first. The admin
 **Client connection** page shows the block with your deployment's address filled in.
 
+### When only managed hooks may run
+
+Some organisations set `allowManagedHooksOnly` in Claude Code's managed settings.
+Claude Code then runs only the organisation's own hooks, and those of plugins the
+managed settings force-enable. For TokenScope's hooks to run there, an administrator
+adds the plugin to the **managed** settings, next to that key:
+
+```json
+{
+  "allowManagedHooksOnly": true,
+  "enabledPlugins": { "tokenscope@tokenscope": true }
+}
+```
+
+The name must match in full, plugin and marketplace: a copy from a marketplace with
+another name stays blocked. Enabling the plugin in a person's own settings is not
+enough. See [what runs under `allowManagedHooksOnly`](https://code.claude.com/docs/en/settings-reference#what-runs-under-allowmanagedhooksonly).
+
+Without it, a device that is already connected keeps sending usage, because Claude Code
+sends that itself. These stop working:
+
+- **Devices connected with an enrolment secret.** The start-of-session hook makes that
+  connection, so the device never connects and sends nothing. Connect it with
+  `/tokenscope:setup` instead, or force-enable the plugin first.
+- **The kind of work** is never detected, so spend shows as "Kind of work not given".
+- **The repo's `.tokenscope` tag** is not set up at the start of a session.
+- **After a plugin update** the program that signs usage stays in the older version's
+  folder. If that folder is removed, usage stops until `/tokenscope:setup` runs again.
+- **The warning** that a device has stopped sending, and the status line.
+
+`/tokenscope:status` says when detection is on but has not run, and when the signing
+program is missing or belongs to an older version. On Windows without Node.js it checks
+neither.
+
 ### Claude Desktop
 
 Don't run `/plugin marketplace add` in the Claude app. Its Code tab hands it to the

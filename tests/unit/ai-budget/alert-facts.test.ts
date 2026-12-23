@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest'
 import { budgetAlertFactsOf, unusedSeatsFactOf } from '../../../server/ai-budget/alert-facts'
+import { incompletenessOf, statusOf } from '../../../server/ai-budget/summary'
+import { unitIncompleteness } from '../../../server/ai-budget/units'
 import type { UnitRow } from '../../../shared/ai-budget/types'
 
-const run = (tool: 'anthropic' | 'github', over: { year?: number | null; incomplete?: string[] } = {}) =>
+const run = (tool: 'anthropic' | 'github' | 'openai', over: { year?: number | null; incomplete?: string[]; gapsOnlyAdd?: true } = {}) =>
   ({
     tool,
     incomplete: over.incomplete ?? [],
+    ...(over.gapsOnlyAdd ? { gapsOnlyAdd: true } : {}),
     forecast: { year_usd: over.year === undefined ? 1200 : over.year },
   }) as never
 
@@ -43,11 +46,40 @@ describe('budget alert facts use complete inputs only', () => {
     expect(f.tools?.map((t) => t.tool)).toEqual(['anthropic'])
   })
 
-  it('a unit whose figures are incomplete, or that has no budget of its own, is left out', () => {
+  // why(invariant): what is missing of OpenAI's bill can only add, so a budget the known part passes stays passed; the same gap beside another tool's does not count.
+  it('a gap only in OpenAI keeps the tool and company facts, whether it is in its amounts or it has no forecast', () => {
+    const note = { incomplete: ["OpenAI's bill is read from November 2026"] }
+    const gap = { ...note, gapsOnlyAdd: true as const }
+    const f = facts({ runs: [run('anthropic'), run('openai', gap)], company: company(gap) })
+    expect(f.tools?.map((t) => t.tool)).toEqual(['anthropic', 'openai'])
+    expect(f.company).toEqual({ forecastYearCents: 240000, budgetYearCents: 100000 })
+    expect(facts({ runs: [run('anthropic')], company: company({ excluded: [{ tool: 'openai' }] }) }).company).not.toBeNull()
+    expect(facts({ runs: [run('github', note), run('openai', gap)], company: company(gap) }).company).toBeNull()
+    const filled = facts({ runs: [run('openai', note)], company: company(note) })
+    expect([filled.tools, filled.company]).toEqual([[], null])
+  })
+
+  it('says over without an amount when the known part passes the budget, and incomplete when it does not', () => {
+    const incomplete = incompletenessOf([true])
+    expect(statusOf({ budget: 100, forecast: 150, incomplete })).toEqual({ status: 'over', over_by_usd: null })
+    expect(statusOf({ budget: 100, forecast: 90, incomplete })).toEqual({ status: 'incomplete', over_by_usd: null })
+    expect(statusOf({ budget: 100, forecast: 150, incomplete: incompletenessOf([true, false]) }).status).toBe('incomplete')
+    expect(statusOf({ budget: 100, forecast: 150, incomplete: incompletenessOf([]) })).toEqual({ status: 'over', over_by_usd: 50 })
+  })
+
+  it('a unit is over on a gap only when what is spent decides, or its tool forecast filled no day in', () => {
+    const figures = [{ tool: 'openai' as const, complete: false }, { tool: 'anthropic' as const, complete: true }]
+    expect(unitIncompleteness(figures, null)).toBe('only-adds')
+    expect(unitIncompleteness(figures, [{ tool: 'openai', gapsOnlyAdd: true }])).toBe('only-adds')
+    expect(unitIncompleteness(figures, [{ tool: 'openai' }])).toBe(true)
+    expect(unitIncompleteness([{ tool: 'github', complete: false }], null)).toBe(true)
+  })
+
+  it('a unit whose figures are incomplete, whose spend is unknown, or that has no budget of its own, is left out', () => {
     const f = facts({
       runs: [run('anthropic')],
       company: company(),
-      units: [unit(), unit({ unit_id: 'u2', status: 'incomplete' }), unit({ unit_id: 'u3', own_budget_usd: null, status: 'no-budget' })],
+      units: [unit(), unit({ unit_id: 'u2', status: 'incomplete' }), unit({ unit_id: 'u3', own_budget_usd: null, status: 'no-budget' }), unit({ unit_id: 'u4', spent_usd: null })],
     })
     expect(f.units?.map((u) => u.unitId)).toEqual(['u1'])
   })

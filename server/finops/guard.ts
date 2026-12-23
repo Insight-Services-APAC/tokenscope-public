@@ -1,13 +1,19 @@
 import { createError, getRouterParam, type H3Event } from 'h3'
 import { z } from 'zod'
-import { requireRole } from '../auth/rbac'
+import { requireAuth } from '../auth/rbac'
+import { requireReportScope } from '../auth/report-scope'
+import { withRequestRls } from '../db/request-rls'
+import { isPlatformAdmin } from '../../shared/auth/roles'
 import type { Session } from '../utils/auth'
 import { isUuid } from '../utils/uuid'
 import { getValidated } from '../utils/validated-body'
 
-// why(rbac): every FinOps route admits the finops role and Admins through this one guard, the server half of canViewFinops.
+// why(rbac): every FinOps route admits Admins and holders of an active finops grant through this one guard, read afresh on each request.
 export async function requireFinops(event: H3Event): Promise<Session> {
-  return await requireRole(event, 'finops')
+  const session = await requireAuth(event)
+  // why(perf): an Admin opens the area by role alone, so the grant read is skipped.
+  if (isPlatformAdmin(session.role)) return session
+  return (await withRequestRls(event, (tx) => requireReportScope(event, tx, 'finops'))).session
 }
 
 const ScopeQuery = z.object({ region: z.string().uuid().optional() })
@@ -32,16 +38,5 @@ export function finopsNotFound(what: string): never {
     statusCode: 404,
     statusMessage: 'Not Found',
     data: { detail: `That ${what} was not found.` },
-  })
-}
-
-export function namesOff(): never {
-  throw createError({
-    statusCode: 403,
-    statusMessage: 'Forbidden',
-    data: {
-      detail:
-        'Named people are turned off for FinOps in this organisation, so no person can be opened.',
-    },
   })
 }

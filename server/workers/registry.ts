@@ -3,7 +3,7 @@ import { workerVisible } from './registry-visibility'
 import { consola } from 'consola'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
-import { runAggregateRollup } from './aggregate-rollup'
+import { runScheduledAggregateRollup } from './aggregate-rollup'
 import { runUsageRollup } from './usage-rollup'
 import { advanceCacheReadsHandoff } from '../usage/cache-reads-handoff'
 import { advanceUnpricedRecordsHandoff, advanceUnpricedTokensHandoff } from '../usage/unpriced-tokens-handoff'
@@ -16,6 +16,7 @@ import { runPlacementCheck, runScheduledPlacementCheck } from './placement-check
 import { runM365CreditsPull } from './m365-credits-pull'
 import { runM365SeatsRead } from './m365-seats-read'
 import { runAgentCostPull } from './agent-cost-pull'
+import { runRateRefresh } from './rate-refresh'
 import { runM365PeoplePull } from './m365-people-pull'
 import { runPrivilegedIdentityCleanup } from './privileged-identity-cleanup'
 import { runPendingPlacementGc } from './pending-placement-gc'
@@ -46,7 +47,7 @@ import { runUsageReconciliation } from './usage-reconciliation'
 import { runSessionGc } from './session-gc'
 import { runSoftPurge } from './soft-purge'
 import { runVelocityWatch } from './velocity-watch'
-import { runFinopsLevers } from '../finops/snapshot'
+import { runFinopsNightly } from '../finops/nightly'
 import { runWentSilent } from './went-silent'
 import { runAlertMail } from '../alerts/mail/run'
 import { runReadPathHealth } from './read-path-health'
@@ -169,7 +170,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     run: (db) => runM365SeatsRead(db),
     recommendedCron: '40 2 * * *',
     description:
-      'Daily, preview m365-copilot only: the Microsoft 365 Copilot usage report (last use per person and app) against the roster\'s Copilot licences, then seats and idle seats per Business Unit. A tenant that hides names gets a company estimate only (docs/design/ideas/m365-copilot-credits/spec.md, #708)',
+      'Daily, preview m365-copilot only: the Microsoft 365 Copilot usage report (last use per person and app) against the roster\'s Copilot licences, then seats and idle seats per Business Unit, kept per UTC day as history. A tenant that hides names gets a company estimate only (docs/design/ideas/m365-copilot-credits/spec.md, #708)',
     preview: 'm365-copilot',
   },
   {
@@ -178,6 +179,13 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     recommendedCron: '25 */6 * * *',
     description:
       'Every 6 hours, only when an agent cost export container is set: reads the daily cloud cost export (actual cost, month to date, CSV) and stores each tagged Foundry agent cost per UTC day, plus how far the export has been delivered. Does nothing, and makes no network call, when no container is set',
+  },
+  {
+    name: 'rate-refresh',
+    run: (db) => runRateRefresh(db),
+    recommendedCron: '50 5 * * *',
+    description:
+      'Daily: reads the public model price file (NUXT_RATE_REFRESH_URL) and keeps the organisation rate cards for Claude Code, Codex and Copilot at list price, as a new card version from that UTC day. Never changes a price a person set; holds a price of zero or less, or one that more than doubled or halved, for an Admin. Does nothing, and makes no network call, when NUXT_RATE_REFRESH_ENABLED is false',
   },
   {
     name: 'privileged-identity-cleanup',
@@ -409,7 +417,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
   },
   {
     name: 'aggregate-rollup',
-    run: (db) => runAggregateRollup(db),
+    run: (db) => runScheduledAggregateRollup(db),
     recommendedCron: '*/15 * * * *',
     description:
       'Materialise attribution_aggregate (teammate/project × day × tool × model × token_type) — the consumption-dashboard read path',
@@ -434,9 +442,9 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
   },
   {
     name: 'finops-levers',
-    run: (db) => runFinopsLevers(db),
+    run: (db) => runFinopsNightly(db),
     recommendedCron: '20 * * * *',
-    description: 'Snapshot each person\'s savings levers for the last settled day, resumable within the dispatch budget',
+    description: 'Snapshot each person\'s savings levers for the last settled day, then the Practice figures for that day and the last 13 weeks, resumable within the dispatch budget',
   },
   {
     name: 'connector-health',

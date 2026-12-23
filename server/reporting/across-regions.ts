@@ -23,8 +23,6 @@ import { laneListSql, SECTION_A_USAGE_TOOLS } from '../../shared/usage/vendor'
 import { CLAUDE_CODE_TOOL } from '../../shared/usage/surface'
 import type { SpendLens } from '../../shared/usage/lens'
 import {
-  GITHUB_CHARGEABLE_LANES,
-  GITHUB_FIREWALL_EXCLUSIONS,
   COPILOT_CLI_TOOL,
   COPILOT_AGENT_TOOL,
 } from '../../shared/usage/github-surface'
@@ -60,6 +58,10 @@ import type {
 } from '../../shared/reports/types'
 import type { TierExposure } from '../../shared/reports/tier-exposure'
 import type { ConcentrationStats } from '../../shared/reports/concentration'
+import { billRowsSql, NOT_POOLED } from '../usage/spend/billed'
+import { addCharges, chargeOf, incompleteFlag, knownCharge, type Charge } from '../usage/spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -161,15 +163,12 @@ export async function fetchAcrossChargebackDow(
 ): Promise<ChargeDowBucket[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
-  const rows = await tx.execute<{ dow: number; charge: string }>(sql`
-    SELECT (EXTRACT(ISODOW FROM period_date)::int - 1) AS dow,
-           COALESCE(SUM(bill_usd), 0)::text AS charge
-    FROM v_finance_bill_chargeback
-    WHERE period_date >= ${startDate}::date AND period_date < ${endDate}::date
+  const rows = await tx.execute<{ dow: number; charge: string | null; priced: boolean; unpriced: string }>(sql`
+    SELECT (EXTRACT(ISODOW FROM b.day)::int - 1) AS dow,
+           SUM(b.usd)::text AS charge, bool_and(b.priced) AS priced, SUM(b.unpriced)::text AS unpriced
+    FROM (${billRowsSql({ basis: 'charged', held: NOT_POOLED, window: { from: startDate, to: endDate }, groupBy: ['day'] })}) b
     GROUP BY 1`)
-  const byDow = new Map<number, number>()
-  for (const r of rows) byDow.set(Number(r.dow), Number(r.charge))
-  return fillDowBuckets(byDow)
+  return fillDowBuckets(new Map([...rows].map((r) => [Number(r.dow), chargeOf(r.charge, r.priced, r.unpriced)])))
 }
 
 export interface AcrossRegionCard {
@@ -178,8 +177,10 @@ export interface AcrossRegionCard {
   displayName: string
   genuineUsd: number
   anthropicChargeableUsd: number
+  openaiChargeableUsd?: number | null
   copilotChargeableUsd: number
-  chargeableUsd: number
+  chargeableUsd: number | null
+  chargeIncomplete?: ChargeGap
   activeUsers: number
   avgPerUserUsd: number
   sharePct: number
@@ -213,28 +214,40 @@ export async function fetchAcrossRegionCards(
     region_id: string | null
     anthropic: string
     copilot: string
+    openai: string | null
+    has_openai: boolean
+    priced: boolean
+    unpriced: string
   }>(sql`
-    SELECT region_id::text AS region_id,
-           COALESCE(SUM(charge_usd) FILTER (WHERE tool NOT IN (${laneListSql(GITHUB_FIREWALL_EXCLUSIONS)}) OR tool IS NULL), 0)::text AS anthropic,
-           COALESCE(SUM(charge_usd) FILTER (WHERE tool IN (${laneListSql(GITHUB_CHARGEABLE_LANES)})), 0)::text  AS copilot
-    FROM v_finance_chargeback_month
-    WHERE period_month >= ${startDate}::date AND period_month < ${endDate}::date
-    GROUP BY region_id`)
+    SELECT c.region_id::text AS region_id,
+           COALESCE(SUM(c.usd) FILTER (WHERE c.provider = 'anthropic'), 0)::text AS anthropic,
+           COALESCE(SUM(c.usd) FILTER (WHERE c.provider = 'github' AND c.chargeable), 0)::text AS copilot,
+           SUM(c.usd) FILTER (WHERE c.provider = ${OPENAI_BILL_PROVIDER})::text AS openai,
+           bool_or(c.provider = ${OPENAI_BILL_PROVIDER}) AS has_openai, bool_and(c.priced) AS priced, SUM(c.unpriced)::text AS unpriced
+    FROM (${billRowsSql({ basis: 'charged', window: { from: startDate, to: endDate, months: true }, groupBy: ['region', 'provider', 'chargeable'] })}) c
+    GROUP BY c.region_id`)
 
-  const chargeByRegion = new Map<string | null, { anthropic: number; copilot: number }>()
+  const chargeByRegion = new Map<string | null, { anthropic: number; copilot: number; openai?: Charge }>()
   for (const c of chargeRows) {
     chargeByRegion.set(c.region_id ?? null, {
       anthropic: Number(c.anthropic),
       copilot: Number(c.copilot),
+      ...(c.has_openai ? { openai: chargeOf(c.openai, c.priced, c.unpriced) } : {}),
     })
   }
 
   const rows = [...usageRows]
+  // why(invariant): OpenAI's unmatched remainder has no region, so a company with no unassigned usage still gets the card that holds it.
+  const noRegion = chargeByRegion.get(null)?.openai
+  if (noRegion && noRegion.usd !== 0 && !rows.some((r) => r.region_id === null)) {
+    rows.push({ region_id: null, code: null, display_name: null, genuine: '0', active_users: 0 })
+  }
   const totalGenuine = rows.reduce((a, r) => a + Number(r.genuine), 0)
   return rows.map((r) => {
     const genuineUsd = Number(r.genuine)
     const activeUsers = Number(r.active_users)
     const charge = chargeByRegion.get(r.region_id ?? null) ?? { anthropic: 0, copilot: 0 }
+    const chargeable = addCharges(knownCharge(charge.anthropic), charge.openai, knownCharge(opts.copilotChargeback ? charge.copilot : 0))
     return {
       regionId: r.region_id,
       code: r.code,
@@ -242,7 +255,9 @@ export async function fetchAcrossRegionCards(
       genuineUsd,
       anthropicChargeableUsd: charge.anthropic,
       copilotChargeableUsd: charge.copilot,
-      chargeableUsd: charge.anthropic + (opts.copilotChargeback ? charge.copilot : 0),
+      ...(charge.openai === undefined ? {} : { openaiChargeableUsd: charge.openai.usd }),
+      chargeableUsd: chargeable.usd,
+      ...incompleteFlag(chargeable),
       activeUsers,
       avgPerUserUsd: activeUsers > 0 ? genuineUsd / activeUsers : 0,
       sharePct: totalGenuine > 0 ? genuineUsd / totalGenuine : 0,
@@ -253,7 +268,8 @@ export async function fetchAcrossRegionCards(
 export interface AcrossChargebackRegionRow {
   regionId: string | null
   label: string
-  chargeableUsd: number
+  chargeableUsd: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export async function fetchAcrossChargebackByRegion(
@@ -263,37 +279,33 @@ export async function fetchAcrossChargebackByRegion(
 ): Promise<AcrossChargebackRegionRow[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
-  const copilotArm = opts.copilotChargeback
-    ? sql`
-      UNION ALL
-      SELECT region_id, SUM(charge_usd) AS value
-      FROM v_finance_copilot_pool_chargeback
-      WHERE tool IN (${laneListSql(GITHUB_CHARGEABLE_LANES)})
-        AND period_month >= ${startDate}::date AND period_month < ${endDate}::date
-      GROUP BY region_id`
-    : sql``
+  // why(provider): the per-person lines are all chargeable and the pooled ones join only once Copilot chargeback is validated.
+  const lines = opts.copilotChargeback ? { chargeable: true } : { held: NOT_POOLED }
   const rows = await tx.execute<{
     region_id: string | null
     label: string | null
-    value: string
+    value: string | null
+    priced: boolean
+    unpriced: string
   }>(sql`
     WITH charges AS (
-      SELECT region_id, SUM(bill_usd) AS value
-      FROM v_finance_bill_chargeback
-      WHERE period_date >= ${startDate}::date AND period_date < ${endDate}::date
-      GROUP BY region_id
-      ${copilotArm}
+      SELECT region_id, usd AS value, priced, unpriced
+      FROM (${billRowsSql({ basis: 'charged', ...lines, window: { from: startDate, to: endDate }, groupBy: ['region'] })}) b
     )
     SELECT c.region_id::text AS region_id, r.display_name AS label,
-           COALESCE(SUM(c.value), 0)::text AS value
+           SUM(c.value)::text AS value, bool_and(c.priced) AS priced, SUM(c.unpriced)::text AS unpriced
     FROM charges c LEFT JOIN region r ON r.id = c.region_id
     GROUP BY c.region_id, r.display_name
     ORDER BY SUM(c.value) DESC NULLS LAST`)
-  return [...rows].map((r) => ({
-    regionId: r.region_id,
-    label: r.label ?? (r.region_id ? 'Unknown region' : 'Unassigned'),
-    chargeableUsd: Number(r.value),
-  }))
+  return [...rows].map((r) => {
+    const c = chargeOf(r.value, r.priced, r.unpriced)
+    return {
+      regionId: r.region_id,
+      label: r.label ?? (r.region_id ? 'Unknown region' : 'Unassigned'),
+      chargeableUsd: c.usd,
+      ...incompleteFlag(c),
+    }
+  })
 }
 
 export async function fetchProviderSplit(tx: Tx, window: UsageWindow): Promise<ProviderSplit> {

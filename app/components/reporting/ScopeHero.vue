@@ -5,6 +5,7 @@ import BudgetCoverageNote from './BudgetCoverageNote.vue'
 import UiBadge from '../ui/Badge.vue'
 import { monthLabel } from './window-labels'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
+import { chargeText } from './charge-text'
 import type { ReportLane } from '../../composables/useReportState'
 import type { ScopeHeroReport } from './scope-hero-types'
 import { BU_LABEL } from '#shared/reports/vocabulary'
@@ -45,7 +46,8 @@ const periodTitle = computed(() =>
   range.value ? `${range.value.from} → ${range.value.to}` : monthLabel(props.report.meta.month),
 )
 
-const heroUsd = computed(() => (isChargeback.value ? k.value.chargeableUsd : k.value.genuineUsd))
+const chargeableText = computed(() => chargeText(k.value.chargeableUsd, k.value.chargeIncomplete))
+const heroText = computed(() => (isChargeback.value ? chargeableText.value : fmtUsd(k.value.genuineUsd)))
 const heroMeasure = computed(() => (isChargeback.value ? 'chargeable' : 'attributed usage'))
 
 const scopeLabel = computed(() => props.report.budgetCoverage?.scopeLabel ?? null)
@@ -104,13 +106,16 @@ const copilotUnavailable = computed(() => copilot.value.partialMonthUnavailable 
 const copilotBilledInPeriod = computed(() => (copilot.value.chargeableUsd ?? 0) > 0)
 const noChargeableOrg = computed(() => (copilotBilledInPeriod.value ? null : (copilot.value.noChargeableOrg ?? null)))
 
+// why(invariant): the providers the chargeable total holds while Copilot is not in it.
+const billedOnly = computed(() => (k.value.openaiChargeableUsd === undefined ? 'Anthropic only' : 'Anthropic and OpenAI only'))
+
 const chargeableSub = computed(() =>
   noChargeableOrg.value
-    ? `reaches a ${BU_LABEL} · Anthropic only, no chargeable organisation connected`
+    ? `reaches a ${BU_LABEL} · ${billedOnly.value}, no chargeable organisation connected`
     : copilot.value.pending
-    ? `reaches a ${BU_LABEL} · Anthropic only, Copilot pending`
+    ? `reaches a ${BU_LABEL} · ${billedOnly.value}, Copilot pending`
     : copilotUnavailable.value
-      ? `reaches a ${BU_LABEL} · Anthropic only for a partial-month range`
+      ? `reaches a ${BU_LABEL} · ${billedOnly.value} for a partial-month range`
       : `reaches a ${BU_LABEL}`,
 )
 </script>
@@ -126,7 +131,7 @@ const chargeableSub = computed(() =>
         <span
           class="text-4xl sm:text-[44px] leading-none font-extrabold tracking-[-1.5px] text-carbon tabular-nums"
           data-testid="scope-hero-total"
-        >{{ fmtUsd(heroUsd) }}</span>
+        >{{ heroText }}</span>
         <span class="text-sm text-carbon-3" data-testid="scope-hero-context">{{ heroContext }}</span>
       </div>
 
@@ -135,21 +140,21 @@ const chargeableSub = computed(() =>
         class="mt-1.5 text-[11px] text-carbon-3 italic"
         data-testid="scope-chargeback-no-chargeable-org-note"
       >
-        {{ noChargeableOrg }} Chargeable is Anthropic only.
+        {{ noChargeableOrg }} Chargeable is {{ billedOnly }}.
       </p>
       <p
         v-else-if="isChargeback && copilot.pending"
         class="mt-1.5 text-[11px] text-carbon-3 italic"
         data-testid="scope-chargeback-pending-note"
       >
-        Copilot pooled chargeback is pending validation — chargeable is Anthropic only until then.
+        Copilot pooled chargeback is pending validation — chargeable is {{ billedOnly }} until then.
       </p>
       <p
         v-else-if="isChargeback && copilotUnavailable"
         class="mt-1.5 text-[11px] text-carbon-3 italic"
         data-testid="scope-chargeback-partial-month-note"
       >
-        Copilot pooled chargeback is monthly — not shown for a partial-month range (Anthropic is day-accurate).
+        Copilot pooled chargeback is monthly — not shown for a partial-month range ({{ k.openaiChargeableUsd === undefined ? 'Anthropic is' : 'Anthropic and OpenAI are' }} day-accurate).
       </p>
     </div>
 
@@ -174,7 +179,7 @@ const chargeableSub = computed(() =>
 
       <ScopeKpiTile
         label="Chargeable"
-        :value="fmtUsd(k.chargeableUsd)"
+        :value="chargeableText"
         :sub="chargeableSub"
         :delta-label="chargeDelta"
         :delta-basis="DELTA_BASIS"
@@ -191,7 +196,7 @@ const chargeableSub = computed(() =>
             kind="rag-amber"
             dot="amber"
             data-testid="scope-copilot-pending"
-            :title="'Copilot pooled chargeback is not yet validated against the bill, so the chargeable total is Anthropic only until then.'"
+            :title="`Copilot pooled chargeback is not yet validated against the bill, so the chargeable total is ${billedOnly} until then.`"
           >Copilot pending</UiBadge>
         </template>
       </ScopeKpiTile>

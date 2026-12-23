@@ -193,6 +193,10 @@ describe('clientMeta — the tool label', () => {
     expect(clientMeta('copilot-agent').name).not.toBe(clientMeta('copilot-cli').name)
   })
 
+  it('names Microsoft 365 Copilot as Microsoft, never as GitHub Copilot', () => {
+    expect(clientMeta('m365-copilot')).toEqual({ icon: 'logos:microsoft-icon', name: 'Microsoft 365 Copilot' })
+  })
+
   it('leaves an unknown tool as itself rather than claiming a vendor', () => {
     expect(clientMeta('some-future-surface').name).toBe('some-future-surface')
   })

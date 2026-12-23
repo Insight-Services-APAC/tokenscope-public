@@ -29,8 +29,8 @@ describe('unhomed cause-split panel', () => {
     const abUsdArgs = [...TEMPLATE.matchAll(/abUsd\(([^)]*)\)/g)].map((m) => m[1]!.trim())
     const unhomedRenders = abUsdArgs.filter((a) => /unhomedChargeUsd|\.unhomedUsd/.test(a))
     expect(unhomedRenders).toEqual([
-      'abData.diagnostics.unhomedChargeUsd',
-      'h.unhomedUsd ?? undefined',
+      'abData.diagnostics.unhomedChargeUsd, unhomedIncomplete',
+      'h.unhomedUsd, h.unhomedIncomplete',
     ])
     expect(PANEL).not.toContain('unhomedProbe.unhomedUsd')
     expect(says(PANEL, 'in a separate query')).toBe(true)
@@ -96,7 +96,7 @@ describe('unhomed cause-split panel', () => {
       expect([...states], `missing data-state ${state}`).toContain(state)
     }
     expect(
-      [...PANEL.matchAll(/:data-state="Number\(c\.usd\) === 0 \? 'zero' : 'measured'"/g)],
+      [...PANEL.matchAll(/:data-state="causeIsZero\(c\) \? 'zero' : 'measured'"/g)],
     ).toHaveLength(2)
     expect(PANEL).toContain(':data-state="h.state"')
 
@@ -110,7 +110,7 @@ describe('unhomed cause-split panel', () => {
     const start = PANEL.indexOf('admin-diag-unhomed-worklist-')
     const block = PANEL.slice(start, PANEL.indexOf('</div>', start))
     expect(says(block, 'top {{ w.shown }} of {{ w.total }}')).toBe(true)
-    expect([...block.matchAll(/abUsd\(w\.shownUsd\)[\s\S]{0,40}abUsd\(w\.bucketUsd\)/g)]).toHaveLength(2)
+    expect([...block.matchAll(/abUsd\(w\.shownUsd, w\.chargeIncomplete\)[\s\S]{0,40}abUsd\(w\.bucketUsd, w\.chargeIncomplete\)/g)]).toHaveLength(2)
   })
 
   it('never prints a dollar figure for an unreadable probe', () => {
@@ -193,5 +193,14 @@ describe('unhomed cause-split panel', () => {
     expect(says(PANEL, 'until that month is re-pulled')).toBe(true)
 
     expect(says(PANEL, 'Every month is recomputed from today’s homing rules')).toBe(false)
+  })
+
+  it('passes the no-price flag with every amount that can lack one, and never calls such a cause zero', () => {
+    for (const arg of ['c.usd', 'row.usd', 'w.shownUsd', 'w.bucketUsd', 'h.unhomedUsd', 'h.chargeableUsd', 'abData.sectionB', 'abData.delta']) {
+      expect(TEMPLATE, arg).not.toContain(`abUsd(${arg})`)
+    }
+    expect(SRC).toContain('!c.chargeIncomplete && c.usd !== null && Number(c.usd) === 0')
+    expect(PANEL).not.toContain('Number(c.usd) === 0')
+    expect(says(PANEL, 'share unknown: OpenAI gave no price for some of it')).toBe(true)
   })
 })

@@ -6,6 +6,7 @@ import { breakdownFields, fetchBreakdownCells, groupCells } from './breakdowns'
 import { conversationKeyExpr } from '../db/conversation-key'
 import { resolveSessionHistoryGate, untaggedHistoryRowsSql } from './session-rows'
 import { frozenRemainderSql, unplacedMoneyShareSql } from './ladder'
+import { codexMissingRate } from './codex-pricing'
 import { WORKLIST_LIST_LIMIT, type WorklistRepoGroup, type WorklistResponse } from '#shared/schemas/worklist'
 import { detectionOrgOn, detectionSwitchForTeammate } from '../work/settings'
 import { ownDeviceNames } from '../utils/device-names'
@@ -153,7 +154,7 @@ const toM365Session = (r: M365SessionRow) => ({
   assign_url: `/api/v1/me/m365/sessions/${r.id}/assign`,
 })
 
-const toSession = (r: Row, names: Map<string, string>, spans: Map<string, { first: string; last: string }>) => ({
+const toSession = (r: Row, names: Map<string, string>, spans: Map<string, { first: string; last: string; unpriced: boolean }>) => ({
   session_id: r.session_id,
   instance_id: r.instance_id,
   device_name: r.instance_id ? (names.get(r.instance_id) ?? null) : null,
@@ -163,6 +164,7 @@ const toSession = (r: Row, names: Map<string, string>, spans: Map<string, { firs
   last_event: r.last_event,
   tokens: Number(r.tokens),
   cost_usd: Number(r.cost_usd).toFixed(4),
+  ...(spans.get(r.session_id)?.unpriced ? { price_incomplete: true as const } : {}),
   activity: r.activity,
   tool: r.tool ?? 'claude-code',
 })
@@ -307,9 +309,10 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
       timePhase('ut-spans', async () =>
         keys.length
           ? [
-              ...(await tx.execute<{ k: string; first: string; last: string } & Record<string, unknown>>(sql`
+              ...(await tx.execute<{ k: string; first: string; last: string; unpriced: boolean } & Record<string, unknown>>(sql`
                 SELECT ${conversationKeyExpr('ar')} AS k,
-                       MIN(ar.ts_event)::text AS first, MAX(ar.ts_event)::text AS last
+                       MIN(ar.ts_event)::text AS first, MAX(ar.ts_event)::text AS last,
+                       COALESCE(BOOL_OR(${codexMissingRate}), FALSE) AS unpriced
                   FROM attribution_record ar
                  WHERE ar.teammate_id = ${teammateId}::uuid
                    -- why(perf): two index-servable arms of the conversation key; the instance arm matches legacy rows only.
@@ -322,7 +325,7 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
       ),
       timePhase('ut-repo-groups', () => loadRepoGroups(tx as never, teammateId, [...convRows].map((r) => r.session_id), nowIso)),
     ])
-    const spans = new Map([...spanRows].map((r) => [r.k, { first: r.first, last: r.last }]))
+    const spans = new Map([...spanRows].map((r) => [r.k, { first: r.first, last: r.last, unpriced: r.unpriced === true }]))
     return {
       names,
       spans,

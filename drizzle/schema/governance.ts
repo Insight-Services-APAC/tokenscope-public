@@ -46,6 +46,8 @@ export const rateLine = pgTable(
     unitCostUsd: numeric('unit_cost_usd', { precision: 14, scale: 8 }).notNull(),
     model: text('model'),
     notes: text('notes'),
+    // why(invariant): null is an Auto line the refresh keeps; the default marks any writer that does not say as a person, whose line the refresh never touches.
+    handSetAt: timestamp('hand_set_at', { withTimezone: true }).defaultNow(),
   },
   (t) => [uniqueIndex('rate_line_card_unit_model_unique').on(t.rateCardId, t.unit, t.model)],
 )
@@ -94,6 +96,8 @@ export const tierAssignment = pgTable('tier_assignment', {
   lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),
 })
 
+const datemultirange = customType<{ data: string }>({ dataType: () => 'datemultirange' })
+
 export const providerEnterprise = pgTable(
   'provider_enterprise',
   {
@@ -108,6 +112,11 @@ export const providerEnterprise = pgTable(
     includedAllowanceUsd: numeric('included_allowance_usd', { precision: 14, scale: 6 }),
     githubAppId: text('github_app_id'),
     openaiBillingPlan: text('openai_billing_plan').$type<OpenaiBillingPlan>(),
+    openaiCharged: datemultirange('openai_charged').notNull().default('{}'),
+    openaiBillDue: datemultirange('openai_bill_due').notNull().default('{}'),
+    openaiBillRead: datemultirange('openai_bill_read').notNull().default('{}'),
+    openaiOnCredits: datemultirange('openai_on_credits').notNull().default('{}'),
+    openaiBillRereadAt: timestamp('openai_bill_reread_at', { withTimezone: true }),
     overageAllocationPolicy: text('overage_allocation_policy').notNull().default('consumption-share'),
     notes: text('notes'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

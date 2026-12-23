@@ -7,7 +7,8 @@ import {
 } from '../../shared/agent-cost/project-section'
 import { foundryAccountName, partOfKind, type AgentCostIncomplete, type AgentPartMappingRow } from '../../shared/agent-cost/types'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
-import { usdWords } from '../projects/outlook'
+import { UNPRICED_USAGE_NOTE, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { atLeastWords, usdWords } from '../projects/outlook'
 import type { ProjectAgentCostResult } from './project-agent-cost'
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -35,6 +36,7 @@ export interface AgentSectionInput {
   today: string
   people: readonly { month: string; activity: string | null; costUsd: number }[]
   unpricedMonths: readonly string[]
+  lowerBoundMonths: readonly string[]
   mapping: readonly AgentPartMappingRow[]
   agent: ProjectAgentCostResult
   budgets: ReadonlyMap<string, number>
@@ -80,7 +82,11 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     if (d.day.slice(0, 7) === focus) perAgentNow.set(d.agentId, (perAgentNow.get(d.agentId) ?? 0) + d.costUsd)
   }
 
-  const withCost = [...cell].filter(([m, c]) => m >= spanFirst && c.build + c.support + c.run + c.notGiven > 0).map(([m]) => m).sort()
+  // why(invariant): a month whose only usage has no price had usage, so the period starts there and the total over it is a lower bound.
+  const lowerBoundMonths = new Set(a.lowerBoundMonths.filter((m) => m >= spanFirst && m <= nowMonth))
+  const withCost = [
+    ...new Set([...[...cell].filter(([m, c]) => m >= spanFirst && c.build + c.support + c.run + c.notGiven > 0).map(([m]) => m), ...lowerBoundMonths]),
+  ].sort()
   const firstMonth = withCost[0] ?? nowMonth
   const shown = monthsBetween(firstMonth, nowMonth)
 
@@ -90,43 +96,60 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     const budget = a.budgets.get(m) ?? 0
     const overlaps = !!undelivered && undelivered.detail.fromDay.slice(0, 7) <= m && m <= undelivered.detail.toDay.slice(0, 7)
     const reason = m === nowMonth || a.agent.stillFillingDays.some((d) => d.slice(0, 7) === m) ? 'filling' : overlaps ? 'undelivered' : null
+    // why(invariant): people's usage is what can lack a price, so in such a month their parts and the total are rounded down; the agents' run cost is not.
+    const floor = (n: number): string => money(lowerBoundMonths.has(m) ? codexLowerBoundUsd(n) : n)
     return {
       month: m,
       label: monthLabel(m),
-      build_usd: money(c.build),
-      support_usd: money(c.support),
+      build_usd: floor(c.build),
+      support_usd: floor(c.support),
       run_usd: money(c.run),
-      not_given_usd: money(c.notGiven),
-      total_usd: money(c.build + c.support + c.run + c.notGiven),
+      not_given_usd: floor(c.notGiven),
+      total_usd: floor(c.build + c.support + c.run + c.notGiven),
       budget_usd: budget > 0 ? money(budget) : null,
       partial: reason !== null,
       partial_reason: reason,
+      lower_bound: lowerBoundMonths.has(m),
     }
   })
 
-  const total = shown.reduce((n, m) => n + Number(months.find((x) => x.month === m)!.total_usd), 0)
   const run = shown.reduce((n, m) => n + Number(months.find((x) => x.month === m)!.run_usd), 0)
   const m365Note = m365IncompleteNote(a.unpricedMonths.filter((m) => shown.includes(m)))
-  const incomplete = [...(m365Note ? [m365Note] : []), ...agentIncompleteWords(a.agent.incomplete)]
+  const lowerBound = lowerBoundMonths.size > 0
+  // why(invariant): a firm total is the sum of the months as the bars state them; a floor is taken from the amounts before that rounding, or it could pass what is known.
+  const exact = shown.reduce((n, m) => {
+    const c = cell.get(m)
+    return c ? n + c.build + c.support + c.run + c.notGiven : n
+  }, 0)
+  const incomplete = [...(m365Note ? [m365Note] : []), ...(lowerBound ? [`People’s work: ${UNPRICED_USAGE_NOTE}`] : []), ...agentIncompleteWords(a.agent.incomplete)]
   const complete = incomplete.length === 0
+  const total = complete ? months.reduce((n, m) => n + Number(m.total_usd), 0) : codexLowerBoundUsd(exact)
+  const exactRun = shown.reduce((n, m) => n + (cell.get(m)?.run ?? 0), 0)
 
   const since = firstMonth === spanFirst ? `in the last ${AGENT_SECTION_MONTHS} months` : `since ${monthLabel(firstMonth)}`
   const budgetTotal = months.reduce((n, m) => n + Number(m.budget_usd ?? 0), 0)
+  // why(invariant): with an agent's cost missing or not delivered, the run cost is the least it was; with none of it known it is not a figure.
+  const runKnown = a.agent.incomplete.length === 0 ? usdWords(run) : codexLowerBoundUsd(exactRun) > 0 ? atLeastWords(exactRun) : null
+  const runClause = runKnown === null ? '. What its agents cost to run is not known yet.' : `, of which ${runKnown} is its agents’ run cost.`
   const headline = complete
     ? [
         `${name} has cost ${usdWords(total)} ${since}.`,
         `${usdWords(run)} of that is its agents’ run cost.`,
         ...(budgetTotal > 0 ? [`That is ${Math.round((total / budgetTotal) * 100)}% of the ${usdWords(budgetTotal)} budget for those months.`] : []),
       ].join(' ')
-    : `${name} has cost at least ${usdWords(total)} ${since}, of which ${usdWords(run)} is its agents’ run cost. The total is incomplete, so no budget status is shown.`
+    : lowerBound && total === 0
+      ? `What ${name} has cost ${since} is not known yet: it has usage with no price.`
+      : `${name} has cost ${atLeastWords(total)} ${since}${runClause} The total is incomplete, so no budget status is shown.`
 
   const fc = cell.get(focus) ?? { build: 0, support: 0, run: 0, notGiven: 0 }
   const people = fc.build + fc.support + fc.notGiven
+  const peopleLowerBound = lowerBoundMonths.has(focus)
+  const focusUndelivered = !!undelivered && undelivered.detail.fromDay.slice(0, 7) <= focus && focus <= undelivered.detail.toDay.slice(0, 7)
   const firstTagged = a.agent.firstTaggedDay
   const rows = a.agent.agents.map((g) => {
     const manual = g.kind !== 'foundry'
     const n = nowRows.get(g.id)
-    const gap: 'none' | 'some' | 'all' = manual || !n || n.noUsd === 0 ? 'none' : n.usd === 0 ? 'all' : 'some'
+    const gap: 'none' | 'some' | 'all' = manual || (!focusUndelivered && !n?.noUsd) ? 'none' : n?.usd ? 'some' : 'all'
     return {
       id: g.id,
       name: g.name,
@@ -134,7 +157,7 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
       kind_label: agentKindWords(g.kind),
       foundry_resource: foundryAccountName(g.foundryResource),
       ...(a.fullResourceIds && g.foundryResource ? { foundry_resource_id: g.foundryResource } : {}),
-      run_usd: manual || gap === 'all' ? null : money(perAgentNow.get(g.id) ?? 0),
+      run_usd: manual || gap === 'all' ? null : money(gap === 'some' ? codexLowerBoundUsd(perAgentNow.get(g.id) ?? 0) : (perAgentNow.get(g.id) ?? 0)),
       no_per_agent_figure: manual,
       usd_gap: gap,
     }
@@ -151,7 +174,8 @@ export function buildAgentSection(a: AgentSectionInput): ProjectAgentsResponse {
     this_month: {
       label: monthLabel(focus),
       agents: rows,
-      people_usd: money(people),
+      people_usd: money(peopleLowerBound ? codexLowerBoundUsd(people) : people),
+      people_lower_bound: peopleLowerBound,
       total_usd: complete ? money(people + fc.run) : null,
     },
     first_day_label: firstTagged && `${firstMonth}-01` < firstTagged ? `Agent run cost from ${dayWithYear(firstTagged)}` : null,

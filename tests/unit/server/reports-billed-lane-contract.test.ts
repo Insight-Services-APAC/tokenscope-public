@@ -39,6 +39,7 @@ describe('the billed axis reads ONE relation', () => {
 
   it('never reads a §B bill view — the billed lane is the fact table, not the ledger', () => {
     expect(code).not.toMatch(/\bv_finance_/)
+    expect(code).not.toMatch(/\b(v_bill_line|billRowsSql|spendBilled)\b/)
     expect(code).not.toMatch(/\bcopilot_pool_bill\b/)
     expect(code).not.toMatch(/\bactual_spend\b/)
   })

@@ -7,6 +7,7 @@ import {
   responseUnderDeadline,
   wasCutByDeadline,
 } from '../utils/resilient-fetch'
+import { readCapped } from '../utils/read-capped'
 
 const GRAPH_SCOPE = 'https://graph.microsoft.com/.default'
 
@@ -378,28 +379,10 @@ function toRosterEntry(u: GraphRosterUser): DirectoryRosterEntry {
 }
 
 async function graphErrorCode(res: Response): Promise<string | null> {
-  const LIMIT = 16_384
-  if (Number(res.headers.get('content-length') ?? '0') > LIMIT) {
-    await res.body?.cancel().catch(() => {})
-    return null
-  }
-  const reader = res.body?.getReader()
-  if (!reader) return null
-  // why(security): count bytes as they arrive and stop at the limit; a chunked body must not be read whole.
-  const chunks: Uint8Array[] = []
-  let size = 0
   try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > LIMIT) {
-        await reader.cancel().catch(() => {})
-        return null
-      }
-      chunks.push(value)
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { error?: { code?: unknown } }
+    const raw = await readCapped(res, 16_384)
+    if (!raw) return null
+    const body = JSON.parse(raw.toString('utf8')) as { error?: { code?: unknown } }
     const code = body?.error?.code
     return typeof code === 'string' && /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : null
   } catch {

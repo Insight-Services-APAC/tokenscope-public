@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ConnectClientGuide from '../../../app/components/connect/ConnectClientGuide.vue'
@@ -494,4 +496,29 @@ describe('ConnectClientGuide — copy (#413, #408 S9)', () => {
       'Windows: nothing else to install. macOS / Linux: needs Node.js.',
     )
   })
+})
+
+describe('accent colours', () => {
+  const contrastOnWhite = (hex: string): number => {
+    const [r, g, b] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+    }) as [number, number, number]
+    return 1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05)
+  }
+
+  it('the check itself tells the old accent from a readable one', () => {
+    expect(contrastOnWhite('#D97757')).toBeLessThan(4.5)
+    expect(contrastOnWhite('#000000')).toBeCloseTo(21, 5)
+  })
+
+  for (const kind of ['claude-desktop', 'claude-cli', 'copilot-cli', 'codex'] as ConnectGuideKind[]) {
+    it(`${kind}: text in the accent, and white text on it, read at 4.5:1 or better`, () => {
+      const source = readFileSync(resolve(process.cwd(), 'app/components/connect/ConnectClientGuide.vue'), 'utf8')
+      const head = new RegExp(`'?${kind}'?: \\{[^}]*accent: '(#[0-9A-Fa-f]{6})'`).exec(source)?.[1]
+      expect(head).toBeDefined()
+      expect(contrastOnWhite(head!)).toBeGreaterThanOrEqual(4.5)
+      expect(buildGuide(kind, cfg()).accent).toBe(head)
+    })
+  }
 })

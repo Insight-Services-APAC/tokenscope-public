@@ -160,4 +160,14 @@ describe('the tool pill names each Copilot tool (issue 1110)', () => {
     const pills = wrapper.findAll('ui-tool-pill-stub').map((p) => p.attributes('tool'))
     expect(pills).toEqual(['Cop', 'CopAgent'])
   })
+
+  it('a Microsoft 365 Copilot day is named as itself, with its tokens not reported, never as Claude Code', async () => {
+    const id = '44444444-4444-4444-8444-444444444444'
+    const m365: ActivityRow = { ...PROVIDER_DAY, id, tool: 'm365-copilot', tokens: 0, cursor: 'cur-m365' }
+    const { wrapper } = mountCard([m365])
+    await flushPromises()
+    expect(wrapper.findAll('ui-tool-pill-stub')).toHaveLength(0)
+    expect(wrapper.get(`[data-testid="activity-tool-${id}"]`).text()).toBe('Microsoft 365 Copilot')
+    expect(wrapper.get(`[data-testid="activity-tokens-${id}"]`).text()).toBe('not reported')
+  })
 })

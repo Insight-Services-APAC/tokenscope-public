@@ -37,6 +37,9 @@ each group after one yes from the user. Activity is usually what needs fixing
 5. Report from the result, per group: `applied`, each `skipped` session with its
    reason (shown as it is), what `moved`, and any `declined`, `not_confirmed`
    (the form went unanswered; nothing moved, ask again if wanted) or `refused` group.
+   If a session you changed an activity on may still be in use (its `last_at` is
+   within the last hour), tell the user in one line that its work from now on is not
+   covered, and that `/tokenscope:activity` in that session labels what comes next.
 6. Suggest fixes at the source: a repository whose sessions kept landing on the
    wrong budget has no `.tokenscope` file: suggest `/tokenscope:project` there.
    Sessions that were wrongly labelled for the same reason every week: suggest
@@ -46,9 +49,12 @@ each group after one yes from the user. Activity is usually what needs fixing
 
 - Only the user's own sessions; budgets they are members of; ended budgets and
   archived days refuse changes (reported per session).
-- The user's activity applies to the whole of a session used in the last 7 days
-  and outranks automatic labels. It changes how spend is labelled, not who is billed,
-  unless the group also moves the budget.
+- The user's activity applies to the whole of a session used in the last 7 days,
+  up to now, and outranks automatic labels there. A session that is still running
+  can be included: what it does later is labelled as it was before (by the user's own
+  `/tokenscope:activity`, an orchestrator, the assistant or detection, or not at all).
+  It changes how spend is labelled, not who is billed, unless the group also moves
+  the budget.
 - If `reclassify_sessions` says the client cannot show the form, do not move the
   sessions one by one without telling the user: offer `tag_session` per session
   (each asks its own confirmation) or TokenScope's Home.

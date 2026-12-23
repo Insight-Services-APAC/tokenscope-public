@@ -4,7 +4,7 @@ import { consola } from 'consola'
 import type * as schema from '../../drizzle/schema'
 import { INGEST_ONLY_USAGE_TOOLS } from '../../shared/usage/surface'
 import { laneListSql } from '../../shared/usage/vendor'
-import { COPILOT_AGENT_TOOL, COPILOT_CLI_TOOL } from '../../shared/usage/github-surface'
+import { COPILOT_AGENT_TOOL, COPILOT_CLI_TOOL, COPILOT_SURFACE_VIEW_TOOLS as SURFACE_VIEW_TOOLS } from '../../shared/usage/github-surface'
 import { CODEX_TOOL } from '../../shared/usage/openai-surface'
 import { corroboratedOtelDaily } from './corroborated-otel'
 import { breaksUsageDownSql } from '../db/person-facts'
@@ -16,9 +16,6 @@ import { rebuildSpanWhereAssigned } from './own-choice'
 import { COPILOT_BILLING_COST_TYPE_PREFIX } from '../workers/copilot-model-money'
 
 type Db = PostgresJsDatabase<typeof schema>
-
-// why(provider): the GitHub tools reach this worker through v_copilot_surface_daily, one row per surface; every other tool is one interactive row from v_teammate_usage_daily.
-const SURFACE_VIEW_TOOLS: readonly string[] = [COPILOT_CLI_TOOL, COPILOT_AGENT_TOOL]
 
 // why(provider): Codex remainders are backed by workspace facts and maintained by OpenAI reconciliation.
 const LEGACY_VIEW_EXCLUDED_TOOLS = [...INGEST_ONLY_USAGE_TOOLS, CODEX_TOOL]

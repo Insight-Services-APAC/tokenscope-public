@@ -105,6 +105,15 @@ describe('T23 — the scope block lands the reader and knows when a selector is 
     expect(scope.defaultCcId).toBe('a')
   })
 
+  it('a region admin, who sees every region, lands on a centre in their own region unless they own one elsewhere', () => {
+    const abroad = cc({ id: 'a', regionId: 'r-other' })
+    const home = cc({ id: 'b', regionId: 'r-home' })
+    expect(costCentreScope([abroad, home], 'r-home').defaultCcId).toBe('b')
+    expect(costCentreScope([{ ...abroad, owned: true }, home], 'r-home').defaultCcId).toBe('a')
+    expect(costCentreScope([abroad], 'r-home').defaultCcId).toBe('a')
+    expect(costCentreScope([abroad, home], null).defaultCcId).toBe('a')
+  })
+
   it('no visible centre at all: null landing, null label, and nothing else on the block', () => {
     const scope = costCentreScope([])
     expect(scope).toEqual({ options: [], defaultCcId: null, scopeLabel: null })

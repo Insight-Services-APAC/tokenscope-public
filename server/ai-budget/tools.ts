@@ -9,9 +9,10 @@ import type {
   MicrosoftPanel,
   ToolPanelBase,
 } from '../../shared/ai-budget/types'
+import { OPENAI_BILL_PROVIDER } from '../../shared/usage/provider-capabilities'
 import { readCompanyBudgets, sumBudget } from './budget-reader'
-import { GITHUB_IDLE_DAYS, MICROSOFT_IDLE_DAYS, loadForecastContext, type ForecastContext, type ToolRun } from './forecast-loader'
-import { clockOf, codexMonth, codexOf, codexStatus, monthTotal, round2, statusOf, NO_FORECAST_WORDS } from './summary'
+import { GITHUB_IDLE_DAYS, MICROSOFT_IDLE_DAYS, loadForecastContext, openaiRunOf, type ForecastContext, type ToolRun } from './forecast-loader'
+import { clockOf, codexMonth, codexOf, codexStatus, monthSpend, round2, runIncompleteness, spendFlag, statusOf, toolMonthUsd, yearSpend, NO_FORECAST_WORDS } from './summary'
 import { claudePeopleActive } from './usage-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -29,14 +30,15 @@ function base(
   const inYear = cur.startsWith(`${year}-`)
   const mi = Number(cur.slice(5, 7)) - 1
   const budget = sumBudget(budgets)
-  const st = statusOf({ budget, forecast: run.forecast.year_usd, incomplete: run.incomplete.length > 0 })
+  const st = statusOf({ budget, forecast: run.forecast.year_usd, incomplete: runIncompleteness(run) })
   const monthRows = run.forecast.months
   return {
     tool: run.tool,
     label: run.label,
     shape,
     budget_year_usd: budget,
-    spent_year_usd: run.spentUsd,
+    spent_year_usd: yearSpend([run], year).usd,
+    ...spendFlag(yearSpend([run], year)),
     no_bill: run.noBill,
     not_chargeable_note: run.notChargeable,
     forecast_year_usd: run.forecast.year_usd,
@@ -46,12 +48,14 @@ function base(
     month: {
       month: inYear ? cur : `${year}-12`,
       budget_usd: budgets[inYear ? mi : 11] ?? null,
-      spent_usd: run.noBill ? null : round2(monthTotal(run, inYear ? cur : `${year}-12`)),
+      spent_usd: run.noBill ? null : toolMonthUsd(run, inYear ? cur : `${year}-12`),
+      ...spendFlag(monthSpend([run], inYear ? cur : `${year}-12`)),
       days_left: inYear ? utcDaysInMonth(`${cur}-01`) - utcDayOfMonth(today) + 1 : 0,
     },
     chart: monthRows.map((m, i) => ({
       month: m.month,
-      spent_usd: run.noBill ? null : round2(monthTotal(run, m.month)),
+      spent_usd: run.noBill ? null : toolMonthUsd(run, m.month),
+      ...spendFlag(monthSpend([run], m.month)),
       budget_usd: budgets[i] ?? null,
     })),
   }
@@ -138,6 +142,8 @@ export async function buildTools(
         unused_list: args.namesVisible ? { rows, total: u.unusedCount, shown: rows.length } : null,
       }
       panels.push(gh)
+    } else if (run.tool === OPENAI_BILL_PROVIDER) {
+      panels.push({ ...b, shape: 'metered' })
     } else if (run.tool === 'microsoft' && ctx.microsoft) {
       const m = ctx.microsoft.month
       const ro = m.runout
@@ -170,14 +176,15 @@ export async function buildTools(
     }
   }
 
-  panels.push(codexPanel(ctx, budgets.tools.openai ?? none, args.year))
+  const billedOpenai = openaiRunOf(ctx.runs) !== undefined
+  if (!billedOpenai) panels.push(codexPanel(ctx, budgets.tools.openai ?? none, args.year))
 
   const companyBudget = sumBudget(budgets.company)
-  const toolBudgets = [...ctx.runs, { tool: 'openai' as const, label: 'OpenAI Codex' }].map((r) => ({ tool: r.tool, label: r.label, budget_usd: sumBudget(budgets.tools[r.tool] ?? none) }))
+  const toolBudgets = [...ctx.runs, ...(billedOpenai ? [] : [{ tool: 'openai' as const, label: 'OpenAI Codex' }])].map((r) => ({ tool: r.tool, label: r.label, budget_usd: sumBudget(budgets.tools[r.tool] ?? none) }))
   const toolSum = round2(toolBudgets.reduce((a, t) => a + (t.budget_usd ?? 0), 0))
   const diff = companyBudget === null ? null : round2(companyBudget - toolSum)
   const companyForecast = ctx.company.year_usd
-  const spent = round2(ctx.runs.reduce((a, r) => a + r.spentUsd, 0))
+  const spent = yearSpend(ctx.runs, args.year)
   return {
     view: 'by-tool',
     year: args.year,
@@ -190,7 +197,8 @@ export async function buildTools(
       tools: toolBudgets,
       difference_usd: diff === null ? null : Math.abs(diff),
       direction: diff === null ? 'not-comparable' : diff === 0 ? 'equal' : diff > 0 ? 'company-not-given-to-tools' : 'tools-exceed-company',
-      spent_usd: spent,
+      spent_usd: spent.usd,
+      ...spendFlag(spent),
       forecast_usd: companyForecast,
       left_out: ctx.runs.filter((r) => r.noBill && !r.notChargeable).map((r) => r.label),
       not_chargeable: ctx.runs.flatMap((r) => (r.notChargeable ? [{ tool: r.tool, label: r.label, note: r.notChargeable }] : [])),

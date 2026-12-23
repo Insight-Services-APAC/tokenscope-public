@@ -12,7 +12,6 @@ import {
   GOV_RECONCILIATION_LAG_BUFFER_HOURS,
   GOV_WORK_ASSISTANT_SOURCE,
   GOV_WORK_DETECTION_SOURCE,
-  GOV_FINOPS_NAMED_PEOPLE,
   GOVERNANCE_SETTING_KEYS,
   resolveGovernanceSetting,
   resolveGovernanceSettings,
@@ -290,7 +289,7 @@ describe('projects.pm_own_region_only — a platform-only switch (A4)', () => {
 
   it('the admin GET marks it as a platform-only switch', async () => {
     const got = (await adminGet(ev({ method: 'GET', session: finops() }))) as { switch_keys: string[]; platform_only_keys: string[] }
-    expect([...got.switch_keys].sort()).toEqual([KEY, GOV_WORK_ASSISTANT_SOURCE, GOV_WORK_DETECTION_SOURCE, GOV_FINOPS_NAMED_PEOPLE].sort())
+    expect([...got.switch_keys].sort()).toEqual([KEY, GOV_WORK_ASSISTANT_SOURCE, GOV_WORK_DETECTION_SOURCE].sort())
     expect(got.platform_only_keys).toContain(KEY)
   })
 })

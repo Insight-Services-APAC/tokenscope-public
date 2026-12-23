@@ -17,12 +17,12 @@ export default defineEventHandler(async (event) => {
     if (!leverDay) {
       throw createError({ statusCode: 409, statusMessage: 'Conflict', data: { detail: 'There are no savings figures to export yet.' } })
     }
-    const csv = focusCsv({ leverDay, rows: people, licence, namedPeople: body.namedPeople, peoplePending: body.peoplePending })
-    // why(security): an export that names people is recorded like an opening, so every named read leaves an audit row.
+    const csv = focusCsv({ leverDay, rows: people, licence, peoplePending: body.peoplePending })
+    // why(security): the export names people, so it is recorded like an opening, so every named read leaves an audit row.
     await recordAuditEvent(tx, {
       eventType: 'finops-exported',
       actorTeammateId: caller.teammateId,
-      payload: { leverDay, regionId, namedPeople: body.namedPeople, rows: csv.split('\n').length - 2 - (body.peoplePending > 0 ? 1 : 0) },
+      payload: { leverDay, regionId, rows: csv.split('\n').length - 2 - (body.peoplePending > 0 ? 1 : 0) },
       ipAddress: clientAddress(event) ?? null,
       userAgent: getHeader(event, 'user-agent') ?? null,
     })

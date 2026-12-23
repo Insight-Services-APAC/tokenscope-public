@@ -26,9 +26,10 @@ const done = { placementMoves: 0, microsoftMarked: 0, coverageDaysRecorded: 0, r
 
 describe('budget alerts run only on a complete billed rebuild', () => {
   it('a failed billed rebuild skips alert evaluation and does not fail the rollup', async () => {
-    mocks.billed.mockRejectedValue(new Error('boom'))
+    mocks.billed.mockRejectedValue(Object.assign(new Error('boom'), { code: '40P01' }))
     const res = await runUsageRollup(t.db as never)
     expect(res.billedMonthsRemaining).toBe(true)
+    expect(res).toMatchObject({ partsFailed: 1, firstPartFailure: 'Business Unit totals of the bills: code 40P01' })
     expect(mocks.alerts).not.toHaveBeenCalled()
   })
 
@@ -40,7 +41,7 @@ describe('budget alerts run only on a complete billed rebuild', () => {
 
   it('a finished rebuild evaluates alerts once', async () => {
     mocks.billed.mockResolvedValue(done)
-    await runUsageRollup(t.db as never)
+    expect((await runUsageRollup(t.db as never)).partsFailed).toBe(0)
     expect(mocks.alerts).toHaveBeenCalledTimes(1)
   })
 })

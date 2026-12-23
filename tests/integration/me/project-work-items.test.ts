@@ -301,6 +301,17 @@ describe('Cost per work item: the project page section (issue 1109)', () => {
     expect(tiles.copilot_usd).toBe('10.00')
   })
 
+  it('states no middle cost while a delivered item holds usage with no price', async () => {
+    const mark = (gap: boolean) =>
+      t.client`UPDATE attribution_record SET metadata = ${gap ? '{"cost_availability":"rate-unavailable"}' : '{}'}::text::jsonb WHERE project_id = ${projectId}::uuid AND work_item = 'app#3'`
+    await mark(true)
+    try {
+      expect((await full()).tiles).toMatchObject({ delivered_items: 2, median_cost_per_delivered_usd: null })
+    } finally {
+      await mark(false)
+    }
+  })
+
   it('not tied to a work item is the project total less the items', async () => {
     const r = await full()
     expect(r.work_item_total_usd).toBe('130.00')

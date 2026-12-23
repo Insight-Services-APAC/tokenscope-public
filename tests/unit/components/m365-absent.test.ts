@@ -5,7 +5,6 @@ import TenantCard from '../../../app/components/m365/TenantCard.vue'
 import PriceCard from '../../../app/components/m365/PriceCard.vue'
 import FinancePanel from '../../../app/components/m365/FinancePanel.vue'
 import CompanyCard from '../../../app/components/m365/CompanyCard.vue'
-import HomeLine from '../../../app/components/m365/HomeLine.vue'
 import DiagnosticsRow from '../../../app/components/m365/DiagnosticsRow.vue'
 
 type Reply = { status: number } | { body: unknown }
@@ -29,7 +28,6 @@ const ALL = [
   ['PriceCard', PriceCard, {}],
   ['FinancePanel', FinancePanel, { month: '2026-11' }],
   ['CompanyCard', CompanyCard, { units: true }],
-  ['HomeLine', HomeLine, {}],
   ['DiagnosticsRow', DiagnosticsRow, {}],
 ] as const
 
@@ -136,6 +134,25 @@ describe('Microsoft 365 pieces with the preview on', () => {
     expect(w.text()).toContain('hides names in usage reports')
   })
 
+  it('CompanyCard offers the idle list only when the report could say who is idle', async () => {
+    replies['/api/v1/m365/summary'] = {
+      body: { connected: true, month: '2026-11', serviceCredits: 0, missingDays: 0, provisionalDays: 0, chargeback: { credits: 0, usd: null, incomplete: [], repricedOn: null }, seats: null, stale: false },
+    }
+    const read = async (reportRefreshDate: string | null) => {
+      const units = [{ orgUnitId: null, unitName: null, businessUnitId: null, businessUnitName: null, regionId: null, seats: 4, idle: reportRefreshDate ? 1 : null, idleMonthlyUsd: null }]
+      replies['/api/v1/m365/seats'] = { body: { reportRefreshDate, namesHidden: false, month: '2026-11', priced: false, units } }
+      const w = mount(CompanyCard, { ...opts, props: { units: true } })
+      await flushPromises()
+      return w
+    }
+    const empty = await read(null)
+    expect(empty.get('[data-testid="m365-idle-unknown"]').text()).toContain('is not known')
+    expect(empty.find('[data-testid="m365-show-idle"]').exists()).toBe(false)
+    const measured = await read('2026-11-17')
+    expect(measured.find('[data-testid="m365-idle-unknown"]').exists()).toBe(false)
+    expect(measured.find('[data-testid="m365-show-idle"]').exists()).toBe(true)
+  })
+
   it('CompanyCard shows no seat count before a directory read with licences, never zero', async () => {
     replies['/api/v1/m365/summary'] = {
       body: {
@@ -149,20 +166,5 @@ describe('Microsoft 365 pieces with the preview on', () => {
     await flushPromises()
     expect(w.find('[data-testid="m365-seats-waiting"]').exists()).toBe(true)
     expect(w.text()).not.toMatch(/\b0 seats|null/)
-  })
-
-  it('HomeLine reads again when the tab comes back, with the rest of Home', async () => {
-    const refresh = vi.fn(async () => {})
-    vi.stubGlobal('useLazyFetch', (url: string) => ({
-      data: ref(url === '/api/v1/me/capabilities' ? { features: ['m365-copilot'] } : { connected: true, serviceCredits: 10, missingDays: 0 }),
-      error: ref(null), status: ref('success'), refresh,
-    }))
-    const w = mount(HomeLine, { ...opts, attachTo: document.body })
-    await flushPromises()
-    refresh.mockClear()
-    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
-    document.dispatchEvent(new Event('visibilitychange'))
-    expect(refresh).toHaveBeenCalledTimes(1)
-    w.unmount()
   })
 })

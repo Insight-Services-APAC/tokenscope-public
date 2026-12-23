@@ -459,6 +459,11 @@ export const MAX_MODEL_LENGTH = 256
 export const MAX_PROJECT_CODE_HASH_LENGTH = 128
 export const MAX_EMITTING_EMAIL_LENGTH = 320
 export const MAX_ORGANIZATION_ID_LENGTH = 128
+export const MAX_QUERY_SOURCE_LENGTH = 256
+// why(security): a device's own numbers; past these a value is not usage, and one stored would overflow a day's total and stop everybody's rollup. The same limits as an imported record (server/usage/instance-import.ts).
+export const MAX_TOKENS_PER_LINE = 1e12
+export const MAX_COST_USD_PER_LINE = 1e6
+export const MAX_NANO_AIU_PER_LINE = 1e15
 
 const MAX_ACTIVITY_RAW_LENGTH = ACTIVITY_LABEL_MAX * 12
 
@@ -497,6 +502,8 @@ export interface ParseCounters {
   rejectedSourceRunId: number
   rejectedEmittingEmail: number
   rejectedOrganizationId: number
+  rejectedQuerySource: number
+  rejectedAmount: number
 }
 
 export function emptyParseCounters(): ParseCounters {
@@ -509,6 +516,8 @@ export function emptyParseCounters(): ParseCounters {
     rejectedSourceRunId: 0,
     rejectedEmittingEmail: 0,
     rejectedOrganizationId: 0,
+    rejectedQuerySource: 0,
+    rejectedAmount: 0,
   }
 }
 
@@ -521,6 +530,8 @@ export function mergeParseCounters(target: ParseCounters, source: ParseCounters)
   target.rejectedSourceRunId += source.rejectedSourceRunId
   target.rejectedEmittingEmail += source.rejectedEmittingEmail
   target.rejectedOrganizationId += source.rejectedOrganizationId
+  target.rejectedQuerySource += source.rejectedQuerySource
+  target.rejectedAmount += source.rejectedAmount
 }
 
 export function parseLogAnalyticsRows(
@@ -557,6 +568,10 @@ export function parseLogAnalyticsRows(
     const tokens = iTokens >= 0 ? Number(row[iTokens] ?? 0) : 0
     const isThread = row[iQuerySource] === CODEX_THREAD_QUERY_SOURCE
     if (!tokenType || !Number.isFinite(tokens) || tokens < 0 || (!isThread && tokens === 0)) continue
+    if (tokens > MAX_TOKENS_PER_LINE) {
+      if (counters) counters.rejectedAmount += 1
+      continue
+    }
     const tsRaw = iTs >= 0 ? row[iTs] : null
     let tsEvent: string
     if (tsRaw instanceof Date && Number.isFinite(tsRaw.getTime())) {
@@ -629,10 +644,15 @@ export function parseLogAnalyticsRows(
     if (backfill != null && String(backfill).toLowerCase() === 'true') rec.backfill = true
     const nanoAiu = iNanoAiu >= 0 ? row[iNanoAiu] : null
     if (nanoAiu != null && nanoAiu !== '' && Number.isFinite(Number(nanoAiu))) {
-      rec.nanoAiu = Number(nanoAiu)
+      if (Number(nanoAiu) <= MAX_NANO_AIU_PER_LINE) rec.nanoAiu = Number(nanoAiu)
+      else if (counters) counters.rejectedAmount += 1
     }
     const qsrc = iQuerySource >= 0 ? row[iQuerySource] : null
-    if (qsrc != null && String(qsrc)) rec.querySource = String(qsrc)
+    if (qsrc != null && String(qsrc)) {
+      const bounded = boundIdentifier(String(qsrc), MAX_QUERY_SOURCE_LENGTH, NO_CONTROL_CHARS_RE)
+      if (bounded !== null) rec.querySource = bounded
+      else if (counters) counters.rejectedQuerySource += 1
+    }
     if (isThread) {
       if (!rec.claudeSessionId || !rec.sourceRunId || !Number.isSafeInteger(tokens)) continue
       const previous = codexPreviousObservation(row[iCodexPrevious], tsEvent)
@@ -653,7 +673,8 @@ export function parseLogAnalyticsRows(
     }
     const lawCost = iLawCost >= 0 ? row[iLawCost] : null
     if (lawCost != null && lawCost !== '' && Number.isFinite(Number(lawCost))) {
-      rec.lawCostUsd = Number(lawCost)
+      if (Math.abs(Number(lawCost)) <= MAX_COST_USD_PER_LINE) rec.lawCostUsd = Number(lawCost)
+      else if (counters) counters.rejectedAmount += 1
     }
     const uemail = iUserEmail >= 0 ? row[iUserEmail] : null
     if (uemail != null && String(uemail)) {

@@ -424,3 +424,28 @@ describe('parseLogAnalyticsRows — tokenscope.activity (#475)', () => {
     expect(parseLogAnalyticsRows(ACT_COLS, row('\u{1F600}'.repeat(64)))[0]!.activity).toBe('\u{1F600}'.repeat(64))
   })
 })
+
+describe('one device\'s impossible values', () => {
+  const at = '2026-06-01T00:00:00Z'
+  const cols = [...COLS, 'QuerySource', 'NanoAiu', 'LawCostUsd']
+  const line = (tokens: unknown, qsrc: unknown = null, nano: unknown = null, cost: unknown = null) => ['s', 'm', 'input', tokens, at, 'r', qsrc, nano, cost]
+
+  it('a token count past the limit drops that line only, and is counted', () => {
+    const counters = emptyParseCounters()
+    const out = parseLogAnalyticsRows(cols, [line(10), line(9e18), line(1e12), line(20)], counters)
+    expect(out.map((r) => r.tokens)).toEqual([10, 1e12, 20])
+    expect(counters.rejectedAmount).toBe(1)
+  })
+
+  it('a query source too long or with control characters, a cost or a credit amount past the limit: only the field is dropped', () => {
+    const counters = emptyParseCounters()
+    const out = parseLogAnalyticsRows(cols, [line(1, 'q'.repeat(257)), line(1, 'a\u0000b'), line(1, 'main', 1e18, 1e9), line(1, 'agent:reviewer', 5e9, 2)], counters)
+    expect(out.map((r) => [r.querySource, r.nanoAiu, r.lawCostUsd])).toEqual([
+      [undefined, undefined, undefined],
+      [undefined, undefined, undefined],
+      ['main', undefined, undefined],
+      ['agent:reviewer', 5e9, 2],
+    ])
+    expect(counters).toMatchObject({ rejectedQuerySource: 2, rejectedAmount: 2 })
+  })
+})

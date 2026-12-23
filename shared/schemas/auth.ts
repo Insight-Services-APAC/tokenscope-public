@@ -23,6 +23,7 @@ export const MeResponse = z.object({
       scope: z.enum(['cost-centre']).nullable(),
     })
     .optional(),
+  finops: z.boolean().optional(),
   // why(security): shown as "Acting as" so impersonation is never silent
   impersonatorEmail: z.string().email().optional(),
   impersonatedAt: z.string().optional(),

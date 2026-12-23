@@ -67,6 +67,30 @@ describe('forecastTool', () => {
     expect(f.year_usd).toBe(2700 + 450 + 1050)
   })
 
+  it('a day with no bill to wait for is neither a gap nor forecast, also after the last settled day', () => {
+    const values = new Map(range(5, 17).concat(['2026-10-31']).map((d) => [d, 10]))
+    const days = [...range(5, 17)]
+    const f = forecastTool(input({ seats: null, windowAcrossYear: true, settledDays: ['2026-10-31', ...days], noBillDays: [...range(1, 4), day(18), day(19)], dailyMeteredUsd: values }))
+    expect(f.daily_mean_usd).toBe(10)
+    expect(f.months.find((m) => m.month === '2026-11')!.metered_usd).toBe(130 + 10 * (30 - 13 - 6))
+    expect(f.incomplete).toEqual([])
+  })
+
+  it('the later-month mean counts a month over the days it had a bill for', () => {
+    const noBillDays = range(1, 20).map((d) => d.replace('2026-11', '2026-10'))
+    const f = forecastTool(input({ seats: null, noBillDays, monthBills: new Map([['2026-10', bill(1100)]]) }))
+    expect(f.months.find((m) => m.month === '2026-12')!.metered_usd).toBe(3100)
+  })
+
+  it('a bill that is not read any more is what was billed so far, however few days are left in the window', () => {
+    for (const settledDays of [range(1, 17), range(1, 3), []]) {
+      const f = forecastTool(input({ seats: null, ended: true, settledDays, monthBills: new Map([['2026-10', bill(300, 0, false)], ['2026-11', bill(170)]]) }))
+      expect(f).toMatchObject({ status: 'forecast', year_usd: 470, daily_mean_usd: 0, incomplete: [] })
+      expect(f.months.slice(10).map((m) => m.total_usd)).toEqual([170, 0])
+      expect(companyForecast([f]).year_usd).toBe(470)
+    }
+  })
+
   it('a day no pull covered is neither counted as spend nor skipped: it is forecast at the mean and surfaced', () => {
     const settled = range(1, 17).filter((d) => d !== day(10))
     const values = new Map<string, number>()

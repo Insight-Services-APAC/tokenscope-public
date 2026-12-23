@@ -26,6 +26,7 @@ import {
 import { orgSubtreeIds } from '../auth/org-subtree'
 import { TEAMMATE_DRILL_FACTS, teammateDrillFacts } from './teammate-drill-facts'
 import { isOrgWideRole } from '../../shared/auth/roles'
+import { startsOnOwnRegion } from '../../shared/auth/report-visibility'
 import { csvEscape, csvMetaLine } from '../utils/csv-escape'
 import { driverCsvLabel } from '../../shared/reports/vocabulary'
 import { SPLIT_AXES } from '../../shared/reports/split-axes'
@@ -35,7 +36,6 @@ import type { SpendLens } from '../../shared/usage/lens'
 import { UNALLOCATED_KEY, UNALLOCATED_LABEL } from '../../shared/reports/unallocated'
 import { UNASSIGNED_REGION_CODE } from '../../shared/placement/holding-nodes'
 import {
-  GITHUB_CHARGEABLE_LANES,
   COPILOT_CLI_TOOL,
   COPILOT_AGENT_TOOL,
 } from '../../shared/usage/github-surface'
@@ -70,6 +70,9 @@ import type {
   UsageBudgetCoverage,
 } from '../../shared/reports/types'
 import type { TierExposure } from '../../shared/reports/tier-exposure'
+import { billRowsSql, NOT_POOLED } from '../usage/spend/billed'
+import { chargeOf, incompleteFlag } from '../usage/spend/charge'
+import type { ChargeGap } from '../../shared/usage/charge-gap'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -135,7 +138,7 @@ export async function resolveRegionalScope(
 ): Promise<RegionalScope> {
   const isCrossRegion = opts?.crossRegion === true
   const isAdmin = caller.role === 'admin'
-  const isSubtree = caller.role === 'developer' || caller.role === 'finops' || caller.role === 'manager'
+  const isSubtree = caller.role === 'developer' || caller.role === 'manager'
   // why(rbac): an org-wide role without a cross-region grant is bound to its own region, as admin is.
   const isOrgWide = isOrgWideRole(caller.role)
   if (!isCrossRegion && !isAdmin && !isSubtree && !isOrgWide) {
@@ -203,9 +206,9 @@ export async function resolveRegionalScope(
     if (params.region && !regionOptions.some((o) => o.id === params.region)) {
       throw createError({ statusCode: 404, statusMessage: 'region not found' })
     }
-    const ownRegionId = isCrossRegion
-      ? undefined
-      : regionOptions.find((o) => o.id === caller.regionId)?.id
+    const ownRegionId = startsOnOwnRegion(caller.role)
+      ? regionOptions.find((o) => o.id === caller.regionId)?.id
+      : undefined
     effectiveRegionId =
       (params.region && regionOptions.find((o) => o.id === params.region)?.id) ??
       ownRegionId ??
@@ -359,7 +362,8 @@ export async function fetchRegionalPractices(
 export interface RankedChargeRow {
   key: string
   label: string
-  value: number
+  value: number | null
+  chargeIncomplete?: ChargeGap
 }
 
 export async function fetchRegionalChargebackByCostCentre(
@@ -371,39 +375,28 @@ export async function fetchRegionalChargebackByCostCentre(
   const startDate = range.startIso.slice(0, 10)
   const endDate = range.endIso.slice(0, 10)
   const financeScope = scope.financeScope('region_id', 'cost_owning_unit_id')
-  const copilotArm = opts.copilotChargeback
-    ? sql`
-      UNION ALL
-      SELECT cost_owning_unit_id, SUM(charge_usd) AS value
-      FROM v_finance_copilot_pool_chargeback
-      WHERE ${financeScope}
-        AND tool IN (${laneListSql(GITHUB_CHARGEABLE_LANES)})
-        AND period_month >= ${startDate}::date AND period_month < ${endDate}::date
-      GROUP BY cost_owning_unit_id`
-    : sql``
+  // why(provider): the per-person lines are all chargeable and the pooled ones join only once Copilot chargeback is validated.
+  const lines = opts.copilotChargeback ? { chargeable: true } : { held: NOT_POOLED }
   const rows = await tx.execute<{
     cou_id: string | null
     label: string | null
-    value: string
+    value: string | null
+    priced: boolean
+    unpriced: string
   }>(sql`
     WITH charges AS (
-      SELECT cost_owning_unit_id, SUM(bill_usd) AS value
-      FROM v_finance_bill_chargeback
-      WHERE ${financeScope}
-        AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
-      GROUP BY cost_owning_unit_id
-      ${copilotArm}
+      SELECT cost_owning_unit_id, usd AS value, priced, unpriced
+      FROM (${billRowsSql({ basis: 'charged', ...lines, window: { from: startDate, to: endDate }, scope: { where: financeScope }, groupBy: ['unit'] })}) b
     )
     SELECT c.cost_owning_unit_id::text AS cou_id, cou.display_name AS label,
-           COALESCE(SUM(c.value), 0)::text AS value
+           SUM(c.value)::text AS value, bool_and(c.priced) AS priced, SUM(c.unpriced)::text AS unpriced
     FROM charges c LEFT JOIN org_unit cou ON cou.id = c.cost_owning_unit_id
     GROUP BY c.cost_owning_unit_id, cou.display_name
     ORDER BY SUM(c.value) DESC NULLS LAST`)
-  return [...rows].map((r) => ({
-    key: r.cou_id ?? UNALLOCATED_KEY,
-    label: r.label ?? UNALLOCATED_LABEL,
-    value: Number(r.value),
-  }))
+  return [...rows].map((r) => {
+    const c = chargeOf(r.value, r.priced, r.unpriced)
+    return { key: r.cou_id ?? UNALLOCATED_KEY, label: r.label ?? UNALLOCATED_LABEL, value: c.usd, ...incompleteFlag(c) }
+  })
 }
 
 export async function fetchRegionalDailyMetrics(
@@ -503,16 +496,12 @@ export async function fetchRegionalChargebackDow(
 ): Promise<ChargeDowBucket[]> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
-  const rows = await tx.execute<{ dow: number; charge: string }>(sql`
-    SELECT (EXTRACT(ISODOW FROM period_date)::int - 1) AS dow,
-           COALESCE(SUM(bill_usd), 0)::text AS charge
-    FROM v_finance_bill_chargeback
-    WHERE ${scope.financeScope('region_id', 'cost_owning_unit_id')}
-      AND period_date >= ${startDate}::date AND period_date < ${endDate}::date
+  const rows = await tx.execute<{ dow: number; charge: string | null; priced: boolean; unpriced: string }>(sql`
+    SELECT (EXTRACT(ISODOW FROM b.day)::int - 1) AS dow,
+           SUM(b.usd)::text AS charge, bool_and(b.priced) AS priced, SUM(b.unpriced)::text AS unpriced
+    FROM (${billRowsSql({ basis: 'charged', held: NOT_POOLED, window: { from: startDate, to: endDate }, scope: { where: scope.financeScope('region_id', 'cost_owning_unit_id') }, groupBy: ['day'] })}) b
     GROUP BY 1`)
-  const byDow = new Map<number, number>()
-  for (const r of rows) byDow.set(Number(r.dow), Number(r.charge))
-  return fillDowBuckets(byDow)
+  return fillDowBuckets(new Map([...rows].map((r) => [Number(r.dow), chargeOf(r.charge, r.priced, r.unpriced)])))
 }
 
 export async function fetchRegionalDrivers(

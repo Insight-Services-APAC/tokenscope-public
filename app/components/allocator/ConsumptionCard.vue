@@ -63,7 +63,13 @@ const overByUsd = computed(() => Math.max(0, props.usedUsd - props.totalUsd))
     >
       incl. {{ fmtUsd(reconciledUsd) }} reconciled from provider usage
     </div>
-    <UiPbar :pct="pct" size="lg" class="mt-4" />
+    <UiPbar
+      :pct="pct"
+      size="lg"
+      class="mt-4"
+      :neutral="!showStatus"
+      :value-text="lowerBound && totalUsd > 0 ? lowerBoundPctText(usedUsd, totalUsd) : undefined"
+    />
     <div
       v-if="isOver"
       class="mt-4 p-3 rounded-md bg-brand-hunger-sheer border border-brand-hunger/40 text-xs text-brand-heart leading-relaxed"

@@ -146,6 +146,42 @@ describe('POST /api/v1/projects — PMO gate', () => {
   })
 })
 
+// why(invariant): one person known only from a bill whom the directory knows (its built-in list), and one whom it does not.
+const billOnly = async (email: string) => {
+  const [row] = await t.client<{ id: string }[]>`
+    INSERT INTO teammate (entra_oid, email, display_name, role, region_id, org_unit_id)
+    SELECT 'bill:' || gen_random_uuid(), ${email}, ${email}, 'developer', region_id, org_unit_id FROM teammate WHERE id = ${devId}::uuid
+    RETURNING id::text AS id`
+  return row!.id
+}
+const oidOf = async (id: string) => (await t.client<{ oid: string }[]>`SELECT entra_oid AS oid FROM teammate WHERE id = ${id}::uuid`)[0]!.oid
+
+describe('a manager known only from a bill', () => {
+  it('an admin\'s pick is tied to the directory account, or refused when the directory does not know them', async () => {
+    const known = await billOnly('sasha.kumar@example.com')
+    const platform = session(adminAId, 'platform-admin', regionA)
+    const out = (await adminCreate(routeEvent({ method: 'POST', body: body('PC-BILL', { pm_teammate_id: known }), session: platform }))) as { id: string }
+    expect(await oidOf(known)).toBe('dir-oid-0001')
+    const pms = await t.client<{ teammate_id: string }[]>`
+      SELECT teammate_id::text AS teammate_id FROM project_assignment WHERE project_id = ${out.id}::uuid AND role = 'manager'`
+    expect(pms.map((r) => r.teammate_id)).toEqual([known])
+
+    const unknown = await billOnly('left@x.test')
+    await expect(
+      adminCreate(routeEvent({ method: 'POST', body: body('PC-LEFT', { pm_teammate_id: unknown }), session: platform })),
+    ).rejects.toMatchObject({ statusCode: 422 })
+    expect((await t.client`SELECT 1 FROM project WHERE code = 'PC-LEFT'`).length).toBe(0)
+  })
+
+  it('someone on the Project managers list can only pick a person who has an account', async () => {
+    const known = await billOnly('tom.becker@example.com')
+    await expect(
+      pmoCreate(routeEvent({ method: 'POST', body: body('PC-PICK', { pm_teammate_id: known }), session: holder() })),
+    ).rejects.toMatchObject({ statusCode: 422 })
+    expect(await oidOf(known)).toMatch(/^bill:/)
+  })
+})
+
 describe('own-region switch (A4)', () => {
   it('when on, a holder is refused outside their current region and allowed inside it', async () => {
     await setOwnRegionOnly(1)

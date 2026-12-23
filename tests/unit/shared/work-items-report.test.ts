@@ -97,6 +97,13 @@ describe('buildWorkItemsReport', () => {
     expect(r.tiles.median_cost_per_delivered_usd).toBe('30.00')
   })
 
+  it('states no middle cost when a delivered item has usage with no price, and ignores one not delivered', () => {
+    const rows = (gap: string) => ['a', 'b', 'c'].map((i) => row({ work_item: i, cost_usd: 10, ...(i === gap ? { unpriced: true } : {}) }))
+    const done = { a: facts({ marked_delivered: true }), b: facts({ marked_delivered: true }) }
+    expect(build(rows('a'), done).tiles).toMatchObject({ delivered_items: 2, median_cost_per_delivered_usd: null })
+    expect(build(rows('c'), done).tiles.median_cost_per_delivered_usd).toBe('10.00')
+  })
+
   it('completion rate counts items started in the window and the spend on those not delivered', () => {
     const r = build(
       [

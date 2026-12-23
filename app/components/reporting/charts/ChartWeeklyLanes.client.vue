@@ -44,8 +44,8 @@ const hasData = computed(
 function barData(s: WeeklyLaneSeries, color: string) {
   const byX = new Map(s.data.map((p) => [p.x, p.y]))
   return props.weeks.map((w) => {
-    const value = byX.get(w) ?? 0
-    if (w !== props.inProgressWeek) return value
+    const value = byX.get(w) === null ? null : (byX.get(w) ?? 0)
+    if (value === null || w !== props.inProgressWeek) return value
     return {
       value,
       itemStyle: { opacity: 0.45, borderColor: color, borderWidth: 1, borderType: 'dashed' as const },
@@ -158,7 +158,7 @@ const option = computed<ECOption>(() => {
 
   const shareByKeyWeek = new Map<string, number>()
   for (const s of props.shareSeries ?? []) {
-    for (const p of s.data) shareByKeyWeek.set(`${s.key} ${p.x}`, p.y)
+    for (const p of s.data) if (p.y !== null) shareByKeyWeek.set(`${s.key} ${p.x}`, p.y)
   }
 
   return {
@@ -177,14 +177,15 @@ const option = computed<ECOption>(() => {
         const head = `Week of ${escapeHtml(shortDay(week))}${inProgress ? ' · in progress' : ''}`
         const rows: string[] = []
         for (const s of props.series) {
-          const y = s.data.find((p) => p.x === week)?.y ?? 0
-          if (y === 0) continue
+          const point = s.data.find((p) => p.x === week)
+          const y = point?.y ?? 0
+          if (y === 0 && !point?.text) continue
           const share = shareByKeyWeek.get(`${s.key} ${week}`)
           const marker = `<span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${colorForKey(s.key)};margin-right:6px"></span>`
           rows.push(
             `<div style="display:flex;justify-content:space-between;gap:16px;line-height:1.6">` +
               `<span>${marker}${escapeHtml(s.name)}</span>` +
-              `<b>${escapeHtml(fmtUsdV(y))}${share != null ? ` · ${escapeHtml(fmtShare(share))}` : ''}</b></div>`,
+              `<b>${escapeHtml(point?.text ?? fmtUsdV(y))}${share != null ? ` · ${escapeHtml(fmtShare(share))}` : ''}</b></div>`,
           )
           if (s.key === FOLDED_LANE_ID) {
             for (const item of props.remainderItems?.[week] ?? []) {

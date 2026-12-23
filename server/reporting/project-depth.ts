@@ -11,7 +11,7 @@ import { oneProjectRowsSql, type ProjectAssignedSpend } from '../usage/complete-
 import { scopeSql, type UsageScope } from './engine/scope'
 import { TEAMMATE_DRILL_FACTS, teammateDrillFacts } from './teammate-drill-facts'
 import type { UsageWindow } from './params'
-import { liveOf } from '../usage/m365-lane'
+import { liveOf, rowLeavesOutPriceSql } from '../usage/m365-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -126,12 +126,13 @@ export interface ProjectContributionRow {
   usd: number
   isActive: boolean
   canDrill: boolean
+  unpriced?: boolean
 }
 
 export interface ProjectContribution {
   named: ProjectContributionRow[]
-  remainder: { members: number; usd: number }
-  assigned: { people: number; usd: number }
+  remainder: { members: number; usd: number; unpriced?: boolean }
+  assigned: { people: number; usd: number; unpriced?: boolean }
   totalUsd: number
 }
 
@@ -163,7 +164,8 @@ export async function fetchProjectContribution(
              CASE WHEN u.basis = 'assigned' THEN u.assignment_id END AS assignment_id,
              COALESCE(SUM(u.cost_usd), 0) AS usd,
              COALESCE(SUM(u.tokens), 0) AS tokens,
-             MAX(u.ts_event) AS last_event
+             MAX(u.ts_event) AS last_event,
+             bool_or(${rowLeavesOutPriceSql()}) AS unpriced
         FROM ${src.rows} u
        WHERE ${src.where}
        GROUP BY u.teammate_id, 2, 3
@@ -175,7 +177,7 @@ export async function fetchProjectContribution(
            ${TEAMMATE_DRILL_FACTS},
            ${inScopeExpr} AS in_scope,
            NULL::text AS assignment_id, NULL::int AS people,
-           NULL::text AS tokens, NULL::text AS last_event,
+           NULL::text AS tokens, NULL::text AS last_event, c.unpriced,
            c.usd AS sort_usd
       FROM cell c
       JOIN teammate t ON t.id = c.teammate_id
@@ -183,25 +185,26 @@ export async function fetchProjectContribution(
     UNION ALL
     SELECT 'assigned', NULL, NULL, SUM(c.usd)::text, NULL, NULL, FALSE,
            c.assignment_id::text, COUNT(DISTINCT c.teammate_id)::int,
-           SUM(c.tokens)::text, MAX(c.last_event)::text, SUM(c.usd)
+           SUM(c.tokens)::text, MAX(c.last_event)::text, bool_or(c.unpriced), SUM(c.usd)
       FROM cell c
      WHERE c.assigned
      GROUP BY c.assignment_id
     UNION ALL
     SELECT 'assigned-all', NULL, NULL, COALESCE(SUM(c.usd), 0)::text, NULL, NULL, FALSE,
-           NULL, COUNT(DISTINCT c.teammate_id)::int, NULL, NULL, 0
+           NULL, COUNT(DISTINCT c.teammate_id)::int, NULL, NULL, bool_or(c.unpriced), 0
       FROM cell c
      WHERE c.assigned
      ORDER BY kind DESC, sort_usd DESC, label ASC, assignment_id`)
 
   const contributors: ProjectContributorRow[] = []
   const byAssignment: ProjectAssignedSpend[] = []
-  const assigned = { people: 0, usd: 0 }
+  const assigned: ProjectContribution['assigned'] = { people: 0, usd: 0 }
   for (const r of [...rows]) {
     if (r.kind === 'person') contributors.push(r)
     else if (r.kind === 'assigned-all') {
       assigned.people = Number(r.people ?? 0)
       assigned.usd = Number(r.usd)
+      if (r.unpriced) assigned.unpriced = true
     } else
       byAssignment.push({
         assignmentId: r.assignment_id ?? '',
@@ -209,6 +212,7 @@ export async function fetchProjectContribution(
         costUsd: Number(r.usd),
         tokens: Number(r.tokens ?? 0),
         lastEvent: r.last_event,
+        ...(r.unpriced ? { unpriced: true } : {}),
       })
   }
 
@@ -220,6 +224,7 @@ export interface ProjectContributorRow extends Record<string, unknown> {
   teammate_id: string
   label: string
   usd: string
+  unpriced?: boolean | null
   drill_is_active: boolean | null
   drill_is_provisional: boolean | null
   in_scope: boolean
@@ -264,6 +269,7 @@ export async function splitProjectContribution(
   const named: ProjectContributionRow[] = []
   let remainderUsd = 0
   let remainderMembers = 0
+  let remainderUnpriced = false
   let totalUsd = 0
 
   for (const r of all) {
@@ -299,16 +305,18 @@ export async function splitProjectContribution(
         usd,
         isActive: facts.isActive,
         canDrill: decision.admit,
+        ...(r.unpriced ? { unpriced: true } : {}),
       })
     } else {
       remainderUsd += usd
       remainderMembers += 1
+      if (r.unpriced) remainderUnpriced = true
     }
   }
 
   return {
     named,
-    remainder: { members: remainderMembers, usd: remainderUsd },
+    remainder: { members: remainderMembers, usd: remainderUsd, ...(remainderUnpriced ? { unpriced: true } : {}) },
     assigned: { people: 0, usd: 0 },
     totalUsd,
   }

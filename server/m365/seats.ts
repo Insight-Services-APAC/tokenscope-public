@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import type { MicrosoftSeatDay } from '../../shared/reports/microsoft-page'
 import { fetchPeoplePage, type PeoplePageRequest } from '../reporting/engine/people-page'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
@@ -19,12 +20,13 @@ export const seatSkus = () => sql`${sql.param([...M365_COPILOT_SKUS])}::text[]`
 
 export const idleWindowStart = sql`(SELECT report_refresh_date - ${IDLE_WINDOW_DAYS - 1}::int FROM m365_seat_read)`
 
+// why(invariant): idle is unknown when names are hidden or Microsoft's report had no rows (no report day): nobody measured use, so no seat may be called idle.
 export async function recomputeSeatUnits(db: Pick<Db, 'execute'>, namesHidden: boolean): Promise<void> {
   await db.execute(sql`DELETE FROM m365_seat_unit`)
   await db.execute(sql`
     INSERT INTO m365_seat_unit (org_unit_id, region_id, seats, idle)
     SELECT t.org_unit_id, max(ou.region_id::text)::uuid, count(*)::int,
-           CASE WHEN ${namesHidden} THEN NULL
+           CASE WHEN ${namesHidden} OR (SELECT report_refresh_date FROM m365_seat_read) IS NULL THEN NULL
                 ELSE count(*) FILTER (WHERE a.last_activity_date IS NULL OR a.last_activity_date < ${idleWindowStart})::int END
       FROM directory_roster r
       LEFT JOIN teammate t ON t.entra_oid = r.oid
@@ -32,6 +34,43 @@ export async function recomputeSeatUnits(db: Pick<Db, 'execute'>, namesHidden: b
       LEFT JOIN m365_seat_activity a ON a.upn = r.upn
      WHERE r.assigned_sku_ids && ${seatSkus()}
      GROUP BY t.org_unit_id`)
+}
+
+// why(invariant): called only after recomputeSeatUnits, in its transaction and with a usable directory read, so no seats at all is a known zero (one row, no unit); a day with no rows stays a gap.
+export async function recordSeatUnitDay(
+  db: Pick<Db, 'execute'>,
+  at: { tenantId: string; day: string; reportRefreshDate: string | null },
+): Promise<void> {
+  await db.execute(sql`DELETE FROM m365_seat_unit_day WHERE tenant_id = ${at.tenantId} AND day = ${at.day}::date`)
+  await db.execute(sql`
+    INSERT INTO m365_seat_unit_day (day, tenant_id, org_unit_id, business_unit_id, region_id, seats, idle, report_refresh_date)
+    SELECT ${at.day}::date, ${at.tenantId}::text, u.org_unit_id, c.cost_owning_unit_id, u.region_id, u.seats, u.idle, ${at.reportRefreshDate}::date
+      FROM (SELECT org_unit_id, region_id, seats, idle FROM m365_seat_unit
+            UNION ALL
+            SELECT NULL::uuid, NULL::uuid, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM m365_seat_unit)) u
+      LEFT JOIN v_org_unit_cost_owner c ON c.org_unit_id = u.org_unit_id`)
+}
+
+const HISTORY_DAYS = 365
+
+// why(invariant): every unit counts, a removed one included, so a past day's total never changes; a day with no rows was not read and stays out. The connected tenant only: another tenant's seats are not this company's trend.
+export async function seatHistory(db: Db, today: string): Promise<{ since: string | null; days: MicrosoftSeatDay[] }> {
+  const rows = [
+    ...(await db.execute<{ day: string; seats: number; idle: number | null }>(sql`
+      SELECT d.day::text AS day, sum(d.seats)::int AS seats,
+             CASE WHEN bool_or(d.idle IS NULL) THEN NULL ELSE sum(d.idle)::int END AS idle
+        FROM m365_seat_unit_day d JOIN m365_tenant t ON t.tenant_id = d.tenant_id AND t.disconnected_at IS NULL
+       WHERE d.day > ${today}::date - ${HISTORY_DAYS}::int AND d.day <= ${today}::date
+       GROUP BY d.tenant_id, d.day ORDER BY d.day`)),
+  ]
+  return {
+    since: rows[0]?.day ?? null,
+    days: rows.map((r) => {
+      const seats = Number(r.seats)
+      const idle = r.idle === null ? null : Number(r.idle)
+      return { day: r.day, seats, idle, active: idle === null ? null : seats - idle }
+    }),
+  }
 }
 
 export interface SeatUnitRow {
@@ -103,7 +142,7 @@ export async function idleSeats(db: Db, regionId: string | null, req: PeoplePage
            coalesce(r.mail, r.upn) AS mail, ou.display_name AS unit,
            a.last_activity_date::text AS last, t.id IS NOT NULL AS tm
       FROM directory_roster r
-      JOIN m365_seat_read sr ON NOT sr.names_hidden AND sr.licences_read_at IS NOT NULL
+      JOIN m365_seat_read sr ON NOT sr.names_hidden AND sr.report_refresh_date IS NOT NULL AND sr.licences_read_at IS NOT NULL
       LEFT JOIN teammate t ON t.entra_oid = r.oid
       LEFT JOIN org_unit ou ON ou.id = t.org_unit_id
       LEFT JOIN m365_seat_activity a ON a.upn = r.upn

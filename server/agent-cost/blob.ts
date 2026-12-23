@@ -99,6 +99,8 @@ export function parseListBlobs(xml: string): { blobs: BlobEntry[]; prefixes: str
   return { blobs, prefixes, nextMarker: next && next.length > 0 ? next : null }
 }
 
+export const CONTAINER_NOT_FOUND = 'container not found'
+
 export function createBlobReader(containerUrl: string, opts: BlobReaderOptions = {}): BlobReader {
   const base = new URL(containerUrl)
   const wantsToken = storageHostTakesToken(base.hostname)
@@ -124,7 +126,7 @@ export function createBlobReader(containerUrl: string, opts: BlobReaderOptions =
     const code = res.headers.get('x-ms-error-code')
     await res.arrayBuffer().catch(() => undefined)
     if (status === 429 || status === 503) return { kind: 'throttled', retryAfterMs: retryAfter ?? DEFAULT_RETRY_AFTER_MS }
-    if (status === 404) return { kind: 'missing', status, detail: code === 'ContainerNotFound' ? 'container not found' : 'not found' }
+    if (status === 404) return { kind: 'missing', status, detail: code === 'ContainerNotFound' ? CONTAINER_NOT_FOUND : 'not found' }
     if (status === 401 || status === 403) return { kind: 'denied', status, detail: 'grant read on the container' }
     return { kind: 'failed', status, detail: `HTTP ${status}${code ? ` ${code}` : ''}` }
   }

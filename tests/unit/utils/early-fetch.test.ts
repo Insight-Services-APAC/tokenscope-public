@@ -170,16 +170,14 @@ describe('earlyFetch', () => {
 
 describe('every early read matches the call that takes it', () => {
   const sites: Record<string, { file: string; query?: string; fetcher?: string }> = {
-    '/api/v1/me/inbox?ack_state=unread&limit=1': { file: 'app/components/nav/AppHeader.vue' },
+    '/api/v1/me/inbox?ack_state=unread&limit=1': { file: 'app/composables/useInboxUnread.ts' },
     '/api/v1/me/alert-counts': { file: 'app/composables/useAlertCounts.ts' },
     '/api/v1/meta/build': { file: 'app/components/ui/BuildStamp.vue' },
-    '/api/v1/connect/config': { file: 'app/composables/useConnectConfig.ts' },
-    '/api/v1/me/instances': { file: 'app/components/home/ToolStatusStrip.vue', query: "query: { limit: 500, spend: 'none' }" },
+    '/api/v1/me/instances': { file: 'app/composables/useStoppedTools.ts', query: "query: { limit: 500, spend: 'none' }" },
     '/api/v1/me/assignments': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
     '/api/v1/me/default-project': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
     '/api/v1/me/reporting-lines': { file: 'app/pages/usage/index.vue', fetcher: 'app/components/reporting/ReportingLineCard.vue' },
     '/api/v1/me/ai-budget': { file: 'app/composables/useMyAiBudget.ts' },
-    '/api/v1/me/sessions/suggestions': { file: 'app/composables/useProjectSuggestions.ts' },
   }
   const all = [...new Map([...CHROME_READS, ...HOME_READS, ...USAGE_READS, ...USAGE_WINDOW_READS, AI_BUDGET_READ].map((r) => [r.url, r])).values()]
 
@@ -225,7 +223,7 @@ describe('the Microsoft 365 reads', () => {
     earlyReadsFor(path, true, { search, features: ['m365-copilot'] }).map((r) => r.url)
 
   it('start early on Home and My usage only where the organisation has it', () => {
-    expect(urls('/')).toEqual(expect.arrayContaining(['/api/v1/m365/summary', '/api/v1/me/m365']))
+    expect(urls('/').some((u) => u.includes('m365'))).toBe(false)
     expect(urls('/usage')).toEqual(expect.arrayContaining(['/api/v1/me/m365', '/api/v1/me/m365/balance']))
     for (const path of ['/', '/usage']) {
       expect(earlyReadsFor(path, true, { features: [] }).some((r) => r.url.includes('m365'))).toBe(false)

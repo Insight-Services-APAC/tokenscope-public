@@ -1,4 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm'
+import { activeProjectPredicate } from '../db/project-predicates'
 import { projectLastDaySql } from '../projects/end-date'
 
 function unplacedShareSql(teammate: SQL, tool: SQL, day: SQL): SQL {
@@ -18,6 +19,22 @@ function unplacedShareSql(teammate: SQL, tool: SQL, day: SQL): SQL {
 export function unplacedMoneyShareSql(teammate: SQL, tool: SQL, day: SQL, basis: SQL): SQL {
   return sql`(CASE WHEN ${basis} IS NOT DISTINCT FROM 'person-none' THEN 1
                    ELSE ${unplacedShareSql(teammate, tool, day)} END)`
+}
+
+// why(invariant): the ladder places this tool today, whatever the share, on a project that still takes usage at that moment; a rule whose projects have all ended covers nothing.
+export function toolCoveredSql(teammate: SQL, tool: SQL, at: string): SQL {
+  return sql`EXISTS (
+    SELECT 1
+      FROM usage_effective ef
+     CROSS JOIN LATERAL jsonb_array_elements(ef.shares) sh
+      JOIN project pr ON pr.id = (sh->>'p')::uuid
+     WHERE ef.teammate_id = ${teammate}
+       AND ef.tool = CASE WHEN EXISTS (SELECT 1 FROM usage_effective own
+                                        WHERE own.teammate_id = ${teammate} AND own.tool = ${tool})
+                          THEN ${tool} ELSE '*' END
+       AND ef.period @> ${at.slice(0, 10)}::date
+       AND (sh->>'pct')::numeric > 0
+       AND ${activeProjectPredicate('pr', at)})`
 }
 
 export function onLadderSql(projectId: SQL, basis: SQL): SQL {

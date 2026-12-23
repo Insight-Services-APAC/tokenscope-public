@@ -5,7 +5,6 @@ import { usdWords } from './outlook'
 import type { TeamChange, TeamMemberChange } from '../../shared/schemas/project-team-change'
 
 type Reads = Parameters<typeof completeProjectSpendByMember>[0]
-export type MemberSpendReader = (phase: string, w: SpendWindow) => Promise<ProjectMemberSpend[]>
 
 const DAY_MS = 86_400_000
 export const MOVER_MIN_RISE = 0.1
@@ -51,16 +50,19 @@ export interface MemberFigure {
   email: string
   cur: number
   prev: number
+  // why(invariant): true when either side leaves out usage with no price: the difference can then come from the price alone, so it is no change.
+  incomplete?: true
 }
 
 // why(invariant): the people of both sides, so a person who only spent in the earlier window still counts towards the totals a rise is measured on.
 export function pairMembers(cur: readonly ProjectMemberSpend[], prev: readonly ProjectMemberSpend[]): MemberFigure[] {
   const byId = new Map<string, MemberFigure>()
-  for (const m of prev) byId.set(m.teammateId, { teammateId: m.teammateId, displayName: m.displayName, email: m.email, cur: 0, prev: m.costUsd })
+  const gap = (m: ProjectMemberSpend) => (m.unpriced ? { incomplete: true as const } : {})
+  for (const m of prev) byId.set(m.teammateId, { teammateId: m.teammateId, displayName: m.displayName, email: m.email, cur: 0, prev: m.costUsd, ...gap(m) })
   for (const m of cur) {
     const f = byId.get(m.teammateId)
-    if (f) f.cur = m.costUsd
-    else byId.set(m.teammateId, { teammateId: m.teammateId, displayName: m.displayName, email: m.email, cur: m.costUsd, prev: 0 })
+    if (f) Object.assign(f, { cur: m.costUsd }, gap(m))
+    else byId.set(m.teammateId, { teammateId: m.teammateId, displayName: m.displayName, email: m.email, cur: m.costUsd, prev: 0, ...gap(m) })
   }
   return [...byId.values()]
 }
@@ -72,8 +74,9 @@ export interface Mover {
   totalPct: number
 }
 
-// why(invariant): named only when the whole team rose by 10% or more and one person is more than half of that rise; otherwise nobody is singled out.
+// why(invariant): named only when the whole team rose by 10% or more and one person is more than half of that rise; otherwise nobody is singled out. Nobody either while anyone's usage lacks a price: the rise, and each person's part in it, is then unknown.
 export function largestMover(figures: readonly MemberFigure[]): Mover | null {
+  if (figures.some((f) => f.incomplete)) return null
   const cur = figures.reduce((a, f) => a + f.cur, 0)
   const prev = figures.reduce((a, f) => a + f.prev, 0)
   const rise = cur - prev
@@ -96,8 +99,6 @@ export async function loadTeamChange(
   win: CompareInput,
   settledThrough: string,
   page: OneProjectReadOptions,
-  // why(perf): the project page reads the same two windows for its compare tiles, so it passes one reader through which each window's statement runs once
-  memberSpend: MemberSpendReader = (phase, w) => timePhase(phase, () => completeProjectSpendByMember(tx, projectId, w, page)),
 ): Promise<{ change: TeamChange; figures: MemberFigure[]; mover: Mover | null }> {
   const cmp = compareWindows(win, settledThrough)
   if (!cmp) {
@@ -108,14 +109,14 @@ export async function loadTeamChange(
     }
   }
   const [cur, prev] = await Promise.all([
-    memberSpend('mp-cmp-current', cmp.current),
-    memberSpend('mp-cmp-previous', cmp.previous),
+    timePhase('mp-cmp-current', () => completeProjectSpendByMember(tx, projectId, cmp.current, page)),
+    timePhase('mp-cmp-previous', () => completeProjectSpendByMember(tx, projectId, cmp.previous, page)),
   ])
   const figures = pairMembers(cur, prev)
   const mover = largestMover(figures)
   const members: Record<string, TeamMemberChange> = {}
   for (const f of figures) {
-    members[f.teammateId] = { previous_usd: f.prev.toFixed(2), current_usd: f.cur.toFixed(2), change_pct: pctOf(f.cur, f.prev), change_usd: (f.cur - f.prev).toFixed(2) }
+    members[f.teammateId] = { previous_usd: f.prev.toFixed(2), current_usd: f.cur.toFixed(2), change_pct: f.incomplete ? null : pctOf(f.cur, f.prev), change_usd: f.incomplete ? null : (f.cur - f.prev).toFixed(2), ...(f.incomplete ? { incomplete: true as const } : {}) }
   }
   return {
     change: {

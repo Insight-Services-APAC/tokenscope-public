@@ -60,8 +60,8 @@ look like roles but are relationships or assignments, and change nobody's role:
   only. There is no "region owner": the spend holder is the Business Unit
   owner, the placement anchor the region leader.
 - **Report access grant** (`report_access_grant`, mig 0129): a per-teammate,
-  revocable, optionally expiring reporting permission (`operational` or
-  `finance`), administered at Admin → Policies → Report access.
+  revocable, optionally expiring reporting permission (`operational`, `finance`
+  or `finops`), administered at Admin → Settings → Report access.
 
 Org structure: an **org unit** is any tree node; a **cost-owning unit** is the
 internal name for a spend-holding node, which users see as a **Business Unit**

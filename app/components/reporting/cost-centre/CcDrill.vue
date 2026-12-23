@@ -15,9 +15,11 @@ import {
 import ExportCsvButton from '../ExportCsvButton.vue'
 import PrintButton from '../PrintButton.vue'
 import CcOverSoftCap from './CcOverSoftCap.vue'
+import CcChargeParts from './CcChargeParts.vue'
 import CcPeopleBreakdownCard from './CcPeopleBreakdownCard.vue'
 import TierExposureCard from '../TierExposureCard.vue'
 import { fmtUsd } from '../../../composables/useFormat'
+import { chargeText } from '../charge-text'
 import { BUDGET_LABEL, BUDGET_LABEL_PLURAL, BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { SPLIT_AXES, SPLIT_AXIS_LABELS, splitAxisGapReason, type SplitAxis } from '#shared/reports/split-axes'
 import type { ChargebackCoverage, DriverRow, OverSoftCapGroup, OverSoftCapRow } from '#shared/reports/types'
@@ -162,14 +164,15 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
         class="text-[26px] leading-none font-bold tracking-[-0.5px] tabular-nums text-carbon"
         :data-testid="chargebackLens ? 'cc-charge-figure' : 'cc-burn-figure'"
       >
-        {{ fmtUsd(chargebackLens ? drill.chargeUsd : drill.burnUsd) }}
+        {{ chargebackLens ? chargeText(drill.chargeUsd, drill.chargeIncomplete) : fmtUsd(drill.burnUsd) }}
       </span>
+      <CcChargeParts v-if="chargebackLens" :drill="drill" />
       <span
         v-if="chargebackLens && drill.copilotChargebackPartialMonth"
         class="text-[12px] text-carbon-2"
         data-testid="cc-charge-partial-month"
       >
-        Anthropic charge only — Copilot's pooled charge is monthly, so any share of
+        {{ drill.kpis.openaiChargeableUsd === undefined ? 'Anthropic charge' : 'Anthropic and OpenAI charges' }} only — Copilot's pooled charge is monthly, so any share of
         it is excluded over a partial-month range.
       </span>
       <span v-if="hasAllocation" class="text-[12px] text-carbon-2">

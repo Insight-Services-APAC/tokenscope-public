@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { allocateHierarchy, gapNote, notChargeableNote, toCents, toDriverRows, toModelRows, toSeriesRows } from '../../../server/usage/spend/cents'
+import { allocateHierarchy, gapNote, notChargeableNote, partCents, partCentsNear, sumCents, toCents, toDriverRows, toModelRows, toSeriesRows } from '../../../server/usage/spend/cents'
 import type { SpendRow } from '../../../server/usage/spend/types'
 
 const row = (key: string, usd: number, extra: Partial<SpendRow> = {}): SpendRow => ({
@@ -17,6 +17,32 @@ describe('toCents', () => {
     const rev = Object.fromEntries(toCents([...rows].reverse(), (r) => r.key, 1).map((r) => [r.key, r.cents]))
     expect(fwd).toEqual(rev)
     expect(fwd.a).toBe(34)
+  })
+})
+
+describe('partCents', () => {
+  const parts = [row('a', 10.006), row('b', 10.006), row('c', 5.004)]
+  const add = (xs: Array<{ cents: number }>) => xs.reduce((a, x) => a + x.cents, 0)
+  it('a firm total: the parts add to it', () => {
+    expect(add(partCents(parts, (r) => r.key, 25.016, false))).toBe(2502)
+  })
+  it('a floor: every part is rounded down on its own, so together they never pass it', () => {
+    expect(partCents(parts, (r) => r.key, 25.016, true).map((r) => r.cents)).toEqual([1000, 1000, 500])
+  })
+  it('a part list read apart takes the total only within its rounding, and keeps its own sum when it really differs', () => {
+    expect(add(partCentsNear(parts, (r) => r.key, 2501, false))).toBe(2501)
+    expect(add(partCentsNear(parts, (r) => r.key, 2700, false))).toBe(2502)
+  })
+})
+
+describe('sumCents', () => {
+  it('rounds exactly half a cent up, whatever the parts and their order', () => {
+    expect(sumCents([0.1, 0.045])).toBe(15)
+    expect(sumCents([0.045, 0.1])).toBe(15)
+    expect(sumCents([0.145])).toBe(15)
+    expect(sumCents([1.004999, 0.000001])).toBe(101)
+    expect(sumCents([0.1, 0.044999])).toBe(14)
+    expect(sumCents([])).toBe(0)
   })
 })
 

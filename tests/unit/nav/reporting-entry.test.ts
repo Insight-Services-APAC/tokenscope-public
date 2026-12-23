@@ -2,6 +2,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   reportingNavEntry,
+  withFinopsEntry,
   withReportingEntry,
   type NavLink,
 } from '../../../shared/nav/reporting-entry'
@@ -77,5 +78,24 @@ describe('withReportingEntry', () => {
     const base = [...ADMIN]
     withReportingEntry(base, { visible: true, scope: null })
     expect(base).toHaveLength(ADMIN.length)
+  })
+})
+
+describe('withFinopsEntry', () => {
+  it('adds FinOps before Admin only on an explicit yes from the server', () => {
+    expect(withFinopsEntry(ADMIN, true).map((l) => l.to)).toEqual(['/', '/projects', '/usage', '/finops', '/admin'])
+    expect(withFinopsEntry(DEV, true).map((l) => l.to)).toEqual(['/', '/projects', '/usage', '/finops'])
+  })
+
+  it('FAILS CLOSED on false or an absent answer', () => {
+    for (const verdict of [false, undefined, null]) {
+      expect(withFinopsEntry(ADMIN, verdict as boolean | undefined).map((l) => l.to)).toEqual(ADMIN.map((l) => l.to))
+    }
+  })
+
+  it('sits beside Reporting, with Admin last, for someone who holds both', () => {
+    const links = withReportingEntry(withFinopsEntry(ADMIN, true), { visible: true, scope: null })
+    expect(links.at(-1)?.to).toBe('/admin')
+    expect(links.map((l) => l.to)).toEqual(expect.arrayContaining(['/finops', '/reporting']))
   })
 })

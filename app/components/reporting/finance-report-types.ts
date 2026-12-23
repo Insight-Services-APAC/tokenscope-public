@@ -1,4 +1,6 @@
+import type { ChargeGap } from '#shared/usage/charge-gap'
 import type { DriverRow, PeoplePageMeta, ReportMeta } from '#shared/reports/types'
+import type { FinanceOpenAiPanel } from '#shared/reports/finance-openai'
 import type { PagedPeople, PagedPeopleOf } from '../../composables/usePagedPeople'
 
 export type CopilotMode = 'pool-utilisation' | 'chargeback'
@@ -16,10 +18,21 @@ export interface FinanceBillCheck {
   matched: boolean
   unsettled: boolean
   copilotChargebackUsd: number
-  copilotLanes: FinanceCouLane[]
-  anthropicLanes: FinanceCouLane[]
+  copilotLanes: FinancePricedLane[]
+  anthropicLanes: FinancePricedLane[]
   providers: FinanceBillProvider[]
   microsoft?: FinanceMicrosoftRow
+  openai?: FinanceOpenAiBill
+}
+
+// why(invariant): null is an amount OpenAI gave no price for, and one that is not complete is only the priced part. Every nullable amount below reads the same way.
+export interface FinanceOpenAiBill {
+  readUsd: number | null
+  readComplete: boolean
+  chargedUsd: number | null
+  chargedComplete: boolean
+  // why(provider): the days of the window OpenAI's bill was not read in full for; absent when every day was.
+  unreadDays?: string[]
 }
 
 export interface FinanceMicrosoftRow {
@@ -36,6 +49,10 @@ export interface FinanceMicrosoftRow {
 export interface FinanceCouLane {
   lane: string
   label: string
+  usd: number | null
+}
+
+export interface FinancePricedLane extends FinanceCouLane {
   usd: number
 }
 
@@ -47,23 +64,27 @@ export interface FinanceCouRow {
   anthropicUsd: number
   copilotUsd: number
   copilotPending: boolean
-  chargeableUsd: number
+  chargeableUsd: number | null
   lanes: FinanceCouLane[]
+  openaiUsd?: number | null
+  openaiComplete?: boolean
+  openaiMayFall?: true
 }
 
 export interface FinanceExemptGap {
   indicativeUsageUsd: number
-  chargebackUsd: number
-  gapUsd: number
+  chargebackUsd: number | null
+  gapUsd: number | null
+  chargeIncomplete?: ChargeGap
   copilotChargebackUsd: number
 }
 
 export interface FinanceLaneChange {
   lane: string
   label: string
-  thenUsd: number
-  nowUsd: number
-  diffUsd: number
+  thenUsd: number | null
+  nowUsd: number | null
+  diffUsd: number | null
 }
 
 export interface FinanceUnitChange {
@@ -71,9 +92,10 @@ export interface FinanceUnitChange {
   code: string | null
   displayName: string
   regionCode: string | null
-  thenUsd: number
-  nowUsd: number
-  diffUsd: number
+  thenUsd: number | null
+  nowUsd: number | null
+  diffUsd: number | null
+  chargeIncomplete?: ChargeGap
   lanes: FinanceLaneChange[]
 }
 
@@ -81,12 +103,13 @@ export interface FinanceChangedSinceRecorded {
   recordedAt: string
   lastLandedAt: string | null
   units: FinanceUnitChange[]
-  totalDiffUsd: number
+  totalDiffUsd: number | null
 }
 
 export interface FinanceReport {
   meta: ReportMeta
   billCheck: FinanceBillCheck
+  openai?: FinanceOpenAiPanel
   cous: FinanceCouRow[]
   copilot: {
     mode: CopilotMode
@@ -104,7 +127,7 @@ export interface AnthropicCharge {
   teammateId: string
   label: string
   chargeUsd: number
-  lanes: FinanceCouLane[]
+  lanes: FinancePricedLane[]
 }
 
 export interface CopilotPooledLine {
@@ -148,7 +171,9 @@ export interface FinanceDrill {
     unclassifiedNetUsd: number
     unsettled: boolean
   }
-  chargeableUsd: number
+  openai?: { chargeUsd: number | null; complete: boolean }
+  chargeableUsd: number | null
+  chargeIncomplete?: ChargeGap
   projectOverlay: DriverRow[]
   projectHeadlineUsd: number
   overageDrivers: OverageDrivers | null

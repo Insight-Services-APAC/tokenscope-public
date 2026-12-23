@@ -46,7 +46,14 @@ describe('reporting lane firewall', () => {
     }
   })
 
-  it('no reporting read path references raw `actual_spend` (bill lane = v_finance_* views)', () => {
+  it('no reporting read path names the bill view (bill lane = server/usage/spend)', () => {
+    for (const f of files) {
+      const code = stripComments(readFileSync(f, 'utf8'))
+      expect(code, `${f} must read the bill through the spend module`).not.toMatch(/\bv_bill_line\b/)
+    }
+  })
+
+  it('no reporting read path references raw `actual_spend` (bill lane = server/usage/spend)', () => {
     for (const f of files) {
       const code = stripComments(readFileSync(f, 'utf8'))
       expect(code, `${f} must not read raw actual_spend`).not.toMatch(/\bactual_spend\b/)

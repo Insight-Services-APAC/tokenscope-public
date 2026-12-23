@@ -29,6 +29,7 @@ const call = async () =>
   (await handler({ context: {} } as never)) as unknown as {
     authenticated: boolean
     reporting?: { visible: boolean; scope: string | null }
+    finops?: boolean
   }
 
 beforeEach(() => {
@@ -44,6 +45,7 @@ describe('GET /auth/me under a failing database', () => {
 
     expect(r.authenticated).toBe(true)
     expect(r.reporting).toEqual({ visible: false, scope: null })
+    expect(r.finops).toBe(false)
     expect(r).toMatchObject({ email: 'dev@n.test', role: 'developer' })
   })
 
@@ -55,8 +57,9 @@ describe('GET /auth/me under a failing database', () => {
   })
 
   it('serves the real verdict when the database is healthy', async () => {
-    withRequestRls.mockResolvedValue({ visible: true, scope: 'cost-centre' })
+    withRequestRls.mockResolvedValue({ reporting: { visible: true, scope: 'cost-centre' }, finops: true })
     const r = await call()
     expect(r.reporting).toEqual({ visible: true, scope: 'cost-centre' })
+    expect(r.finops).toBe(true)
   })
 })

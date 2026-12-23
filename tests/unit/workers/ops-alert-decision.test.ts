@@ -6,6 +6,7 @@ import {
   cronIntervalMs,
   decideConditionAction,
   isWorkerFailing,
+  latestRunPartlyFailed,
   workerDeadlineMs,
   type ConditionObservation,
   type ConditionState,
@@ -71,6 +72,20 @@ describe('isWorkerFailing — the A2.3 per-worker predicate', () => {
   it('two consecutive failures + missed deadline = failing', () => {
     const v = isWorkerFailing({ ...base, runs: fleetRuns([['failure', 10 * MIN], ['failure', 25 * MIN]]) })
     expect(v).toEqual({ failing: true, streak: 2 })
+  })
+
+  it('a run that failed part of its work counts in the streak, alone or mixed with failures', () => {
+    for (const second of ['partly-failed', 'failure']) {
+      const v = isWorkerFailing({ ...base, runs: fleetRuns([['partly-failed', 10 * MIN], [second, 25 * MIN]]) })
+      expect(v).toEqual({ failing: true, streak: 2 })
+    }
+  })
+
+  it('the latest finished run says whether the worker is down or failing in part', () => {
+    expect(latestRunPartlyFailed(fleetRuns([['running', MIN], ['partly-failed', 10 * MIN], ['failure', 25 * MIN]]), NOW)).toBe(true)
+    expect(latestRunPartlyFailed(fleetRuns([['failure', 10 * MIN], ['partly-failed', 25 * MIN]]), NOW)).toBe(false)
+    expect(latestRunPartlyFailed(fleetRuns([['running', WEDGED_RUNNING_MS + MIN], ['partly-failed', WEDGED_RUNNING_MS + 15 * MIN]]), NOW), 'a wedged run is down, not failing in part').toBe(false)
+    expect(latestRunPartlyFailed([], NOW)).toBe(false)
   })
 
   it('a single failure never fires', () => {

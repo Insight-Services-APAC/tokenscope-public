@@ -28,7 +28,7 @@ describe('/admin/help roles', () => {
     expect(active).toEqual(['Admin', 'Manager (role)', 'Developer'])
     expect(section.find('code').exists()).toBe(false)
     const fold = w.find('[data-testid="retired-roles"]')
-    expect(fold.find('summary').text()).toBe('Retired roles (3)')
+    expect(fold.find('summary').text()).toBe('Retired roles (4)')
     expect((fold.element as HTMLDetailsElement).open).toBe(false)
     expect(w.text()).toContain('Global finance')
     expect(w.text()).not.toMatch(/global-finops|platform-admin/)
@@ -46,7 +46,7 @@ describe('/admin/help roles', () => {
     stub('')
     const w = mount(HelpPage, { global: { stubs: STUBS }, attachTo: document.body })
     await flushPromises()
-    for (const id of ['platform-admin', 'region-admin', 'global-finance', 'manager-role', 'developer', 'finance-retired', 'cost-centre-owner', 'region-leader']) {
+    for (const id of ['platform-admin', 'region-admin', 'finops-role', 'global-finance', 'manager-role', 'developer', 'finance-retired', 'cost-centre-owner', 'region-leader']) {
       expect(w.find(`#${id}`).exists(), id).toBe(true)
     }
   })

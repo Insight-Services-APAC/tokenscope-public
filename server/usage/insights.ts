@@ -328,7 +328,7 @@ interface LaneTotals {
   cacheWriteCost: number
 }
 
-function laneTotals(cells: InsightCell[]): LaneTotals {
+export function laneTotals(cells: InsightCell[]): LaneTotals {
   const t: LaneTotals = {
     input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
     inputCost: 0, cacheReadCost: 0, cacheWriteCost: 0,
@@ -573,7 +573,7 @@ interface SignalStat {
   max: number
 }
 
-function signalStat(cells: SignalCell[], name: string): SignalStat | null {
+export function signalStat(cells: SignalCell[], name: string): SignalStat | null {
   let count = 0
   let sum = 0
   let min = Infinity
@@ -671,7 +671,7 @@ function detectTurnChurn(cells: SignalCell[]): Finding | null {
   }
 }
 
-// why(provider): Claude Code's api_request carries no thinking or effort field and thinking bills as output, so a conversation whose spend is mostly the model's own output on short tasks is the readable sign of a high effort dial.
+// why(provider): TokenScope does not read the effort level a request ran at, and thinking bills as output, so a conversation whose spend is mostly the model's own output on short tasks is the readable sign of a high effort dial.
 function detectThinkingOnRoutineWork(
   cells: InsightCell[],
   signalCells: SignalCell[],
@@ -731,7 +731,7 @@ function detectSubagentsOnFrontier(
   const byModel = new Map<string, number>()
   const frontierCells: InsightCell[] = []
   for (const c of cells) {
-    if (!(c.query_source ?? '').trim().toLowerCase().startsWith('agent:')) continue
+    if (!isSubagentWork(c.query_source)) continue
     const tier = resolveTier(c.model, catalog)
     if (!tier) continue
     classified += c.cost_usd
@@ -768,7 +768,11 @@ function detectSubagentsOnFrontier(
 
 // why(invariant): R5 is about the person's own conversation; subagent work is R9's habit, so `agent:` lanes are left out of every R5 sum and of its cohort.
 export function isOwnConversation(querySource: string | null | undefined): boolean {
-  return classifyQuerySource(querySource) === 'main' && !(querySource ?? '').trim().toLowerCase().startsWith('agent:')
+  return classifyQuerySource(querySource) === 'main' && !isSubagentWork(querySource)
+}
+
+export function isSubagentWork(querySource: string | null | undefined): boolean {
+  return (querySource ?? '').trim().toLowerCase().startsWith('agent:')
 }
 
 export interface OutputCohort {

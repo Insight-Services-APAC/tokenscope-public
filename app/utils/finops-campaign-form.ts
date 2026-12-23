@@ -8,7 +8,6 @@ import {
   type CampaignOptionsBody,
   type CampaignSummary,
   type CheckpointDay,
-  type ShownAudience,
 } from '#shared/finops/campaigns'
 import type { DollarLever } from '#shared/finops/levers'
 import { shiftUtcDay } from '#shared/reports/clock'
@@ -78,7 +77,7 @@ export function seededForm(
   return { form, notOffered: null }
 }
 
-function audienceId(a: ShownAudience): string {
+function audienceId(a: CampaignAudience): string {
   switch (a.kind) {
     case 'organisation':
       return ''
@@ -89,7 +88,7 @@ function audienceId(a: ShownAudience): string {
     case 'project':
       return a.projectId
     case 'group':
-      return a.managerOid ?? ''
+      return a.managerOid
   }
 }
 
@@ -149,8 +148,7 @@ export type FormErrors = Partial<Record<keyof CampaignFormState, string>>
 const sameAudience = (a: CampaignFormState, b: CampaignFormState) =>
   a.audienceKind === b.audienceKind && a.audienceId === b.audienceId
 
-// why(security): with named people off a reporting line reaches the form without its manager, so an audience the edit leaves as it was is valid as stored.
-export function formErrors(f: CampaignFormState, initial?: CampaignFormState): FormErrors {
+export function formErrors(f: CampaignFormState): FormErrors {
   const e: FormErrors = {}
   if (!f.name.trim()) e.name = 'Give the campaign a name.'
   if (!f.ask.trim()) e.ask = 'Say what the campaign asks people to do.'
@@ -172,8 +170,7 @@ export function formErrors(f: CampaignFormState, initial?: CampaignFormState): F
         ? `The decision date must be on or after the target's checkpoint, day ${f.targetByDay}: on or after ${earliest}.`
         : `The decision date must be at least ${MIN_DECISION_DAYS} days after the start, on or after ${earliest}.`
   }
-  if (!buildAudience(f.audienceKind, f.audienceId) && !(initial && f.audienceKind === 'group' && sameAudience(f, initial)))
-    e.audienceId = 'Choose who the campaign is for.'
+  if (!buildAudience(f.audienceKind, f.audienceId)) e.audienceId = 'Choose who the campaign is for.'
   return e
 }
 
@@ -199,7 +196,7 @@ export function toInput(f: CampaignFormState): CampaignInput | null {
 }
 
 export function toPatch(f: CampaignFormState, initial: CampaignFormState, locked: boolean): CampaignPatch | null {
-  if (Object.keys(formErrors(f, initial)).length || !f.lever || !f.measure) return null
+  if (Object.keys(formErrors(f)).length || !f.lever || !f.measure) return null
   const patch: CampaignPatch = {}
   if (f.name.trim() !== initial.name.trim()) patch.name = f.name.trim()
   if (f.ask.trim() !== initial.ask.trim()) patch.ask = f.ask.trim()

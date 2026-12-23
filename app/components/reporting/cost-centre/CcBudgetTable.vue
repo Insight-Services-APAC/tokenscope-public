@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { chargeText } from '../charge-text'
 import { computed } from 'vue'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
 import { costCentreBudgetState, type CostCentreBudgetState } from '#shared/reports/types'
@@ -84,7 +85,7 @@ const rows = computed<RowVm[]>(() => {
       zeroBurnTagged: card.allocationUsd > 0 && card.burnUsd === 0,
     }
   })
-  return isChargeback.value ? [...mapped].sort((a, b) => b.card.chargeUsd - a.card.chargeUsd) : mapped
+  return isChargeback.value ? [...mapped].sort((a, b) => (b.card.chargeUsd ?? -Infinity) - (a.card.chargeUsd ?? -Infinity) || 0) : mapped
 })
 
 const LEGEND: { state: BudgetState; label: string }[] = [
@@ -151,7 +152,7 @@ const LEGEND: { state: BudgetState; label: string }[] = [
           <div class="md:text-right">
             <div class="md:hidden text-[10px] font-bold uppercase tracking-[1px] text-carbon-3 mb-0.5">{{ primaryLabel }}</div>
             <div class="text-[16px] font-bold tabular-nums text-carbon leading-none">
-              {{ fmtUsd(isChargeback ? row.card.chargeUsd : row.card.burnUsd) }}
+              {{ isChargeback ? chargeText(row.card.chargeUsd, row.card.chargeIncomplete) : fmtUsd(row.card.burnUsd) }}
             </div>
             <div
               v-if="isChargeback"

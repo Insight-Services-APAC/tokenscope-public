@@ -31,19 +31,22 @@ import {
   type ReportingLineAxis,
   type ReportingLinePerson,
   type ReportingLineReport,
+  type ReportingLineRow,
 } from '../../../shared/reports/reporting-line'
 import type {
   BilledLaneAvailability,
   BilledLaneMeta,
   ChargebackCoverage,
   ChargebackGap,
-  DriverRow,
   PeoplePageMeta,
 } from '../../../shared/reports/types'
 import type { SpendLens } from '../../../shared/usage/lens'
 import { isMonthAlignedWindow, type UsageWindow } from '../params'
 import { rosterEmailMatchSql } from '../../reconciliation/directory-roster'
 import { scopeSql, type FinanceScope } from './scope'
+import { billExistsSql, billRowsSql, NOT_POOLED } from '../../usage/spend/billed'
+import { addCharges, chargeOf, incompleteFlag, knownCharge, type Charge } from '../../usage/spend/charge'
+import { OPENAI_BILL_PROVIDER } from '../../../shared/usage/provider-capabilities'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -53,7 +56,7 @@ const GITHUB_POOLED = 'github'
 // why(security): the clamp is the report's own scope predicate, written in its SQL; it is applied to the per-person rows before anything is joined to the directory, so a person outside the scope is never counted, named or ranked.
 export function usageSourceSql(clamp: SQL, range: UsageWindow): SQL {
   return sql`
-    SELECT u.teammate_id AS tid, COALESCE(SUM(u.cost_usd), 0) AS usd
+    SELECT u.teammate_id AS tid, COALESCE(SUM(u.cost_usd), 0) AS usd, TRUE AS priced, 0 AS unpriced
     FROM v_usage_rollup_current u
     WHERE ${clamp}
       AND u.day >= ${range.startIso.slice(0, 10)}::date
@@ -61,16 +64,12 @@ export function usageSourceSql(clamp: SQL, range: UsageWindow): SQL {
     GROUP BY u.teammate_id`
 }
 
-// why(provider): the billed lens reads the chargeable bill the report headline reads (v_finance_bill_chargeback: actual_spend, not chargeback-exempt, Copilot excluded because its bill is the pooled arm), so the groups plus "Not tied to a person" equal the headline.
+// why(provider): the billed lens reads the per-person charged bill the report headline reads (Copilot's bill is pooled, so it is the pooled arm), so the groups plus "Not tied to a person" equal the headline.
 export function billedSourceSql(clamp: SQL, range: UsageWindow): SQL {
+  const window = { from: range.startIso.slice(0, 10), to: range.endIso.slice(0, 10) }
   return sql`
-    SELECT u.teammate_id AS tid, COALESCE(SUM(u.bill_usd), 0) AS usd
-    FROM v_finance_bill_chargeback u
-    WHERE ${clamp}
-      AND u.period_date >= ${range.startIso.slice(0, 10)}::date
-      AND u.period_date <  ${range.endIso.slice(0, 10)}::date
-    GROUP BY u.teammate_id
-    HAVING COUNT(u.bill_usd) > 0`
+    SELECT b.teammate_id AS tid, COALESCE(b.usd, 0) AS usd, b.priced, b.unpriced
+    FROM (${billRowsSql({ basis: 'charged', held: NOT_POOLED, window, scope: { where: clamp }, groupBy: ['person'] })}) b`
 }
 
 // why(invariant): the person's directory oid is their own when the directory holds it (as a person or a guest), else the oid the Microsoft 365 report was mapped to when the directory holds that, a person's account before a guest's (m365_person_map, for a person first created from a bill or a report with a placeholder oid), else, for a person first seen on a bill or a first enrolment, the one non-guest directory account their email matches (the placement check's own rule, rosterEmailMatchSql; two accounts is no match), else the stored one; only an oid with no line stays unmatched. Reporting only: it grants no sign-in, role or access.
@@ -85,8 +84,16 @@ export const lineOidSql = (t: string) => sql.raw(`COALESCE(
            CASE WHEN ${t}.entra_oid ~ '^(provisional|bill):' THEN ${rosterEmailMatchSql(`${t}.email`)} END,
            ${t}.entra_oid)`)
 
+// why(invariant): one group's three columns, the amount and what chargeOf reads beside it, so no group is summed without them.
+const group = (name: string, where: SQL): SQL => {
+  const as = (suffix = '') => sql.raw(name + suffix)
+  return sql`COALESCE(SUM(usd) FILTER (WHERE ${where}), 0)::text AS ${as()},
+             bool_and(priced) FILTER (WHERE ${where}) AS ${as('_priced')},
+             SUM(unpriced) FILTER (WHERE ${where})::text AS ${as('_unpriced')}`
+}
+
 const PERSON_ROWS = sql`pe AS MATERIALIZED (
-  SELECT pt.tid, pt.usd, pm.provisional AS prov, pm.entra_oid AS raw_oid, ${lineOidSql('pm')} AS eoid
+  SELECT pt.tid, pt.usd, pt.priced, pt.unpriced, pm.provisional AS prov, pm.entra_oid AS raw_oid, ${lineOidSql('pm')} AS eoid
   FROM pt LEFT JOIN teammate pm ON pm.id = pt.tid)`
 
 // why(invariant): a stamp of the grouping's inputs (the rebuild time and the setting's last change), so a cached answer made before either is never served after it, on any replica.
@@ -120,10 +127,27 @@ interface SpecialsRow extends Record<string, unknown> {
   no_jf: string
   own: string
   total: string
+  untied_priced: boolean | null
+  untied_unpriced: string | null
+  not_in_dir_priced: boolean | null
+  not_in_dir_unpriced: string | null
+  guests_priced: boolean | null
+  guests_unpriced: string | null
+  unmatched_priced: boolean | null
+  unmatched_unpriced: string | null
+  out_of_scope_priced: boolean | null
+  out_of_scope_unpriced: string | null
+  no_jf_priced: boolean | null
+  no_jf_unpriced: string | null
+  own_priced: boolean | null
+  own_unpriced: string | null
+  listed_priced: boolean | null
+  listed_unpriced: string | null
   built_at: string | null
   people: number
   field: string
   derived: boolean
+  openai: boolean
   check_started: string | null
   check_last_run: string | null
   check_cadence: string | null
@@ -147,13 +171,22 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
   // why(security): a manager outside the viewer's own chain, or outside the report's scope, answers exactly as an unknown id does (the trail must end on the manager asked for).
   if (parent && trail[trail.length - 1]?.oid !== parent) throw createError({ statusCode: 404, statusMessage: 'Manager not found' })
 
+  // why(invariant): who the named groups hold: with a job function, or in the chain of the manager asked for (themselves apart), or placed at the top.
+  const listed =
+    axis === 'job-function'
+      ? sql`roid IS NOT NULL AND jf IS NOT NULL`
+      : parent
+        ? sql`roid <> ${parent}::text AND under`
+        : sql`roid IS NOT NULL AND placed`
+  // why(perf): x is materialized because each group reads its columns three times; inlined, the chain is looked up again for every person at each of them.
   const specialsRows = [
     ...(await tx.execute<SpecialsRow>(sql`
       WITH pt AS (${source}),
       ${PERSON_ROWS},
       ${vis ? sql`vis AS MATERIALIZED (${vis}),` : sql``}
-      x AS (
-        SELECT pe.tid, pe.usd, rl.oid AS roid, rl.job_function AS jf,
+      x AS MATERIALIZED (
+        SELECT pe.tid, pe.usd, pe.priced, pe.unpriced, rl.oid AS roid, rl.job_function AS jf,
+               ${parent ? sql`EXISTS (SELECT 1 FROM reporting_line_chain lc WHERE lc.descendant_oid = rl.oid AND lc.ancestor_oid = ${parent}::text)` : sql`FALSE`} AS under,
                -- why(provider): a guest is in the directory but holds no reporting line (reporting_line_guest, oids only); an identity minted from billing or a first enrolment carries a synthetic oid (bill: or provisional:) and has not met a directory account yet. Neither is "not in the directory".
                (rg.oid IS NOT NULL) AS guest,
                (pe.prov OR pe.raw_oid ~ '^(provisional|bill):') AS unmatched,
@@ -168,13 +201,14 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
         LEFT JOIN reporting_line rl ON rl.oid = pe.eoid
         LEFT JOIN reporting_line_guest rg ON rg.oid = pe.eoid
       )
-      SELECT COALESCE(SUM(usd) FILTER (WHERE tid IS NULL), 0)::text AS untied,
-             COALESCE(SUM(usd) FILTER (WHERE tid IS NOT NULL AND roid IS NULL AND NOT guest AND NOT unmatched), 0)::text AS not_in_dir,
-             COALESCE(SUM(usd) FILTER (WHERE tid IS NOT NULL AND roid IS NULL AND guest), 0)::text AS guests,
-             COALESCE(SUM(usd) FILTER (WHERE tid IS NOT NULL AND roid IS NULL AND NOT guest AND unmatched), 0)::text AS unmatched,
-             COALESCE(SUM(usd) FILTER (WHERE roid IS NOT NULL AND NOT placed), 0)::text AS out_of_scope,
-             COALESCE(SUM(usd) FILTER (WHERE roid IS NOT NULL AND jf IS NULL), 0)::text AS no_jf,
-             COALESCE(SUM(usd) FILTER (WHERE roid IS NOT NULL AND roid = ${parent}::text), 0)::text AS own,
+      SELECT ${group('untied', sql`tid IS NULL`)},
+             ${group('not_in_dir', sql`tid IS NOT NULL AND roid IS NULL AND NOT guest AND NOT unmatched`)},
+             ${group('guests', sql`tid IS NOT NULL AND roid IS NULL AND guest`)},
+             ${group('unmatched', sql`tid IS NOT NULL AND roid IS NULL AND NOT guest AND unmatched`)},
+             ${group('out_of_scope', sql`roid IS NOT NULL AND NOT placed`)},
+             ${group('no_jf', sql`roid IS NOT NULL AND jf IS NULL`)},
+             ${group('own', sql`roid IS NOT NULL AND roid = ${parent}::text`)},
+             ${group('listed', listed)},
              COALESCE(SUM(usd), 0)::text AS total,
              (SELECT built_at::text FROM reporting_line_setting) AS built_at,
              (SELECT people FROM reporting_line_setting) AS people,
@@ -184,11 +218,11 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
              (SELECT CASE WHEN top_oid IS NOT NULL THEN read_cadence END FROM org_setup_setting WHERE id) AS check_cadence,
              ${
                billed
-                 ? // why(provider): "derived" is a fact about the bill, not about this scope, the same rule as the billed axis (billed-axis.ts derivedInWindow): has any chargeable bill row been derived for the window? Then an empty scope truly has none-in-scope; if not, it is "no data yet". Exempt rows and every Copilot lane are not in v_finance_bill_chargeback, so they never count. A boolean only, never another scope's money; EXISTS stops at the first row of the window.
-                   sql`EXISTS (SELECT 1 FROM v_finance_bill_chargeback WHERE bill_usd IS NOT NULL
-                                 AND period_date >= ${startDate}::date AND period_date < ${endDate}::date)`
+                 ? // why(provider): "derived" is a fact about the bill, not about this scope, the same rule as the billed axis (billed-axis.ts derivedInWindow): has any per-person charge been derived for the window? A boolean only, never another scope's money.
+                   billExistsSql({ basis: 'charged', held: 'person', window: { from: startDate, to: endDate } })
                  : sql`TRUE`
-             } AS derived
+             } AS derived,
+             ${billed ? billExistsSql({ basis: 'charged', provider: OPENAI_BILL_PROVIDER, window: { from: startDate, to: endDate } }) : sql`FALSE`} AS openai
       FROM x`)),
   ]
   const sp = specialsRows[0]
@@ -222,16 +256,17 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
     }
   }
 
-  const untied = num(sp?.untied)
+  const untied = chargeOf(sp?.untied, sp?.untied_priced, sp?.untied_unpriced)
   // why(invariant): each reason has its own row and the reasons are disjoint (guest / not yet matched / no roster row / roster row outside the scope / roster row without a job function), so the rows still add to the total.
   // why(invariant): the usage source has no row without a person (usage_rollup_daily.teammate_id is NOT NULL, drizzle/schema/attribution.ts:148), so "no person" exists only in the billed lens, as Not tied to a person.
-  const notInDirUsd = num(sp?.not_in_dir)
-  const guestUsd = num(sp?.guests)
-  const unmatchedUsd = num(sp?.unmatched)
-  const outsideScopeUsd = axis === 'manager' ? num(sp?.out_of_scope) : 0
-  const noJobFunctionUsd = axis === 'job-function' ? num(sp?.no_jf) : 0
-  const notTiedUsd = billed ? untied + pooledUsd : 0
-  const ownUsd = axis === 'manager' && parent ? num(sp?.own) : 0
+  const none = knownCharge(0)
+  const notInDir = chargeOf(sp?.not_in_dir, sp?.not_in_dir_priced, sp?.not_in_dir_unpriced)
+  const guests = chargeOf(sp?.guests, sp?.guests_priced, sp?.guests_unpriced)
+  const unmatched = chargeOf(sp?.unmatched, sp?.unmatched_priced, sp?.unmatched_unpriced)
+  const outsideScope = axis === 'manager' ? chargeOf(sp?.out_of_scope, sp?.out_of_scope_priced, sp?.out_of_scope_unpriced) : none
+  const noJobFunction = axis === 'job-function' ? chargeOf(sp?.no_jf, sp?.no_jf_priced, sp?.no_jf_unpriced) : none
+  const notTied = billed ? addCharges(untied, knownCharge(pooledUsd)) : none
+  const own = axis === 'manager' && parent ? chargeOf(sp?.own, sp?.own_priced, sp?.own_unpriced) : none
 
   // why(security): with a visible set, each named person's parent is their nearest ancestor inside it (vp), so the chart never steps through someone the viewer may not see.
   const perPerson =
@@ -246,7 +281,7 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
                  (SELECT ch.ancestor_oid FROM reporting_line_chain ch JOIN vis a ON a.oid = ch.ancestor_oid
                    WHERE ch.descendant_oid = v.oid AND ch.depth > 0 ORDER BY ch.depth ASC LIMIT 1) AS vparent
           FROM vis v)
-        SELECT c.oid AS key, c.display_name AS label, c.display_name AS search, SUM(pe.usd) AS usd,
+        SELECT c.oid AS key, c.display_name AS label, c.display_name AS search, SUM(pe.usd) AS usd, bool_and(pe.priced) AS priced, SUM(pe.unpriced) AS unpriced,
                EXISTS (SELECT 1 FROM vp k WHERE k.vparent = c.oid) AS has_reports
         FROM pe
         JOIN reporting_line_chain ch ON ch.descendant_oid = pe.eoid
@@ -254,75 +289,78 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
         JOIN reporting_line c ON c.oid = vp.oid
         WHERE vp.vparent IS NOT DISTINCT FROM ${parent}::text
         GROUP BY c.oid, c.display_name
-        HAVING SUM(pe.usd) <> 0`
+        HAVING SUM(pe.usd) <> 0 OR NOT bool_and(pe.priced) OR SUM(pe.unpriced) <> 0`
         : sql`
         WITH pt AS (${source}),
         ${PERSON_ROWS}
-        SELECT c.oid AS key, c.display_name AS label, c.display_name AS search, SUM(pe.usd) AS usd,
+        SELECT c.oid AS key, c.display_name AS label, c.display_name AS search, SUM(pe.usd) AS usd, bool_and(pe.priced) AS priced, SUM(pe.unpriced) AS unpriced,
                EXISTS (SELECT 1 FROM reporting_line k WHERE k.parent_oid = c.oid) AS has_reports
         FROM pe
         JOIN reporting_line_chain ch ON ch.descendant_oid = pe.eoid
         JOIN reporting_line c ON c.oid = ch.ancestor_oid
         WHERE c.parent_oid IS NOT DISTINCT FROM ${parent}::text
         GROUP BY c.oid, c.display_name
-        HAVING SUM(pe.usd) <> 0`
+        HAVING SUM(pe.usd) <> 0 OR NOT bool_and(pe.priced) OR SUM(pe.unpriced) <> 0`
       : sql`
         WITH pt AS (${source}),
         ${PERSON_ROWS}
         SELECT ${JOB_FUNCTION_KEY_PREFIX}::text || rl.job_function AS key, rl.job_function AS label,
-               rl.job_function AS search, SUM(pe.usd) AS usd, FALSE AS has_reports
+               rl.job_function AS search, SUM(pe.usd) AS usd, bool_and(pe.priced) AS priced, SUM(pe.unpriced) AS unpriced, FALSE AS has_reports
         FROM pe
         JOIN reporting_line rl ON rl.oid = pe.eoid
         WHERE rl.job_function IS NOT NULL
         GROUP BY rl.job_function
-        HAVING SUM(pe.usd) <> 0`
+        HAVING SUM(pe.usd) <> 0 OR NOT bool_and(pe.priced) OR SUM(pe.unpriced) <> 0`
   const page = await fetchPeoplePage(tx, perPerson, pageReq, { carryRow: true })
 
-  type Special = { key: string; label: string; note: string; usd: number }
+  type Special = { key: string; label: string; note: string; charge: Charge }
   const specials: Special[] = []
   if (axis === 'manager' && parent) {
-    if (ownUsd !== 0) {
+    if (own.usd !== 0) {
       const name = trail[trail.length - 1]!.label
-      specials.push({ key: `${OWN_SPEND_KEY_PREFIX}${parent}`, label: ownSpendLabel(name), note: `${name}’s own usage, not their reports’.`, usd: ownUsd })
+      specials.push({ key: `${OWN_SPEND_KEY_PREFIX}${parent}`, label: ownSpendLabel(name), note: `${name}’s own usage, not their reports’.`, charge: own })
     }
   } else {
     // why(invariant): a reason that holds no spend has no row, so every row on screen is a true statement about someone.
-    if (guestUsd !== 0) specials.push({ key: GUEST_ACCOUNTS_KEY, label: GUEST_ACCOUNTS_LABEL, note: GUEST_ACCOUNTS_NOTE, usd: guestUsd })
-    if (unmatchedUsd !== 0) specials.push({ key: NOT_MATCHED_KEY, label: NOT_MATCHED_LABEL, note: NOT_MATCHED_NOTE, usd: unmatchedUsd })
-    if (notInDirUsd !== 0) specials.push({ key: NOT_IN_DIRECTORY_KEY, label: NOT_IN_DIRECTORY_LABEL, note: NOT_IN_DIRECTORY_NOTE, usd: notInDirUsd })
-    if (outsideScopeUsd !== 0) specials.push({ key: OUTSIDE_SCOPE_KEY, label: OUTSIDE_SCOPE_LABEL, note: OUTSIDE_SCOPE_NOTE, usd: outsideScopeUsd })
-    if (noJobFunctionUsd !== 0) specials.push({ key: NO_JOB_FUNCTION_KEY, label: NO_JOB_FUNCTION_LABEL, note: NO_JOB_FUNCTION_NOTE, usd: noJobFunctionUsd })
+    if (guests.usd !== 0) specials.push({ key: GUEST_ACCOUNTS_KEY, label: GUEST_ACCOUNTS_LABEL, note: GUEST_ACCOUNTS_NOTE, charge: guests })
+    if (unmatched.usd !== 0) specials.push({ key: NOT_MATCHED_KEY, label: NOT_MATCHED_LABEL, note: NOT_MATCHED_NOTE, charge: unmatched })
+    if (notInDir.usd !== 0) specials.push({ key: NOT_IN_DIRECTORY_KEY, label: NOT_IN_DIRECTORY_LABEL, note: NOT_IN_DIRECTORY_NOTE, charge: notInDir })
+    if (outsideScope.usd !== 0) specials.push({ key: OUTSIDE_SCOPE_KEY, label: OUTSIDE_SCOPE_LABEL, note: OUTSIDE_SCOPE_NOTE, charge: outsideScope })
+    if (noJobFunction.usd !== 0) specials.push({ key: NO_JOB_FUNCTION_KEY, label: NO_JOB_FUNCTION_LABEL, note: NO_JOB_FUNCTION_NOTE, charge: noJobFunction })
   }
-  if (billed && topLevel) specials.push({ key: NOT_TIED_KEY, label: NOT_TIED_LABEL, note: NOT_TIED_NOTE, usd: notTiedUsd })
+  if (billed && topLevel) specials.push({ key: NOT_TIED_KEY, label: NOT_TIED_LABEL, note: NOT_TIED_NOTE, charge: notTied })
 
-  const specialsUsd = specials.reduce((a, s) => a + s.usd, 0)
-  const headlineUsd = page.meta.totalUsd + specialsUsd
+  // why(invariant): the page holds only some of the groups, so whether every group in the list has a price is read with the reasons above (listed), over everyone the list can hold.
+  const headline = addCharges(chargeOf(page.meta.totalUsd, sp?.listed_priced, sp?.listed_unpriced), ...specials.map((s) => s.charge))
+  const headlineUsd = headline.usd
   const spendClass = billed ? spendClassForMeasure('billed') : ('indicative' as const)
-  const share = (usd: number) => (headlineUsd > 0 ? usd / headlineUsd : 0)
+  const share = (usd: number | null) => (headlineUsd !== null && headlineUsd > 0 ? (usd ?? 0) / headlineUsd : 0)
 
-  const named: DriverRow[] = page.rows.map((r) => {
-    const carried = (r.detail ?? {}) as { has_reports?: boolean }
-    const usd = Number(r.usd)
+  const named: ReportingLineRow[] = page.rows.map((r) => {
+    const carried = (r.detail ?? {}) as { has_reports?: boolean; priced?: boolean; unpriced?: number }
+    const charge = chargeOf(r.usd, carried.priced, carried.unpriced)
     return {
       key: r.key,
       label: r.label ?? r.key,
-      usd,
-      sharePct: share(usd),
+      usd: charge.usd,
+      ...incompleteFlag(charge),
+      sharePct: share(charge.usd),
       spendClass,
       ...(billed ? {} : { indicativeReason: 'usage-not-yet-billed' as const }),
       ...(axis === 'manager' && carried.has_reports ? { dims: { has_reports: 'true' } } : {}),
     }
   })
   const showSpecials = !pageReq.after && !pageReq.q
-  const rows: DriverRow[] = [
+  const rows: ReportingLineRow[] = [
     ...named,
     ...(showSpecials
       ? specials.map((s) => ({
           key: s.key,
           label: s.label,
           note: s.note,
-          usd: s.usd,
-          sharePct: share(s.usd),
+          usd: s.charge.usd,
+          ...incompleteFlag(s.charge),
+          sharePct: share(s.charge.usd),
           spendClass,
           ...(billed ? {} : { indicativeReason: 'usage-not-yet-billed' as const }),
         }))
@@ -333,7 +371,8 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
     ...page.meta,
     total: page.meta.total + specials.length,
     matched: page.meta.matched + (pageReq.q ? 0 : specials.length),
-    totalUsd: headlineUsd,
+    // why(invariant): the list's own arithmetic, so 0 beside a null headline means nothing in it has a price.
+    totalUsd: headlineUsd ?? 0,
   }
 
   const directoryRead = num(sp?.people) > 0
@@ -346,7 +385,10 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
     const availability: BilledLaneAvailability =
       headlineUsd !== 0 || pooledPresent ? 'present' : sp?.derived ? 'none-in-scope' : 'no-data-yet'
     billedLane = { availability, billedUsd: headlineUsd, consumptionUsd: 0, arms: [] }
-    chargebackCoverage = { providers: ['anthropic', ...(pooledPresent ? [GITHUB_POOLED] : [])], gaps }
+    chargebackCoverage = {
+      providers: ['anthropic', ...(pooledPresent ? [GITHUB_POOLED] : []), ...(sp?.openai ? [OPENAI_BILL_PROVIDER] : [])],
+      gaps,
+    }
   }
 
   return {
@@ -354,6 +396,7 @@ export async function fetchReportingLines(tx: Tx, req: ReportingLineRequest): Pr
     lens: billed ? 'chargeback' : 'usage',
     rows,
     headlineUsd,
+    ...incompleteFlag(headline),
     people,
     parent: parent ? trail[trail.length - 1]! : null,
     trail,

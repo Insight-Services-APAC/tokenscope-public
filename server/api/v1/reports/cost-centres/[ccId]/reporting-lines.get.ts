@@ -57,7 +57,7 @@ export default defineEventHandler(async (event) => {
     ],
     () =>
       withRequestRls(event, (tx) => {
-        // why(security): the billed lens clamps to this one Business Unit's own charge rows, the same predicate the unit's Charged figure reads (v_finance_bill_chargeback and the pooled Copilot view, both by cost_owning_unit_id).
+        // why(security): the billed lens clamps to this one Business Unit's own charge rows, the same predicate the unit's Charged figure reads (per-person and pooled bill lines, both by cost_owning_unit_id).
         const financeScope = clampedFinance(sql`u.cost_owning_unit_id = ${cc.id}::uuid`)
         return fetchReportingLines(tx, {
           axis: query.axis,

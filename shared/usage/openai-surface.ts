@@ -41,6 +41,26 @@ export interface CodexProviderRemainder {
   tokens: number | null
 }
 
+export const OPENAI_BILL_OTHER = 'openai-other'
+export const OPENAI_BILL_UNSPLIT = 'openai-unsplit'
+export const OPENAI_BILL_UNMATCHED = 'openai-unmatched'
+// why(invariant): the products a line of OpenAI's bill can carry (migration 0275).
+export const OPENAI_BILL_PRODUCTS = [CODEX_TOOL, OPENAI_BILL_OTHER, OPENAI_BILL_UNSPLIT, OPENAI_BILL_UNMATCHED] as const
+
+export const OPENAI_BILL_LABELS: Readonly<Record<string, string>> = {
+  [OPENAI_BILL_OTHER]: 'OpenAI (other products)',
+  [OPENAI_BILL_UNSPLIT]: 'OpenAI (product not given)',
+  [OPENAI_BILL_UNMATCHED]: 'OpenAI (not matched to a person)',
+}
+
+// why(invariant): the same products inside OpenAI's own row, where its name is already said.
+export const OPENAI_BILL_ROW_LABELS: Readonly<Record<(typeof OPENAI_BILL_PRODUCTS)[number], string>> = {
+  [CODEX_TOOL]: 'Codex',
+  [OPENAI_BILL_OTHER]: 'ChatGPT and Work',
+  [OPENAI_BILL_UNSPLIT]: 'Product not given',
+  [OPENAI_BILL_UNMATCHED]: 'Not matched to a person',
+}
+
 export const openaiSurfaceAdapter = {
   provider: OPENAI_LANE,
   lanes: [{ id: OPENAI_LANE, label: CODEX_LABEL, tools: [CODEX_TOOL] }],

@@ -4,7 +4,8 @@ import UiButton from '../ui/Button.vue'
 import type { RepoGroup, RepoGroupBindResult } from '#shared/projects/repo-group'
 import type { MyProjectOption } from '../../composables/useMyProjects'
 import { apiErrorDetail } from '../../composables/useApiError'
-import { clientMeta, fmtSessionSpan, fmtUsd } from '../../composables/useFormat'
+import { clientMeta, fmtSessionSpan } from '../../composables/useFormat'
+import { worklistAmount } from '../usage/tool-amount'
 import { useViewerZone } from '../../composables/useViewerZone'
 import type { WorklistSession } from '#shared/schemas/worklist'
 
@@ -30,7 +31,7 @@ const sessionLine = (s: WorklistSession) =>
     fmtSessionSpan(s.session_first, s.session_last, timeZone.value, { utcLabel: !isLocal.value }),
     clientMeta(s.tool).name,
     s.device_name,
-    fmtUsd(s.cost_usd),
+    worklistAmount(s.cost_usd, undefined, s.price_incomplete === true),
   ]
     .filter(Boolean)
     .join(' · ')

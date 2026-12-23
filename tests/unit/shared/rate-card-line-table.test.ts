@@ -55,6 +55,13 @@ describe('rateLineTable', () => {
     line('claude-haiku-5-5', 'cache-write', '0.12500000'),
   ]
 
+  it('puts models with a hand-set price first, one such price being enough, and the model-less lines last even when set by hand', () => {
+    const auto = card.map((l) => ({ ...l, hand_set_at: l.model === null ? '2026-01-01' : null }))
+    expect(rateLineTable(auto).rows.map((r) => r.key)).toEqual(['claude-haiku-5-5', 'claude-opus-5-5', ''])
+    const set = auto.map((l) => (l.model === 'claude-opus-5-5' && l.unit === 'output' ? { ...l, hand_set_at: '2026-12-03' } : l))
+    expect(rateLineTable(set).rows.map((r) => r.key)).toEqual(['claude-opus-5-5', 'claude-haiku-5-5', ''])
+  })
+
   it('puts the four token units in order as columns, per 1M tokens', () => {
     const t = rateLineTable(card)
     expect(t.units.map((u) => u.label)).toEqual(['Input', 'Output', 'Cache read', 'Cache write'])

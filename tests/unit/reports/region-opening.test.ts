@@ -27,6 +27,16 @@ describe('regionOpeningSentence', () => {
     )
   })
 
+  it('names no share while a group in it can still change, even when the total is known', () => {
+    const groups = [{ label: 'North', value: 70 }, { label: 'South', value: 20 }, { label: 'Not in a unit', value: 10, isDefault: true }]
+    const known: RegionOpeningInput = { ...base, lens: 'chargeback', totalUsd: 100, groups }
+    expect(regionOpeningSentence(known)).toContain('One Business Unit makes up 70% of it')
+    for (const at of [0, 1, 2]) {
+      expect(regionOpeningSentence({ ...known, groups: groups.map((g, n) => (n === at ? { ...g, incomplete: true } : g)) })).not.toContain('makes up')
+      expect(regionOpeningSentence({ ...known, groups: groups.map((g, n) => (n === at ? { ...g, value: null } : g)) })).not.toContain('makes up')
+    }
+  })
+
   it('says nothing about change for a range', () => {
     const s = regionOpeningSentence({ ...base, range: { from: '2026-11-03', to: '2026-11-20' }, changePct: null, monthToDate: false })
     expect(s).toContain('from 2026-11-03 to 2026-11-20')

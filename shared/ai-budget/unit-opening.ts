@@ -1,4 +1,4 @@
-import { isPlatformAdmin } from '../auth/roles'
+import { isAdminRole } from '../auth/roles'
 import type { BudgetToolKey } from '../schemas/ai-budget'
 import type { UnitForecastDay } from './unit-forecast'
 import { m365IncompleteNote } from '../usage/microsoft-surface'
@@ -418,10 +418,9 @@ export function askSummary(r: AskManagerResult): string {
   return r.asked === 1 ? 'Asked the manager.' : `Asked ${r.asked} managers.`
 }
 
-// why(rbac): the people at a Microsoft limit are named to a platform admin, or an admin inside the unit's own region (the named-people route's rule), whether or not that admin also owns the unit.
-export function canSeeUnitLimits(session: { role: string; regionId: string | null }, unitRegionId: string, microsoftOn: boolean): boolean {
-  if (!microsoftOn) return false
-  return isPlatformAdmin(session.role) || (session.role === 'admin' && session.regionId === unitRegionId)
+// why(rbac): the people at a Microsoft limit are named to an admin of any region (the named-people route's rule), whether or not that admin also owns the unit.
+export function canSeeUnitLimits(session: { role: string }, microsoftOn: boolean): boolean {
+  return microsoftOn && isAdminRole(session.role)
 }
 
 // why(invariant): the Needs card and the manager notice both total a project the way the budget alert does: the live total of all the project's usage by anyone in any unit. The project page reads a settled rollup, which can be ahead of or behind the live total while assigned usage is still being worked out, so both say so, in the page's own words.

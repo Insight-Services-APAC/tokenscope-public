@@ -184,6 +184,11 @@ cost_usd = (nano_aiu / 1e9) × COPILOT_AI_CREDIT_USD   // COPILOT_AI_CREDIT_USD 
 ```
 
 - Priced once on the `input` token-type record; output/cache records get `cost_usd = 0`.
+- Copilot's `inputTokens` is the whole prompt, cache reads and writes included. TokenScope takes the cache tokens off
+  when it reads the call, so `input` means fresh input for every tool. The count as sent stays in the row's
+  `metadata.input_tokens_reported`. An `input` row can hold 0 tokens: it still carries the call's credits. Rows stored before the version that does this are
+  corrected by the `aggregate-rollup` worker, a week a run. If you roll back to an older version and then upgrade again, delete the
+  `copilot-fresh-input` row of `kv_store` (mount `usage-rollup`), so the rows the older version wrote are corrected too.
 - `rateCardId` / `rateCardVersion` are `NULL` for Copilot rows.
 - `fidelityTier = 'tier-2'`, `costBasis = 'telemetry-only'` (indicative).
 
@@ -224,7 +229,7 @@ Most of `scripts/` is vendored verbatim from `plugin/scripts/` by
 copy is stale. The skills reuse the same MCP tools (`provision_emit`,
 `my_usage`, `list_my_projects`, `resolve_repo_project`, `tag_session`,
 `list_untagged`, `accept_suggestions`) as the Claude Code prompts, and the `tag`
-skill accepts the suggested projects for everything waiting, as Home does;
+skill accepts the suggested projects for everything waiting, as My usage does;
 `tokenscope-setup` passes `tool: 'copilot-cli'` to
 `provision_emit`. The plugin's skill files are generated from the same skill
 sources as the server's MCP prompts, so the two never drift apart.

@@ -44,7 +44,7 @@ const DYNAMIC_TYPES = [
 function typesInSource(src: string, found: Set<string> = new Set()): Set<string> {
   for (const m of src.matchAll(/eventType:\s*'([a-z0-9_-]+)'/g)) found.add(m[1]!)
   for (const m of src.matchAll(/_EVENT\s*=\s*'([a-z0-9_-]+)'/g)) found.add(m[1]!)
-  for (const m of src.matchAll(/\baudit\([^'\n]*'([a-z][a-z0-9_]*-[a-z0-9_-]+)'/g)) found.add(m[1]!)
+  for (const m of src.matchAll(/\baudit(?:MicrosoftRead)?\([^'\n]*'([a-z][a-z0-9_]*-[a-z0-9_-]+)'/g)) found.add(m[1]!)
   return found
 }
 
@@ -71,6 +71,7 @@ describe('audit event catalog (#840)', () => {
     expect(types.size).toBeGreaterThan(120)
     expect(types.has('attribution-org-unclassified')).toBe(true)
     expect(types.has('teammate-org-unit-changed')).toBe(true)
+    expect(types.has('microsoft-idle-seats-opened')).toBe(true)
   })
 
   it('gives every entry a known area and a sentence that is plain text', () => {

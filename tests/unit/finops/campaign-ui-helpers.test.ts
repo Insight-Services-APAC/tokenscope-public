@@ -283,7 +283,7 @@ describe('campaign form', () => {
       body.campaign.target = { value: 0, byDay: 90 }
       const initial = formFromSummary(body.campaign)
       expect(initial.targetText, measure).toBe('0')
-      expect(formErrors(initial, initial), measure).toEqual({})
+      expect(formErrors(initial), measure).toEqual({})
       expect(toPatch({ ...initial, name: 'Renamed' }, initial, true), measure).toEqual({ name: 'Renamed' })
       expect(toInput(initial)?.target, measure).toEqual({ value: 0, byDay: 90 })
     }
@@ -308,15 +308,14 @@ describe('campaign form', () => {
     )
   })
 
-  it('keeps a reporting line whose manager is hidden: valid while unchanged, and never sent back', () => {
+  it('keeps a reporting line through the edit form, and refuses one that lost its manager', () => {
     const body = detailBody()
-    body.campaign.audience = { kind: 'group', managerOid: null }
+    body.campaign.audience = { kind: 'group', managerOid: 'oid-1' }
     const initial = formFromSummary(body.campaign)
-    expect(initial.audienceId).toBe('')
-    expect(formErrors(initial, initial)).toEqual({})
-    expect(toPatch({ ...initial, ask: 'Clear between tasks.' }, initial, true)).toEqual({ ask: 'Clear between tasks.' })
+    expect(initial.audienceId).toBe('oid-1')
+    expect(formErrors(initial)).toEqual({})
     expect(toPatch({ ...initial, ask: 'Clear between tasks.' }, initial, false)).toEqual({ ask: 'Clear between tasks.' })
-    expect(formErrors({ ...initial, audienceKind: 'unit' }, initial).audienceId).toBe('Choose who the campaign is for.')
+    expect(formErrors({ ...initial, audienceId: '' }).audienceId).toBe('Choose who the campaign is for.')
   })
 
   it('fills the edit form from a campaign, with the share target in percent', () => {

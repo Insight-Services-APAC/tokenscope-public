@@ -90,10 +90,10 @@ describe('ProjectAssignmentsCard', () => {
     expect(text(row)).toContain('Change waiting')
   })
 
-  it('"Assign people" links to the editor on this project, for someone who may assign', () => {
+  it('"Assign people" links to the editor on this project, for someone who may assign, with no card while nobody is assigned', () => {
     const w = mountCard({ lines: [], canAssign: true, runsProject: false, projectEnded: false })
     expect(w.find('[data-testid="project-assign-people"]').attributes('href')).toBe(`/assignments?assign=1&project=${PROJECT}`)
-    expect(w.find('[data-testid="project-assignments-none"]').exists()).toBe(true)
+    expect(w.find('[data-testid="project-assignments"]').exists()).toBe(false)
   })
 
   it('an ended project offers no "Assign people", and still shows its assignments', () => {

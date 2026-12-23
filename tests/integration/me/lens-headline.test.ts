@@ -188,24 +188,24 @@ describe('the chargeback figure (§B cost of record, per teammate)', () => {
   })
 
   it('totals only this teammate’s chargeable Anthropic bill, month to date', async () => {
-    expect(Number(await getMyChargeableMtd(t.db, teammateId, NOW))).toBeCloseTo(6.12, 2)
+    expect(Number((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)).toBeCloseTo(6.12, 2)
   })
 
   it('excludes chargeback-exempt rows — NFR is showback, never a charge', async () => {
-    expect(Number(await getMyChargeableMtd(t.db, teammateId, NOW))).toBeLessThan(500)
+    expect(Number((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)).toBeLessThan(500)
   })
 
   it('excludes the GitHub lanes — Copilot §B is pooled per Business Unit, not per person', async () => {
-    expect(Number(await getMyChargeableMtd(t.db, teammateId, NOW))).toBeLessThan(250)
+    expect(Number((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)).toBeLessThan(250)
   })
 
   it("never totals another teammate's bill", async () => {
-    expect(Number(await getMyChargeableMtd(t.db, otherTeammateId, NOW))).toBeCloseTo(999, 2)
-    expect(Number(await getMyChargeableMtd(t.db, teammateId, NOW))).toBeCloseTo(6.12, 2)
+    expect(Number((await getMyChargeableMtd(t.db, otherTeammateId, NOW)).usd)).toBeCloseTo(999, 2)
+    expect(Number((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)).toBeCloseTo(6.12, 2)
   })
 
   it('is month-TO-DATE: a row dated later this month is not spent yet', async () => {
-    expect(Number(await getMyChargeableMtd(t.db, teammateId, NOW))).toBeCloseTo(6.12, 2)
+    expect(Number((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)).toBeCloseTo(6.12, 2)
   })
 })
 
@@ -241,7 +241,7 @@ describe('buildMeHeadline — one figure, and everything beside it derived from 
 
   it('the chargeback headline IS the chargeable read — not a re-labelled usage figure', async () => {
     const h = await headline('chargeback', '6846.35')
-    expect(h.mtd_usd).toBe(await getMyChargeableMtd(t.db, teammateId, NOW))
+    expect(h.mtd_usd).toBe((await getMyChargeableMtd(t.db, teammateId, NOW)).usd)
   })
 })
 
@@ -392,7 +392,7 @@ describe('the endpoints actually honour ?lane (the wiring, not just the seam)', 
     const resp = await homeHandler(ev(sess(), '/api/v1/me/home'))
     expect(resp.headline.lane).toBe('usage')
     expect(resp.headline.quota).not.toBeNull()
-    expect(resp.headline.mtd_usd).toBe(Number(resp.total_cost_usd).toFixed(2))
+    expect(Number(resp.headline.mtd_usd)).toBeCloseTo(Number(resp.total_cost_usd) + Number(resp.unallocated.total_cost_usd), 2)
     expect(resp.disclosure.declared_personal.map((d) => d.tool)).toContain('claude-code')
   })
 
@@ -400,8 +400,8 @@ describe('the endpoints actually honour ?lane (the wiring, not just the seam)', 
     const resp = await homeHandler(ev(sess(), '/api/v1/me/home?lane=chargeback'))
     expect(resp.headline.lane).toBe('usage')
     expect(resp.headline.quota).not.toBeNull()
-    expect(Number(resp.headline.mtd_usd)).toBeCloseTo(CURRENT_ATTRIBUTED, 2)
-    expect(CURRENT_CHARGEABLE).not.toBeCloseTo(CURRENT_ATTRIBUTED, 2)
+    expect(Number(resp.headline.mtd_usd)).toBeCloseTo(CURRENT_ATTRIBUTED + CURRENT_UNALLOCATED, 2)
+    expect(CURRENT_CHARGEABLE).not.toBeCloseTo(CURRENT_ATTRIBUTED + CURRENT_UNALLOCATED, 2)
   })
 
   it('/me/usage DOES carry the lane — the capability moved, it was not dropped', async () => {
@@ -411,7 +411,7 @@ describe('the endpoints actually honour ?lane (the wiring, not just the seam)', 
     expect(Number(resp.headline.mtd_usd)).toBeCloseTo(CURRENT_CHARGEABLE, 2)
   })
 
-  it('the two surfaces headline DIFFERENT sums, and each is the right one (ADR 0012 1a)', async () => {
+  it('the two surfaces measure the quota on the SAME sum, all of the usage, while Home still ships the split (ADR 0012 1a)', async () => {
     const homeResp = await homeHandler(ev(sess(), '/api/v1/me/home'))
     const usageResp = await usageHandler(ev(sess(), '/api/v1/me/usage'))
 
@@ -419,11 +419,10 @@ describe('the endpoints actually honour ?lane (the wiring, not just the seam)', 
     const unallocated = Number(homeResp.unallocated.total_cost_usd)
     expect(unallocated).toBeGreaterThan(0)
 
-    expect(Number(homeResp.headline.mtd_usd)).toBeCloseTo(budgeted, 2)
-    expect(Number(usageResp.headline.mtd_usd)).toBeCloseTo(budgeted + unallocated, 2)
-    expect(Number(usageResp.headline.mtd_usd)).toBeGreaterThan(
-      Number(homeResp.headline.mtd_usd),
-    )
+    expect(Number(homeResp.headline.mtd_usd)).toBeCloseTo(budgeted + unallocated, 2)
+    expect(usageResp.headline.mtd_usd).toBe(homeResp.headline.mtd_usd)
+    expect(usageResp.headline.quota).toEqual(homeResp.headline.quota)
+    expect(Number(usageResp.headline.mtd_usd)).toBeGreaterThan(budgeted)
   })
 
   it('the quota denominator contains the allowance the numerator now covers (1a)', async () => {

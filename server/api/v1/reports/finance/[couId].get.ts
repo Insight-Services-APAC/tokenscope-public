@@ -12,6 +12,7 @@ import { resolveReportWindow, DATE_REGEX } from '../../../../reporting/params'
 import {
   resolveFinanceCou,
   fetchAnthropicCharges,
+  fetchOpenAiUnitCharge,
   fetchCopilotPool,
   fetchFinanceProjectOverlay,
   fetchOverageDrivers,
@@ -23,6 +24,7 @@ import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { copilotChargebackEnabled, copilotFinanceMode } from '../../../../reports/copilot-mode'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
 import type { ReportMeta } from '../../../../../shared/reports/types'
+import { addCharges, incompleteFlag, knownCharge } from '../../../../usage/spend/charge'
 
 const Query = z.object({
   month: z.string().regex(MONTH_REGEX).optional(),
@@ -69,7 +71,12 @@ export default defineEventHandler(async (event) => {
         : null
 
     const copilotChargeableUsd = pool.licenseNetUsd + pool.overageNetUsd
-    const chargeableUsd = anthropic.totalUsd + (copilotChargeback ? copilotChargeableUsd : 0)
+    const openai = await fetchOpenAiUnitCharge(tx, cou.id, win)
+    const chargeable = addCharges(
+      knownCharge(anthropic.totalUsd),
+      openai && { usd: openai.chargeUsd, complete: openai.complete },
+      knownCharge(copilotChargeback ? copilotChargeableUsd : 0),
+    )
 
     const meta: ReportMeta = {
       month,
@@ -98,7 +105,9 @@ export default defineEventHandler(async (event) => {
         unclassifiedNetUsd: pool.unclassifiedNetUsd,
         unsettled: copilotChargeback && pool.unsettled,
       },
-      chargeableUsd,
+      ...(openai ? { openai } : {}),
+      chargeableUsd: chargeable.usd,
+      ...incompleteFlag(chargeable),
       projectOverlay,
       projectHeadlineUsd: anthropic.totalUsd,
       overageDrivers,

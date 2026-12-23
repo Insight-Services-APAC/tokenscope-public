@@ -1,6 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { GITHUB_CHARGEABLE_LANES } from '../../../shared/usage/github-surface'
 import { chargeToVendor, VENDOR_LABELS, VENDOR_LANES, type Vendor } from '../../../shared/usage/vendor'
 import { spendClassForMeasure } from '../../../shared/reports/provider-measure'
 import type {
@@ -9,6 +8,7 @@ import type {
   DriverRow,
 } from '../../../shared/reports/types'
 import type { UsageWindow } from '../params'
+import { billExistsSql, billRowsSql } from '../../usage/spend/billed'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -41,13 +41,6 @@ export const POOLED_CHARGEBACK_PROVIDER = 'github'
 
 export const POOLED_CHARGEBACK_ARM_ID = `${POOLED_CHARGEBACK_PROVIDER}:pooled-chargeback`
 
-function chargeableLanes(): SQL {
-  return sql.join(
-    GITHUB_CHARGEABLE_LANES.map((lane) => sql`${lane}`),
-    sql`, `,
-  )
-}
-
 function axisSelect(axis: PooledChargebackAxis): {
   key: SQL
   label: SQL
@@ -77,10 +70,10 @@ function axisSelect(axis: PooledChargebackAxis): {
       }
     case 'surface':
       return {
-        key: sql`u.tool`,
-        label: sql`u.tool`,
+        key: sql`u.product`,
+        label: sql`u.product`,
         join: sql``,
-        groupBy: sql`u.tool`,
+        groupBy: sql`u.product`,
         nullKey: 'other',
         nullLabel: VENDOR_LABELS.other,
       }
@@ -96,28 +89,19 @@ export async function fetchPooledChargebackArm(
   const startDate = range.startIso.slice(0, 10)
   const endDate = range.endIso.slice(0, 10)
   const { key, label, join, groupBy, nullKey, nullLabel } = axisSelect(axis)
-  const lanes = chargeableLanes()
+  const dim = axis === 'practice' ? 'unit' : axis === 'region' ? 'region' : 'product'
+  const pooled = { basis: 'charged', held: 'pool', chargeable: true, window: { from: startDate, to: endDate } } as const
 
   const grain = await tx.execute<{ key: string | null; label: string | null; value: string }>(sql`
     SELECT ${key}                                AS key,
            ${label}                              AS label,
-           COALESCE(SUM(u.charge_usd), 0)::text  AS value
-    FROM v_finance_copilot_pool_chargeback u
+           COALESCE(SUM(u.usd), 0)::text         AS value
+    FROM (${billRowsSql({ ...pooled, scope: { where: clamp }, groupBy: [dim] })}) u
     ${join}
-    WHERE ${clamp}
-      AND u.tool IN (${lanes})
-      AND u.period_month >= ${startDate}::date
-      AND u.period_month <  ${endDate}::date
     GROUP BY ${groupBy}`)
 
   // why(security): availability is deliberately unclamped and yields a boolean only, never another scope's money.
-  const derived = await tx.execute<{ present: boolean }>(sql`
-    SELECT TRUE AS present
-    FROM v_finance_copilot_pool_chargeback
-    WHERE tool IN (${lanes})
-      AND period_month >= ${startDate}::date
-      AND period_month <  ${endDate}::date
-    LIMIT 1`)
+  const derived = await tx.execute<{ present: boolean }>(sql`SELECT ${billExistsSql(pooled)} AS present`)
 
   const byKey = new Map<string, { label: string; usd: number }>()
   for (const r of grain) {
@@ -147,7 +131,7 @@ export async function fetchPooledChargebackArm(
     }))
 
   const availability: BilledLaneAvailability =
-    rows.length > 0 ? 'present' : [...derived].length > 0 ? 'none-in-scope' : 'no-data-yet'
+    rows.length > 0 ? 'present' : [...derived][0]?.present ? 'none-in-scope' : 'no-data-yet'
 
   return {
     id: POOLED_CHARGEBACK_ARM_ID,

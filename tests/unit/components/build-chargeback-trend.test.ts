@@ -25,7 +25,7 @@ describe('buildChargebackLaneTrend', () => {
     expect(b.series.map((s) => s.key)).toEqual(['claude', 'claude-ai'])
     for (const s of b.series) expect(s.data.map((p) => p.x)).toEqual(totals.map((t) => t.day))
     totals.forEach((t, i) => {
-      const sum = b.series.reduce((a, s) => a + s.data[i]!.y, 0)
+      const sum = b.series.reduce((a, s) => a + (s.data[i]!.y ?? 0), 0)
       expect(Math.round(sum * 100)).toBe(Math.round(t.chargeUsd * 100))
     })
   })
@@ -70,7 +70,7 @@ describe('buildChargebackLaneTrend', () => {
     const b = buildChargebackLaneTrend(manyLanes, manyTotals, null)
     expect(b.series).toHaveLength(MAX_CHART_LANES)
     expect(b.series.at(-1)!.key).toBe(FOLDED_LANE_ID)
-    const sum = b.series.reduce((a, s) => a + s.data[0]!.y, 0)
+    const sum = b.series.reduce((a, s) => a + (s.data[0]!.y ?? 0), 0)
     expect(Math.round(sum * 100)).toBe(45300)
     expect(b.folded.map((f) => f.lane)).toEqual([
       'claude-chrome',

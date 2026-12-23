@@ -28,6 +28,7 @@ import {
 } from './campaign-measures'
 import { readResultBody } from './campaign-result-body'
 import { listCampaignRows, lockCampaignRow, sameResultInputs, type CampaignRow } from './campaign-rows'
+import { failureClass } from '../workers/copilot-pool-bill'
 import { latestLeverDay } from './opportunities'
 import { snapshotPerson } from './snapshot'
 
@@ -197,9 +198,9 @@ export async function refreshCampaignResults(
   db: Db,
   clock: ServerClock,
   deadlineMs: number,
-): Promise<{ refreshed: number; peopleSnapshotted: number }> {
+): Promise<{ refreshed: number; peopleSnapshotted: number; campaignsFailed: number; firstFailure?: string }> {
   const rows = (await listCampaignRows(db)).filter((r) => r.archivedAt === null)
-  if (!rows.length) return { refreshed: 0, peopleSnapshotted: 0 }
+  if (!rows.length) return { refreshed: 0, peopleSnapshotted: 0, campaignsFailed: 0 }
   const cached = new Map(
     [
       ...(await db.execute<CachedRow>(sql`
@@ -223,20 +224,29 @@ export async function refreshCampaignResults(
   const failed = new Set<string>()
   let refreshed = 0
   let peopleSnapshotted = 0
+  let campaignsFailed = 0
+  let firstFailure: string | undefined
   for (const row of due) {
     if (Date.now() >= deadlineMs) break
+    const failedBefore = failed.size
     try {
       peopleSnapshotted += await backfillPeopleChanged(db, row, clock, deadlineMs, catalog, failed)
+      if (failed.size > failedBefore) {
+        campaignsFailed += 1
+        firstFailure ??= `Campaign ${row.name}: ${failed.size - failedBefore} person-days could not be written`
+      }
       if (Date.now() >= deadlineMs) break
       const result = await computeCampaignResult(db, row, clock)
       if (Date.now() >= deadlineMs) break
       if (await storeIfCurrent(db, row, result)) refreshed += 1
     } catch (err) {
+      if (failed.size === failedBefore) campaignsFailed += 1
+      firstFailure ??= `Campaign ${row.name}: ${failureClass(err)}`
       console.error('[finops-levers] campaign refresh failed', {
         campaignId: row.id,
         error: err instanceof Error ? err.message : String(err),
       })
     }
   }
-  return { refreshed, peopleSnapshotted }
+  return { refreshed, peopleSnapshotted, campaignsFailed, firstFailure }
 }

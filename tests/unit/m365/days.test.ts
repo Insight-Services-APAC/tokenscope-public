@@ -86,6 +86,15 @@ describe('daysToPull', () => {
     expect(days).not.toContain(TODAY)
   })
 
+  it('a day of the first window whose read failed is asked again after newer days arrived, also when older than 7 days', () => {
+    const held: HeldDay[] = Array.from({ length: M365_FIRST_PULL_DAYS }, (_, i) => addDays(TODAY, -(i + 1)))
+      .filter((day) => day !== '2026-11-04')
+      .map((day) => ({ day, state: 'complete', firstMissingAt: null }))
+    const days = daysToPull(TODAY, held, NOW)
+    expect(days).toContain('2026-11-04')
+    expect(days).toHaveLength(8)
+  })
+
   it('later runs: new days, the trailing 7, provisional and retryable missing days; complete old days are left', () => {
     const held: HeldDay[] = [
       { day: '2026-11-17', state: 'provisional', firstMissingAt: null },

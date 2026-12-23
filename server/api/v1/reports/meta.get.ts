@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm'
 import { requireAuth } from '../../../auth/rbac'
 import { withRequestRls } from '../../../db/request-rls'
 import { resolveReportAccess } from '../../../auth/report-scope'
+import { billRowsSql } from '../../../usage/spend/billed'
 import { aiBudgetScopeGrant, regionScopeGrant } from '../../../../shared/auth/report-visibility'
 import { providerStatesForMonth } from '../../../reports/settling'
 import { copilotFinanceMode } from '../../../reports/copilot-mode'
@@ -29,7 +30,7 @@ export default defineEventHandler(async (event) => {
       tx.execute<FloorRow>(sql`
         -- why(perf): MIN over v_complete_usage can use no index; the floor view avoids scanning the whole estate.
         SELECT (SELECT month_floor FROM v_usage_month_floor) AS usage,
-               (SELECT to_char(MIN(period_month), 'YYYY-MM') FROM v_finance_bill_totals_month) AS bill,
+               (SELECT to_char(MIN(m.day), 'YYYY-MM') FROM (${billRowsSql({ basis: 'billed', window: null, groupBy: ['day'] })}) m) AS bill,
                (SELECT to_char(MIN(period_date), 'YYYY-MM') FROM reconciliation_record) AS reconciliation`),
     ])
     const { grants: g, permissions } = access
@@ -65,7 +66,7 @@ export default defineEventHandler(async (event) => {
     // why(security): the response carries grant state that changes the moment an admin grants or revokes report access.
     setHeader(event, 'cache-control', 'no-store')
 
-    const rg = regionScopeGrant(g)
+    const rg = regionScopeGrant(g, session.role)
 
     return {
       scopes,

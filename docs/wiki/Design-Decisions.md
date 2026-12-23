@@ -183,8 +183,11 @@ is a lens the viewer selects, never a silent substitute. Every figure names its
 lens in the visible copy, and any percentage, bar or trend beside a figure comes
 from the same lens. Where the lenses disagree materially, the surface discloses
 why (for example a declared personal subscription) rather than raising an
-alarm. The base allowance counts all unallocated usage, while the needs-tagging list
-leaves out usage that arrives with no session to tag. A usage dollar is shown
+alarm. The base allowance is compared with all unallocated usage, of every tool, while
+the needs-tagging list leaves out usage that arrives with no session to tag. A person is
+asked to act only when the part nobody has answered is over the allowance and something they can do would help: usage tagged
+by the person or marked as not for a project, and tools a default project or an assignment covers, are
+answered. A usage dollar is shown
 as real spend, not hedged as notional.
 
 ## ADR-0013 — Authorization is enforced in the application

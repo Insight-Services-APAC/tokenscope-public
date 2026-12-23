@@ -63,6 +63,8 @@ export interface WorklistSession {
   last_event: string
   tokens: number
   cost_usd: string
+  // why(invariant): set when some of the session's usage has no price, so its cost is a floor and never reads as $0.00.
+  price_incomplete?: true
   activity: string | null
   tool: string
   models?: string[]

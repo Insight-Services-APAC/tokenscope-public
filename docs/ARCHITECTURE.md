@@ -90,8 +90,8 @@ row-level security, whose policies do not execute under the owner connection the
 app uses (`docs/wiki/Security-Overview.md`). RLS is defence in depth
 that is currently dormant, so reading it as the boundary would credit a control
 that is not running. Reporting reach is no longer a role: the company-wide finance
-lens is a per-teammate `report_access_grant`, which is what allowed
-`global-finops` to be retired. Reporting scopes map to personas: developer "my
+lens and FinOps access are per-teammate `report_access_grant` rows, which is what
+allowed `global-finops` and `finops` to be retired. Reporting scopes map to personas: developer "my
 usage", manager regional budget-burn, granted-finance chargeback,
 Business Unit owner P&L.
 

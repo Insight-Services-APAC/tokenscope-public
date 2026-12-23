@@ -41,6 +41,7 @@ const OPS_ALERT_OWN_REASONS = [
   'coverage-unknown-bearer-fresh',
   'workers-failing',
   'worker-failing',
+  'worker-partly-failing',
   'near-dispatch-budget',
   'ingestion-near-cap',
   'items-aged',

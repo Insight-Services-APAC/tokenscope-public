@@ -19,12 +19,25 @@ const emit = defineEmits<{ retry: [] }>()
 const full = computed(() => (props.report && props.report.has_work_items ? props.report : null))
 
 const view = ref<'items' | 'use-cases'>('items')
+const shown = ref(false)
+const medianText = computed(() => {
+  const v = full.value?.tiles.median_cost_per_delivered_usd ?? null
+  return v === null ? 'n/a' : Number(v) === 0 ? `under ${fmtUsd(0.01)}` : fmtUsd(v)
+})
+const line = computed(() => {
+  const t = full.value?.tiles
+  if (!t) return ''
+  if (full.value?.classified_only) return 'no work items named'
+  const half = t.median_cost_per_delivered_usd
+  if (half === null) return `${t.delivered_items} delivered`
+  return `${t.delivered_items} delivered, half cost ${Number(half) === 0 ? medianText.value : `about ${medianText.value} or less`}`
+})
 const open = ref<string | null>(null)
 const toggle = (item: string) => {
   open.value = open.value === item ? null : item
 }
 
-// why(invariant): activity colours follow the Activity mix strip's order (the page's own), so one activity is one colour on the page.
+// why(invariant): activity colours follow the report's own order, so one activity is one colour on the page.
 const colourOf = (activity: string): string => {
   const i = full.value?.activities.indexOf(activity) ?? -1
   return seriesColor(i < 0 ? (full.value?.activities.length ?? 0) : i)
@@ -75,10 +88,14 @@ const useCaseRows = computed(() =>
 </script>
 
 <template>
-  <section v-if="full && tiles" aria-labelledby="work-items-heading" data-testid="project-work-items" class="bg-white rounded-xl shadow-[var(--shadow-card)] border border-brand-harmony/[0.04] p-6">
+  <section v-if="full && tiles" aria-labelledby="work-items-heading" data-testid="project-work-items" class="bg-white rounded-xl shadow-[var(--shadow-card)] border border-brand-harmony/[0.04] px-6 py-4">
     <div class="flex items-baseline justify-between gap-3 flex-wrap">
-      <h2 id="work-items-heading" class="text-[17px] font-extrabold text-carbon">Cost per work item</h2>
-      <div v-if="!classifiedOnly" class="inline-flex rounded-md border border-calm-2 overflow-hidden" role="group" aria-label="View">
+      <h2 id="work-items-heading" class="text-[15px] font-bold text-carbon">
+        <button type="button" class="text-left" :aria-expanded="shown" data-testid="work-items-toggle" @click="shown = !shown">
+          <span aria-hidden="true">{{ shown ? '▾' : '▸' }}</span> Cost per work item: <span class="font-normal" data-testid="work-items-line">{{ line }}</span>
+        </button>
+      </h2>
+      <div v-if="shown && !classifiedOnly" class="inline-flex rounded-md border border-calm-2 overflow-hidden" role="group" aria-label="View">
         <button
           type="button"
           class="px-3 py-1 text-[13px] font-semibold cursor-pointer"
@@ -97,6 +114,7 @@ const useCaseRows = computed(() =>
         >By use case</button>
       </div>
     </div>
+    <template v-if="shown">
     <p v-if="classifiedOnly" class="text-[13px] text-carbon-2 mt-1 max-w-[900px]" data-testid="work-items-classified-only-note">
       None of this project's spend carries a work item, so it is shown by the kind of work the agents classified it as. Work items are read from branch names that start with an issue number or key, such as 123-fix-login or ABC-12/fix-login.
     </p>
@@ -111,7 +129,7 @@ const useCaseRows = computed(() =>
       </div>
       <div class="rounded-lg border border-calm-2 bg-calm-1 px-4 py-3" data-testid="wi-tile-median">
         <div class="text-[12px] text-carbon-2">Median cost per delivered item</div>
-        <div class="text-[22px] font-bold text-carbon tabular-nums">{{ tiles.median_cost_per_delivered_usd === null ? 'n/a' : fmtUsd(tiles.median_cost_per_delivered_usd) }}</div>
+        <div class="text-[22px] font-bold text-carbon tabular-nums">{{ medianText }}</div>
       </div>
       <div class="rounded-lg border border-calm-2 bg-calm-1 px-4 py-3" data-testid="wi-tile-rework">
         <div class="text-[12px] text-carbon-2">Rework share</div>
@@ -229,6 +247,7 @@ const useCaseRows = computed(() =>
       </template>
       Today is left out of the weekly trends until it settles.
     </p>
+    </template>
   </section>
   <section v-else-if="failed" aria-labelledby="work-items-heading" data-testid="project-work-items-error" class="bg-white rounded-xl shadow-[var(--shadow-card)] border border-brand-harmony/[0.04] p-6">
     <h2 id="work-items-heading" class="text-[17px] font-extrabold text-carbon">Cost per work item</h2>

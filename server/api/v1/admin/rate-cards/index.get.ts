@@ -4,6 +4,9 @@ import { requireRole } from '../../../../auth/rbac'
 import { withRequestRls } from '../../../../db/request-rls'
 import { isPlatformAdmin } from '../../../../../shared/auth/roles'
 import { parseTstzrangeText } from '../../../../utils/allocation-validation'
+import { requestClock } from '../../../../utils/request-clock'
+import { rateRefreshOn } from '../../../../rate-refresh/source'
+import { heldNeedsALook, refreshableCard } from '../../../../rate-refresh/view'
 
 interface Row extends Record<string, unknown> {
   id: string
@@ -19,13 +22,16 @@ interface Row extends Record<string, unknown> {
   version: number
   retired_at: string | null
   line_count: string
-  in_use: boolean
+  held_count: string
 }
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   // why(rls): RLS is inert on the owner connection; this region clamp is the live gate.
   const regionUnbounded = isPlatformAdmin(caller.role)
+  // why(rbac): held prices are for those who may accept or dismiss them (held/[id].post.ts); anyone else's answer has no count at all.
+  const mayDecide = isPlatformAdmin(caller.role) && rateRefreshOn()
+  const clock = requestClock(event)
 
   const rows = await withRequestRls(event, async (tx) => {
     const data = await tx.execute<Row>(sql`
@@ -42,7 +48,9 @@ export default defineEventHandler(async (event) => {
              rc.version,
              rc.retired_at::text AS retired_at,
              (SELECT COUNT(*) FROM rate_line rl WHERE rl.rate_card_id = rc.id)::text AS line_count,
-             EXISTS (SELECT 1 FROM attribution_record ar WHERE ar.rate_card_id = rc.id) AS in_use
+             (CASE WHEN ${mayDecide}::boolean AND rc.region_id IS NULL AND rc.cou_id IS NULL AND ${refreshableCard(clock.now)}
+                   THEN (SELECT COUNT(*) FROM rate_refresh_held h WHERE h.scope_key = rc.scope_key AND h.dismissed_at IS NULL)
+                   ELSE 0 END)::text AS held_count
         FROM rate_card rc
         LEFT JOIN region r ON r.id = rc.region_id
         LEFT JOIN org_unit bu ON bu.id = rc.cou_id
@@ -53,6 +61,7 @@ export default defineEventHandler(async (event) => {
   })
 
   return {
+    now: clock.now,
     rate_cards: rows.map((row) => {
       // why(provider): Postgres quotes tstzrange bounds in a form only lenient date parsers accept, so the server parses them
       const { from, to } = parseTstzrangeText(row.effective)
@@ -72,7 +81,7 @@ export default defineEventHandler(async (event) => {
         version: row.version,
         retired_at: row.retired_at,
         line_count: Number(row.line_count),
-        in_use: row.in_use,
+        ...(mayDecide ? { held_count: heldNeedsALook(row.scope_key) ? Number(row.held_count) : 0 } : {}),
       }
     }),
   }

@@ -41,7 +41,7 @@ export async function loadProjectAgents(
     timePhase('mpa-recent', () => completeProjectSpendByMonthActivity(tx, project.id, window, page)),
     spanFirst < recentFrom
       ? timePhase('mpa-older', () => fetchProjectOlderMonthActivity(tx, project.id, spanFirst, recentFrom))
-      : Promise.resolve({ rows: [], unpricedMonths: [] }),
+      : Promise.resolve({ rows: [], unpricedMonths: [], lowerBoundMonths: [] }),
     timePhase('mpa-budgets', () => fetchProjectMonthlyBudgets(tx, project.id, spanFirst.slice(0, 7), clock.today.slice(0, 7))),
     timePhase('mpa-mapping', () => loadPartMapping(tx, project.region_id)),
   ])
@@ -50,6 +50,7 @@ export async function loadProjectAgents(
     today: clock.today,
     people: [...older.rows, ...recent.rows],
     unpricedMonths: [...new Set([...older.unpricedMonths, ...recent.unpricedMonths])].sort(),
+    lowerBoundMonths: [...new Set([...older.lowerBoundMonths, ...recent.lowerBoundMonths])].sort(),
     mapping,
     agent,
     budgets,

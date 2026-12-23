@@ -9,6 +9,7 @@ export interface ToolBasisLine {
   tool: string
   basis: string
   costUsd: number
+  unpriced?: boolean
 }
 
 export interface ToolBasisResult {
@@ -57,15 +58,16 @@ export function moveDefaultPlaced<T extends ToolBasisLine>(rows: readonly T[], m
     dflt.costUsd += m
     out.set(`${tool}|${DEFAULT_BASIS}`, dflt)
   }
-  return [...out.values()].filter((r) => r.costUsd !== 0)
+  return [...out.values()].filter((r) => r.costUsd !== 0 || r.unpriced === true)
 }
 
 export async function spendByToolBasis(tx: SpendTx, q: SpendQuery): Promise<ToolBasisResult> {
   const src = resolveSource(q.scope, q.window)
   const [rows, moved, floor] = await Promise.all([
-    tx.execute<M365AggregateRow & { tool: string; basis: string; cost_usd: string }>(sql`
+    tx.execute<M365AggregateRow & { tool: string; basis: string; cost_usd: string; unpriced: string }>(sql`
       SELECT u.tool, u.basis,
              COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
+             (COALESCE(SUM(u.unpriced_tokens), 0) + COALESCE(SUM(u.unpriced_records), 0))::text AS unpriced,
              ${m365Aggregates(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}
         FROM ${src.rows} u
        WHERE ${src.where}
@@ -78,7 +80,13 @@ export async function spendByToolBasis(tx: SpendTx, q: SpendQuery): Promise<Tool
   for (const r of list) for (const m of m365DisclosureOf(r)?.unpricedMonths ?? []) months.add(m)
   const unpricedMonths = [...months].sort()
   return {
-    rows: moveDefaultPlaced(list.map((r) => ({ tool: r.tool, basis: r.basis, costUsd: num(r.cost_usd) })), moved),
+    rows: moveDefaultPlaced(
+      list.map((r) => ({
+        tool: r.tool, basis: r.basis, costUsd: num(r.cost_usd),
+        ...(num(r.unpriced) > 0 || num(r.m365_unpriced_credits) > 0 ? { unpriced: true } : {}),
+      })),
+      moved,
+    ),
     dollarsIncomplete: m365IncompleteNote(unpricedMonths),
     unpricedMonths,
     floor,

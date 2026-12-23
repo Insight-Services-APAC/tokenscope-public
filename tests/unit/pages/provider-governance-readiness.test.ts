@@ -14,6 +14,7 @@ const CHECKS = [
 
 type Mode = 'ok' | 'error' | 'loading'
 let mode: Mode = 'ok'
+let delta: unknown = null
 
 function fakeAsyncData(key: string, _handler: () => Promise<unknown>, options: { default?: () => unknown } = {}) {
   const isReadiness = key === 'provider-governance-readiness'
@@ -27,7 +28,7 @@ function fakeAsyncData(key: string, _handler: () => Promise<unknown>, options: {
         : null,
   )
   const error = ref<unknown>(isReadiness && mode === 'error' ? new Error('boom') : null)
-  if (!isReadiness) data.value = { delta: null }
+  if (!isReadiness) data.value = { delta }
   return {
     data,
     error,
@@ -76,12 +77,27 @@ async function mountPage() {
 
 beforeEach(() => {
   mode = 'ok'
+  delta = null
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2026-12-08T10:00:00Z'))
 })
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+})
+
+describe('a recorded month OpenAI gave no price for part of', () => {
+  it('says at least, or Unknown, and names no difference', async () => {
+    delta = {
+      periodMonth: '2026-11-01', closedAt: '2026-12-02T00:00:00Z', snapshotVersion: 2, incomparableReason: null, chargeableUnchanged: false, attributedMoved: false,
+      snapshot: { attributedUsd: 20, chargeableUsd: null, chargeableIncomplete: true, exemptUsd: 0 },
+      current: { attributedUsd: 20, chargeableUsd: 24, chargeableIncomplete: true, exemptUsd: 0 },
+      deltaUsd: { attributed: 0, chargeable: null, exempt: 0 },
+    }
+    const text = (await mountPage()).get('[data-testid="period-delta"]').text().replace(/\s+/g, ' ')
+    expect(text).toContain('chargeable Unknown')
+    expect(text).toContain("chargeable now reads at least $24.00 (the difference isn't known, because OpenAI gave no price for some of it)")
+  })
 })
 
 describe('Ready to record? panel', () => {

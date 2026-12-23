@@ -46,12 +46,17 @@ export function codeOf(err: unknown): string | undefined {
   return firstInCauseChain(err, 'code')
 }
 
+// why(security): the database driver puts every parameter of a failed statement in its message, which can be a mail's text, an address or a bill.
+export function withoutParams(message: string): string {
+  return message.replace(/\nparams:[\s\S]*$/, '\nparams: <redacted>')
+}
+
 export function describeError(err: unknown): string {
   const parts: string[] = []
   let cur: unknown = err
   for (let depth = 0; depth < MAX_CAUSE_DEPTH && cur !== undefined && cur !== null; depth++) {
     const code = typeof cur === 'object' && 'code' in cur ? (cur as { code?: unknown }).code : undefined
-    parts.push(`${typeof code === 'string' ? `[${code}] ` : ''}${String(cur)}`)
+    parts.push(`${typeof code === 'string' ? `[${code}] ` : ''}${withoutParams(String(cur))}`)
     cur = typeof cur === 'object' ? (cur as { cause?: unknown }).cause : undefined
   }
   return parts.join(' <- caused by: ').replace(/(https?:\/\/[^\s?#]*)[?#]\S*/g, '$1?<redacted>')

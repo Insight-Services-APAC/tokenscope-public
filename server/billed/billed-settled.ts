@@ -3,6 +3,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { ANTHROPIC_REVISION_WINDOW_DAYS } from '../usage/source-observation'
 import { M365_SETTLE_DAYS, addDays, isSettled } from '../m365/days'
 import { BILLED_COVERAGE_PROVIDERS, type BilledCoverageProvider } from './billed-classes'
+import { openaiWorkspaceDaysSql } from '../usage/spend/openai-unread'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -117,4 +118,46 @@ export async function billedSettled(
   const by: Record<BilledCoverageProvider, string[]> = { anthropic: [], github: [] }
   for (const r of rows) by[r.provider].push(r.day)
   return { anthropic: settledOf(by.anthropic, now), github: settledOf(by.github, now) }
+}
+
+export interface OpenAiSettled extends ProviderSettled {
+  // why(provider): false when no dollar-plan workspace is read any more, so its last day says nothing about today.
+  reading: boolean
+  // why(provider): the days read, and those a workspace was away from the dollar plan, where there is no dollar bill to wait for.
+  coveredDays: string[]
+  // why(provider): the days away alone, when no workspace has a dollar bill still to read for them, a workspace never read included: no gap in the bill, and nothing to forecast for them. Given from billFrom on, because the months an average is taken over can lie before the window.
+  noBillDays: string[]
+  // why(provider): the days whose OpenAI amount is known, from billFrom on: read, or with no dollar bill at all, and missing for no workspace, also not for one that is not read any more.
+  knownDays: string[]
+  // why(provider): the covered days that are settled. A settled run crosses the days away; an average leaves them out.
+  runDays: string[]
+}
+
+// why(provider): a day is covered once a workspace read it and it is missing for no other that is still read. One connected and never read yet holds back nobody here (openaiUnread names its days), and neither does one that is not read any more.
+// why(invariant): it is worked out here and not written to billed_day_coverage, whose readers in a version still running during a deploy fail on a third provider.
+export async function openaiSettled(db: Db, now: Date, window: { from: string; to: string; billFrom?: string }): Promise<OpenAiSettled> {
+  const first = window.billFrom !== undefined && window.billFrom < window.from ? window.billFrom : window.from
+  const [row] = [
+    ...(await db.execute<{ reading: boolean | null; days: { day: string; read: boolean; due: boolean; unread: boolean }[] | null }>(sql`
+    WITH workspace AS (${openaiWorkspaceDaysSql})
+    SELECT (SELECT bool_or(reading) FROM workspace) AS reading,
+           (SELECT jsonb_agg(x ORDER BY x.day) FROM (
+             SELECT d::date AS day, EXISTS (SELECT 1 FROM workspace w WHERE d::date <@ w.done) AS read,
+                    EXISTS (SELECT 1 FROM workspace w WHERE w.reading AND d::date <@ w.missing) AS due,
+                    EXISTS (SELECT 1 FROM workspace w WHERE d::date <@ w.missing) AS unread
+               FROM generate_series(${first}::timestamp, ${window.to}::timestamp - interval '1 day', interval '1 day') AS d
+              WHERE EXISTS (SELECT 1 FROM workspace w WHERE d::date <@ w.done OR (w.reading AND NOT isempty(w.done) AND d::date <@ w.away))
+                AND NOT EXISTS (SELECT 1 FROM workspace w WHERE w.reading AND NOT isempty(w.done) AND d::date <@ w.missing)) x) AS days`)),
+  ]
+  const all = row?.days ?? []
+  const days = all.filter((d) => d.day >= window.from)
+  const noBillDays = all.filter((d) => !d.read && !d.due).map((d) => d.day)
+  return {
+    ...settledOf(days.filter((d) => d.read).map((d) => d.day), now),
+    reading: row?.reading === true,
+    coveredDays: days.map((d) => d.day),
+    noBillDays,
+    knownDays: all.filter((d) => !d.unread).map((d) => d.day),
+    runDays: settledOf(days.map((d) => d.day), now).settledDays,
+  }
 }

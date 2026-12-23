@@ -74,4 +74,16 @@ describe('reconciliation-sync — an unwired App key is isolated to its own ente
       warn.mockRestore()
     }
   })
+
+  it('a seat bill that fails is counted as a failed part, and the usage of that enterprise still counts as read', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    runCopilotBillWriter.mockRejectedValueOnce(Object.assign(new Error('for nobody@example.com'), { code: 'ECONNRESET' }))
+    try {
+      const result = await runReconciliationSync(t.db, { now: new Date('2026-08-14T09:00:00Z') })
+      expect(result).toMatchObject({ scopesRun: 1, partsFailed: 1 })
+      expect(result.firstPartFailure).toBe(`Copilot seat bill of ${PAT_ENT}: code ECONNRESET`)
+    } finally {
+      warn.mockRestore()
+    }
+  })
 })

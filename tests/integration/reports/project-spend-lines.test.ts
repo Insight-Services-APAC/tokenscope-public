@@ -7,11 +7,13 @@ import { seedKnownOutcomeCompany, type KnownOutcomeIds } from '../helpers/known-
 import { resetReportCache } from '../../../server/reporting/report-cache'
 import type { Session } from '../../../server/utils/auth'
 import { fetchBudgetSpendLines } from '../../../server/usage/budget-spend-lines'
+import { completeProjectSpendByMonthActivity } from '../../../server/usage/project-agent-reads'
 import { sql } from 'drizzle-orm'
 import type { BudgetSpendLine, BudgetSpendLinesResponse } from '../../../shared/usage/budget-spend-lines'
 
 import projectReport from '../../../server/api/v1/reports/project/[code].get'
 import reportLines from '../../../server/api/v1/reports/project/[code]/spend-lines.get'
+import meProject from '../../../server/api/v1/me/projects/[code]/index.get'
 import meLines from '../../../server/api/v1/me/projects/[code]/spend-lines.get'
 
 let t: TestDb
@@ -191,6 +193,40 @@ describe('spend lines: the whole number, not only the sessions', () => {
     expect(costs).toEqual([...costs].sort((a, b) => b - a))
   })
 
+  it('one person, newest first: exactly their lines and their total', async () => {
+    const all = await lines(adminSess())
+    const bob = await lines(adminSess(), `${MONTH}&person=${ids.bob}`)
+    const theirs = all.lines.filter((l) => l.teammate_id === ids.bob)
+    expect(bob.lines.map((l) => l.key).sort()).toEqual(theirs.map((l) => l.key).sort())
+    expect(Number(bob.total_usd)).toBeCloseTo(sum(theirs), 2)
+    const days = bob.lines.map((l) => (l.last_at ?? l.day ?? '').slice(0, 10))
+    expect(days).toEqual([...days].sort().reverse())
+    expect(days[0]).toBe('2026-05-10')
+  })
+
+  it("opening someone else's lines through the report is recorded every time; your own, and the whole list, are not", async () => {
+    const seen = async () => Number((await t.client<{ n: string }[]>`SELECT COUNT(*)::text AS n FROM audit_event
+      WHERE event_type = 'report-teammate-viewed' AND payload->>'project_id' = ${ids.projDeliveryx}`)[0]!.n)
+    const before = await seen()
+    await lines(adminSess(), `${MONTH}&person=${ids.bob}`)
+    await lines(adminSess(), `${MONTH}&person=${ids.bob}`)
+    expect(await seen()).toBe(before + 2)
+    await lines(adminSess())
+    await lines(adminSess(), `${MONTH}&person=${orgWideAdminId}`)
+    expect(await seen()).toBe(before + 2)
+  })
+
+  it('asking for a person never shows more than the viewer already sees', async () => {
+    const outside = await lines(ownerSess(), `${MONTH}&person=${ids.alice}`)
+    expect(outside).toMatchObject({ lines: [], total_usd: '0.00' })
+    const asBob = sess(ids.bob, 'developer', 'apac.delivery')
+    expect(await mine(asBob, `${MONTH}&person=${ids.alice}`)).toMatchObject({ lines: [], total_usd: '0.00', viewer: 'self' })
+    const own = await mine(asBob, `${MONTH}&person=${ids.bob}`)
+    expect(own.total_usd).toBe((await mine(asBob)).total_usd)
+    expect(own.lines.length).toBeGreaterThan(0)
+    await expect(lines(adminSess(), `${MONTH}&person=bob`)).rejects.toMatchObject({ statusCode: 400 })
+  })
+
   it("a scoped manager who is also the budget's project manager sees everyone on it, even outside their scope", async () => {
     const before = await lines(ownerSess())
     expect(before.lines.some((l) => l.teammate_id === ids.alice)).toBe(false)
@@ -356,5 +392,77 @@ describe('spend lines: a Copilot day split by surface', () => {
     expect(body.more).toBe(false)
     expect(sum(body.lines)).toBeCloseTo(named, 2)
     expect(Number(body.total_usd)).toBeCloseTo(named, 2)
+  })
+})
+
+describe('spend lines: usage with no price', () => {
+  const DAY = '2026-05-20'
+  const conv = (k: string) => `conv-unpriced-${k}`
+
+  beforeAll(async () => {
+    const [{ inst }] = await t.client<{ inst: string }[]>`SELECT instance_id::text AS inst FROM instance_attestation WHERE teammate_id = ${ids.bob}::uuid LIMIT 1`
+    const put = (k: string, tool: string, usd: number, priced: boolean, activity: string | null, hour: string, day = DAY) =>
+      t.client`INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, activity, metadata)
+        VALUES (${inst}::uuid, ${ids.bob}::uuid, ${ids.regionApac}::uuid, ${ids.uApacDelivery}::uuid, ${ids.uApacDelivery}::uuid, ${ids.projDeliveryx}::uuid,
+                ${tool}, 'm', 'input', 1000, ${usd}, 'tier-1', 'estimated', ${`${day}T${hour}:00:00Z`}::timestamptz, ${conv(k)}, ${activity},
+                ${JSON.stringify(priced ? {} : { cost_availability: 'rate-unavailable' })}::text::jsonb)`
+    await put('part', 'codex', 4.109, true, 'feature-dev', '01')
+    await put('part', 'codex', 0, false, 'debugging', '02')
+    await put('none', 'codex', 0, false, null, '03')
+    await put('tiny', 'claude-code', 0.004, true, null, '04')
+    for (const [i, usd] of [0.01, 0.006, 0.006, 0.006, 0.004].entries()) await put(`small${i}`, 'claude-code', usd, true, null, `0${i}`, '2026-02-10')
+    resetReportCache()
+  })
+  afterAll(async () => {
+    await t.client`DELETE FROM attribution_record WHERE claude_session_id LIKE 'conv-unpriced-%'`
+    resetReportCache()
+  })
+
+  it('a session part priced is a floor rounded down, one with no price says so, and a cost under a cent is not zero', async () => {
+    const body = await lines(adminSess())
+    const of = (k: string) => body.lines.find((l) => l.key === conv(k))!
+    expect(of('part')).toMatchObject({ cost_usd: '4.10', unpriced: true, under_cent: false, lifetime_cost_usd: '4.10', lifetime_unpriced: true })
+    expect(of('part').activities).toEqual([
+      { activity: 'feature-dev', cost_usd: '4.10', exact_usd: '4.109000', unpriced: false },
+      { activity: 'debugging', cost_usd: '0.00', exact_usd: '0.000000', unpriced: true },
+    ])
+    expect(of('none')).toMatchObject({ cost_usd: '0.00', unpriced: true, under_cent: false })
+    expect(of('tiny')).toMatchObject({ cost_usd: '0.00', unpriced: false, under_cent: true })
+    expect(body.total_unpriced).toBe(true)
+  })
+
+  it('the total says it is a floor on both routes, and not in a month with no such usage', async () => {
+    expect((await mine(sess(ids.bob, 'developer', 'apac.delivery'))).total_unpriced).toBe(true)
+    expect((await mine(sess(ids.alice, 'developer', 'apac.cto'))).total_unpriced).toBe(false)
+    const april = await lines(adminSess(), 'month=2026-04')
+    expect(april.total_unpriced).toBe(false)
+    expect(april.lines.every((l) => !l.unpriced && !l.under_cent)).toBe(true)
+  })
+
+  it('sessions under a cent each count in the listed sum and the total', async () => {
+    const body = await lines(adminSess(), 'month=2026-02')
+    expect(body.lines.map((l) => l.cost_usd)).toEqual(['0.01', '0.01', '0.01', '0.01', '0.00'])
+    expect(body).toMatchObject({ listed_usd: '0.03', total_usd: '0.03', total_unpriced: false })
+  })
+
+  it('on both project pages a person says whether their own amount is a floor', async () => {
+    type Stated = { cost_usd: string; lower_bound?: true }
+    const report = async () => (await projectReport(ev(adminSess(), MONTH, { code: CODE }))) as unknown as { contribution: { named: (Stated & { teammate_id: string })[] } }
+    const own = async (s: Session) => (await meProject(ev(s, MONTH, { code: CODE }) as never)) as unknown as { team: { members: (Stated & { teammate_id: string })[]; others: Stated | null } }
+    const bobSess = sess(ids.bob, 'developer', 'apac.delivery')
+    const before = await report()
+    const rowOf = (id: string) => before.contribution.named.find((r) => r.teammate_id === id)!
+    expect(rowOf(ids.bob).lower_bound).toBe(true)
+    expect(rowOf(ids.bob).cost_usd).toMatch(/^\d+\.\d\d$/)
+    expect(rowOf(ids.alice)).not.toHaveProperty('lower_bound')
+    const mineBefore = await own(bobSess)
+    expect(mineBefore.team.members.find((m) => m.teammate_id === ids.bob)).toMatchObject({ lower_bound: true, cost_usd: rowOf(ids.bob).cost_usd })
+    expect(mineBefore.team.others).toBeNull()
+  })
+
+  it('the agents section reads the same months as a lower bound', async () => {
+    const live = await completeProjectSpendByMonthActivity(t.db as never, ids.projDeliveryx, { startIso: '2026-04-01T00:00:00.000Z', endIso: '2026-06-01T00:00:00.000Z' })
+    expect(live.lowerBoundMonths).toEqual(['2026-05'])
   })
 })

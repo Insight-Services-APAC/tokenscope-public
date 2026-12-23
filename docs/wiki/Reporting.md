@@ -80,7 +80,7 @@ carries: OTel sessions **and** provider-recorded days (shadow fill, one row per
 remainder, and an untagged teammate-day lands there **whole**.
 
 **A project's bill-based figure lives on the project page.** Its
-`Chargeback · billed` toggle reads `v_finance_project_overlay` (mig 0146). Per
+`Chargeback` lens reads `v_finance_project_overlay` (mig 0146). Per
 `(teammate, UTC day, tool)`, the chargeable Anthropic bill `B` is split by
 tagged share:
 
@@ -298,7 +298,39 @@ workspace stays separate. Local usage with insufficient evidence holds the overl
 amount, so the same work cannot appear twice. When local telemetry arrives after a day has
 already been pulled, TokenScope recalculates its remainder from the retained provider slice.
 Pausing a workspace removes its remainder from active attribution and preserves the raw days
-and assignments for re-enablement. OpenAI chargeback remains outside §B.
+and assignments for re-enablement.
+
+OpenAI chargeback is §B and separate from this usage. An Admin can turn it on for
+a workspace on the Enterprise dollar plan; it then applies from the first day of
+that UTC month. Each matched person's amount goes to their Business Unit. The
+rest of the day's bill is **not matched to a person**, sits in no Business Unit
+and stays in company totals. Where OpenAI gave no price the amount is incomplete
+or unknown, never $0: the figure is null with `chargeIncomplete` set, exports say
+`unknown`, and the Business Units CSV gains a `charge_state` column (`complete`,
+`at least` or `unknown`) while any amount lacks a price. `chargeIncomplete` is `true`
+when the amount can only rise ("at least") and `'may-fall'` when it can also fall
+("incomplete"): the unmatched part of a day whose workspace total is known, less a
+person whose own total is not. The two cancel, so a company total for such a day is
+exact and carries no flag. In the Finance ledger an OpenAI row's `settling_state` is
+`not-invoiced` (every price is known; it is priced usage, never compared with an
+invoice), `at-least`, `incomplete` or `unknown`. The other providers keep their own
+values. Finance keeps OpenAI out of "Chargeback total = bill",
+because TokenScope reads OpenAI's priced usage, not its invoice.
+
+On screen, Finance shows OpenAI on its own line under that check. Its table has an
+OpenAI column only while OpenAI is charged, and the **No Business Unit** row says how
+much of it is not matched to a person, with a link to **Admin → Users**, where the
+email of an account can be compared. A Business Unit's page lists OpenAI beside
+Anthropic and GitHub Copilot in its charge; on the credits plan it says "credits plan,
+not charged". Amounts without a price read "Unknown", "at least" or "(incomplete)", and no chart
+draws them as $0. They can change until the end of the next month.
+
+A day TokenScope never read, for example while the key was broken for more than two
+months, is unknown too. Finance then says "at least" for what was read, names the days
+and never says that nothing is missing; the ledger's OpenAI line lists them. Moving the workspace to
+another plan or to local usage only keeps those days unknown up to the day of the switch. The charge
+on a Business Unit's or region's page, the trends and the recorded months stay what was
+charged and don't mark such days.
 
 ## 3. Rules for any new report
 
@@ -847,7 +879,10 @@ Since mig 0233 a recorded month also stores what each Business Unit and lane rea
 Finance scope uses it for "Changed since recorded": the stored rows and the live
 rows go through the same aggregation (`couRowsFromCharges`), and a unit is listed
 only when its figure or a lane moved by at least a whole cent. A month recorded
-before that migration has no per-unit record and shows nothing.
+before that migration has no per-unit record and shows nothing. Where OpenAI gave no
+price for part of the month, the record keeps that (`chargeable_complete`, and
+`complete` and `unpriced` per unit), the page says "at least" or "Unknown", and the
+chargeable difference is withheld.
 
 Recording serialises on the period via the `reportingSnapshot` advisory lock +
 `SELECT ... FOR UPDATE`, so a concurrent governance recompute can never be
@@ -869,7 +904,7 @@ tabs.
 | `/reporting` → Business Units        | one Business Unit    | both                           |
 | `/reporting` → Finance               | finance              | §B, with `copilot.mode` gating |
 | `/reporting/teammate/{id}`           | the entry `?src=` frame | §A — contribution against budgets only |
-| `/projects/{code}` (reports depth)   | the viewer's project grant | §A — two figures + named rows + ONE remainder |
+| `/projects/{code}` (reports depth)   | the viewer's project grant | §A: the budget sentence and its splits + named rows + ONE remainder |
 
 The last two are **drill targets**, reachable only from a row on one of the
 three tabs (rule 8). The teammate drill has no scope tab of its own on purpose:
@@ -985,13 +1020,14 @@ tags only. Assigned usage is not chargeback.
 
 ## What makes up a budget's spend
 
-The project page's "What makes up this spend" section lists the lines that add up to the budget's people spend for the page's window, so a person (their own lines), the budget's project manager (everyone on it) or a reports manager (everyone the page may name) can see whether spend is on the right budget.
+On the project page, opening a person's row under "Who and what" lists the lines that add up to that person's spend for the page's window, newest first: the newest five, then the rest behind "N earlier". A person can open their own row, the budget's project manager everyone's, and a reports manager everyone the page may name, so each can see whether spend is on the right budget. The lines are read when the row is opened, never with the page.
 
 - **Two kinds of line.** A *session* line is one session's spend on this budget (rows with no session id are grouped per device instead). A *source-day* line is spend with no session: a provider-reported or reconciled day, for example GitHub Copilot billing, one line per person, tool, source, basis and UTC day, with the Copilot surface (CLI / IDE, Code review, Coding agent) named; a Copilot day split by surface is one line per surface, each with its own amount, and the lines add to the day exactly. Session lines read the telemetry ledger; source-day lines read the same lane the project page reads, so the lines and the page agree to the cent.
 - **How it got here.** Each line says in plain words how it landed on the budget, from the row's recorded project basis: tagged by the person, the repository's `.tokenscope` file, a repository bound to the budget, the project code the session started with, the person's default budget, the person's default for Copilot days with no repository, or placed before TokenScope kept the reason. A Copilot day with no session reads "GitHub's usage report for <person>'s seat (gross), <surface>": gross usage at list price, not what was billed. A line with more than one basis is labelled by its largest part, prefixed "Mostly:". A session's lifetime cost reaches back at most 13 months (retention). The budget's project manager sees everyone's lines on it on either route.
 - **This window and all time.** Cost and tokens are in the window. A session that also ran in another month shows what it has cost this budget in all.
-- **Activity.** Each line carries its activity split; the Activity filter, and a click on an activity in the Activity mix, narrow the list to it.
-- **Who sees what.** A member sees only their own lines. A viewer with a report grant that admits the project sees the people the project page names, under the same admission and people scope; the rest of the spend is in the total but not listed. The list is cut at 500 lines (largest first) and says so; the total covers every line.
+- **Usage with no price.** A line, an activity or the total that leaves out OpenAI Codex usage with no price yet reads "at least" and is rounded down, or "Unknown" when nothing in it is priced. A line that is priced and cost a fraction of a cent reads "under $0.01".
+- **Activity.** Each line names its kind of work; a line with more than one gives the amount of each.
+- **Who sees what.** A member sees only their own lines. A viewer with a report grant that admits the project sees the people the project page names, under the same admission and people scope; the rest of the spend is in the total but not listed. A person's list is cut at the newest 500 lines and says so; the total covers every line.
 - **Not here.** Spend placed by an assignment is not a person's own and has its own lines on the page; agent run cost is its own section.
 
 ## Splits by project type and by kind of work
@@ -1146,7 +1182,20 @@ The rules are fixed, not settings, and are stated under the chart.
   indicative per Business Unit, and never part of a billed or chargeable total.
   They appear only while the `m365-copilot` preview is on. Buying a prepaid
   pool is not spend.
-- **OpenAI Codex** has no bill: its figure is the Codex usage TokenScope
+- **OpenAI Codex**, once an OpenAI bill with a price is read for the year, shows
+  that bill in place of the indicative amount below, never both: it is in the
+  billed total, has its own forecast from settled days, and the CSV column is
+  `openai_billed_usd`. Amounts that lack a price carry `spend_incomplete`, and a
+  day with no price at all stays out of the forecast's average. A month with Codex
+  usage before the first month a bill was read is unknown, so the year reads "at
+  least" with one note ("OpenAI's bill is read from November 2026"); a month with no
+  Codex usage is not. Days not read after that first month make their month and the
+  year "at least" too, with their own note, and are listed by month in the CSV. By unit
+  marks the units whose people used Codex on such a day, and gives every unit owner the note. A year with
+  nothing read yet and a day unread is unknown for OpenAI. A day is settled once a
+  workspace read it after it ended and no other workspace still being read missed it. While OpenAI has no settled day, or no
+  workspace is read any more, it does not hold back the other tools' settled day. A bill that is read but has
+  no price yet is said to be that (`bill_unpriced`). Until a price is read its figure is the Codex usage TokenScope
   attributed to people, at its own rates, labelled indicative. It is left out
   of the billed total, the forecast and the spend chart. A month with only
   unpriced Codex usage reads Unknown, not $0, and usage with no price is never
@@ -1192,14 +1241,18 @@ whose forecast has an uncovered day or an incomplete month raises nothing, the
 company forecast alert waits until every tool has a forecast and none has an
 incomplete input, and a Business Unit with an incomplete figure raises nothing.
 An alert already open for such a subject closes until its inputs are complete.
+OpenAI is the one exception: what is missing of its bill can only add, so when that is
+the only gap, no day had to be filled in (none without a price or never read since the first of the 14 days
+the forecast averages), and the forecast is already over, the alert
+is raised, and the screen says "over" without an amount.
 
 ### My usage
 
 My usage reads its money through the spend read layer (`server/usage/spend`; see
 Spend-Read-Layer). **Top models** is `spendModelMix`: Copilot money is named by
 canonical model, a display name and an id one row. **Daily spend** and the totals
-beside it (`by model` legend, window total) are `spendDaily` and `spendModelSeries`
-over the last 30 or 90 UTC days to the request's own now, so the chart holds
+beside it (`by model` legend, window total) come from the same read as the tools
+(`spendByToolOverTwo`), over the last 30 or 90 UTC days to the request's own now, so the chart holds
 telemetry and the provider's days, and its window total equals the attributed
 headline for the same window; a day after the settled day is drawn partial. **Copilot:
 where it was spent** is `spendBySurface`: the amount per surface, and a person-day
@@ -1208,11 +1261,13 @@ drawer's cost note for a credit-billed session with no credits reads the source'
 `sessionCost` capability: "priced at the day", never `$0.00`. The session's cost itself
 stays the telemetry ledger's, since a session is a telemetry grain.
 
-With the switch on, My usage opens with one card per tool the person used this
-month: spend, and what is left only where a source states a limit (Claude's
-own allowance; GitHub Copilot's included allowance when the rate plan states
-one; Microsoft's limit when `m365-copilot` is on). A tool with no limit shows
-spend only. A Codex card with usage that has no price reads "at least $N"
+Every tool's row on My usage shows its amount and days and opens to its models,
+sessions and days, with the switch on or off. With the switch on, one line above the
+rows states the person's quota for all tools together, for the current month, and an
+opened row also states what is left where the tool's own provider sets a limit
+(GitHub Copilot's included allowance when the rate plan states one; Microsoft's limit
+when `m365-copilot` is on). A tool with no limit shows
+spend only. A Codex row with usage that has no price reads "at least $N"
 (rounded down to the cent), or Unknown when under a cent is priced, and says
 so on the card; a month total of $0 with unpriced Codex usage reads Unknown.
 The route flags it with `unpriced: true` on the `codex` tool, which it keeps
