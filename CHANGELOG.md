@@ -7,6 +7,24 @@ the publish tooling stamps the heading and a pre-PR gate reminds you to add
 the line — see the internal `tools/publish/README.md`, which is not part of
 the public mirror.)
 
+## v1.0.16 — 2026-12-25 (snapshot 27a3397f)
+
+**Fixes `/tokenscope:backfill`, which counted usage more than once and priced it too low. Do not run it before both steps below are done.**
+
+- **Affected:** a server before this release, and the Claude Code plugin 0.1.71 and earlier. **Fixed in** this release and plugin 0.1.72. Usage that arrives by itself was not affected, only usage somebody sent afterwards with the backfill or the import.
+- **1. Upgrade the server.** There is no database change and no new setting.
+- **2. Then update the plugin on every device**, as upgrading the server does not do that: `claude plugin marketplace update tokenscope`, then `claude plugin update tokenscope@tokenscope`, and restart Claude Code. If your organisation gave its marketplace another name, use that name in both. `claude plugin list` then shows 0.1.72 or later.
+- **What is already stored is not corrected:** usage that a backfill counted twice stays counted twice, and usage it priced too low stays too low.
+
+**What changed:**
+
+- **A request counts once.** The plugin sent one record per line of the session log, which is several for each request; it now sends one per request. The server leaves out a backfilled request it already has from the last 45 days, so an older plugin no longer adds a request that arrived live.
+- **The right cost for cache writes kept for one hour**, which cost 1.6 times the five-minute price. Before, backfilled usage could come out about 10 percent too low. The import of earlier usage is corrected too.
+- **Usage older than 47 hours is left out.** Azure gives such usage the time it arrives, so it landed on the wrong day.
+- **The usage of helpers (subagents) is included.** The backfill left it out without saying so.
+- A backfill of an older gap now shows on a device that is already sending again.
+- The last 15 minutes are left out of a backfill, because that usage may still arrive by itself.
+
 ## v1.0.15 — 2026-12-25 (snapshot 18be0c94)
 
 **Update the plugins on every device. This is a security fix.**

@@ -162,6 +162,24 @@ describe('POST /instances/:id/import', () => {
     expect(days).toHaveLength(2)
   })
 
+  it('prices the one-hour part of a cache write at 1.6 times, never more than the whole write, and keeps the tokens', async () => {
+    const instanceId = await enrolInstance(aliceId)
+    const write = (oneHour?: number) => rec('2026-12-05T08:00:00.000Z', {
+      cache_creation_tokens: 1_000_000, ...(oneHour === undefined ? {} : { cache_creation_1h_tokens: oneHour }),
+    })
+    const records = [write(), write(1_000_000), write(500_000), write(5_000_000)]
+    const res = await post(instanceId, await tokenFor(aliceId), batch(records))
+    expect(res.body).toMatchObject({ refused_invalid: 0, records_new_rows: 16 })
+    const rows = await t.client.unsafe(
+      `SELECT source_run_id AS run, tokens::int AS tokens, cost_usd::float8 AS usd FROM attribution_record
+        WHERE instance_id = '${instanceId}' AND token_type = 'cache-write'`,
+    )
+    const [plain, full, half, over] = records.map((r) => rows.find((x) => x.run === r.request_id)!)
+    expect(rows.map((x) => x.tokens)).toEqual([1_000_000, 1_000_000, 1_000_000, 1_000_000])
+    expect(plain!.usd).toBeGreaterThan(0)
+    expect([full, half, over].map((x) => Number((x!.usd / plain!.usd).toFixed(6)))).toEqual([1.6, 1.3, 1.6])
+  })
+
   it('writes nothing twice: the same records posted again are all duplicates', async () => {
     const instanceId = await enrolInstance(aliceId)
     const token = await tokenFor(aliceId)

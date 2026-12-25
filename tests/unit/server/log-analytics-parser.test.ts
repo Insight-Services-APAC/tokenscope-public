@@ -349,6 +349,15 @@ describe('parseLogAnalyticsRows — emitting identity (mig 0119)', () => {
   })
 })
 
+describe('the one-hour share of a cache write', () => {
+  it('lands on the cache-write record only, and never exceeds it', () => {
+    const cols = ['TokenscopeSessionId', 'Model', 'TokenType', 'Tokens', 'TsEvent', 'CacheWrite1h']
+    const row = (type: string, tokens: number) => ['9a1e0000-0000-4000-8000-000000000001', 'claude-opus-4-8', type, tokens, '2026-12-25T02:00:00Z', 60]
+    const out = parseLogAnalyticsRows(cols, [row('input', 100), row('cache-write', 100), row('cache-write', 40)])
+    expect(out.map((r) => r.cacheWrite1hTokens)).toEqual([undefined, 60, 40])
+  })
+})
+
 describe('buildSessionUsageKql — the intermediate projection carries every alias', () => {
   const SID = '00000000-0000-4000-8000-000000000001'
 

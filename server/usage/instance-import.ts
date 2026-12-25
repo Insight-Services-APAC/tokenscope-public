@@ -42,6 +42,7 @@ export const ImportRecord = z.object({
   output_tokens: tokens,
   cache_read_tokens: tokens,
   cache_creation_tokens: tokens,
+  cache_creation_1h_tokens: tokens.optional(),
   cost_usd: z.number().nonnegative().max(1e6).optional(),
   project_code_hash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 })
@@ -97,6 +98,9 @@ export function parseImportRecords(raw: readonly unknown[], window: EventWindow)
         tsEvent,
         sourceRunId: r.request_id,
         claudeSessionId: r.session_id,
+        ...(tokenType === 'cache-write' && r.cache_creation_1h_tokens
+          ? { cacheWrite1hTokens: Math.min(r.cache_creation_1h_tokens, n) }
+          : {}),
         ...(r.project_code_hash ? { projectCodeHash: r.project_code_hash } : {}),
         ...(r.cost_usd !== undefined ? { lawCostUsd: r.cost_usd } : {}),
         backfill: true,
@@ -129,25 +133,6 @@ export class ImportReader implements TelemetryReader {
   async billableIngestionLast24h(): Promise<never> {
     throw new Error('an import reader has no ingestion')
   }
-}
-
-async function withoutStoredRequests(
-  db: Awaited<ReturnType<typeof getWorkerDb>>,
-  teammateId: string,
-  usage: UsageRecord[],
-): Promise<UsageRecord[]> {
-  if (usage.length === 0) return usage
-  const sessions = [...new Set(usage.map((u) => u.claudeSessionId!))]
-  const requests = [...new Set(usage.map((u) => u.sourceRunId!))]
-  const stored = await db.execute<{ session: string; request: string }>(sql`
-    SELECT DISTINCT claude_session_id AS session, source_run_id AS request
-      FROM attribution_record
-     WHERE teammate_id = ${teammateId}::uuid
-       AND claude_session_id = ANY(${sql.param(sessions)}::text[])
-       AND source_run_id = ANY(${sql.param(requests)}::text[])`)
-  if (stored.length === 0) return usage
-  const known = new Set(stored.map((r) => `${r.session}\0${r.request}`))
-  return usage.filter((u) => !known.has(`${u.claudeSessionId}\0${u.sourceRunId}`))
 }
 
 export interface ImportReply {
@@ -217,8 +202,6 @@ export async function importInstanceUsage(
   const startedAt = clock!.at
 
   const offeredRows = parsed.usage.length
-  // why(invariant): a transcript's timestamp differs from the instant the live event carried, so the unique key alone would store a request twice; a request already stored for this person, on this device or an earlier enrolment of it, is left out whatever its time.
-  parsed.usage = await withoutStoredRequests(db, teammate.teammateId, parsed.usage)
 
   let skippedNoRateCard = 0
   let rowsNew = 0

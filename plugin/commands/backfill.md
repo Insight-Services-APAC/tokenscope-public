@@ -6,12 +6,14 @@ allowed-tools: Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/backfill.mjs":*)
 
 When emission silently dropped (dead/expired credential → Claude's OTLP exporter
 quietly stopped sending), the spend is **not lost** — every turn is in the local
-transcripts at `~/.claude/projects/*/*.jsonl`. This re-emits them over the
-**normal** OTLP path with **original timestamps**. The server joiner **dedups**,
-so it is **idempotent** and safe to re-run.
+transcripts under `~/.claude/projects`, helpers (subagents) included. This
+re-emits them over the **normal** OTLP path with **original timestamps**, one
+record per request. The server leaves out requests it already has, live or from
+an earlier run, so it is safe to re-run. The last 15 minutes are left out: that
+usage may still be on its way.
 
-Short-hiccup catch-up only, bounded by the Azure ingestion window (~24-48h) —
-not a weeks-long replay. Backfilled spend is **non-reconciled / advisory**
+Short-hiccup catch-up only: usage older than 47 hours is left out, because Azure
+replaces such times with today's. Backfilled spend is **non-reconciled / advisory**
 (provenance-flagged `tokenscope.backfill`), not tier-1 truth.
 
 Run (pass the user's flags through `$ARGUMENTS`). Pass **only the documented
@@ -37,10 +39,11 @@ Flags:
 The script prints a JSON summary. Relay it plainly:
 
 - **Window** (`window.since` → `window.until`; `window.clamped: true` means
-  capped to `--max-window-hours`).
+  capped to `--max-window-hours`, or that part of it is over 47 hours old).
 - **Found / selected / emitted / capped** — `records_found`, `records_selected`
   (after rate-cap), `records_emitted`, `records_capped` (dropped by the cap —
-  tell them to narrow the window or raise `--max-records`).
+  tell them to narrow the window or raise `--max-records`). One record is one
+  request; `tokens_selected` holds their token totals.
 - **Dry run** — if `dry_run: true`, nothing was emitted; tell them to re-run
   without `--dry-run`.
 - **Provenance** — backfilled records are advisory (non-reconciled); real numbers

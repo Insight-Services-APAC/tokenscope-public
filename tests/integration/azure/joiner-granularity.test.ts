@@ -245,4 +245,69 @@ describe('runReadJoiner — mig 0045 granularity capture', () => {
     expect(row!.fidelity_tier).toBe('tier-2')
     expect(row!.cost_basis).toBe('telemetry-only')
   })
+
+  describe('a backfilled request counts once', () => {
+    const rec = (over: Partial<UsageRecord>): UsageRecord[] =>
+      (['input', 'output'] as const).map((tokenType) => ({
+        tokens: 100, tokenType, model: 'claude-fable-5', tsEvent: '2026-05-24T10:00:00.000Z',
+        sourceRunId: 'req_once', claudeSessionId: CONV, projectCodeHash: 'h-gran', ...over,
+      }))
+    const join = async (usage: UsageRecord[]) =>
+      (await runReadJoiner(t.db, new StubReader(new Map([[INSTANCE, usage]])) as unknown as TelemetryReader, { sessionIds: [INSTANCE], deepRescan: true })).attributionRowsWritten
+    const tokens = async (request: string) =>
+      Number((await t.client<{ n: string }[]>`SELECT COALESCE(sum(tokens), 0)::text AS n FROM attribution_record WHERE source_run_id = ${request}`)[0]!.n)
+
+    it('several lines of one request, as plugin 0.1.70 and older send them', async () => {
+      const lines = ['10:00:00.100', '10:00:02.200', '10:00:04.300'].flatMap((at) => rec({ sourceRunId: 'req_lines', tsEvent: `2026-05-24T${at}Z`, backfill: true }))
+      expect(await join(lines)).toBe(2)
+      expect(await join(lines)).toBe(0)
+      expect(await tokens('req_lines')).toBe(200)
+    })
+
+    it('a request that already arrived live, even when the backfill names a forked session', async () => {
+      expect(await join(rec({ sourceRunId: 'req_live', tsEvent: '2026-05-24T10:00:05.000Z' }))).toBe(2)
+      expect(await join(rec({ sourceRunId: 'req_live', tsEvent: '2026-05-24T10:00:03.000Z', backfill: true }))).toBe(0)
+      expect(await join(rec({ sourceRunId: 'req_live', tsEvent: '2026-05-24T10:00:05.000Z', claudeSessionId: 'conv-fork', backfill: true }))).toBe(0)
+      expect(await tokens('req_live')).toBe(200)
+    })
+
+    it('live and backfill read in one go: live is booked', async () => {
+      const both = [...rec({ sourceRunId: 'req_both', tsEvent: '2026-05-24T10:00:03.000Z', backfill: true }), ...rec({ sourceRunId: 'req_both', tsEvent: '2026-05-24T10:00:05.000Z' })]
+      expect(await join(both)).toBe(2)
+      const [row] = await t.client<{ backfill: string | null }[]>`SELECT DISTINCT metadata->>'backfill' AS backfill FROM attribution_record WHERE source_run_id = 'req_both'`
+      expect(row!.backfill).toBeNull()
+    })
+
+    it('a backfill from the last minutes waits, so live usage on its way is booked instead', async () => {
+      const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString()
+      expect(await join(rec({ sourceRunId: 'req_recent', tsEvent: at(5), backfill: true }))).toBe(0)
+      expect(await join(rec({ sourceRunId: 'req_settled', tsEvent: at(20), backfill: true }))).toBe(2)
+      expect(await join(rec({ sourceRunId: 'req_import', tsEvent: at(5), backfill: true, imported: true }))).toBe(2)
+    })
+
+    it('an old backfill that Azure stamped with its arrival time', async () => {
+      expect(await join(rec({ sourceRunId: 'req_retimed', tsEvent: '2026-05-24T10:30:00.000Z' }))).toBe(2)
+      expect(await join(rec({ sourceRunId: 'req_retimed', tsEvent: '2026-05-29T08:00:00.000Z', backfill: true }))).toBe(0)
+    })
+
+    it('a cache write kept for one hour costs 1.6 times the five-minute price', async () => {
+      const write = (sourceRunId: string, over: Partial<UsageRecord>): UsageRecord[] => [{
+        tokens: 1_000_000, tokenType: 'cache-write', model: 'claude-opus-4-8', tsEvent: '2026-05-24T10:40:00.000Z',
+        sourceRunId, claudeSessionId: CONV, projectCodeHash: 'h-gran', backfill: true, ...over,
+      }]
+      await join([...write('req_5m', {}), ...write('req_1h', { cacheWrite1hTokens: 1_000_000 }), ...write('req_mixed', { cacheWrite1hTokens: 500_000 })])
+      const rows = await t.client<{ run: string; usd: number }[]>`
+        SELECT source_run_id AS run, cost_usd::float8 AS usd FROM attribution_record WHERE source_run_id IN ('req_5m', 'req_1h', 'req_mixed')`
+      const usd = Object.fromEntries(rows.map((r) => [r.run, r.usd]))
+      expect(usd.req_1h! / usd.req_5m!).toBeCloseTo(1.6, 6)
+      expect(usd.req_mixed! / usd.req_5m!).toBeCloseTo(1.3, 6)
+    })
+
+    it('a backfill that stopped part-way is completed by the next run', async () => {
+      const whole = rec({ sourceRunId: 'req_half', backfill: true })
+      expect(await join(whole.slice(0, 1))).toBe(1)
+      expect(await join(whole)).toBe(1)
+      expect(await tokens('req_half')).toBe(200)
+    })
+  })
 })

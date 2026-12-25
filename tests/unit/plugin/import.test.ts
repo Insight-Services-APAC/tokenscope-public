@@ -6,12 +6,12 @@ import { join } from 'node:path'
 import {
   BATCH_RECORDS,
   estimateUsd,
-  foldRequests,
   parseImportArgs,
   planImport,
   resolveFolderBinding,
   runImport,
 } from '../../../plugin/scripts/import.mjs'
+import { foldRequests } from '../../../plugin/scripts/backfill.mjs'
 import { BEARER, INSTANCE, makeDir, writeCredential } from './helpers/work-harness'
 
 const ENV = { TOKENSCOPE_BEARER_ENDPOINT: BEARER }

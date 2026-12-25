@@ -9,6 +9,7 @@ import {
   resolveWindow,
   recordFromTranscriptLine,
   collectRecords,
+  foldRequests,
   listTranscriptFiles,
   parseResourceAttrs,
   buildOtlpLogsPayload,
@@ -53,7 +54,7 @@ function assistantLine(
   return JSON.stringify({
     type: 'assistant',
     timestamp: tsIso,
-    requestId: 'req_test',
+    requestId: `req_${tsIso}`,
     sessionId: 'sess-abc',
     message: { model: 'claude-opus-4-8', id: 'msg_x', usage },
     ...extra,
@@ -187,10 +188,21 @@ describe.skipIf(POSIX_ONLY)('recordFromTranscriptLine', () => {
       output_tokens: 20,
       cache_read_tokens: 30,
       cache_creation_tokens: 40,
+      cache_creation_1h_tokens: 0,
     })
     expect(rec!.model).toBe('claude-opus-4-8')
     expect(rec!.claudeSessionId).toBe('sess-abc')
-    expect(rec!.requestId).toBe('req_test')
+    expect(rec!.requestId).toBe('req_2026-05-15T11:00:00Z')
+  })
+  it('sends how much of a cache write was for one hour, never more than the whole write', () => {
+    const at = (oneHour: number) => recordFromTranscriptLine(JSON.stringify({
+      type: 'assistant', timestamp: '2026-05-15T11:00:00Z', requestId: 'r', sessionId: 's',
+      message: { model: 'claude-opus-4-8', usage: { output_tokens: 1, cache_creation_input_tokens: 100, cache_creation: { ephemeral_1h_input_tokens: oneHour } } },
+    }))!
+    expect(at(60).tokens.cache_creation_1h_tokens).toBe(60)
+    expect(at(500).tokens.cache_creation_1h_tokens).toBe(100)
+    const attributes = buildOtlpLogsPayload([at(60)], {}).resourceLogs[0]!.scopeLogs[0]!.logRecords[0]!.attributes
+    expect(attributes).toContainEqual({ key: 'cache_creation_1h_tokens', value: { intValue: '60' } })
   })
   it('ignores non-assistant lines and lines without usage', () => {
     expect(
@@ -243,6 +255,69 @@ describe.skipIf(POSIX_ONLY)('collectRecords — window selection + cap', () => {
     expect(found).toBe(3)
     expect(selected.length).toBe(2)
     expect(capped).toBe(1)
+  })
+})
+
+describe.skipIf(POSIX_ONLY)('one record per request', () => {
+  let root: string
+  const since = new Date('2026-05-15T00:00:00Z')
+  const usage = { input_tokens: 3, output_tokens: 20, cache_read_input_tokens: 1000, cache_creation_input_tokens: 40 }
+  const line = (ts: string, requestId: string, sessionId = 'sess-1') => assistantLine(ts, usage, { requestId, sessionId })
+  const args = { dryRun: true, maxRecords: 5000, maxWindowHours: 48, since: null, until: null }
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'ts-backfill-fold-'))
+    const proj = join(root, 'proj')
+    const helpers = join(proj, 'sess-1', 'subagents')
+    mkdirSync(helpers, { recursive: true })
+    writeFileSync(join(proj, 'sess-1.jsonl'), [
+      line('2026-05-14T23:59:59.900Z', 'req_straddles'),
+      line('2026-05-15T00:00:01.000Z', 'req_straddles'),
+      line('2026-05-15T08:00:00.100Z', 'req_a'),
+      line('2026-05-15T08:00:02.200Z', 'req_a'),
+      line('2026-05-15T08:00:04.300Z', 'req_a'),
+      line('2026-05-15T11:50:00.000Z', 'req_minutes_ago'),
+    ].join('\n'))
+    writeFileSync(join(proj, 'sess-0-fork.jsonl'), [line('2026-05-15T08:00:00.100Z', 'req_a', 'sess-0-fork'), line('2026-05-15T09:00:00.000Z', 'req_b', 'sess-0-fork')].join('\n'))
+    writeFileSync(join(helpers, 'agent-1.jsonl'), [line('2026-05-15T08:30:00.000Z', 'req_helper'), line('2026-05-15T08:30:01.000Z', 'req_helper')].join('\n'))
+  })
+  afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+  it('folds the lines of a reply, counts a forked copy once and reads the helpers', () => {
+    const { selected } = collectRecords(listTranscriptFiles(root), since, new Date('2026-05-15T11:00:00Z'), 5000)
+    expect(selected.map((r) => [r.requestId, r.ts])).toEqual([
+      ['req_a', '2026-05-15T08:00:00.100Z'],
+      ['req_helper', '2026-05-15T08:30:00.000Z'],
+      ['req_b', '2026-05-15T09:00:00.000Z'],
+    ])
+  })
+
+  it('reads the same logs from the project folder, the default, as from the folder above it', () => {
+    expect(listTranscriptFiles(join(root, 'proj')).sort()).toEqual(listTranscriptFiles(root).sort())
+    expect(listTranscriptFiles(root)).toHaveLength(3)
+  })
+
+  it('picks the same session for a forked copy whatever order the files come in', () => {
+    const files = listTranscriptFiles(root)
+    const pick = (f: string[]) => collectRecords(f, since, NOW, 5000).selected.find((r) => r.requestId === 'req_a')!.claudeSessionId
+    expect(pick(files)).toBe(pick([...files].reverse()))
+  })
+
+  it('a dry run reports requests and their tokens, and leaves out the last 15 minutes', async () => {
+    const summary = await run({ ...args, projectsDir: root, since: '2026-05-15T00:00:00Z' }, {}, NOW)
+    expect(summary.window.until).toBe('2026-05-15T11:45:00.000Z')
+    expect(summary.records_found).toBe(3)
+    expect(summary.tokens_selected).toEqual({ input_tokens: 9, output_tokens: 60, cache_read_tokens: 3000, cache_creation_tokens: 120, cache_creation_1h_tokens: 0 })
+  })
+
+  it('leaves out usage older than 47 hours, and refuses a period that is wholly older', async () => {
+    const summary = await run({ ...args, projectsDir: root, since: '2026-05-13T00:00:00Z', maxWindowHours: 100 }, {}, NOW)
+    expect(summary.window).toMatchObject({ since: '2026-05-13T13:00:00.000Z', clamped: true })
+    await expect(run({ ...args, projectsDir: root, since: '2026-05-12T00:00:00Z', until: '2026-05-12T10:00:00Z' }, {}, NOW)).rejects.toThrow(/more than 47 hours ago/)
+  })
+
+  it('counts a line with no request id as skipped', () => {
+    const rec = recordFromTranscriptLine(line('2026-05-15T08:00:00Z', 'req_x'))!
+    expect(foldRequests([rec, { ...rec, requestId: null }])).toMatchObject({ requests: [{ requestId: 'req_x' }], noId: 1 })
   })
 })
 

@@ -26,6 +26,9 @@ const DEFAULT_SINCE_HOURS = 24
 const DEFAULT_MAX_RECORDS = 5000
 const HARD_MAX_RECORDS = 50000
 const DEFAULT_MAX_WINDOW_HOURS = 48
+const LIVE_SETTLE_MS = 15 * 60 * 1000
+// why(provider): Azure Monitor replaces an event time older than two days with the time it arrived, which would book old usage on today.
+const MAX_AGE_MS = 47 * 60 * 60 * 1000
 
 // why(security): argv is model-composed, so --projects-dir may only narrow inside the passwd-home transcripts root
 const defaultProjectsRoot = () => join(claudeConfigDir({ home: realHome() }), 'projects')
@@ -133,6 +136,7 @@ export function recordFromTranscriptLine(line) {
   const output = Number(usage.output_tokens ?? 0) || 0
   const cacheRead = Number(usage.cache_read_input_tokens ?? 0) || 0
   const cacheCreation = Number(usage.cache_creation_input_tokens ?? 0) || 0
+  const cacheCreation1h = Math.min(cacheCreation, Number(usage.cache_creation?.ephemeral_1h_input_tokens ?? 0) || 0)
   if (input + output + cacheRead + cacheCreation <= 0) return null
 
   return {
@@ -148,6 +152,7 @@ export function recordFromTranscriptLine(line) {
       output_tokens: output,
       cache_read_tokens: cacheRead,
       cache_creation_tokens: cacheCreation,
+      cache_creation_1h_tokens: cacheCreation1h,
     },
   }
 }
@@ -156,39 +161,61 @@ export function cwdProjectSlug(cwd) {
   return String(cwd).replace(/[^a-zA-Z0-9]/g, '-')
 }
 
-export function listTranscriptFiles(projectsDir, { subagents = false } = {}) {
-  if (!existsSync(projectsDir)) return []
-  const files = []
-  for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
-    const full = join(projectsDir, entry.name)
-    if (entry.isDirectory()) {
-      let names
-      try {
-        names = readdirSync(full)
-      } catch (err) {
-        process.stderr.write(
-          `[tokenscope] skipping unreadable transcript dir ${full}: ${err?.code ?? err}\n`,
-        )
-        continue
-      }
-      for (const f of names) {
-        if (f.endsWith('.jsonl')) files.push(join(full, f))
-        // why(provider): Claude Code writes a subagent's requests to <session>/subagents/agent-*.jsonl under the parent session's id
-        else if (subagents && existsSync(join(full, f, 'subagents'))) {
-          for (const a of readdirSync(join(full, f, 'subagents'))) if (a.endsWith('.jsonl')) files.push(join(full, f, 'subagents', a))
-        }
-      }
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      files.push(full)
-    }
+const jsonlIn = (dir) => readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.jsonl')).map((e) => join(dir, e.name))
+
+function readable(dir, list) {
+  try {
+    return list(dir)
+  } catch (err) {
+    process.stderr.write(`[tokenscope] skipping unreadable transcript dir ${dir}: ${err?.code ?? err}\n`)
+    return []
   }
-  return files
+}
+
+const subdirs = (dir) => readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(dir, e.name))
+
+// why(provider): Claude Code writes a helper's requests to <session>/subagents/agent-*.jsonl beside <session>.jsonl, under the parent session's id
+function projectTranscripts(projectDir) {
+  const helperDirs = subdirs(projectDir).map((d) => join(d, 'subagents')).filter((d) => existsSync(d))
+  return [...jsonlIn(projectDir), ...helperDirs.flatMap((d) => readable(d, jsonlIn))]
+}
+
+export function listTranscriptFiles(projectOrAllProjectsDir) {
+  const dir = projectOrAllProjectsDir
+  if (!existsSync(dir)) return []
+  return [dir, ...subdirs(dir)].flatMap((d) => readable(d, projectTranscripts))
+}
+
+// why(provider): Claude Code writes one transcript line per content block of a reply, all with the reply's request id and usage, and a forked session copies them under its own id. A request is one record: its first time, its largest counts.
+export function foldRequests(records) {
+  const byRequest = new Map()
+  let noId = 0
+  for (const r of records) {
+    if (!r.requestId || !r.claudeSessionId) {
+      noId += 1
+      continue
+    }
+    const seen = byRequest.get(r.requestId)
+    if (!seen) {
+      byRequest.set(r.requestId, { ...r, tokens: { ...r.tokens } })
+      continue
+    }
+    if (r.tsMs < seen.tsMs || (r.tsMs === seen.tsMs && r.claudeSessionId < seen.claudeSessionId)) {
+      seen.tsMs = r.tsMs
+      seen.ts = r.ts
+      seen.claudeSessionId = r.claudeSessionId
+    }
+    for (const f of Object.keys(seen.tokens)) seen.tokens[f] = Math.max(seen.tokens[f], r.tokens[f])
+    if (seen.cwd === null) seen.cwd = r.cwd
+    if (seen.costUsd === null) seen.costUsd = r.costUsd
+  }
+  return { requests: [...byRequest.values()].sort((a, b) => a.tsMs - b.tsMs), noId }
 }
 
 export function collectRecords(files, since, until, maxRecords) {
   const sinceMs = since.getTime()
   const untilMs = until.getTime()
-  const inWindow = []
+  const lines = []
   let filesScanned = 0
   for (const file of files) {
     let text
@@ -203,18 +230,19 @@ export function collectRecords(files, since, until, maxRecords) {
     for (const line of text.split('\n')) {
       if (!line) continue
       const rec = recordFromTranscriptLine(line)
-      if (!rec) continue
-      if (rec.tsMs < sinceMs || rec.tsMs > untilMs) continue
-      inWindow.push(rec)
+      if (rec) lines.push(rec)
     }
   }
-  inWindow.sort((a, b) => a.tsMs - b.tsMs)
+  const within = (r) => r.tsMs >= sinceMs && r.tsMs <= untilMs
+  // why(invariant): fold before the window: a request that straddles its start would otherwise get a later time, and a different one on each run.
+  const inWindow = foldRequests(lines).requests.filter(within)
   const selected = inWindow.slice(0, maxRecords)
   return {
     selected,
     found: inWindow.length,
     capped: Math.max(0, inWindow.length - selected.length),
     filesScanned,
+    noId: foldRequests(lines.filter(within)).noId,
   }
 }
 
@@ -249,6 +277,7 @@ export function buildOtlpLogsPayload(records, resourceAttrs) {
       { key: 'output_tokens', value: { intValue: String(r.tokens.output_tokens) } },
       { key: 'cache_read_tokens', value: { intValue: String(r.tokens.cache_read_tokens) } },
       { key: 'cache_creation_tokens', value: { intValue: String(r.tokens.cache_creation_tokens) } },
+      { key: 'cache_creation_1h_tokens', value: { intValue: String(r.tokens.cache_creation_1h_tokens) } },
     ]
     if (r.requestId) attributes.push({ key: 'request_id', value: { stringValue: r.requestId } })
     if (r.claudeSessionId)
@@ -314,6 +343,12 @@ export function mintBearer(pluginRoot, env, stateDirOverride = undefined, toolDi
   return auth
 }
 
+function sumTokens(records) {
+  const total = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, cache_creation_1h_tokens: 0 }
+  for (const r of records) for (const f of Object.keys(total)) total[f] += r.tokens[f]
+  return total
+}
+
 async function run(opts, env, now = new Date()) {
   if (!Number.isFinite(opts.maxRecords) || opts.maxRecords <= 0) {
     throw new Error('--max-records must be a positive number')
@@ -324,7 +359,16 @@ async function run(opts, env, now = new Date()) {
     throw new Error('--max-window-hours must be a positive number')
   }
 
-  const { since, until, windowClamped } = resolveWindow(opts, now)
+  const { since: askedSince, until: asked, windowClamped } = resolveWindow(opts, now)
+  const oldest = new Date(now.getTime() - MAX_AGE_MS)
+  if (asked.getTime() <= oldest.getTime()) {
+    throw new Error('that period is more than 47 hours ago; Azure no longer accepts its times, so it cannot be backfilled')
+  }
+  const tooOld = askedSince.getTime() < oldest.getTime()
+  const since = tooOld ? oldest : askedSince
+  // why(invariant): usage from the last minutes may still be on its way live, and the server can only drop a double it already has.
+  const settled = new Date(now.getTime() - LIVE_SETTLE_MS)
+  const until = asked.getTime() > settled.getTime() ? settled : asked
 
   const projectsRoot = defaultProjectsRoot()
   let projectsDir, scope
@@ -348,7 +392,7 @@ async function run(opts, env, now = new Date()) {
     }
   }
   const files = listTranscriptFiles(projectsDir)
-  const { selected, found, capped, filesScanned } = collectRecords(files, since, until, maxRecords)
+  const { selected, found, capped, filesScanned, noId } = collectRecords(files, since, until, maxRecords)
 
   const resourceAttrs = parseResourceAttrs(env.OTEL_RESOURCE_ATTRIBUTES)
   const instanceId = resourceAttrs['tokenscope.instance_id'] ?? null
@@ -356,7 +400,7 @@ async function run(opts, env, now = new Date()) {
   const summary = {
     ok: true,
     dry_run: Boolean(opts.dryRun),
-    window: { since: since.toISOString(), until: until.toISOString(), clamped: windowClamped },
+    window: { since: since.toISOString(), until: until.toISOString(), clamped: windowClamped || tooOld },
     scope,
     instance_id: instanceId,
     project_tagged: Boolean(resourceAttrs['project.code_hash']),
@@ -364,6 +408,8 @@ async function run(opts, env, now = new Date()) {
     records_found: found,
     records_selected: selected.length,
     records_capped: capped,
+    skipped_no_request_id: noId,
+    tokens_selected: sumTokens(selected),
     max_records: maxRecords,
     max_records_clamped: maxRecordsClamped,
     records_emitted: 0,
@@ -434,7 +480,7 @@ async function run(opts, env, now = new Date()) {
 
   summary.records_emitted = emitted
   summary.http_status = 204
-  summary.note = `Re-emitted ${emitted} record(s) over OTLP (${encoding}) in ${Math.ceil(selected.length / BATCH)} batch(es). The joiner dedups, so this is idempotent. Backfilled spend is marked non-reconciled (advisory). Allow ~4-5 min for ingestion.`
+  summary.note = `Re-emitted ${emitted} record(s) over OTLP (${encoding}) in ${Math.ceil(selected.length / BATCH)} batch(es). The server leaves out requests it already has, so a repeat adds nothing. Backfilled spend is marked non-reconciled (advisory). Allow ~5-10 min before it shows.`
   return summary
 }
 

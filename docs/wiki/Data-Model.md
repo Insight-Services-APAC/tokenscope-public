@@ -1093,7 +1093,8 @@ cards for the same scope may overlap in time (the DB-level enforcement of
 COST-1/COST-4). Migration 0004 seeds a default `list`-basis card.
 
 **The default Claude Code card** (`anthropic:claude-code`, organisation-wide).
-Prices are USD per 1M tokens; cache-write is the 5-minute write price. An Admin
+Prices are USD per 1M tokens; cache-write is the 5-minute write price, and the part
+of a backfilled or imported cache write that was kept for one hour is priced at 1.6 times it. An Admin
 changes prices by creating a new card (Admin > Rate cards), and the daily
 `rate-refresh` worker keeps the lines no person set at list price, as a new card
 version from that UTC day (it also starts the organisation cards for

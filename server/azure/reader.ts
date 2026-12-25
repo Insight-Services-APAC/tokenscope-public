@@ -59,6 +59,7 @@ const UsageRecordSchema = z.object({
   backfill: z.boolean().optional(),
   imported: z.boolean().optional(),
   nanoAiu: z.number().optional(),
+  cacheWrite1hTokens: z.number().int().nonnegative().optional(),
   // why(provider): Claude's query_source is its own token (repl_main_thread, agent:custom), not 'main'; classify with shared/usage/query-source.ts, never by equality.
   querySource: z.string().optional(),
   lawCostUsd: z.number().optional(),
@@ -193,7 +194,7 @@ export interface TelemetryReader {
     sinceTsEvent?: Date,
     counters?: ParseCounters,
     window?: EventWindow,
-    codexLateArrivals?: boolean,
+    lateArrivals?: boolean,
   ): Promise<UsageRecord[]>
   getSignalUsage?(
     sessionId: string,
@@ -243,7 +244,7 @@ export class LocalCollectorReader implements TelemetryReader {
     sinceTsEvent?: Date,
     _counters?: ParseCounters,
     window?: EventWindow,
-    codexLateArrivals = false,
+    lateArrivals = false,
   ): Promise<UsageRecord[]> {
     assertSafeSessionId(sessionId)
     const res = await resilientFetch(
@@ -258,8 +259,8 @@ export class LocalCollectorReader implements TelemetryReader {
     const recentArrival = Date.now() - CODEX_LATE_ARRIVAL_HOURS * 3_600_000
     return usage.filter((u) =>
       Date.parse(u.tsEvent) > cutoff ||
-      (codexLateArrivals && u.querySource === CODEX_THREAD_QUERY_SOURCE &&
-        Date.parse(u.codexIngestedAt ?? '') > recentArrival),
+      (lateArrivals && (u.backfill === true || (u.querySource === CODEX_THREAD_QUERY_SOURCE &&
+        Date.parse(u.codexIngestedAt ?? '') > recentArrival))),
     )
   }
 
@@ -314,6 +315,7 @@ export const KQL_PROJECTED_COLUMNS = {
   ClaudeSessionId: '_csid',
   Backfill: '_backfill',
   NanoAiu: '_nano_aiu',
+  CacheWrite1h: '_cwrite1h',
   QuerySource: '_qsrc',
   LawCostUsd: '_law_cost',
   UserEmail: '_uemail',
@@ -337,12 +339,12 @@ export function buildSessionUsageKql(
   sessionId: string,
   sinceTsEvent?: Date,
   window?: EventWindow,
-  codexLateArrivals = false,
+  lateArrivals = false,
 ): string {
   // why(security): self-guard the interpolated id; the builder is exported, so a future caller must not reopen the KQL injection hole.
   assertSafeSessionId(sessionId)
-  const lateClause = codexLateArrivals
-    ? ` or (tostring(Attributes['query_source']) == '${CODEX_THREAD_QUERY_SOURCE}' and ingestion_time() > ago(${CODEX_LATE_ARRIVAL_HOURS}h))`
+  const lateClause = lateArrivals
+    ? ` or ((tostring(Attributes['query_source']) == '${CODEX_THREAD_QUERY_SOURCE}' or tostring(ResourceAttributes['tokenscope.backfill']) == 'true') and ingestion_time() > ago(${CODEX_LATE_ARRIVAL_HOURS}h))`
     : ''
   const sinceClause = sinceTsEvent
     ? `| where TimeGenerated > datetime(${new Date(
@@ -365,6 +367,7 @@ export function buildSessionUsageKql(
              _csid = tostring(Attributes['session.id']),
              _backfill = tostring(ResourceAttributes['tokenscope.backfill']),
              _nano_aiu = todouble(Attributes['github.copilot.nano_aiu']),
+             _cwrite1h = tolong(Attributes['cache_creation_1h_tokens']),
              _qsrc = tostring(Attributes['query_source']),
              _law_cost = todouble(Attributes['cost_usd']),
              // mig 0119 — the EMITTING ACCOUNT. Absent/toggled-off emission
@@ -378,7 +381,7 @@ export function buildSessionUsageKql(
              _codex_credit = tostring(Attributes['tokenscope.codex.credit_micros']),
              _codex_account = tostring(Attributes['tokenscope.codex.account_class']),
              _ts = TimeGenerated
-    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail, _openai_workspace,
+    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _cwrite1h, _qsrc, _law_cost, _uemail, _openai_workspace,
               _codex_usd, _codex_cost_source, _codex_previous, _codex_credit, _codex_account,
               _input = tolong(Attributes['input_tokens']),
               _output = tolong(Attributes['output_tokens']),
@@ -437,13 +440,14 @@ export function buildSessionUsageKqlGenAI(sessionId: string, sinceTsEvent?: Date
              _csid = tostring(Attributes['gen_ai.conversation.id']),
              _backfill = '',
              _nano_aiu = todouble(''),
+             _cwrite1h = tolong(''),
              _qsrc = '',
              _law_cost = todouble(''),
              _uemail = '',
              _openai_workspace = '',
              _ts = TimeGenerated,
              ${tokenExtracts}
-    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail, _openai_workspace,
+    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _cwrite1h, _qsrc, _law_cost, _uemail, _openai_workspace,
               _codex_usd = '', _codex_cost_source = '', _codex_previous = '', _codex_credit = '', _codex_account = '', ${tokenArray}
     | mv-expand TokenType = dynamic([${tokenTypes}]) to typeof(string),
                 Tokens = pack_array(${tokenArray}) to typeof(long)
@@ -554,6 +558,7 @@ export function parseLogAnalyticsRows(
   const iCsid = idx('ClaudeSessionId')
   const iBackfill = idx('Backfill')
   const iNanoAiu = idx('NanoAiu')
+  const iCacheWrite1h = idx('CacheWrite1h')
   const iQuerySource = idx('QuerySource')
   const iCodexUsd = idx('CodexUsdMicros')
   const iCodexCostSource = idx('CodexCostSource')
@@ -642,6 +647,8 @@ export function parseLogAnalyticsRows(
     }
     const backfill = iBackfill >= 0 ? row[iBackfill] : null
     if (backfill != null && String(backfill).toLowerCase() === 'true') rec.backfill = true
+    const oneHour = tokenType === 'cache-write' && iCacheWrite1h >= 0 ? Number(row[iCacheWrite1h] ?? 0) : 0
+    if (Number.isFinite(oneHour) && oneHour > 0) rec.cacheWrite1hTokens = Math.min(Math.trunc(oneHour), rec.tokens)
     const nanoAiu = iNanoAiu >= 0 ? row[iNanoAiu] : null
     if (nanoAiu != null && nanoAiu !== '' && Number.isFinite(Number(nanoAiu))) {
       if (Number(nanoAiu) <= MAX_NANO_AIU_PER_LINE) rec.nanoAiu = Number(nanoAiu)
@@ -991,7 +998,7 @@ export class LogAnalyticsReader implements TelemetryReader {
     sinceTsEvent?: Date,
     callerCounters?: ParseCounters,
     window?: EventWindow,
-    codexLateArrivals = false,
+    lateArrivals = false,
   ): Promise<UsageRecord[]> {
     assertSafeSessionId(sessionId)
     const { client, LogsQueryResultStatus, Durations } = await this.getClient()
@@ -1003,7 +1010,7 @@ export class LogAnalyticsReader implements TelemetryReader {
     }
     const result = await client.queryWorkspace(
       this.workspaceId,
-      buildSessionUsageKql(sessionId, sinceTsEvent, window, codexLateArrivals),
+      buildSessionUsageKql(sessionId, sinceTsEvent, window, lateArrivals),
       queryTimespan(lookbackDays, Durations, window),
       queryOptions(window),
     )

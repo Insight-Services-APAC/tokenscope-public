@@ -76,11 +76,11 @@ describe('Codex thread usage rows', () => {
     },
   )
 
-  it('only admits recent arrivals behind a watermark for opted-in Codex thread reads', () => {
+  it('only admits recent arrivals behind a watermark for Codex thread reports and backfills', () => {
     const device = '9a1e0000-0000-4000-8000-000000000001'
     const watermark = new Date('2026-12-16T11:00:00Z')
     expect(buildSessionUsageKql(device, watermark, undefined, true)).toContain(
-      "tostring(Attributes['query_source']) == 'codex-thread-usage' and ingestion_time() > ago(24h)",
+      "or ((tostring(Attributes['query_source']) == 'codex-thread-usage' or tostring(ResourceAttributes['tokenscope.backfill']) == 'true') and ingestion_time() > ago(24h))",
     )
     expect(buildSessionUsageKql(device, watermark)).not.toContain('ingestion_time()')
   })

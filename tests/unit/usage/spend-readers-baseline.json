@@ -482,8 +482,7 @@
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
       "labels": {
-        "joined": 1,
-        "stored": 1
+        "joined": 1
       }
     },
     "server/usage/m365-lane.ts": {
@@ -833,6 +832,7 @@
         "rb": 1,
         "rows": 2,
         "spanKey": 1,
+        "storedRequests": 1,
         "updated": 5,
         "wmRows": 1
       }

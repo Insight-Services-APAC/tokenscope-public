@@ -32,7 +32,7 @@ export function parseImportArgs(argv, { projectsRoot = defaultProjectsRoot() } =
   return out
 }
 
-// why(provider): list prices per million tokens [input, output, cache read, cache write], only to size a dry run; the server prices the import from its own rate card and its reply is the figure that counts.
+// why(provider): list prices per million tokens [input, output, cache read, cache write for 5 minutes; for one hour it is 1.6 times that], only to size a dry run; the server prices the import from its own rate card and its reply is the figure that counts.
 const LIST_PRICES = [
   [/opus-5/, [4, 20, 0.2, 5]],
   [/sonnet-5/, [2, 10, 0.1, 2.5]],
@@ -47,33 +47,7 @@ export function estimateUsd(model, t) {
   const hit = LIST_PRICES.find(([re]) => re.test(String(model)))
   if (!hit) return null
   const [pi, po, pr, pw] = hit[1]
-  return (t.input_tokens * pi + t.output_tokens * po + t.cache_read_tokens * pr + t.cache_creation_tokens * pw) / 1e6
-}
-
-// why(provider): Claude Code writes one transcript line per content block of a reply, all carrying the reply's request id; a request is one record, with its first time and its largest count per field, so a re-run sends the same record.
-export function foldRequests(records) {
-  const byRequest = new Map()
-  let noId = 0
-  for (const r of records) {
-    if (!r.requestId || !r.claudeSessionId) {
-      noId += 1
-      continue
-    }
-    const key = `${r.claudeSessionId}\0${r.requestId}`
-    const seen = byRequest.get(key)
-    if (!seen) {
-      byRequest.set(key, { ...r, tokens: { ...r.tokens } })
-      continue
-    }
-    if (r.tsMs < seen.tsMs) {
-      seen.tsMs = r.tsMs
-      seen.ts = r.ts
-    }
-    for (const f of Object.keys(seen.tokens)) seen.tokens[f] = Math.max(seen.tokens[f], r.tokens[f])
-    if (seen.cwd === null) seen.cwd = r.cwd
-    if (seen.costUsd === null) seen.costUsd = r.costUsd
-  }
-  return { requests: [...byRequest.values()].sort((a, b) => a.tsMs - b.tsMs), noId }
+  return (t.input_tokens * pi + t.output_tokens * po + t.cache_read_tokens * pr + (t.cache_creation_tokens + 0.6 * (t.cache_creation_1h_tokens ?? 0)) * pw) / 1e6
 }
 
 export function resolveFolderBinding(cwd, { exists = existsSync, resolve = resolveRepoProjectCode } = {}) {
@@ -169,9 +143,9 @@ export async function runImport(argv, { env, dir, projectsRoot = defaultProjects
   if (status.body.tool !== 'claude-code') return fail('only a Claude Code device can import usage')
   if (status.body.complete) return fail(`usage was already imported for this device on ${status.body.completed_at}`, 2)
 
-  const files = listTranscriptFiles(opts.projectsDir ?? projectsRoot, { subagents: true })
+  const files = listTranscriptFiles(opts.projectsDir ?? projectsRoot)
   const inWindow = collectRecords(files, new Date(window.from), new Date(Date.parse(window.to) - 1), Infinity)
-  const { requests, noId } = foldRequests(inWindow.selected)
+  const { selected: requests, noId } = inWindow
   const bind = bindingFor ?? ((cwd) => resolveFolderBinding(cwd))
   const bound = new Map()
   const bindingFor1 = (cwd) => {

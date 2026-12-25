@@ -196,6 +196,74 @@ export function classifyBillingLane(
   return enterpriseAddresses.has(canon) ? 'provider-billed' : 'self-billed'
 }
 
+const DAY_MS = 86_400_000
+const LIVE_SETTLE_MS = 15 * 60_000
+// why(provider): Azure replaces a time older than two days with the arrival time, so an old backfill's request may be stored under a much earlier day.
+const STORED_LOOKBACK_MS = 45 * DAY_MS
+// why(provider): Anthropic charges a one-hour cache write 2x input and a five-minute one 1.25x; rate cards hold the five-minute price.
+const ONE_HOUR_WRITE_EXTRA = 2 / 1.25 - 1
+
+// why(provider): a Codex thread reports its total again and again under one id, so there a repeated id is not a double.
+const checked = (u: UsageRecord) => u.backfill === true && !!u.sourceRunId && u.querySource !== CODEX_THREAD_QUERY_SOURCE
+
+const placeOf = (instanceId: string, session: string | null | undefined, ms: number) => `${instanceId}\0${session ?? ''}\0${ms}`
+
+// why(invariant): a transcript's time is never the live event's time, so the ledger's unique key can't see that a backfilled request is already counted; its request id can.
+// A request stored in part stays whole, so its missing rows are written. One from the last minutes waits for a later read: its live event may still be on its way.
+export async function withoutKnownRequests(
+  db: PostgresJsDatabase<typeof schema>,
+  device: { instance_id: string; teammate_id: string },
+  sent: UsageRecord[],
+  now: Date,
+): Promise<UsageRecord[]> {
+  const usage = sent.filter((u) => !checked(u) || u.imported || Date.parse(u.tsEvent) <= now.getTime() - LIVE_SETTLE_MS)
+  const live = new Set<string>()
+  const first = new Map<string, { ms: number; place: string }>()
+  let from = Infinity
+  let to = -Infinity
+  for (const u of usage) {
+    if (!u.sourceRunId) continue
+    if (!u.backfill) live.add(u.sourceRunId)
+    if (!checked(u)) continue
+    const ms = Date.parse(u.tsEvent)
+    const place = placeOf(device.instance_id, u.claudeSessionId, ms)
+    const seen = first.get(u.sourceRunId)
+    if (!seen || ms < seen.ms || (ms === seen.ms && place < seen.place)) first.set(u.sourceRunId, { ms, place })
+    from = Math.min(from, ms)
+    to = Math.max(to, ms)
+  }
+  if (first.size === 0) return usage
+
+  const storedRequests = await db.execute<{ request: string; instance: string; session: string | null; ms: string; type: string }>(sql`
+    SELECT DISTINCT source_run_id AS request, COALESCE(emitted_instance_id, instance_id)::text AS instance, claude_session_id AS session,
+           (EXTRACT(EPOCH FROM ts_event) * 1000)::bigint::text AS ms, token_type AS type
+      FROM attribution_record
+     WHERE teammate_id = ${device.teammate_id}::uuid
+       AND ts_event BETWEEN ${new Date(from - STORED_LOOKBACK_MS).toISOString()}::timestamptz AND ${new Date(to + DAY_MS).toISOString()}::timestamptz
+       AND source_run_id = ANY(${sql.param([...first.keys()])}::text[])`)
+  const stored = new Map<string, Map<string, Set<string>>>()
+  for (const r of storedRequests) {
+    const places = stored.get(r.request) ?? new Map<string, Set<string>>()
+    const place = placeOf(r.instance, r.session, Number(r.ms))
+    places.set(place, (places.get(place) ?? new Set<string>()).add(r.type))
+    stored.set(r.request, places)
+  }
+  const placeOfRecord = (u: UsageRecord) => placeOf(device.instance_id, u.claudeSessionId, Date.parse(u.tsEvent))
+  const incomplete = new Set<string>()
+  for (const u of usage) {
+    if (!checked(u) || !u.sourceRunId) continue
+    const types = stored.get(u.sourceRunId)?.get(placeOfRecord(u))
+    if (types && !types.has(u.tokenType)) incomplete.add(`${u.sourceRunId}\0${placeOfRecord(u)}`)
+  }
+
+  return usage.filter((u) => {
+    if (!checked(u) || !u.sourceRunId) return true
+    if (live.has(u.sourceRunId)) return false
+    const place = placeOfRecord(u)
+    return stored.has(u.sourceRunId) ? incomplete.has(`${u.sourceRunId}\0${place}`) : first.get(u.sourceRunId)!.place === place
+  })
+}
+
 interface UsagePart {
   session: SessionRow
   usage: UsageRecord[]
@@ -713,7 +781,8 @@ export async function runReadJoiner(
     const watermark = watermarks.get(session.instance_id)
     const rereadFrom = session.reread_from_ms ? new Date(Number(session.reread_from_ms)) : undefined
     const readFrom = watermark && rereadFrom && rereadFrom < watermark ? rereadFrom : watermark
-    const usage = session.tool === 'codex' && !opts.deepRescan && !opts.window
+    // why(invariant): Codex thread reports and backfills carry times older than the newest stored record, so they are read by when they arrived.
+    const usage = !opts.deepRescan && !opts.window
       ? await reader.getSessionUsage(session.instance_id, readFrom, parseCounters, undefined, true)
       : await reader.getSessionUsage(session.instance_id, opts.deepRescan ? undefined : readFrom, parseCounters, opts.window)
     usageRowsFetched += usage.length
@@ -763,7 +832,9 @@ export async function runReadJoiner(
 
   // why(invariant): a marked device is read again, so a tag still changing on the last attempt stops the write; with no mark (a recovery of older days) that attempt writes, or the rows would be left behind for good.
   const writeSession = async (session: SessionRow, usage: UsageRecord[], willReread: boolean): Promise<void> => {
-    for (const part of await splitBySessionReport(session, usage)) {
+    const fresh = await withoutKnownRequests(db, session, usage, now)
+    if (fresh.length === 0) return
+    for (const part of await splitBySessionReport(session, fresh)) {
       for (let attempt = 1; ; attempt++) {
         try {
           await attributeUsage(part.session, part.usage, part.emittedInstanceId, willReread || attempt < PROJECT_FALLBACK_ATTEMPTS)
@@ -1097,7 +1168,7 @@ export async function runReadJoiner(
 
           const rows = dedupeSpanRows(
             recs.map((r) => {
-              const priced = isCodex && r.tokens === 0 ? null : priceFromChain(chain, r.tokenType, r.model, r.tokens)
+              const priced = isCodex && r.tokens === 0 ? null : priceFromChain(chain, r.tokenType, r.model, r.tokens + ONE_HOUR_WRITE_EXTRA * (r.cacheWrite1hTokens ?? 0))
               if (priced) rowCards.set(claudeRowKey(r), priced.card)
               return { key: claudeRowKey(r), tokenType: r.tokenType, rateCardMicros: priced?.micros ?? null }
             }),

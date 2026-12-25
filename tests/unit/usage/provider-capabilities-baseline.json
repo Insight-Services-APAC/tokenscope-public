@@ -104,7 +104,7 @@
     "server/utils/mcp.ts": 8,
     "server/utils/me-queries.ts": 7,
     "server/workers/analytics-poller.ts": 3,
-    "server/workers/azure-monitor-reader.ts": 6,
+    "server/workers/azure-monitor-reader.ts": 5,
     "server/workers/copilot-bill.ts": 3,
     "server/workers/heartbeat-coverage.ts": 2,
     "server/workers/provider-transform-github.ts": 7,
