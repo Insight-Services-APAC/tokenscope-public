@@ -136,6 +136,38 @@ describe('cost-centre owner assignment (directory-backed)', () => {
     expect(aud!.n).toBe('0')
   })
 
+  it('refuses a region admin when someone in the reporting line sits in another region, by oid and by teammate_id; an Admin may', async () => {
+    const [rb] = await t.client<{ id: string }[]>`
+      INSERT INTO region (code, display_name) VALUES ('ow-c', 'OW C') RETURNING id::text AS id`
+    const [ouC] = await t.client<{ id: string }[]>`
+      INSERT INTO org_unit (region_id, parent_id, path, code, display_name, unit_type, is_cost_owning_unit)
+      VALUES (${rb!.id}::uuid, NULL, 'owc'::ltree, 'owc', 'OW C', 'bu', true) RETURNING id::text AS id`
+    const boss = await seedTeammate({ oid: 'dir-oid-0006', email: 'boss@x.test' })
+    await t.client`INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id, role, source)
+      VALUES ('stale-report', 'report@x.test', 'Report', ${rb!.id}::uuid, ${ouC!.id}::uuid, 'developer', 'directory')`
+    await t.client`INSERT INTO reporting_line_chain (ancestor_oid, descendant_oid, depth)
+      VALUES ('dir-oid-0006', 'dir-oid-0006', 0), ('dir-oid-0006', 'stale-report', 2)`
+    try {
+      for (const body of [{ oid: 'dir-oid-0006' }, { teammate_id: boss }]) {
+        await expect(handler(ev({ session: admin(), unitId: ids['prac']!, body }))).rejects.toMatchObject({
+          statusCode: 403,
+          statusMessage: 'Reports in another region',
+        })
+      }
+      const [own] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM cou_owner`
+      expect(own!.n).toBe('0')
+      await handler(ev({ session: platformAdmin(), unitId: ids['prac']!, body: { teammate_id: boss } }))
+      await t.client`DELETE FROM cou_owner`
+      await t.client`UPDATE teammate SET region_id = ${regionId}::uuid, org_unit_id = ${ids['default']!}::uuid WHERE entra_oid = 'stale-report'`
+      await handler(ev({ session: admin(), unitId: ids['prac']!, body: { teammate_id: boss } }))
+    } finally {
+      await t.client`DELETE FROM reporting_line_chain`
+      await t.client`DELETE FROM teammate WHERE entra_oid = 'stale-report'`
+      await t.client`DELETE FROM org_unit WHERE id = ${ouC!.id}::uuid`
+      await t.client`DELETE FROM region WHERE id = ${rb!.id}::uuid`
+    }
+  })
+
   it('lets a region admin pick a directory person who is already a teammate in the region', async () => {
     await seedTeammate({ oid: 'dir-oid-0005', email: 'nadia.haddad@example.com' })
     const res = (await handler(ev({ session: admin(), unitId: ids['prac']!, body: { oid: 'dir-oid-0005' } }))) as { provisioned: boolean; email: string }

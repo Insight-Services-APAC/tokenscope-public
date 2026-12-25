@@ -2,3 +2,5 @@
 export const REPO_TAG_COMMAND = '/plugin:tokenscope:tokenscope:project'
 // why(invariant): codex-plugin/skills/tokenscope-codex-project writes the same `.tokenscope` file; Codex invokes a skill by `$name`.
 export const CODEX_REPO_TAG_COMMAND = '$tokenscope-codex-project'
+// why(invariant): plugin/commands/activity.md takes the kind of work, then an optional work item.
+export const ACTIVITY_TAG_EXAMPLE = '/tokenscope:activity development PROJ-42'

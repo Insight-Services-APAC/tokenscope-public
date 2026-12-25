@@ -127,12 +127,15 @@ export default defineEventHandler(async (event) => {
     }
 
     const projectId = project.id
-    const viewerRowsQ = timePhase('mp-viewer', () => tx.execute<{ role: string }>(sqlRaw`
-      SELECT role FROM project_assignment
-      WHERE project_id = ${projectId}::uuid
-        AND teammate_id = ${session.teammateId}::uuid
-        AND effective @> now()
-      LIMIT 1
+    // why(invariant): the manager named is the one My projects names: the first current manager by name.
+    const viewerRowsQ = timePhase('mp-viewer', () => tx.execute<{ role: string | null; manager_name: string | null }>(sqlRaw`
+      SELECT
+        (SELECT role FROM project_assignment
+          WHERE project_id = ${projectId}::uuid AND teammate_id = ${session.teammateId}::uuid AND effective @> now()
+          LIMIT 1) AS role,
+        (SELECT mt.display_name FROM project_assignment pm JOIN teammate mt ON mt.id = pm.teammate_id
+          WHERE pm.project_id = ${projectId}::uuid AND pm.role = 'manager' AND pm.effective @> now()
+          ORDER BY mt.display_name NULLS LAST, mt.id LIMIT 1) AS manager_name
     `))
     const poolRowsQ = timePhase('mp-pool', () => tx.execute<{ id: string; kind: string }>(sqlRaw`
       SELECT id::text AS id, allocation_kind AS kind FROM allocation
@@ -144,8 +147,9 @@ export default defineEventHandler(async (event) => {
     `))
     const viewerReads = Promise.all([viewerRowsQ, poolRowsQ])
     const found = project
-    const viewerFrom = ([viewerRows, poolRows]: [Iterable<{ role: string }>, Iterable<{ id: string; kind: string }>]) => {
-      const viewerRole = [...viewerRows][0]?.role ?? 'member'
+    const viewerFrom = ([viewerRows, poolRows]: [Iterable<{ role: string | null; manager_name: string | null }>, Iterable<{ id: string; kind: string }>]) => {
+      const viewerRow = [...viewerRows][0]
+      const viewerRole = viewerRow?.role ?? 'member'
       const pool = [...poolRows][0]
       return {
         role: viewerRole,
@@ -153,6 +157,7 @@ export default defineEventHandler(async (event) => {
         budget_allocation_id: pool?.kind === 'baseline' ? pool.id : null,
         budget_topup_allocation_id: pool?.kind === 'top-up' ? pool.id : null,
         can_manage: viewerRole === 'manager' || isProjectAdmin(session, found.region_id),
+        manager_name: viewerRow?.manager_name ?? null,
       }
     }
     const projectBlock = {
@@ -256,7 +261,7 @@ export default defineEventHandler(async (event) => {
       timePhase('mp-assigned-fresh', () => projectAssignedFreshness(tx, project.id, window)),
       timePhase('mp-agents', () => fetchAgentTotalsForProjects(tx, [project.id], win.startIso.slice(0, 10), agentThrough(win.endIso), clock.settledThrough)),
       namedMembersVisible && win.isMonth ? loadTeamChange(tx, project.id, win, clock.settledThrough, page) : Promise.resolve(null),
-      timePhase('mp-copilot-repos', () => fetchProjectCopilotByRepository(tx, project.id, window, clock.settledThrough)),
+      timePhase('mp-copilot-repos', () => fetchProjectCopilotByRepository(tx, project.id, window, clock.settledThrough, namedMembersVisible || isProjectAdmin(session, project.region_id))),
       timePhase('mp-copilot-surfaces', async () => surfaceLines((await spendBySurface(tx, spendQuery(window), { totalsOnly: true })).rows)),
     ])
     // why(rbac): someone who is not on the project sees no other person's row, and still their own.

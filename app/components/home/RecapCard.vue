@@ -44,11 +44,8 @@ const nextMonth = (m: string) => {
 const month = computed(() => monthName(props.recap.month, false))
 const previous = computed(() => monthName(props.recap.previous_month, false))
 const headline = computed(() => {
-  const name = `Hey ${props.firstName.trim() || 'there'}, `
-  if (props.recap.tone === 'good') return `${name}${month.value} was a good month`
-  if (props.recap.tone === 'steady') return `${name}${month.value} was a steady month`
-  if (props.recap.tone === 'first') return `${name}here's your first month`
-  return `${name}here's your ${month.value}`
+  const what = { good: 'a good month', steady: 'a steady month', first: 'my first month', plain: 'my review' }[props.recap.tone]
+  return `My ${month.value}: ${what}`
 })
 
 function habitLine(h: ReviewHabit): string {
@@ -71,8 +68,7 @@ const coming = computed(() => monthName(nextMonth(props.recap.month), false))
   <UiCard accent="harmony" class="mb-4" data-testid="month-recap">
     <div class="flex items-start justify-between gap-3 flex-wrap">
       <div>
-        <UiEyebrow>Your {{ month }}</UiEyebrow>
-        <h2 class="text-lg font-bold text-carbon mt-1" data-testid="recap-title">{{ headline }}</h2>
+        <h2 class="text-lg font-bold text-carbon" data-testid="recap-title">{{ headline }}</h2>
       </div>
       <UiButton kind="ghost" size="sm" :disabled="busy" data-testid="recap-dismiss" @click="$emit('dismiss')">
         Dismiss
@@ -100,7 +96,7 @@ const coming = computed(() => monthName(nextMonth(props.recap.month), false))
       </ul>
 
       <div class="mt-3 rounded-lg border border-calm p-3" data-testid="recap-experiment">
-        <div class="text-[11px] font-bold uppercase tracking-wide text-carbon-3">Your experiment for {{ coming }}</div>
+        <div class="text-[11px] font-bold uppercase tracking-wide text-carbon-3">My experiment for {{ coming }}</div>
         <template v-if="experiment">
           <p class="text-sm text-carbon mt-1" data-testid="recap-experiment-text">
             {{ experiment.text }}
@@ -115,12 +111,12 @@ const coming = computed(() => monthName(nextMonth(props.recap.month), false))
             </UiButton>
           </div>
         </template>
-        <p v-else class="text-sm text-carbon mt-1" data-testid="recap-keep-going">Nothing to change. Keep doing what you're doing.</p>
+        <p v-else class="text-sm text-carbon mt-1" data-testid="recap-keep-going">Nothing to change. Keep doing what I'm doing.</p>
       </div>
     </template>
 
     <p class="text-xs text-carbon-3 mt-3" data-testid="recap-footer">
-      Only you see this. It's about value for money, never about using less.
+      Only I see this. It's about value for money, never about using less.
     </p>
   </UiCard>
 </template>

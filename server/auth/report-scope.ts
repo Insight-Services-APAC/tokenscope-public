@@ -81,7 +81,7 @@ export async function opensOwnedSubtree(tx: Tx, teammateId: string, orgUnitId: s
       JOIN org_unit owned ON owned.id = co.org_unit_id
       JOIN org_unit target ON target.id = ${orgUnitId}::uuid
       WHERE co.teammate_id = ${teammateId}::uuid
-        AND co.revoked_at IS NULL AND owned.retired_at IS NULL
+        AND co.revoked_at IS NULL AND owned.retired_at IS NULL AND owned.is_cost_owning_unit
         AND target.region_id = owned.region_id AND target.path <@ owned.path) AS ok`)),
   ]
   return row?.ok === true
@@ -91,7 +91,7 @@ function ownedUnitCountSql(teammateId: string) {
   return sql`SELECT COUNT(*)::text FROM cou_owner co
       JOIN org_unit ou ON ou.id = co.org_unit_id
       WHERE co.teammate_id = ${teammateId}::uuid
-        AND co.revoked_at IS NULL AND ou.retired_at IS NULL`
+        AND co.revoked_at IS NULL AND ou.retired_at IS NULL AND ou.is_cost_owning_unit`
 }
 
 export async function resolveReportGrants(

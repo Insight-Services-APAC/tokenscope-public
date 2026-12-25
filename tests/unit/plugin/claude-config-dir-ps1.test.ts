@@ -65,6 +65,12 @@ describe.skipIf(SKIP)('Resolve-TsClaudeConfigDir (claude-config-dir.mjs twin)', 
     expect(resolveCfg({ CLAUDE_CONFIG_DIR: join(home, '.x') }).refused).toBe('set-by-project')
   })
 
+  it('a project that names the key in another letter case still counts', () => {
+    mkdirSync(join(cwd, '.claude'))
+    writeFileSync(join(cwd, '.claude', 'settings.json'), JSON.stringify({ env: { claude_config_dir: join(home, '.x') } }))
+    expect(resolveCfg({ CLAUDE_CONFIG_DIR: join(home, '.x') }).refused).toBe('set-by-project')
+  })
+
   it('a project settings file that cannot be read counts as setting it (fail closed)', () => {
     mkdirSync(join(cwd, '.claude'))
     writeFileSync(join(cwd, '.claude', 'settings.json'), '{ not json')

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -24,6 +24,7 @@ beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'ts-hook-cmd-'))
   pluginRoot = join(tmp, 'plugin root')
   mkdirSync(join(pluginRoot, 'hooks'), { recursive: true })
+  for (const f of ['run-hook.sh', 'run-hook.ps1']) copyFileSync(join(ROOT, 'plugin/hooks', f), join(pluginRoot, 'hooks', f))
   withNode = join(tmp, 'bin-node')
   withoutNode = join(tmp, 'bin-empty')
   mkdirSync(withNode)

@@ -71,7 +71,18 @@ afterAll(async () => {
   if (t) await stopTestDb(t)
 }, 30_000)
 
+// why(invariant): a plain member may bind only a repository one of their own sessions reported.
+const reportRepo = async (teammateId: string, repository: string) => {
+  const [i] = await t.client<{ instance_id: string }[]>`
+    INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, attestation_state)
+    VALUES (gen_random_uuid(), 'oid-report', ${teammateId}::uuid, 'claude-code', ${regionA}::uuid, ${ouA}::uuid, 'confirmed')
+    RETURNING instance_id::text`
+  await t.client`INSERT INTO session_instance_report (claude_session_id, instance_id, repo_fingerprint)
+    VALUES (gen_random_uuid()::text, ${i!.instance_id}::uuid, ${githubRepoFingerprint(repository)})`
+}
+
 beforeEach(async () => {
+  await t.client`DELETE FROM session_instance_report`
   await t.client`DELETE FROM copilot_repo_spend`
   await t.client`DELETE FROM repo_project_map`
   // why(invariant): audit_event is append-only, so a test reads only the rows written after its own start instead of clearing the table.
@@ -151,6 +162,11 @@ describe('binding a repository (routes)', () => {
 
   it('a plain member binds a repository nobody has bound, for everyone, and cannot list, change or remove one', async () => {
     const member = () => sessionOf(memberA, 'developer', regionA)
+    // why(security): a repository only someone else worked in is not theirs to claim.
+    await reportRepo(managerA, 'acme/member-repo')
+    await expect(bind(member(), projectA, 'acme/member-repo')).rejects.toMatchObject({ statusCode: 403, data: { detail: expect.stringContaining('your own TokenScope sessions') } })
+    expect(await t.client`SELECT 1 FROM repo_project_map`).toHaveLength(0)
+    await reportRepo(memberA, 'acme/member-repo')
     const out = await bind(member(), projectA, 'https://github.com/Acme/Member-Repo.git')
     expect(out.created).toBe(true)
     expect(out.binding).toMatchObject({ repository: 'Acme/Member-Repo', bound_by_name: 'rb-mem-a' })
@@ -221,7 +237,7 @@ describe('By repository reads whole UTC months from the binding', () => {
     for (const m of ['2026-02-01', '2026-03-01', '2026-04-01', '2026-05-01', '2026-06-01']) await spend(m, 'acme/web', 10)
     await unbind(mgrA(), projectA, b.binding.id)
     await t.client`UPDATE repo_project_map SET effective_to = '2026-06-15T00:00:00Z' WHERE id = ${b.binding.id}::uuid`
-    const res = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-12-11')
+    const res = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-12-11', true)
     expect(res.lines.map((l) => [l.month, l.repository, l.cost_usd])).toEqual([
       ['2026-05-01', 'acme/web', '10.00'],
       ['2026-04-01', 'acme/web', '10.00'],
@@ -232,9 +248,9 @@ describe('By repository reads whole UTC months from the binding', () => {
     const b = await bind(mgrA(), projectA, 'acme/web')
     await t.client`UPDATE repo_project_map SET effective_from = '2026-03-10T08:00:00Z' WHERE id = ${b.binding.id}::uuid`
     for (const m of ['2026-04-01', '2026-05-01']) await spend(m, 'acme/web', 10)
-    const open = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-05-30')
+    const open = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-05-30', true)
     expect(open.lines.map((l) => l.month)).toEqual(['2026-04-01'])
-    const done = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-05-31')
+    const done = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-05-31', true)
     expect(done.lines.map((l) => l.month)).toEqual(['2026-05-01', '2026-04-01'])
   })
 
@@ -243,7 +259,7 @@ describe('By repository reads whole UTC months from the binding', () => {
     await spend('2026-05-01', 'acme/other', 5)
     await spend('2026-05-01', 'acme/unbound', 5)
     await bind(mgrA(), projectA, 'acme/web')
-    const res = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-12-11')
+    const res = await fetchProjectCopilotByRepository(t.db as never, projectA, window, '2026-12-11', true)
     expect(res).toEqual({ bound_repositories: 1, lines: [] })
   })
 })
@@ -285,6 +301,10 @@ describe('bind_repo and unbind_repo (MCP tools)', () => {
   })
 
   it('a member binds with the tool (bind for everyone) but cannot unbind', async () => {
+    const refused = await call(bearer(memberA, 'developer', regionA), 'bind_repo', { project: 'RB-A', repository: 'acme/web' })
+    expect(refused.isError).toBe(true)
+    expect(JSON.stringify(refused)).toContain('your own TokenScope sessions')
+    await reportRepo(memberA, 'acme/web')
     const bound = await call(bearer(memberA, 'developer', regionA), 'bind_repo', { project: 'RB-A', repository: 'acme/web' })
     expect(bound.isError).toBe(false)
     expect(JSON.parse(bound.text)).toMatchObject({ created: true, binding: { repository: 'acme/web', bound_by_name: 'rb-mem-a' } })

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import type { H3Event } from 'h3'
-import { clientAddress, readTrustedProxyHops, addressFromForwardedFor } from '../../../server/utils/client-address'
+import { clientAddress, readTrustedProxyHops, addressFromForwardedFor, rateLimitAddress } from '../../../server/utils/client-address'
 
 const PEER = '10.0.0.4'
 function ev(headers: Record<string, string>, peer: string | null = PEER): H3Event {
@@ -63,5 +63,25 @@ describe('TRUSTED_PROXY_HOPS', () => {
   it('addressFromForwardedFor handles blanks', () => {
     expect(addressFromForwardedFor(undefined, 1)).toBeNull()
     expect(addressFromForwardedFor('a, ', 1)).toBeNull()
+  })
+})
+
+describe('rateLimitAddress', () => {
+  it.each([
+    ['2001:db8:1:2:3:4:5:6', '2001:db8:1:2::/64'],
+    ['2001:DB8:0001:0002::1', '2001:db8:1:2::/64'],
+    ['2001:db8::1', '2001:db8:0:0::/64'],
+    ['::1', '0:0:0:0::/64'],
+    ['fe80::1%eth0', 'fe80:0:0:0::/64'],
+  ])('%s counts as %s', (address, key) => {
+    expect(rateLimitAddress(address)).toBe(key)
+  })
+
+  it.each(['::ffff:203.0.113.5', '::FFFF:cb00:7105', '0:0:0:0:0:ffff:cb00:7105'])('counts %s as its IPv4 address', (address) => {
+    expect(rateLimitAddress(address)).toBe('203.0.113.5')
+  })
+
+  it.each(['203.0.113.5', '203.0.113.5:4411', '', 'unknown'])('leaves %s as it is', (address) => {
+    expect(rateLimitAddress(address)).toBe(address)
   })
 })

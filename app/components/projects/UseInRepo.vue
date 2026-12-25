@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { REPO_TAG_COMMAND, CODEX_REPO_TAG_COMMAND } from '#shared/projects/repo-tag-command'
 import { useConnectConfig } from '../../composables/useConnectConfig'
 
-defineProps<{ code: string; name: string }>()
+defineProps<{ code: string; name: string; opened?: boolean }>()
 
 const { isEnabled } = useConnectConfig()
 const claude = computed(() => isEnabled('claude-code'))
@@ -12,7 +12,7 @@ const codex = computed(() => isEnabled('codex'))
 </script>
 
 <template>
-  <details class="rounded-lg border border-calm-2 bg-white px-4 py-2.5" data-testid="use-in-repo">
+  <details class="rounded-lg border border-calm-2 bg-white px-4 py-2.5" :open="opened" data-testid="use-in-repo">
     <summary class="cursor-pointer text-sm font-semibold text-carbon">Use in a repo</summary>
     <p class="text-sm text-carbon-2 mt-1">
       To put a repo's AI work on {{ name }}, run the command for your tool in the repo and pick

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "command": "echo `# <#` >/dev/null\nexec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" session-start.mjs\n#> > $null\n$TokenScopeHook = \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs\"; $TokenScopeRun = Get-Content -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.ps1\"; Invoke-Expression $TokenScopeRun",
             "timeout": 10
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "command": "echo `# <#` >/dev/null\nexec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" work-detect-hook.mjs\n#> > $null\n$TokenScopeHook = \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; $TokenScopeRun = Get-Content -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.ps1\"; Invoke-Expression $TokenScopeRun",
             "timeout": 8
           }
         ]
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "command": "echo `# <#` >/dev/null\nexec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" work-detect-hook.mjs\n#> > $null\n$TokenScopeHook = \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; $TokenScopeRun = Get-Content -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.ps1\"; Invoke-Expression $TokenScopeRun",
             "timeout": 8
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-end-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "command": "echo `# <#` >/dev/null\nexec /bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" work-end-hook.mjs\n#> > $null\n$TokenScopeHook = \"${CLAUDE_PLUGIN_ROOT}/hooks/work-end-hook.mjs\"; $TokenScopeRun = Get-Content -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.ps1\"; Invoke-Expression $TokenScopeRun",
             "timeout": 5
           }
         ]

@@ -431,6 +431,18 @@ describe('/me/projects/summary — the list-band operands (T20)', () => {
     expect(s.projects[0].mine_mtd_usd).toBe('3.00')
     expect(s.untagged_usd).toBe('0.00')
   })
+
+  it('cards carry the caller’s own role and the project manager’s name', async () => {
+    const cardOf = async (teammateId: string) =>
+      ((await summaryHandler(ev(teammateId, '/x') as unknown as Parameters<typeof summaryHandler>[0])) as unknown as {
+        projects: { role: string; manager_name: string | null }[]
+      }).projects[0]!
+    expect(await cardOf(devId)).toMatchObject({ role: 'member', manager_name: null })
+    await t.db.execute(sql`UPDATE teammate SET display_name = 'Avery Manager' WHERE id = ${mateId}::uuid`)
+    await t.db.execute(sql`UPDATE project_assignment SET role = 'manager' WHERE teammate_id = ${mateId}::uuid`)
+    expect(await cardOf(devId)).toMatchObject({ role: 'member', manager_name: 'Avery Manager' })
+    expect(await cardOf(mateId)).toMatchObject({ role: 'manager', manager_name: 'Avery Manager' })
+  })
 })
 
 describe('/me/projects/{code}: the budget of the chosen period (#1208)', () => {

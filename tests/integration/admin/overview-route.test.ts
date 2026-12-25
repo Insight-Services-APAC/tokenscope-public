@@ -7,6 +7,7 @@ import type { Session } from '../../../server/utils/auth'
 import overviewHandler from '../../../server/api/v1/admin/overview.get'
 import projectsHandler from '../../../server/api/v1/admin/projects.get'
 import type { AdminOverview } from '../../../shared/admin/overview'
+import { clearCondition, reportCondition } from '../../../server/alerts/engine'
 
 
 let t: TestDb
@@ -325,5 +326,23 @@ describe('admin overview route', () => {
     expect(bListed.projects.every((p) => p.region_id === regionB)).toBe(true)
 
     await expect(projectsHandler(ev(adminBSession, '/api/v1/admin/projects?region=all') as never)).rejects.toMatchObject({ statusCode: 403 })
+  })
+})
+
+describe('data health on the Overview', () => {
+  it('says in plain words what is wrong, not the name of the check', async () => {
+    const subject = { key: 'ops:probe-network' }
+    await reportCondition(t.db, 'ops-alert', subject, {
+      line: 'TokenScope ops alert: probe-network is critical',
+      condition: 'probe-network',
+      severity: 'critical',
+    })
+    try {
+      const o = (await overviewHandler(ev(sessionFor(platform, 'platform-admin', regionA, 'ovw_a.svc')))) as AdminOverview
+      const row = o.needs.find((n) => n.key === 'admin-diagnostics')!
+      expect(row.detail).toBe('TokenScope cannot reach one of the services it depends on')
+    } finally {
+      await clearCondition(t.db, 'ops-alert', subject.key)
+    }
   })
 })

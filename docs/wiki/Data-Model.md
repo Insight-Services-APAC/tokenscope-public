@@ -229,6 +229,13 @@ clean). The rule matters beyond tidiness —
 the manager-chain placement walk treats an owner of more than one active
 cost-owning unit as ambiguous and places nobody through them.
 
+Owning gives authority (assignments, running projects, reports) only while the
+unit is a Business Unit (`is_cost_owning_unit`) and not retired. Unmarking the
+unit keeps the row; marking it again gives the rights back.
+
+A region admin also gets **403** for someone whose reporting line holds a
+teammate in another region.
+
 **A new person is a platform-admin pick.** A region admin may name as owner
 only someone already a teammate in the region. A directory pick that would
 provision someone new returns **403**, because the placement walk is
@@ -904,7 +911,7 @@ vector.
 | `cost_usd` | NUMERIC(14,6) NOT NULL | |
 | `tokens` | BIGINT NOT NULL | every token type |
 | `cache_read_tokens` | BIGINT NOT NULL = 0 | the cache-read part of `tokens` (mig 0235); zero on provider rows |
-| `unpriced_tokens` | BIGINT NOT NULL = 0 | the part of `tokens` no rate priced, counted per event before the sum (mig 0258), so a partly priced cell is still flagged. An event says so itself (`v_resolved_usage.unpriced_tokens`, from the reader's `cost_availability` record); a zero cost is not that record, because OpenAI's reported dollars sit on one token-type row of the event. A Codex provider row has tokens and no cost when unpriced. Rows written before it read zero; readers also treat a row with tokens and no dollars as unpriced. Existing Codex rows are rebuilt once by the `usage-rollup` worker's handoff (`kv_store` `usage-rollup`/`unpriced-tokens-0258`) |
+| `unpriced_tokens` | BIGINT NOT NULL = 0 | the part of `tokens` no rate priced, counted per event before the sum (mig 0258), so a partly priced cell is still flagged. An event says so itself (`v_resolved_usage.unpriced_tokens`, from the reader's `cost_availability` record); a zero cost is not that record, because OpenAI's reported dollars sit on one token-type row of the event. A Codex provider row has tokens and no cost when unpriced. Rows written before it read zero; readers treat another tool's row with tokens and no dollars as unpriced, and a Codex row only until the rebuild has rewritten it (handoff not done, or a day below the provider archive floor), so Codex usage priced at $0 reads $0.00. Existing Codex rows are rebuilt once by the `usage-rollup` worker's handoff (`kv_store` `usage-rollup`/`unpriced-tokens-0258`) |
 | `unpriced_records` | INTEGER NOT NULL = 0 | how many records in the cell no rate priced (mig 0264), so an event that raised Codex credits with no tokens still flags its day and month; `unpriced_tokens` cannot count it. Readers treat usage as partly unpriced when either is above zero. Rows written before it read zero; existing Codex days are rebuilt once by the same handoff (`unpriced-records-0264`) |
 | `record_count` | INTEGER NOT NULL | |
 | `refresh_at` | TIMESTAMPTZ NOT NULL = now() | |
@@ -1006,6 +1013,8 @@ Every row belongs to a configured `provider_enterprise` connection.
 | `openai_workspace_daily_usage` | Connection, day, provider user and client ID. The empty user key denotes the separate workspace aggregate. Native credits, native USD, estimated USD, token buckets and activity counts stay in separate nullable fields. Mixed product and model totals stay outside the client rows. A missing measure is SQL NULL and an explicit zero stays zero. |
 
 | `openai_workspace_bill_day` (mig 0275) | OpenAI's bill: connection, UTC day and provider user (empty for the workspace, a control total). The plan the day was read under, the row's total, its Codex and other-product parts (USD, NULL where OpenAI gave none), whether the day is charged, and when it was pulled. A row is replaced only by a later read that returned it, so a partial answer never removes one. |
+
+A person reads their own rows of the roster and the OpenAI tables, whose policies name admins only, through four functions (mig 0277), which answer only for `app.user_teammate_id`: `my_copilot_seats()` (their seats in `copilot_seat_roster`), `my_openai_bill_lines(from, to)` (their OpenAI lines of `v_bill_line`) `my_openai_plans()` (the workspaces they are matched in, with each one's billing plan) and `my_openai_other_plan_days()` (the days those workspaces were read on a plan other than the dollar one). Real cost reads them, and says "at least" when a charged day of a matched workspace was never read.
 
 Usage facts carry stable provider IDs. The pull uses roster email for directory
 matching and leaves it out of the stored rows, alongside names and raw payloads.
@@ -1570,6 +1579,18 @@ models flow to its project. The shortfall `parent − Σ children` is exposed by
 `v_complete_usage` (mig 0124) as one reason-typed NULL-model remainder row per
 key.
 
+### session_review
+
+A person's own marks on one item of their list (mig 0276): a session, a provider
+day or a Microsoft 365 session, keyed by (`teammate_id`, `source`, `item_id`).
+`checked_labels` is the labels as the person checked them: the check holds only
+while the item still has exactly those, so a rule or a later change drops it
+without a second write. `undo` holds what the item held before the person's last
+change in the list, and `undo_after` a fingerprint of what they changed it to.
+Both can name thousands of ledger rows, so a person's next change drops their own
+that are older than a day.
+Own rows only under row-level security.
+
 ### spill_record
 
 Invoice-vs-attributed reconciliation per provider workspace.
@@ -1695,7 +1716,7 @@ effective window. Carries the provenance triple.
 
 `effective_from` is the exact instant the repository was bound and `effective_to` the exact instant it was removed. The
 Manage card and the `bind_repo` / `unbind_repo` MCP tools write it, audited as `project-repo-bound` / `project-repo-unbound`.
-A project member binds a repository nobody has bound ("bind for everyone"); only managers and admins change or remove one. A binding made from Home
+A project member binds a repository nobody has bound ("bind for everyone"), if one of their own sessions reported it; only managers and admins change or remove one. A binding made from Home
 has only the fingerprint: `repo_full_name` is NULL and `repo_provider` is `unknown` until someone binds the same repository by name, which fills both.
 `copilot_repo_spend.repo_fingerprint` hashes the billing row's `github.com/<org>/<repo>` the same way, and the By repository
 card joins the two on it.
@@ -2161,6 +2182,40 @@ dispatcher code, not in a table.
 Indexes: `(recipient_teammate_id, ack_state, created_at)`,
 `(related_entity_kind, related_entity_id)`,
 `(category, severity, created_at)`.
+
+### feedback, feedback_message, feedback_picture, feedback_setting, feedback_issue, feedback_github
+
+Feedback people send from any page (`drizzle/schema/feedback.ts`, mig 0278; GitHub, mig 0279).
+
+- `feedback`: one row per piece: `teammate_id`, `kind` (`wrong` / `idea`), `text` (up to
+  2,000 characters, kept exactly as typed), `page_path` (never a query) and `page_name`,
+  and what the server saw at that moment: `sender_role`, `app_version`, `browser` (the short
+  form, "Edge 143"). `state` is `new` / `noted` / `fixed` / `not-planned`; `state_set_at`
+  is the clock its deletion runs from. `issue_url` is its GitHub issue, made by
+  TokenScope or linked by an Admin.
+- `feedback_message`: the messages under it, in `seq` order. `from_admin` says which side
+  wrote; `author_teammate_id` becomes NULL if the author's record goes. `to_github` marks one
+  that is to become a comment; `github_comment_id` (unique) is the comment it became or came
+  from, and `github_login` who wrote it there.
+- `feedback_picture`: at most one per feedback, `bytea` up to 1 MB, JPEG or WebP, as the
+  sender covered it. It is in the database so that backups, encryption and deletion are
+  those of everything else.
+- `feedback_setting`: one row, key `policy`: `enabled`, `pictures`, `repository`, `issues`,
+  `app_id`. No row means sending is on, pictures and issues are off and no repository is set.
+- `feedback_issue`: one row per piece sent while `issues` is on, no text in it. `number` is
+  NULL until the issue is made. `busy_until` is taken by one sender at a time and is also the
+  wait before the next try; `tries` above 1 means "look in GitHub first". `seen_state` and
+  `seen_at` are what GitHub last said, or what TokenScope itself last did there.
+  `state_from_github_at` equals the feedback's `state_set_at` while its state is GitHub's. `stopped` is
+  `gone` or `moved` when the issue is no longer in the repository.
+- `feedback_github`: one row per repository: how far its issues and comments have been read,
+  `wait_until` when GitHub asked to wait, and `problem` with the time it began.
+
+Messages, the picture and the `feedback_issue` row go with their feedback (`ON DELETE CASCADE`), and feedback goes
+with its person. `alert_remove_notice` takes the sender's Inbox notice out with it. The
+row-level policies are written and not switched on, as for `session_review`; until then the
+routes name the person in every statement. When rows are deleted by age is in
+[Background workers](Background-Workers.md).
 
 ### audit_event
 

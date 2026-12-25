@@ -8,7 +8,7 @@ import { useDebouncedSearch } from '../../composables/useDebouncedSearch'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { apiErrorDetail, isConfirmedRejection, mutationErrorDetail } from '../../composables/useApiError'
 import { fmtInstant, fmtUtcDay } from '../../composables/useFormat'
-import { toolLabel } from '#shared/usage/surface'
+import { deviceToolName } from '#shared/schemas/device-name'
 import { peopleCount } from '#shared/usage/assignment-label'
 import { estimateText, splitProblem } from './assignment-copy'
 import {
@@ -475,7 +475,7 @@ async function save() {
                   :data-testid="`assign-tool-${t}`"
                   @change="toggleTool(t)"
                 >
-                {{ toolLabel(t) }}
+                {{ deviceToolName(t) }}
               </label>
             </li>
           </ul>

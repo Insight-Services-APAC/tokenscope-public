@@ -278,3 +278,19 @@ describe('My project reads proven members\' settled days from the rollup (issue 
     }
   })
 })
+
+describe('the viewer block names the manager', () => {
+  type Viewer = { viewer: { role: string; manager_name: string | null } }
+
+  it('names the first current manager by name, and nobody when there is none', async () => {
+    expect(((await load()) as unknown as Viewer).viewer).toMatchObject({ role: 'member', manager_name: null })
+    await t.client`UPDATE teammate SET display_name = 'Zed Manager' WHERE id = ${mateId}::uuid`
+    await t.client`UPDATE project_assignment SET role = 'manager' WHERE project_id = ${projectId}::uuid AND teammate_id = ${mateId}::uuid`
+    try {
+      expect(((await load()) as unknown as Viewer).viewer).toMatchObject({ role: 'member', manager_name: 'Zed Manager' })
+      expect(((await load(mateId)) as unknown as Viewer).viewer).toMatchObject({ role: 'manager', manager_name: 'Zed Manager' })
+    } finally {
+      await t.client`UPDATE project_assignment SET role = 'member' WHERE project_id = ${projectId}::uuid AND teammate_id = ${mateId}::uuid`
+    }
+  })
+})

@@ -1,7 +1,7 @@
 import { defineEventHandler, readValidatedBody, setResponseHeaders, setResponseStatus } from 'h3'
 import { consola } from 'consola'
 import { registerClient, noteRegistration, OAuthError } from '../../../auth/oauth'
-import { clientAddress } from '../../../utils/client-address'
+import { clientAddress, rateLimitAddress } from '../../../utils/client-address'
 import { getDb } from '../../../db'
 import { registrationRequestSchema } from '../../../../shared/schemas/oauth'
 
@@ -22,7 +22,7 @@ export default defineEventHandler(async (event) => {
     const client = await registerClient(db, {
       clientName: body.client_name,
       redirectUris: body.redirect_uris,
-      source: ip ?? 'unknown',
+      source: ip ? rateLimitAddress(ip) : 'unknown',
     })
 
     // why(security): an anonymous caller must not write one audit row per registration; the client row itself records it and this counter shows the rate.

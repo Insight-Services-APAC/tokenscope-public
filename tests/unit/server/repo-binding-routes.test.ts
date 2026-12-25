@@ -113,6 +113,17 @@ describe('POST /api/v1/projects/:id/repositories', () => {
     expect((state.bindArgs as { at: string }).at).toBe('2026-12-17T10:00:00.000Z')
   })
 
+  it('holds a plain member to their own reported repositories, not a manager', async () => {
+    const post = () => (bindPost as Handler)(ev(session(), { method: 'POST', params: { id: PROJECT }, body: { repository: 'acme/web-app' } }))
+    state.isManager = false
+    state.isMember = true
+    await post()
+    expect(state.bindArgs).toMatchObject({ memberOnly: true })
+    state.isManager = true
+    await post()
+    expect(state.bindArgs).toMatchObject({ memberOnly: false })
+  })
+
   it('lets an admin of the project region and a member bind, and refuses someone not on the project and an admin of another region with 403', async () => {
     state.isManager = false
     expect(await statusOf(bindPost as Handler, post(session({ role: 'admin', regionId: REGION }), { repository: 'acme/web-app' }))).toBe(200)

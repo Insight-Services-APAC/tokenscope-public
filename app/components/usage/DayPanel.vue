@@ -91,9 +91,10 @@ const nameOf = (s: UsageDaySession) => {
 }
 // why(invariant): the server says a session leaves out usage with no price, not which part of it, so each of its parts is a floor too.
 const partFloor = (usd: number) => codexLowerBoundUsd(usd)
+const partText = (usd: number) => (usd > 0 && usd < 0.005 ? toolAmount({ usd: '0', under_cent: true }) : fmtUsd(usd))
 const projectCell = (s: UsageDaySession) =>
   s.projects.length > 1
-    ? `Several projects: ${[...s.projects].sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd)).map((p) => `${partName(p)} ${s.incomplete ? floorAmount(partFloor(Number(p.cost_usd)), true) : fmtUsd(Number(p.cost_usd))}`).join(', ')}`
+    ? `Several projects: ${[...s.projects].sort((a, b) => Number(b.cost_usd) - Number(a.cost_usd)).map((p) => `${partName(p)} ${s.incomplete ? floorAmount(partFloor(Number(p.cost_usd)), true) : partText(Number(p.cost_usd))}`).join(', ')}`
     : nameOf(s)
 
 const lanes = computed(() =>
@@ -135,7 +136,7 @@ const projects = computed(() => {
   ]
   // why(invariant): the shown cents are shared out from the sessions' total, so the projects add up to it. With a price missing each is rounded down on its own, as the total is.
   const cents = incomplete.value ? all.map((p) => partFloor(p.usd)) : allocateCents(all.map((p) => p.usd), Number(data.value?.total_usd ?? 0))
-  return all.map((p, i) => ({ ...p, usd: cents[i]! }))
+  return all.map((p, i) => ({ ...p, usd: cents[i]!, underCent: !p.floor && p.usd > 0 && cents[i] === 0 }))
 })
 const colourOf = (key: string | null) =>
   projects.value.find((p) => p.key === key)?.colour ?? 'var(--carbon-3)'
@@ -293,7 +294,7 @@ const chartLabel = computed(() => {
         <div v-if="!asTable" class="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1" data-testid="day-legend">
           <span v-for="p in projects" :key="p.key ?? ''" class="inline-flex items-center gap-1.5 text-[11px] text-carbon-2">
             <span class="inline-block w-2.5 h-2.5 rounded-sm" :style="{ background: p.colour }" aria-hidden="true" />
-            {{ p.name }} {{ floorAmount(p.usd, p.floor) }}
+            {{ p.name }} {{ p.underCent ? toolAmount({ usd: '0', under_cent: true }) : floorAmount(p.usd, p.floor) }}
           </span>
           <span v-if="box" class="text-[11px] text-carbon-3">dashed box: the busiest stretch</span>
         </div>

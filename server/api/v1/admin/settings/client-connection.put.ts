@@ -1,4 +1,4 @@
-import { defineEventHandler, getHeader } from 'h3'
+import { createError, defineEventHandler, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
@@ -15,6 +15,10 @@ import { clientAddress } from '../../../../utils/client-address'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'platform-admin')
+  // why(security): demo readers share the admin persona and every visitor installs from this value; only the demo middleware, absent from the public snapshot, sets the flag.
+  if (event.context.sharedDemo) {
+    throw createError({ statusCode: 403, statusMessage: 'This is a shared demo: the plugin source cannot be changed here.' })
+  }
   assertSameOrigin(event)
   const body = await readValidated(event, ClientConnectionBody)
   const ip = clientAddress(event) ?? null

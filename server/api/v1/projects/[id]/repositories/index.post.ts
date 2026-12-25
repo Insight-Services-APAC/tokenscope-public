@@ -14,7 +14,7 @@ import { clientAddress } from '../../../../../utils/client-address'
 
 const Body = z.object({ repository: z.string().trim().min(1).max(400) })
 
-// why(rbac): the project's members, its managers and the admins of its region bind a repository to it, checked at the post-lock instant like the other project writes; a member can only claim a repository nobody has bound (a bound one is refused naming its project, and removing or changing stays with managers and admins). The repository is bound for everyone, from this instant on.
+// why(rbac): the project's members, its managers and the admins of its region bind a repository to it, checked at the post-lock instant like the other project writes; a member can only claim a repository nobody has bound and that one of their own sessions reported (a bound one is refused naming its project, and removing or changing stays with managers and admins). The repository is bound for everyone, from this instant on.
 export default defineEventHandler(async (event) => {
   const caller = await requireAuth(event)
   assertSameOrigin(event)
@@ -26,10 +26,8 @@ export default defineEventHandler(async (event) => {
     const proj = await loadProjectTarget(tx, id)
     if (!proj) throw createError({ statusCode: 404, statusMessage: 'Project not found' })
     const lockedAt = await lockProjectRowAt(tx, id, clock.now)
-    const allowed =
-      isProjectAdmin(caller, proj.regionId) ||
-      (await isProjectManager(tx, caller.teammateId, id, lockedAt)) ||
-      (await isProjectMember(tx, caller.teammateId, id, lockedAt))
+    const runs = isProjectAdmin(caller, proj.regionId) || (await isProjectManager(tx, caller.teammateId, id, lockedAt))
+    const allowed = runs || (await isProjectMember(tx, caller.teammateId, id, lockedAt))
     if (!allowed) {
       throw createError({
         statusCode: 403,
@@ -47,6 +45,7 @@ export default defineEventHandler(async (event) => {
       repository: body.repository,
       actor: { teammateId: caller.teammateId, ipAddress: clientAddress(event) ?? null, userAgent: getHeader(event, 'user-agent') ?? null },
       at: lockedAt,
+      memberOnly: !runs,
     })
   })
   setResponseStatus(event, result.created ? 201 : 200)

@@ -224,6 +224,18 @@ describe('GET /auth/me — reporting nav verdict', () => {
     expect(await finopsOf(strangerId, 'developer')).toBe(false)
   })
 
+  it('a developer with people under them and no report tab still gets the entry, for "My team"', async () => {
+    const s = sessionFor(holdingDevId, 'developer', 'holding@n.test', holdingRegionId)
+    expect((await call(s)).reporting).toEqual({ visible: false, scope: null })
+    const [me] = await t.client<{ oid: string }[]>`SELECT entra_oid AS oid FROM teammate WHERE id = ${holdingDevId}::uuid`
+    await t.client`INSERT INTO reporting_line (oid, parent_oid, display_name) VALUES ('oid-report-of-holding', ${me!.oid}, 'A Report')`
+    try {
+      expect((await call(s)).reporting).toEqual({ visible: true, scope: null })
+    } finally {
+      await t.client`DELETE FROM reporting_line WHERE oid = 'oid-report-of-holding'`
+    }
+  })
+
   it('ownership of a RETIRED unit is not ownership', async () => {
     await t.client`UPDATE org_unit SET retired_at = now() WHERE id = ${couId}::uuid`
     try {

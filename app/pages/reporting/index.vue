@@ -5,6 +5,7 @@ import { BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { REPORT_ACCESS_PERMISSION_LABELS, type AiBudgetAudienceKind, type ReportAccessPermission } from '#shared/auth/report-visibility'
 import { providePrintFacts } from '../../components/reporting/print-facts'
 import ReportPrintHeader from '../../components/reporting/ReportPrintHeader.vue'
+import ReportingLineCard from '../../components/reporting/ReportingLineCard.vue'
 
 interface ReportMetaResp {
   scopes: ReportScope[]
@@ -39,6 +40,8 @@ const rs = useReportState({
   scope: bestScope.value,
 })
 
+// why(invariant): null until "My team" has answered; someone with people under them and no report grant sees their team, not a refusal.
+const team = ref<boolean | null>(null)
 const ungrantedNotice = ref<string | null>(null)
 function clampScope() {
   if (granted.value.length === 0) return
@@ -96,6 +99,18 @@ const tabModel = computed<string>({
       {{ visibilityChip }}
     </div>
 
+    <div id="my-team" class="scroll-mt-6" :class="team ? 'mb-4' : ''">
+      <ReportingLineCard
+        :usage-only="rs.lane?.value === 'chargeback'"
+        endpoint="/api/v1/me/reporting-lines"
+        :params="{ month: rs.month.value, from: rs.from.value, to: rs.to.value }"
+        wrapped
+        title="My team"
+        testid="me-reporting-line"
+        @team="team = $event"
+      />
+    </div>
+
     <UiFetchErrorBanner v-if="metaError" :error="metaError" class="mb-4" />
 
     <template v-else-if="metaResolved">
@@ -122,11 +137,12 @@ const tabModel = computed<string>({
       </template>
 
       <UiEmptyState
-        v-else
+        v-else-if="team === false"
         data-testid="reporting-no-scopes"
         headline="You don't have access to any reports"
         sub="Reports are granted by role. If you think you should have access, ask your workspace admin."
       />
     </template>
+
   </div>
 </template>

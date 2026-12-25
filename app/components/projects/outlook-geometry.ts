@@ -8,6 +8,7 @@ export interface OutlookLayout {
   right: number
   top: number
   bottom: number
+  yMax?: number
 }
 
 export interface OutlookGeometry {
@@ -37,7 +38,7 @@ export function buildOutlookGeometry(chart: OutlookChart, layout: OutlookLayout)
   const running = chart.budget_running && chart.budget_running.length > 0 ? chart.budget_running : null
   // why(invariant): on the running line a change's amount a month is not a level of the line, so the axis is sized by the running total instead
   const budgetLevels = running ? running.map((p) => p.usd) : [chart.budget_start_usd ?? 0, ...(chart.budget_changes ?? []).map((c) => Number(c.budget_after_usd))]
-  const yMax = niceCeil(Math.max(chart.budget_usd ?? 0, ...budgetLevels, chart.forecast?.to.usd ?? 0, last.usd, chart.pace_end_usd ?? 0))
+  const yMax = layout.yMax ?? niceCeil(Math.max(chart.budget_usd ?? 0, ...budgetLevels, chart.forecast?.to.usd ?? 0, last.usd, chart.pace_end_usd ?? 0))
   const xOf = (x: number) => layout.left + (chart.days_total > 0 ? (x / chart.days_total) * plotW : 0)
   const yOf = (v: number) => layout.top + plotH - (v / yMax) * plotH
   const settled = chart.actual.filter((p) => !p.partial)

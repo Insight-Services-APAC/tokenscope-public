@@ -108,9 +108,10 @@ export async function loadTeamChange(
       mover: null,
     }
   }
+  const read: OneProjectReadOptions = { ...page, latest: false }
   const [cur, prev] = await Promise.all([
-    timePhase('mp-cmp-current', () => completeProjectSpendByMember(tx, projectId, cmp.current, page)),
-    timePhase('mp-cmp-previous', () => completeProjectSpendByMember(tx, projectId, cmp.previous, page)),
+    timePhase('mp-cmp-current', () => completeProjectSpendByMember(tx, projectId, cmp.current, read)),
+    timePhase('mp-cmp-previous', () => completeProjectSpendByMember(tx, projectId, cmp.previous, read)),
   ])
   const figures = pairMembers(cur, prev)
   const mover = largestMover(figures)

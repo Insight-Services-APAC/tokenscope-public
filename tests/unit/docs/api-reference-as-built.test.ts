@@ -14,7 +14,7 @@ const projectDepthRow =
 describe('API-Reference member depth ↔ requireProjectMembership', () => {
   it('the gate really does admit a cost-centre owner who is not a member', () => {
     expect(gate).toMatch(/'member' ELSE 'cou-owner'/)
-    expect(gate).toMatch(/FROM cou_owner co\s+WHERE co\.org_unit_id = p\.cost_owning_unit_id/)
+    expect(gate).toMatch(/FROM cou_owner co JOIN org_unit bu ON bu\.id = co\.org_unit_id\s+WHERE co\.org_unit_id = p\.cost_owning_unit_id/)
   })
 
   it('the wiki names that second arm instead of promising a universal 404', () => {

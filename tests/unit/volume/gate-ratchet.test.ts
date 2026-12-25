@@ -184,7 +184,7 @@ describe('volume gate ratchet', () => {
 
   it('only the per-person routes carry a statement ratchet', () => {
     const ratcheted = GATE_ROUTES.filter((r) => r.statementRatchet !== undefined).map((r) => r.id)
-    expect(ratcheted).toEqual(['reports/teammate/[id]', 'me/usage', 'me/usage (whole seed range)', 'me/cost-centres (whole seed range)', 'me/home', 'me/activity/export'])
+    expect(ratcheted).toEqual(['reports/teammate/[id]', 'me/usage', 'me/usage (whole seed range)', 'me/cost-centres (whole seed range)', 'me/home', 'me/sort', 'me/activity/export'])
   })
 })
 
@@ -279,10 +279,14 @@ describe('volume seeder', () => {
     const ids = [...GATE_ROUTES, ...OPERATOR_GATE_ROUTES, ...TODAY_HEAVY_GATE_ROUTES].map((r) => r.id)
     expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([])
     expect(TODAY_HEAVY_GATE_ROUTES.map((r) => r.file).sort()).toEqual([
+      'server/api/v1/me/alert-counts.get.ts',
+      'server/api/v1/me/alert-counts.get.ts',
       'server/api/v1/me/home.get.ts',
       'server/api/v1/me/projects/summary.get.ts',
+      'server/api/v1/me/sessions/index.get.ts',
       'server/api/v1/me/sessions/suggestions.get.ts',
       'server/api/v1/me/sessions/untagged.get.ts',
+      'server/api/v1/me/sort.get.ts',
       'server/api/v1/me/usage.get.ts',
       'server/api/v1/me/usage/tool.get.ts',
     ])

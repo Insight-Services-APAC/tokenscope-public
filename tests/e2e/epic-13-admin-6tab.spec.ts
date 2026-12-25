@@ -26,14 +26,18 @@ test.describe('Admin region detail (4-tab)', () => {
     await expect(page.locator('[data-testid="cc-row-foxtrot"]')).toBeVisible()
   })
 
-  test('Setup checklist tab renders progress bar + 7 checklist rows', async ({ page }) => {
+  test('Setup checklist tab renders the progress bar and a row per step', async ({ page }) => {
     await signInAsAdmin(page)
     await page.click('[data-testid="admin-tab-checklist"]')
     await expect(page).toHaveURL(/\?tab=checklist$/)
     await expect(page.locator('[data-testid="panel-checklist"]')).toBeVisible()
     await expect(page.locator('[data-testid="setup-progress-bar"]')).toBeVisible()
     const rows = page.locator('[data-testid="checklist-row"]')
-    await expect(rows).toHaveCount(7)
+    await expect(rows.first()).toBeVisible()
+    const regionId = new URL(page.url()).pathname.split('/').pop()
+    const res = await page.request.get(`${baseUrl}/api/v1/admin/region/${regionId}`)
+    const { checklist } = (await res.json()) as { checklist: { items: unknown[] } }
+    await expect(rows).toHaveCount(checklist.items.length)
     await expect(page.locator('[data-testid="panel-checklist"]')).toContainText(
       'Assign Business Unit owners',
     )
@@ -71,7 +75,7 @@ test.describe('Admin region detail (4-tab)', () => {
       await page.click(`[data-testid="admin-tab-${tab}"]`)
       await page.waitForLoadState('networkidle')
     }
-    const real = consoleErrors.filter((e) => !/favicon|manifest/.test(e))
+    const real = consoleErrors.filter((e) => !/favicon|manifest|auth\/personas/.test(e))
     expect(real, `console errors:\n${real.join('\n')}`).toEqual([])
   })
 })

@@ -10,14 +10,14 @@ const ERROR_STATES = [
   'fetch-error-banner',
   'my-consumption-error',
   'my-projects-error',
-  'activity-error',
+  'sessions-error',
 ].map((t) => `[data-testid="${t}"]`).join(', ')
 const PLAN = [
   {
     persona: 'developer',
     routes: [
-      { path: '/', ready: '[data-testid="hero-summary"]', also: '[data-testid="recent-spend"]' },
-      { path: '/usage', ready: '[data-testid="my-consumption"]', open: '[data-testid="activity-open"]', also: '[data-testid="activity-card"] table' },
+      { path: '/', ready: '[data-testid="my-budget"]', also: '[data-testid="month-compare"]' },
+      { path: '/usage', ready: '[data-testid="my-consumption"]', open: 'a[href="#my-sessions"], button:has-text("My sessions")', also: '[data-testid="sessions-shown"]' },
       { path: '/projects', ready: '[data-testid="my-projects"]' },
     ],
   },

@@ -15,7 +15,7 @@ export const WARN_DAYS_HARD_MAX = 3650
 export const SEND_NO_ACCESS_WARNING = 'They cannot open this page. They will see only this note.'
 
 export function formatUsd(n: number): string {
-  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`
 }
 
 export function capsOverPoolWarning(capsUsd: number, poolUsd: number): string | null {

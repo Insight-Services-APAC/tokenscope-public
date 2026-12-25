@@ -6,7 +6,7 @@ export type BudgetShare = 'set' | 'sole' | 'even' | 'unset' | 'no-budget'
 // why(invariant): a shared budget is never one person's: without a split each current member's part is the month's budget over the current members, so the parts add up to the budget, to the cent. A project's only member has all of it: there is no other member to share it with, so theirs is a limit (`sole`), not the guide an even share is. Usage that people who are not members put on the project is not in this comparison. A split in force speaks for everyone, so a member it leaves out has no part, not the whole budget; nor has someone who left, whose cap stays on file. A cap from an earlier period of the month counts only when no project budget touches the month.
 export function personalBudgetShare(a: {
   projectId: SQL
-  teammateId: string
+  teammateId: string | SQL
   nowIso: string
   monthStartIso: string
   monthEndIso: string

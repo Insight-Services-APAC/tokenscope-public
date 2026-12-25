@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../scripts/is-main.mjs'
 import { WORK_RULES } from '../scripts/work-rules.mjs'
+import { rerunWithCleanEnv } from '../scripts/clean-node.mjs'
 
 const TOOL = 'claude-code'
 const FEED_FLAG = '--feed'
@@ -97,6 +98,7 @@ export async function handOffWorkDetect({
 }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   try {
     const { claudeInstallStateDir, trustedGlobalSettingsEnv } = await import('../scripts/plugin-runtime.mjs')
     if (process.argv[2] === FEED_FLAG) {

@@ -23,6 +23,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  teleport: true,
   ProjectAssignmentsCard: true,
   ProjectAgents: true,
   UiCard: { template: '<div><slot /></div>' },
@@ -32,7 +33,9 @@ const STUBS = {
   InfoDot: true,
   NuxtLink: { props: ['to'], template: '<a><slot /></a>' },
   CcHeaderNotes: true,
-  ProjectOutlook: defineComponent({ name: 'ProjectOutlook', emits: ['changed', 'retry', 'budget'], props: ['outlook', 'state'], template: '<div data-testid="outlook" />' }),
+  ProjectHeadingCard: true,
+  ProjectGoingCard: true,
+  ProjectBudgetCard: defineComponent({ name: 'ProjectBudgetCard', emits: ['retry', 'budget'], props: ['outlook', 'state'], template: '<div data-testid="outlook" />' }),
 }
 
 const fmtUsd = (v: string | number) => `$${Number(v).toFixed(2)}`
@@ -46,6 +49,9 @@ async function mountPage(data: Payload, outlook: Payload = {}) {
   vi.stubGlobal('fmtTokens', (v: number) => String(v))
   vi.stubGlobal('fmtTimeAgo', () => 'just now')
   vi.stubGlobal('fmtUtcDay', fmtUtcDay)
+  // why(invariant): with no observer the lower half of the page counts as seen at once.
+  vi.stubGlobal('IntersectionObserver', undefined)
+  vi.stubGlobal('useCookie', () => ref(null))
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {} }))
   vi.stubGlobal('useRouter', () => ({ replace: vi.fn() }))
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: '9a1e0000-0000-4000-8000-000000000101' }), ensure: async () => {} }))
@@ -56,7 +62,7 @@ async function mountPage(data: Payload, outlook: Payload = {}) {
     const key = u.endsWith('/outlook') ? 'outlook' : u.endsWith('/agents') ? 'agents' : u.includes('budget-requests') ? 'requests' : u === '/api/v1/me/projects/ACME-1' ? 'project' : 'other'
     const data$: Ref<unknown> =
       key === 'project' ? ref(data)
-      : key === 'outlook' ? ref({ sentence: 'ok', agents_linked: 1, ...outlook })
+      : key === 'outlook' ? ref({ sentence: 'ok', agents_linked: 1, by_tool: [], by_kind: [], frame: { kind: 'month', from: '2026-08-01', to: '2026-08-31', today: '2026-08-10', since_label: 'this month' }, ...outlook })
       : key === 'agents' ? ref({ agents: [] })
       : ref(null)
     refreshes[key] = vi.fn()
@@ -64,6 +70,10 @@ async function mountPage(data: Payload, outlook: Payload = {}) {
   })
   const Parent = defineComponent({ components: { ProjectPage }, template: '<Suspense><ProjectPage /></Suspense>' })
   const w = mount(Parent, { global: { stubs: STUBS, mocks: { fmtUsd } } })
+  await flushPromises()
+  // why(invariant): the people and their sessions are one press away, in a drawer.
+  const people = w.find('[data-testid="open-people"]')
+  if (people.exists()) await people.trigger('click')
   await flushPromises()
   return { w, refreshes }
 }
@@ -98,12 +108,12 @@ describe('a budget change with agents linked', () => {
   it('reads the agents section again; without agents it does not', async () => {
     const a = await mountPage(payload())
     a.refreshes.agents!.mockClear()
-    a.w.findComponent({ name: 'ProjectOutlook' }).vm.$emit('changed')
+    a.w.findComponent({ name: 'ProjectMemberBody' }).vm.$emit('changed')
     await flushPromises()
     expect(a.refreshes.agents).toHaveBeenCalledTimes(1)
     expect(a.refreshes.project).toHaveBeenCalled()
     const b = await mountPage(payload(), { agents_linked: 0 })
-    b.w.findComponent({ name: 'ProjectOutlook' }).vm.$emit('changed')
+    b.w.findComponent({ name: 'ProjectMemberBody' }).vm.$emit('changed')
     await flushPromises()
     expect(b.refreshes.agents).not.toHaveBeenCalled()
   })

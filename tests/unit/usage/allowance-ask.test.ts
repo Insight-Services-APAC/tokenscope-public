@@ -283,7 +283,7 @@ describe('the words', () => {
     expect(line).toBe(
       '$1,234.50 of your usage this month still needs a project, over the $100.00 base allowance. Nothing is blocked. '
       + 'First, choose a default project for your Copilot usage. Then tag the repos you work in to their projects. '
-      + 'Last, tag what is left in the worklist, or say it is not for a project.',
+      + 'Last, tag what is left in Sort my work, or say it is not for a project.',
     )
   })
 
@@ -295,7 +295,7 @@ describe('the words', () => {
   })
 
   it('a lone step stands on its own', () => {
-    expect(allowanceStepSentences(['tag-items'])).toEqual(['Tag what is left in the worklist, or say it is not for a project.'])
+    expect(allowanceStepSentences(['tag-items'])).toEqual(['Tag what is left in Sort my work, or say it is not for a project.'])
   })
 
   it('steps read back from an old or damaged item fall back to tagging', () => {

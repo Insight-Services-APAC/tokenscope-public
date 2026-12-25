@@ -16,11 +16,11 @@ interface UnreadWindow {
 
 // why(provider): one row per OpenAI workspace with what follows from its stored due days (provider_enterprise.openai_bill_due) and the days read. A first read reaches back two months, so the days from the first one read to the first one stored are due too, but not from the first to the last day stored under another plan in between (`other_plan`), which was never recorded as a switch, nor for the days OpenAI turned out to have priced in credits (openai_on_credits).
 // why(invariant): `missing` is due and not read, counted from the first day read, or from the first due day when none was. `away` is when there was no dollar bill to read: the days not due after the first due one, those before it when a day was stored under another plan or priced in credits then, and every day priced in credits.
-export const openaiWorkspaceDaysSql: SQL = sql`
+const openaiWorkspaceDays = (usageDays: SQL): SQL => sql`
   SELECT e.id, e.openai_bill_read AS done, e.openai_charged AS charged,
          e.reconciliation_mode = 'reconciled' AND e.openai_billing_plan = 'enterprise-usd' AS reading,
          due.days * datemultirange(daterange(lower(e.openai_bill_read), NULL)) - e.openai_bill_read AS missing,
-         CASE WHEN EXISTS (SELECT 1 FROM openai_workspace_usage_day d
+         CASE WHEN EXISTS (SELECT 1 FROM ${usageDays} d
                             WHERE d.connection_id = e.id AND d.billing_plan <> 'enterprise-usd'
                               AND d.usage_day < COALESCE(lower(due.days), 'infinity'::date))
                 OR lower(e.openai_on_credits) < COALESCE(lower(due.days), 'infinity'::date)
@@ -31,12 +31,30 @@ export const openaiWorkspaceDaysSql: SQL = sql`
    CROSS JOIN LATERAL (SELECT e.openai_bill_due + e.openai_bill_read AS days) k
    CROSS JOIN LATERAL (
      SELECT CASE WHEN COUNT(*) = 0 THEN '{}'::datemultirange ELSE datemultirange(daterange(MIN(d.usage_day), MAX(d.usage_day) + 1)) END AS days
-       FROM openai_workspace_usage_day d
+       FROM ${usageDays} d
       WHERE d.connection_id = e.id AND d.billing_plan <> 'enterprise-usd' AND d.usage_day < COALESCE(lower(e.openai_bill_due), 'infinity'::date)) other_plan
    CROSS JOIN LATERAL (
      SELECT CASE WHEN isempty(k.days) THEN k.days
                  ELSE k.days + (datemultirange(daterange(lower(k.days), COALESCE(lower(e.openai_bill_due), upper(k.days)))) - other_plan.days - e.openai_on_credits) END AS days) due
    WHERE e.provider = ${OPENAI_BILL_PROVIDER}`
+
+export const openaiWorkspaceDaysSql: SQL = openaiWorkspaceDays(sql`openai_workspace_usage_day`)
+
+export interface OwnOpenAiWorkspace extends Record<string, unknown> {
+  billing_plan: string | null
+  unread: boolean
+}
+
+// why(rbac): the signed-in person's own matched workspaces, their other-plan days read through a function of their own (migration 0277); `unread` is a day in the window that is charged, settled and not read.
+export async function ownOpenAiWorkspaces(db: Db, w: UnreadWindow): Promise<OwnOpenAiWorkspace[]> {
+  const settledTo = [w.to, addDays(w.today, -M365_SETTLE_DAYS)].sort()[0]!
+  const to = settledTo > w.from ? settledTo : w.from
+  return [...await db.execute<OwnOpenAiWorkspace>(sql`
+    SELECT mine.billing_plan,
+           COALESCE(NOT isempty(ws.missing * ws.charged * datemultirange(daterange(${w.from}::date, ${to}::date))), FALSE) AS unread
+      FROM my_openai_plans() mine
+      LEFT JOIN (${openaiWorkspaceDays(sql`my_openai_other_plan_days()`)}) ws ON ws.id = mine.connection_id`)]
+}
 
 // why(provider): the days OpenAI's bill is missing for, one row per day and unit, with `charged` when that day would be charged. Two kinds: `workspace_gap`, a day missing for a workspace, which has no unit; and Codex was used on a day no workspace read. A quiet day that was read is never here. No row at all while no OpenAI bill was ever read.
 // why(provider): Codex use names no workspace, so a day one was away is left to the others: it counts when one of them missed it.

@@ -12,7 +12,7 @@ pages refer to.
 
 ## ADR-0001 — Language and framework stack
 
-TokenScope is one TypeScript code base in strict mode on Node.js 24: Nuxt 4 and
+TokenScope is one TypeScript code base in strict mode on Node.js 26: Nuxt 4 and
 Vue 3.5 for the dashboard and the Nitro server API, Tailwind and Nuxt UI for
 styling, Drizzle ORM over PostgreSQL, Zod for shared validation, and the Model
 Context Protocol SDK for the MCP server. Tests are Vitest and Playwright, lint

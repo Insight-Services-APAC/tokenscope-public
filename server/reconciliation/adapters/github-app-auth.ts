@@ -26,6 +26,7 @@ const InstallationSchema = z
     id: z.number(),
     app_id: z.number().optional(),
     suspended_at: z.string().nullable().optional(),
+    permissions: z.record(z.string(), z.string()).optional(),
   })
   .passthrough()
 
@@ -99,6 +100,7 @@ export class GithubAppAuth {
         title: 'GitHub App auth call failed',
         status: 502,
         detail: `${surface} returned HTTP ${status}`,
+        upstreamStatus: status,
       },
     })
   }
@@ -153,50 +155,40 @@ export class GithubAppAuth {
     return p
   }
 
+  private async readInstallation(path: string, surface: string, what: string): Promise<{ detail: InstallationDetail; permissions: Record<string, string> }> {
+    const res = await this.fetchImpl(`${githubApiBase()}/${path}`, { headers: this.appJwtHeaders() })
+    if (res.status === 404) return { detail: { status: 'not-found' }, permissions: {} }
+    if (!res.ok) this.fail(surface, res.status)
+    const inst = InstallationSchema.parse(await res.json())
+    const permissions = inst.permissions ?? {}
+    const appId = inst.app_id ?? null
+    if (appId !== null && Number(this.appId) !== appId) {
+      consola.warn(
+        `[github-app-auth] ${what} belongs to app_id=${appId}, not our configured appId=${this.appId} — treating as unclassifiable`,
+      )
+      return { detail: { status: 'different-app', installationId: inst.id, appId }, permissions }
+    }
+    if (inst.suspended_at) {
+      consola.warn(`[github-app-auth] ${what} is suspended`)
+      return { detail: { status: 'suspended', installationId: inst.id, appId }, permissions }
+    }
+    return { detail: { status: 'active', installationId: inst.id, appId }, permissions }
+  }
+
   async orgInstallationDetail(org: string): Promise<InstallationDetail> {
-    return this.resolveInstallationDetail(`org:${org}`, async () => {
-      const res = await this.fetchImpl(`${githubApiBase()}/orgs/${encodeURIComponent(org)}/installation`, {
-        headers: this.appJwtHeaders(),
-      })
-      if (res.status === 404) return { status: 'not-found' }
-      if (!res.ok) this.fail('orgs/{org}/installation', res.status)
-      const inst = InstallationSchema.parse(await res.json())
-      const appId = inst.app_id ?? null
-      if (appId !== null && Number(this.appId) !== appId) {
-        consola.warn(
-          `[github-app-auth] org installation for '${org}' belongs to app_id=${appId}, not our configured appId=${this.appId} — treating as unclassifiable`,
-        )
-        return { status: 'different-app', installationId: inst.id, appId }
-      }
-      if (inst.suspended_at) {
-        consola.warn(`[github-app-auth] org installation for '${org}' is suspended`)
-        return { status: 'suspended', installationId: inst.id, appId }
-      }
-      return { status: 'active', installationId: inst.id, appId }
-    })
+    return this.resolveInstallationDetail(`org:${org}`, async () =>
+      (await this.readInstallation(`orgs/${encodeURIComponent(org)}/installation`, 'orgs/{org}/installation', `org installation for '${org}'`)).detail,
+    )
   }
 
   async enterpriseInstallationDetail(slug: string): Promise<InstallationDetail> {
-    return this.resolveInstallationDetail(`ent:${slug}`, async () => {
-      const res = await this.fetchImpl(`${githubApiBase()}/enterprises/${encodeURIComponent(slug)}/installation`, {
-        headers: this.appJwtHeaders(),
-      })
-      if (res.status === 404) return { status: 'not-found' }
-      if (!res.ok) this.fail('enterprises/{slug}/installation', res.status)
-      const inst = InstallationSchema.parse(await res.json())
-      const appId = inst.app_id ?? null
-      if (appId !== null && Number(this.appId) !== appId) {
-        consola.warn(
-          `[github-app-auth] enterprise installation for '${slug}' belongs to app_id=${appId}, not our configured appId=${this.appId} — treating as unclassifiable`,
-        )
-        return { status: 'different-app', installationId: inst.id, appId }
-      }
-      if (inst.suspended_at) {
-        consola.warn(`[github-app-auth] enterprise installation for '${slug}' is suspended`)
-        return { status: 'suspended', installationId: inst.id, appId }
-      }
-      return { status: 'active', installationId: inst.id, appId }
-    })
+    return this.resolveInstallationDetail(`ent:${slug}`, async () =>
+      (await this.readInstallation(`enterprises/${encodeURIComponent(slug)}/installation`, 'enterprises/{slug}/installation', `enterprise installation for '${slug}'`)).detail,
+    )
+  }
+
+  async repoInstallation(owner: string, repo: string): Promise<{ detail: InstallationDetail; permissions: Record<string, string> }> {
+    return this.readInstallation(`repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/installation`, 'repos/{owner}/{repo}/installation', 'the repository installation')
   }
 
   async orgInstallationId(org: string): Promise<number | null> {

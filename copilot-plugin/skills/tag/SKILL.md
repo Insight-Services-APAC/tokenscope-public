@@ -58,8 +58,8 @@ Otherwise start with **Everything waiting**.
    refused (show its `failed` text as it is), how many were already decided
    elsewhere (`skipped_decided`), and how many are `left`. A group listed under
    `changed` moved since the user saw it and was not tagged: list again and ask.
-   For example: "12 sessions tagged. 2 are left: open your worklist on
-   TokenScope's Home to decide them."
+   For example: "12 sessions tagged. 2 are left: open Sort my work
+   in TokenScope to decide them."
 
 Items with no suggestion are never tagged by `accept_suggestions`.
 

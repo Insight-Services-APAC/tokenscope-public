@@ -320,8 +320,8 @@ describe('the at-once choices', () => {
     const chosen = AT_ONCE_CHOICES.flatMap((c) => [...c.kinds]).sort()
     expect(chosen).toEqual(declared)
   })
-  it('the data health choice is for platform admins only', () => {
+  it('the data health and feedback choices are for platform admins only', () => {
     expect(atOnceChoicesFor('admin').map((c) => c.key)).toEqual(['over-budget', 'request-waiting'])
-    expect(atOnceChoicesFor('platform-admin').map((c) => c.key)).toEqual(['over-budget', 'request-waiting', 'data-health'])
+    expect(atOnceChoicesFor('platform-admin').map((c) => c.key)).toEqual(['over-budget', 'request-waiting', 'data-health', 'feedback'])
   })
 })

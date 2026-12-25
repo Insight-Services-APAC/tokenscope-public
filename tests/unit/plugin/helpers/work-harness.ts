@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SAFE_GIT_FLAGS } from '../../../../plugin/scripts/trusted-git.mjs'
 
 export const INSTANCE = '9a1e0000-0000-4000-8000-000000000001'
 export const SESSION = '9a1e0000-0000-4000-8000-0000000000aa'
@@ -49,7 +50,7 @@ export const OFF = { org_on: false, opted_out: false, effective: false }
 export function gitRunner(facts: GitFacts) {
   const calls: string[][] = []
   const run = (_bin: string, args: string[]) => {
-    const a = args.slice(2)
+    const a = args.slice(SAFE_GIT_FLAGS.length)
     calls.push(a)
     const key = a.join(' ')
     if (key === 'rev-parse --abbrev-ref HEAD') return `${facts.branch ?? 'main'}\n`

@@ -42,7 +42,7 @@ export function usageSentence(i: SentenceInput): string {
   return `${lead}${rest}`
 }
 
-export const OVER_ALLOWANCE_NOTHING_TO_DO = "Over the allowance. There's nothing you need to do."
+export const OVER_ALLOWANCE_NOTHING_TO_DO = "Over the allowance. There's nothing I need to do."
 
 // why(invariant): `asked` is also false with no allowance, so over is said only when there is one and the server offers no step.
 export function overAllowanceNothingToDo(ask: AllowanceAsk | null | undefined): boolean {

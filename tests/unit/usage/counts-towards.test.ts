@@ -7,7 +7,6 @@ import {
   countsTowardsFrozenReason,
   countsTowardsLine,
   countsTowardsName,
-  isOwnNoProject,
   keptOnEndedNote,
   toCountsTowardsParts,
   type CountsTowards,
@@ -78,6 +77,7 @@ describe('the words for a row', () => {
 
   it('has the three chips the screen asks for, and none when nothing placed the row', () => {
     expect(countsTowardsChip('own-tag')).toBe('you tagged')
+    expect(countsTowardsChip('own-repo')).toBe('from the repo')
     expect(countsTowardsChip('own-default')).toBe('your default')
     expect(countsTowardsChip('assigned')).toBe('assigned')
     expect(countsTowardsChip('own-none')).toBe('your answer')
@@ -91,13 +91,6 @@ describe('the words for a row', () => {
     }
     expect(countsTowardsLine(ct)).toBe('60% Q3 Results Briefing (assigned), 40% Finance operations (assigned)')
     expect(countsTowardsLine({ parts: [part({})], frozen_project: null })).toBe('Q3 Results Briefing (assigned)')
-  })
-
-  it('knows the person\'s own "not on a project" only when it is the whole row', () => {
-    const none = part({ basis: 'own-none', project_id: null, project_code: null, project_display_name: null })
-    expect(isOwnNoProject({ parts: [none], frozen_project: null })).toBe(true)
-    expect(isOwnNoProject({ parts: [part({ pct: 50 }), { ...none, pct: 50 }], frozen_project: null })).toBe(false)
-    expect(isOwnNoProject(undefined)).toBe(false)
   })
 })
 

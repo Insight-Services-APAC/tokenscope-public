@@ -11,6 +11,7 @@ import { resolveServerClock } from '../../shared/reports/clock'
 import { MONTH_REGEX, monthKeyUtc } from '../utils/period'
 import type { InRls } from './assistant-work'
 import type { ToolText } from './flows'
+import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, cleanDisplayText } from '../../shared/schemas/display-text'
 
 const logger = consola.withTag('mcp-explain-spend')
 
@@ -61,7 +62,7 @@ export function registerExplainSpendTool(server: McpServer, asTeammate: AsTeamma
           return text(
             JSON.stringify(
               {
-                budget: { code: project.code, name: project.display_name },
+                budget: { code: project.code, name: cleanDisplayText(project.display_name, PROJECT_NAME_MAX) },
                 month: win.monthStr ?? monthKeyUtc(new Date(win.startIso)),
                 viewer: manages ? 'project manager: every person' : 'member: your own lines only',
                 basis: 'gross usage at list price',
@@ -72,7 +73,7 @@ export function registerExplainSpendTool(server: McpServer, asTeammate: AsTeamma
                 more: out.more,
                 lines: out.lines.map((l) => ({
                   kind: l.kind,
-                  ...(l.display_name ? { person: l.display_name } : {}),
+                  ...(l.display_name ? { person: cleanDisplayText(l.display_name, PROJECT_NAME_MAX) } : {}),
                   tool: l.tool_label,
                   ...(l.surface_label ? { surface: l.surface_label } : {}),
                   ...(l.kind === 'session' ? { session_id: l.session_id ?? null, key: l.key, first_at: l.first_at, last_at: l.last_at } : { day: l.day }),
@@ -82,7 +83,7 @@ export function registerExplainSpendTool(server: McpServer, asTeammate: AsTeamma
                   tokens: l.tokens,
                   ...(l.lifetime_cost_usd && (l.lifetime_cost_usd !== l.cost_usd || (l.lifetime_unpriced && !l.unpriced)) ? { lifetime_cost_usd: l.lifetime_cost_usd, ...(l.lifetime_unpriced ? { lifetime_unpriced: true } : {}) } : {}),
                   activities: l.activities.map((a) => ({
-                    activity: a.activity,
+                    activity: a.activity == null ? a.activity : cleanDisplayText(a.activity, ACTIVITY_LABEL_MAX),
                     cost_usd: a.cost_usd,
                     ...(a.unpriced ? { unpriced: true } : {}),
                     ...(!a.unpriced && Number(a.cost_usd) === 0 && Number(a.exact_usd) > 0 ? { under_cent: true } : {}),

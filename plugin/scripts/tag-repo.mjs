@@ -8,10 +8,11 @@ import {
   unlinkSync,
   lstatSync,
 } from 'node:fs'
-import { join, dirname, resolve } from 'node:path'
+import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { parseTokenscope } from './tokenscope-reader.mjs'
+import { resolveRepoRoot } from './trusted-git.mjs'
 import { buildRepoResourceAttrs, parseHelperCommand, readDeviceEnrolment } from './env-builder.mjs'
 import { keptRepoTagEnrolment, trustedStateDir } from './plugin-runtime.mjs'
 import { claudeSettingsPath } from './claude-config-dir.mjs'
@@ -75,18 +76,7 @@ export function readGlobalEnrolment() {
 }
 
 
-export function resolveRepoRoot(cwd) {
-  // why(security): no subprocess: this runs before a repo-set PATH is stripped, so a spawn would resolve through the repo's environment.
-  let dir = resolve(cwd)
-  const fsRoot = resolve('/')
-  while (true) {
-    if (existsSync(join(dir, '.git'))) return dir
-    if (dir === fsRoot) return null
-    const parent = dirname(dir)
-    if (parent === dir) return null
-    dir = parent
-  }
-}
+export { resolveRepoRoot }
 
 function ensureRepoTagGitignored(root) {
   return ensureGitignored(root, {

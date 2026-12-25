@@ -18,6 +18,8 @@ function num(k: string): number | null {
 
 const project = (props.body.project as string | undefined) ?? 'this project'
 const usedUsd = num('usedUsd')
+// why(invariant): with usage that has no price the figures are floors: said so, and no share of them by source.
+const atLeast = props.body.atLeast === true
 const capUsd = num('capUsd')
 const overByRaw = num('overBy')
 const overBy =
@@ -27,8 +29,8 @@ const overBy =
       ? Math.max(0, usedUsd - capUsd)
       : null
 const pct = usedUsd !== null && capUsd !== null && capUsd > 0 ? usedUsd / capUsd : null
-const otelPct = num('otelPct')
-const anthroPct = num('anthroPct')
+const otelPct = atLeast ? null : num('otelPct')
+const anthroPct = atLeast ? null : num('anthroPct')
 
 const { timeZone: viewerZone } = useViewerZone()
 const checkedRaw = props.body.checkedAt
@@ -47,9 +49,9 @@ const suggestedTopupUsd = overBy !== null ? Math.max(50, Math.ceil(overBy / 10) 
       </div>
       <UiPbar :pct="pct" size="lg" />
       <div class="text-xs text-carbon-2 mt-2 flex justify-between">
-        <span>{{ Math.round(pct * 100) }}% used</span>
+        <span>{{ atLeast ? `At least ${Math.floor(pct * 100)}` : Math.round(pct * 100) }}% used</span>
         <span style="font-variant-numeric: tabular-nums">
-          {{ fmtUsd(usedUsd) }} of {{ fmtUsd(capUsd) }}
+          {{ atLeast ? 'at least ' : '' }}{{ fmtUsd(usedUsd) }} of {{ fmtUsd(capUsd) }}
         </span>
       </div>
     </div>
@@ -60,7 +62,7 @@ const suggestedTopupUsd = overBy !== null ? Math.max(50, Math.ceil(overBy / 10) 
       <div class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 mb-2">
         Suggested action
       </div>
-      <p v-if="suggestedTopupUsd !== null && pct !== null" class="text-sm text-carbon-2 leading-relaxed">
+      <p v-if="suggestedTopupUsd !== null && pct !== null && !atLeast" class="text-sm text-carbon-2 leading-relaxed">
         Add a {{ fmtUsd(suggestedTopupUsd, { whole: true }) }} top-up to cover the
         {{ Math.max(1, Math.round((pct - 1) * 100)) }}% over, or open the project to
         discuss with the team. TokenScope won't block sessions.

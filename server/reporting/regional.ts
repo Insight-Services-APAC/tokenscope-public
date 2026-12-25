@@ -4,6 +4,7 @@ import { clampedFinance, clampedUsage, currentPlacementTeammates } from './engin
 import type { PeoplePageRequest } from './engine/people-page'
 import { vendorSplitAggregates } from './vendor-split'
 import { fetchKpiCore, type ReportKpiCore } from './engine/kpis'
+import { rollupUnpriced } from '../usage/spend/unpriced'
 import { fetchPerPerson, type PerPersonKpi } from './engine/per-person'
 import { fetchDrivers, type DriversResult } from './engine/drivers'
 import type { ServerClock } from '../../shared/reports/clock'
@@ -153,7 +154,7 @@ export async function resolveRegionalScope(
       : orgSubtreeScopePredicate('org_unit')
   const ownerClause = sql`EXISTS (
       SELECT 1 FROM cou_owner co
-      WHERE co.org_unit_id = org_unit.id
+      WHERE co.org_unit_id = org_unit.id AND org_unit.is_cost_owning_unit
         AND co.teammate_id = NULLIF(current_setting('app.user_teammate_id', true), '')::uuid
         AND co.revoked_at IS NULL)`
   const usesSubtreeClamp = !isCrossRegion && isSubtree
@@ -656,7 +657,8 @@ export async function fetchRegionalExceptions(
       -- why(perf): read the rollup, not the live view; the week lower bound is exact at UTC midnight.
       SELECT u.teammate_id,
              date_trunc('week', u.day::timestamp)::date AS week_start,
-             SUM(u.cost_usd) AS week_usd
+             SUM(u.cost_usd) AS week_usd,
+             bool_or(${rollupUnpriced('u')} > 0) AS unpriced
       FROM v_usage_rollup_current u
       WHERE ${scope.usageScope('u.teammate_id')}
         AND u.day >= (date_trunc('week', ${nowIso}::timestamptz) - INTERVAL '4 weeks')::date
@@ -665,7 +667,8 @@ export async function fetchRegionalExceptions(
     velocity AS (
       SELECT teammate_id,
              COALESCE(SUM(week_usd) FILTER (WHERE week_start = date_trunc('week', ${nowIso}::timestamptz)::date), 0) AS current_week_usd,
-             AVG(week_usd) FILTER (WHERE week_start < date_trunc('week', ${nowIso}::timestamptz)::date) AS rolling_mean_usd
+             AVG(week_usd) FILTER (WHERE week_start < date_trunc('week', ${nowIso}::timestamptz)::date) AS rolling_mean_usd,
+             bool_or(unpriced) AS unpriced
       FROM weekly GROUP BY teammate_id
     )
     SELECT v.teammate_id::text AS teammate_id, COALESCE(t.display_name, t.email) AS name,
@@ -673,7 +676,7 @@ export async function fetchRegionalExceptions(
            COALESCE(v.rolling_mean_usd, 0)::text AS rolling_mean_usd,
            ${TEAMMATE_DRILL_FACTS}
     FROM velocity v JOIN teammate t ON t.id = v.teammate_id
-    WHERE v.rolling_mean_usd IS NOT NULL AND v.rolling_mean_usd > 0
+    WHERE v.rolling_mean_usd IS NOT NULL AND v.rolling_mean_usd > 0 AND NOT v.unpriced
       AND (v.current_week_usd - v.rolling_mean_usd) / v.rolling_mean_usd >= ${threshold}
     ORDER BY (v.current_week_usd - v.rolling_mean_usd) / v.rolling_mean_usd DESC
     LIMIT ${limit}`)

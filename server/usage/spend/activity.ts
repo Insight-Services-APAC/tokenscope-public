@@ -11,20 +11,22 @@ const REVIEW = PROVIDER_CAPABILITIES['copilot-code-review']
 const NO_ACTIVITY_KEY = '__no_activity'
 export const NO_ACTIVITY_LABEL = 'Kind of work not given'
 
-// why(perf): the review money as one scalar, so a read that already sends a statement carries it as a column (spendByActivity) and a read that wants it alone selects it (spendDefaultActivityMove).
-function defaultableReviewSql(q: SpendQuery): SQL {
+// why(invariant): the one definition of the review money the default activity covers, a row per person-day and project (the project a tag or a share of the ladder put it on), so the total, the person's cube and a project's cube move the same money.
+export function reviewRowsSql(q: SpendQuery): SQL {
   const w = q.window
   const p = q.scope.projectIds?.[0] ?? null
   const day = sql`(uu.day::timestamp AT TIME ZONE 'UTC') >= ${w.startIso}::timestamptz AND (uu.day::timestamp AT TIME ZONE 'UTC') < ${w.endIso}::timestamptz`
   const who = p ? sql`TRUE` : sql`uu.teammate_id = ${q.scope.teammateId!}::uuid`
   return sql`
-    SELECT COALESCE(SUM(CASE WHEN uu.project_id IS NOT NULL THEN uu.cost_usd
-                             ELSE uu.cost_usd * COALESCE(sh.pct, 0) / 100 END), 0)::text AS usd
+    SELECT uu.day, uu.teammate_id, COALESCE(uu.project_id, sh.project_id) AS project_id,
+           COALESCE(sh.assigned, FALSE) AS assigned,
+           CASE WHEN uu.project_id IS NOT NULL THEN uu.cost_usd ELSE uu.cost_usd * COALESCE(sh.pct, 0) / 100 END AS usd
       FROM unaccounted_usage uu
       LEFT JOIN LATERAL (
-        SELECT SUM(s.pct) AS pct
+        SELECT s.project_id, SUM(s.pct) AS pct, bool_or(s.basis = 'assigned') AS assigned
           FROM ${ladderSharesSql(sql`uu.teammate_id`, sql`uu.tool`, sql`uu.day`)} s
          WHERE s.live AND s.activity IS NULL AND s.project_id IS NOT NULL${p ? sql` AND s.project_id = ${p}::uuid` : sql``}
+         GROUP BY s.project_id
       ) sh ON uu.project_id IS NULL AND uu.project_basis IS DISTINCT FROM 'person-none'
      WHERE uu.tool = ${REVIEW.tools[0]!} AND uu.surface = ${REVIEW.surface!}
        AND NOT uu.pre_surface_split AND uu.activity IS NULL AND ${day} AND ${who}
@@ -33,6 +35,9 @@ function defaultableReviewSql(q: SpendQuery): SQL {
                         WHERE v.teammate_id = uu.teammate_id AND v.day = uu.day AND v.tool = ${REVIEW.tools[0]!} AND v.surfaces_used IS NOT NULL)
        AND ${p ? sql`(uu.project_id = ${p}::uuid OR (uu.project_id IS NULL AND sh.pct IS NOT NULL))` : sql`(uu.project_id IS NOT NULL OR sh.pct IS NOT NULL)`}`
 }
+
+// why(perf): the review money as one scalar, so a read that already sends a statement carries it as a column (spendByActivity) and a read that wants it alone selects it (spendDefaultActivityMove).
+const defaultableReviewSql = (q: SpendQuery): SQL => sql`SELECT COALESCE(SUM(r.usd), 0)::text AS usd FROM (${reviewRowsSql(q)}) r`
 
 async function defaultableReviewUsd(tx: SpendTx, q: SpendQuery): Promise<number> {
   const rows = await tx.execute<{ usd: string }>(defaultableReviewSql(q))

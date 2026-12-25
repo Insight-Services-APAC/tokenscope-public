@@ -7,14 +7,14 @@ import { compactUsd } from '../ai-budget/chart-geometry'
 import { codexUsdText } from '../ai-budget/view-state'
 import { buildOutlookGeometry } from './outlook-geometry'
 
-const props = defineProps<{ chart: OutlookChart; usedUsd: string; budgetUsd: string | null; lowerBound?: boolean }>()
+const props = defineProps<{ chart: OutlookChart; usedUsd: string; budgetUsd: string | null; lowerBound?: boolean; wide?: boolean }>()
 
 const CHAR_PX = 6.6
 const LABEL_ABOVE = 12
 const LABEL_BELOW = 3
 const box = ref<HTMLElement | null>(null)
-const boxWidth = useChartWidth(box)
-const LAYOUT = computed(() => ({ width: Math.min(560, boxWidth.value), height: 280, left: 52, right: 16, top: 18, bottom: 34 }))
+const boxWidth = useChartWidth(box, props.wide ? 1400 : 560)
+const LAYOUT = computed(() => ({ width: boxWidth.value, height: 280, left: 52, right: 16, top: 18, bottom: 34 }))
 const g = computed(() => buildOutlookGeometry(props.chart, LAYOUT.value))
 const baseY = computed(() => LAYOUT.value.height - LAYOUT.value.bottom)
 const wholeUsd = (v: string | number) => `$${Math.round(Number(v)).toLocaleString('en-US')}`

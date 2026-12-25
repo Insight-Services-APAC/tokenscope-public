@@ -145,7 +145,7 @@ const exportParams = computed(() => ({
           Your own depth is My usage.
           <InfoDot
             label="Why this page redirects you"
-          >Models, insights, quota and the worklist live on My usage. This view exists for reports viewers and is about contribution — nothing on it is addressed to you.</InfoDot>
+          >Models, insights and quota live on My usage. This view exists for reports viewers and is about contribution — nothing on it is addressed to you.</InfoDot>
         </p>
         <NuxtLink
           to="/usage"

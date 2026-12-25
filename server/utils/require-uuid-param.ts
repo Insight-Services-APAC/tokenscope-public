@@ -20,5 +20,6 @@ export function requireUuidParam(event: H3Event, name: string, label?: string): 
       },
     })
   }
-  return parsed.data
+  // why(invariant): Postgres answers uuids in lower case, and keys built from this one are compared with those.
+  return parsed.data.toLowerCase()
 }

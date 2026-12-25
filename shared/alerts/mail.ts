@@ -4,7 +4,7 @@ export const SUMMARY_CHOICES = ['off', 'daily', 'weekly'] as const
 export type SummaryChoice = (typeof SUMMARY_CHOICES)[number]
 
 export interface AtOnceChoice {
-  key: 'over-budget' | 'request-waiting' | 'data-health'
+  key: 'over-budget' | 'request-waiting' | 'data-health' | 'feedback'
   label: string
   kinds: readonly string[]
   menus: readonly AlertMenu[]
@@ -35,6 +35,14 @@ export const AT_ONCE_CHOICES: readonly AtOnceChoice[] = [
     kinds: ['read-path-stale', 'attribution-gap', 'ops-alert'],
     menus: ['admin-diagnostics'],
     minOpenMinutes: 60,
+    who: 'platform-admin',
+  },
+  {
+    key: 'feedback',
+    label: 'Somebody sent feedback',
+    kinds: ['feedback-new'],
+    menus: ['admin-feedback'],
+    minOpenMinutes: 0,
     who: 'platform-admin',
   },
 ]

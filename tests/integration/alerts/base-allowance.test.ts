@@ -109,7 +109,7 @@ describe('the base-allowance alert', () => {
       t.db,
       'base-allowance',
       { key: `base-allowance:${PERSON}:2026-05`, teammateId: PERSON, regionId },
-      { line: 'Your usage on no project is 85% of the $100.00 base allowance', href: '/#worklist', month: '2026-05', unallocatedUsd: 85, allowanceUsd: 100, over: false },
+      { line: 'Your usage on no project is 85% of the $100.00 base allowance', href: '/?sort=project', month: '2026-05', unallocatedUsd: 85, allowanceUsd: 100, over: false },
     )
     expect((await conditions(PERSON))[0]!.open).toBe(true)
     expect(await evaluateBaseAllowance(t.db, MAY)).toMatchObject({ open: 0, cleared: 1, failed: 0 })
@@ -124,6 +124,17 @@ describe('the base-allowance alert', () => {
     expect((await conditions(PERSON))[0]!.open).toBe(true)
     await evaluateBaseAllowance(t.db, JUNE)
     expect((await conditions(PERSON)).every((c) => !c.open)).toBe(true)
+  })
+
+  it('says at least when some of that usage has no price, which leaves the open figure a floor', async () => {
+    await spend(PERSON, '105.009', new Date('2026-05-10T10:00:00Z'))
+    await spend(PERSON, '0', new Date('2026-05-11T10:00:00Z'))
+    await t.client`UPDATE attribution_record SET tool = 'codex', model = 'mystery-model', metadata = '{"cost_availability":"rate-unavailable"}'::jsonb
+      WHERE teammate_id = ${PERSON}::uuid AND cost_usd = 0`
+    await evaluateBaseAllowance(t.db, MAY)
+    const [c] = await conditions(PERSON)
+    expect(c!.facts).toMatchObject({ atLeast: true, openUsd: 105, unallocatedUsd: 105 })
+    expect(String(c!.facts.line)).toMatch(/^At least \$105\.00 of your usage/)
   })
 
   it('does nothing when the allowance is 0', async () => {

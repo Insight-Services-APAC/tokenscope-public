@@ -19,7 +19,7 @@ const summary = computed(() => {
   const r = props.recap
   const up = r.habits.filter((h) => habitTrend(h) === 'up').length
   const tone =
-    r.tone === 'good' ? 'a good month' : r.tone === 'steady' ? 'a steady month' : r.tone === 'first' ? 'your first month' : 'your review'
+    r.tone === 'good' ? 'a good month' : r.tone === 'steady' ? 'a steady month' : r.tone === 'first' ? 'my first month' : 'my review'
   return up > 0 ? `${tone}, ${up} of ${r.habits.length} habits up` : tone
 })
 </script>
@@ -30,7 +30,7 @@ const summary = computed(() => {
     data-testid="month-recap-line"
   >
     <span class="text-carbon" data-testid="recap-line-text">
-      <strong>{{ monthName(recap.month, false) }}:</strong> {{ summary }}
+      <strong>My {{ monthName(recap.month, false) }}:</strong> {{ summary }}
     </span>
     <span class="flex gap-1 ml-auto">
       <UiButton kind="ghost" size="sm" data-testid="recap-line-expand" @click="$emit('expand')">Show the review</UiButton>

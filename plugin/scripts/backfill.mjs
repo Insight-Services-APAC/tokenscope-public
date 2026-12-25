@@ -18,6 +18,7 @@ import { assertSafeEndpoint, unsafeEndpointError } from './endpoint-guard.mjs'
 import { resolveRepoRoot } from './tag-repo.mjs'
 import { emitHelperSpawn, helperScriptName } from './emit-helper-spawn.mjs'
 import { claudeConfigDir } from './claude-config-dir.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 export { encodeExportLogsServiceRequest } from './otlp-logs.mjs'
 
@@ -443,6 +444,7 @@ export function withLaunchResourceAttrs(env, cwd, resolve = launchResourceAttrs)
 
 const isMain = isMainModule(import.meta.url)
 if (isMain) {
+  rerunWithCleanEnv()
   ;(async () => {
     try {
       const opts = parseArgs(process.argv.slice(2))

@@ -39,6 +39,38 @@
   --color-rag-amber: var(--rag-amber);
   --color-rag-green: var(--rag-green);
 
+  --color-use: var(--use);
+  --color-use-soft: var(--use-soft);
+  --color-use-muted: var(--use-muted);
+  --color-use-hatch: var(--use-hatch);
+  --color-use-hatch-bg: var(--use-hatch-bg);
+  --color-over: var(--over);
+  --color-over-hatch: var(--over-hatch);
+  --color-over-hatch-bg: var(--over-hatch-bg);
+  --color-heading: var(--heading);
+  --color-heading-soft: var(--heading-soft);
+  --color-real-cost: var(--real-cost);
+  --color-real-cost-bg: var(--real-cost-bg);
+  --color-tool-claude: var(--tool-claude);
+  --color-tool-copilot: var(--tool-copilot);
+  --color-tool-codex: var(--tool-codex);
+  --color-tool-m365: var(--tool-m365);
+  --color-tool-other: var(--tool-other);
+  --color-track: var(--track);
+  --color-rule: var(--rule);
+  --color-line-past: var(--line-past);
+  --color-hatch: var(--hatch);
+  --color-hatch-bg: var(--hatch-bg);
+  --color-pill-over-bg: var(--pill-over-bg);
+  --color-pill-over-ink: var(--pill-over-ink);
+  --color-pill-heading-bg: var(--pill-heading-bg);
+  --color-pill-heading-ink: var(--pill-heading-ink);
+  --color-pill-ok-bg: var(--pill-ok-bg);
+  --color-pill-ok-ink: var(--pill-ok-ink);
+  --color-pill-rising-ink: var(--pill-rising-ink);
+  --color-pill-rising-edge: var(--pill-rising-edge);
+  --color-warn-bg: var(--warn-bg);
+
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
   --font-slab: var(--font-slab);

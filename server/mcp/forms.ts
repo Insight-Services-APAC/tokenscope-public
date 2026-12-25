@@ -4,6 +4,7 @@ import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, displayText } from '../../shared/
 import { BU_LABEL } from '../../shared/reports/vocabulary'
 import { isRealUtcDay } from '../../shared/schemas/activity'
 import { ProjectRequestBody } from '../projects/schemas'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 
 export type FormMode = 'form' | 'url' | 'none'
 
@@ -91,6 +92,7 @@ export interface MoveSourceFacts {
   display_name: string | null
   usd: string
   credits: string
+  unpriced?: boolean
 }
 
 export interface MovePreviewFacts {
@@ -109,8 +111,18 @@ export interface ConfirmedSource {
 // why(invariant): a negative correction moves money as much as a positive one, so any nonzero amount counts as a movement.
 const moves = (n: string): boolean => Number(n) !== 0
 
+const sourceMoves = (s: MoveSourceFacts): boolean => moves(s.usd) || moves(s.credits) || s.unpriced === true
+
+// why(invariant): with no price for some of it the dollars are a floor, rounded down, and no dollars at all is unknown, never $0.
+function sourceAmount(s: MoveSourceFacts): string {
+  if (!s.unpriced) return describeAmount({ amount_usd: Number(s.usd), credits: Number(s.credits) })
+  const floor = codexLowerBoundUsd(Number(s.usd))
+  const priced = [...(floor > 0 ? [`at least ${formatUsd(floor)}`] : []), ...(moves(s.credits) ? [formatCredits(Number(s.credits))] : [])]
+  return priced.length > 0 ? priced.join(' and ') : 'usage with no price yet'
+}
+
 export function needsMoveConfirmation(p: MovePreviewFacts): boolean {
-  return p.moves_off_budget && p.sources.some((s) => moves(s.usd) || moves(s.credits))
+  return p.moves_off_budget && p.sources.some(sourceMoves)
 }
 
 export function formatUsd(n: number): string {
@@ -142,8 +154,8 @@ function joinList(parts: readonly string[]): string {
 
 export function describeMove(p: MovePreviewFacts): string {
   const parts = p.sources
-    .filter((s) => moves(s.usd) || moves(s.credits))
-    .map((s) => `${describeAmount({ amount_usd: Number(s.usd), credits: Number(s.credits) })} ${s.project_id ? `from ${s.display_name ?? 'a budget'}` : 'unallocated'}`)
+    .filter(sourceMoves)
+    .map((s) => `${sourceAmount(s)} ${s.project_id ? `from ${s.display_name ?? 'a budget'}` : 'unallocated'}`)
   return `This moves ${joinList(parts)} to ${p.to ? p.to.display_name : 'no project'}. Choose Move to move it.`
 }
 

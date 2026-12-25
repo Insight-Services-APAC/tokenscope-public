@@ -11,6 +11,7 @@ import { assertSameOrigin } from '../../../../../auth/csrf'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { evaluateRevokeSessions } from '../../../../../auth/admin-guards'
 import { recordAuditEvent } from '../../../../../db/audit'
+import { refuseDemoReaderChange } from '../../../../../auth/shared-demo'
 import { endLiveDevicesOf } from '../../../../../utils/device-lifecycle'
 import type { Role } from '../../../../../../shared/auth/roles'
 
@@ -82,6 +83,7 @@ export default defineEventHandler(async (event) => {
     }
 
     await requireRegionScope(event, target.region_id)
+    refuseDemoReaderChange(event.context.sharedDemoReaders, target.email)
 
     const verdict = evaluateRevokeSessions(
       { role: caller.role, teammateId: caller.teammateId },

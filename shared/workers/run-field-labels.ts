@@ -295,6 +295,9 @@ export const RUN_FIELD_LABELS: Readonly<Record<string, RunFieldLabel>> = Object.
   queuedAtOnce: f('Emails queued to send at once', A),
   queuedSummaries: f('Emails queued as a summary', A),
   sweptOld: f('Old queued emails cleared', A),
+  feedbackToGithub: f('Feedback and messages sent to GitHub', A),
+  feedbackFromGithub: f('Answers and states read from GitHub', A),
+  feedbackGithub: f('Feedback in GitHub', A, 'text'),
 
   enterprisesConsidered: f('Enterprises looked at', C),
   enterprisesErrored: f('Failures (credential, month read or save)', C),
@@ -358,6 +361,8 @@ export const RUN_FIELD_LABELS: Readonly<Record<string, RunFieldLabel>> = Object.
   closeBacklog: f('Sessions still waiting to be closed', K, 'flag'),
   closedSessionIds: f('Sessions closed', K, 'text'),
   purgedSessionIds: f('Sessions permanently removed', K, 'text'),
+  feedbackPicturesDeleted: f('Feedback pictures deleted', K),
+  feedbackDeleted: f('Closed feedback deleted', K),
   personalFieldsEnabled: f('Personal-field removal switched on', K, 'flag'),
   personalFieldsCutoff: f('Only people with no use since this day', K, 'day'),
   personalFieldsEligible: f('People whose personal fields qualify for removal', K),

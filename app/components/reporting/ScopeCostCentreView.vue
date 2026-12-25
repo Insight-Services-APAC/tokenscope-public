@@ -7,6 +7,7 @@ import DateRangeControl from './DateRangeControl.vue'
 import LaneToggle from './LaneToggle.vue'
 import ScopeHero from './ScopeHero.vue'
 import { chargeText, sumCharges } from './charge-text'
+import { codexUsdText } from '../ai-budget/view-state'
 import ReportBand from './ReportBand.vue'
 import ActiveUsersTrendCard from './across/ActiveUsersTrendCard.vue'
 import SpendTrendCard from './across/SpendTrendCard.vue'
@@ -198,7 +199,7 @@ const summary = computed(() => props.report?.summary ?? null)
 const ccCount = computed(() => props.report?.cards.length ?? 0)
 const overallUtil = computed(() => {
   const s = summary.value
-  if (!s || s.totalAllocationUsd <= 0) return null
+  if (!s || s.totalAllocationUsd <= 0 || s.burnLowerBound) return null
   return s.totalBurnUsd / s.totalAllocationUsd
 })
 const totalCharge = computed(() =>
@@ -325,7 +326,7 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
           <CcKpiTile
             v-else
             label="Total burn"
-            :value="fmtUsd(summary.totalBurnUsd)"
+            :value="codexUsdText(summary.totalBurnUsd, summary.burnLowerBound === true)"
             :sub="`across ${ccCount} ${ccCount === 1 ? BU_LABEL : BU_LABEL_PLURAL}`"
             :hint="`Usage tagged to a ${BU_LABEL}'s budgets`"
             data-testid="cc-summary-primary"
@@ -333,7 +334,7 @@ const copilotPartialMonth = computed(() => props.report?.copilotChargebackPartia
           <CcKpiTile
             label="Total allocation"
             :value="fmtUsd(summary.totalAllocationUsd)"
-            :sub="isChargeback ? 'current effective budget' : (overallUtil != null ? `${fmtPct(overallUtil)} utilised overall` : 'no budgets set yet')"
+            :sub="isChargeback ? 'current effective budget' : (overallUtil != null ? `${fmtPct(overallUtil)} utilised overall` : summary.burnLowerBound ? 'some usage has no price yet' : 'no budgets set yet')"
           />
           <template v-if="!isChargeback">
             <CcKpiTile

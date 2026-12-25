@@ -52,6 +52,7 @@ export interface MeProjectChargebackResponse {
     budget_allocation_id: string | null
     budget_topup_allocation_id: string | null
     can_manage: boolean
+    manager_name?: string | null
   }
   project: {
     id: string

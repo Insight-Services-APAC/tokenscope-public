@@ -15,8 +15,8 @@ describe('csvEscape', () => {
     expect(csvEscape('@mention')).toBe("'@mention")
   })
 
-  it('handles tab + CR as formula leaders, wrapping only when the value also contains an embedded special', () => {
-    expect(csvEscape('\tleading-tab')).toBe("'\tleading-tab")
+  it('handles tab + CR as formula leaders, and wraps them', () => {
+    expect(csvEscape('\tleading-tab')).toBe('"\'\tleading-tab"')
     expect(csvEscape('\rcr')).toBe('"\'\rcr"')
   })
 
@@ -32,5 +32,10 @@ describe('csvEscape', () => {
 
   it('combines formula prefix and quote wrapping when both apply', () => {
     expect(csvEscape('=A1,B1')).toBe('"\'=A1,B1"')
+  })
+
+  it('wraps a cell holding ; or a tab, which some spreadsheets split on', () => {
+    expect(csvEscape('x;=1+1')).toBe('"x;=1+1"')
+    expect(csvEscape('a\tb')).toBe('"a\tb"')
   })
 })

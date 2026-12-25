@@ -579,6 +579,8 @@ describe('every column that references a teammate is either checked or on the ig
     'finops_campaign', 'finops_annotation',
     // why(invariant): an import's record holds counters and ids only, like the ledger rows it wrote, so it never holds a removal back.
     'instance_usage_import',
+    // why(invariant): feedback and its messages are deleted with the person, so they never hold a removal back; the setting names the admin who changed it.
+    'feedback', 'feedback_message', 'feedback_setting',
   ])
 
   it('lists no foreign key to teammate that the eligibility check neither reads nor ignores', async () => {

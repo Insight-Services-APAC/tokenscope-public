@@ -10,5 +10,5 @@ export interface LateFeed {
 export function lateFeedsSentence(feeds: readonly LateFeed[] | null | undefined): string | null {
   if (!feeds?.length) return null
   const each = feeds.map((f) => `${f.part ? `Some of ${f.name}` : f.name}'s figures are ${f.days} ${f.days === 1 ? 'day' : 'days'} late.`)
-  return `${each.join(' ')} There's nothing for you to do.`
+  return `${each.join(' ')} There's nothing for me to do.`
 }

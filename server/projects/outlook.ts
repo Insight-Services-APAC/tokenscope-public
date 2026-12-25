@@ -1,6 +1,7 @@
 import { shiftUtcDay, utcMonthEnd } from '../../shared/reports/clock'
 import { historiesAt, replayBudget, type BudgetState, type PoolAllocationHistory } from './budget-replay'
 import { resolveReportWindow } from '../reporting/params'
+import { forecastEnd } from '../../shared/projects/forecast'
 import { centsUsd, partCents, toCents } from '../usage/spend/cents'
 import { formatMonthWords } from '../../shared/format/month-words'
 import { githubSurfaceAdapter } from '../../shared/usage/github-surface'
@@ -25,7 +26,6 @@ import { COST_PART_LABEL, type CostPartRow } from '../../shared/agent-cost/parts
 import { partOfKind, type AgentPartMappingRow } from '../../shared/agent-cost/types'
 
 const DAY_MS = 86_400_000
-const PACE_DAYS = 14
 const MAX_TABLE_ROWS = 60
 export const OUTLOOK_DENSE_DAYS = 92
 
@@ -70,7 +70,7 @@ export interface OutlookReads {
   }
 }
 
-const dayDiff = (a: string, b: string): number => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY_MS)
+export const dayDiff = (a: string, b: string): number => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY_MS)
 
 const earlier = (a: string, b: string): string => (a <= b ? a : b)
 
@@ -238,7 +238,7 @@ export function buildOutlook(args: {
   reads: OutlookReads
   pending: BudgetRequestRow[] | null
   rangeNote?: boolean
-}): ProjectOutlookResponse {
+}): Omit<ProjectOutlookResponse, 'cube' | 'person_parts' | 'previous_month'> {
   const { frame, reads, today, facts, pending } = args
   const name = args.project.display_name || args.project.code
   const closedMonth = frame.closedMonth ?? null
@@ -268,17 +268,9 @@ export function buildOutlook(args: {
   const used = cum[daysGone] ?? 0
   const spendUnknown = lowerBound && codexLowerBoundUsd(used) === 0
 
-  let forecast: number | null = null
-  const remaining = daysTotal - daysGone
-  if (!incomplete && !lowerBound && !facts.ended && !closedMonth && settledDays >= 1 && remaining > 0) {
-    const n = Math.min(PACE_DAYS, settledDays)
-    // why(invariant): the people's pace and the agents' pace are worked out apart, the agents' from their own delivered days; elapsed days still filling are estimated at the agents' pace, so they count as neither zero nor missing.
-    const agentRate = agentPace(reads.agent, agentDaily, frame.from, shiftUtcDay(frame.from, settledDays - 1))
-    const rate = (cumPeople[settledDays]! - cumPeople[settledDays - n]!) / n + agentRate
-    let fillingEstimate = 0
-    for (const d of stillFilling) if (d >= frame.from && d <= frame.through) fillingEstimate += Math.max(0, agentRate - (agentDaily.get(d) ?? 0))
-    forecast = used + fillingEstimate + rate * remaining
-  }
+  const forecast = !incomplete && !lowerBound && !facts.ended && !closedMonth
+    ? forecastEnd({ from: frame.from, through: frame.through, daysTotal, settledDays, used, people: reads.daily, agent: reads.agent ? { daily: agentDaily, deliveredThrough: reads.agent.deliveredThrough ?? null, firstTaggedDay: reads.agent.firstTaggedDay ?? null, stillFilling: reads.agent.stillFilling ?? [] } : null })
+    : null
 
   const ended = closedMonth ? false : facts.ended
   const timeGonePct = ended || daysGone >= daysTotal ? 100 : Math.round((daysGone / daysTotal) * 100)
@@ -596,20 +588,4 @@ export function partsOf(kinds: OutlookReads['kinds'], agent: NonNullable<Outlook
     if (k.unpriced) floors.add(p)
   }
   return (['build', 'support', 'run', 'not-given'] as const).map((part) => ({ part, label: COST_PART_LABEL[part], cost_usd: money(floors.has(part) ? codexLowerBoundUsd(sums[part]) : sums[part]), ...(floors.has(part) ? { lower_bound: true as const } : sums[part] > 0 && money(sums[part]) === '0.00' ? { under_cent: true as const } : {}) }))
-}
-
-function agentPace(
-  agent: OutlookReads['agent'],
-  daily: ReadonlyMap<string, number>,
-  frameFrom: string,
-  settledDay: string,
-): number {
-  if (!agent?.deliveredThrough) return 0
-  const end = agent.deliveredThrough < settledDay ? agent.deliveredThrough : settledDay
-  const start = agent.firstTaggedDay && agent.firstTaggedDay > frameFrom ? agent.firstTaggedDay : frameFrom
-  const n = Math.min(PACE_DAYS, dayDiff(start, end) + 1)
-  if (n < 1) return 0
-  let sum = 0
-  for (let k = 0; k < n; k++) sum += daily.get(shiftUtcDay(end, -k)) ?? 0
-  return sum / n
 }

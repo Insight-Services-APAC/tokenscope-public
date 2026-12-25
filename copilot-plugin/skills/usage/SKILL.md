@@ -82,7 +82,7 @@ and then one line for each entry of `allowance_ask.steps`, in the order given:
 - `ask-assignment`: ask your manager to assign your usage to a project.
 - `bind-repo`: tag the repos you work in to their projects.
 - `ask-to-be-added`: ask a project manager to add you to the project you work on.
-- `tag-items`: tag what is left in the worklist on Home, or say it is not for a project.
+- `tag-items`: tag what is left under Sort my work in TokenScope, or say it is not for a project.
 
 When `asked` is false, or an older server sends no `allowance_ask`, name none of
 these steps and say nothing about the allowance beyond the figure. Give the number of

@@ -36,6 +36,15 @@ export async function isInHoldingRegion(tx: Tx, regionId: string | null | undefi
   return !row || row.code === UNASSIGNED_REGION_CODE
 }
 
+async function hasReportsOwn(tx: Tx, teammateId: string): Promise<boolean> {
+  const [row] = [
+    ...(await tx.execute<{ reports: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM reporting_line k WHERE k.parent_oid = t.entra_oid) AS reports
+        FROM teammate t WHERE t.id = ${teammateId}::uuid`)),
+  ]
+  return row?.reports === true
+}
+
 export async function resolveReportingNav(
   event: H3Event,
   tx: Tx,
@@ -57,5 +66,7 @@ export async function resolveReportingNav(
     inHoldingRegion: holdingRegionMatters(grants) ? await isInHoldingRegion(tx, regionId) : false,
   })
 
-  return { visible: tabs.length > 0, scope: owns && tabs.includes('cost-centre') ? 'cost-centre' : null }
+  // why(rbac): "My team" on Reporting is open to anyone with people under them, so the menu must lead there with no report tab at all.
+  const visible = tabs.length > 0 || (await hasReportsOwn(tx, teammateId))
+  return { visible, scope: owns && tabs.includes('cost-centre') ? 'cost-centre' : null }
 }

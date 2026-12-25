@@ -4,9 +4,11 @@ import { defineComponent, ref, computed, type Ref } from 'vue'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { stubServerClock } from '../../helpers/server-clock'
 import { fmtUtcDay } from '../../../app/composables/useFormat'
+import { monthResponse, sessionsResponse } from '../../helpers/my-usage'
 import ConsumptionPage from '../../../app/pages/usage/index.vue'
 import ProjectsPage from '../../../app/pages/projects/index.vue'
 import ProjectPage from '../../../app/pages/projects/[code].vue'
+import { projectCard } from '../../helpers/project-card'
 
 const SKELETON = '[data-testid="report-skeleton"]'
 const MONEY_RE = /\$\d/
@@ -16,6 +18,10 @@ const passThrough = (tag: string) => ({
 })
 
 const STUBS = {
+  ProjectsWaiting: true,
+  ProjectRequestsPanel: true,
+  InfoDot: true,
+  teleport: true,
   ProjectAssignmentsCard: true,
   UiPageHead: passThrough('page-head'),
   UiCard: passThrough('card'),
@@ -28,9 +34,7 @@ const STUBS = {
   UsageWindowToggle: true,
   DateRangeControl: { template: '<div data-testid="date-range-control" />' },
   ChartRankedBar: true,
-  ChartsUtilBar: { props: ['used', 'total', 'label'], template: '<div>{{ label }}</div>' },
   ChartsStackedBars: true,
-  ChartsTrendArea: true,
   ChartsDonutChart: true,
   MeLensDisclosure: true,
   ReportingLaneToggle: true,
@@ -64,8 +68,13 @@ function stubGlobals(fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) 
     session: ref({ teammateId: 't1', displayName: 'Priya' }),
     ensure: async () => {},
   }))
+  // why(invariant): with no observer the lower half of the page counts as seen at once.
+  vi.stubGlobal('IntersectionObserver', undefined)
+  vi.stubGlobal('useCookie', () => ref(null))
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {} }))
   vi.stubGlobal('useRouter', () => ({ replace: vi.fn() }))
+  vi.stubGlobal('$fetch', vi.fn(async () => sessionsResponse()))
+  vi.stubGlobal('useState', (_key: string, init: () => unknown) => ref(init()))
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
   vi.stubGlobal('useRefreshOnVisible', () => {})
   stubServerClock()
@@ -78,6 +87,7 @@ function stubGlobals(fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) 
 }
 
 async function mountPage(Page: unknown, fetchState: { data: Ref<unknown>; pending: Ref<boolean> }) {
+  vi.stubGlobal('useCookie', () => ref(null))
   stubGlobals(fetchState)
   const Parent = defineComponent({
     components: { Page: Page as ReturnType<typeof defineComponent> },
@@ -95,24 +105,6 @@ function expectSettled(w: VueWrapper) {
 
 afterEach(() => vi.unstubAllGlobals())
 
-const projectCard = {
-  id: 'p1',
-  code: 'ACME-1',
-  display_name: 'Acme Platform',
-  type: 'billable',
-  wbs_code: null,
-  end_date: null,
-  ended: false,
-  member_count: 3,
-  mtd_cost_usd: '60.00',
-  allocation_usd: '200.00',
-  utilisation: 0.3,
-  projected_exhaustion_date: null,
-  velocity: { current_week_usd: '20.00', trailing_mean_usd: '15.00', delta_pct: 0.33, is_flagged: false },
-  mine_mtd_usd: '20.00',
-  spark: [],
-}
-
 describe('/projects — ReportSkeleton replaces Loading… (D13)', () => {
   it('renders the skeleton while pending, with no Loading prose', async () => {
     const w = await mountPage(ProjectsPage, { data: ref(null), pending: ref(true) })
@@ -122,7 +114,7 @@ describe('/projects — ReportSkeleton replaces Loading… (D13)', () => {
 
   it('renders NO skeleton once data is in — settle() holds', async () => {
     const w = await mountPage(ProjectsPage, {
-      data: ref({ projects: [projectCard], total: 1, untagged_usd: '0.00' }),
+      data: ref({ projects: [projectCard()], total: 1, untagged_usd: '0.00' }),
       pending: ref(false),
     })
     expectSettled(w)
@@ -169,68 +161,6 @@ describe('/projects/[code] — ReportSkeleton replaces Loading… (D13)', () => 
   })
 })
 
-const runRate = (mtd: string) => ({
-  projected_month_end_usd: (Number(mtd) * 2).toFixed(2),
-  days_elapsed: 15,
-  days_in_month: 31,
-  method: 'linear-mtd',
-  is_projection: true,
-})
-
-const usagePayload = {
-  headline: {
-    lane: 'usage',
-    month: '2026-07',
-    mtd_usd: '6846.35',
-    run_rate: runRate('6846.35'),
-    quota: {
-      total_usd: '3100.00',
-      base_allowance_usd: '100.00',
-      allocation_usd: '3000.00',
-      projection: { state: 'not-at-this-pace' },
-    },
-  },
-  disclosure: {
-    attributed_usage_usd: '6846.35',
-    provider_reported_usd: '1449.70',
-    chargeable_usd: '6.12',
-    declared_personal: [],
-    declared_personal_usage_usd: '0.00',
-    tool_gaps: [],
-  },
-  month: {
-    spend_usd: '6846.35',
-    tokens: 8_800_000_000,
-    quota_usd: '3100.00',
-    base_allowance_usd: '100.00',
-    allocation_usd: '3000.00',
-    run_rate: runRate('6846.35'),
-  },
-  window_days: 30,
-  series: [{ day: '2026-07-01', cost_usd: '10.00', tokens: 100 }],
-  series_by_model: [],
-  mix: {
-    by_model: [{ model: 'claude-fable-5', tokens: 100, cost_usd: '2219.31' }],
-    by_token_type: [],
-    buckets: [],
-    tagged_spend: [],
-    unallocated: { total_cost_usd: '0.00', untagged_cost_usd: '0.00', needs_tagging_count: 0 },
-  },
-  cache: { read_tokens: 0, write_tokens: 0, input_tokens: 0, hit_ratio: null, savings_usd: null },
-  aux: { main_tokens: 0, aux_tokens: 0, unknown_tokens: 0, aux_cost_usd: '0.00', aux_share: null },
-  fidelity: { window_cost_usd: '2219.31', advisory_cost_usd: '0.00' },
-  insights: [],
-  freshness_minutes_ago: 630,
-  aggregate_refreshed_minutes_ago: 0,
-  provider_truth: { month: '2026-07', mtd_usd: '1449.70', run_rate: runRate('1449.70') },
-  page_freshness: {
-    telemetry_minutes_ago: 630,
-    aggregate_minutes_ago: 0,
-    provider_feed_minutes_ago: 95,
-    worst_minutes_ago: 630,
-  },
-}
-
 describe('/usage — ReportSkeleton replaces Loading… (D13)', () => {
   it('renders the skeleton while pending, with no Loading prose', async () => {
     const w = await mountPage(ConsumptionPage, { data: ref(null), pending: ref(true) })
@@ -239,7 +169,7 @@ describe('/usage — ReportSkeleton replaces Loading… (D13)', () => {
   })
 
   it('renders NO skeleton once data is in — settle() holds', async () => {
-    const w = await mountPage(ConsumptionPage, { data: ref(usagePayload), pending: ref(false) })
+    const w = await mountPage(ConsumptionPage, { data: ref(monthResponse()), pending: ref(false) })
     expectSettled(w)
   })
 })

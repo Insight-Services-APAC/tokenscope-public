@@ -68,7 +68,7 @@ describe('a month with usage that has no price', () => {
     const r = await buildMonthRecap(tx, T, { now: '2026-12-02T10:00:00.000Z', today: '2026-12-02', settledThrough: '2026-12-01' })
     expect(r).toMatchObject({ show: true, total_usd: '12.60', change_pct: null })
     expect(r.show && r.habits.map((h) => h.id)).not.toContain('on-project')
-    expect(r.show && r.sentence).toContain('You spent at least $12 on AI tools')
+    expect(r.show && r.sentence).toContain('I spent at least $12 on AI tools')
   })
 })
 

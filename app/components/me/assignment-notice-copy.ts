@@ -1,5 +1,5 @@
 import { fmtUtcDay } from '../../composables/useFormat'
-import { toolLabel } from '#shared/usage/surface'
+import { deviceToolName } from '#shared/schemas/device-name'
 import { assignmentPeriod, countsTowards } from '../assignments/assignment-copy'
 
 export interface MyShare {
@@ -52,12 +52,12 @@ export const UNTAGGED_GOES =
   "Usage you tag yourself, or that a repository's project file places, goes to that project. The rest is not broken down by project, because you have no default project and nobody has assigned you to one."
 
 export function coverageUsageWords(tools: readonly string[] | null): string {
-  return tools === null || tools.length === 0 ? 'AI usage' : `${listWords(tools.map(toolLabel))} usage`
+  return tools === null || tools.length === 0 ? 'AI usage' : `${listWords(tools.map(deviceToolName))} usage`
 }
 
 export function coverageSentence(a: MyCoverageItem): string {
   const period = a.toDay ? `from ${assignmentPeriod(a.fromDay, a.toDay)}` : assignmentPeriod(a.fromDay, null)
-  return `${a.by} put your ${coverageUsageWords(a.tools)} on ${countsTowards(a.shares)} ${period}.`
+  return `${a.by} put my ${coverageUsageWords(a.tools)} on ${countsTowards(a.shares)} ${period}.`
 }
 
 export function coverageNotes(a: MyCoverageItem): string[] {
@@ -90,7 +90,7 @@ export function leaveConsequences(a: MyCoverageItem, earliestDay: string | null)
 }
 
 export function defaultToolWords(tool: string): string {
-  return tool === '*' ? 'All tools' : toolLabel(tool)
+  return tool === '*' ? 'All tools' : deviceToolName(tool)
 }
 
 export function defaultSentence(d: MyDefault): string {

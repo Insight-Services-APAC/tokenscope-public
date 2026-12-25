@@ -1,7 +1,8 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
-import { ADMIN_ALERT_MENUS, ALERT_MENU_PAGES } from '../../shared/alerts/menus'
+import { healthAlertSentence } from '../../shared/alerts/admin-health-sentences'
+import { ADMIN_ALERT_MENUS, ALERT_MENU_PAGES, type AlertListLine } from '../../shared/alerts/menus'
 import {
   OVERVIEW_ROWS,
   isFlowing,
@@ -40,6 +41,10 @@ function orderedMenus() {
   return [...ADMIN_ALERT_MENUS].filter((m) => order.includes(m)).sort((a, b) => order.indexOf(a) - order.indexOf(b))
 }
 
+function overviewLine(menu: string, line: AlertListLine): string {
+  return menu === 'admin-diagnostics' ? healthAlertSentence(line).replace(/\.$/, '') : line.line
+}
+
 async function loadNeeds(db: Db, viewer: OverviewViewer, clock: ServerClock, financeCodes: FinanceCodeCounts): Promise<OverviewNeed[]> {
   const counts = await countsForViewer(db)
   const needs: OverviewNeed[] = []
@@ -50,7 +55,7 @@ async function loadNeeds(db: Db, viewer: OverviewViewer, clock: ServerClock, fin
     const row = OVERVIEW_ROWS[menu]
     if (n <= 0 || !row) continue
     const lines = await listForViewer(db, menu)
-    const first = lines[0]?.line ?? null
+    const first = lines[0] ? overviewLine(menu, lines[0]) : null
     needs.push({
       key: menu,
       label: row.label(n),

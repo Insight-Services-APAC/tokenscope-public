@@ -2,16 +2,14 @@ import { sql as sqlRaw } from 'drizzle-orm'
 import { ONE_PROJECT_PAGE, type SpendWindow } from '../usage/complete-spend'
 import {
   archivedThroughOnce,
-  applyDefaultActivityMove,
   defaultProjectMoney,
   moveDefaultPlaced,
-  spendByActivity,
   spendByTool,
   spendByToolBasis,
+  spendCube,
   spendDaily,
   leavesOutUnpriced,
-  spendDefaultActivityMove,
-  toKindRows,
+  type CubeNames,
   type SpendQuery,
 } from '../usage/spend'
 import { resolveProjectOwnGate } from '../usage/rollup-gate'
@@ -24,10 +22,12 @@ import {
   type ProjectOutlookFactsRow,
 } from '../usage/project-outlook-reads'
 import { listPendingBudgetRequests } from './budget-requests'
-import { OUTLOOK_DENSE_DAYS, buildOutlook, closedMonthFrame, resolveOutlookFrame, resolveRangeFrame, type OutlookFrame, type OutlookWindow } from './outlook'
+import { OUTLOOK_DENSE_DAYS, buildOutlook, dayDiff, closedMonthFrame, resolveOutlookFrame, resolveRangeFrame, type OutlookFrame, type OutlookWindow } from './outlook'
 import { toolModelsOf } from '../usage/me-usage-spend'
 import { timePhase } from '../observability/request-timing'
-import { shiftUtcDay } from '../../shared/reports/clock'
+import { shiftUtcDay, utcMonthEnd } from '../../shared/reports/clock'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { personalBudgetShare } from './personal-share'
 import { m365IncompleteNoteOf } from '../../shared/usage/microsoft-surface'
 import { agentCostOn } from '../agent-cost/config'
 import { loadPartMapping } from '../agent-cost/part-mapping'
@@ -102,6 +102,8 @@ export async function loadProjectOutlook(
   decider: ((tx: Reads, projectId: string) => Promise<boolean>) | null,
   range: { from: string; to: string } | null = null,
   outlookWindow: OutlookWindow = { closedMonth: null, range: false },
+  // why(rbac): who the cube names; left out, nobody.
+  names?: CubeNames,
 ): Promise<ProjectOutlookResponse> {
   const projectId = project.id
   const closedMonth = outlookWindow.closedMonth
@@ -121,52 +123,86 @@ export async function loadProjectOutlook(
   // why(invariant): every frame, a month included, reads the allocations that overlap its UTC months, so a baseline that starts or a top-up that ends mid-month counts for that whole month.
   const budgetSpan = { fromDay: frame.from, toDay: frame.to }
 
+  // why(invariant): the month before the frame's month, or before today's for a project frame; a range statement states none.
+  const lastOfPrior = shiftUtcDay(`${(closedMonth ?? clock.today).slice(0, 7)}-01`, -1)
+  const priorMonth = lastOfPrior.slice(0, 7)
+  const existed = !range && [facts.createdDay, facts.firstSpendDay].some((d) => d !== null && d <= lastOfPrior)
+  // why(perf): a month frame reads the month before in the cube's own statement; a project frame already covers it.
+  const priorFrom = existed && frame.kind === 'month' ? `${priorMonth}-01` : null
+  // why(invariant): the month before is read with the frame's gate, so the gate proves both; days past the sweep horizon come from the rollup as the older read's do.
+  const provenFrom = priorFrom && priorFrom > horizonDay ? priorFrom : horizonDay
   const own = hasRecent
-    ? await timePhase('mpo-gate', () => resolveProjectOwnGate(tx, clock.now, projectId, [window.startIso]))
+    ? await timePhase('mpo-gate', () => resolveProjectOwnGate(tx, clock.now, projectId, [window.startIso, ...(priorFrom ? [`${provenFrom}T00:00:00.000Z`] : [])]))
     : null
   const page = { ...ONE_PROJECT_PAGE, own }
   const none = Promise.resolve(null)
   const archivedThrough = archivedThroughOnce(tx)
   const spendQuery = (w: SpendWindow): SpendQuery => ({ scope: { projectIds: [projectId], read: page }, window: w, clock, archivedThrough })
-  // why(invariant): the older months come from the daily rollup in one statement, and read the same two rules as the recent days: a day the person's default placed is the default's, and review money no one gave a kind of work is Review.
+  const cubeStart = priorFrom ?? frame.from
+  // why(perf): the cube covers the whole frame, its older days from the rollup as the older read's are: the floor below which the rows come from the rollup is raised to the first recent day.
+  const cubeWindow: SpendWindow = { startIso: `${cubeStart}T00:00:00.000Z`, endIso: window.endIso }
+  const rolledBelow = (day: string) => (own?.archiveFloor && own.archiveFloor > day ? own.archiveFloor : day)
+  const cubeOwn = frame.from < olderBefore
+    ? {
+        settledThrough: clock.settledThrough,
+        todayUtc: clock.today,
+        members: [],
+        ...own,
+        spanStart: cubeStart,
+        archiveFloor: rolledBelow(olderBefore),
+      }
+    : own && priorFrom && own.spanStart <= provenFrom
+      ? { ...own, spanStart: priorFrom, archiveFloor: priorFrom < horizonDay ? rolledBelow(horizonDay) : own.archiveFloor }
+      : own
+  // why(perf): a long frame is read by month, so a project's life stays a small answer; its chart's days then keep their own reads.
+  const cubeByDay = dayDiff(frame.from, frame.through) < OUTLOOK_DENSE_DAYS
+  // why(invariant): the older months come from the daily rollup in one statement, where a day the person's default placed is the default's.
   const olderRead = async () => {
     const olderQuery = spendQuery({ startIso: `${frame.from}T00:00:00.000Z`, endIso: `${olderBefore}T00:00:00.000Z` })
-    const [o, placed, review] = await Promise.all([
+    const [o, placed] = await Promise.all([
       fetchProjectOlderSpend(tx, projectId, frame.from, olderBefore, denseFrom),
       defaultProjectMoney(tx, olderQuery),
-      spendDefaultActivityMove(tx, olderQuery),
     ])
-    return { ...o, tools: moveDefaultPlaced(o.tools, placed), kinds: applyDefaultActivityMove(o.kinds, review) }
+    return { ...o, tools: moveDefaultPlaced(o.tools, placed) }
   }
   const agentWin = agentCheckWindow(frame.from, frame.through, clock.settledThrough)
-  const [recentDaily, recentTools, recentKinds, older, frameBudget, budgetHistory, pending, agentRead] = await Promise.all([
-    hasRecent
+  // why(rbac): a part is read only for people the cube may name, and only a manager or decider gets anyone's but their own.
+  const viewer = frame.kind === 'month' && !closedMonth && !range ? names?.viewer : null
+  const [recentDaily, recentTools, cubeRead, older, frameBudget, budgetHistory, pending, agentRead, priorAgents, shares] = await Promise.all([
+    hasRecent && !cubeByDay
       ? timePhase('mpo-daily', async () => {
           const rows = (await spendDaily(tx, spendQuery(window))).rows
           return { totals: dayTotals(rows), lowerBound: rows.some(leavesOutUnpriced) }
         })
       : none,
     hasRecent ? timePhase('mpo-tools', () => spendByToolBasis(tx, spendQuery(window))) : none,
-    hasRecent ? timePhase('mpo-kinds', async () => toKindRows((await spendByActivity(tx, spendQuery(window))).rows)) : none,
+    timePhase('mpo-cube', () => spendCube(
+      tx,
+      { scope: { projectIds: [projectId], read: { ...ONE_PROJECT_PAGE, own: cubeOwn } }, window: cubeWindow, clock, archivedThrough },
+      { axis: cubeByDay ? 'day' : 'month', names, from: frame.from },
+    )),
     frame.from < olderBefore ? timePhase('mpo-older', olderRead) : none,
     timePhase('mpo-budgets', () => fetchProjectFrameBudget(tx, projectId, budgetSpan, clock.now)),
     timePhase('mpo-budget-changes', () => fetchProjectBudgetHistory(tx, projectId, frame)),
     canDecide ? timePhase('mpo-requests', () => listPendingBudgetRequests(tx as never, projectId)) : none,
     // why(invariant): with the source off no agent query runs and the response is what it was before the feature.
     agentCostOn() ? timePhase('mpo-agents', () => fetchProjectAgentCost(tx, projectId, frame.from, agentWin.toDay, clock.settledThrough, frame.through)) : none,
+    agentCostOn() && priorFrom ? timePhase('mpo-agents-before', () => fetchProjectAgentCost(tx, projectId, priorFrom, lastOfPrior, clock.settledThrough, lastOfPrior)) : none,
+    viewer ? timePhase('mpo-parts', () => readPersonParts(tx, projectId, clock, canDecide ? null : viewer)) : none,
   ])
   const agentIncomplete = agentRead ? dropDeliveryGap(agentRead.incomplete, agentWin.skipDelivery) : []
   const agentSection = agentRead && agentRead.agents.length > 0 ? toProjectAgentSection({ ...agentRead, incomplete: agentIncomplete }) : null
   const mapping = agentSection ? await timePhase('mpo-mapping', () => loadPartMapping(tx, project.region_id)) : []
 
-  const daily = new Map(older?.daily ?? [])
+  const { cube } = cubeRead
+  const daily = new Map(cubeByDay ? [] : (older?.daily ?? []))
   for (const [d, v] of recentDaily?.totals ?? []) daily.set(d, (daily.get(d) ?? 0) + v)
-  const kinds = new Map<string, { activity: string | null; costUsd: number; unpriced?: boolean }>()
-  for (const k of [...(older?.kinds ?? []), ...(recentKinds ?? [])]) {
-    const cur = kinds.get(k.activity ?? '') ?? { activity: k.activity, costUsd: 0 }
-    cur.costUsd += k.costUsd
-    if (k.unpriced) cur.unpriced = true
-    kinds.set(k.activity ?? '', cur)
+  const kinds = new Map<number, { activity: string | null; costUsd: number; unpriced?: boolean }>()
+  for (const [point, , , , kind, , usd] of cube.cells) {
+    if (cubeByDay) daily.set(cube.points[point]!, (daily.get(cube.points[point]!) ?? 0) + usd)
+    const cur = kinds.get(kind) ?? { activity: cube.kinds[kind]?.label ?? null, costUsd: 0, ...(cubeRead.unpricedKinds.has(kind) ? { unpriced: true } : {}) }
+    cur.costUsd += usd
+    kinds.set(kind, cur)
   }
   const tools = new Map<string, { tool: string; basis: string; costUsd: number; unpriced?: boolean }>()
   for (const t of [...(older?.tools ?? []), ...(recentTools?.rows ?? [])]) {
@@ -176,7 +212,7 @@ export async function loadProjectOutlook(
     tools.set(`${t.tool}|${t.basis}`, cur)
   }
   const m365Note = m365IncompleteNoteOf(older?.unpricedMonths, recentTools?.unpricedMonths)
-  return buildOutlook({
+  const outlook = buildOutlook({
     project: { id: projectId, code: project.code, display_name: project.display_name },
     facts,
     frame,
@@ -193,7 +229,7 @@ export async function loadProjectOutlook(
       // why(invariant): any dollar gap, a Microsoft unpriced month included, withholds status and forecast (rule D11); the note is the one Summary shows.
       dollarsIncomplete: agentIncomplete.length > 0 ? combinedIncompleteNote(m365Note, agentIncomplete) : m365Note,
       agentIncomplete: agentIncomplete.length > 0,
-      lowerBound: recentDaily?.lowerBound === true || older?.lowerBound === true,
+      lowerBound: cubeByDay ? cubeRead.leftOutPrice : recentDaily?.lowerBound === true || older?.lowerBound === true,
       ...(agentIncomplete.length > 0 ? { incompleteReasons: [...(m365Note ? [m365Note] : []), ...agentIncompleteWords(agentIncomplete)] } : {}),
       ...(agentSection
         ? {
@@ -212,6 +248,40 @@ export async function loadProjectOutlook(
     pending,
     rangeNote: outlookWindow.range,
   })
+  const listed = new Set(cube.people.map((p) => p.key))
+  let priorMonthTotal: ProjectOutlookResponse['previous_month'] = null
+  if (existed) {
+    let usd = cubeRead.before.usd
+    let atLeast = cubeRead.before.unpriced
+    if (priorFrom) {
+      const agents = priorAgents ? toProjectAgentSection(priorAgents) : null
+      usd += agents?.days.reduce((n, d) => n + d.costUsd, 0) ?? 0
+      atLeast ||= (priorAgents?.incomplete.length ?? 0) > 0
+    } else {
+      cube.points.forEach((point, i) => {
+        if (point.startsWith(priorMonth) && cubeRead.unpricedPoints.has(i)) atLeast = true
+      })
+      for (const c of cube.cells) if (cube.points[c[0]]!.startsWith(priorMonth)) usd += c[6]
+      for (const d of agentSection?.days ?? []) if (d.day.startsWith(priorMonth)) usd += d.costUsd
+      atLeast ||= agentIncomplete.length > 0
+    }
+    priorMonthTotal = { month: priorMonth, usd: (atLeast ? codexLowerBoundUsd(usd) : usd).toFixed(2), at_least: atLeast }
+  }
+  return { ...outlook, cube, person_parts: (shares ?? []).filter((s) => listed.has(s.person)), previous_month: priorMonthTotal }
+}
+
+async function readPersonParts(tx: Reads, projectId: string, clock: OutlookClock, only: string | null): Promise<ProjectOutlookResponse['person_parts']> {
+  const monthStartIso = `${clock.today.slice(0, 7)}-01T00:00:00.000Z`
+  const monthEndIso = `${shiftUtcDay(utcMonthEnd(clock.today), 1)}T00:00:00.000Z`
+  const share = personalBudgetShare({ projectId: sqlRaw`${projectId}::uuid`, teammateId: sqlRaw`mate.teammate_id`, nowIso: clock.now, monthStartIso, monthEndIso })
+  const rows = await tx.execute<{ person: string; usd: string }>(sqlRaw`
+    SELECT mate.teammate_id::text AS person, bs.usd::text AS usd
+      FROM (SELECT DISTINCT pa.teammate_id FROM project_assignment pa
+             WHERE pa.project_id = ${projectId}::uuid AND pa.effective @> ${clock.now}::timestamptz
+               ${only ? sqlRaw`AND pa.teammate_id = ${only}::uuid` : sqlRaw``}) mate
+     CROSS JOIN LATERAL (${share}) bs
+     WHERE bs.basis IN ('set', 'sole', 'even')`)
+  return [...rows].map((r) => ({ person: r.person, part_usd: Number(r.usd).toFixed(2) }))
 }
 
 export const memberCanDecide =

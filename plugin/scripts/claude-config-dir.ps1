@@ -109,7 +109,8 @@ function Test-TsProjectSetsEnvKey([string]$Key, [string]$Cwd, [string]$UserFile)
       }
       if (-not (Test-TsJsonObject $doc)) { return $true }
       $envObj = Get-TsJsonMember $doc 'env'
-      if ((Test-TsJsonObject $envObj) -and $envObj.Contains($Key)) { return $true }
+      # why(security): Windows environment names ignore case.
+      if ((Test-TsJsonObject $envObj) -and @($envObj.Keys | Where-Object { [string]::Equals($_, $Key, [System.StringComparison]::OrdinalIgnoreCase) }).Count) { return $true }
     }
     $parent = [System.IO.Path]::GetDirectoryName($dir)
     if (-not $parent -or $parent -eq $dir) { return $false }

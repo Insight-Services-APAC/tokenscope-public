@@ -151,7 +151,20 @@ describe('budget alerts on an incomplete total (spec D11)', () => {
       expect(unpriced.incompleteSkipped).toBe(1)
       expect(unpriced.cleared).toBe(0)
       expect(await openKinds()).toEqual(['over-budget'])
+
+      await t.client`
+        INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, project_code_hash, raw_project_code, tool, session_token_hash, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+        VALUES (${ANNA}::uuid, 'oid-ps-anna', ${ANNA}::uuid, 'h-ps-p', 'PS-P', 'claude-code', 'tok-ps', '2026-01-01', ${REGION}::uuid, ${UNIT}::uuid, ${UNIT}::uuid)`
+      await t.client`
+        INSERT INTO attribution_record (instance_id, claude_session_id, teammate_id, project_id, region_id, org_unit_id, cost_owning_unit_id,
+                                        tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, source_run_id)
+        VALUES (${ANNA}::uuid, 's-ps', ${ANNA}::uuid, ${PROJECT}::uuid, ${REGION}::uuid, ${UNIT}::uuid, ${UNIT}::uuid,
+                'claude-code', 'm', 'output', 1000, 45, 'tier-1', 'estimated', ${`${D1}T09:00:00Z`}::timestamptz, gen_random_uuid())`
+      await runBudgetAlert(t.db as never, { now })
+      const [over] = await t.client<{ facts: Record<string, unknown> }[]>`SELECT facts::jsonb AS facts FROM alert_condition WHERE project_id = ${PROJECT}::uuid AND kind = 'over-budget'`
+      expect(over!.facts).toMatchObject({ atLeast: true, usedUsd: 45, overBy: 15 })
     } finally {
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id = 's-ps'`
       await t.client`DELETE FROM alert_condition WHERE project_id = ${PROJECT}::uuid`
       await t.client`DELETE FROM allocation WHERE scope_id = ${PROJECT}::uuid`
     }
@@ -192,7 +205,7 @@ describe('a Business Unit with Microsoft credits of an unpriced month (spec D11)
     await price(null)
     await buildUsageRollup(t.db)
     const unpriced = await card()
-    expect(unpriced.burnIncomplete).toMatch(/^dollars incomplete: no credit price for /)
+    expect(unpriced.burnIncomplete).toMatch(/^Microsoft 365 Copilot dollars incomplete: no credit price for /)
     expect(unpriced.utilisation).toBeNull()
     expect(unpriced.forecast).toBeNull()
 

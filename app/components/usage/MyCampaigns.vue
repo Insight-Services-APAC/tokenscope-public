@@ -1,14 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { MEASURE_LABELS, type MyCampaignCard, type MyCampaignsBody } from '#shared/finops/campaigns'
+import { MEASURE_LABELS, type MyCampaignCard } from '#shared/finops/campaigns'
+import { useMyCampaigns } from './use-advice'
 import { formatDay } from '../../utils/finops-format'
 import { formatMeasure, progressText, targetGoal } from '../../utils/finops-campaign'
 
-const { data, error, refresh } = useFetch<MyCampaignsBody>('/api/v1/me/campaigns', {
-  key: 'me-campaigns',
-  lazy: true,
-  retry: false,
-})
+const { data, error, refresh } = useMyCampaigns()
 const campaigns = computed(() => data.value?.campaigns ?? [])
 
 function groupLine(c: MyCampaignCard): string | null {

@@ -1,3 +1,4 @@
+import type { SpendCube } from './my-month'
 import type { BudgetRequestRow } from './project-budget'
 import type { CostPartRow } from '../agent-cost/parts'
 
@@ -113,4 +114,10 @@ export interface ProjectOutlookResponse {
   parts?: CostPartRow[]
   viewer: { can_decide: boolean }
   requests: OutlookRequests | null
+  // why(invariant): the people's spend of the frame (agent run cost is not in it), by day, or by month when the frame is longer than 92 days; it names a person only where the viewer may see names.
+  cube: SpendCube
+  // why(rbac): each listed person's own part of this month's budget, keyed as in cube.people: everyone's for a manager or decider, only their own for another member, none on the reports route or for a frame that is not this month.
+  person_parts: { person: string; part_usd: string }[]
+  // why(invariant): the whole calendar month before the frame's month; null when the project did not exist then, at_least when some of it has no price.
+  previous_month: { month: string; usd: string; at_least: boolean } | null
 }

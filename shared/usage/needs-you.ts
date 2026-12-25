@@ -21,9 +21,9 @@ export function needsYou(s: NeedsYouSources): NeedsYou {
   const count = s.inbox.unread + (s.ask.asked === true ? 1 : 0) + s.tools.stopped + s.flags.open
   const loaded = [s.inbox, s.ask, s.tools, s.figures, s.flags].every((x) => x.state === 'ok')
   if (!loaded) return { count, phrase: null }
-  if (count > 0) return { count, phrase: count === 1 ? 'One thing needs you.' : `${count} things need you.` }
+  if (count > 0) return { count, phrase: count === 1 ? 'One thing needs me.' : `${count} things need me.` }
   if (s.ask.asked === null || s.ask.overNothingToDo || s.figures.late || s.figures.incomplete) return { count, phrase: null }
-  return { count, phrase: 'Nothing needs you.' }
+  return { count, phrase: 'Nothing needs me.' }
 }
 
 export function sourceState(status: string, hasError: boolean): SourceState {

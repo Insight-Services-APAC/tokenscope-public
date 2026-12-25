@@ -51,17 +51,17 @@ describe('habit trend and the headline tone', () => {
 
 describe('recap sentence', () => {
   it('names the spend and how many habits improved, never what got worse', () => {
-    expect(recapSentence(4812.4, 'good', 2, 3)).toBe('You spent $4,812 on AI tools and got more out of it: two of your three habits improved.')
-    expect(recapSentence(100, 'steady', 1, 3)).toBe('You spent $100 on AI tools, and one of your three habits improved.')
-    expect(recapSentence(100, 'steady', 0, 2)).toBe('You spent $100 on AI tools, and your habits held steady.')
-    expect(recapSentence(100, 'plain', 0, 3)).toBe('You spent $100 on AI tools.')
-    expect(recapSentence(212, 'first', 0, 2)).toBe('You spent $212 on AI tools.')
-    expect(recapSentence(212, 'first', 0, 2, true)).toBe('You spent at least $212 on AI tools.')
-    expect(recapSentence(12.6, 'plain', 0, 3)).toBe('You spent $13 on AI tools.')
-    expect(recapSentence(12.6, 'plain', 0, 3, true)).toBe('You spent at least $12 on AI tools.')
-    expect(recapSentence(0.587, 'plain', 0, 3, true)).toBe('You spent at least $0.58 on AI tools.')
-    expect(recapSentence(0.004, 'plain', 0, 3, true)).toBe("What you spent on AI tools isn't known yet.")
-    expect(recapSentence(212, 'steady', 0, 0)).toBe('You spent $212 on AI tools.')
+    expect(recapSentence(4812.4, 'good', 2, 3)).toBe('I spent $4,812 on AI tools and got more out of it: two of my three habits improved.')
+    expect(recapSentence(100, 'steady', 1, 3)).toBe('I spent $100 on AI tools, and one of my three habits improved.')
+    expect(recapSentence(100, 'steady', 0, 2)).toBe('I spent $100 on AI tools, and my habits held steady.')
+    expect(recapSentence(100, 'plain', 0, 3)).toBe('I spent $100 on AI tools.')
+    expect(recapSentence(212, 'first', 0, 2)).toBe('I spent $212 on AI tools.')
+    expect(recapSentence(212, 'first', 0, 2, true)).toBe('I spent at least $212 on AI tools.')
+    expect(recapSentence(12.6, 'plain', 0, 3)).toBe('I spent $13 on AI tools.')
+    expect(recapSentence(12.6, 'plain', 0, 3, true)).toBe('I spent at least $12 on AI tools.')
+    expect(recapSentence(0.587, 'plain', 0, 3, true)).toBe('I spent at least $0.58 on AI tools.')
+    expect(recapSentence(0.004, 'plain', 0, 3, true)).toBe("What I spent on AI tools isn't known yet.")
+    expect(recapSentence(212, 'steady', 0, 0)).toBe('I spent $212 on AI tools.')
   })
 })
 

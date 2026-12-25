@@ -58,9 +58,9 @@ jobs:
           # can diff against origin/main — a shallow (default depth-1) clone
           # only has this ref's own commit and no origin/main to compare.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         # This IS a clean install: a fresh checkout with no node_modules, so
@@ -89,7 +89,7 @@ jobs:
         # Cost is a few seconds — no network beyond metadata, no node_modules
         # write (--package-lock-only), and it reuses the install above.
         #
-        # To fix a failure here: run `npm install` locally on Node 24 and
+        # To fix a failure here: run `npm install` locally on Node 26 and
         # commit the resulting package-lock.json. If the diff is large, the
         # lock had drifted and regenerating it is the point.
         run: |
@@ -290,9 +290,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         # why(security): third-party install scripts are not needed to run vitest; only
@@ -343,9 +343,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         run: npm ci --no-audit --no-fund
@@ -443,9 +443,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         # why(security): third-party install scripts are not needed to run vitest; only
@@ -488,9 +488,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         # why(security): third-party install scripts are not needed to run vitest; only
@@ -542,9 +542,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         run: npm ci --no-audit --no-fund
@@ -568,9 +568,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           cache: 'npm'
       - name: Install
         # `playwright-chromium` downloads chromium during its own postinstall,

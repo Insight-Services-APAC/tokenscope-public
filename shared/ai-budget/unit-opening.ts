@@ -16,6 +16,8 @@ export interface UnitOpeningTool {
   usd: number
   estimated: boolean
   basis?: 'attributed'
+  // why(invariant): present when some of this tool's usage this month has no price: 'usd' is a floor.
+  unpriced?: true
 }
 
 export interface UnitOpeningHead {
@@ -167,7 +169,7 @@ export interface BillableMonth {
   month: string
   billableUsd: number
   totalUsd: number
-  // why(invariant): null when the month has no spend yet, or when Microsoft 365 credits with no price make its total unsure.
+  // why(invariant): null when the month has no spend yet, or when usage with no price makes its total unsure.
   share: number | null
   partial: boolean
   incomplete: boolean
@@ -186,6 +188,7 @@ export interface BillableRow {
   billableUsd: number
   totalUsd: number
   unpriced: boolean
+  unpricedTools?: UsageToolKey[]
 }
 
 export const BILLABLE_MONTHS = 6
@@ -212,7 +215,7 @@ export function buildBillableShare(a: { rows: readonly BillableRow[]; month: str
   const cur = months.find((m) => m.month === a.month)
   const upTo = a.settledThrough ? ` to ${dayMonth(a.settledThrough)}` : ''
   let sentence: string
-  if (cur?.incomplete) sentence = 'The billable share this month cannot be stated yet: Microsoft 365 credits have no price for it.'
+  if (cur?.incomplete) sentence = 'The billable share this month cannot be stated yet: some usage has no price.'
   else if (!cur || cur.totalUsd <= 0) sentence = 'No settled spend yet this month, so there is no billable share to show.'
   else sentence = `${Math.round((cur.share ?? 0) * 100)}% of this unit's spend so far this month${upTo} is on billable projects: ${usd0(cur.billableUsd)} of ${usd0(cur.totalUsd)}.`
   return { month: a.month, throughDay: a.settledThrough, sentence, basis: BILLABLE_BASIS, months }
@@ -357,10 +360,17 @@ export function openingSentence(a: {
 }): string {
   const { unitName, spentUsd, forecastUsd, budgetUsd, passesBudgetOn, settledThrough, reason } = a
   const upTo = settledThrough !== null ? `, to ${dayMonth(settledThrough)}` : ''
-  // why(invariant): with Microsoft 365 dollars incomplete the spend is a lower bound: no forecast, no budget verdict, the reason said.
+  // why(invariant): with any usage unpriced the spend is a lower bound: no forecast, and no verdict short of "over", which a floor above the budget proves.
   if (a.atLeast) {
+    const floor = Math.floor(spentUsd)
+    if (floor <= 0) {
+      const against = budgetUsd !== null ? `, against its ${usd0(budgetUsd)} budget` : ''
+      return `Unknown: what ${unitName} has spent so far this month${upTo}${against} (${a.atLeast}).`
+    }
     const budget = budgetUsd !== null ? ` of its ${usd0(budgetUsd)} budget` : ''
-    return `${unitName} has at least ${usd0(spentUsd)}${budget} so far this month${upTo}. Whether it is over cannot be said yet (${a.atLeast}).`
+    const head = `${unitName} has at least ${usd0(floor)}${budget} so far this month${upTo}.`
+    if (budgetUsd !== null && spentUsd > budgetUsd) return `${head} It is over the budget (${a.atLeast}).`
+    return `${head} Whether it is over cannot be said yet (${a.atLeast}).`
   }
   if (forecastUsd === null) {
     const head = `${unitName} has spent ${usd0(spentUsd)} so far this month${upTo}`
@@ -390,7 +400,11 @@ export function chartAriaSentence(a: {
   const parts = [`Cumulative AI spend this month for ${a.unitName}.`]
   parts.push(
     a.actualUsd !== null && a.settledThrough !== null
-      ? `${a.atLeast ? 'At least ' : ''}${usd0(a.actualUsd)} spent to ${dayMonth(a.settledThrough)}.`
+      ? a.atLeast
+        ? Math.floor(a.actualUsd) > 0
+          ? `At least ${usd0(Math.floor(a.actualUsd))} spent to ${dayMonth(a.settledThrough)}.`
+          : `Unknown spend to ${dayMonth(a.settledThrough)}.`
+        : `${usd0(a.actualUsd)} spent to ${dayMonth(a.settledThrough)}.`
       : 'No settled day yet.',
   )
   if (a.forecastUsd !== null) parts.push(`Forecast to month end ${usd0(a.forecastUsd)}.`)
@@ -398,7 +412,8 @@ export function chartAriaSentence(a: {
   if (a.lastMonthEndUsd !== null) {
     const by = a.lastMonthThrough ? ` by ${dayMonth(a.lastMonthThrough)}` : ''
     const exact = !a.lastMonthLowerBound && !a.lastMonthThrough
-    parts.push(`Last month ${exact ? 'ended at' : 'reached'} ${a.lastMonthLowerBound ? 'at least ' : ''}${usd0(a.lastMonthEndUsd)}${by}.`)
+    const amount = !a.lastMonthLowerBound ? usd0(a.lastMonthEndUsd) : Math.floor(a.lastMonthEndUsd) > 0 ? `at least ${usd0(Math.floor(a.lastMonthEndUsd))}` : 'an Unknown amount'
+    parts.push(`Last month ${exact ? 'ended at' : 'reached'} ${amount}${by}.`)
   }
   return parts.join(' ')
 }
@@ -462,3 +477,7 @@ export function managerAskState(a: {
     ? `it is over its budget this month: ${usd0(spent)} of ${usd0(budget)}`
     : `it has used ${usd0(spent)} of its ${usd0(budget)} budget this month`
 }
+
+// why(invariant): a tool amount that leaves out usage with no price is said as a floor, rounded down, and a floor under a dollar is not known.
+export const toolUsdText = (t: Pick<UnitOpeningTool, 'usd' | 'unpriced'>): string =>
+  !t.unpriced ? usd0(t.usd) : Math.floor(t.usd) > 0 ? `at least ${usd0(Math.floor(t.usd))}` : 'Unknown'

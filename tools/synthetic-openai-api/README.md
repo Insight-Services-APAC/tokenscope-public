@@ -7,7 +7,7 @@ It handles the base Daily Usage report and active workspace member list. Usage
 filters, plugin, skill and tool expansions, Codex turn feeds, Business plans and
 write operations are outside the fixture's coverage.
 
-Run the HTTP acceptance test from the repository root with Node.js 24.
+Run the HTTP acceptance test from the repository root with Node.js 26.
 
 ```bash
 node --test tools/synthetic-openai-api/contract.test.js

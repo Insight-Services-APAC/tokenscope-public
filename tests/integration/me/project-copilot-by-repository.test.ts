@@ -23,7 +23,7 @@ let otherProjectId = ''
 
 interface Payload {
   budget: { window_cost_usd: string }
-  copilot_by_repository: { bound_repositories: number; lines: { month: string; repository: string; cost_usd: string }[] }
+  copilot_by_repository: { bound_repositories: number; lines: { month: string; repository: string | null; cost_usd: string }[] }
 }
 
 function ev(teammateId: string, code: string, url = '/x?month=2026-06') {
@@ -108,6 +108,18 @@ beforeEach(async () => {
 })
 
 describe('/me/projects/{code}: By repository (Copilot)', () => {
+  it('a Business Unit owner who is not on the project gets one amount per month and no repository name', async () => {
+    const [owner] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-cr-own', email: 'cr.own@x.test', regionId, orgUnitId }).returning()
+    await t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${orgUnitId}::uuid, ${owner!.id}::uuid)`
+    await bind(projectId, 'acme/web')
+    await bind(projectId, 'acme/api')
+    await spend('2026-06-01', 'acme/web', 7)
+    await spend('2026-06-01', 'acme/api', 2)
+    const p = await get(owner!.id, 'CR-1')
+    expect(p.copilot_by_repository.lines).toEqual([{ month: '2026-06-01', repository: null, cost_usd: '9.00' }])
+    expect(JSON.stringify(p)).not.toContain('acme/')
+  })
+
   it('a bound repository shows its spend per month, and an unbound one does not', async () => {
     await bind(projectId, 'Acme/Web')
     await spend('2026-06-01', 'acme/web', 7)

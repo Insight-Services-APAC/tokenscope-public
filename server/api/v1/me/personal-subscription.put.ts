@@ -11,12 +11,12 @@ import {
   personalSubscriptionLockKey,
   resolvePersonalSubscriptionPrompts,
 } from '../../../governance/personal-subscription'
-import { CLAUDE_FAMILY_TOOLS } from '../../../../shared/usage/surface'
+import { PERSONAL_PLAN_TOOLS } from '../../../../shared/usage/provider-capabilities'
 import { clientAddress } from '../../../utils/client-address'
 
 const Body = z.object({
-  tool: z.string().refine((t) => (CLAUDE_FAMILY_TOOLS as readonly string[]).includes(t), {
-    message: `tool must be one of: ${CLAUDE_FAMILY_TOOLS.join(', ')}`,
+  tool: z.string().refine((t) => PERSONAL_PLAN_TOOLS.includes(t), {
+    message: `tool must be one of: ${PERSONAL_PLAN_TOOLS.join(', ')}`,
   }),
   subscriptionType: z.string().min(2).max(100),
   monthlyCostUsd: z.number().min(0).max(99999.99),

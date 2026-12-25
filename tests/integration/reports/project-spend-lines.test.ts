@@ -466,3 +466,20 @@ describe('spend lines: usage with no price', () => {
     expect(live.lowerBoundMonths).toEqual(['2026-05'])
   })
 })
+
+describe('spend lines: Microsoft 365 credits with no price', () => {
+  beforeAll(async () => {
+    await t.client`INSERT INTO preview_feature_setting (key, m365_copilot, ai_budget) VALUES ('policy', true, false) ON CONFLICT (key) DO UPDATE SET m365_copilot = true`
+    await t.client`INSERT INTO m365_tenant (tenant_id, display_name) VALUES ('9a1e0000-0000-4000-8000-0000000d0365', 'Fixture') ON CONFLICT DO NOTHING`
+    await t.client`DELETE FROM m365_price WHERE kind = 'credit'`
+    await t.client`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, credits, project_id, project_basis, source)
+      VALUES (${ids.bob}::uuid, ${ids.regionApac}::uuid, ${ids.uApacDelivery}::uuid, '2026-03-10', 'm365-copilot', 12, 0, 1200, ${ids.projDeliveryx}::uuid, 'default-project', 'api-reconciled')`
+    resetReportCache()
+  })
+
+  it("a person's lines say they are a floor", async () => {
+    const body = await lines(adminSess(), 'month=2026-03')
+    expect(body.total_unpriced).toBe(true)
+    expect(body.lines.some((l) => l.unpriced)).toBe(true)
+  })
+})

@@ -75,6 +75,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  teleport: true,
   ProjectAssignmentsCard: true,
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -118,6 +119,9 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
   reportPatch = null
   reportMonth = null
   stubServerClock(TODAY)
+  // why(invariant): with no observer the lower half of the page counts as seen at once.
+  vi.stubGlobal('IntersectionObserver', undefined)
+  vi.stubGlobal('useCookie', () => ref(null))
   vi.stubGlobal('fmtUsd', fmtUsd)
   vi.stubGlobal('fmtPct', fmtPct)
   vi.stubGlobal('fmtTokens', fmtTokens)
@@ -160,24 +164,36 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
     },
   })
   await flushPromises()
+  // why(invariant): the people and their sessions are one press away, in a drawer.
+  const people = w.find('[data-testid="open-people"]')
+  if (people.exists()) await people.trigger('click')
+  await flushPromises()
   return w
 }
 
 const flat = (el: { text: () => string }) => el.text().replace(/\s+/g, ' ')
 const openMore = (w: VueWrapper) => w.find('[data-testid="project-more"]').trigger('click')
 async function openManage(w: VueWrapper) {
-  await openMore(w)
   await w.find('[data-testid="project-manage-open"]').trigger('click')
 }
 
-const OUTLOOK_STUB = { ProjectOutlook: { name: 'ProjectOutlook', props: ['outlook', 'state', 'assignedFreshness'], template: '<div data-testid="outlook-stub" />' } }
+const OUTLOOK_STUB = {
+  ProjectBudgetCard: { name: 'ProjectBudgetCard', props: ['outlook', 'state', 'assignedFreshness'], template: '<div data-testid="outlook-stub" />' },
+  ProjectHeadingCard: true,
+}
+const CUBELESS = {
+  project: { id: '9a1e0000-0000-4000-8000-000000000001', code: 'ACME-1', display_name: 'Acme Platform', ended: false },
+  sentence: 'ok', agents_linked: 0, used_usd: '400.00', budget_usd: '1000.00', forecast_end_usd: '900.00', by_tool: [], by_kind: [], requests: null,
+  chart: { frame_kind: 'month', actual: [] },
+  frame: { kind: 'month', from: '2026-08-01', to: '2026-08-31', today: '2026-08-10', since_label: 'this month' },
+}
 const MONTH_FRAME = { kind: 'month', from: '2026-08-01', to: '2026-08-31', today: '2026-08-10', since_label: 'this month' }
 const PROJECT_FRAME = { kind: 'project', from: '2026-06-01', to: '2026-12-31', today: '2026-08-10', since_label: 'since 1 June' }
 
 async function mountWithOutlook(data: Payload, outlook: Payload, overrides: FetchOverrides = {}) {
   extraStubs = OUTLOOK_STUB
   try {
-    return await mountPage(data, { '/outlook': { data: { sentence: 'ok', agents_linked: 0, ...outlook }, error: null }, ...overrides })
+    return await mountPage(data, { '/outlook': { data: { ...CUBELESS, ...outlook }, error: null }, ...overrides })
   } finally {
     extraStubs = {}
   }
@@ -204,17 +220,17 @@ describe('/projects/[code]: the heading names the period the figures cover', () 
   }
 
   it('names a month still filling up to today, so it never reads as a whole month', async () => {
-    expect(await periodOf({})).toBe('· August, to 10 Aug')
+    expect(await periodOf({})).toBe('August, to 10 Aug')
   })
 
   it('names a whole month by itself and a chosen range by its own days', async () => {
-    expect(await periodOf({ from: '2026-07-01', to: '2026-07-31', month: '2026-07' })).toBe('· July 2026')
-    expect(await periodOf({ from: '2026-07-10', to: '2026-08-05', is_month: false, month: null })).toBe('· 10 Jul to 5 Aug 2026')
+    expect(await periodOf({ from: '2026-07-01', to: '2026-07-31', month: '2026-07' })).toBe('July 2026')
+    expect(await periodOf({ from: '2026-07-10', to: '2026-08-05', is_month: false, month: null })).toBe('10 Jul to 5 Aug 2026')
   })
 
   it('marks figures that are still estimated', async () => {
     const w = await mountPage(payload())
-    expect(w.find('[data-testid="cc-header-notes-trigger"]').text()).toBe('Estimated')
+    expect(w.find('[data-testid="budget-settling"]').text()).toBe('Anthropic: estimated, month in progress.')
   })
 })
 
@@ -282,10 +298,11 @@ describe('/projects/[code]: who sees whom in the people list', () => {
     expect(w.find('[data-testid="export-csv-button"]').exists()).toBe(false)
   })
 
-  it('dates, print and the export sit behind More', async () => {
+  it('print and the export sit behind Download, the dates and the lens behind More', async () => {
     const w = await mountPage(payload())
-    const ids = ['date-range-control', 'print-button', 'export-csv-button']
+    const ids = ['date-range-control', 'lane-toggle', 'print-button', 'export-csv-button']
     for (const id of ids) expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(false)
+    await w.find('[data-testid="project-download"]').trigger('click')
     await openMore(w)
     for (const id of ids) expect(w.find(`[data-testid="${id}"]`).exists(), id).toBe(true)
   })
@@ -395,7 +412,7 @@ describe('/projects/[code]: assigned lines beside the subtotal', () => {
 
   it('gives the total above the list the same warning', async () => {
     const w = await mountWithOutlook(withTeam({ assigned_freshness: { state: 'behind', as_of: null } }), {})
-    expect(w.findComponent({ name: 'ProjectOutlook' }).props('assignedFreshness')).toEqual({ state: 'behind', as_of: null })
+    expect(w.findComponent({ name: 'ProjectBudgetCard' }).props('assignedFreshness')).toEqual({ state: 'behind', as_of: null })
   })
 })
 
@@ -439,6 +456,10 @@ describe('/projects/[code]: usage beside the total', () => {
     )
     expect(flat(full.find('[data-testid="copilot-surface-code-review"]'))).toContain('$7.00')
     expect(flat(full.find('[data-testid="copilot-by-repository-line"]'))).toContain('acme/platform')
+    const unnamed = await mountPage(
+      payload({ copilot_by_repository: { bound_repositories: 2, lines: [{ month: '2026-08-01', repository: null, cost_usd: '12.00' }] } }),
+    )
+    expect(flat(unnamed.find('[data-testid="copilot-by-repository-line"]'))).toContain('All repositories')
   })
 })
 
@@ -455,7 +476,7 @@ describe('/projects/[code]: the people list where the headline counts other days
 
   it("a changed month never keeps the last month's sentence while the new one is read", async () => {
     const w = await mountWithOutlook(payload(), { frame: MONTH_FRAME })
-    const shown = () => w.findComponent({ name: 'ProjectOutlook' }).props()
+    const shown = () => w.findComponent({ name: 'ProjectBudgetCard' }).props()
     expect(shown().state).toBe('ready')
     reportMonth!.value = '2026-07'
     await flushPromises()
@@ -523,7 +544,7 @@ describe('/projects/[code]: a rise and who is behind it', () => {
     const notice = await mountPage(payload({ ...mover, ...flagged }))
     expect(flat(notice.find('[data-testid="velocity-flag"]'))).toContain('the last 7 settled days are 50% above the 4-week average.')
     expect(notice.findAll('[data-testid="team-mover-sentence"]')).toHaveLength(1)
-    expect(notice.find('[data-testid="velocity-flag"] [data-testid="team-mover-sentence"]').text()).toBe(SENTENCE)
+    expect(notice.find('[data-testid="project-going"] [data-testid="team-mover-sentence"]').text()).toBe(SENTENCE)
     const calm = await mountPage(payload(mover))
     expect(calm.find('[data-testid="velocity-flag"]').exists()).toBe(false)
     expect(calm.find('[data-testid="project-people"] [data-testid="team-mover-sentence"]').text()).toBe(SENTENCE)
@@ -543,7 +564,7 @@ function testidSet(w: VueWrapper): Set<string> {
 }
 
 describe('/projects/[code]: who may ask for budget and who may manage', () => {
-  it('a member gets Request more budget; a cou-owner observer gets neither button', async () => {
+  it('a member gets Ask for budget; a cou-owner observer gets neither button', async () => {
     expect((await mountPage(payload())).find('[data-testid="project-request-budget"]').exists()).toBe(true)
     const owner = await mountPage(payload(OBSERVER))
     await openMore(owner)
@@ -566,17 +587,23 @@ describe('/projects/[code]: who may ask for budget and who may manage', () => {
     expect(await stateFor({ '/budget-requests': { data: { mine: [], pending: [] }, error: null } })).toBe('ready')
   })
 
-  it("the project's manager gets Manage instead of Request more budget, opens the other rows, and nothing else differs", async () => {
+  it("the project's manager gets Manage and Change the budget instead of Ask for budget, opens the other rows, and nothing else differs", async () => {
     const member = await mountPage(payload())
     await openMore(member)
+    const more = async (w: VueWrapper) => {
+      const rest = w.find('[data-testid="look-more"]')
+      if (rest.exists()) await rest.trigger('click')
+    }
+    await more(member)
     const memberSet = testidSet(member)
     const pm = await mountPage(payload(MANAGER))
     await openMore(pm)
+    await more(pm)
     const pmSet = testidSet(pm)
     const extra = [...pmSet].filter((t) => !memberSet.has(t)).sort()
     const missing = [...memberSet].filter((t) => !pmSet.has(t))
-    expect(extra).toEqual([`person-toggle-${BEN}`, 'project-manage-open'])
-    expect(missing).toEqual(['project-request-budget'])
+    expect(extra).toEqual(['look-budget-change', 'look-repositories', 'look-statement', `person-toggle-${BEN}`, 'project-change-budget', 'project-manage-open'])
+    expect(missing.sort()).toEqual(['look-budget-ask', 'project-request-budget'])
   })
 
   it('Manage follows can_manage, not the assignment role alone', async () => {
@@ -658,15 +685,15 @@ describe('/projects/[code]: budget requests and the Manage drawer (#477)', () =>
     const btn = w.find('[data-testid="project-request-budget"]')
     expect(btn.text()).toBe('1 request waiting')
     await btn.trigger('click')
-    expect(w.find('[data-testid="project-request-drawer"]').text()).toContain('Request more budget')
+    expect(w.find('[data-testid="project-request-drawer"]').text()).toContain('Ask for budget')
     expect(w.find('[data-testid="budget-request-card"]').exists()).toBe(true)
     await w.find('[data-testid="project-request-drawer-close"]').trigger('click')
     expect(shown(w, 'project-request-drawer')).toBe(false)
   })
 
-  it('without a waiting request the member button reads Request more budget', async () => {
+  it('without a waiting request the member button reads Ask for budget', async () => {
     const w = await mountPage(payload(), { '/budget-requests': { data: { mine: [request('0c01', 'rejected')], pending: null, can_decide: false }, error: null } })
-    expect(w.find('[data-testid="project-request-budget"]').text()).toBe('Request more budget')
+    expect(w.find('[data-testid="project-request-budget"]').text()).toBe('Ask for budget')
   })
 
   it('#manage opens the Manage drawer on Budget requests, and closing drops the hash', async () => {
@@ -726,16 +753,14 @@ describe('/projects/[code]: budget requests and the Manage drawer (#477)', () =>
     expect(w.find('[data-testid="project-manage"]').exists()).toBe(true)
   })
 
-  it('an ended project keeps both buttons, behind More', async () => {
+  it('an ended project keeps Manage and Ask for budget in the heading, and offers no budget change', async () => {
     const ended = { project: { id: '9a1e0000-0000-4000-8000-000000000001', code: 'ACME-1', display_name: 'Acme Platform', type: 'billable', wbs_code: null, end_date: '2026-08-05T00:00:00Z', ended: true } }
     // why(invariant): an ended project also mounts the close-out, which reads its own endpoint; keep it loading so it does not read the page payload.
     const closeOutLoading = { '/close-out': { data: null, error: null } }
     const pm = await mountPage(payload({ ...ended, ...MANAGER }), closeOutLoading)
-    await openMore(pm)
+    expect(pm.find('[data-testid="project-change-budget"]').exists()).toBe(false)
     expect(pm.find('[data-testid="project-manage-open"]').exists()).toBe(true)
     const member = await mountPage(payload(ended), closeOutLoading)
-    expect(member.find('[data-testid="project-request-budget"]').exists()).toBe(false)
-    await openMore(member)
     expect(member.find('[data-testid="project-request-budget"]').exists()).toBe(true)
   })
 
@@ -748,7 +773,7 @@ describe('/projects/[code]: budget requests and the Manage drawer (#477)', () =>
 
 describe('/projects/[code]: the server render reads the member outlook in setup, beside the project read', () => {
   const earlyCall = () => fetchCalls.find((c) => String(c.opts.key ?? '').startsWith('project-outlook-early:'))
-  const sample = { sentence: 'On track to land at $900 of $1,000.', agents_linked: 0 }
+  const sample = { ...CUBELESS, frame: MONTH_FRAME, sentence: 'On track to land at $900 of $1,000.' }
 
   const withEarly = (refresh = vi.fn()) => ({
     'key:project-outlook-early': { data: sample, error: null },
@@ -764,7 +789,7 @@ describe('/projects/[code]: the server render reads the member outlook in setup,
     expect(early?.url).toBe('/api/v1/me/projects/ACME-1/outlook')
     expect(early?.opts).toMatchObject({ key: 'project-outlook-early:ACME-1', immediate: true, lazy: true, watch: false })
     expect(fetchCalls.indexOf(early!)).toBeLessThan(fetchCalls.findIndex((c) => c.url === '/api/v1/me/projects/ACME-1'))
-    const card = w.findComponent({ name: 'ProjectOutlook' })
+    const card = w.findComponent({ name: 'ProjectBudgetCard' })
     expect(card.props('state')).toBe('ready')
     expect(card.props('outlook')).toMatchObject({ sentence: sample.sentence })
     expect(outlookRefresh).not.toHaveBeenCalled()
@@ -776,7 +801,7 @@ describe('/projects/[code]: the server render reads the member outlook in setup,
     extraStubs = {}
     reportMonth!.value = '2026-07'
     await flushPromises()
-    expect(w.findComponent({ name: 'ProjectOutlook' }).props('state')).toBe('loading')
+    expect(w.findComponent({ name: 'ProjectBudgetCard' }).props('state')).toBe('loading')
   })
 
   it('starts no agent read on the server when the server outlook links agents', async () => {
@@ -814,48 +839,19 @@ describe('/projects/[code]: the server render reads the member outlook in setup,
   })
 })
 
-describe('/projects/[code]: the server render reads the assignments card in setup, beside the project read', () => {
-  const PROJECT_ID = '9a1e0000-0000-4000-8000-000000000001'
-  const earlyCall = () => fetchCalls.find((c) => String(c.opts.key ?? '').startsWith('project-assignments-early:'))
-  const cardStub = { ProjectAssignmentsCard: { name: 'ProjectAssignmentsCard', props: ['projectId', 'early'], template: '<div data-testid="assignments-stub" />' } }
-  const sample = { projectId: PROJECT_ID, lines: [], canAssign: true, runsProject: true, projectEnded: false }
-
-  async function mountWith(early: { data: unknown; error: unknown }) {
+describe('/projects/[code]: the assignments card waits for the reader', () => {
+  const cardStub = { ProjectAssignmentsCard: { name: 'ProjectAssignmentsCard', props: ['projectId'], template: '<div data-testid="assignments-stub" />' } }
+  const mountWith = async () => {
     extraStubs = cardStub
-    const w = await mountPage(payload(), { 'key:project-assignments-early': early })
+    const w = await mountPage(payload(), {})
     extraStubs = {}
     return w
   }
 
-  it('starts it by code before the project read is awaited, and hands its answer to the card', async () => {
-    const w = await mountWith({ data: sample, error: null })
-    const early = earlyCall()
-    expect(early?.url).toBe('/api/v1/me/projects/ACME-1/assignments')
-    expect(early?.opts).toMatchObject({ key: 'project-assignments-early:ACME-1', immediate: true, lazy: true, watch: false })
-    expect(fetchCalls.indexOf(early!)).toBeLessThan(fetchCalls.findIndex((c) => c.url === '/api/v1/me/projects/ACME-1'))
-    expect(w.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toEqual({ data: sample, status: null })
-  })
-
-  it("hands the card the server render's refusal, and nothing for a read that never answered", async () => {
-    const refused = await mountWith({ data: null, error: { statusCode: 403 } })
-    expect(refused.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toEqual({ data: null, status: 403 })
-    const none = await mountWith({ data: null, error: null })
-    expect(none.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toBeNull()
-  })
-
-  it('does not start it on the chargeback lens, which shows no assignments card', async () => {
-    await mountPage(payload(), { 'key:project-assignments-early': { data: null, error: null } }, '', 'chargeback')
-    expect(earlyCall()?.opts.immediate).toBe(false)
-  })
-
-  it('a card shown after the lens moves to usage gets no early answer, so it reads in the browser', async () => {
-    extraStubs = cardStub
-    const w = await mountPage(payload(), { 'key:project-assignments-early': { data: null, error: null } }, '', 'chargeback')
-    extraStubs = {}
-    expect(earlyCall()?.opts.immediate).toBe(false)
-    const card = w.findComponent({ name: 'ProjectAssignmentsCard' })
-    expect(card.exists()).toBe(true)
-    expect(card.props('early')).toBeNull()
+  it('is drawn for the project once in view, and the page reads no assignments itself', async () => {
+    const w = await mountWith()
+    expect(w.findComponent({ name: 'ProjectAssignmentsCard' }).props('projectId')).toBe('9a1e0000-0000-4000-8000-000000000001')
+    expect(fetchCalls.some((c) => c.url.endsWith('/assignments'))).toBe(false)
   })
 })
 
@@ -940,7 +936,7 @@ describe('/projects/[code]: an ended project shows its close-out, not the curren
     projectPayload!.value = { ...q, window: { ...(q.window as Payload), from: '2026-08-01', to: '2026-08-31', month: '2026-08' } }
     await flushPromises()
     expect(w.find('[data-testid="project-month-view"]').exists()).toBe(true)
-    w.findComponent({ name: 'ProjectOutlook' }).vm.$emit('changed')
+    w.findComponent({ name: 'ProjectMemberBody' }).vm.$emit('changed')
     await flushPromises()
     expect(closeOutRefresh).toHaveBeenCalled()
     expect(w.find('[data-testid="ended-month-loading"]').text()).toBe('Loading the month…')

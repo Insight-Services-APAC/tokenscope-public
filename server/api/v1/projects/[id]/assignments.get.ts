@@ -10,5 +10,5 @@ export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   const id = requireUuidParam(event, 'id', 'project id')
   const ctx = assignmentCtx(event)
-  return await withRequestRls(event, (tx) => readProjectAssignments(tx, session, { by: 'id', value: id }, ctx))
+  return await withRequestRls(event, (tx) => readProjectAssignments(tx, session, id, ctx))
 })

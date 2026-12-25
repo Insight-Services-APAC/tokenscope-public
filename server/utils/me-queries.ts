@@ -47,6 +47,8 @@ interface BucketRow extends Record<string, unknown> {
   assigned_only: boolean
   unpriced: boolean
   no_project_unpriced: boolean
+  used_by_tool: Record<string, number> | null
+  unpriced_tools: string[] | null
 }
 
 export interface UsageBucket {
@@ -219,7 +221,9 @@ export async function readMyUsage(
   now: Date = new Date(),
   gateIn: RollupGate | null | PromiseLike<RollupGate | null> = null,
   codexWindow?: UsageWindow,
-): Promise<{ usage: UsageSummary; openSpend: OpenSpend | null; everEmitted: boolean; toolsThisMonth: string[]; usedUsd: number; assignedUsd: number; cutNoProject: NoProjectCut }> {
+  // why(perf): the split by surface is one statement, left out for a caller that does not send it on; the usage then carries none.
+  withSurfaces = true,
+): Promise<{ usage: UsageSummary; openSpend: OpenSpend | null; everEmitted: boolean; toolsThisMonth: string[]; usedByTool: Record<string, number>; unpricedTools: string[]; usedUsd: number; assignedUsd: number; cutNoProject: NoProjectCut }> {
   const monthStartIso = monthStartIsoFor(now)
   const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
   const monthEndIso = monthEnd.toISOString()
@@ -257,14 +261,22 @@ export async function readMyUsage(
       sql`
         WITH
         -- why(perf): one scan of the seam feeds both the contributor lane and the money
-        project_usage AS (
-          SELECT p2.project_id,
+        project_tool AS (
+          SELECT p2.project_id, p2.tool,
                  SUM(p2.cost_usd) AS cost_usd,
                  SUM(p2.tokens)   AS tokens,
-                 array_agg(DISTINCT p2.tool ORDER BY p2.tool) AS tools,
-                 SUM(p2.unpriced) > 0 AS unpriced
+                 SUM(p2.unpriced) AS unpriced
             FROM (${projectUsageSource}) p2
-           GROUP BY p2.project_id
+           GROUP BY p2.project_id, p2.tool
+        ),
+        project_usage AS (
+          SELECT project_id,
+                 SUM(cost_usd) AS cost_usd,
+                 SUM(tokens)   AS tokens,
+                 array_agg(tool ORDER BY tool) AS tools,
+                 SUM(unpriced) > 0 AS unpriced
+            FROM project_tool
+           GROUP BY project_id
         ),
         user_project AS (
           SELECT pa.project_id, TRUE AS is_assigned, FALSE AS is_contributor
@@ -320,7 +332,9 @@ export async function readMyUsage(
         CROSS JOIN LATERAL (${personalBudgetShare({ projectId: sql`p.id`, teammateId, nowIso, monthStartIso, monthEndIso })}) bs
         )
         -- why(invariant): one row even with no bucket, so the usage on no project always says whether it lacks a price
-        SELECT b.*, COALESCE(np.unpriced, FALSE) AS no_project_unpriced
+        SELECT b.*, COALESCE(np.unpriced, FALSE) AS no_project_unpriced,
+               (SELECT json_object_agg(t.tool, t.usd) FROM (SELECT tool, SUM(cost_usd) AS usd FROM project_tool GROUP BY tool) t) AS used_by_tool,
+               (SELECT json_agg(DISTINCT tool) FROM project_tool WHERE unpriced > 0) AS unpriced_tools
           FROM (SELECT 1) one
           LEFT JOIN project_usage np ON np.project_id IS NULL
           LEFT JOIN bucket b ON TRUE
@@ -328,19 +342,19 @@ export async function readMyUsage(
       `,
     ))
     const all = [...rows]
-    return { rows: all.filter((r) => r.project_code !== null), noProjectUnpriced: all[0]?.no_project_unpriced === true }
+    return { rows: all.filter((r) => r.project_code !== null), noProjectUnpriced: all[0]?.no_project_unpriced === true, usedByTool: all[0]?.used_by_tool ?? {}, unpricedTools: all[0]?.unpriced_tools ?? [] }
   }
 
   const baseAllowance = await baseAllowanceUsd(tx)
 
   const mtdWindow = { startIso: monthStartIso, endIso: spendEndIso }
-  const [{ rows, noProjectUnpriced }, freshRows, { cut: cutNoProject, openSpend, totalUsd: unallocatedUsd, tools: unallocatedTools }, surfaces] = await Promise.all([
+  const [{ rows, noProjectUnpriced, usedByTool, unpricedTools }, freshRows, { cut: cutNoProject, openSpend, totalUsd: unallocatedUsd, tools: unallocatedTools }, surfaces] = await Promise.all([
     readBuckets(),
     timePhase('mu-fresh', () => readUsageFreshness(tx, teammateId, codexWindow ?? mtdWindow)),
     timePhase('mu-unallocated', async () =>
       getUnallocatedSummary(tx, teammateId, monthStartIso, baseAllowance, spendEndIso, await gateIn, nowIso),
     ),
-    timePhase('mu-surfaces', () => getMySurfaceSpend(tx, teammateId, monthStartIso, monthEndIso)),
+    withSurfaces ? timePhase('mu-surfaces', () => getMySurfaceSpend(tx, teammateId, monthStartIso, monthEndIso)) : [],
   ])
 
   const totalCost = rows.reduce((a, r) => a + Number(r.cost_usd), 0)
@@ -408,7 +422,7 @@ export async function readMyUsage(
         : 'Updated from attribution_record (Epic 6 OTel read path).',
   }
   const toolsThisMonth = [...new Set([...usage.buckets.flatMap((b) => b.tools), ...unallocatedTools])]
-  return { usage, openSpend, everEmitted: lastEventAt !== null, toolsThisMonth, usedUsd: totalCost + unallocatedUsd, assignedUsd: assignedCost, cutNoProject }
+  return { usage, openSpend, everEmitted: lastEventAt !== null, toolsThisMonth, usedByTool, unpricedTools, usedUsd: totalCost + unallocatedUsd, assignedUsd: assignedCost, cutNoProject }
 }
 
 

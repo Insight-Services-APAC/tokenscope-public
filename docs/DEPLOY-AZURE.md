@@ -176,6 +176,9 @@ remove it from the file and the next apply unhooks it from the app.
 
 Both can be added later: add the value and apply again.
 
+One more optional key, `GH_APP_KEY_FEEDBACK`, sends in-app feedback to GitHub as issues:
+[Send feedback to GitHub as issues](FEEDBACK-GITHUB.md).
+
 ## 2. The apply command
 
 Every step that says "apply" runs this (swap in your parameter and secrets
@@ -309,7 +312,7 @@ database has a private endpoint and no public rule.
 With Front Door enforced (`frontDoorId` set), the rate limiter and the audit rows
 use the client address Front Door overwrites (`X-Azure-SocketIP`). Without it they
 use the `X-Forwarded-For` entry set by the Container Apps ingress
-(`TRUSTED_PROXY_HOPS`, default `1`; use `2` if another proxy or WAF that sets
+(`TRUSTED_PROXY_HOPS`, Bicep param `trustedProxyHops`, default `1`; use `2` if another proxy or WAF that sets
 `X-Forwarded-For` sits in front of the ingress; `0` if nothing is in front, since
 at `1` a direct caller could choose their own address). On a publicly reachable
 Front Door origin (the Standard sandbox), a direct caller who knows the Front

@@ -182,6 +182,7 @@ const csvOf = async (session: Session) =>
   (await call<string>(teamExportGet, { method: 'GET', session, params: { code: 'P' }, query: RANGE }))
     .trim()
     .split('\n')
+    .map((l) => l.replace(/^"([^",]*;[^",]*)",/, '$1,'))
 
 const SMALL_AMOUNT = /(^|[^\d.])10\.42/
 

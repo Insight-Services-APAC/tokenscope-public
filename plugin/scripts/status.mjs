@@ -18,6 +18,7 @@ import { resolveRepoRoot } from './tag-repo.mjs'
 import { readSessionActivity } from './session-activity.mjs'
 import { parseSourceFlags, workSourcesStatus } from './work-status.mjs'
 import { detectionRan, helperReport, withDetectionRan } from './hooks-ran.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 export function workReport({ set = null, tokenscopeCode = null, settingsHash = null, folderActivity = null }) {
   let project = { code: null, source: null }
@@ -312,6 +313,7 @@ async function main() {
 
 const isMain = isMainModule(import.meta.url)
 if (isMain) {
+  rerunWithCleanEnv()
   main().catch((err) => {
     console.error(
       JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),

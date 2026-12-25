@@ -6,6 +6,7 @@ import { isMainModule } from './is-main.mjs'
 import { resolveRepoProjectCode, computeCodeHash } from './tag-repo.mjs'
 import { stateDir as resolveStateDir, trustedGlobalSettingsEnv } from './plugin-runtime.mjs'
 import { assertSafeEndpoint } from './endpoint-guard.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 const TIMEOUT_MS = 4000
 
@@ -101,6 +102,7 @@ export async function checkRepoProjectBillable({
 }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   // why(security): trusted read: homedir() honours HOME, which a hostile repo can move, and this env names where the token is sent.
   checkRepoProjectBillable({ env: trustedGlobalSettingsEnv() }).then((r) =>
     process.stdout.write(`${JSON.stringify(r)}\n`),

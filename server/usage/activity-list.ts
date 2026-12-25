@@ -243,7 +243,7 @@ async function rankSessionKeys(
 }
 
 // why(perf): phase 2 reads the page's totals apart from fetchBreakdownCells; one folded statement measured slower than the two reads
-function sessionKeyRowsSql(opts: {
+export function sessionKeyRowsSql(opts: {
   teammateId: string
   ids: readonly string[]
   legacyIds: readonly string[]
@@ -253,14 +253,13 @@ function sessionKeyRowsSql(opts: {
   const { teammateId, ids, legacyIds, tool, history } = opts
   const b = history?.gate && history.olderTrusted ? splitBounds(history.gate, history.window) : null
   if (!b || b.rollupTo === null) return keyedLedgerArm(teammateId, ids, legacyIds, tool, null)
-  const idList = sql.join(ids.map((id) => sql`${id}`), sql`, `)
   return sql`
     SELECT s.teammate_id, s.session_key AS conv, s.day, s.tool, s.project_id,
            s.project_basis, s.activity, s.cost_usd, s.tokens, s.record_count,
            s.first_event, s.last_event, s.instance_id
       FROM usage_session_daily s
      WHERE s.teammate_id = ${teammateId}::uuid
-       AND s.session_key IN (${idList})
+       AND s.session_key = ANY(${sql.param([...ids])}::text[])
        ${tool ? sql`AND s.tool = ${tool}` : sql``}
        AND s.day <= ${b.rollupTo}::date
        AND ${ABOVE_ARCHIVE}
@@ -271,16 +270,13 @@ function sessionKeyRowsSql(opts: {
 const BELOW_ARCHIVE = sql`ar.ts_event < (SELECT las.archived_through
       FROM ledger_archive_state las WHERE las.id = 'singleton')`
 
+// why(perf): the keys go in as one array, which Postgres hashes; a list of parameters is compared one by one for every record read.
 function sessionKeyMatch(ids: readonly string[], legacyIds: readonly string[]): SQL {
-  const idList = sql.join(ids.map((id) => sql`${id}`), sql`, `)
   // why(perf): the legacy arm is written only when a key is legacy; an OR with a cast arm cannot use the session index
   const legacyArm = legacyIds.length
-    ? sql`OR (ar.claude_session_id IS NULL AND ar.instance_id::text IN (${sql.join(
-        legacyIds.map((id) => sql`${id}`),
-        sql`, `,
-      )}))`
+    ? sql`OR (ar.claude_session_id IS NULL AND ar.instance_id::text = ANY(${sql.param([...legacyIds])}::text[]))`
     : sql``
-  return sql`(ar.claude_session_id IN (${idList}) ${legacyArm})`
+  return sql`(ar.claude_session_id = ANY(${sql.param([...ids])}::text[]) ${legacyArm})`
 }
 
 function keyedLedgerArm(

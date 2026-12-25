@@ -411,7 +411,7 @@ describe('the endpoints actually honour ?lane (the wiring, not just the seam)', 
     expect(Number(resp.headline.mtd_usd)).toBeCloseTo(CURRENT_CHARGEABLE, 2)
   })
 
-  it('the two surfaces measure the quota on the SAME sum, all of the usage, while Home still ships the split (ADR 0012 1a)', async () => {
+  it('the two surfaces measure the quota on the SAME sum, all of the usage, and Home states the split (ADR 0012 1a)', async () => {
     const homeResp = await homeHandler(ev(sess(), '/api/v1/me/home'))
     const usageResp = await usageHandler(ev(sess(), '/api/v1/me/usage'))
 
@@ -783,6 +783,20 @@ describe('the billing states behind the chargeable line', () => {
     expect(charged.length).toBeGreaterThan(0)
     const sum = charged.reduce((acc, b) => acc + Number(b.usd), 0)
     expect(sum).toBeCloseTo(Number(d.chargeable_usd), 2)
+  })
+
+  it('the CHARGED rows still add up when each would round on its own', async () => {
+    const day = new Date().toISOString().slice(0, 10)
+    await bill(day, 1.004, { tool: 'claude-ai' })
+    await bill(day, 1.004, { tool: 'claude-desktop' })
+    try {
+      const d = await disclosureNow()
+      const charged = d.billing_states.filter((b) => b.state === 'charged')
+      const cents = charged.reduce((acc, b) => acc + Math.round(Number(b.usd) * 100), 0)
+      expect(cents).toBe(Math.round(Number(d.chargeable_usd) * 100))
+    } finally {
+      await t.client`DELETE FROM actual_spend WHERE teammate_id = ${teammateId}::uuid AND tool IN ('claude-ai', 'claude-desktop')`
+    }
   })
 
   it('reports an NFR exemption only when the AGREEMENT is what exempted it', async () => {

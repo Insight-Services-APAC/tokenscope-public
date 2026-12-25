@@ -21,6 +21,7 @@ const makeMeta = (over: Partial<Meta> = {}): Meta => ({
   ...over,
 })
 
+let hasTeam = false
 const SCOPE_STUBS = {
   UiPageHead: true,
   UiFetchErrorBanner: true,
@@ -28,6 +29,7 @@ const SCOPE_STUBS = {
   UiEmptyState: true,
   ReportingScopeAiBudget: { props: ['audience', 'canSetBudgets'], template: '<div data-testid="scope-ai-budget-stub" :data-audience="audience" :data-can-set="canSetBudgets" />' },
   ReportingScopeRegion: { template: '<div data-testid="scope-region-stub" />' },
+  ReportingLineCard: { props: ['endpoint', 'title'], emits: ['team'], mounted() { (this as unknown as { $emit: (e: string, v: boolean) => void }).$emit('team', hasTeam) }, template: '<div data-testid="team-card-stub" :data-endpoint="endpoint">{{ title }}</div>' },
   ReportingScopeCostCentre: { template: '<div data-testid="scope-cost-centre-stub" />' },
   ReportingScopeFinance: { template: '<div data-testid="scope-finance-stub" />' },
 }
@@ -38,6 +40,8 @@ async function mountShell(meta: Meta) {
   vi.stubGlobal('useReportState', (init: { scope?: string } = {}) => ({
     scope: ref(init.scope ?? 'region'),
     month: ref<string | null>(null),
+    from: ref<string | null>(null),
+    to: ref<string | null>(null),
     region: ref<string | null>(null),
     ou: ref<string | null>(null),
     cc: ref<string | null>(null),
@@ -61,6 +65,8 @@ describe('/reporting shell — an incomplete payload is not a refusal', () => {
     vi.stubGlobal('useReportState', (init: { scope?: string } = {}) => ({
       scope: ref(init.scope ?? 'region'),
       month: ref<string | null>(null),
+      from: ref<string | null>(null),
+      to: ref<string | null>(null),
       region: ref<string | null>(null),
       ou: ref<string | null>(null),
       cc: ref<string | null>(null),
@@ -109,6 +115,8 @@ describe('/reporting shell — region is not a global default', () => {
       return {
         scope: ref(init.scope ?? 'region'),
         month: ref<string | null>(null),
+        from: ref<string | null>(null),
+        to: ref<string | null>(null),
         region: ref<string | null>(null),
         ou: ref<string | null>(null),
         cc: ref<string | null>(null),
@@ -191,5 +199,21 @@ describe('/reporting shell — the AI budget tab', () => {
   it('does not mount it when the server did not grant it (switch off)', async () => {
     const w = await mountShell(makeMeta({ scopes: ['region'], defaultScope: 'region', aiBudget: null }))
     expect(w.find('[data-testid="scope-ai-budget-stub"]').exists()).toBe(false)
+  })
+})
+
+describe('/reporting shell — someone with people under them', () => {
+  it('shows "My team" first, and no refusal when it is all they have', async () => {
+    hasTeam = true
+    try {
+      const w = await mountShell(makeMeta({ scopes: [], defaultScope: null }))
+      expect(w.find('[data-testid="team-card-stub"]').exists()).toBe(true)
+      expect(w.find('[data-testid="reporting-no-scopes"]').exists()).toBe(false)
+      const full = await mountShell(makeMeta({ scopes: ['region'], defaultScope: 'region' }))
+      const html = full.html()
+      expect(html.indexOf('team-card-stub')).toBeLessThan(html.indexOf('scope-region-stub'))
+    } finally {
+      hasTeam = false
+    }
   })
 })

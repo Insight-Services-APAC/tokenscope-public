@@ -863,6 +863,17 @@ describe('network probe classification (A2.1)', () => {
     expect(notify.calls.length).toBe(0)
   })
 
+  it('on an install with public addresses, a public answer never pages and a dead service does', async () => {
+    const vault = { service: 'keyVault', category: 'data-plane' as const, expectPrivate: false }
+    const quiet = await run({ notify: mkNotify().fn, network: async () => netReport([mkNetRecord({ ...vault, verdict: 'public-ok' })]) })
+    expect(quiet.conditions['probe-network']).toBeUndefined()
+    const dead = await armAndPage({
+      notify: mkNotify().fn,
+      network: async () => netReport([mkNetRecord({ ...vault, verdict: 'unreachable' })]),
+    })
+    expect(dead.conditions['probe-network']).toEqual({ severity: 'critical', reason: 'hosts-failing', count: 1 })
+  })
+
   it('an expectPrivate failure pages critical with the failing-record count; public references do not', async () => {
     const notify = mkNotify()
     const over = {

@@ -22,10 +22,10 @@ export function peopleAuthorityPredicate(caller: Caller, ref: string): SQL {
   const owner = sql`EXISTS (
       SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
        WHERE co.teammate_id = ${caller.teammateId}::uuid AND co.revoked_at IS NULL AND bu.retired_at IS NULL
-         AND bu.region_id = ${region} AND ${path} <@ bu.path)`
+         AND bu.is_cost_owning_unit AND bu.region_id = ${region} AND ${path} <@ bu.path)`
   if (caller.role === 'manager' && caller.orgPath) {
     return sql`((${region} = ${caller.regionId}::uuid AND ${path} <@ ${caller.orgPath}::ltree
-                 AND ${placedBelowRegionRootPredicate()}) OR ${owner})`
+                 AND ${placedBelowRegionRootPredicate({ regionId: caller.regionId, orgPath: caller.orgPath })}) OR ${owner})`
   }
   return sql`(${owner})`
 }
@@ -89,12 +89,12 @@ export function runsProjectPredicate(caller: Caller, at: string, ref: string, co
     managesProjectPredicate(caller, at, ref),
     sql`EXISTS (SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
                  WHERE co.teammate_id = ${caller.teammateId}::uuid AND co.revoked_at IS NULL
-                   AND bu.retired_at IS NULL AND bu.region_id = ${couRegion} AND ${couPath} <@ bu.path)`,
+                   AND bu.retired_at IS NULL AND bu.is_cost_owning_unit AND bu.region_id = ${couRegion} AND ${couPath} <@ bu.path)`,
   ]
   if (caller.role === 'admin') arms.push(sql`${region} = ${caller.regionId}::uuid`)
   if (caller.role === 'manager' && caller.orgPath) {
     arms.push(sql`(${region} = ${caller.regionId}::uuid AND ${couPath} <@ ${caller.orgPath}::ltree
-                   AND ${placedBelowRegionRootPredicate()})`)
+                   AND ${placedBelowRegionRootPredicate({ regionId: caller.regionId, orgPath: caller.orgPath })})`)
   }
   return sql`(${sql.join(arms, sql` OR `)})`
 }
@@ -133,15 +133,67 @@ export async function coversAllTargets(tx: Tx, caller: Caller, assignmentId: str
   return r?.ok === true
 }
 
+// why(rbac): the creator's CURRENT role, region and placement; an inactive creator has no authority. 'any' is for an assignment in force: people change teams, and one who moved must not leave its maker unable to end or correct it.
+export async function couldAssignToday(tx: Tx, assignmentId: string, creatorId: string, over: 'all' | 'any'): Promise<boolean> {
+  return (await couldAssignTodayEach(tx, [{ assignmentId, creatorId, over }])).has(assignmentId)
+}
+
+export interface MakerCheck {
+  assignmentId: string
+  creatorId: string
+  over: 'all' | 'any'
+}
+
+// why(perf): a page of assignments is judged with three reads and at most two per creator, not a few per row.
+export async function couldAssignTodayEach(tx: Tx, checks: readonly MakerCheck[]): Promise<Set<string>> {
+  const able = new Set<string>()
+  if (checks.length === 0) return able
+  const makers = [
+    ...(await tx.execute<{ id: string; role: Caller['role']; region_id: string; org_path: string | null }>(sql`
+      SELECT t.id::text AS id, t.role, t.region_id::text AS region_id, u.path::text AS org_path
+        FROM teammate t LEFT JOIN org_unit u ON u.id = t.org_unit_id
+       WHERE t.is_active AND t.id = ANY(${sql.param([...new Set(checks.map((c) => c.creatorId))])}::uuid[])`)),
+  ]
+  const targets = [
+    ...(await tx.execute<{ assignment_id: string; teammate_id: string | null; org_unit_id: string | null }>(sql`
+      SELECT assignment_id::text AS assignment_id, teammate_id::text AS teammate_id, org_unit_id::text AS org_unit_id
+        FROM usage_assignment_target WHERE assignment_id = ANY(${sql.param([...new Set(checks.map((c) => c.assignmentId))])}::uuid[])`)),
+  ]
+  const orgTree = await hasOrgTree(tx)
+  for (const m of makers) {
+    const mine = checks.filter((c) => c.creatorId === m.id)
+    if (isPlatformAdmin(m.role)) {
+      for (const c of mine) able.add(c.assignmentId)
+      continue
+    }
+    const caller = { teammateId: m.id, role: m.role, regionId: m.region_id, orgPath: m.org_path ?? '' }
+    if (!isAssignAdmin(caller) && !orgTree) continue
+    const ids = new Set(mine.map((c) => c.assignmentId))
+    const named = targets.filter((t) => ids.has(t.assignment_id))
+    const people = [...new Set(named.flatMap((t) => (t.teammate_id ? [t.teammate_id] : [])))]
+    const units = [...new Set(named.flatMap((t) => (t.org_unit_id ? [t.org_unit_id] : [])))]
+    const check = await checkTargets(tx, caller, people, units, { people, units })
+    const outside = new Set([...check.peopleOutside, ...check.unitsOutside])
+    for (const c of mine) {
+      const own = named.filter((t) => t.assignment_id === c.assignmentId)
+      const lost = own.filter((t) => outside.has((t.teammate_id ?? t.org_unit_id)!)).length
+      if (c.over === 'all' ? lost === 0 : lost < own.length) able.add(c.assignmentId)
+    }
+  }
+  return able
+}
+
 const REACHABLE = sql`is_active AND signed_in_at IS NOT NULL`
 
 export async function assignmentRecipients(
   tx: Tx,
-  a: { id: string; created_by: string },
-): Promise<{ assignerActive: boolean; ids: string[] }> {
+  a: { id: string; created_by: string; status: string },
+): Promise<{ assignerActs: boolean; ids: string[] }> {
   const [own] = await tx.execute<{ ok: boolean }>(sql`
     SELECT (${REACHABLE}) AS ok FROM teammate WHERE id = ${a.created_by}::uuid`)
-  if (own?.ok === true) return { assignerActive: true, ids: [a.created_by] }
+  if (own?.ok === true && (a.status !== 'active' || (await couldAssignToday(tx, a.id, a.created_by, 'any')))) {
+    return { assignerActs: true, ids: [a.created_by] }
+  }
   const rows = await tx.execute<{ id: string; tier: number }>(sql`
     WITH tgt AS (
       SELECT u.id, u.region_id, u.path
@@ -153,7 +205,7 @@ export async function assignmentRecipients(
     reach AS (
       SELECT co.teammate_id AS id, bu.region_id, bu.path
         FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
-       WHERE co.revoked_at IS NULL AND bu.retired_at IS NULL
+       WHERE co.revoked_at IS NULL AND bu.retired_at IS NULL AND bu.is_cost_owning_unit
       UNION ALL
       SELECT m.id, home.region_id, home.path
         FROM teammate m
@@ -185,5 +237,5 @@ export async function assignmentRecipients(
      ORDER BY tier, id`)
   const all = [...rows]
   const nearest = all.length > 0 ? Number(all[0]!.tier) : 0
-  return { assignerActive: false, ids: all.filter((r) => Number(r.tier) === nearest).map((r) => r.id) }
+  return { assignerActs: false, ids: all.filter((r) => Number(r.tier) === nearest).map((r) => r.id) }
 }

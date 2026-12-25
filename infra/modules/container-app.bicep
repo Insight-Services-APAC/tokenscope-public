@@ -48,6 +48,11 @@ param appPublicOrigin string = ''
 @description('Break-glass EXTRA hostnames the MCP transport answers to, comma-separated. The app already derives its public origin and its Container Apps app/revision FQDNs; this covers a topology that derivation does not model (custom backend domain, private DNS alias, traffic-label FQDN) WITHOUT a code change and release. Empty is the normal state. See server/utils/public-url.ts platformSelfHosts().')
 param mcpAllowedHosts string = ''
 
+@description('Proxies in front of the app that append the address they saw to X-Forwarded-For; the app takes the client address that many entries from the right. 1 = the Container Apps ingress only; 2 = also your own WAF or proxy; 0 = nothing in front. Not used for requests Front Door addresses once frontDoorId is set.')
+@minValue(0)
+@maxValue(5)
+param trustedProxyHops int = 1
+
 @description('Whether admin users can override their session into a demo persona via /api/v1/auth/dev-login. Production MUST be false.')
 param allowPersonaOverride bool = false
 
@@ -126,6 +131,9 @@ param hasGithubPat3 bool = false
 
 @description('Whether the github-app-key-github-1 KV secret was created (GitHub App private key, base64 PEM, for slot 1; credential_secret_name "github-1"). Default false = no KV ref emitted.')
 param hasGithubAppKey1 bool = false
+
+@description('Whether the github-app-key-feedback KV secret was created (GitHub App private key, base64 PEM, for sending in-app feedback to GitHub). Default false = no KV ref emitted.')
+param hasGithubAppKeyFeedback bool = false
 
 @description('Whether the github-pat-partner-demo KV secret was created (F2 NFR/internal enterprise). Default false — F2 stays gated off.')
 param hasGithubPatPartnerDemo bool = false
@@ -422,6 +430,13 @@ var githubPatSecrets = concat(
       identity: identityId
     }
   ] : [],
+  hasGithubAppKeyFeedback ? [
+    {
+      name: 'github-app-key-feedback'
+      keyVaultUrl: '${keyVaultUri}secrets/github-app-key-feedback'
+      identity: identityId
+    }
+  ] : [],
   hasGithubPatPartnerDemo ? [
     {
       name: 'github-pat-partner-demo'
@@ -522,6 +537,8 @@ var baseEnvVars = [
   // / unknown refuse impersonation structurally regardless of any flag. Decouples
   // deploy identity from Nuxt build mode.
   { name: 'NUXT_DEPLOY_ENV', value: environment }
+  // Whether the services have private addresses: with 'false' the network check expects public ones.
+  { name: 'NUXT_PRIVATE_NETWORKING', value: internalIngress ? 'true' : 'false' }
   // Client mirror of the deploy env — set from the SAME `environment` param so the
   // browser-side gate (useDemoFeatures) cannot drift from the server. Used only to
   // hide persona/demo UI off demo-capable envs (cosmetic; server is authoritative).
@@ -614,6 +631,7 @@ var baseEnvVars = [
   // Empty = the require-front-door middleware is a no-op. Set to the Front
   // Door instance id, it rejects requests without a matching X-Azure-FDID.
   { name: 'AZURE_FRONT_DOOR_ID', value: azureFrontDoorId }
+  { name: 'TRUSTED_PROXY_HOPS', value: string(trustedProxyHops) }
   // Pinned public origin for a proxy-fronted custom hostname.
   // Empty everywhere else → public origin derives from AFD / the request Host.
   { name: 'APP_PUBLIC_ORIGIN', value: appPublicOrigin }
@@ -691,6 +709,9 @@ var githubPatEnvVars = concat(
 var githubAppKeyEnvVars = concat(
   hasGithubAppKey1 ? [
     { name: 'NUXT_GITHUB_APP_KEY_GITHUB_1', secretRef: 'github-app-key-github-1' }
+  ] : [],
+  hasGithubAppKeyFeedback ? [
+    { name: 'NUXT_GITHUB_APP_KEY_FEEDBACK', secretRef: 'github-app-key-feedback' }
   ] : [],
   hasGithubAppKeyPartnerDemo ? [
     { name: 'NUXT_GITHUB_APP_KEY_PARTNER_DEMO', secretRef: 'github-app-key-partner-demo' }

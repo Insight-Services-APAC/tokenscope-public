@@ -27,13 +27,13 @@ describe('base allowance: the inbox item', () => {
     expect(copy().sections[2]!.steps!.map((s) => s.text)).toEqual([
       'First, choose a default project for the tools you use.',
       'Then ask your manager to assign your usage to a project.',
-      'Last, tag what is left in the worklist, or say it is not for a project.',
+      'Last, tag what is left in Sort my work, or say it is not for a project.',
     ])
   })
 
   it('the button is the first step that has a page, the link the next', () => {
     expect(primaryAction({ ...targets, body })).toEqual({ label: 'Choose it on My usage', to: '/usage#default-project' })
-    expect(copy().link).toEqual({ label: 'Tag in the worklist', to: '/#worklist' })
+    expect(copy().link).toEqual({ label: 'Sort my work', to: '/?sort=project' })
   })
 
   it('names no worklist when nothing waits in it, and the button is the first step with a page', () => {
@@ -47,8 +47,8 @@ describe('base allowance: the inbox item', () => {
     const old = { month: '2026-12', unallocatedUsd: 85, allowanceUsd: 100, over: false }
     expect(copy(old).sections[0]!.text).toBe('You used $85.00 on no project in December 2026. Your base allowance is $100.00.')
     expect(copy(old).sections[2]!.steps).toHaveLength(1)
-    expect(primaryAction({ ...targets, body: old })).toEqual({ label: 'Tag in the worklist', to: '/#worklist' })
-    expect(primaryAction(targets)).toEqual({ label: 'Tag in the worklist', to: '/#worklist' })
+    expect(primaryAction({ ...targets, body: old })).toEqual({ label: 'Sort my work', to: '/?sort=project' })
+    expect(primaryAction(targets)).toEqual({ label: 'Sort my work', to: '/?sort=project' })
     expect(copy(old).link).toBeUndefined()
   })
 })

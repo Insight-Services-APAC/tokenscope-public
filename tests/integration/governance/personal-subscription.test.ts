@@ -144,6 +144,14 @@ describe('self-service declare / list / revoke', () => {
     expect(Number(auditRows[0]!.n)).toBe(3)
   })
 
+  it('takes a ChatGPT personal plan for Codex the same way as a Claude plan', async () => {
+    await putHandler(ev({ method: 'PUT', session: dev(), body: { tool: 'codex', subscriptionType: 'ChatGPT Plus', monthlyCostUsd: 20 } }))
+    const list = (await getHandler(ev({ method: 'GET', session: dev() }))) as { declarations: { tool: string; monthlyCostUsd: number }[] }
+    expect(list.declarations).toEqual([expect.objectContaining({ tool: 'codex', monthlyCostUsd: 20 })])
+    await deleteHandler(ev({ method: 'DELETE', session: dev(), params: { tool: 'codex' } }))
+    expect(((await getHandler(ev({ method: 'GET', session: dev() }))) as { declarations: unknown[] }).declarations).toEqual([])
+  })
+
   it('rejects an invalid tool', async () => {
     await expect(
       putHandler(ev({ method: 'PUT', session: dev(), body: { tool: 'copilot-cli', subscriptionType: 'x', monthlyCostUsd: 1 } })),

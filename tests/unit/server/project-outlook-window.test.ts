@@ -43,7 +43,18 @@ vi.mock('../../../server/usage/spend', async (importOriginal) => ({
     }
   },
   spendByToolBasis: async () => ({ rows: [], dollarsIncomplete: null, unpricedMonths: [], floor }),
-  spendByActivity: async () => ({ rows: [], floor }),
+  spendCube: async (_tx: unknown, q: { window: unknown }) => {
+    seen.dailyWindow.push(q.window)
+    const points = [...seen.daily.keys()].sort()
+    return {
+      cube: { axis: 'day', points, partial: null, projects: [], tools: [], models: [], kinds: [], people: [], unpriced_tools: [], cells: points.map((p, i) => [i, -1, 0, -1, -1, -1, seen.daily.get(p)!]) },
+      floor,
+      unpricedKinds: new Set<number>(),
+      leftOutPrice: false,
+      unpricedPoints: new Set<number>(),
+      before: { usd: 0, unpriced: false },
+    }
+  },
   defaultProjectMoney: async () => new Map(),
   spendDefaultActivityMove: async () => null,
 }))
@@ -92,7 +103,7 @@ describe('the budget outlook answers for the page window', () => {
     expect(o.chart.forecast).toBeNull()
     expect(o.budget_request_prefill).toBeNull()
     expect(o.requests).toBeNull()
-    expect(seen.dailyWindow).toEqual([{ startIso: '2026-11-01T00:00:00.000Z', endIso: '2026-12-01T00:00:00.000Z' }])
+    expect(seen.dailyWindow).toEqual([{ startIso: '2026-10-01T00:00:00.000Z', endIso: '2026-12-01T00:00:00.000Z' }])
     expect(seen.budgetSpan).toEqual([{ fromDay: '2026-11-01', toDay: '2026-11-30' }])
   })
 

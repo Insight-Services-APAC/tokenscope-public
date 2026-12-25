@@ -1,5 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm'
-import { CLAUDE_CODE_TOOL, NON_CODE_CLAUDE_TOOLS } from './surface'
+import { CLAUDE_CODE_TOOL, CLAUDE_FAMILY_TOOLS, NON_CODE_CLAUDE_TOOLS } from './surface'
 import {
   COPILOT_AGENT_TOOL,
   COPILOT_APP_TOOL,
@@ -9,6 +9,7 @@ import {
 import { M365_COPILOT_TOOL } from './microsoft-surface'
 import { CODEX_TOOL, OPENAI_BILL_PRODUCTS } from './openai-surface'
 import { laneListSql } from './vendor'
+import type { ConnectClient, ConnectGuideKind } from '../connect'
 import type { PracticeHabit } from '../finops/practice'
 import { AI_TOOL_LABEL, aiToolClassOf, type AiToolClass } from './me-ai-budget'
 import { EXPOSURE_PROVIDER_FAMILY, type PracticeSource, type ProviderFamily } from './provider-family'
@@ -64,6 +65,8 @@ export interface ProviderCapability {
   defaultActivity: string | null
   chargeable: Chargeable
   priceFile: PriceFileEntry | null
+  // why(provider): a rollup row of these tools says itself how many tokens had no price, so $0 on it can be the accepted price.
+  countsUnpricedTokens?: true
   copy: CapabilityCopy
 }
 
@@ -191,6 +194,7 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SourceKey, ProviderCapabilit
     defaultActivity: null,
     chargeable: 'never',
     priceFile: { provider: 'openai', modelId: /^((?:gpt-|codex|o\d)[a-z0-9.-]{0,100})$/, required: true },
+    countsUnpricedTokens: true,
     copy: {
       ...NO_COPY,
       notChargeable: 'OpenAI Codex usage is estimated from the rate card; no provider bill is read for it.',
@@ -269,26 +273,12 @@ export const UNNAMED_TOOL = CLAUDE_CODE_TOOL
 
 export const SOURCE_KEYS = Object.keys(PROVIDER_CAPABILITIES) as SourceKey[]
 
-export type ToolBadge = 'CC' | 'Cop' | 'CopAgent' | 'Codex' | 'Mixed'
-
-// why(invariant): a tool with no badge of its own is named in words, never shown under another tool's badge.
-export const TOOL_BADGE: Readonly<Record<string, ToolBadge>> = {
-  [CLAUDE_CODE_TOOL]: 'CC',
-  [COPILOT_CLI_TOOL]: 'Cop',
-  [COPILOT_AGENT_TOOL]: 'CopAgent',
-  [CODEX_TOOL]: 'Codex',
-  mixed: 'Mixed',
-}
-
-// why(provider): Microsoft meters credits and reports no tokens, so a stored zero for its days was never measured.
-export function reportsNoTokens(tool: string): boolean {
-  const keys = sourcesOfTool(tool)
-  return keys.length > 0 && keys.every((k) => PROVIDER_CAPABILITIES[k].tokens === 'none')
-}
-
 export function capabilityOf(key: SourceKey): ProviderCapability {
   return PROVIDER_CAPABILITIES[key]
 }
+
+export const toolsCountingUnpricedTokens = (): readonly string[] =>
+  SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].countsUnpricedTokens).flatMap((k) => PROVIDER_CAPABILITIES[k].tools)
 
 export function sourcesOfTool(tool: string | null, surface?: string | null): SourceKey[] {
   if (!tool) return []
@@ -313,8 +303,24 @@ export function isChargeableIn(key: SourceKey, mode: CopilotOrgMode | null): boo
 
 const unique = (xs: readonly string[]): string[] => [...new Set(xs)]
 
+// why(provider): a tool class has places inside it when more than one tool or surface is counted under it.
+export const hasPlaces = (kind: AiToolClass): boolean => {
+  const places = SOURCE_KEYS.flatMap((k) => PROVIDER_CAPABILITIES[k].tools.filter((t) => aiToolClassOf(t) === kind).map((t) => `${t}:${PROVIDER_CAPABILITIES[k].surface ?? ''}`))
+  return new Set(places).size > 1
+}
+
 export const toolsOfFamily = (family: ProviderFamily): string[] =>
   unique(SOURCE_KEYS.filter((k) => PROVIDER_CAPABILITIES[k].family === family).flatMap((k) => PROVIDER_CAPABILITIES[k].tools))
+
+// why(provider): the families a person can hold a licence for, each with the tool class its usage is shown under; Microsoft 365 is never charged, so it has none.
+export const LICENSED_TOOL_CLASS = {
+  claude: aiToolClassOf(toolsOfFamily('claude')[0]!),
+  copilot: aiToolClassOf(toolsOfFamily('copilot')[0]!),
+  codex: aiToolClassOf(toolsOfFamily('codex')[0]!),
+} as const
+
+// why(provider): the tools a person may declare a personal plan for: Claude's and ChatGPT's (Codex), which a person can buy for themselves.
+export const PERSONAL_PLAN_TOOLS: readonly string[] = unique([...CLAUDE_FAMILY_TOOLS, ...toolsOfFamily('codex')])
 
 // why(invariant): usage is told apart by the table's own tools, never as "everything else". A Claude surface the table does not know is stored as claude-other (mapProductToTool), which it lists, so its usage still counts.
 export const usageOfFamily = (family: ProviderFamily, column: SQL): SQL => sql`${column} IN (${laneListSql(toolsOfFamily(family))})`
@@ -453,4 +459,25 @@ export const TOOL_DETAIL_KIND: Readonly<Record<AiToolClass, ToolDetailKind | nul
   'm365-copilot': null,
   codex: null,
   other: null,
+}
+
+export interface ConnectTool {
+  label: string
+  // why(provider): the stored tool ids a device of this client sends, so a device is matched to its button.
+  tools: readonly string[]
+  guides: ReadonlyArray<{ kind: ConnectGuideKind; label: string }>
+}
+
+// why(provider): one row per client a person can connect themselves; a new client is a compile error here until it has one.
+export const CONNECT_TOOLS: Readonly<Record<ConnectClient, ConnectTool>> = {
+  'claude-code': {
+    label: 'Claude',
+    tools: PROVIDER_CAPABILITIES['claude-code'].tools,
+    guides: [
+      { kind: 'claude-cli', label: 'Connect Claude Code CLI' },
+      { kind: 'claude-desktop', label: 'Connect Claude Desktop' },
+    ],
+  },
+  'copilot-cli': { label: 'Copilot', tools: PROVIDER_CAPABILITIES['copilot-interactive'].tools, guides: [{ kind: 'copilot-cli', label: 'Connect Copilot' }] },
+  codex: { label: 'Codex', tools: PROVIDER_CAPABILITIES.codex.tools, guides: [{ kind: 'codex', label: 'Connect Codex' }] },
 }

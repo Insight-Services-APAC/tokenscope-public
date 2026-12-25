@@ -381,6 +381,11 @@ sessions from a terminal that still exports the span variable. If a session
 still has that variable while extensions are off, the extension records only
 what it *would* send (shadow mode). A call is never sent by both lanes.
 
+**What the forwarder will not send.** A span file that git tracks, or that git cannot
+check. In a folder that is in no git repository, only spans of conversations that
+Copilot keeps on this computer (`session-state` in your Copilot folder), so a span file
+that arrived with a download is not sent.
+
 ---
 
 ## Not covered

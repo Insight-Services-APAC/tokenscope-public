@@ -143,7 +143,7 @@ describe('IA invariants', () => {
 describe('policyNavItemsFor — the System "editable settings" links', () => {
   const policies = [
     'report-access', 'detection-thresholds', 'project-lifecycle', 'directory-exclusions',
-    'rate-cards', 'provider-governance', 'classification', 'client-connection', 'preview-features',
+    'rate-cards', 'provider-governance', 'classification', 'client-connection', 'preview-features', 'feedback-settings',
   ].map((id) => allAdminNavItems().find((i) => i.testid === id)!)
 
   it('offers a platform admin every Policies page, in sidebar order', () => {
@@ -227,9 +227,9 @@ describe('Assignments nav item (issue 676): a link out of the Admin area, hidden
   })
 })
 
-describe('one sidebar of 17 entries in five groups (issue 835)', () => {
-  it('has 17 entries, in the groups People, Organisation, Data, Settings, Operations after the ungrouped Overview', () => {
-    expect(allAdminNavEntries()).toHaveLength(17)
+describe('one sidebar of 19 entries in five groups (issue 835)', () => {
+  it('has 19 entries, in the groups People, Organisation, Data, Settings, Operations after the ungrouped Overview', () => {
+    expect(allAdminNavEntries()).toHaveLength(19)
     expect(ADMIN_NAV.map((g) => g.label)).toEqual([null, 'People', 'Organisation', 'Data', 'Settings', 'Operations'])
   })
 
@@ -239,7 +239,7 @@ describe('one sidebar of 17 entries in five groups (issue 835)', () => {
   })
 
   it('every entry and every tab has a unique testid and every page keeps one address', () => {
-    expect(new Set(allAdminNavEntries().map((e) => e.testid)).size).toBe(17)
+    expect(new Set(allAdminNavEntries().map((e) => e.testid)).size).toBe(19)
     const tos = allAdminNavItems().map((i) => i.to)
     expect(new Set(tos).size).toBe(tos.length)
   })

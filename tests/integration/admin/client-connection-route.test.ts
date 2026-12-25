@@ -172,6 +172,18 @@ describe('PUT /admin/settings/client-connection', () => {
     expect(await rowCount()).toBe(0)
   })
 
+  it('a shared demo refuses the save: 403, no row, no audit event', async () => {
+    const event = ev({ method: 'PUT', body, session: platform() })
+    event.context.sharedDemo = true
+    await expect(adminPut(event)).rejects.toMatchObject({
+      statusCode: 403,
+      statusMessage: 'This is a shared demo: the plugin source cannot be changed here.',
+    })
+    expect(await rowCount()).toBe(0)
+    const audit = await t.client`SELECT 1 FROM audit_event WHERE event_type = 'client-connection-policy-updated'`
+    expect(audit).toHaveLength(0)
+  })
+
   it.each([
     ['shell metacharacters in the source', { marketplace_source: 'acme/repo;id' }],
     ['a non-https git URL', { marketplace_source: 'http://git.acme.example/repo' }],

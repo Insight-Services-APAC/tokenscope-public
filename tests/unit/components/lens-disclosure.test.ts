@@ -272,3 +272,13 @@ describe('a charge OpenAI gave no price for', () => {
     expect(norm(w.get('[data-testid="chargeable-breakdown"]').text())).toContain('priced by OpenAI and charged to Example unit')
   })
 })
+
+describe('a declared personal subscription is disclosed, not alarmed', () => {
+  it('names the tool, the plan, the price, the usage behind it and where to manage it', () => {
+    const w = mountDisclosure({ declared_personal: [declaration()], tool_gaps: [gap('claude-code', 'Claude Code', 'declared')] })
+    const line = norm(w.get('[data-testid="declared-personal-claude-code"]').text())
+    for (const part of ['Claude Code', 'Claude Max 20', '$200.00', '6,800.00', 'does not by itself change what is charged back']) expect(line).toContain(part)
+    expect(w.get('[data-testid="lens-disclosure-lead"]').text()).toContain('Chargeback follows the provider bill')
+    expect(w.get('[data-testid="lens-disclosure-manage-cta"]').text()).toContain('account page')
+  })
+})

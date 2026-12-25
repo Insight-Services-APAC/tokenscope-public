@@ -20,14 +20,14 @@ const chart = (day: number) =>
 
 afterEach(() => vi.unstubAllGlobals())
 
-async function at(width: number, day = 23, budget = 20_000) {
+async function at(width: number, day = 23, budget = 20_000, wide = false) {
   let tell: (e: Array<{ contentRect: { width: number } }>) => void = () => {}
   vi.stubGlobal('ResizeObserver', class {
     constructor(cb: typeof tell) { tell = cb }
     observe() {}
     disconnect() {}
   })
-  const w = mount(OutlookChart, { props: { chart: { ...chart(day), budget_usd: budget, pace_end_usd: budget }, usedUsd: '12412.00', budgetUsd: `${budget}.00`, lowerBound: true } })
+  const w = mount(OutlookChart, { props: { chart: { ...chart(day), budget_usd: budget, pace_end_usd: budget }, usedUsd: '12412.00', budgetUsd: `${budget}.00`, lowerBound: true, wide } })
   tell([{ contentRect: { width } }])
   await nextTick()
   const today = w.get('[data-testid="outlook-today"]')
@@ -42,6 +42,7 @@ describe('OutlookChart on a narrow screen', () => {
 
   it('keeps its drawing size on a desktop', async () => {
     expect((await at(1100)).box).toBe('0 0 560 280')
+    expect((await at(1100, 23, 20_000, true)).box).toBe('0 0 1100 280')
   })
 
   it('the budget\'s label keeps clear of today\'s, and stays over its line where there is room', async () => {

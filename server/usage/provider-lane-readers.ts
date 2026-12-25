@@ -168,6 +168,8 @@ export const PROVIDER_LANE_READERS: readonly LaneReader[] = [
       'server/usage/spend/activity.ts',
       'server/usage/spend/basis.ts',
       'server/usage/spend/core.ts',
+      'server/usage/spend/first.ts',
+      'server/usage/spend/my-sessions.ts',
       'server/usage/spend/surface.ts',
       'server/usage/spend/work-kind.ts',
       'server/usage/work-items.ts',
@@ -180,6 +182,7 @@ export const PROVIDER_LANE_READERS: readonly LaneReader[] = [
     probes: [probePersonDay, probeProjects, probeUnitModelMix],
     unprobed: {
       ONE_PROJECT_PAGE: 'an option constant, no query',
+      completeProjectPeopleSplit: 'the per-person cut of the rows completeProjectSpend sums, from the same projectsRowsSql arms',
       oneProjectRowsSql: 'the row source every probed one-project reader builds from',
       projectsRowsSql: 'the row source of the many-project readers, built from the same arms the probed project readers read',
       projectModelRowsSql: 'the floor-aware row source of the project model readers, which are probed',
@@ -202,6 +205,7 @@ export const PROVIDER_LANE_READERS: readonly LaneReader[] = [
       'scripts/cc-figure-audit.mjs',
       'scripts/migrate-smoke.mjs',
       'server/alerts/base-allowance.ts',
+      'server/usage/spend/unpriced.ts',
       'server/api/v1/admin/governance/personal-subscriptions.get.ts',
       'server/governance/reporting-snapshot.ts',
       'server/reporting/project-chargeback.ts',
@@ -238,6 +242,7 @@ export const PROVIDER_LANE_READERS: readonly LaneReader[] = [
     unprobed: {
       fetchBudgetSpendLines: 'lists the rows behind the project total probeProjects proves; its lines sum to that total, pinned by its route test',
       evaluateBaseAllowance: 'a worker that alerts on the figure getUnallocatedSummary returns (probed above); its own read (settled days from the usage rollup, the rest from the resolved view) only picks which people have a row on no project this month, and writes no spend figure',
+      personNoProjectUnpriced: 'says only whether a person\'s usage on no project this month holds any with no price; it gives no figure, and the amount it speaks of is the one getUnallocatedSummary returns (probed above)',
       closeReportingSnapshot: 'writes a frozen snapshot of a month and refuses a closed one; the figures it freezes come from the probed readers',
       fetchProjectContribution: 'needs a signed-in viewer admission and drill token that a worker has no way to hold; its rows come from the probed project readers',
       splitProjectContribution: 'splits rows by the viewer drill grant; takes the rows fetchProjectContribution reads',

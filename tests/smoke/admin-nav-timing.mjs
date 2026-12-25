@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-chromium'
-import { allAdminNavItems, roleMeetsAccess, matchAdminNavItem, entryForItem } from '../../shared/nav/admin-nav.ts'
+import { allAdminNavItems, roleMeetsAccess, matchAdminNavItem, entryForItem, navItemOffered, NO_OFFERS } from '../../shared/nav/admin-nav.ts'
 import { getPersona } from '../../shared/auth/roles.ts'
 
 const base = process.env.BASE_URL ?? 'http://127.0.0.1:3450'
@@ -80,7 +80,7 @@ async function runPersona(persona) {
     const entryLinks = links.filter((t) => t.href?.startsWith('/admin'))
     const tabHrefs = entryLinks.flatMap((t) => {
       const entry = entryForItem(matchAdminNavItem(t.href))
-      return (entry?.items ?? []).filter((i) => roleMeetsAccess(getPersona(persona)?.role, i.access)).map((i) => ({ id: `admin-section-tab-${i.testid}`, href: i.to, via: t.href }))
+      return (entry?.items ?? []).filter((i) => navItemOffered(i, NO_OFFERS) && roleMeetsAccess(getPersona(persona)?.role, i.access)).map((i) => ({ id: `admin-section-tab-${i.testid}`, href: i.to, via: t.href }))
     })
     const all = [...entryLinks, ...tabHrefs.filter((t) => !entryLinks.some((e) => e.href === t.href))]
     for (const t of all) discovered.add(t.href)
@@ -189,7 +189,8 @@ if (unmatched.length) {
 
 const roles = PERSONAS.map((k) => getPersona(k)?.role).filter(Boolean)
 const expected = allAdminNavItems().filter(
-  (i) => roles.some((r) => roleMeetsAccess(r, i.access)) && (ONLY.size === 0 || ONLY.has(i.to.split('?')[0])),
+  // why(invariant): the seed offers no preview feature, so an item that needs one offered is not on the page.
+  (i) => navItemOffered(i, NO_OFFERS) && roles.some((r) => roleMeetsAccess(r, i.access)) && (ONLY.size === 0 || ONLY.has(i.to.split('?')[0])),
 )
 if (ONLY.size === 0 && expected.length === 0) {
   failures.push(`no nav items are reachable by ${PERSONAS.join('/')} — coverage would assert nothing`)

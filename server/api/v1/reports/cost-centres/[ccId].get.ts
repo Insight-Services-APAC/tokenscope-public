@@ -131,7 +131,7 @@ export default defineEventHandler(async (event) => {
     const [coverage, copilotChargeability] = await Promise.all([reportCoverageMeta(tx), githubChargeability(tx)])
     const asOf = kpis.asOfDate ? new Date(`${kpis.asOfDate}T00:00:00.000Z`) : null
     const forecast =
-      win.isMonth && win.monthStr && !kpis.m365DollarsIncomplete
+      win.isMonth && win.monthStr && !kpis.genuineLowerBound
         ? forecastForMonth({
             requestedMonth: win.monthStr,
             now,
@@ -156,6 +156,7 @@ export default defineEventHandler(async (event) => {
       meta,
       cc: { id: cc.id, code: cc.code, displayName: cc.displayName, regionCode: cc.regionCode },
       burnUsd: burn.burnUsd,
+      ...(kpis.genuineLowerBound ? { burnLowerBound: true as const } : {}),
       chargeUsd: charge.chargeUsd,
       ...(charge.chargeIncomplete ? { chargeIncomplete: charge.chargeIncomplete } : {}),
       copilotChargebackPartialMonth: charge.copilotChargebackPartialMonth,

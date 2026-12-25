@@ -1067,15 +1067,19 @@ no region (placed in the system holding region) and no Business Unit, grant or r
 that gives another tab sees no entry, so nothing leads to an empty report. Managers
 and admins always have a tab and the menu skips the query for them.
 
+One case shows the entry with no tab: a person with people under them in the
+directory. Reporting then holds only "My team", which needs no grant, and the
+"no access" message is not shown.
+
 ## Spend by reporting line
 
 Under the drivers on the Region tab, on the All regions report, on a Business
-Unit's page and, for any manager, on My usage ("My team"), a card groups the same
+Unit's page and, for anyone with people under them, first on Reporting ("My team"), a card groups the same
 spend by **manager** or by **job function**. It works in both lenses on the
 Region tab, on All regions and on a Business Unit's page. All regions is the
 company-wide view, so it is where the top of the manager chain shows; it is
-offered only to people whose access already covers every region. On My usage it shows in the Usage lens only: "My team" is a view of
-usage, so it is hidden under chargeback and the page says so. In the billed lens
+offered only to people whose access already covers every region. "My team" is a view of
+usage, so under chargeback it says so instead. In the billed lens
 the groups read the same chargeable bill as the report's headline.
 
 - **Manager.** One row per person at the top of a chain, each carrying that
@@ -1144,6 +1148,21 @@ the remainder on December, or you can give each month. The levels need not add
 up: a company budget below its tools' budgets is allowed, and the tab says by
 how much they differ. A unit budget has no tool. Microsoft 365 Copilot can be
 given a tool budget only while the `m365-copilot` preview is also on.
+
+### Usage with no price
+
+OpenAI Codex usage on a model with no rate, and Microsoft 365 credits with no price,
+make an amount a floor. It is rounded down, reads "at least" ("Unknown" when nothing in
+it has a price), and no pace, change, share, average or forecast is made from it:
+
+- A Business Unit month has no forecast and no day it passes its budget. Its budget card
+  shows no share or status, except "Over budget" when what is priced already exceeds it.
+  The CSV adds a `burn_state` column (`at-least` or `unknown`) when any unit has one.
+- A week holding such usage is never compared for "spending faster than usual".
+- A project's budget alerts still say a budget was reached, with "at least" and no
+  month-end pace.
+- Renewal advice on an ending budget gives no monthly average when one of the months it
+  would average holds such usage.
 
 ### How the forecast works
 

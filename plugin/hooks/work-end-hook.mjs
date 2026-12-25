@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../scripts/is-main.mjs'
+import { rerunWithCleanEnv } from '../scripts/clean-node.mjs'
 
 const TOOL = 'claude-code'
 const FEED_FLAG = '--feed'
@@ -90,6 +91,7 @@ export async function handOffWorkEnd({
 }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   try {
     const { claudeInstallStateDir, trustedGlobalSettingsEnv } =
       await import('../scripts/plugin-runtime.mjs')

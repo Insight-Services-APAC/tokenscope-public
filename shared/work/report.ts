@@ -1,5 +1,6 @@
 import { REWORK_ACTIVITY, RELEASE_ACTIVITY, REWORK_WARN_SHARE, UNSPECIFIED_USE_CASE } from './stretch'
 import { shiftUtcDay, utcWeekStart } from '../reports/clock'
+import { codexLowerBoundUsd } from '../usage/openai-surface'
 
 export { REWORK_WARN_SHARE, UNSPECIFIED_USE_CASE }
 
@@ -42,6 +43,8 @@ export interface WorkItemRow {
   delivered: boolean
   inferred_usd: string
   by_activity: ActivityCost[]
+  // why(invariant): present when some usage has no price: every amount here is a floor, and no share is given.
+  unpriced?: true
 }
 
 export interface TierCost {
@@ -57,6 +60,7 @@ export interface UseCaseRow {
   tiers: TierCost[]
   frontier_share: number | null
   mostly_frontier: boolean
+  unpriced?: true
 }
 
 export interface WorkItemTiles {
@@ -72,6 +76,9 @@ export interface WorkItemTiles {
   copilot_usd: string
   openai_usd: string
   other_usd: string
+  // why(invariant): present when some usage on a work item has no price (the vendor amounts are floors), or on one started and not delivered.
+  unpriced?: true
+  started_unpriced?: true
 }
 
 export interface WorkItemsReport {
@@ -90,6 +97,9 @@ export interface WorkItemsReport {
   use_cases: UseCaseRow[]
   // why(invariant): set when the project has classified activity but no work item; "Not tied to a work item" is then the only row, split by activity.
   classified_only?: true
+  // why(invariant): present when the project's total, and so what is not tied, leaves out usage with no price.
+  unpriced?: true
+  hidden_unpriced?: true
   not_tied_by_activity?: ActivityCost[]
 }
 
@@ -126,9 +136,14 @@ export interface WorkItemDetail {
   by_model: WorkItemModelCost[]
   weeks: WorkItemWeek[]
   settled_through: string
+  // why(invariant): present when some of the item's usage has no price: every amount is a floor and no week is drawn.
+  unpriced?: true
 }
 
 const cents = (n: number): string => n.toFixed(2)
+// why(invariant): an amount that leaves out usage with no price is a floor, rounded down.
+export const amountOf = (usd: number, unpriced: boolean | undefined): string => cents(unpriced ? codexLowerBoundUsd(usd) : usd)
+const flag = (unpriced: boolean | undefined) => (unpriced ? { unpriced: true as const } : {})
 const lower = (s: string | null): string => (s ?? '').trim().toLowerCase()
 
 export const isReworkActivity = (activity: string | null): boolean => lower(activity) === REWORK_ACTIVITY
@@ -169,6 +184,7 @@ export interface BuildWorkItemsInput {
   facts: ReadonlyMap<string, WorkItemFacts>
   window: { startIso: string; endIso: string; from: string; to: string }
   projectTotalUsd: number
+  projectUnpriced?: boolean
   activityOrder: readonly string[]
   tierOf: (model: string | null) => ModelTier
   vendorOf: (tool: string | null) => string
@@ -177,7 +193,7 @@ export interface BuildWorkItemsInput {
 export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsReport | null {
   const { rows, facts, window } = input
   const items = new Map<string, ItemAcc>()
-  const useCases = new Map<string, { activity: string; use_case: string; cost: number; items: Set<string>; tiers: Map<ModelTier, number> }>()
+  const useCases = new Map<string, { activity: string; use_case: string; cost: number; unpriced: boolean; items: Set<string>; tiers: Map<ModelTier, number> }>()
   let total = 0
   let rework = 0
   let inferred = 0
@@ -199,8 +215,9 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
 
     const useCase = r.use_case ?? UNSPECIFIED_USE_CASE
     const key = `${activity}\u0000${useCase}`
-    const uc = useCases.get(key) ?? { activity, use_case: useCase, cost: 0, items: new Set<string>(), tiers: new Map<ModelTier, number>() }
+    const uc = useCases.get(key) ?? { activity, use_case: useCase, cost: 0, unpriced: false, items: new Set<string>(), tiers: new Map<ModelTier, number>() }
     uc.cost += r.cost_usd
+    if (r.unpriced) uc.unpriced = true
     uc.items.add(r.work_item)
     const tier = input.tierOf(r.model)
     uc.tiers.set(tier, (uc.tiers.get(tier) ?? 0) + r.cost_usd)
@@ -217,6 +234,7 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   let started = 0
   let startedDelivered = 0
   let startedNotDeliveredUsd = 0
+  let startedUnpriced = false
   for (const [item, acc] of items) {
     const delivered = deliveredOf(item, acc)
     if (delivered) deliveredCosts.push(acc.cost)
@@ -226,7 +244,10 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
     if (firstMs >= Date.parse(window.startIso) && firstMs < Date.parse(window.endIso)) {
       started++
       if (delivered) startedDelivered++
-      else startedNotDeliveredUsd += acc.cost
+      else {
+        startedNotDeliveredUsd += acc.cost
+        if (acc.unpriced) startedUnpriced = true
+      }
     }
   }
 
@@ -235,22 +256,24 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   const shown = sortedItems.slice(0, WORK_ITEM_LIST_CAP)
   const hidden = sortedItems.slice(WORK_ITEM_LIST_CAP)
   const rowOf = ([item, acc]: [string, ItemAcc]): WorkItemRow => {
-    const share = shareOf(acc.rework, acc.cost)
+    const share = acc.unpriced ? null : shareOf(acc.rework, acc.cost)
     return {
       work_item: item,
-      cost_usd: cents(acc.cost),
-      rework_usd: cents(acc.rework),
+      cost_usd: amountOf(acc.cost, acc.unpriced),
+      rework_usd: amountOf(acc.rework, acc.unpriced),
       rework_share: share,
       rework_warn: isReworkWarn(share),
       delivered: deliveredOf(item, acc),
-      inferred_usd: cents(acc.inferred),
+      inferred_usd: amountOf(acc.inferred, acc.unpriced),
+      ...flag(acc.unpriced),
       by_activity: [...acc.byActivity.entries()]
         .sort((a, b) => (rank.get(a[0]) ?? 1e6) - (rank.get(b[0]) ?? 1e6) || b[1] - a[1])
-        .map(([activity, cost]) => ({ activity, cost_usd: cents(cost) })),
+        .map(([activity, cost]) => ({ activity, cost_usd: amountOf(cost, acc.unpriced) })),
     }
   }
 
-  const reworkShare = shareOf(rework, total)
+  const unpriced = [...items.values()].some((a) => a.unpriced)
+  const reworkShare = unpriced ? null : shareOf(rework, total)
   // why(invariant): an item with usage that has no price cost an unknown amount more, so the middle of the costs is not known.
   const median = deliveredUnpriced ? null : medianOf(deliveredCosts)
   const activities = [...input.activityOrder]
@@ -259,13 +282,14 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   const useCaseRows: UseCaseRow[] = [...useCases.values()]
     .sort((a, b) => b.cost - a.cost || a.activity.localeCompare(b.activity, 'en') || a.use_case.localeCompare(b.use_case, 'en'))
     .map((u) => {
-      const frontier = shareOf(u.tiers.get('frontier') ?? 0, u.cost)
+      const frontier = u.unpriced ? null : shareOf(u.tiers.get('frontier') ?? 0, u.cost)
       return {
         activity: u.activity,
         use_case: u.use_case,
-        cost_usd: cents(u.cost),
+        cost_usd: amountOf(u.cost, u.unpriced),
         work_items: u.items.size,
-        tiers: MODEL_TIERS.filter((t) => (u.tiers.get(t) ?? 0) > 0).map((t) => ({ tier: t, cost_usd: cents(u.tiers.get(t)!) })),
+        tiers: MODEL_TIERS.filter((t) => (u.tiers.get(t) ?? 0) > 0).map((t) => ({ tier: t, cost_usd: amountOf(u.tiers.get(t)!, u.unpriced) })),
+        ...flag(u.unpriced),
         frontier_share: frontier,
         mostly_frontier: frontier !== null && frontier > FRONTIER_MOST_SHARE,
       }
@@ -274,9 +298,11 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
   return {
     has_work_items: true,
     window: { from: window.from, to: window.to },
-    project_total_usd: cents(input.projectTotalUsd),
-    work_item_total_usd: cents(total),
-    not_tied_usd: cents(Math.max(0, input.projectTotalUsd - total)),
+    project_total_usd: amountOf(input.projectTotalUsd, input.projectUnpriced || unpriced),
+    work_item_total_usd: amountOf(total, unpriced),
+    not_tied_usd: amountOf(Math.max(0, input.projectTotalUsd - total), input.projectUnpriced),
+    ...flag(input.projectUnpriced || unpriced),
+    ...(hidden.some(([, acc]) => acc.unpriced) ? { hidden_unpriced: true as const } : {}),
     tiles: {
       delivered_items: deliveredCosts.length,
       median_cost_per_delivered_usd: median === null ? null : cents(median),
@@ -285,18 +311,20 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
       started_items: started,
       started_delivered: startedDelivered,
       completion_rate: shareOf(startedDelivered, started),
-      started_not_delivered_usd: cents(startedNotDeliveredUsd),
-      claude_usd: cents(vendor.claude),
-      copilot_usd: cents(vendor.copilot),
-      openai_usd: cents(vendor.openai),
-      other_usd: cents(vendor.other),
+      started_not_delivered_usd: amountOf(startedNotDeliveredUsd, startedUnpriced),
+      claude_usd: amountOf(vendor.claude, unpriced),
+      copilot_usd: amountOf(vendor.copilot, unpriced),
+      openai_usd: amountOf(vendor.openai, unpriced),
+      other_usd: amountOf(vendor.other, unpriced),
+      ...flag(unpriced),
+      ...(startedUnpriced ? { started_unpriced: true as const } : {}),
     },
     activities,
     items: shown.map(rowOf),
     items_total: sortedItems.length,
     items_hidden: hidden.length,
-    hidden_usd: cents(hidden.reduce((a, [, acc]) => a + acc.cost, 0)),
-    inferred_share: shareOf(inferred, total),
+    hidden_usd: amountOf(hidden.reduce((a, [, acc]) => a + acc.cost, 0), hidden.some(([, acc]) => acc.unpriced)),
+    inferred_share: unpriced ? null : shareOf(inferred, total),
     use_cases: useCaseRows,
   }
 }
@@ -304,21 +332,23 @@ export function buildWorkItemsReport(input: BuildWorkItemsInput): WorkItemsRepor
 export interface BuildClassifiedOnlyInput {
   window: { from: string; to: string }
   projectTotalUsd: number
-  byActivity: readonly { activity: string | null; costUsd: number }[]
+  byActivity: readonly { activity: string | null; costUsd: number; unpriced?: boolean }[]
 }
 
 // why(invariant): a team whose branches carry no issue number still sees its split by activity; the section is one row, "Not tied to a work item", and only when at least one activity was classified, so a project with no classified spend renders nothing.
 export function buildClassifiedOnlyReport(input: BuildClassifiedOnlyInput): WorkItemsReport | null {
-  const classified = input.byActivity.filter((a) => a.activity !== null && a.costUsd > 0)
+  const classified = input.byActivity.filter((a) => a.activity !== null && (a.costUsd > 0 || a.unpriced))
   if (classified.length === 0) return null
-  const ordered = [...input.byActivity].filter((a) => a.costUsd > 0)
+  const ordered = [...input.byActivity].filter((a) => a.costUsd > 0 || a.unpriced)
+  const unpriced = input.byActivity.some((a) => a.unpriced)
   return {
     has_work_items: true,
     classified_only: true,
     window: input.window,
-    project_total_usd: cents(input.projectTotalUsd),
+    project_total_usd: amountOf(input.projectTotalUsd, unpriced),
     work_item_total_usd: cents(0),
-    not_tied_usd: cents(Math.max(0, input.projectTotalUsd)),
+    not_tied_usd: amountOf(Math.max(0, input.projectTotalUsd), unpriced),
+    ...flag(unpriced),
     tiles: {
       delivered_items: 0,
       median_cost_per_delivered_usd: null,
@@ -340,7 +370,7 @@ export function buildClassifiedOnlyReport(input: BuildClassifiedOnlyInput): Work
     hidden_usd: cents(0),
     inferred_share: null,
     use_cases: [],
-    not_tied_by_activity: ordered.map((a) => ({ activity: a.activity ?? 'untagged', cost_usd: cents(a.costUsd) })),
+    not_tied_by_activity: ordered.map((a) => ({ activity: a.activity ?? 'untagged', cost_usd: amountOf(a.costUsd, a.unpriced) })),
   }
 }
 

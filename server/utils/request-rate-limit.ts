@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createError, getCookie, getHeader, setHeader, type H3Event } from 'h3'
 import { useRuntimeConfig } from 'nitropack/runtime'
-import { clientAddress } from './client-address'
+import { clientAddress, rateLimitAddress } from './client-address'
 
 export interface RateLimitConfig {
   windowMs: number
@@ -87,6 +87,24 @@ export function presentedCredentialKey(event: H3Event): string | null {
   return null
 }
 
+// why(security): these take no session or bearer, so a header sent with one is made up and must not buy the signed-in budget. /api/v1/meta stays out: every signed-in page reads it, and a whole office can share one address.
+const NO_CREDENTIAL_PATHS = [
+  '/api/v1/oauth/register',
+  '/api/v1/oauth/token',
+  '/api/v1/oauth/revoke',
+  '/api/v1/plugin/',
+  '/api/v1/setup/',
+  '/api/v1/mail/stop',
+  '/.well-known/',
+  '/auth/entra/login',
+  '/auth/entra/callback',
+]
+
+export function takesNoCredential(path: string): boolean {
+  const pathname = path.split('?')[0]!
+  return NO_CREDENTIAL_PATHS.some((p) => (p.endsWith('/') ? pathname.startsWith(p) : pathname === p || pathname.startsWith(`${p}/`)))
+}
+
 // why(invariant): settings are read once at startup and counts live in this replica's memory, so every limit applies per replica.
 const startupConfig = readRateLimitConfig()
 const limiter = createRateLimiter()
@@ -97,8 +115,8 @@ export function enforceRequestRateLimit(
   now: number = Date.now(),
   store: RateLimiter = limiter,
 ): void {
-  const address = clientAddress(event) ?? ''
-  const credential = presentedCredentialKey(event)
+  const address = rateLimitAddress(clientAddress(event) ?? '')
+  const credential = event.context.takesNoCredential || takesNoCredential(event.path) ? null : presentedCredentialKey(event)
   let retryAfter: number
   if (credential) {
     retryAfter = store.take(`b:${address}`, config.signedInPerAddress, config.windowMs, now)

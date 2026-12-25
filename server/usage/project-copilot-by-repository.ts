@@ -6,7 +6,7 @@ type AnyDb = PostgresJsDatabase<Record<string, unknown>>
 
 export interface CopilotByRepositoryLine {
   month: string
-  repository: string
+  repository: string | null
   cost_usd: string
 }
 
@@ -21,6 +21,7 @@ export async function fetchProjectCopilotByRepository(
   projectId: string,
   window: SpendWindow,
   settledThrough: string,
+  named: boolean,
 ): Promise<CopilotByRepository> {
   // why(invariant): a binding and a billing row meet on the repo fingerprint (SHA-256 of github.com/owner/name, lower-cased), never on a name; effective_from and effective_to are the exact instants it was bound and removed.
   const bound = await db.execute<{ repository: string | null; fingerprint: string }>(sql`
@@ -39,8 +40,10 @@ export async function fetchProjectCopilotByRepository(
 
   const keys = repos.map((r) => r.fingerprint)
   const nameByKey = new Map(repos.map((r) => [r.fingerprint, r.repository]))
-  const rows = await db.execute<{ month: string; fingerprint: string; cost_usd: string }>(sql`
-    SELECT to_char(s.month, 'YYYY-MM-DD') AS month, s.repo_fingerprint AS fingerprint, sum(s.net_usd)::text AS cost_usd
+  // why(rbac): a viewer who may not see repository names gets one amount per month.
+  const repoKey = named ? sql`s.repo_fingerprint` : sql`NULL::text`
+  const rows = await db.execute<{ month: string; fingerprint: string | null; cost_usd: string }>(sql`
+    SELECT to_char(s.month, 'YYYY-MM-DD') AS month, ${repoKey} AS fingerprint, sum(s.net_usd)::text AS cost_usd
       FROM copilot_repo_spend s
      WHERE s.repo_fingerprint = ANY(${sql.param(keys)}::text[])
        AND s.month >= date_trunc('month', ${window.startIso}::timestamptz AT TIME ZONE 'UTC')::date
@@ -54,14 +57,14 @@ export async function fetchProjectCopilotByRepository(
             AND m.repo_fingerprint = s.repo_fingerprint
             AND m.effective_from <= (s.month::timestamp AT TIME ZONE 'UTC')
             AND (m.effective_to IS NULL OR m.effective_to >= ((s.month + interval '1 month')::timestamp AT TIME ZONE 'UTC')))
-     GROUP BY s.month, s.repo_fingerprint
-     ORDER BY s.month DESC, sum(s.net_usd) DESC, s.repo_fingerprint
+     GROUP BY 1, 2
+     ORDER BY 1 DESC, sum(s.net_usd) DESC, 2
   `)
   return {
     bound_repositories: repos.length,
     lines: [...rows].map((r) => ({
       month: r.month,
-      repository: nameByKey.get(r.fingerprint) ?? r.fingerprint,
+      repository: r.fingerprint === null ? null : (nameByKey.get(r.fingerprint) ?? r.fingerprint),
       cost_usd: Number(r.cost_usd).toFixed(2),
     })),
   }

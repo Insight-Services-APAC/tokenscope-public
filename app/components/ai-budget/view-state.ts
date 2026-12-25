@@ -120,14 +120,3 @@ export function lowerBoundPctText(usd: number, budgetUsd: number): string {
 export function toolAmountText(entry: { usd: string; unpriced?: boolean }): string {
   return entry.unpriced ? codexUsdText(Number(entry.usd), true) : fmtUsd(entry.usd)
 }
-
-// why(invariant): a row whose tool split holds unpriced usage states its total as the Codex card does, a floored lower bound or Unknown, never a firm figure such as $0.00.
-export function splitHasUnpriced(split: readonly { unpriced?: boolean }[]): boolean {
-  return split.some((t) => t.unpriced === true)
-}
-
-// why(invariant): a figure already rounded to the cent cannot be floored back to a lower bound ($0.089 arrives as 0.09), so an unpriced row states the floored total its own tool split adds up to when one is given.
-export function rowAmountText(usd: string | number, split: readonly { unpriced?: boolean }[], lowerBoundUsd?: string | null): string {
-  if (!splitHasUnpriced(split)) return fmtUsd(usd)
-  return codexUsdText(Number(lowerBoundUsd ?? usd), true)
-}

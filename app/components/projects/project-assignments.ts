@@ -19,8 +19,3 @@ export interface ProjectAssignmentsResp {
   runsProject: boolean
   projectEnded: boolean
 }
-
-export interface EarlyProjectAssignments {
-  data: ProjectAssignmentsResp | null
-  status: number | null
-}

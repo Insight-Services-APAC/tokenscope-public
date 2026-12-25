@@ -8,6 +8,7 @@ import {
   loadGovernanceSettingResolver,
 } from '../utils/governance-settings'
 import { liveOf } from '../usage/m365-lane'
+import { completeUnpriced } from '../usage/spend/unpriced'
 
 export interface VelocityWatchResult {
   teammatesScanned: number
@@ -47,7 +48,7 @@ export async function runVelocityWatch(
            t.region_id::text AS region_id,
            to_char(date_trunc('week', ar.ts_event AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS week_start,
            SUM(ar.cost_usd)::float8::text AS week_usd,
-           bool_or(ar.tool = 'm365-copilot' AND public.m365_credit_usd((ar.ts_event AT TIME ZONE 'UTC')::date) IS NULL) AS incomplete
+           bool_or(${completeUnpriced('ar')} > 0) AS incomplete
     FROM teammate t
     JOIN ${liveOf('v_complete_usage')} ar ON ar.teammate_id = t.id
     WHERE ar.ts_event >= ${windowStart.toISOString()}::timestamptz

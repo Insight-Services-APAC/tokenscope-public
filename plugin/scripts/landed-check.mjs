@@ -5,6 +5,7 @@ import { accessCachePath, bearerInstance, readBoundAccessToken } from './device-
 import { isMainModule } from './is-main.mjs'
 import { claudeInstallStateDir, trustedStateDir, trustedGlobalSettingsEnv } from './plugin-runtime.mjs'
 import { assertSafeEndpoint } from './endpoint-guard.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 const TIMEOUT_MS = 4000
 
@@ -87,6 +88,7 @@ export async function refreshLanded({ env = {}, stateDir } = {}) {
 
 // why(security): read the trusted global settings on the passwd home: a repo-moved HOME would choose where the cached access token is sent.
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   refreshLanded({ env: trustedGlobalSettingsEnv() }).then((r) =>
     process.stdout.write(`${JSON.stringify(r)}\n`),
   )

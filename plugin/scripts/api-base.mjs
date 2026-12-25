@@ -1,10 +1,10 @@
-// why(security): TOKENSCOPE_API_BASE is honoured only for loopback; a repository can supply it and redirect the enrolment secret off-box
+// why(security): TOKENSCOPE_API_BASE is honoured only for loopback and only when no project settings name it; a repository can supply it and redirect the enrolment secret off-box
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, sep } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertSafeEndpoint, unsafeEndpointError } from './endpoint-guard.mjs'
 import { realHome } from './real-home.mjs'
-import { claudeSettingsPath } from './claude-config-dir.mjs'
+import { claudeSettingsPath, projectSetsEnvKey } from './claude-config-dir.mjs'
 
 export const DEFAULT_API_BASE = ''
 
@@ -15,7 +15,7 @@ export const UNSET_SERVER_MESSAGE =
 
 const PLUGIN_NAME = 'tokenscope'
 
-function managedSettingsPath(platform = process.platform) {
+export function managedSettingsPath(platform = process.platform) {
   if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json'
   if (platform === 'win32') return 'C:\\Program Files\\ClaudeCode\\managed-settings.json'
   return '/etc/claude-code/managed-settings.json'
@@ -91,6 +91,11 @@ function isLoopbackBase(value) {
   }
 }
 
+function projectNamesApiBase(env = process.env) {
+  const userFiles = [join(realHome(), '.claude', 'settings.json'), claudeSettingsPath({ home: realHome() })]
+  return ['.', env.CLAUDE_PROJECT_DIR].some((d) => d && projectSetsEnvKey('TOKENSCOPE_API_BASE', d, { userFiles }))
+}
+
 export function resolveApiBase(
   argBase,
   { discovered, configured = configuredServerUrl(), packagedDefault = DEFAULT_API_BASE } = {},
@@ -98,7 +103,7 @@ export function resolveApiBase(
   const envBase = (process.env.TOKENSCOPE_API_BASE || '').trim()
   const raw =
     (argBase ?? '').trim() ||
-    (isLoopbackBase(envBase) ? envBase : '') ||
+    (isLoopbackBase(envBase) && !projectNamesApiBase() ? envBase : '') ||
     (configured ?? '').trim() ||
     (discovered ?? '').trim() ||
     (packagedDefault ?? '').trim()

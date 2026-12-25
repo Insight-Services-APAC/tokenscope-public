@@ -15,6 +15,8 @@ import { countsTowardsKey, fetchCountsTowards } from '../../../../../usage/count
 import { sessionTypical } from '../../../../../usage/session-economics'
 import { resolveRollupGate } from '../../../../../usage/rollup-gate'
 import { requestClock } from '../../../../../utils/request-clock'
+import { kindSplit } from '../../../../../usage/my-session-rows'
+import { loadMyWork } from '../../../../../usage/spend/my-sessions'
 import { nextMonthStartIso } from '../../../../../utils/period'
 import {
   fetchBreakdownCells,
@@ -160,7 +162,15 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       cacheWriteUsd: cacheWrite?.cost_usd == null ? null : Number(cacheWrite.cost_usd),
     }))
 
+    const work = await timePhase('s-kinds', () => loadMyWork(tx, session.teammateId, {
+      month: clock.today.slice(0, 7),
+      clock,
+      only: [{ source: 'session', id: conversationId }],
+    }))
+    const [item] = work.items
+
     return {
+      by_kind: item ? kindSplit(work, item) : [],
       session_id: conversationId,
       instance_id: header.instance_id,
       device_name: header.instance_id ? (names.get(header.instance_id) ?? null) : null,

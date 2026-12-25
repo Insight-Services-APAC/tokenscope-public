@@ -1,4 +1,4 @@
-import { defineEventHandler, getHeader } from 'h3'
+import { createError, defineEventHandler, getHeader } from 'h3'
 import { z } from 'zod'
 import { readValidated } from '../../../../utils/validated-body'
 import { requireRole, requireRegionScope } from '../../../../auth/rbac'
@@ -20,6 +20,10 @@ const Body = z.object({
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
+  // why(security): demo readers share this sign-in, and the text reaches other visitors' coding agents.
+  if (event.context.sharedDemo) {
+    throw createError({ statusCode: 403, statusMessage: 'This is a shared demo: the tagging guidance cannot be changed here.' })
+  }
   assertSameOrigin(event)
   const input = await readValidated(event, Body)
 

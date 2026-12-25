@@ -19,7 +19,7 @@ export async function getActiveOwnedCostCentreIds(db: Db, teammateId: string): P
     SELECT co.org_unit_id::text AS org_unit_id
     FROM cou_owner co
     JOIN org_unit ou ON ou.id = co.org_unit_id
-    WHERE co.teammate_id = ${teammateId}::uuid AND co.revoked_at IS NULL AND ou.retired_at IS NULL
+    WHERE co.teammate_id = ${teammateId}::uuid AND co.revoked_at IS NULL AND ou.retired_at IS NULL AND ou.is_cost_owning_unit
   `)
   return [...rows].map((r) => r.org_unit_id)
 }

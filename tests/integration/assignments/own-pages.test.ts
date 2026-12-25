@@ -8,6 +8,7 @@ import * as schema from '../../../drizzle/schema'
 import type { Session } from '../../../server/utils/auth'
 import usageGet from '../../../server/api/v1/me/usage.get'
 import homeGet from '../../../server/api/v1/me/home.get'
+import { getMyUsage } from '../../../server/utils/me-queries'
 
 let t: TestDb
 let region = ''
@@ -323,8 +324,9 @@ describe('Home', () => {
     const a = await home('dev')
     expect(a.total_cost_usd).toBe('80.00')
     expect(a.assigned_cost_usd).toBe('40.00')
-    expect(a.total_allocation_usd).toBe('1000.00')
-    expect(Number(a.total_quota_usd) - Number(a.base_allowance_usd)).toBeCloseTo(1000, 2)
+    const summary = await getMyUsage(t.db as never, session('dev').teammateId)
+    expect(summary.total_allocation_usd).toBe('1000.00')
+    expect(Number(summary.total_quota_usd) - Number(summary.base_allowance_usd)).toBeCloseTo(1000, 2)
     expect(a.headline.mtd_usd).toBe('80.00')
     expect(a.headline.quota.counted).toMatchObject({ usd: '40.00', assigned_usd: '40.00' })
   })

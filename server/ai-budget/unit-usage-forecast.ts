@@ -2,7 +2,7 @@
 
 // why(invariant): every day up to clock.settledThrough is settled and a day with no usage is a real zero. Per tool, forecast is the month's spend plus the mean of the 14 days ending at the settled day times the days after it; a still-filling day is drawn partial and never counted. No usage in the days read gives no forecast.
 
-// why(invariant): Microsoft 365 credits with no price are found on the very rows the spend is summed from (ccRollupFrom and ccRollupClamp), by the burn's own unpriced test (m365UnpricedCreditsSql), so the head and the burn agree on which unit a person's credits belong to. Completeness is judged apart: this month's actuals (an unpriced day makes the spend a lower bound: no forecast, no pass day), the 14 days the forecast reads (an unpriced day there gives no forecast, the spend stands), and last month's chart line (disclosed, and suppresses nothing of this month).
+// why(invariant): usage with no price, on any tool, is found on the very rows the spend is summed from (ccRollupFrom and ccRollupClamp), so the head and the burn agree on which unit it belongs to. Completeness is judged apart: this month's actuals (an unpriced day makes the spend a lower bound: no forecast, no pass day), the 14 days the forecast reads (an unpriced day there gives no forecast, the spend stands), and last month's chart line (disclosed, and suppresses nothing of this month).
 
 // why(rbac): scope is the one unit id written into the SQL by the burn's own helpers; the caller clamps the id to the viewer's units. The budget is the figure the burn panel compares to (fetchCostCentreAllocation).
 
@@ -11,13 +11,14 @@ import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { BUDGET_TOOLS } from '../../shared/schemas/ai-budget'
 import { shiftUtcDay, utcDaysInMonth, type ServerClock } from '../../shared/reports/clock'
-import { CODEX_TOOL, OPENAI_LANE } from '../../shared/usage/openai-surface'
-import { M365_COPILOT_TOOL, m365IncompleteNote } from '../../shared/usage/microsoft-surface'
+import { CODEX_LABEL, CODEX_TOOL, OPENAI_LANE, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import type { UnitForecastDay } from '../../shared/ai-budget/unit-forecast'
 import type { UnitOpeningTool, UsageToolKey } from '../../shared/ai-budget/unit-opening'
 import { ccRollupClamp, ccRollupFrom, fetchCostCentreAllocation } from '../reporting/cost-centres'
 import { CLAUDE_TOOLS, GITHUB_TOOLS } from '../reporting/vendor-split'
 import { m365UnpricedCreditsSql } from '../usage/m365-lane'
+import { rollupUnpriced } from '../usage/spend/unpriced'
 import { addMonths } from './forecast-loader'
 import { calendarMonthWindow } from '../utils/period'
 
@@ -30,6 +31,8 @@ export interface UsageDay {
   tool: UsageToolKey
   usd: number
   unpricedCredits?: number
+  // why(invariant): above 0 when the row holds usage with no price of any kind; credits or tokens, so only its being above 0 is read.
+  unpriced?: number
 }
 
 export interface UsageMonth {
@@ -59,14 +62,15 @@ export const usageToolCase = sql`CASE WHEN u.tool IN (${CLAUDE_TOOLS}) THEN 'ant
 
 // why(rbac): one unit id, written into the SQL by the burn's own clamp.
 export async function readUnitUsageDays(tx: Tx, unitId: string, w: { from: string; to: string }): Promise<UsageDay[]> {
-  const rows = await tx.execute<{ day: string; tool: UsageToolKey; usd: string; unpriced: string }>(sql`
+  const rows = await tx.execute<{ day: string; tool: UsageToolKey; usd: string; credits_unpriced: string; unpriced: string }>(sql`
     SELECT u.day::text AS day, ${usageToolCase} AS tool, SUM(u.cost_usd)::text AS usd,
-           COALESCE(SUM(${m365UnpricedCreditsSql(sql`u.day`)}), 0)::text AS unpriced
+           COALESCE(SUM(${m365UnpricedCreditsSql(sql`u.day`)}), 0)::text AS credits_unpriced,
+           COALESCE(SUM(${rollupUnpriced('u')}), 0)::text AS unpriced
       FROM ${ccRollupFrom(unitId)}
      WHERE ${ccRollupClamp(unitId)} AND u.day >= ${w.from}::date AND u.day < ${w.to}::date
      GROUP BY 1, 2
      ORDER BY 1, 2`)
-  return [...rows].map((r) => ({ day: r.day, tool: r.tool, usd: Number(r.usd), unpricedCredits: Number(r.unpriced) }))
+  return [...rows].map((r) => ({ day: r.day, tool: r.tool, usd: Number(r.usd), unpricedCredits: Number(r.credits_unpriced), unpriced: Number(r.unpriced) }))
 }
 
 // why(invariant): only days up to the settled day are read as actual; the days left for the forecast are every day after it, so a still-filling day is forecast, never counted.
@@ -82,21 +86,27 @@ export function buildUsageMonth(a: { clock: ServerClock; rows: readonly UsageDay
   const rows = a.rows.filter((r) => r.day <= st)
 
   const byDay = new Map<string, number>()
-  const tools = new Map<UsageToolKey, { spent: number; recent: number; inMonth: boolean }>()
+  const tools = new Map<UsageToolKey, { spent: number; recent: number; inMonth: boolean; floor: boolean }>()
   const meanFrom = shiftUtcDay(st, -(FORECAST_MEAN_DAYS - 1))
   for (const r of rows) {
     byDay.set(r.day, (byDay.get(r.day) ?? 0) + r.usd)
-    const t = tools.get(r.tool) ?? { spent: 0, recent: 0, inMonth: false }
+    const t = tools.get(r.tool) ?? { spent: 0, recent: 0, inMonth: false, floor: false }
     if (r.day >= firstOfCur) {
       t.spent += r.usd
       t.inMonth = true
+      if ((r.unpricedCredits ?? 0) > 0 || (r.unpriced ?? 0) > 0) t.floor = true
     }
     if (r.day >= meanFrom) t.recent += r.usd
     tools.set(r.tool, t)
   }
 
-  const noteOf = (inWindow: (d: string) => boolean): string | null =>
-    m365IncompleteNote([...new Set(a.rows.filter((r) => (r.unpricedCredits ?? 0) > 0 && r.day <= st && inWindow(r.day)).map((r) => r.day.slice(0, 7)))].sort())
+  const noteOf = (inWindow: (d: string) => boolean): string | null => {
+    const months = (of: (r: UsageDay) => boolean) => [...new Set(a.rows.filter((r) => r.day <= st && inWindow(r.day) && of(r)).map((r) => r.day.slice(0, 7)))].sort().join(', ')
+    const credits = months((r) => (r.unpricedCredits ?? 0) > 0)
+    const rates = months((r) => (r.unpriced ?? 0) > 0 && !((r.unpricedCredits ?? 0) > 0))
+    const why = [credits && `no credit price for ${credits}`, rates && `no price for some ${CODEX_LABEL} usage in ${rates}`].filter(Boolean)
+    return why.length > 0 ? `dollars incomplete: ${why.join(' and ')}` : null
+  }
   const m365Incomplete = noteOf((d) => d >= firstOfCur)
   const forecastNote = m365Incomplete ?? noteOf((d) => d >= meanFrom)
   const lastMonthNote = noteOf((d) => d >= prevFirst && d < firstOfCur)
@@ -105,6 +115,8 @@ export function buildUsageMonth(a: { clock: ServerClock; rows: readonly UsageDay
   const forecastParts = TOOL_ORDER.filter((t) => tools.has(t.key)).map((t) => tools.get(t.key)!.spent + (tools.get(t.key)!.recent / FORECAST_MEAN_DAYS) * daysLeft)
   const forecastUsd = !forecastNote && forecastParts.length > 0 ? round2(forecastParts.reduce((x, y) => x + y, 0)) : null
 
+  // why(invariant): a month that leaves usage out is rounded down from the exact sum.
+  const monthCents = (n: number) => (m365Incomplete ? codexLowerBoundUsd(n) : round2(n))
   let run = 0
   let actualAtSettled = 0
   const days: UnitForecastDay[] = []
@@ -112,9 +124,9 @@ export function buildUsageMonth(a: { clock: ServerClock; rows: readonly UsageDay
     const d = `${cur}-${pad(n)}`
     if (n <= sT) run += byDay.get(d) ?? 0
     if (n === sT) actualAtSettled = run
-    days.push({ day: d, cumulativeActualUsd: n <= sT ? round2(run) : null, cumulativeForecastUsd: null, partial: n > sT && d <= clock.today })
+    days.push({ day: d, cumulativeActualUsd: n <= sT ? monthCents(run) : null, cumulativeForecastUsd: null, partial: n > sT && d <= clock.today })
   }
-  const spentUsd = round2(run)
+  const spentUsd = monthCents(run)
   if (forecastUsd !== null) {
     const total = Math.max(forecastUsd, actualAtSettled)
     for (const day of days) {
@@ -141,13 +153,13 @@ export function buildUsageMonth(a: { clock: ServerClock; rows: readonly UsageDay
   let prevRun = 0
   for (let n = 1; n <= prevLimit; n++) {
     prevRun += byDay.get(`${prev}-${pad(n)}`) ?? 0
-    lastMonthCumulative.push({ dayOfMonth: n, cumulativeUsd: round2(prevRun) })
+    lastMonthCumulative.push({ dayOfMonth: n, cumulativeUsd: lastMonthNote ? codexLowerBoundUsd(prevRun) : round2(prevRun) })
   }
 
   const byTool = TOOL_ORDER.filter((t) => tools.get(t.key)?.inMonth).map<UnitOpeningTool>((t) => ({
     tool: t.key,
     label: t.label,
-    usd: round2(tools.get(t.key)!.spent),
+    usd: (tools.get(t.key)!.floor ? codexLowerBoundUsd : round2)(tools.get(t.key)!.spent),
     estimated: t.key === 'microsoft',
     ...(t.key === OPENAI_LANE ? { basis: 'attributed' } : {}),
   }))

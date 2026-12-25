@@ -28,10 +28,11 @@ import {
   recordSettingsFile,
   recordIsolatedSettingsFile,
 } from './plugin-runtime.mjs'
-import { mergeClaudeSettings } from './env-builder.mjs'
+import { CONTENT_OFF_ENV, mergeClaudeSettings } from './env-builder.mjs'
 import { emitEnvLabel } from './statusline.mjs'
 import { assertSafeEndpoint, unsafeEndpointError } from './endpoint-guard.mjs'
 import { applyDesktopEnv, desktopRestartAdvice, isNearDesktopSession, isTrustedDesktopSession } from './desktop-env.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 // why(security): argv is model-composed under a prefix grant and this process spends a live single-use handoff code, so parsing is strict
 function parseArgs(argv) {
@@ -94,6 +95,7 @@ function buildClaudeDeviceEnv(claude, oauth) {
     CLAUDE_CODE_ENABLE_TELEMETRY: '1',
     OTEL_LOGS_EXPORTER: claude.OTEL_LOGS_EXPORTER ?? 'otlp',
     OTEL_METRICS_EXPORTER: claude.OTEL_METRICS_EXPORTER ?? 'none',
+    ...CONTENT_OFF_ENV,
     OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: claude.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT ?? '',
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: claude.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL ?? 'http/protobuf',
     OTEL_RESOURCE_ATTRIBUTES: claude.OTEL_RESOURCE_ATTRIBUTES ?? '',
@@ -463,6 +465,7 @@ function desktopSetupStep(
 }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   main().catch((err) => {
     console.error('[tokenscope] Fatal:', err.message)
     process.exit(1)

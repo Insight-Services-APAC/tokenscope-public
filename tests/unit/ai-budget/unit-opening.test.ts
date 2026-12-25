@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { LIVE_TOTAL_BASIS, askSummary, canSeeUnitLimits, chartAriaSentence, managerAskState, openingSentence, overBudgetLine, reminderSummary } from '../../../shared/ai-budget/unit-opening'
+import { LIVE_TOTAL_BASIS, askSummary, canSeeUnitLimits, chartAriaSentence, managerAskState, openingSentence, overBudgetLine, reminderSummary, toolUsdText } from '../../../shared/ai-budget/unit-opening'
 import { changeWindow, changesSentence, noProjectLine, toolMovers, usageChangesSentence } from '../../../server/ai-budget/unit-opening'
 import { allocateCents, backingSentence, fixOf } from '../../../server/ai-budget/unit-backing'
 import { buildUnitChart } from '../../../app/components/ai-budget/unit-chart-geometry'
@@ -94,7 +94,35 @@ describe('toolMovers', () => {
   })
 })
 
+describe('a month that leaves usage out', () => {
+  it('is over when the priced part alone is over the budget, and never says at least $0', () => {
+    const atLeast = 'no price for some usage'
+    expect(openingSentence({ ...base, spentUsd: 1400.5, forecastUsd: null, atLeast })).toContain('It is over the budget (no price for some usage).')
+    expect(openingSentence({ ...base, spentUsd: 1400, forecastUsd: null, atLeast })).toContain('Whether it is over cannot be said yet')
+    const chart = chartAriaSentence({ unitName: 'U', settledThrough: '2026-11-17', actualUsd: 0, forecastUsd: null, budgetUsd: null, lastMonthEndUsd: 0.5, lastMonthLowerBound: true, atLeast: true })
+    expect(chart).toContain('Unknown spend to 17 Nov.')
+    expect(chart).not.toContain('$0')
+  })
+  it('says each tool that lacks a price as a floor', () => {
+    expect(toolUsdText({ usd: 10.9 })).toBe('$11')
+    expect(toolUsdText({ usd: 10.9, unpriced: true })).toBe('at least $10')
+    expect(toolUsdText({ usd: 0, unpriced: true })).toBe('Unknown')
+  })
+  it('compares no tool, Codex included, over a window with usage that has no price', () => {
+    const row = { tool: 'openai' as const, now_usd: '0', then_usd: '500', unpriced_months: ['2026-10'] }
+    expect(toolMovers([row])).toEqual({ movers: [], incompleteNote: 'OpenAI Codex is not compared: no price for some usage in 2026-10.' })
+  })
+})
+
 describe('chartAriaSentence', () => {
+  it('rounds every "at least" amount down, and never says at least $0', () => {
+    const floor = 'the price is missing'
+    expect(openingSentence({ ...base, spentUsd: 950.99, forecastUsd: null, atLeast: floor })).toContain('has at least $950 of its')
+    expect(openingSentence({ ...base, spentUsd: 0.99, forecastUsd: null, atLeast: floor })).toBe('Unknown: what Unit A has spent so far this month, to 17 Nov, against its $1,400 budget (the price is missing).')
+    const s = chartAriaSentence({ unitName: 'U', settledThrough: '2026-11-17', actualUsd: 950.99, forecastUsd: null, budgetUsd: null, lastMonthEndUsd: 700.99, lastMonthLowerBound: true, atLeast: true })
+    expect(s).toContain('At least $950 spent to 17 Nov.')
+    expect(s).toContain('Last month reached at least $700.')
+  })
   it('leaves out what is missing', () => {
     expect(chartAriaSentence({ unitName: 'U', settledThrough: null, actualUsd: null, forecastUsd: null, budgetUsd: null, lastMonthEndUsd: null })).toBe(
       'Cumulative AI spend this month for U. No settled day yet.',

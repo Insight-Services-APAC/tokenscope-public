@@ -49,6 +49,7 @@ import { runSoftPurge } from './soft-purge'
 import { runVelocityWatch } from './velocity-watch'
 import { runFinopsNightly } from '../finops/nightly'
 import { runWentSilent } from './went-silent'
+import { runFeedbackGithub } from '../feedback/github/run'
 import { runAlertMail } from '../alerts/mail/run'
 import { runReadPathHealth } from './read-path-health'
 import { runGovernanceKeyBackfill } from './governance-key-backfill'
@@ -460,9 +461,10 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
   },
   {
     name: 'alert-mail',
-    run: (db) => runAlertMail(db),
+    // why(invariant): feedback goes first and never throws, so an answer read from GitHub is in this run and a fault with GitHub stops no email.
+    run: async (db) => ({ ...(await runFeedbackGithub(db)), ...(await runAlertMail(db)) }),
     recommendedCron: '*/15 * * * *',
-    description: 'Alert upkeep (expire notices, delete old cleared episodes), then queue and send the emails people opted into; no email when mail is not configured',
+    description: 'Alert upkeep (expire notices, delete old cleared episodes), then queue and send the emails people opted into; no email when mail is not configured. First, when an admin turned it on, feedback to and from GitHub (docs/design/ideas/in-app-feedback/SPEC.md)',
   },
   {
     name: 'went-silent',

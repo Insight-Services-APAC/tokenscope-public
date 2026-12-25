@@ -1,21 +1,31 @@
 <script setup lang="ts">
+import { computed, ref, useId } from 'vue'
 import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { REPO_TAG_COMMAND } from '#shared/projects/repo-tag-command'
 import type { GettingStarted } from '#shared/projects/getting-started'
 
-defineProps<{ strip: GettingStarted; projectName: string }>()
+const props = defineProps<{ strip: GettingStarted; projectName: string }>()
 const emit = defineEmits<{ 'open-members': []; 'open-budget': [] }>()
 
 const dollars = (s: string) => s.replace(/\$(\d+(?:\.\d+)?)/g, (_m, n: string) => fmtUsd(n))
 const days = (s: string) => s.replace(/(\d{4}-\d{2}-\d{2})/g, (_m, d: string) => fmtUtcDay(d))
 const words = (s: string) => dollars(days(s))
+const done = computed(() => props.strip.checks.filter((c) => c.ok).length)
+const open = ref(false)
+const stepsId = useId()
 </script>
 
 <template>
-  <section aria-labelledby="getting-started-h" data-testid="getting-started">
-    <UiCard>
-      <UiEyebrow id="getting-started-h">Getting started · day {{ strip.day }} of {{ strip.days }}</UiEyebrow>
-      <ul class="grid gap-3 mt-2 list-none p-0 m-0 sm:grid-cols-2 lg:grid-cols-4">
+  <section aria-labelledby="getting-started-h" class="rounded-2xl bg-white px-4 py-2.5 sm:px-5" style="box-shadow: var(--shadow-kit)" data-testid="getting-started">
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+      <h2 id="getting-started-h" class="m-0 text-[14px] font-bold text-carbon">Getting started</h2>
+      <p class="m-0 mr-auto text-[13px] text-carbon-2" data-testid="getting-started-count">{{ done }} of {{ strip.checks.length }} set up · day {{ strip.day }} of {{ strip.days }}</p>
+      <button type="button" class="text-[13px] font-semibold text-brand-harmony underline" :aria-expanded="open" :aria-controls="open ? stepsId : undefined" data-testid="getting-started-open" @click="open = !open">
+        {{ open ? 'Hide the steps' : 'Show the steps' }}
+      </button>
+    </div>
+    <div v-if="open" :id="stepsId">
+      <ul class="grid grid-cols-1 gap-3 mt-2 list-none p-0 m-0 sm:grid-cols-2 lg:grid-cols-4">
         <li
           v-for="c in strip.checks"
           :key="c.key"
@@ -55,6 +65,6 @@ const words = (s: string) => dollars(days(s))
         Shown to this project's managers for its first {{ strip.days }} UTC days, or until all four are done. Each check reads the
         live figures, so one that comes undone inside the window shows again.
       </p>
-    </UiCard>
+    </div>
   </section>
 </template>

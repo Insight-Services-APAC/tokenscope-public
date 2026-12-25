@@ -11,46 +11,13 @@ export const CHROME_READS: readonly EarlyRead[] = [
 ]
 
 export const HOME_READS: readonly EarlyRead[] = [
-  { url: '/api/v1/me/instances', query: { limit: 500, spend: 'none' } },
   { url: '/api/v1/me/assignments' },
   { url: '/api/v1/me/default-project' },
   { url: '/api/v1/me/reporting-lines', query: { axis: 'manager' } },
 ]
 
-export const USAGE_READS: readonly EarlyRead[] = [
-  { url: '/api/v1/me/assignments' },
-  { url: '/api/v1/me/default-project' },
-]
-
-export const USAGE_WINDOW_READS: readonly EarlyRead[] = [
-  { url: '/api/v1/me/reporting-lines', query: { axis: 'manager' } },
-]
-
-export const AI_BUDGET_READ: EarlyRead = { url: '/api/v1/me/ai-budget' }
-
-export const M365_MY_USAGE_READ: EarlyRead = { url: '/api/v1/me/m365' }
-export const M365_BALANCE_READ: EarlyRead = { url: '/api/v1/me/m365/balance' }
-
-const WINDOW_PARAMS = ['month', 'from', 'to'] as const
-
-export interface EarlyContext {
-  search?: string
-  features?: readonly string[]
-}
-
-// why(perf): My usage's window reads carry the chosen month or range, so they start early only on the default window, where the request is known exactly; any other window fetches as before.
-function usageReads(ctx: EarlyContext): EarlyRead[] {
-  const params = new URLSearchParams(ctx.search ?? '')
-  const m365 = ctx.features?.includes('m365-copilot') === true
-  // why(invariant): the tool table and the card it mounts ask for the same Microsoft 365 read with the page's window, so it starts early only on the default one.
-  if (WINDOW_PARAMS.some((p) => params.has(p))) {
-    return m365 ? [...USAGE_READS, M365_BALANCE_READ, M365_MY_USAGE_READ] : [...USAGE_READS]
-  }
-  const reads = [...USAGE_READS, ...USAGE_WINDOW_READS]
-  if (ctx.features?.includes('ai-budget')) reads.push(AI_BUDGET_READ)
-  if (m365) reads.push(M365_BALANCE_READ, { ...M365_MY_USAGE_READ, takers: 2 })
-  return reads
-}
+// why(perf): the month read is rendered by the server and the list depends on the screen, so only the home figures can start early.
+export const USAGE_READS: readonly EarlyRead[] = [{ url: '/api/v1/me/home' }]
 
 export const EARLY_FETCH_TTL_MS = 10_000
 
@@ -87,12 +54,12 @@ export function earlyKey(url: string, query?: Record<string, unknown>): string {
 
 export const LAYOUTLESS_PATHS: readonly string[] = ['/login', '/mail/stop', '/oauth/authorize']
 
-export function earlyReadsFor(path: string, signedIn: boolean, ctx: EarlyContext = {}): readonly EarlyRead[] {
+export function earlyReadsFor(path: string, signedIn: boolean): readonly EarlyRead[] {
   if (!signedIn) return []
   const bare = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
   if (LAYOUTLESS_PATHS.includes(bare)) return []
   if (bare === '/') return [...CHROME_READS, ...HOME_READS]
-  if (bare === '/usage') return [...CHROME_READS, ...usageReads(ctx)]
+  if (bare === '/usage') return [...CHROME_READS, ...USAGE_READS]
   return CHROME_READS
 }
 

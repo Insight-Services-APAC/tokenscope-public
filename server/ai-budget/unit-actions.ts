@@ -36,8 +36,8 @@ export async function unitActor(tx: Tx, session: Pick<Session, 'teammateId' | 'r
   if (isPlatformAdmin(session.role)) return 'platform-admin'
   const [row] = [
     ...(await tx.execute<{ owner: boolean }>(sql`
-      SELECT EXISTS (SELECT 1 FROM cou_owner co
-                      WHERE co.org_unit_id = ${unit.id}::uuid AND co.teammate_id = ${session.teammateId}::uuid AND co.revoked_at IS NULL) AS owner`)),
+      SELECT EXISTS (SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
+                      WHERE bu.is_cost_owning_unit AND bu.retired_at IS NULL AND co.org_unit_id = ${unit.id}::uuid AND co.teammate_id = ${session.teammateId}::uuid AND co.revoked_at IS NULL) AS owner`)),
   ]
   if (row?.owner) return 'owner'
   if (session.role === 'admin' && session.regionId === unit.regionId) return 'region-admin'
@@ -61,8 +61,8 @@ export async function visibleProjectIds(
     SELECT p.id::text AS id, p.region_id::text AS region_id,
            (EXISTS (SELECT 1 FROM project_assignment pa
                      WHERE pa.project_id = p.id AND pa.teammate_id = ${session.teammateId}::uuid AND pa.effective @> ${at}::timestamptz)
-            OR EXISTS (SELECT 1 FROM cou_owner co
-                        WHERE co.org_unit_id = p.cost_owning_unit_id AND co.teammate_id = ${session.teammateId}::uuid AND co.revoked_at IS NULL)) AS seen
+            OR EXISTS (SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
+                        WHERE bu.is_cost_owning_unit AND bu.retired_at IS NULL AND co.org_unit_id = p.cost_owning_unit_id AND co.teammate_id = ${session.teammateId}::uuid AND co.revoked_at IS NULL)) AS seen
       FROM project p WHERE p.id = ANY(${sql.param([...projectIds])}::uuid[])`)
   return new Set([...rows].filter((r) => r.seen || isProjectAdmin(session, r.region_id)).map((r) => r.id))
 }
@@ -178,7 +178,7 @@ export async function remindUntagged(
   const sender = senderName(session)
   const r = await notifyMany(tx, 'sent-to-you', people, `tagging-reminder:${clock.today}`, {
     line: `${sender} asks you to put your AI work on a project. Some of your work this month is on no project.`,
-    href: '/#worklist',
+    href: '/?sort=project',
     sentByName: sender,
     sentById: session.teammateId,
     aboutKind: 'unit-tagging-reminder',

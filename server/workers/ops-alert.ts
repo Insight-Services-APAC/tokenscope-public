@@ -531,7 +531,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
     })
   } else {
     const failing = network.value.records.filter(
-      (r) => r.expectPrivate && FAILING_NET_VERDICTS.has(r.verdict),
+      (r) => (r.expectPrivate || r.category === 'data-plane') && FAILING_NET_VERDICTS.has(r.verdict),
     )
     if (failing.length > 0) {
       observations.set(OPS_ALERT_CONDITION.probeNetwork, {

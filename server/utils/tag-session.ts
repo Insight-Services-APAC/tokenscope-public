@@ -16,8 +16,12 @@ import {
   sessionTagCells,
   type SessionCell,
 } from '../usage/own-choice'
+import { codexMissingRate } from '../usage/codex-pricing'
+import { rateCardToolsSql, sessionPriceMayBeMissingSql } from '../../shared/usage/provider-capabilities'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
+
+export const NO_RECORD_TYPE = 'https://tokenscope.example.com/errors/no-record'
 
 const AR_ON_LADDER = onLadderSql(sql`ar.project_id`, sql`ar.project_basis`)
 
@@ -49,19 +53,26 @@ export interface TagResult {
 }
 
 // why(invariant): a whole-session correction wins over every stretch except one a person set; clearing it hands the rows back to the stretch holding their timestamp, and a row in no stretch goes null as before.
-async function setSessionActivity(tx: Tx, teammateId: string, conversationId: string, activityVal: string | null): Promise<void> {
+// why(invariant): `ownToo` is the person correcting the whole session they see as one: their newest choice also replaces their own earlier labels, on the rows and on the stretches that place later rows.
+async function activityWrite(tx: Tx, teammateId: string, conversationId: string, activityVal: string | null, ownToo: boolean) {
   const stretchOf = (column: SQL) => sql`(
     SELECT ${column} FROM work_stretch ws
      WHERE ws.claude_session_id = ar.claude_session_id AND ws.teammate_id = ar.teammate_id
        AND ws.ts_from <= ar.ts_event
      ORDER BY ws.ts_from DESC, ws.created_at DESC LIMIT 1)`
-  const activity = activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.activity`)} END` : sql`${activityVal}`
-  const useCase = activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.use_case`)} END` : sql`NULL`
-  await tx.execute(sql`
-    UPDATE attribution_record ar SET activity = ${activity}, use_case = ${useCase}, ts_recorded = now()
-     WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
-       AND ar.work_source IS DISTINCT FROM 'person'
-  `)
+  if (ownToo) {
+    // why(invariant): a stretch with no activity is only ever detection's, so a cleared label stops being the person's.
+    await tx.execute(sql`
+      UPDATE work_stretch SET activity = ${activityVal}, use_case = NULL,
+             source = CASE WHEN ${activityVal}::text IS NULL THEN 'detection' ELSE source END
+       WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid AND source = 'person'`)
+  }
+  return {
+    activity: activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.activity`)} END` : sql`${activityVal}`,
+    useCase: activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.use_case`)} END` : sql`NULL`,
+    source: ownToo && activityVal === null ? sql`CASE WHEN ar.work_source = 'person' THEN 'detection' ELSE ar.work_source END` : null,
+    rows: ownToo ? sql`TRUE` : sql`ar.work_source IS DISTINCT FROM 'person'`,
+  }
 }
 
 export async function tagSessionTx(
@@ -72,6 +83,7 @@ export async function tagSessionTx(
   opts: {
     actorSystem: string
     clientId?: string | null
+    ownToo?: boolean
   },
 ): Promise<TagResult> {
   const { setProject, projectVal, setActivity, activityVal } = axes
@@ -86,7 +98,7 @@ export async function tagSessionTx(
     WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
   `)
   if (!owned || Number(owned.n) === 0) {
-    throw createError({ statusCode: 403, statusMessage: 'Session does not belong to you, or is not recorded yet' })
+    throw createError({ statusCode: 403, statusMessage: 'Session does not belong to you, or is not recorded yet', data: { type: NO_RECORD_TYPE } })
   }
 
   const [assignment] = await tx.execute<{
@@ -166,25 +178,35 @@ export async function tagSessionTx(
     cou = p.cost_owning_unit_id
   }
 
+  if (!setProject && assignment?.dismissed) await releaseSessionsToLadder(tx, teammateId, [conversationId])
+  const label = setActivity ? await activityWrite(tx, teammateId, conversationId, activityVal, opts.ownToo === true) : null
+  // why(perf): both axes are one write of the session's rows; each column keeps its value on a row its own axis does not move.
+  const moves = sql`(NOT EXISTS (SELECT 1 FROM project px WHERE px.id = ar.project_id AND ${endedProjectExpr('px')}) ${notFrozenCellsSql(frozenCells)})`
+  const sets: SQL[] = []
+  const touched: SQL[] = []
+  const only = (when: SQL, value: SQL, column: string) => sql`${sql.raw(column)} = CASE WHEN ${when} THEN ${value} ELSE ar.${sql.raw(column)} END`
   if (setProject) {
-    const notFrozen = notFrozenCellsSql(frozenCells)
-    await tx.execute(sql`
-      UPDATE attribution_record ar
-         SET project_id = ${projectVal}::uuid, cost_owning_unit_id = ${cou}::uuid,
-             project_basis = ${projectVal === null ? 'person-none' : 'person-tag'},
-             ts_recorded = now()
-       WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
-         AND NOT EXISTS (
-           SELECT 1 FROM project px
-            WHERE px.id = ar.project_id AND ${endedProjectExpr('px')}
-         )
-         ${notFrozen}
-    `)
-    await rebuildSpanWhereAssigned(tx, teammateId, movableCells.map((c) => c.day))
-  } else if (assignment?.dismissed) {
-    await releaseSessionsToLadder(tx, teammateId, [conversationId])
+    sets.push(
+      only(moves, sql`${projectVal}::uuid`, 'project_id'),
+      only(moves, sql`${cou}::uuid`, 'cost_owning_unit_id'),
+      only(moves, sql`${projectVal === null ? 'person-none' : 'person-tag'}`, 'project_basis'),
+    )
+    touched.push(moves)
   }
-  if (setActivity) await setSessionActivity(tx, teammateId, conversationId, activityVal)
+  if (label) {
+    sets.push(only(label.rows, label.activity, 'activity'), only(label.rows, label.useCase, 'use_case'))
+    // why(invariant): a cleared label stops being a personal one on the row, as on its stretch, so a later choice for the session reaches it.
+    if (label.source) sets.push(only(label.rows, label.source, 'work_source'))
+    touched.push(label.rows)
+  }
+  if (sets.length > 0) {
+    await tx.execute(sql`
+      UPDATE attribution_record ar SET ${sql.join(sets, sql`, `)}, ts_recorded = now()
+       WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
+         AND (${sql.join(touched, sql` OR `)})
+    `)
+  }
+  if (setProject) await rebuildSpanWhereAssigned(tx, teammateId, movableCells.map((c) => c.day))
 
   const finalProject = setProject ? projectVal : currentProject
   const finalNoProject = setProject ? projectVal === null : (assignment?.no_project ?? false)
@@ -248,6 +270,8 @@ export type MoveSource = {
   display_name: string | null
   usd: string
   credits: string
+  // why(invariant): some of this source's usage has no price, so it moves whatever its amount reads and the amount is a floor.
+  unpriced?: boolean
 }
 
 export interface SessionMovePreview {
@@ -317,9 +341,10 @@ export async function previewSessionMove(
 
   const cells = m365
     ? sql`SELECT ${M365_TOOL}::text AS tool, ${m365.day}::date AS day, ${m365.project_id}::uuid AS project_id,
-                 ${m365.basis}::text AS basis, 0::numeric AS usd, ${m365.credits}::numeric AS credits`
+                 ${m365.basis}::text AS basis, 0::numeric AS usd, ${m365.credits}::numeric AS credits, FALSE AS unpriced`
     : sql`SELECT ar.tool AS tool, (ar.ts_event AT TIME ZONE 'UTC')::date AS day, ar.project_id AS project_id,
-                 ar.project_basis AS basis, SUM(ar.cost_usd) AS usd, 0::numeric AS credits
+                 ar.project_basis AS basis, SUM(ar.cost_usd) AS usd, 0::numeric AS credits,
+                 bool_or(${codexMissingRate} IS TRUE OR (ar.cost_usd = 0 AND ar.tokens > 0 AND ar.tool IN (${sessionPriceMayBeMissingSql()}) AND ar.tool NOT IN (${rateCardToolsSql()}))) AS unpriced
             FROM attribution_record ar
            WHERE ar.claude_session_id = ${sessionId} AND ar.teammate_id = ${teammateId}::uuid
              AND NOT EXISTS (
@@ -328,7 +353,8 @@ export async function previewSessionMove(
              )
              ${notFrozenCellsSql(frozenCells)}
            GROUP BY 1, 2, 3, 4`
-  const sources = [...(await tx.execute<MoveSource>(moveSourcesSql(teammateId, cells, toProjectId)))]
+  const rows = [...(await tx.execute<MoveSource>(moveSourcesSql(teammateId, cells, toProjectId)))]
+  const sources = rows.map(({ unpriced, ...source }): MoveSource => (unpriced ? { ...source, unpriced } : source))
   return { to, sources, moves_off_budget: sources.some((s) => s.project_id !== null) }
 }
 
@@ -340,26 +366,26 @@ function moveSourcesSql(teammateId: string, cells: SQL, toProjectId: string | nu
   return sql`
     WITH cells AS (${cells}),
     parts AS (
-      SELECT c.project_id, c.usd, c.credits FROM cells c WHERE c.project_id IS NOT NULL
+      SELECT c.project_id, c.usd, c.credits, c.unpriced FROM cells c WHERE c.project_id IS NOT NULL
       UNION ALL
-      SELECT NULL::uuid, c.usd, c.credits FROM cells c
+      SELECT NULL::uuid, c.usd, c.credits, c.unpriced FROM cells c
        WHERE c.project_id IS NULL AND c.basis IS NOT DISTINCT FROM 'person-none'
       UNION ALL
-      SELECT sh.project_id, c.usd * sh.pct / 100, c.credits * sh.pct / 100
+      SELECT sh.project_id, c.usd * sh.pct / 100, c.credits * sh.pct / 100, c.unpriced
         FROM cells c
        CROSS JOIN LATERAL ${ladderSharesSql(teammate, sql`c.tool`, sql`c.day`)} sh
        WHERE ${onLadder} AND sh.live
       UNION ALL
-      SELECT NULL::uuid, c.usd * ${unplaced}, c.credits * ${unplaced}
+      SELECT NULL::uuid, c.usd * ${unplaced}, c.credits * ${unplaced}, c.unpriced AND ${unplaced} <> 0
         FROM cells c
        WHERE ${onLadder}
     )
     SELECT pt.project_id::text AS project_id, fp.display_name,
-           SUM(pt.usd)::text AS usd, SUM(pt.credits)::text AS credits
+           SUM(pt.usd)::text AS usd, SUM(pt.credits)::text AS credits, bool_or(pt.unpriced) AS unpriced
       FROM parts pt
       LEFT JOIN project fp ON fp.id = pt.project_id
      WHERE pt.project_id IS DISTINCT FROM ${toProjectId}::uuid
      GROUP BY pt.project_id, fp.display_name
-    HAVING SUM(pt.usd) <> 0 OR SUM(pt.credits) <> 0
+    HAVING SUM(pt.usd) <> 0 OR SUM(pt.credits) <> 0 OR bool_or(pt.unpriced)
      ORDER BY SUM(pt.usd) DESC, SUM(pt.credits) DESC, pt.project_id NULLS LAST`
 }

@@ -128,6 +128,7 @@ const reportsChargeback = (canDrill = false): ReportsProjectChargebackResponse =
 })
 
 const STUBS = {
+  teleport: true,
   ProjectAssignmentsCard: true,
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -174,6 +175,9 @@ async function mountPage(opts: MountOpts) {
   vi.stubGlobal('fmtTimeAgo', fmtTimeAgo)
   vi.stubGlobal('fmtUtcDay', fmtUtcDay)
   vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref(null), refresh: vi.fn() }))
+  // why(invariant): with no observer the lower half of the page counts as seen at once.
+  vi.stubGlobal('IntersectionObserver', undefined)
+  vi.stubGlobal('useCookie', () => ref(null))
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {} }))
   vi.stubGlobal('useRouter', () => ({ replace: vi.fn() }))
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: T1 }), ensure: async () => {} }))
@@ -214,15 +218,19 @@ async function mountPage(opts: MountOpts) {
     components: { ProjectPage },
     template: '<Suspense><ProjectPage /></Suspense>',
   })
-  const stubs = opts.outlook ? { ...STUBS, ProjectOutlook: { template: '<div data-testid="project-outlook" />' } } : STUBS
+  const stubs = opts.outlook ? { ...STUBS, ProjectOutlook: { template: '<div data-testid="project-outlook" />' }, ProjectBudgetCard: { template: '<div data-testid="project-outlook" />' }, ProjectHeadingCard: true } : STUBS
   const w = mount(Parent, { global: { stubs, mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo } } })
+  await flushPromises()
+  // why(invariant): the people and their sessions are one press away, in a drawer.
+  const people = w.find('[data-testid="open-people"]')
+  if (people.exists()) await people.trigger('click')
   await flushPromises()
   const queryOf = (k: 'member' | 'reports') => (queries[k] as unknown as { value: Record<string, unknown> }).value
   return { w, laneRef, queryOf, readReports }
 }
 
 const openMore = (w: VueWrapper) => w.find('[data-testid="project-more"]').trigger('click')
-const captionOf = (w: VueWrapper) => w.find('button[aria-label="About these figures"] + [data-testid="info-dot-popover"]').text()
+const captionOf = (w: VueWrapper) => w.find('[data-testid="lane-caption"]').text()
 const PROJECT_FRAME = { kind: 'project', from: '2026-06-01', to: '2026-12-31', today: '2026-08-15', since_label: 'since 1 June' }
 
 const MEMBER_USAGE_ONLY = ['project-outlook', 'velocity-flag', 'project-people', 'untagged-pressure']
@@ -234,6 +242,7 @@ afterEach(() => {
 describe('/projects/[code]: the lens toggle', () => {
   it('renders the toggle at member depth, attributed by default, with the project caption beside it', async () => {
     const { w } = await mountPage({ member: memberUsage() })
+    await openMore(w)
     expect(w.find('[data-testid="lane-toggle"]').exists()).toBe(true)
     expect(w.find('[data-testid="lane-usage"]').attributes('aria-pressed')).toBe('true')
     expect(captionOf(w)).toContain(PROJECT_LENS_COPY.usage.caption)
@@ -242,6 +251,7 @@ describe('/projects/[code]: the lens toggle', () => {
   it('a click requests the chargeback lane, and the fetch query carries it', async () => {
     const { w, laneRef, queryOf } = await mountPage({ member: memberUsage() })
     expect(queryOf('member').lane).toBe('usage')
+    await openMore(w)
     await w.find('[data-testid="lane-chargeback"]').trigger('click')
     expect(laneRef.value).toBe('chargeback')
     expect(queryOf('member').lane).toBe('chargeback')
@@ -251,6 +261,7 @@ describe('/projects/[code]: the lens toggle', () => {
     const legacy = memberUsage()
     delete legacy.lane
     const { w } = await mountPage({ member: legacy, urlLane: 'chargeback' })
+    await openMore(w)
     expect(w.find('[data-testid="lane-usage"]').attributes('aria-pressed')).toBe('true')
     expect(w.find('[data-testid="proj-chargeback"]').exists()).toBe(false)
     expect(w.find('[data-testid="project-people"]').exists()).toBe(true)
@@ -268,6 +279,8 @@ describe('/projects/[code] member depth, usage lane', () => {
 describe('/projects/[code] member depth, chargeback lane', () => {
   it('shows the total with its settling label, the daily bars and the contributors', async () => {
     const { w } = await mountPage({ member: memberChargeback(), urlLane: 'chargeback' })
+    expect(w.find('[data-testid="project-under"]').text()).toContain('Chargeback view')
+    await openMore(w)
     expect(w.find('[data-testid="lane-chargeback"]').attributes('aria-pressed')).toBe('true')
     expect(captionOf(w)).toContain('Bill dollars split by what was tagged; untagged spend is on no project.')
     expect(w.find('[data-testid="proj-cb-total"]').text()).toBe('$123.45')
@@ -340,12 +353,10 @@ describe('/projects/[code]: budgets do not follow the reporting lens', () => {
     }
   })
 
-  it('a member gets Request more budget and its drawer under chargeback, as under usage', async () => {
+  it('a member gets Ask for budget and its drawer under chargeback, as under usage', async () => {
     for (const urlLane of ['usage', 'chargeback'] as const) {
       const member = urlLane === 'chargeback' ? memberChargeback() : memberUsage()
       const { w } = await mountPage({ member, urlLane })
-      expect(w.find('[data-testid="project-request-budget"]').exists(), urlLane).toBe(urlLane === 'usage')
-      await openMore(w)
       expect(w.findAll('[data-testid="project-request-budget"]'), urlLane).toHaveLength(1)
       expect(w.find('[data-testid="project-manage-open"]').exists(), urlLane).toBe(false)
       await w.find('[data-testid="project-request-budget"]').trigger('click')

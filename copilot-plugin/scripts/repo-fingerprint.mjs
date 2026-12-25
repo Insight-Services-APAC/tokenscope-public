@@ -1,7 +1,7 @@
 // SYNC NOTE: Auto-generated copy for standalone copilot-plugin distribution. Source: plugin/scripts/repo-fingerprint.mjs. Re-generate with: npm run sync:copilot-plugin
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { trustedGitPath } from './trusted-git.mjs'
+import { SAFE_GIT_FLAGS, safeGitEnv, trustedGitPath } from './trusted-git.mjs'
 
 // why(invariant): byte-for-byte mirror of shared/projects/repo-fingerprint.ts (plugins cannot import TypeScript); tests/unit/plugin/repo-fingerprint.test.ts runs both on the same inputs.
 export const DEFAULT_REPO_HOST = 'github.com'
@@ -56,13 +56,13 @@ function git(cwd, args, run) {
   if (!bin) return null
   try {
     return String(
-      run(bin, ['-c', 'core.fsmonitor=false', ...args], {
+      run(bin, [...SAFE_GIT_FLAGS, ...args], {
         cwd,
         timeout: GIT_TIMEOUT_MS,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+        env: safeGitEnv(),
       }),
     ).trim()
   } catch {

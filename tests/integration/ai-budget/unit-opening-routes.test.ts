@@ -1006,6 +1006,23 @@ describe('why the unit moved, and the billable share', () => {
     expect(h.billable!.months.at(-1)).toMatchObject({ billableUsd: 0, share: 0 })
     expect(h.billable!.months[0]!.share).toBeNull()
   })
+
+  it('Codex usage with no price flags its tool, the billable share and the tool changes, as Microsoft credits do', async () => {
+    await t.client`
+      INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, usage_provenance, basis, cost_usd, tokens, unpriced_tokens, unpriced_records, record_count)
+      SELECT '2026-11-06'::date, tm.id, tm.region_id, tm.org_unit_id, ${unitE}::uuid, ${billableProject}::uuid, 'codex', 'otel', 'own-tag', 0, 500, 500, 1, 991
+        FROM teammate tm WHERE tm.id = ${people[0]!}::uuid`
+    try {
+      const h = (await headGet(ev('platform', { ccId: unitE }))) as UnitOpeningHead
+      expect(h.byTool.find((x) => x.tool === 'openai')).toMatchObject({ unpriced: true })
+      expect(h.byTool.find((x) => x.tool === 'anthropic')).not.toHaveProperty('unpriced')
+      expect(h.billable!.months.at(-1)).toMatchObject({ share: null, incomplete: true })
+      const d = (await detailGet(ev('platform', { ccId: unitE }))) as UnitOpeningDetail
+      expect(d.changes.incompleteNote).toBe('OpenAI Codex is not compared: no price for some usage in 2026-11.')
+    } finally {
+      await t.client`DELETE FROM usage_rollup_daily WHERE record_count = 991`
+    }
+  })
 })
 
 describe('why the unit moved: cache reads are not use (issue 1032)', () => {

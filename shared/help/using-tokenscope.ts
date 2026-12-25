@@ -148,7 +148,7 @@ export const HELP_WHAT_HAPPENS: HelpEntry[] = [
     id: 'i-use-a-personal-subscription',
     term: 'I use a personal subscription',
     body: [
-      'Declare it on My account for the Claude tool you pay for yourself. The usage stays visible in your Usage figures and is not flagged for having no company bill behind it. Declaring does not by itself change Chargeback.',
+      'Declare it on My account for the Claude tool, or Codex on a ChatGPT plan, that you pay for yourself. The usage stays visible in your Usage figures and is not flagged for having no company bill behind it. Declaring does not by itself change Chargeback.',
     ],
   },
 ]

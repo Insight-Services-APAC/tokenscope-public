@@ -11,6 +11,7 @@ import { isUntiedOid, tieRowToAccount } from '../../../../auth/ensure-real-ident
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
 import { ROLES, isRole, isUngrantableRole, roleLabel, type Role } from '../../../../../shared/auth/roles'
 import { revokeInteractiveCredentialsOf } from '../../../../auth/emit-revocation'
+import { refuseDemoReaderChange } from '../../../../auth/shared-demo'
 
 const Body = z.object({
   role: z.enum(ROLES),
@@ -56,6 +57,7 @@ export default defineEventHandler(async (event) => {
       })
     }
     await requireRegionScope(event, target.region_id)
+    refuseDemoReaderChange(event.context.sharedDemoReaders, target.email)
 
     if (!isRole(target.role)) {
       throw createError({

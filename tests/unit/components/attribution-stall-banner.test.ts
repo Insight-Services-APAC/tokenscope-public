@@ -23,7 +23,7 @@ describe('UiAttributionStallBanner', () => {
   it('a check that failed says so, and names no instant', () => {
     const w = mount(AttributionStallBanner, { props: { stall: { readFailed: true } } })
     expect(w.get('[data-testid="attribution-stall-banner"]').text()).toBe(
-      "Couldn't check whether all your usage has arrived. Recent spend may be missing from these figures.",
+      "Couldn't check whether all my usage has arrived. Recent spend may be missing from these figures.",
     )
   })
 

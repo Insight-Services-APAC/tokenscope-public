@@ -6,7 +6,7 @@ import { projectLastDaySql } from '../projects/end-date'
 import { allocateCents } from '../../shared/usage/allocate-cents'
 import { PROVIDER_CAPABILITIES, sourcesOfTool } from '../../shared/usage/provider-capabilities'
 import { SURFACE_SPLIT_TOOLS, placementBasisLateral, spendBySurface, type SurfacePersonDay } from './spend'
-import { liveOf } from './m365-lane'
+import { liveOf, rowLeavesOutPriceSql } from './m365-lane'
 import { codexMissingRate } from './codex-pricing'
 import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import {
@@ -235,7 +235,7 @@ export async function fetchBudgetSpendLines(
                u.tool, u.usage_provenance AS prov, (u.ts_event AT TIME ZONE 'UTC')::date AS day,
                u.basis AS vbasis, u.activity,
                SUM(u.cost_usd) AS usd, COALESCE(SUM(u.tokens), 0) AS tokens,
-               COALESCE(bool_or(u.unpriced_tokens > 0 OR u.unpriced_records > 0), FALSE) AS unpriced
+               COALESCE(bool_or(${rowLeavesOutPriceSql()}), FALSE) AS unpriced
           FROM ${LANE} u
           JOIN teammate t ON t.id = u.teammate_id
          WHERE ${laneOwnOnProjectSql(projectId, sql`u`)}

@@ -13,6 +13,10 @@ import { readClientVersionHeaders } from '../../../../utils/client-version'
 const SidSchema = z.string().uuid()
 
 export default defineEventHandler(async (event) => {
+  // why(security): a demo visitor is not an org member, so is never handed a token of the app's own Azure identity.
+  if (event.context.sharedDemo) {
+    throw createError({ statusCode: 403, statusMessage: 'This is a shared demo: it gives out no ingest token.' })
+  }
   const parsed = SidSchema.safeParse(getRouterParam(event, 'instanceId'))
   if (!parsed.success) {
     throw createError({ statusCode: 400, statusMessage: 'Invalid instance id' })

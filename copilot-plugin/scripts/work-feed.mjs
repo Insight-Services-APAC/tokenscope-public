@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, isAbsolute, join, normalize, relative } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { trustedGitPath } from './trusted-git.mjs'
+import { SAFE_GIT_FLAGS, safeGitEnv, trustedGitPath } from './trusted-git.mjs'
 import {
   applyReply,
   classifyCommand,
@@ -252,13 +252,13 @@ function git(cwd, args, run = execFileSync) {
   if (!bin) return null
   try {
     return String(
-      run(bin, ['-c', 'core.fsmonitor=false', ...args], {
+      run(bin, [...SAFE_GIT_FLAGS, ...args], {
         cwd,
         timeout: GIT_TIMEOUT_MS,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         windowsHide: true,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+        env: safeGitEnv(),
       }),
     ).trim()
   } catch {

@@ -1043,3 +1043,14 @@ describe('list_my_projects with an assignment (issue 676)', () => {
     expect(Object.keys(body)).toEqual(['projects'])
   })
 })
+
+describe('explain_spend: labels stored before invisible characters were refused', () => {
+  it('reach the agent without them', async () => {
+    await t.client`UPDATE attribution_record SET activity = ${'design\u{e0041}\u200b review'} WHERE teammate_id = ${teammateId}::uuid`
+    const client = await connectClient(bearerTeammate({ teammateId }))
+    const res = await client.callTool({ name: 'explain_spend', arguments: { project_code: 'MCP-ALPHA' } })
+    const body = parseToolJson(res) as { lines: Array<{ activities: Array<{ activity: string | null }> }> }
+    expect(body.lines.flatMap((l) => l.activities.map((a) => a.activity))).toContain('design review')
+    await client.close()
+  })
+})

@@ -60,6 +60,9 @@ param githubPat1 = readEnvironmentVariable('GH_PAT_1', '')
 param githubPat2 = readEnvironmentVariable('GH_PAT_2', '')
 param githubPat3 = readEnvironmentVariable('GH_PAT_3', '')
 param githubAppKey1 = readEnvironmentVariable('GH_APP_KEY_1', '')
+// The key of the App that sends in-app feedback to GitHub as issues: docs/FEEDBACK-GITHUB.md.
+// Set GH_APP_KEY_FEEDBACK on every apply: one without it takes the key away from the app.
+param githubAppKeyFeedback = readEnvironmentVariable('GH_APP_KEY_FEEDBACK', '')
 // DEPRECATED: the earlier, named GitHub secrets (and their GITHUB_* spelling).
 // Still read for now so a deployment that set them keeps reconciling under its
 // old credential names; CHANGELOG.md says how to move to the slots above and
@@ -76,6 +79,8 @@ param githubAppKeyPartnerDemo = readEnvironmentVariable('GH_APP_KEY_PARTNER_DEMO
 // Pin the public origin users see so self-URLs, CSRF, cookies and OAuth
 // metadata are right: (a) your hostname, (b) https://<frontDoorEndpointFqdn>.
 param appPublicOrigin = 'https://tokenscope.example.com'
+// (a) only: 2 assumes your own WAF appends to X-Forwarded-For; use 1 if it does not, or with (b).
+param trustedProxyHops = 2
 
 // ── Auth (Entra ID OIDC) ─────────────────────────────────────────────────
 param entraIdTenantId = ''

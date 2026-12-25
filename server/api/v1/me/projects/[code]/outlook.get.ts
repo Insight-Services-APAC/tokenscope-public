@@ -50,6 +50,8 @@ export default defineEventHandler(async (event): Promise<ProjectOutlookResponse>
         },
       })
     }
-    return loadProjectOutlook(tx, project, clock, memberCanDecide(session.teammateId, isProjectAdmin(session, project.region_id), clock.now), null, outlookWindow)
+    // why(rbac): the project page's own rule: a member is shown everyone, anyone else only themself.
+    const names = { everyone: project.access === 'member', viewer: session.teammateId }
+    return loadProjectOutlook(tx, project, clock, memberCanDecide(session.teammateId, isProjectAdmin(session, project.region_id), clock.now), null, outlookWindow, names)
   }, { isolationLevel: 'repeatable read' })
 })

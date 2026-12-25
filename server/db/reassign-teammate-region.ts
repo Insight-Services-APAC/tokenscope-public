@@ -5,6 +5,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { recordAuditEvent } from './audit'
 import { unplacedOrgUnitIdForRegion } from '../auth/placement-home'
 import { revokeInteractiveCredentialsOf } from '../auth/emit-revocation'
+import { refuseDemoReaderChange } from '../auth/shared-demo'
 import { followPlacement } from '../utils/device-lifecycle'
 import { stripProvenanceKeys } from '../reconciliation/placement-provenance'
 import { REGION_AUDIT_EVENT } from '../reconciliation/placement-manual'
@@ -16,6 +17,7 @@ export interface ReassignTeammateRegionOpts {
   regionId: string
   orgUnitId?: string
   caller: { teammateId: string }
+  demoReaders: readonly string[] | undefined
   batchId?: string | null
   auditContext?: Record<string, unknown>
   ipAddress?: string | null
@@ -40,6 +42,7 @@ export async function reassignTeammateRegion(
   `)
   const target = [...targetRows][0]
   if (!target) throw createError({ statusCode: 404, statusMessage: 'Teammate not found' })
+  refuseDemoReaderChange(opts.demoReaders, target.email)
   if (target.provisional) {
     throw createError({ statusCode: 422, statusMessage: 'A provisional teammate is placed when their device is confirmed, not by a placement move' })
   }

@@ -11,7 +11,7 @@ import {
   askSummary,
   dayMonth,
   reminderSummary,
-  usd0,
+  toolUsdText,
   type AskManagerResult,
   type ReminderResult,
   type UnitNeed,
@@ -179,7 +179,7 @@ const remind = () => act('remind', `${base.value}/remind`, undefined, (r: Remind
                 {{ t.label }}<span v-if="t.basis === 'attributed'" class="text-carbon-2"> (attributed usage)</span>
                 <span v-else-if="t.estimated" class="text-carbon-2"> (estimated)</span>
               </span>
-              <span>{{ usd0(t.usd) }}</span>
+              <span>{{ toolUsdText(t) }}</span>
             </li>
             <li v-if="head.byTool.length === 0" class="text-carbon-2">No settled spend yet this month.</li>
           </ul>

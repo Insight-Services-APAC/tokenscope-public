@@ -42,7 +42,8 @@ export const ProjectRequestBody = z
   .object({
     idempotency_key: z.string().uuid().optional(),
     suggested_code: ProjectCodeSchema.optional(),
-    display_name: ProjectNameSchema,
+    // why(security): the name goes into TokenScope's mail to admins, where a mail client turns an address into a link.
+    display_name: ProjectNameSchema.refine((s) => !/:\/\/|www\./i.test(s), 'A project name cannot contain a web address.'),
     type: ProjectTypeSchema,
     region_id: z.string().uuid(),
     cost_owning_unit_id: z.string().uuid(),

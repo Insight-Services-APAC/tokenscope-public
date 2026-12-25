@@ -26,6 +26,8 @@ function num(k: string): number | null {
 }
 
 const usedUsd = num('usedUsd')
+// why(invariant): a floor still shows how near the budget is, but no pace or month end is worked from it.
+const atLeast = props.body.atLeast === true
 const capUsd = num('capUsd')
 const day = num('dayOfMonth')
 const daysInMonth = num('daysInMonth')
@@ -35,11 +37,11 @@ const notJudgedSince = computed(() => (typeof notJudgedRaw === 'string' ? fmtIns
 const pct = usedUsd !== null && capUsd !== null && capUsd > 0 ? usedUsd / capUsd : null
 
 const pace =
-  usedUsd !== null && capUsd !== null && day !== null && daysInMonth !== null
+  !atLeast && usedUsd !== null && capUsd !== null && day !== null && daysInMonth !== null
     ? budgetPace(usedUsd, capUsd, day, daysInMonth)
     : null
 const projected =
-  usedUsd !== null && day !== null && daysInMonth !== null && day >= PACE_MIN_DAYS && day < daysInMonth
+  !atLeast && usedUsd !== null && day !== null && daysInMonth !== null && day >= PACE_MIN_DAYS && day < daysInMonth
     ? projectedMonthEnd(usedUsd, day, daysInMonth)
     : null
 const monthEnd = (() => {
@@ -58,7 +60,7 @@ const monthEnd = (() => {
     <div>
       <div class="flex items-baseline gap-2 flex-wrap">
         <span class="text-2xl font-bold text-carbon" style="font-variant-numeric: tabular-nums" data-testid="nearly-used-spend">
-          {{ usedUsd !== null ? fmtUsd(usedUsd) : MISSING }}
+          {{ usedUsd !== null ? `${atLeast ? 'at least ' : ''}${fmtUsd(usedUsd)}` : MISSING }}
         </span>
         <span class="text-sm text-carbon-2" style="font-variant-numeric: tabular-nums" data-testid="nearly-used-of">
           of {{ capUsd !== null ? fmtUsd(capUsd) : MISSING }}
@@ -69,6 +71,9 @@ const monthEnd = (() => {
       <p v-if="pace && projected !== null && monthEnd" class="mt-2 text-xs text-carbon-2 flex items-center gap-2 flex-wrap" data-testid="nearly-used-pace">
         <UiBadge :kind="budgetPaceKind(pace)">{{ budgetPaceLabel(pace) }}</UiBadge>
         <span>on pace for about <strong>{{ fmtUsd(projected, { whole: true }) }}</strong> by {{ monthEnd }}</span>
+      </p>
+      <p v-else-if="atLeast" class="mt-2 text-xs text-carbon-2" data-testid="nearly-used-floor">
+        Some usage has no price yet, so there is no month-end figure.
       </p>
       <p v-else-if="day !== null && day < PACE_MIN_DAYS" class="mt-2 text-xs text-carbon-3" data-testid="nearly-used-too-early">
         Too early in the month to project.

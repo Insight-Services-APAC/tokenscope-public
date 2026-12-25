@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import { codexUsdText, lowerBoundPctText, rowAmountText, toolAmountText } from '../../../app/components/ai-budget/view-state'
+import { codexUsdText, lowerBoundPctText, toolAmountText } from '../../../app/components/ai-budget/view-state'
 import { codexLowerBoundPct, codexLowerBoundUsd } from '../../../shared/usage/openai-surface'
 import { codexMonth, codexOf } from '../../../server/ai-budget/summary'
 import type { ForecastContext } from '../../../server/ai-budget/forecast-loader'
@@ -70,17 +70,5 @@ describe('AI budget Codex figures from the server keep the lower bound', () => {
 
   it('an unflagged year keeps its rounded figure', () => {
     expect(codexOf(ctx({ '2026-12': 0.006 }, [])).indicative_usd).toBe(0.01)
-  })
-})
-
-describe('a "Where it went" row with unpriced Codex states the floored total of its own split', () => {
-  const unpriced = [{ unpriced: true }]
-  it('does not floor a figure that was already rounded up to the cent', () => {
-    expect(rowAmountText('0.09', unpriced, '0.08')).toBe('at least $0.08')
-    expect(rowAmountText('0.01', unpriced, '0.00')).toBe('Unknown')
-  })
-  it('keeps the firm figure when nothing is unpriced, and the row figure when no split total is given', () => {
-    expect(rowAmountText('0.09', [{ unpriced: false }], '0.08')).toBe('$0.09')
-    expect(rowAmountText('40.00', unpriced, null)).toBe('at least $40.00')
   })
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { chargeText } from '../charge-text'
+import { codexUsdText } from '../../ai-budget/view-state'
 import { computed } from 'vue'
 import { fmtUsd, fmtPct } from '../../../composables/useFormat'
 import { costCentreBudgetState, type CostCentreBudgetState } from '#shared/reports/types'
@@ -28,6 +29,7 @@ interface RowVm {
   hasAlloc: boolean
   fillPct: number
   utilLabel: string
+  burnLabel: string
   runRate: string | null
   exhaustion: string | null
   zeroBurnTagged: boolean
@@ -71,7 +73,7 @@ const ACCENT_CLASS: Record<BudgetState, string> = {
 
 const rows = computed<RowVm[]>(() => {
   const mapped = props.cards.map((card) => {
-    const state = costCentreBudgetState(card.utilisation)
+    const state = card.overBudget ? 'over' : costCentreBudgetState(card.utilisation)
     const hasAlloc = card.allocationUsd > 0 && card.utilisation != null
     return {
       card,
@@ -80,6 +82,7 @@ const rows = computed<RowVm[]>(() => {
       hasAlloc,
       fillPct: hasAlloc ? Math.min((card.utilisation ?? 0) * 100, 100) : 0,
       utilLabel: hasAlloc ? fmtPct(card.utilisation) : '',
+      burnLabel: codexUsdText(card.burnUsd, !!card.burnIncomplete),
       runRate: card.forecast ? fmtUsd(card.forecast.projectedUsd) : null,
       exhaustion: card.exhaustionDate,
       zeroBurnTagged: card.allocationUsd > 0 && card.burnUsd === 0,
@@ -152,7 +155,7 @@ const LEGEND: { state: BudgetState; label: string }[] = [
           <div class="md:text-right">
             <div class="md:hidden text-[10px] font-bold uppercase tracking-[1px] text-carbon-3 mb-0.5">{{ primaryLabel }}</div>
             <div class="text-[16px] font-bold tabular-nums text-carbon leading-none">
-              {{ isChargeback ? chargeText(row.card.chargeUsd, row.card.chargeIncomplete) : fmtUsd(row.card.burnUsd) }}
+              {{ isChargeback ? chargeText(row.card.chargeUsd, row.card.chargeIncomplete) : row.burnLabel }}
             </div>
             <div
               v-if="isChargeback"
@@ -183,7 +186,8 @@ const LEGEND: { state: BudgetState; label: string }[] = [
               class="text-[11px] text-carbon-3"
               :data-testid="`cc-row-incomplete-${row.card.code}`"
             >
-              No budget status: Microsoft 365 Copilot {{ row.card.burnIncomplete }}.
+              <span v-if="row.card.overBudget" class="block font-semibold text-rag-red">Over budget</span>
+              <template v-else>No budget status: </template>{{ row.card.burnIncomplete }}.
               <template v-if="row.card.allocationUsd > 0">{{ fmtUsd(row.card.allocationUsd) }} allocated.</template>
             </div>
             <template v-else-if="!isChargeback">

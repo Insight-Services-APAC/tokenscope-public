@@ -66,6 +66,8 @@ describe('the Codex rebuild of migration 0258 (unpriced tokens apart)', () => {
     await t.client`DELETE FROM usage_rollup_rebuild WHERE dedupe_key = ${UNPRICED_TOKENS_HANDOFF_KEY}`
     expect(await advanceUnpricedTokensHandoff(t.db as never)).toBe('done')
     expect(await advanceUnpricedTokensHandoff(t.db as never)).toBe('done')
+    const kept = await t.client`SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = 'unpriced-tokens-0258-floor'`
+    expect(kept).toEqual([{ value: '-infinity' }])
   })
 })
 

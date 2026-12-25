@@ -8,6 +8,7 @@ import {
   type CountsTowardsBasis,
   type CountsTowardsWeighted,
 } from '../../shared/usage/counts-towards'
+import { REPO_BASES } from './spend/my-sessions'
 import { M365_TOOL, m365RowVisibleSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 
@@ -100,6 +101,7 @@ export function countsTowardsStatement(teammateId: string, keys: CountsTowardsKe
       SELECT c.kind, c.id,
              CASE WHEN c.project_id IS NULL THEN 'own-none'
                   WHEN c.basis IS NULL THEN 'before-basis'
+                  WHEN c.basis IN (${list([...REPO_BASES])}) THEN 'own-repo'
                   ELSE 'own-tag' END AS basis,
              c.project_id, 100::numeric AS pct, c.cost, c.n, FALSE AS frozen
         FROM cells c

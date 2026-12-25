@@ -169,6 +169,20 @@ export async function withdrawNotices(db: Db, kind: NoticeKindName): Promise<num
   return ids.length
 }
 
+// why(security): unlike undeliver, this leaves none of the notice's words in the person's inbox, closed items included.
+export async function removeNotice(
+  db: Db,
+  kind: NoticeKindName,
+  teammateId: string,
+  subjectKey: string,
+  entityId: string,
+): Promise<void> {
+  const k = alertKind(kind)
+  if (k.type !== 'notice') throw new Error(`alert kind "${kind}" is a condition, not a notice`)
+  await db.execute(sql`
+    SELECT alert_remove_notice(${k.kind}, ${teammateId}::uuid, ${subjectKey}, ${entityId}::uuid, ${inboxArgs(k)!.titleMany})`)
+}
+
 export async function sweepOldAlerts(db: Db, now: Date = new Date(), limit = 5_000): Promise<number> {
   const [r] = [
     ...(await db.execute<{ n: number }>(sql`

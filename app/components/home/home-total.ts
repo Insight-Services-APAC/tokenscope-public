@@ -4,6 +4,11 @@ import type { HomeUsage } from './types'
 
 export interface HomeTotal {
   usd: number
+  // why(invariant): the number to show: the floor when anything may be missing.
+  shown: number
+  atLeast: boolean
+  // why(invariant): usage is missing from this month in particular; an unconnected Copilot organisation is missing from every month alike.
+  short: boolean
   unpriced: boolean
   late: boolean
   // why(invariant): a total that rounds to nothing is never stated as an amount while some of it is unknown.
@@ -16,6 +21,7 @@ export function homeTotal(u: HomeUsage | null | undefined, toolsUnsure: boolean)
   const unpriced = figuresIncomplete(u)
   const late = !!u?.attribution_stall || !!u?.late_feeds?.length
   const atLeast = unpriced || late || toolsUnsure || copilotMayBeMissing(u)
-  const amount = fmtUsd(atLeast ? (u?.total_floor_usd ?? usd) : usd)
-  return { usd, unpriced, late, text: atLeast && amount === fmtUsd(0) ? null : `${atLeast ? 'at least ' : ''}${amount}` }
+  const shown = atLeast ? Number(u?.total_floor_usd ?? usd) : usd
+  const amount = fmtUsd(shown)
+  return { usd, shown, atLeast, short: unpriced || late || toolsUnsure, unpriced, late, text: atLeast && amount === fmtUsd(0) ? null : `${atLeast ? 'at least ' : ''}${amount}` }
 }

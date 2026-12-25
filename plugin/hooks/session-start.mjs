@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../scripts/is-main.mjs'
 import { resolveRepoProjectCode, computeCodeHash, readGlobalEnrolment, writeRepoTag, resolveRepoRoot, readRepoTaggedHash, repoTagCarriesActivity } from '../scripts/tag-repo.mjs'
 import { readFolderActivity } from '../scripts/tokenscope-project.mjs'
-import { reconcilePluginPaths, parseHelperCommand, sharedHomeEquivalent } from '../scripts/env-builder.mjs'
+import { addContentOff, reconcilePluginPaths, parseHelperCommand, sharedHomeEquivalent } from '../scripts/env-builder.mjs'
 import { assertConfinedPath } from '../scripts/argv-guard.mjs'
 import { claudeSettingsPath } from '../scripts/claude-config-dir.mjs'
 import {
@@ -36,6 +36,7 @@ import { refreshWorkSettings } from '../scripts/work-session.mjs'
 import { enrollIfNeeded } from '../scripts/enroll.mjs'
 import { assertSafeEndpoint, isLoopbackHostname } from '../scripts/endpoint-guard.mjs'
 import { configuredServerUrl } from '../scripts/api-base.mjs'
+import { rerunWithCleanEnv } from '../scripts/clean-node.mjs'
 
 const HOOK_DIR = dirname(fileURLToPath(import.meta.url))
 
@@ -204,7 +205,8 @@ export function selfHealPluginPaths({
         otherSides,
       })
       helper = next.otelHeadersHelper
-      if (!changed) return null
+      const added = addContentOff(next)
+      if (!changed && !added) return null
       return `${JSON.stringify(next, null, 2)}\n`
     })
     return helper
@@ -314,8 +316,8 @@ export function staleInstancePinWarning(repoTagResult) {
 export function trackedRepoTagWarning(repoTagResult) {
   if (!repoTagResult || repoTagResult.trackedRefused !== true) return null
   return [
-    "TokenScope: this repo's .claude/settings.local.json is tracked by git, so the",
-    'project tag was NOT written to it (it would be published on your next commit).',
+    "TokenScope: this repo's .claude/settings.local.json is tracked by git, or git",
+    'could not check it, so the project tag was NOT written to it (a tracked file would be published).',
     "To tag this repo's spend, untrack it (`git rm --cached .claude/settings.local.json`);",
     'the next session start writes the tag, and sessions launched after that carry it.',
   ].join(' ')
@@ -694,6 +696,7 @@ export { emissionHealthWarning, warnFor, sentinelHttp, projectBillabilityWarning
 
 const isMain = isMainModule(import.meta.url)
 if (isMain) {
+  rerunWithCleanEnv()
   main()
     .catch(() => {
       /* Fail-open: never break the session. */

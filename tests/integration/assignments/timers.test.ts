@@ -12,6 +12,9 @@ import onePut from '../../../server/api/v1/assignments/[id]/index.put'
 import decisionPost from '../../../server/api/v1/assignments/[id]/decision.post'
 import endPost from '../../../server/api/v1/assignments/[id]/end.post'
 import confirmPost from '../../../server/api/v1/assignments/[id]/confirm.post'
+import oneDelete from '../../../server/api/v1/assignments/[id]/index.delete'
+import { computeOwnsCostCentre } from '../../../server/auth/report-scope'
+import { requireProjectMembership } from '../../../server/usage/consumption'
 import previewPut from '../../../server/api/v1/admin/settings/preview-features.put'
 
 type Handler = (e: H3Event) => unknown
@@ -322,11 +325,11 @@ describe('when the assigner has left', () => {
   it('the people who hold authority over everyone it names are asked instead, not the admins', async () => {
     const a = await create(mgr2(), { shares: [{ projectId: proj.R!, pct: 100 }], people: [who.f7!], fromDay: day(-10) })
     left = a.id
-    expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgr2! })).toEqual({ assignerActive: true, ids: [who.mgr2] })
+    expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgr2!, status: 'active' })).toEqual({ assignerActs: true, ids: [who.mgr2] })
 
     await t.client`UPDATE teammate SET is_active = false WHERE id = ${who.mgr2}::uuid`
-    const now = await assignmentRecipients(t.db, { id: a.id, created_by: who.mgr2! })
-    expect(now.assignerActive).toBe(false)
+    const now = await assignmentRecipients(t.db, { id: a.id, created_by: who.mgr2!, status: 'active' })
+    expect(now.assignerActs).toBe(false)
     expect([...now.ids].sort()).toEqual([who.mgr!, who.owner!].sort())
 
     await confirmIsDue(a.id)
@@ -357,11 +360,11 @@ describe('when the assigner has left', () => {
     expect(a.status).toBe('active')
     await t.client`UPDATE teammate SET is_active = false WHERE id = ${who.mgrOps}::uuid`
     try {
-      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps! })).toEqual({ assignerActive: false, ids: [who.adminA] })
+      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps!, status: 'active' })).toEqual({ assignerActs: false, ids: [who.adminA] })
       await t.client`UPDATE teammate SET is_active = false WHERE id = ${who.adminA}::uuid`
-      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps! })).toEqual({ assignerActive: false, ids: [who.platform] })
+      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps!, status: 'active' })).toEqual({ assignerActs: false, ids: [who.platform] })
       await t.client`UPDATE teammate SET signed_in_at = NULL WHERE id = ${who.platform}::uuid`
-      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps! })).toEqual({ assignerActive: false, ids: [] })
+      expect(await assignmentRecipients(t.db, { id: a.id, created_by: who.mgrOps!, status: 'active' })).toEqual({ assignerActs: false, ids: [] })
     } finally {
       await t.client`UPDATE teammate SET is_active = true WHERE id IN (${who.adminA}::uuid, ${who.mgrOps}::uuid)`
       await t.client`UPDATE teammate SET signed_in_at = now() WHERE id = ${who.platform}::uuid`
@@ -502,5 +505,112 @@ describe('the ai-budget switch', () => {
       await t.client`UPDATE preview_feature_setting SET ai_budget = true, updated_at = now() WHERE key = 'policy'`
     }
     expect((await create(mgrOps(), body)).status).toBe('active')
+  })
+})
+
+describe('an assigner or unit owner who has lost the authority', () => {
+  let lab = ''
+  const own2 = () => sess('own2', 'developer', 'a', 'default.ops')
+  const adminA = () => sess('adminA', 'admin', 'a', 'default')
+  const ownUnit = () => t.client`INSERT INTO cou_owner (org_unit_id, teammate_id) VALUES (${lab}::uuid, ${who.own2}::uuid)`
+  const loseUnit = () => t.client`UPDATE cou_owner SET revoked_at = now() WHERE teammate_id = ${who.own2}::uuid AND revoked_at IS NULL`
+  const markUnit = (on: boolean) => t.client`UPDATE org_unit SET is_cost_owning_unit = ${on} WHERE id = ${lab}::uuid`
+  const person = async (key: string) => {
+    await addPerson(key, 'a', lab, 'developer', false)
+    return who[key]!
+  }
+  const body = (project: string, p: string) => ({ shares: [{ projectId: proj[project]!, pct: 100 }], people: [p], fromDay: day(-10) })
+  const decide = async (id: string, decision: 'accept' | 'decline') =>
+    ({ method: 'POST' as const, session: pm(), params: { id }, body: { decision, version: (await one(pm(), id)).version } })
+
+  beforeAll(async () => {
+    lab = await addUnit('a', 'lab', 'default.lab', unit.rootA!)
+    await addPerson('own2', 'a', unit.ops!)
+    await addProject('L', 'a', lab)
+    await ownUnit()
+  })
+
+  it('unmarking the Business Unit stops its owner\'s authority, project and report rights; marking it again gives them back', async () => {
+    const p = await person('g1')
+    const rights = async () => ({
+      reports: await computeOwnsCostCentre(t.db as never, who.own2!),
+      project: (await requireProjectMembership(t.db as never, who.own2!, 'L')) !== null,
+    })
+    await markUnit(false)
+    expect(await status(createPost, { method: 'POST', session: own2(), body: body('L', p) })).toBe(403)
+    expect(await rights()).toEqual({ reports: false, project: false })
+    await markUnit(true)
+    expect(await rights()).toEqual({ reports: true, project: true })
+    expect((await create(own2(), body('L', p))).status).toBe('active')
+  })
+
+  it('a waiting assignment is not accepted once its maker has lost the people or left; declining still works', async () => {
+    const a = await create(own2(), body('P', await person('g2')))
+    expect(a.status).toBe('waiting')
+    await loseUnit()
+    expect(await status(decisionPost, await decide(a.id, 'accept'))).toBe(409)
+    await ownUnit()
+    await t.client`UPDATE teammate SET is_active = false WHERE id = ${who.own2}::uuid`
+    expect(await status(decisionPost, await decide(a.id, 'accept'))).toBe(409)
+    await t.client`UPDATE teammate SET is_active = true WHERE id = ${who.own2}::uuid`
+    expect((await row(a.id))!.status).toBe('waiting')
+    await loseUnit()
+    await call(decisionPost, await decide(a.id, 'decline'))
+    expect((await row(a.id))!.status).toBe('declined')
+    await ownUnit()
+  })
+
+  it('a waiting change is not accepted either', async () => {
+    const a = await create(own2(), body('L', await person('g3')))
+    const v = await one(own2(), a.id)
+    const changed = await call<{ changeId: string }>(onePut, { method: 'PUT', session: own2(), params: { id: a.id }, body: { ...body('P', who.g3!), version: v.version } })
+    await loseUnit()
+    expect(await status(decisionPost, await decide(changed.changeId, 'accept'))).toBe(409)
+    await ownUnit()
+  })
+
+  it('cannot confirm, end or delete what it made, is not offered to, and the question goes to someone who can', async () => {
+    const a = await create(own2(), body('L', await person('g4')))
+    await loseUnit()
+    const v = await one(own2(), a.id)
+    expect(v.can).toMatchObject({ edit: false, end: false, delete: false, confirm: false })
+    for (const [h, method] of [[confirmPost, 'POST'], [endPost, 'POST'], [oneDelete, 'DELETE']] as const) {
+      expect(await status(h, { method, session: own2(), params: { id: a.id }, body: {} })).toBe(403)
+    }
+    const to = await assignmentRecipients(t.db, { id: a.id, created_by: who.own2!, status: 'active' })
+    expect(to).toEqual({ assignerActs: false, ids: [who.adminA] })
+    await confirmIsDue(a.id)
+    await run()
+    expect(await openConditions('assignment-confirm', a.id)).toEqual([`assignment:${a.id}:for:${who.adminA}`])
+    expect((await one(adminA(), a.id)).can.confirm).toBe(true)
+    await call(confirmPost, { method: 'POST', session: adminA(), params: { id: a.id } })
+    await call(oneDelete, { method: 'DELETE', session: adminA(), params: { id: a.id } })
+    expect((await row(a.id))!.status).toBe('deleted')
+    await ownUnit()
+  })
+
+  it('keeps its rights over an assignment in force when one of the people moves to another unit', async () => {
+    const [stays, moves] = [await person('g6'), await person('g7')]
+    const a = await create(own2(), { ...body('L', stays), people: [stays, moves] })
+    await t.client`UPDATE teammate SET org_unit_id = ${unit.ops!}::uuid WHERE id = ${moves}::uuid`
+    expect((await one(own2(), a.id)).can).toMatchObject({ edit: true, end: true, delete: true })
+    expect((await assignmentRecipients(t.db, { id: a.id, created_by: who.own2!, status: 'active' })).assignerActs).toBe(true)
+    const edit = async (over: Record<string, unknown>) =>
+      ({ method: 'PUT' as const, session: own2(), params: { id: a.id }, body: { ...body('L', stays), people: [stays, moves], ...over, version: (await one(own2(), a.id)).version } })
+    await call(onePut, await edit({ note: 'still counting' }))
+    expect((await row(a.id))!.status).toBe('active')
+    expect(await status(onePut, await edit({ fromDay: day(-12) }))).toBe(403)
+    await call(onePut, await edit({ people: [stays] }))
+    await call(oneDelete, { method: 'DELETE', session: own2(), params: { id: a.id } })
+    expect((await row(a.id))!.status).toBe('deleted')
+  })
+
+  it('may still withdraw its own proposal that nobody has accepted', async () => {
+    const a = await create(own2(), body('P', await person('g5')))
+    await loseUnit()
+    expect((await one(own2(), a.id)).can).toMatchObject({ edit: false, end: true, delete: true })
+    await call(oneDelete, { method: 'DELETE', session: own2(), params: { id: a.id } })
+    expect((await row(a.id))!.status).toBe('deleted')
+    await ownUnit()
   })
 })

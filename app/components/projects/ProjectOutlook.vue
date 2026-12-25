@@ -1,15 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed } from 'vue'
 import type { ProjectOutlookResponse } from '#shared/schemas/project-outlook'
 import { outlookHeadline } from '#shared/projects/outlook-headline'
 import { isSpendFloor } from '#shared/projects/spend-floor'
-import { fmtUsd } from '../../composables/useFormat'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
 import { rowAmount } from '../usage/tool-amount'
 import AssignedFreshnessNote from './AssignedFreshnessNote.vue'
 import InfoDot from '../ui/InfoDot.vue'
 import OutlookChart from './OutlookChart.vue'
-import OutlookRequests from './OutlookRequests.vue'
+import OutlookRequestsCard from './OutlookRequestsCard.vue'
 import ProjectTools, { type M365Session } from './ProjectTools.vue'
 
 const props = defineProps<{
@@ -44,23 +43,6 @@ const widthOf = (v: string, max: number) => `${max > 0 ? Math.max(1, (Number(v) 
 // why(invariant): the models are asked for over the outlook on screen, a closed month or the live frame, never the period just picked.
 const toolQuery = computed(() => ({ month: frame.value?.closed_month }))
 
-const requests = computed(() => (props.outlook?.requests?.items.length ? props.outlook.requests : null))
-const requestLine = computed(() => {
-  const r = requests.value
-  if (!r) return ''
-  const first = r.items[0]!
-  if (r.items.length > 1) return `${r.items.length} people's requests for more budget are waiting: ${fmtUsd(r.total_usd)} a month in all.`
-  return `${first.requester_display_name ?? first.requester_email.split('@')[0]} asks for ${fmtUsd(first.amount_usd)} a month more budget.`
-})
-const reviewing = ref(false)
-const requestsBox = ref<HTMLElement | null>(null)
-async function review() {
-  reviewing.value = !reviewing.value
-  if (!reviewing.value) return
-  await nextTick()
-  requestsBox.value?.focus()
-}
-defineExpose({ review: () => (reviewing.value ? undefined : review()) })
 const canChangeBudget = computed(() => props.canManage && !frame.value?.closed_month && !props.outlook?.project.ended)
 </script>
 
@@ -72,15 +54,7 @@ const canChangeBudget = computed(() => props.canManage && !frame.value?.closed_m
       <UiButton kind="secondary" size="sm" data-testid="outlook-retry" @click="emit('retry')">Retry</UiButton>
     </div>
     <template v-else>
-      <div v-if="requests" class="rounded-lg border border-calm-2 bg-white px-4 py-2.5" data-testid="outlook-requests-card">
-        <p class="flex items-center justify-between gap-3 flex-wrap text-sm text-carbon">
-          <span data-testid="outlook-request-line">{{ requestLine }}</span>
-          <UiButton kind="secondary" size="sm" :aria-expanded="reviewing" aria-controls="outlook-review" data-testid="outlook-review" @click="review">{{ reviewing ? 'Close' : 'Review' }}</UiButton>
-        </p>
-        <div v-if="reviewing" id="outlook-review" ref="requestsBox" tabindex="-1" class="mt-3 outline-none">
-          <OutlookRequests :project-id="outlook.project.id" :ended="outlook.project.ended" :requests="requests" :today="outlook.frame.today" @changed="emit('changed')" />
-        </div>
-      </div>
+      <OutlookRequestsCard v-if="outlook.requests?.items.length" :outlook="outlook" @changed="emit('changed')" />
 
       <div>
         <p class="text-[21px] leading-snug font-bold max-w-[900px]" :class="headline.over ? 'text-brand-heart' : 'text-carbon'" data-testid="outlook-sentence">

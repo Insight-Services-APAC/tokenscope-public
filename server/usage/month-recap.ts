@@ -69,14 +69,14 @@ const share4 = (n: number) => Number(n.toFixed(4))
 export function recapSentence(totalUsd: number, tone: ReviewTone, improved: number, habitCount: number, atLeast = false): string {
   // why(invariant): a floor is rounded down to the whole dollar, and under a dollar to the cent, so the sentence never claims more than is known.
   const floor = codexLowerBoundUsd(totalUsd)
-  const spent = atLeast && floor === 0 ? "What you spent on AI tools isn't known yet" : atLeast
-    ? `You spent at least ${floor < 1 ? `$${floor.toFixed(2)}` : usdWords(Math.floor(floor))} on AI tools`
-    : `You spent ${usdWords(totalUsd)} on AI tools`
+  const spent = atLeast && floor === 0 ? "What I spent on AI tools isn't known yet" : atLeast
+    ? `I spent at least ${floor < 1 ? `$${floor.toFixed(2)}` : usdWords(Math.floor(floor))} on AI tools`
+    : `I spent ${usdWords(totalUsd)} on AI tools`
   if (habitCount === 0) return `${spent}.`
-  const of = `${COUNT_WORDS[improved] ?? improved} of your ${COUNT_WORDS[habitCount] ?? habitCount} habits improved`
+  const of = `${COUNT_WORDS[improved] ?? improved} of my ${COUNT_WORDS[habitCount] ?? habitCount} habits improved`
   if (tone === 'good') return `${spent} and got more out of it: ${of}.`
   if (improved > 0) return `${spent}, and ${of}.`
-  if (tone === 'steady') return `${spent}, and your habits held steady.`
+  if (tone === 'steady') return `${spent}, and my habits held steady.`
   return `${spent}.`
 }
 

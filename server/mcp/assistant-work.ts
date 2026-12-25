@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { PROJECT_NAME_MAX, cleanDisplayText } from '../../shared/schemas/display-text'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { ServerClock } from '../../shared/reports/clock'
 import type { SuggestionsResponse, WorklistResponse } from '../../shared/schemas/worklist'
@@ -275,7 +276,7 @@ export async function askForBudget(
       project: {
         id: card.id,
         code: card.code,
-        display_name: card.display_name,
+        display_name: cleanDisplayText(card.display_name, PROJECT_NAME_MAX),
         month_to_date_usd: card.mtd_cost_usd,
         budget_usd: card.allocation_usd,
         projected_exhaustion_date: card.projected_exhaustion_date,

@@ -1,6 +1,17 @@
 // @vitest-environment node
-import { describe, it, expect } from 'vitest'
-import { buildItReport, classify, monitorTargets, summarize, type NetCheckRecord } from '../../../server/azure/network-check'
+import { readFileSync } from 'node:fs'
+import { describe, it, expect, vi } from 'vitest'
+import { buildItReport, classify, monitorTargets, runNetworkCheck, summarize, type NetCheckRecord } from '../../../server/azure/network-check'
+
+vi.mock('node:dns', async (original) => {
+  const dns = await original<typeof import('node:dns')>()
+  const promises = { ...dns.promises, lookup: async () => [{ address: '20.1.2.3', family: 4 }] }
+  return { ...dns, promises, default: { ...dns, promises } }
+})
+vi.mock('../../../scripts/preflight', async (original) => ({
+  ...(await original<typeof import('../../../scripts/preflight')>()),
+  probeTcp: async () => ({ ok: false, latencyMs: 1, errorClass: 'timeout' }),
+}))
 
 const base = {
   category: 'data-plane' as const,
@@ -36,6 +47,34 @@ describe('classify — the not-wired exemption', () => {
     expect(
       classify({ ...base, service: 'postgres', resolvesPrivate: true, addresses: ['10.0.0.1'], reachable: false }),
     ).toBe('unreachable')
+  })
+})
+
+describe('runNetworkCheck: the template says whether private addresses are expected', () => {
+  const env = { DATABASE_URL: 'postgres://u:p@db.example.test:5432/x' } as unknown as NodeJS.ProcessEnv
+  const expected = async (e: NodeJS.ProcessEnv) => {
+    const { records } = await runNetworkCheck(e, { concurrency: 20 })
+    return records.filter((r) => r.category !== 'reference').map((r) => r.expectPrivate)
+  }
+
+  it("expects none on an install deployed without private networking, and still reports a dead database", async () => {
+    const open = { ...env, NUXT_PRIVATE_NETWORKING: 'false' }
+    expect(new Set(await expected(open))).toEqual(new Set([false]))
+    const { records, itReport } = await runNetworkCheck(open, { concurrency: 20 })
+    expect(records.find((r) => r.service === 'postgres')!.verdict).toBe('unreachable')
+    expect(records.flatMap((r) => r.addresses).every((a) => a === '20.1.2.3')).toBe(true)
+    expect(itReport).toContain('without private networking')
+  })
+
+  it('stays strict on a private install, and on one that does not say', async () => {
+    expect(new Set(await expected({ ...env, NUXT_PRIVATE_NETWORKING: 'true' }))).toEqual(new Set([true]))
+    expect(new Set(await expected(env))).toEqual(new Set([true]))
+  })
+
+  it('the template passes the same switch that makes the endpoints private', () => {
+    const app = readFileSync('infra/modules/container-app.bicep', 'utf8')
+    expect(app).toContain("{ name: 'NUXT_PRIVATE_NETWORKING', value: internalIngress ? 'true' : 'false' }")
+    expect(readFileSync('infra/main.bicep', 'utf8')).toMatch(/internalIngress: enablePrivateNetworking\n/)
   })
 })
 

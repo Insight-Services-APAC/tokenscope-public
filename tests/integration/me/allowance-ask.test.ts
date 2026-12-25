@@ -53,6 +53,9 @@ async function spend(key: Key, tool: string, usd: string, day = TODAY): Promise<
 
 type Label = { activity: string | null; workSource: 'detection' | null }
 
+// why(invariant): a page reads up to its own now and not that millisecond, so usage stamped in it would be seen by the next page only.
+const aMomentAgo = () => new Date(Date.now() - 1000)
+
 // why(invariant): one priced session in the ledger, as the joiner writes it: a folder's default activity has no work source.
 async function ledgerSession(key: Key, tool: string, usd: string, sid: string = randomUUID(), label: Label = { activity: null, workSource: null }): Promise<string> {
   const r = homeOf(key)
@@ -65,7 +68,7 @@ async function ledgerSession(key: Key, tool: string, usd: string, sid: string = 
   await t.db.insert(schema.attributionRecord).values({
     instanceId, claudeSessionId: sid, teammateId: id(key), projectId: null, regionId: region[r]!, orgUnitId: unit[r]!, costOwningUnitId: unit[r]!, tool,
     model: 'claude-opus-4-1', tokenType: 'output', tokens: 1000n, costUsd: usd, rateCardId: rc!.id, rateCardVersion: rc!.version,
-    fidelityTier: 'tier-1', costBasis: 'estimated', tsEvent: new Date(), ...label,
+    fidelityTier: 'tier-1', costBasis: 'estimated', tsEvent: aMomentAgo(), ...label,
   })
   return sid
 }
@@ -240,10 +243,10 @@ describe('whose answer an activity is', () => {
     expect(await everywhere('detected')).toMatchObject({ asked: true, open_usd: '150.00', steps: ['ask-assignment', 'ask-to-be-added'] })
     const home = (await homeGet(routeEvent({ method: 'GET', session: session('detected') }))) as {
       unallocated: { tagged_cost_usd: string; untagged_cost_usd: string; needs_tagging_count: number }
-      tagged_spend: { activity: string; cost_usd: string; sessions: number }[]
     }
+    const usage = (await usageGet(routeEvent({ method: 'GET', session: session('detected') }))) as { mix: { tagged_spend: { activity: string; cost_usd: string; sessions: number }[] } }
     expect(home.unallocated).toMatchObject({ tagged_cost_usd: '150.00', untagged_cost_usd: '0.00', needs_tagging_count: 0 })
-    expect(home.tagged_spend).toMatchObject([{ activity: 'Build', cost_usd: '150.00', sessions: 1 }])
+    expect(usage.mix.tagged_spend).toMatchObject([{ activity: 'Build', cost_usd: '150.00', sessions: 1 }])
 
     await t.db.transaction((tx) =>
       tagSessionTx(tx as never, id('detected'), sid, { setProject: false, projectVal: null, setActivity: true, activityVal: 'Research' }, { actorSystem: 'test' }))

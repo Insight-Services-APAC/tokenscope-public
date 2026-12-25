@@ -9,6 +9,7 @@ import { clearCondition } from '../alerts'
 import { carriedOnBy, MAX_CARRY_STEPS } from '../allocations/carried-budget'
 import { budgetEndsWithNothingAfter, coverEndOf, renewalTerms, renewalUntilDay, BUDGET_END_WARN_DAYS, type BudgetEndState } from '../../shared/projects/budget-end'
 import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
+import { rollupUnpriced } from '../usage/spend/unpriced'
 import { lastDayOf } from '../../shared/budgets/period-words'
 import type { BudgetEndAlert, BudgetEndRenewal } from '../../shared/projects/setup'
 
@@ -138,17 +139,18 @@ export function averageOfMonths(monthlyUsd: readonly number[]): BudgetEndRenewal
   return { months: monthlyUsd.length, average_usd: Math.round(mean).toFixed(2) }
 }
 
-// why(invariant): only whole UTC months that have settled count, from the daily rollup, so a month still filling is never averaged in as a low one; months with no spend are not months of spend.
+// why(invariant): only whole UTC months that have settled count, from the daily rollup, so a month still filling is never averaged in as a low one; months with no spend are not months of spend, and when one of those counted holds usage with no price there is no average, as skipping it or counting it as complete would both misstate one.
 async function recentAverage(tx: Tx, projectId: string, settledThrough: string): Promise<BudgetEndRenewal['recent']> {
-  const rows = await tx.execute<{ usd: string }>(sql`
-    SELECT sum(r.cost_usd)::text AS usd
+  const rows = await tx.execute<{ usd: string; unpriced: boolean }>(sql`
+    SELECT sum(r.cost_usd)::text AS usd, bool_or(${rollupUnpriced('r')} > 0) AS unpriced
       FROM usage_rollup_daily r
      WHERE r.project_id = ${projectId}::uuid
        AND (date_trunc('month', r.day::timestamp) + interval '1 month' - interval '1 day')::date <= ${settledThrough}::date
      GROUP BY date_trunc('month', r.day::timestamp)
-    HAVING sum(r.cost_usd) > 0
+    HAVING sum(r.cost_usd) > 0 OR bool_or(${rollupUnpriced('r')} > 0)
      ORDER BY date_trunc('month', r.day::timestamp) DESC
      LIMIT ${RECENT_MONTHS}`)
+  if ([...rows].some((r) => r.unpriced)) return null
   return averageOfMonths([...rows].map((r) => Number(r.usd)))
 }
 

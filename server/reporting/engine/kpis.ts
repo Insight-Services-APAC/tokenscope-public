@@ -8,6 +8,7 @@ import { billRowsSql, NOT_POOLED } from '../../usage/spend/billed'
 import { addCharges, chargeOf, incompleteFlag, knownCharge } from '../../usage/spend/charge'
 import type { ChargeGap } from '../../../shared/usage/charge-gap'
 import { OPENAI_BILL_PROVIDER } from '../../../shared/usage/provider-capabilities'
+import { scopedRollupUnpriced } from '../../usage/spend/unpriced'
 import { m365CreditsSql, m365UnpricedCreditsSql, m365UnpricedMonthSql, withM365Incomplete } from '../../usage/m365-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -20,6 +21,7 @@ interface KpiRow extends Record<string, unknown> {
   m365_credits: string | null
   m365_unpriced_credits: string | null
   m365_unpriced_months: string[] | null
+  usage_unpriced?: boolean
 }
 interface ChargeRow extends Record<string, unknown> {
   openai: string | null
@@ -38,6 +40,8 @@ export interface ReportKpiScope {
 export interface ReportKpiCore {
   genuineUsd: number
   m365DollarsIncomplete?: string
+  // why(invariant): the usage total leaves out usage with no price, on any tool, so no forecast is made from it.
+  genuineLowerBound?: true
   // why(invariant): null when OpenAI priced none of it; chargeIncomplete says how the figures holding OpenAI fall short.
   chargeableUsd: number | null
   anthropicChargeableUsd: number
@@ -84,6 +88,7 @@ export async function fetchKpiCore(
                SUM(cost_usd)  AS cost,
                SUM(tokens)    AS tokens,
                MAX(day)       AS as_of,
+               bool_or(${scopedRollupUnpriced()} > 0) AS unpriced,
                SUM(${credits}) AS m365_credits,
                SUM(${m365UnpricedCreditsSql(sql`day`, credits)}) AS m365_unpriced_credits,
                array_agg(DISTINCT ${unpricedMonth})
@@ -98,6 +103,7 @@ export async function fetchKpiCore(
              COALESCE(SUM(tokens), 0)::text AS tokens,
              COUNT(*) FILTER (WHERE cost > 0)::int AS active_users,
              to_char(MAX(as_of), 'YYYY-MM-DD') AS as_of,
+             COALESCE(bool_or(unpriced), FALSE) AS usage_unpriced,
              SUM(m365_credits)::text AS m365_credits,
              SUM(m365_unpriced_credits)::text AS m365_unpriced_credits,
              (SELECT array_agg(DISTINCT m ORDER BY m) FROM per_person, unnest(m365_unpriced_months) m) AS m365_unpriced_months
@@ -171,6 +177,7 @@ export async function fetchKpiCore(
   return {
     genuineUsd,
     ...(m365Note ? { m365DollarsIncomplete: m365Note } : {}),
+    ...(totals?.usage_unpriced ? { genuineLowerBound: true as const } : {}),
     anthropicChargeableUsd,
     copilotChargeableUsd,
     ...(billed?.has_openai ? { openaiChargeableUsd: openai.usd } : {}),

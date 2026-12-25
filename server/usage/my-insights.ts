@@ -33,7 +33,7 @@ export function insightWindow(clock: Pick<ServerClock, 'now'>): { startIso: stri
 }
 
 // why(rls): teammate_id is filtered explicitly so the read stays scoped on the owner connection, where RLS is bypassed
-export function ackAndTrialRows(tx: Tx, teammateId: string, clock: Pick<ServerClock, 'today'>) {
+function ackAndTrialRows(tx: Tx, teammateId: string, clock: Pick<ServerClock, 'today'>) {
   return tx.execute<AckOrTrialRow>(sql`
     SELECT finding_id, NULL::text AS started_on FROM insight_ack
     WHERE teammate_id = ${teammateId}::uuid
@@ -44,7 +44,19 @@ export function ackAndTrialRows(tx: Tx, teammateId: string, clock: Pick<ServerCl
   `)
 }
 
-// why(invariant): My usage and the assistant's my_usage both come through here, so the person reads the same insights and trials in either place.
+// why(invariant): /me/usage, /me/insights and the assistant's my_usage all read and compose here, so the person reads the same insights and trials in each.
+export async function myInsightReads(tx: Tx, teammateId: string, clock: ServerClock) {
+  const window = insightWindow(clock)
+  const [cells, signals, catalog, lines, rows] = await Promise.all([
+    fetchInsightCellsFromWindow(tx, teammateId, window),
+    fetchSignalCells(tx, teammateId, window),
+    fetchCatalog(tx),
+    fetchRateLines(tx, { teammateId }),
+    ackAndTrialRows(tx, teammateId, clock),
+  ])
+  return { cells, signals, catalog, lines, rows, window }
+}
+
 export async function composeInsights(
   tx: Tx,
   teammateId: string,
@@ -70,13 +82,5 @@ export async function composeInsights(
 }
 
 export async function loadMyInsights(tx: Tx, teammateId: string, clock: ServerClock) {
-  const window = insightWindow(clock)
-  const [cells, signals, catalog, lines, rows] = await Promise.all([
-    fetchInsightCellsFromWindow(tx, teammateId, window),
-    fetchSignalCells(tx, teammateId, window),
-    fetchCatalog(tx),
-    fetchRateLines(tx, { teammateId }),
-    ackAndTrialRows(tx, teammateId, clock),
-  ])
-  return composeInsights(tx, teammateId, clock, { cells, signals, catalog, lines, rows, window })
+  return composeInsights(tx, teammateId, clock, await myInsightReads(tx, teammateId, clock))
 }

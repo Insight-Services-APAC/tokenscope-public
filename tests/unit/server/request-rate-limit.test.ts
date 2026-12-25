@@ -21,7 +21,7 @@ function ev(opts: { peer?: string; cookie?: string; authorization?: string; xff?
   if (opts.authorization) headers.authorization = opts.authorization
   if (opts.xff) headers['x-forwarded-for'] = opts.xff
   const res = { headers: {} as Record<string, unknown>, setHeader(n: string, v: unknown) { this.headers[n.toLowerCase()] = v } }
-  return { node: { req: { headers, socket: { remoteAddress: opts.peer ?? '203.0.113.1' } }, res }, context: {} } as unknown as H3Event
+  return { path: '/api/v1/me', node: { req: { headers, socket: { remoteAddress: opts.peer ?? '203.0.113.1' } }, res }, context: {} } as unknown as H3Event
 }
 
 function status(e: H3Event, store: ReturnType<typeof createRateLimiter>, now = 1_000): number {
@@ -157,5 +157,43 @@ describe('exempt paths', () => {
     expect(isRateLimitExempt('/_nuxt/entry.abc.js')).toBe(true)
     expect(isRateLimitExempt('/api/health/extra')).toBe(false)
     expect(isRateLimitExempt('/api/v1/oauth/register')).toBe(false)
+  })
+})
+
+describe('paths that take no credential', () => {
+  const at = (path: string, opts: Parameters<typeof ev>[0]) => Object.assign(ev(opts), { path })
+
+  it.each(['/api/v1/oauth/register', '/api/v1/oauth/token?x=1', '/api/v1/plugin/marketplace.json', '/.well-known/oauth-authorization-server'])(
+    '%s charges the anonymous bucket whatever header or cookie is made up',
+    (path) => {
+      const store = createRateLimiter()
+      for (let i = 0; i < 3; i++) expect(status(at(path, { authorization: `Bearer junk-${i}` }), store)).toBe(200)
+      expect(status(at(path, { authorization: 'Bearer junk-9' }), store)).toBe(429)
+      expect(status(at(path, { cookie: 'nuxt-oidc-auth=junk' }), store)).toBe(429)
+    },
+  )
+
+  it('a page a middleware marks as taking none does the same', () => {
+    const store = createRateLimiter()
+    const marked = (i: number) => Object.assign(ev({ authorization: `Bearer junk-${i}` }), { context: { takesNoCredential: true } })
+    for (let i = 0; i < 3; i++) expect(status(marked(i), store)).toBe(200)
+    expect(status(marked(9), store)).toBe(429)
+  })
+
+  it('every other path still gives a credential the signed-in budget, /api/v1/meta included', () => {
+    const store = createRateLimiter()
+    for (const path of ['/api/v1/meta/build', '/api/v1/me/home', '/api/v1/oauth/authorize', '/api/v1/oauth/tokens']) {
+      for (let i = 0; i < 2; i++) expect(status(at(path, { cookie: `nuxt-oidc-auth=${path}` }), store), path).toBe(200)
+    }
+    for (let i = 0; i < 3; i++) expect(status(ev({}), store)).toBe(200)
+  })
+})
+
+describe('IPv6 is counted by its first 64 bits', () => {
+  it('addresses in one /64 share a bucket, and the next /64 has its own', () => {
+    const store = createRateLimiter()
+    for (let i = 1; i <= 3; i++) expect(status(ev({ peer: `2001:db8:1:2::${i}` }), store)).toBe(200)
+    expect(status(ev({ peer: '2001:0DB8:0001:0002:ffff:ffff:ffff:ffff' }), store)).toBe(429)
+    expect(status(ev({ peer: '2001:db8:1:3::1' }), store)).toBe(200)
   })
 })

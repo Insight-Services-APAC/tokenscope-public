@@ -10,6 +10,7 @@ import { isPlatformAdmin } from '../../shared/auth/roles'
 import {
   assignmentRecipients,
   checkTargets,
+  couldAssignToday,
   coversAllTargets,
   hasOrgTree,
   isAssignAdmin,
@@ -296,7 +297,11 @@ async function validateBody(tx: Tx, caller: Caller, body: AssignmentBody, ctx: C
   if (!(await hasOrgTree(tx)) && !isAssignAdmin(caller)) {
     throw problem(403, 'Admins only', 'Without an org tree only admins assign usage.')
   }
-  const check = await checkTargets(tx, caller, body.people, body.units, before && { people: before.people, units: before.units })
+  // why(rbac): an edit of a counting assignment that adds nothing may keep a person who has moved elsewhere; anything wider needs authority over everyone in it.
+  const addsNothing = before?.status === 'active' && !widens(before, body)
+  const check = addsNothing
+    ? { peopleOutside: [], unitsOutside: [] }
+    : await checkTargets(tx, caller, body.people, body.units, before && { people: before.people, units: before.units })
   if (check.peopleOutside.length + check.unitsOutside.length > 0) {
     throw problem(403, 'Outside your authority', 'You can assign only people in your part of the organisation.', {
       peopleOutside: check.peopleOutside.length,
@@ -376,13 +381,22 @@ export async function createAssignment(tx: Tx, caller: Caller, body: AssignmentB
   return { id, status: loaded.status }
 }
 
+// why(rbac): over a counting assignment the maker's own rights last only while some of its people are still theirs; an unaccepted proposal stays theirs to withdraw.
+async function actsAsAssigner(tx: Tx, caller: Caller, a: Loaded): Promise<boolean> {
+  if (a.created_by !== caller.teammateId) return false
+  return a.status !== 'active' || (await couldAssignToday(tx, a.id, a.created_by, 'any'))
+}
+
 async function isAssignerOrAdmin(tx: Tx, caller: Caller, a: Loaded): Promise<boolean> {
-  if (a.created_by === caller.teammateId) return true
+  if (await actsAsAssigner(tx, caller, a)) return true
   return isAssignAdmin(caller) && (await coversAllTargets(tx, caller, a.id))
 }
 
 async function assertAssignerOrAdmin(tx: Tx, caller: Caller, a: Loaded) {
   if (await isAssignerOrAdmin(tx, caller, a)) return
+  if (a.created_by === caller.teammateId) {
+    throw problem(403, 'Outside your authority', 'You no longer have authority over any of these people or units. Ask an admin to do this.')
+  }
   throw problem(403, 'Not yours', 'Only the person who made this assignment, or an admin, can do this.')
 }
 
@@ -625,6 +639,9 @@ export async function decideAssignment(
       projectIds: ended,
     })
   }
+  if (!(await couldAssignToday(tx, id, a.created_by, 'all'))) {
+    throw problem(409, 'No longer theirs to assign', 'The person who asked for this no longer has authority over all of these people or units. Decline it; someone who has that authority, or an admin, can ask again.')
+  }
   await tx.execute(sql`
     UPDATE usage_assignment_share SET accepted_by = ${caller.teammateId}::uuid, accepted_at = ${ctx.at}::timestamptz
      WHERE assignment_id = ${id}::uuid AND project_id = ANY(${sql.param(mine)}::uuid[]) AND accepted_at IS NULL`)
@@ -667,7 +684,7 @@ export async function endAssignment(tx: Tx, caller: Caller, id: string, toDay: s
     })
   }
   const allowed =
-    a.created_by === caller.teammateId ||
+    (await actsAsAssigner(tx, caller, a)) ||
     isPlatformAdmin(caller.role) ||
     (await coversAllTargets(tx, caller, id)) ||
     (await anyProjectManager(tx, caller, a, ctx.at))
@@ -817,8 +834,8 @@ export async function confirmAssignment(tx: Tx, caller: Caller, id: string, ctx:
   const a = await loadAssignment(tx, id, { lock: true })
   if (a.status !== 'active' || a.to_day !== null) throw problem(409, 'Nothing to confirm', 'Only an open assignment asks to be confirmed.')
   if (!(await isAssignerOrAdmin(tx, caller, a))) {
-    const { assignerActive } = await assignmentRecipients(tx, a)
-    if (assignerActive || !(await coversAllTargets(tx, caller, id))) {
+    const { assignerActs } = await assignmentRecipients(tx, a)
+    if (assignerActs || !(await coversAllTargets(tx, caller, id))) {
       throw problem(403, 'Not yours', 'Only the person who made this assignment, or an admin, can do this.')
     }
   }

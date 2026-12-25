@@ -162,7 +162,7 @@ export default defineEventHandler(async (event) => {
         JOIN org_unit ou ON ou.id = co.org_unit_id
         WHERE co.teammate_id = ${session.teammateId}::uuid
           AND co.revoked_at IS NULL
-          AND ou.retired_at IS NULL
+          AND ou.retired_at IS NULL AND ou.is_cost_owning_unit
       `))
       return { cost_centres: [], total: Number([...rows][0]?.n ?? 0), window: effectiveWindow }
     }
@@ -175,7 +175,7 @@ export default defineEventHandler(async (event) => {
       JOIN region r ON r.id = ou.region_id
       WHERE co.teammate_id = ${session.teammateId}::uuid
         AND co.revoked_at IS NULL
-        AND ou.retired_at IS NULL
+        AND ou.retired_at IS NULL AND ou.is_cost_owning_unit
       ORDER BY ou.display_name
     `))
     if ([...cous].length === 0) {

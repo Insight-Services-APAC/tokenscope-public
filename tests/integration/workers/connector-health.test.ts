@@ -70,6 +70,12 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
+// why(invariant): a run's start is kept to the millisecond, so a run in the same millisecond as the last sighting clears nothing; real runs are minutes apart.
+async function nextRun() {
+  await new Promise((resolve) => setTimeout(resolve, 2))
+  return runConnectorHealth(t.db)
+}
+
 async function clearInbox(): Promise<void> {
   await t.client.unsafe(`DELETE FROM inbox_item`)
   await t.client.unsafe(`DELETE FROM alert_condition WHERE kind IN ('sync-conflict', 'connector-health')`)
@@ -110,7 +116,7 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
       resolution: 'pending',
     })
 
-    const result = await runConnectorHealth(t.db)
+    const result = await nextRun()
     expect(result.pendingConflictsScanned).toBe(1)
     expect(result.alertsDispatched).toBe(1)
     expect(result.skippedExisting).toBe(0)
@@ -144,11 +150,11 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
       syncRowPayload: { costOwningUnit: 'B' },
       resolution: 'pending',
     }).returning()
-    await runConnectorHealth(t.db)
+    await nextRun()
     expect(await openConditions('sync-conflict')).toHaveLength(1)
 
     await t.client`UPDATE sync_conflict SET resolution = 'accepted' WHERE id = ${c!.id}::uuid`
-    const result = await runConnectorHealth(t.db)
+    const result = await nextRun()
     expect(result.pendingConflictsScanned).toBe(0)
     expect(result.alertsDispatched).toBe(0)
     expect(await openConditions('sync-conflict')).toHaveLength(0)
@@ -168,10 +174,10 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
       resolution: 'pending',
     })
 
-    const first = await runConnectorHealth(t.db)
+    const first = await nextRun()
     expect(first.alertsDispatched).toBe(1)
 
-    const second = await runConnectorHealth(t.db)
+    const second = await nextRun()
     expect(second.alertsDispatched).toBe(0)
     expect(second.skippedExisting).toBe(1)
     expect(await openConditions('sync-conflict')).toHaveLength(1)
@@ -220,7 +226,7 @@ describe('runConnectorHealth (sync-conflict producer)', () => {
       INSERT INTO sync_conflict (connector_id, target_table, target_pk, manual_row_snapshot, sync_row_payload, resolution)
       SELECT 'Bulk', 'teammate', gen_random_uuid(), '{"a":1}'::jsonb, '{"a":2}'::jsonb, 'pending' FROM generate_series(1, 250)`
 
-    const result = await runConnectorHealth(t.db)
+    const result = await nextRun()
     expect(result.pendingConflictsScanned).toBe(252)
     expect(result.alertsDispatched).toBe(252)
 
@@ -258,7 +264,7 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
     await clearPending()
     await seedPending('aged@example.com', 10, false)
 
-    const result = await runConnectorHealth(t.db)
+    const result = await nextRun()
     expect(result.agedOwedBills).toBe(1)
 
     const rows = await openConditions('connector-health')
@@ -278,7 +284,7 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
     await seedPending('recent@example.com', 2, false)
     await seedPending('placed-old@example.com', 30, true)
 
-    const result = await runConnectorHealth(t.db)
+    const result = await nextRun()
     expect(result.agedOwedBills).toBe(0)
     expect(await openConditions('connector-health')).toHaveLength(0)
   })
@@ -288,14 +294,14 @@ describe('runConnectorHealth (owed-bill aging alert, mig 0066)', () => {
     await clearPending()
     await seedPending('aged2@example.com', 14, false)
 
-    const first = await runConnectorHealth(t.db)
+    const first = await nextRun()
     expect(first.agedOwedBills).toBe(1)
-    const second = await runConnectorHealth(t.db)
+    const second = await nextRun()
     expect(second.agedOwedBills).toBe(1)
     expect(await openConditions('connector-health')).toHaveLength(1)
 
     await t.client`UPDATE pending_placement SET placed_at = now()`
-    await runConnectorHealth(t.db)
+    await nextRun()
     expect(await openConditions('connector-health')).toHaveLength(0)
   })
 })

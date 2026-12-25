@@ -533,6 +533,8 @@ export interface OneProjectReadOptions {
    * the same gate, or the page disagrees with itself.
    */
   own?: ProjectOwnGate | null
+  // why(perf): false leaves out each person's latest instant, whose lookup reads a day of their raw rows; for a reader that shows none.
+  latest?: false
   // why(invariant): the provider-lane proof asks for each day's money before the page's two-decimal rounding, so a difference smaller than a cent is not lost in the rounding.
   exact?: boolean
 }
@@ -597,25 +599,34 @@ export function oneProjectRowsSql(
   const floorClamp = fromFloorUp && floorExpr !== null
   const floorTs = sql`((${floorExpr ?? sql`NULL`})::timestamp AT TIME ZONE 'UTC')`
   const liveFrom = split ? `${new Date(Date.parse(`${split.to}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10)}T00:00:00.000Z` : null
-  return {
-    rows: sql`(
+  const liveArm = (when: SQL): SQL => sql`
       SELECT own.teammate_id, own.project_id, own.tool, own.ts_event, own.cost_usd, own.tokens,
              own.model, own.usage_provenance, own.model_gap_reason, own.activity,
              own.basis, own.assignment_id, own.credits,
              own.unpriced_tokens, own.unpriced_records, (own.share_rank = 1)::int AS interactions, FALSE AS day_grain
         FROM ${LANE} own
        WHERE ${laneOwnOnProjectSql(projectId, sql`own`)}
-         AND own.ts_event >= ${window.startIso}::timestamptz AND own.ts_event < ${window.endIso}::timestamptz${
-           floorClamp ? sql` AND own.ts_event >= ${floorTs}` : sql``
-         }${
+         AND ${when}${floorClamp ? sql` AND own.ts_event >= ${floorTs}` : sql``}`
+  const between = (from: string, to: string) => sql`own.ts_event >= ${from}::timestamptz AND own.ts_event < ${to}::timestamptz`
+  // why(perf): "not a proven member" is only a filter, so one live arm read and dropped every raw row of the settled days; with the gate naming who is not proven, those days are read by person and the rest from the first live day on.
+  const liveArms = !split
+    ? [liveArm(between(window.startIso, window.endIso))]
+    : !own!.unproven
+      ? [liveArm(sql`${between(window.startIso, window.endIso)}
+         AND NOT (own.teammate_id = ANY(${members}) AND own.ts_event < ${liveFrom}::timestamptz)`)]
+      : [
+          ...(Date.parse(liveFrom!) < Date.parse(window.endIso) ? [liveArm(between(liveFrom!, window.endIso))] : []),
+          ...(own!.unproven.length > 0
+            ? [liveArm(sql`${between(window.startIso, liveFrom!)}
+         AND own.teammate_id = ANY(${sql.param([...own!.unproven])}::uuid[])`)]
+            : []),
+        ]
+  return {
+    rows: sql`(${sql.join(liveArms, sql`
+      UNION ALL`)}${
            split
-             ? sql`
-         AND NOT (own.teammate_id = ANY(${members}) AND own.ts_event < ${liveFrom}::timestamptz)`
-             : sql``
-         }${
-           split
-             ? sql`
-      UNION ALL
+             ? sql`${liveArms.length > 0 ? sql`
+      UNION ALL` : sql``}
       SELECT ro.teammate_id, ro.project_id, ro.tool, (ro.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              ro.cost_usd, ro.tokens,
              ro.model, ro.usage_provenance, ro.model_gap_reason, ro.activity,
@@ -1573,7 +1584,7 @@ export async function completeProjectSpendByMember(
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            COALESCE(SUM(u.tokens), 0)::text AS tokens,
            COUNT(DISTINCT (u.ts_event AT TIME ZONE 'UTC')::date)::text AS active_days,
-           ${memberLastEventSql(
+           ${opts.latest === false ? sql`NULL` : memberLastEventSql(
              projectId,
              sql`u.teammate_id`,
              sql`MAX(u.ts_event) FILTER (WHERE ${src.exact})`,
@@ -1720,14 +1731,16 @@ export function projectModelRowsSql(
   return {
     rows: sql`(
       SELECT l.teammate_id, l.ts_event, l.cost_usd, l.tokens, l.model, l.usage_provenance, l.model_gap_reason,
-             l.tool, l.unpriced_tokens, l.unpriced_records, (l.share_rank = 1)::int AS interactions
+             l.tool, l.unpriced_tokens, l.unpriced_records, (l.share_rank = 1)::int AS interactions,
+             l.project_id, l.activity, l.basis, l.credits
         FROM ${LANE} l
        WHERE ${laneOnProjectsSql([projectId], sql`l`)}
          AND l.ts_event >= ${window.startIso}::timestamptz AND l.ts_event < ${window.endIso}::timestamptz
          AND l.ts_event >= ${floorTs}
       UNION ALL
       SELECT r.teammate_id, (r.day::timestamp AT TIME ZONE 'UTC'), r.cost_usd, r.tokens, r.model, r.usage_provenance, r.model_gap_reason,
-             r.tool, r.unpriced_tokens, r.unpriced_records, r.record_count
+             r.tool, r.unpriced_tokens, r.unpriced_records, r.record_count,
+             r.project_id, r.activity, r.basis, r.credits
         FROM ${rollupLive} r
        WHERE r.project_id = ${projectId}::uuid
          AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
@@ -1863,6 +1876,49 @@ export async function completeTeammateModelMix(
 export interface ProjectDaySpend {
   day: string
   costUsd: number
+}
+
+export interface ProjectPeopleSplit {
+  othersUsd: number[]
+  top: { name: string; usd: number } | null
+  people: number
+}
+
+// why(invariant): the other people on each project, largest first and at most five, without assigned usage, which is never named per person.
+export async function completeProjectPeopleSplit(
+  db: AnyDb,
+  teammateId: string,
+  window: SpendWindow,
+  opts: ProjectSpendOptions = {},
+): Promise<Map<string, ProjectPeopleSplit>> {
+  if (opts.projectIds && opts.projectIds.length === 0) return new Map()
+  const src = projectsRowsSql(opts.projectIds, window, opts.rollup, opts.ownLive)
+  const rows = await db.execute<{ project_id: string; usd: string; people: number; name: string | null }>(sql`
+    WITH person AS (
+      SELECT u.project_id, u.teammate_id, SUM(u.cost_usd) AS usd
+        FROM ${src.rows} u
+       WHERE ${src.where} AND u.basis <> 'assigned' AND u.teammate_id <> ${teammateId}::uuid
+       GROUP BY u.project_id, u.teammate_id
+      HAVING SUM(u.cost_usd) > 0
+    ), ranked AS (
+      SELECT person.*, row_number() OVER (PARTITION BY project_id ORDER BY usd DESC, teammate_id) AS rank,
+             (count(*) OVER (PARTITION BY project_id))::int AS people
+        FROM person
+    )
+    SELECT r.project_id::text AS project_id, r.usd::text AS usd, r.people,
+           CASE WHEN r.rank = 1 THEN (SELECT COALESCE(t.display_name, t.email) FROM teammate t WHERE t.id = r.teammate_id) END AS name
+      FROM ranked r
+     WHERE r.rank <= 5
+     ORDER BY r.project_id, r.rank
+  `)
+  const out = new Map<string, ProjectPeopleSplit>()
+  for (const r of [...rows]) {
+    const p = out.get(r.project_id) ?? { othersUsd: [], top: null, people: r.people }
+    p.othersUsd.push(num(r.usd))
+    if (r.name !== null) p.top = { name: r.name, usd: num(r.usd) }
+    out.set(r.project_id, p)
+  }
+  return out
 }
 
 /**

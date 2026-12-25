@@ -143,7 +143,10 @@ sends that itself. These stop working:
 - **The kind of work** is never detected, so spend shows as "Kind of work not given".
 - **The repo's `.tokenscope` tag** is not set up at the start of a session.
 - **After a plugin update** the program that signs usage stays in the older version's
-  folder. If that folder is removed, usage stops until `/tokenscope:setup` runs again.
+  folder. Claude Code removes an old version's folder some time after the update (its
+  documentation says no sooner than 14 days). From then on usage stops, until
+  `/tokenscope:setup` runs again or the plugin is force-enabled. Force-enabled, its first
+  session repairs the path and usage arrives from the next one.
 - **The warning** that a device has stopped sending, and the status line.
 
 `/tokenscope:status` says when detection is on but has not run, and when the signing
@@ -326,7 +329,7 @@ version increases.
 
 | Var | Default | Purpose |
 |---|---|---|
-| `TOKENSCOPE_API_BASE` | unset | **Local development only.** Honoured only for a loopback value (`http://localhost:3450`); any other value is ignored, because a repository can set this variable. It does not move the MCP server. For a local server, set the plugin's `server_url` to `http://localhost:3450` instead (see [Point the plugins at your deployment](#point-the-plugins-at-your-deployment)); that moves both the MCP server and the scripts. |
+| `TOKENSCOPE_API_BASE` | unset | **Local development only.** Honoured only for a loopback value (`http://localhost:3450`); any other value is ignored, as is any value that project settings name, because a repository can set this variable. It does not move the MCP server. For a local server, set the plugin's `server_url` to `http://localhost:3450` instead (see [Point the plugins at your deployment](#point-the-plugins-at-your-deployment)); that moves both the MCP server and the scripts. |
 
 Tagging makes **no server call** at write time and needs no env var — the
 `project` prompt resolves the code from your memberships and hashes it locally.
@@ -375,14 +378,15 @@ then run the setup prompt:
      fails for any reason the mint still succeeds.
    - `env` — `CLAUDE_CODE_ENABLE_TELEMETRY=1`, logs-only OTLP config
      (`OTEL_LOGS_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=none`,
-     `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/protobuf`),
+     `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/protobuf`,
+     `OTEL_LOG_USER_PROMPTS=0`, `OTEL_LOG_TOOL_DETAILS=0`),
      `TOKENSCOPE_BEARER_ENDPOINT` + the durable OAuth emit credential
      (`TOKENSCOPE_OAUTH_REFRESH_TOKEN` / `…_TOKEN_ENDPOINT` / `…_CLIENT_ID`), and
      `OTEL_RESOURCE_ATTRIBUTES = tokenscope.instance_id=<DEVICE_SID>,tool=claude-code`
      (note: **no** `project.code_hash` — that's per-repo).
 
 Restart `claude` to begin emitting. Until a repo is tagged, its sessions emit
-**untagged** and surface in the untagged-spend worklist.
+**untagged** and wait under **Sort my work** in TokenScope.
 
 ## Tag a repo (per repo)
 
@@ -397,7 +401,7 @@ you pick one, and it:
   Claude Code merges the `env` blocks **per key**, so the helper, exporter,
   endpoints and credentials apply from your install's own settings and are never
   copied into the repo; any other key you keep in that file is left alone. If that
-  file is tracked by git, nothing is written and the session start says so.
+  file is tracked by git, or git cannot check it, nothing is written and the session start says so.
 
 The tag is checked on **every** `claude` launch in that repo. Its instance id is
 kept while another Claude install on this computer (the CLI, Claude Desktop) is
@@ -583,7 +587,7 @@ so, it ensures `./.claude/settings.local.json` carries the matching
 **Semantics:** OTel resource attributes are frozen at process startup, so the
 hook cannot re-tag the *running* session — it writes the repo-local settings so
 the **next** launch is tagged. The first-ever launch in a fresh repo therefore
-emits untagged once (surfaces in the untagged-spend worklist); every subsequent
+emits untagged once (it waits under **Sort my work**); every subsequent
 launch is tagged. Run the `project` prompt + relaunch to tag immediately. The
 hook fails **open** — any error (not connected, no `.tokenscope`, parse failure)
 exits silently and never breaks your session.

@@ -7,6 +7,55 @@ the publish tooling stamps the heading and a pre-PR gate reminds you to add
 the line — see the internal `tools/publish/README.md`, which is not part of
 the public mirror.)
 
+## v1.0.15 — 2026-12-25 (snapshot 18be0c94)
+
+**Update the plugins on every device. This is a security fix.**
+
+- **Affected:** the Claude Code plugin 0.1.69 and earlier, and the Copilot CLI plugin 0.1.43 and earlier. **Fixed in** 0.1.70 and 0.1.44. The Codex plugin and the server are not affected.
+- **Upgrading the server does not update the plugins**, and by default neither tool updates them by itself. Each person runs the two commands for their tool, then restarts it. If your organisation gave its marketplace another name, use that name in both commands: in place of `tokenscope` in the first, and after the `@` in the second.
+  - Claude Code: `claude plugin marketplace update tokenscope`, then `claude plugin update tokenscope@tokenscope`.
+  - Copilot CLI: `copilot plugin marketplace update tokenscope`, then `copilot plugin update tokenscope-copilot@tokenscope`. If `copilot plugin list` shows it as `tokenscope`, run `copilot plugin update tokenscope` instead.
+- **Check it:** `claude plugin list` shows 0.1.70 or later, and `copilot plugin list` shows 0.1.44 or later.
+- **Run `/tokenscope:setup` once more in Claude Code** after the restart if the computer is Windows without Node.js, or if your company allows only managed hooks. Otherwise the program that signs usage stays the old one there.
+- **If you keep your own copy of the plugins** in a private marketplace, update that copy first.
+
+**What changed:**
+
+- **Feedback from any page.** A button in the header lets everyone tell the Admins what is wrong or what they would like, see what became of it, write back, and delete it. Admins read and answer it under Admin, Feedback, and get a count and, if they ask for it, an email. The answer arrives in the sender's Inbox.
+- **For installers:** sending feedback is on after the upgrade. Pictures start off: turn them on under Admin, Settings, Feedback settings. The button that opens a GitHub issue needs a repository set there. Closed feedback is deleted after 90 days, pictures 90 days after they were sent.
+- **Every piece of feedback can become a GitHub issue by itself.** Off until an Admin turns it on in Feedback settings. Answers written in GitHub under a first line `To reporter:`, and closing or reopening the issue, reach the sender's Inbox within about 15 minutes. It needs a GitHub App with read and write access to issues on one private or internal repository, and its key as the new optional deployment secret `GH_APP_KEY_FEEDBACK` (`NUXT_GITHUB_APP_KEY_FEEDBACK`): see [docs/FEEDBACK-GITHUB.md](docs/FEEDBACK-GITHUB.md). The issue has the whole text (long lines are wrapped) and the sender's name. No new scheduled job.
+- Plain buttons show their border again, so they look like buttons.
+- The browser permission header now lets TokenScope's own pages ask to capture the tab, for the feedback picture; the browser still asks the person each time. Everything else in the header is as before.
+- **The Claude Code and Copilot CLI plugins trust less of what a project folder brings with it**: not its programs, certificates, proxy or API address. Your own and your company's settings still apply. The hooks use the Node.js installed on the machine, so a `node` kept inside the project itself is not used.
+- Setup turns Claude Code's logging of prompts and tool details off in so many words, on devices already set up too, unless you set it yourself. If git cannot say whether a file is tracked, the plugins treat it as tracked. In a folder that is no git repository, the Copilot plugin sends only sessions held on this machine.
+- **A new Home, My usage, My projects and project page.** Home says how my month is going, against my budget and last month, and up to three things I can do about it. My usage shows any month, or all of them. A project page shows who used it, with which tools and what for. All of them work on a phone.
+- **What my AI use really cost.** A person with a flat plan (their own Claude or ChatGPT plan, or a company Copilot seat) can see what the month cost beside what it would cost at full price. Budgets still count at full price, and no bill changes.
+- **Codex on a ChatGPT plan can be declared** on My account, as a Claude plan can.
+- **One list of a month's work, to search and correct.** My usage lists a month's sessions: search them, change the project or the kind of work of one or many, and undo it.
+- Sort my work, in the header of every page: put work on a project or a kind of work a group at a time, check the labels set for you, and undo. The header counts what waits for a project.
+- A session's details say when its repository put it on a project, not "you tagged".
+- Each AI tool has one softer colour, the same on every personal page.
+- **An amount that leaves out usage with no price is never treated as the whole.** It says "at least", or "Unknown" when nothing is priced, and gives no share, trend, pace or month end. This covers a Business Unit's forecast and budget, projects, work items, "Spend is faster than usual", budget alerts, the renewal average, and the team CSV. A budget that the priced part alone has used up is still said to be over.
+- Codex usage whose price is $0 now reads $0.00 instead of "no price".
+- Moving a session whose usage has no price off a budget now asks first, as moving a priced one does.
+- The container image runs Node.js 26 (26.15.1), the current long-term support line; it was Node.js 24. If you build your own image, rebuild it from this version. Running from source still needs Node.js 24 or later.
+- A project's page opens faster the first time after a quiet spell or an upgrade, because the comparison with the month before no longer reads every raw usage row.
+- An install without private networking no longer shows a lasting "cannot reach one of the services it depends on" alert in Admin when everything answers. Deploy the templates of this version to get it. If the database, the cache or the Key Vault stops answering, the alert still comes. The Admin overview now says in plain words what is wrong.
+- A request that sends 2 MB or more is now refused, including edits and uploads that do not say their size up front. (GET, HEAD and OPTIONS are not covered: the server never reads a body from them.)
+- On a shared demo, the plugin source in Admin, Settings, Client connection can no longer be changed.
+- On a shared demo, visitors can no longer lock out or move the demo's own sign-ins, change the tagging guidance, or get a token for sending usage.
+- When a unit stops being a Business Unit, its owners' rights over its people, projects and reports pause until it is one again.
+- An assignment can no longer be accepted when the person who asked for it has left or no longer has authority over everyone in it. Once it counts, its maker can confirm, change, end or delete it only while at least one of its people is still theirs.
+- A Region admin can no longer make someone a unit owner when anyone in their reporting line is in another region. An Admin still can.
+- A project member can bind only a repository that one of their own sessions has reported. Project managers and admins can bind any.
+- Repository names on a project page show to project members and admins only. A Business Unit owner who isn't on the project sees one total.
+- Names and labels can no longer hold invisible characters, and existing ones are removed before an AI agent reads them. A requested project name can't contain a web address.
+- CSV downloads open correctly where the list separator is a semicolon.
+- A made-up sign-in header no longer raises the request limit on pages that need no sign-in, and one IPv6 network counts as one caller.
+- The privacy pages now say who sees a person's usage, that the signed-in Claude account address is kept, and which removals are planned but not running yet.
+- Azure installs can choose how many days of database backups Azure keeps (`postgresBackupRetentionDays`, 7 to 35; as before when not set).
+- Azure installs can set how many of their own proxies sit in front of the app (`trustedProxyHops`, default 1, as before), so the recorded address and the rate limit use the visitor's. With your own WAF that adds to `X-Forwarded-For`, set 2.
+
 ## v1.0.14 — 2026-12-23 (snapshot 2198443c)
 
 **Before you upgrade:**

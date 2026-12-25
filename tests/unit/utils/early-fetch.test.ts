@@ -2,12 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { globSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import {
-  AI_BUDGET_READ,
   CHROME_READS,
   EARLY_FETCH_TTL_MS,
   HOME_READS,
   USAGE_READS,
-  USAGE_WINDOW_READS,
   LAYOUTLESS_PATHS,
   SHARED_TAKE_MS,
   dropEarlyFetches,
@@ -47,14 +45,9 @@ describe('earlyReadsFor', () => {
     expect(earlyReadsFor('/', true)).toEqual([...CHROME_READS, ...HOME_READS])
   })
 
-  it("sends My usage's reads on its default window, with the AI budget only where it is offered", () => {
-    expect(earlyReadsFor('/usage', true)).toEqual([...CHROME_READS, ...USAGE_READS, ...USAGE_WINDOW_READS])
-    expect(earlyReadsFor('/usage/', true, { search: '?lane=billed', features: ['ai-budget'] })).toEqual([
-      ...CHROME_READS,
-      ...USAGE_READS,
-      ...USAGE_WINDOW_READS,
-      AI_BUDGET_READ,
-    ])
+  it('starts the chrome reads and the page\'s own on My usage', () => {
+    expect(earlyReadsFor('/usage', true)).toEqual([...CHROME_READS, ...USAGE_READS])
+    expect(earlyReadsFor('/usage/', true)).toEqual([...CHROME_READS, ...USAGE_READS])
   })
 
   it('leaves the window reads to the page when the address names a month or a range', () => {
@@ -173,13 +166,12 @@ describe('every early read matches the call that takes it', () => {
     '/api/v1/me/inbox?ack_state=unread&limit=1': { file: 'app/composables/useInboxUnread.ts' },
     '/api/v1/me/alert-counts': { file: 'app/composables/useAlertCounts.ts' },
     '/api/v1/meta/build': { file: 'app/components/ui/BuildStamp.vue' },
-    '/api/v1/me/instances': { file: 'app/composables/useStoppedTools.ts', query: "query: { limit: 500, spend: 'none' }" },
     '/api/v1/me/assignments': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
     '/api/v1/me/default-project': { file: 'app/components/me/AssignmentNotice.vue', fetcher: 'app/composables/useMyAssignments.ts' },
-    '/api/v1/me/reporting-lines': { file: 'app/pages/usage/index.vue', fetcher: 'app/components/reporting/ReportingLineCard.vue' },
-    '/api/v1/me/ai-budget': { file: 'app/composables/useMyAiBudget.ts' },
+    '/api/v1/me/reporting-lines': { file: 'app/pages/reporting/index.vue', fetcher: 'app/components/reporting/ReportingLineCard.vue' },
+    '/api/v1/me/home': { file: 'app/pages/usage/index.vue' },
   }
-  const all = [...new Map([...CHROME_READS, ...HOME_READS, ...USAGE_READS, ...USAGE_WINDOW_READS, AI_BUDGET_READ].map((r) => [r.url, r])).values()]
+  const all = [...new Map([...CHROME_READS, ...HOME_READS, ...USAGE_READS].map((r) => [r.url, r])).values()]
 
   it('names a call site for every read', () => {
     expect(Object.keys(sites).sort()).toEqual(all.map((r) => r.url).sort())
@@ -195,16 +187,14 @@ describe('every early read matches the call that takes it', () => {
     })
   }
 
-  it("My team asks for the manager axis first, the key My usage's early read is filed under", () => {
+  it("My team asks for the manager axis first, the key the early read is filed under", () => {
     expect(read('app/components/reporting/ReportingLineCard.vue')).toContain("const axis = ref<ReportingLineAxis>('manager')")
   })
 
   it('the plugin runs in the browser only and sends what earlyReadsFor says', () => {
     const plugin = read('app/plugins/early-fetch.client.ts')
     expect(plugin).toContain('routePath(window.location.pathname, useRuntimeConfig().app.baseURL)')
-    expect(plugin).toContain('earlyReadsFor(path, signedIn, { search: window.location.search, features: caps?.features ?? [] })')
-    expect(plugin).toContain("nuxtApp.payload.data['me-capabilities']")
-    expect(read('app/composables/useMyAiBudget.ts')).toContain("key: 'me-capabilities'")
+    expect(plugin).toContain('earlyReadsFor(path, signedIn)')
     expect(plugin).toContain('payload.serverRendered')
     expect(plugin).toContain('payload.error')
   })
@@ -218,27 +208,14 @@ describe('every early read matches the call that takes it', () => {
   })
 })
 
-describe('the Microsoft 365 reads', () => {
-  const urls = (path: string, search?: string) =>
-    earlyReadsFor(path, true, { search, features: ['m365-copilot'] }).map((r) => r.url)
+describe('a read two cards share', () => {
+  const twice = [{ url: '/api/v1/me/m365', takers: 2 }]
 
-  it('start early on Home and My usage only where the organisation has it', () => {
-    expect(urls('/').some((u) => u.includes('m365'))).toBe(false)
-    expect(urls('/usage')).toEqual(expect.arrayContaining(['/api/v1/me/m365', '/api/v1/me/m365/balance']))
-    for (const path of ['/', '/usage']) {
-      expect(earlyReadsFor(path, true, { features: [] }).some((r) => r.url.includes('m365'))).toBe(false)
-    }
-  })
-
-  it('gives one early answer to each of the two cards that ask for the same read, then asks afresh', async () => {
+  it('gives one early answer to each of the two, then asks afresh', async () => {
     resetEarlyFetches()
     const fetcher = vi.fn().mockResolvedValue({ n: 1 })
-    const again = vi.fn().mockResolvedValue({ n: 2 })
-    vi.stubGlobal('$fetch', again)
-    startEarlyFetches(
-      earlyReadsFor('/usage', true, { features: ['m365-copilot'] }).filter((r) => r.url === '/api/v1/me/m365'),
-      fetcher,
-    )
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ n: 2 }))
+    startEarlyFetches(twice, fetcher)
     await expect(earlyFetch('/api/v1/me/m365', { query: { month: undefined } })).resolves.toEqual({ n: 1 })
     await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 1 })
     await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 2 })

@@ -95,7 +95,7 @@ describe('the repo fingerprint mirror', () => {
 
   it('reads origin first, else the first remote, else nothing', () => {
     const run = (urls: Record<string, string>, names: string) => (_b: string, a: string[]) => {
-      const args = a.slice(2).join(' ')
+      const args = a.slice(4).join(' ')
       if (args === 'remote') return names
       const m = /^config --get remote\.(.+)\.url$/.exec(args)
       if (m && urls[m[1]!]) return `${urls[m[1]!]}\n`
@@ -1313,7 +1313,7 @@ describe('what a session reports about its placement', () => {
 
   it('the facts are two hashes and nothing else', () => {
     const run = ((_b: string, a: string[]) => {
-      if (a.slice(2).join(' ') === 'config --get remote.origin.url')
+      if (a.slice(4).join(' ') === 'config --get remote.origin.url')
         return 'git@github.com:Org/Widgets.git\n'
       throw new Error('no')
     }) as never
@@ -1339,7 +1339,7 @@ describe('what a session reports about its placement', () => {
       return { ok: true, status: 204 }
     }) as never
     const run = ((_b: string, a: string[]) => {
-      if (a.slice(2).join(' ') === 'config --get remote.origin.url')
+      if (a.slice(4).join(' ') === 'config --get remote.origin.url')
         return 'https://github.com/Org/Widgets.git\n'
       throw new Error('no')
     }) as never

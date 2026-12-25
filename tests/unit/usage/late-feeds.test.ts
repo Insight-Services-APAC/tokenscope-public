@@ -21,9 +21,9 @@ describe('lateFeedsOf', () => {
 
 describe('lateFeedsSentence', () => {
   it('names the provider and the days, and says once that there is nothing to do', () => {
-    expect(lateFeedsSentence([{ name: 'GitHub Copilot', days: 2, since: '2026-10-25' }])).toBe("GitHub Copilot's figures are 2 days late. There's nothing for you to do.")
+    expect(lateFeedsSentence([{ name: 'GitHub Copilot', days: 2, since: '2026-10-25' }])).toBe("GitHub Copilot's figures are 2 days late. There's nothing for me to do.")
     expect(lateFeedsSentence([{ name: 'Claude', part: true, days: 1, since: '2026-10-27' }, { name: 'GitHub Copilot', days: 3, since: '2026-10-25' }])).toBe(
-      "Some of Claude's figures are 1 day late. GitHub Copilot's figures are 3 days late. There's nothing for you to do.",
+      "Some of Claude's figures are 1 day late. GitHub Copilot's figures are 3 days late. There's nothing for me to do.",
     )
   })
 

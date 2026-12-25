@@ -54,6 +54,7 @@ export const OVERVIEW_ROWS: Partial<Record<AlertMenu, { label: (n: number) => st
   'admin-usage-flags': { label: (n) => (n === 1 ? '1 usage flag waiting' : `${n} usage flags waiting`), action: 'Review' },
   'admin-project-requests': { label: (n) => (n === 1 ? '1 project request waiting' : `${n} project requests waiting`), action: 'Review' },
   'admin-projects': { label: (n) => (n === 1 ? '1 project with nobody to tell' : `${n} projects with nobody to tell`), action: 'Open' },
+  'admin-feedback': { label: (n) => (n === 1 ? '1 new piece of feedback' : `${n} new pieces of feedback`), action: 'Open' },
 }
 
 export const FLOWING_USAGE_MINUTES = 360

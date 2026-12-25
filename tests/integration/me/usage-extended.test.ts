@@ -4,9 +4,8 @@ import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
-import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
-import usageHandler from '../../../server/api/v1/me/home.get'
+import { getMyUsage } from '../../../server/utils/me-queries'
 
 let t: TestDb
 let priyaId: string
@@ -227,36 +226,7 @@ describe('Epic 11 /me/home allocation rollup contract', () => {
   })
 })
 
-function evForSession(session: Session) {
-  const headers: Record<string, string> = { host: 'localhost:3450' }
-  const e = {
-    method: 'GET',
-    path: '/x',
-    context: { params: {} },
-    node: {
-      req: {
-        method: 'GET',
-        url: '/x',
-        get headers() {
-          return { ...headers, cookie: '', 'content-type': 'application/json' }
-        },
-      },
-      res: {
-        _headers: {} as Record<string, string | string[]>,
-        statusCode: 200,
-        getHeader(n: string) { return this._headers[n.toLowerCase()] },
-        setHeader(n: string, v: string | string[]) { this._headers[n.toLowerCase()] = v },
-        removeHeader(n: string) { this._headers[n.toLowerCase()] = '' },
-        appendHeader(n: string, v: string | string[]) { this._headers[n.toLowerCase()] = v },
-        get headersSent() { return false },
-      },
-    },
-  }
-  injectTestSession(e as unknown as Parameters<typeof injectTestSession>[0], session)
-  return e
-}
-
-describe('/me/home quota model — base allowance + unattributed gap (handler)', () => {
+describe('the usage summary: quota model — base allowance + unattributed gap', () => {
   it('returns base allowance, unattributed gap, total quota and total spend', async () => {
     process.env.NUXT_BASE_ALLOWANCE_USD = '150'
 
@@ -362,9 +332,7 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       regionId: region!.id,
       orgPath: 'q.svc',
     }
-    const res = await usageHandler(
-      evForSession(session) as unknown as Parameters<typeof usageHandler>[0],
-    )
+    const res = await getMyUsage(t.db as never, session.teammateId)
 
     expect(res.total_cost_usd).toBe('300.00')
     expect(res.total_allocation_usd).toBe('1000.00')
@@ -419,7 +387,7 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       teammateId: rao!.id, email: 'rao@example.com', displayName: 'Rao', role: 'developer',
       regionId: region!.id, orgPath: 'r.svc',
     }
-    const res = await usageHandler(evForSession(session) as unknown as Parameters<typeof usageHandler>[0])
+    const res = await getMyUsage(t.db as never, session.teammateId)
 
     expect(res.total_cost_usd).toBe('200.00')
     expect(res.total_quota_usd).toBe('650.00')
@@ -500,7 +468,7 @@ describe('/me/home quota model — base allowance + unattributed gap (handler)',
       regionId: region!.id,
       orgPath: 'u.svc',
     }
-    const res = await usageHandler(evForSession(session) as unknown as Parameters<typeof usageHandler>[0])
+    const res = await getMyUsage(t.db as never, session.teammateId)
 
     expect(res.unallocated.total_cost_usd).toBe('32.00')
     expect(res.unallocated.tagged_cost_usd).toBe('25.00')

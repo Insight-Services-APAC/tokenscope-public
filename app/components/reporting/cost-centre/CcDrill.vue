@@ -20,6 +20,7 @@ import CcPeopleBreakdownCard from './CcPeopleBreakdownCard.vue'
 import TierExposureCard from '../TierExposureCard.vue'
 import { fmtUsd } from '../../../composables/useFormat'
 import { chargeText } from '../charge-text'
+import { codexUsdText } from '../../ai-budget/view-state'
 import { BUDGET_LABEL, BUDGET_LABEL_PLURAL, BU_LABEL, BU_LABEL_PLURAL } from '#shared/reports/vocabulary'
 import { SPLIT_AXES, SPLIT_AXIS_LABELS, splitAxisGapReason, type SplitAxis } from '#shared/reports/split-axes'
 import type { ChargebackCoverage, DriverRow, OverSoftCapGroup, OverSoftCapRow } from '#shared/reports/types'
@@ -164,7 +165,7 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
         class="text-[26px] leading-none font-bold tracking-[-0.5px] tabular-nums text-carbon"
         :data-testid="chargebackLens ? 'cc-charge-figure' : 'cc-burn-figure'"
       >
-        {{ chargebackLens ? chargeText(drill.chargeUsd, drill.chargeIncomplete) : fmtUsd(drill.burnUsd) }}
+        {{ chargebackLens ? chargeText(drill.chargeUsd, drill.chargeIncomplete) : codexUsdText(drill.burnUsd, drill.burnLowerBound === true) }}
       </span>
       <CcChargeParts v-if="chargebackLens" :drill="drill" />
       <span
@@ -228,7 +229,7 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
       <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-carbon-2 tabular-nums">
         <span v-for="s in vendorSlices" :key="s.key" class="inline-flex items-center gap-1.5">
           <span class="inline-block h-2 w-2 rounded-[2px]" :style="{ background: VENDOR_BAR_COLOR[s.key] }" />
-          {{ s.name }} {{ fmtUsd(s.value) }} · {{ Math.round(vendorPct(s.value)) }}%
+          {{ s.name }} {{ codexUsdText(s.value, drill.burnLowerBound === true) }}<template v-if="!drill.burnLowerBound"> · {{ Math.round(vendorPct(s.value)) }}%</template>
         </span>
       </div>
     </section>
@@ -248,7 +249,7 @@ const zeroBurnTagged = computed(() => hasAllocation.value && props.drill.burnUsd
             </span>
             <span class="mt-1.5 block" data-testid="cc-drill-project-axis-note">
               {{ BUDGET_LABEL_PLURAL }} total {{ fmtUsd(drill.budgets.headlineUsd) }} on their own
-              denominator — the {{ fmtUsd(drill.burnUsd) }} burn above is not meant to match it.
+              denominator — the {{ codexUsdText(drill.burnUsd, drill.burnLowerBound === true) }} burn above is not meant to match it.
             </span>
           </InfoDot>
         </div>

@@ -4,6 +4,7 @@ import type * as schema from '../../drizzle/schema'
 import { reportCondition, clearUnseen, startRun } from '../alerts'
 import { monthStartIso as monthStartIsoFor, monthToDateWindow } from '../utils/period'
 import { completeProjectSpend } from '../usage/complete-spend'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import { fetchProjectAllocations } from '../usage/consumption'
 import { agentCostOn } from '../agent-cost/config'
 import { fetchAgentTotalsForProjects } from '../agent-cost/project-agent-totals'
@@ -69,26 +70,33 @@ export async function runBudgetAlert(
   for (const r of rows) {
     const subjectKey = `project:${r.project_id}:${month}`
     const agents = agentTotals.get(r.project_id)
-    if ((spendByProject.get(r.project_id)?.m365?.unpricedMonths.length ?? 0) > 0 || (agents?.incomplete.length ?? 0) > 0) {
+    const spend = spendByProject.get(r.project_id)
+    const capUsd = capByProject.get(r.project_id) ?? 0
+    const pricedUsd = (spend?.costUsd ?? 0) + (agents?.costUsd ?? 0)
+    const creditsUnpriced = (spend?.m365?.unpricedMonths.length ?? 0) > 0
+    // why(invariant): Microsoft credits with no price leave a project unjudged unless what is priced already passes the budget.
+    if ((creditsUnpriced && pricedUsd <= capUsd) || (agents?.incomplete.length ?? 0) > 0) {
       await keepUnjudged(db, subjectKey, { key: subjectKey, projectId: r.project_id, regionId: r.region_id }, now)
       incompleteSkipped += 1
       continue
     }
-    const usedUsd = (spendByProject.get(r.project_id)?.costUsd ?? 0) + (agents?.costUsd ?? 0)
-    const capUsd = capByProject.get(r.project_id) ?? 0
+    // why(invariant): with usage that has no price the total is a floor. The exact sum is compared with the budget, and only the amounts said are rounded down.
+    const atLeast = spend?.unpricedLeftOut === true || creditsUnpriced
+    const said = (usd: number) => (atLeast ? codexLowerBoundUsd(usd) : usd)
+    const usedUsd = said(pricedUsd)
     const subject = { key: subjectKey, projectId: r.project_id, regionId: r.region_id }
     const href = `/projects/${encodeURIComponent(r.project_code)}`
-    if (usedUsd <= capUsd) {
+    if (pricedUsd <= capUsd) {
       if (usedUsd >= capUsd * BUDGET_NEARLY_USED_AT) {
         const usedPct = usedUsd / capUsd
-        const atLeast = spendByProject.get(r.project_id)?.unpricedLeftOut ? 'at least ' : ''
         const nearly = await reportCondition(db, 'budget-nearly-used', subject, {
-          line: `${r.display_name} has used ${atLeast}${Math.floor(usedPct * 100)}% of its ${utcMonthName(now)} budget`,
+          line: `${r.display_name} has used ${atLeast ? 'at least ' : ''}${Math.floor(usedPct * 100)}% of its ${utcMonthName(now)} budget`,
           project: r.project_code,
           projectName: r.display_name,
           usedUsd,
           capUsd,
           usedPct,
+          ...(atLeast ? { atLeast: true } : {}),
           thresholdPct: BUDGET_NEARLY_USED_AT,
           checkedAt: now.toISOString(),
           month,
@@ -102,16 +110,16 @@ export async function runBudgetAlert(
       continue
     }
 
-    const overBy = usedUsd - capUsd
-    const spend = spendByProject.get(r.project_id)
+    const overBy = said(pricedUsd - capUsd)
     const denom = usedUsd > 0 ? usedUsd : 1
     const over = await reportCondition(db, 'over-budget', subject, {
-      line: overBudgetSubject(r.display_name, overBy, now),
+      line: overBudgetSubject(r.display_name, overBy, now, atLeast),
       project: r.project_code,
       month,
       usedUsd,
       capUsd,
       overBy,
+      ...(atLeast ? { atLeast: true } : {}),
       checkedAt: now.toISOString(),
       otelPct: (spend?.otelUsd ?? 0) / denom,
       anthroPct: (spend?.reconciledUsd ?? 0) / denom,
@@ -170,11 +178,11 @@ async function keepUnjudged(db: PostgresJsDatabase<typeof schema>, subjectKey: s
   }
 }
 
-export function overBudgetSubject(name: string, overBy: number, now: Date): string {
+export function overBudgetSubject(name: string, overBy: number, now: Date, atLeast = false): string {
   const usd = overBy.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
-  const amount = usd === '$0.00' ? 'less than $0.01' : usd
+  const amount = usd === '$0.00' ? (atLeast ? '' : 'less than $0.01') : `${atLeast ? 'at least ' : ''}${usd}`
   // why(invariant): the alert is a snapshot taken by one hourly check, named in the drawer (checkedAt); later checks may skip an incomplete total, so the line never claims the latest check.
-  return `${name} was ${amount} over its ${utcMonthName(now)} budget at an hourly check`
+  return `${name} was ${amount ? `${amount} ` : ''}over its ${utcMonthName(now)} budget at an hourly check`
 }
 
 function utcMonthName(now: Date): string {

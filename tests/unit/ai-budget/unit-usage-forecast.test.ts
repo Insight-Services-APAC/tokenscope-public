@@ -129,3 +129,25 @@ describe('buildUsageMonth', () => {
     expect(m).toMatchObject({ spentUsd: 0, forecastUsd: null, incomplete: [], byTool: [] })
   })
 })
+
+describe('buildUsageMonth with Codex usage that has no price', () => {
+  const gap = (day: string): UsageDay => ({ day, tool: 'other', usd: 0, unpriced: 500 })
+  const at = clock('2026-11-20', '2026-11-19')
+
+  it('has no forecast or pass day, rounds the spend down and names the month', () => {
+    const m = buildUsageMonth({ clock: at, rows: [...flat('anthropic', '2026-10-01', '2026-11-19', 10.0005), gap('2026-11-03')], budgetUsd: 100 })
+    expect(m).toMatchObject({ forecastUsd: null, passesBudgetOn: null, spentUsd: 190 })
+    expect(m.m365Incomplete).toBe('dollars incomplete: no price for some OpenAI Codex usage in 2026-11')
+  })
+
+  it('rounds down only the tool that has the gap', () => {
+    const rows: UsageDay[] = [{ day: '2026-11-02', tool: 'anthropic', usd: 10.006 }, { day: '2026-11-02', tool: 'other', usd: 5.006 }, gap('2026-11-03')]
+    expect(buildUsageMonth({ clock: at, rows, budgetUsd: 100 }).byTool.map((t) => [t.tool, t.usd])).toEqual([['anthropic', 10.01], ['other', 5]])
+  })
+
+  it('with nothing priced still says why, and forecasts nothing', () => {
+    const m = buildUsageMonth({ clock: at, rows: [gap('2026-11-03')], budgetUsd: 100 })
+    expect(m).toMatchObject({ forecastUsd: null, spentUsd: 0 })
+    expect(m.incomplete).toEqual(['dollars incomplete: no price for some OpenAI Codex usage in 2026-11'])
+  })
+})

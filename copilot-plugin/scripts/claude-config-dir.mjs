@@ -54,7 +54,8 @@ export function projectSetsEnvKey(key, cwd = process.cwd(), { userFiles = [], re
       const path = join(dir, '.claude', f)
       if (mine.has(path) || mine.has(canonical(path))) continue
       const env = readEnv(path)
-      if (env === null || Object.hasOwn(env, key)) return true
+      // why(security): Windows environment names ignore case.
+      if (env === null || Object.keys(env).some((k) => k.toLowerCase() === key.toLowerCase())) return true
     }
     if (dirname(dir) === dir) return false
   }

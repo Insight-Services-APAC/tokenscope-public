@@ -13,7 +13,7 @@ import {
   type McpServer,
   type RequestStateCodec,
 } from '@modelcontextprotocol/server'
-import { ACTIVITY_LABEL_MAX, displayText } from '../../shared/schemas/display-text'
+import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, cleanDisplayText, displayText } from '../../shared/schemas/display-text'
 import { resolveServerClock, shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
 import type { BearerTeammate } from '../auth/oauth-bearer'
 import { recordAuditEvent } from '../db/audit'
@@ -155,8 +155,8 @@ export async function listRecentSessions(inRls: InRls, teammateId: string, clock
       last_at: h.last_at,
       repo: bR.get(h.session_id)?.slice(0, 12) ?? null,
       work_items: (bI.get(h.session_id) ?? []).map((r) => r.work_item).sort().slice(0, 5),
-      budgets: (bB.get(h.session_id) ?? []).map((r) => ({ project_id: r.project_id, code: r.code, name: r.name, cost_usd: r.cost })),
-      activities: (bA.get(h.session_id) ?? []).map((r) => ({ activity: r.activity, cost_usd: r.cost })),
+      budgets: (bB.get(h.session_id) ?? []).map((r) => ({ project_id: r.project_id, code: r.code, name: r.name == null ? r.name : cleanDisplayText(r.name, PROJECT_NAME_MAX), cost_usd: r.cost })),
+      activities: (bA.get(h.session_id) ?? []).map((r) => ({ activity: r.activity == null ? r.activity : cleanDisplayText(r.activity, ACTIVITY_LABEL_MAX), cost_usd: r.cost })),
       cost_usd: h.cost,
       on_ended_budget_usd: h.on_ended,
       below_archive_floor: h.below_floor,
@@ -222,7 +222,7 @@ function sumSources(sessions: readonly PlannedSession[]): MoveSourceFacts[] {
     for (const src of s.preview?.sources ?? []) {
       const k = src.project_id ?? ''
       const cur = m.get(k)
-      m.set(k, cur ? { ...cur, usd: String(Number(cur.usd) + Number(src.usd)), credits: String(Number(cur.credits) + Number(src.credits)) } : { ...src })
+      m.set(k, cur ? { ...cur, usd: String(Number(cur.usd) + Number(src.usd)), credits: String(Number(cur.credits) + Number(src.credits)), ...(cur.unpriced || src.unpriced ? { unpriced: true } : {}) } : { ...src })
     }
   }
   return [...m.values()].sort((a, b) => Number(b.usd) - Number(a.usd))

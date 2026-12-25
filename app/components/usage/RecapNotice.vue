@@ -1,18 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { recapForm } from '#shared/usage/month-review'
-import RecapCard, { type MonthRecapShown } from '../home/RecapCard.vue'
+import RecapCard from '../home/RecapCard.vue'
 import RecapLine from '../home/RecapLine.vue'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { useMyRecap } from './use-advice'
 
 defineProps<{ firstName: string }>()
 
-type MonthRecap = MonthRecapShown | { show: false; month: string; reason: string }
-const { data: recap, refresh: refreshRecap, error: recapError } = useFetch<MonthRecap>('/api/v1/me/recap', {
-  key: 'me-recap',
-  default: () => ({ show: false as const, month: '', reason: 'loading' }),
-  lazy: true,
-})
+const { data: recap, refresh: refreshRecap, error: recapError } = useMyRecap()
 const shown = computed(() => (recap.value?.show === true ? recap.value : null))
 // why(invariant): the server decides the form (full on the first visit of the month, else one line); recapForm keeps it for the whole visit.
 const firstView = ref<boolean | null>(null)

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // why(security): strip control and bidi characters from a self-registered client_name at render
+import { LICENSED_TOOL_CLASS } from '#shared/usage/provider-capabilities'
 import { computed, nextTick, ref } from 'vue'
 import { sanitizeClientNameForDisplay } from '#shared/schemas/oauth'
 import {
@@ -386,6 +387,7 @@ const PERSONAL_SUB_TOOLS = [
   { value: 'claude-chrome', label: 'Claude for Chrome' },
   { value: 'claude-design', label: 'Claude for Design' },
   { value: 'claude-slack', label: 'Claude for Slack' },
+  { value: LICENSED_TOOL_CLASS.codex, label: 'Codex (ChatGPT plan)' },
 ]
 const newSubTool = ref('claude-code')
 const newSubType = ref('')
@@ -990,7 +992,7 @@ const sections = computed(() => [
         <UiCard id="personal-subscription" class="scroll-mt-6" data-testid="personal-subscription">
           <UiEyebrow>Personal subscription</UiEyebrow>
           <p class="text-sm text-carbon-2 mt-1">
-            If you pay for your own Claude subscription personally (not through Insight), declare it here.
+            If you pay for your own Claude or ChatGPT subscription personally (not through Insight), declare it here.
             Declared usage stays visible in your usage (showback) and is never flagged as suspicious for
             having no Insight bill behind it. Declaring does not by itself change what is charged back:
             chargeback follows the provider bill, so usage with no Insight invoice behind it is not charged.

@@ -9,6 +9,7 @@ export const ALERT_MENUS = [
   'admin-reconciliation',
   'admin-providers',
   'admin-diagnostics',
+  'admin-feedback',
 ] as const
 export type AlertMenu = (typeof ALERT_MENUS)[number]
 
@@ -84,9 +85,17 @@ export const ALERT_MENU_PAGES: Record<AlertMenu, AlertMenuPage> = {
     sendable: true,
     empty: 'No data health condition this week.',
   },
+  'admin-feedback': {
+    to: '/admin/feedback',
+    title: 'New feedback',
+    admin: { access: 'platform', navTestid: 'feedback' },
+    history: false,
+    sendable: true,
+    empty: 'No new feedback.',
+  },
 }
 
-export const COUNT_ONLY_KEYS = ['placement-decisions'] as const
+export const COUNT_ONLY_KEYS = ['placement-decisions', 'sort-my-work'] as const
 export type CountOnlyKey = (typeof COUNT_ONLY_KEYS)[number]
 export type CountKey = AlertMenu | CountOnlyKey
 
@@ -95,7 +104,7 @@ export function countOnlyKeysForAdminNav(navTestid: string): CountOnlyKey[] {
 }
 
 export function countOnlyKeysForNavLink(to: string): CountOnlyKey[] {
-  return to.split('?')[0] === '/admin' ? [...COUNT_ONLY_KEYS] : []
+  return to.split('?')[0] === '/admin' ? ['placement-decisions'] : []
 }
 
 export function isAlertMenu(s: string): s is AlertMenu {

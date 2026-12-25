@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
 import postgres from 'postgres'
 import { baseUrl } from './helpers'
-import { emitSessionForAssignment } from './journey-emit'
+import { emitSessionForAssignment, rollUp } from './journey-emit'
 import { DEMO_PERSONAS } from '../../shared/auth/roles'
 
 const DEVELOPER_EMAIL = DEMO_PERSONAS.find((p) => p.key === 'developer')!.email
@@ -55,7 +55,8 @@ interface RegionKpis {
 }
 
 async function readRegionKpis(page: Page): Promise<RegionKpis> {
-  const res = await page.request.get(`${baseUrl}/api/v1/reports/region`)
+  // why(invariant): the seed's spend is in every region the admin can read, not in the one a platform admin opens on.
+  const res = await page.request.get(`${baseUrl}/api/v1/reports/region?region=all`)
   const cc = res.headers()['cache-control'] ?? ''
   const maxAge = Number(/max-age=(\d+)/.exec(cc)?.[1] ?? 0)
   if (maxAge > 0) {
@@ -92,6 +93,7 @@ test.describe('Pipeline — emitted spend reaches personal usage and reporting',
 
     const projectCode = await resolveProjectFor(DEVELOPER_EMAIL)
 
+    await rollUp()
     await devSignIn(page, 'admin')
     const before = await readRegionKpis(page)
     expect(Number.isNaN(before.genuineUsd), '§A genuineUsd must be a number').toBe(false)
@@ -115,7 +117,7 @@ test.describe('Pipeline — emitted spend reaches personal usage and reporting',
     await devSignIn(page, 'developer')
     await page.goto(baseUrl)
     await page.waitForLoadState('networkidle')
-    const heroFigure = page.getByTestId('month-band-total')
+    const heroFigure = page.locator('[data-mtd-scalar="usage"]')
     await expect(heroFigure).toBeVisible()
     expect(
       usd(await heroFigure.textContent()),

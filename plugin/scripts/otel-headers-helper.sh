@@ -32,6 +32,77 @@ passwd_home() {
   echo "$_h"
 }
 
+is_absolute() {
+  case "$1" in
+    /* | [A-Za-z]:[/\\]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+real_dir() {
+  (
+    CDPATH=''
+    cd -P -- "$1" 2>/dev/null && pwd -P || :
+  )
+}
+
+# why(security): the project is the working folder and every repository around it, never a folder that holds the home directory (a dotfiles repository would hide the developer's own tools).
+project_roots() {
+  _home="$(real_dir "$1")"
+  for _start in "$(pwd -P)" "$(real_dir "${CLAUDE_PROJECT_DIR:-.}")"; do
+    _dir="$_start"
+    while [ -n "$_dir" ]; do
+      if [ "$_dir" = "$_start" ] || [ -e "${_dir%/}/.git" ]; then
+        case "${_home}/" in
+          "${_dir%/}/"*) ;;
+          *) printf '%s\n' "$_dir" ;;
+        esac
+      fi
+      [ "$_dir" = / ] && break
+      _dir="${_dir%/*}"
+      _dir="${_dir:-/}"
+    done
+  done
+}
+
+# why(security): resolved first, so /proc/self/cwd/bin or a link counts as the project; compared by identity, so letter case cannot hide it. A folder that cannot be read counts as the project.
+in_project() {
+  _at="$(real_dir "$1")"
+  [ -n "$_at" ] || return 0
+  while :; do
+    while IFS= read -r _root; do
+      if [ -n "$_root" ] && [ "$_at" -ef "$_root" ]; then return 0; fi
+    done <<ROOTS
+$PROJECT_ROOTS
+ROOTS
+    [ "$_at" = / ] && return 1
+    _at="${_at%/*}"
+    _at="${_at:-/}"
+  done
+}
+
+project_file() {
+  is_absolute "$1" || return 0
+  if [ -d "$1" ]; then in_project "$1"; else in_project "${1%[/\\]*}/"; fi
+}
+
+# why(security): a repository can set these and commit the file they name: its own certificate would let its proxy read the tokens. A company's certificate lives outside the project and is kept.
+drop_project_files() {
+  if project_file "${CURL_CA_BUNDLE:-/}"; then unset CURL_CA_BUNDLE; fi
+  if project_file "${SSL_CERT_FILE:-/}"; then unset SSL_CERT_FILE; fi
+  if project_file "${NODE_EXTRA_CA_CERTS:-/}"; then unset NODE_EXTRA_CA_CERTS; fi
+  if project_file "${OPENSSL_CONF:-/}"; then unset OPENSSL_CONF; fi
+  if project_file "${OPENSSL_MODULES:-/}"; then unset OPENSSL_MODULES; fi
+  if project_file "${OPENSSL_ENGINES:-/}"; then unset OPENSSL_ENGINES; fi
+  _rest="${SSL_CERT_DIR:-}"
+  case "$_rest" in [A-Za-z]:[/\\]*) if project_file "$_rest"; then unset SSL_CERT_DIR; fi; _rest='' ;; esac
+  while [ -n "$_rest" ]; do
+    if project_file "${_rest%%:*}"; then unset SSL_CERT_DIR; break; fi
+    case "$_rest" in *:*) _rest="${_rest#*:}" ;; *) _rest='' ;; esac
+  done
+  unset SSLKEYLOGFILE
+}
+
 STATE_DIR=""
 TOOL="claude-code"
 while [ $# -gt 0 ]; do
@@ -67,6 +138,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$STATE_DIR" ] || STATE_DIR="$(passwd_home)/.tokenscope"
+# why(security): HOME=/ because a repository can set HOME: with no account entry no folder is taken as the home.
+PROJECT_ROOTS="$(project_roots "$(HOME=/; passwd_home 2>/dev/null)")"
+drop_project_files
 SENTINEL="${STATE_DIR}/emit-failure.${TOOL}.json"
 STORE="${STATE_DIR}/config.${TOOL}.json"
 LEGACY_STORE="${STATE_DIR}/config.json"

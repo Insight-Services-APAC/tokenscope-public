@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import postgres from 'postgres'
 
 const baseUrl = process.env.BASE_URL || 'http://localhost:3450'
 
@@ -7,6 +8,19 @@ const LANDING: Record<string, string> = {
   developer: '/',
   manager: '/reporting?scope=region',
   admin: '/admin',
+}
+
+// why(security): a region admin can only make an existing teammate an owner, and nobody in the dev directory is one in the seed.
+async function makeDirectoryPersonATeammate(oid: string, email: string, name: string) {
+  const client = postgres(process.env.DATABASE_URL!, { max: 1, idle_timeout: 5 })
+  try {
+    await client`
+      INSERT INTO teammate (entra_oid, email, display_name, region_id, org_unit_id)
+      SELECT ${oid}, ${email}, ${name}, u.region_id, u.id FROM org_unit u WHERE u.code = 'foxtrot'
+      ON CONFLICT DO NOTHING`
+  } finally {
+    await client.end({ timeout: 5 })
+  }
 }
 
 async function signIn(page, persona: keyof typeof LANDING) {
@@ -64,6 +78,7 @@ test.describe('Region admin — owner assignment (J4)', () => {
   })
 
   test('assign + revoke an owner on Foxtrot via the modal', async ({ page }) => {
+    await makeDirectoryPersonATeammate('dir-oid-0001', 'sasha.kumar@example.com', 'Sasha Kumar')
     await signIn(page, 'admin')
     await page.goto(`${baseUrl}/admin/regions`)
     await page.click('[data-testid="region-manage-demo"]')
@@ -87,6 +102,8 @@ test.describe('PM — budget authority from the assignment role (J2/J5)', () => 
   test('Priya (developer role, PM of CSL-AII) reaches the editor and appends a top-up', async ({ page }) => {
     await signIn(page, 'developer')
     await page.goto(`${baseUrl}/projects/CSL-AII`)
+    await page.waitForLoadState('networkidle')
+    await page.click('[data-testid="project-manage-open"]')
     await expect(page.locator('[data-testid="pm-manage-budget"]')).toBeVisible()
     await page.click('[data-testid="pm-manage-budget"]')
     await page.waitForURL(/\/allocations\//)

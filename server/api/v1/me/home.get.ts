@@ -16,6 +16,9 @@ import { withLiveCopy } from '../../../usage/me-live-copy'
 import { monthStartIso } from '../../../utils/period'
 import { codexLowerBoundUsd } from '../../../../shared/usage/openai-surface'
 import { timePhase } from '../../../observability/request-timing'
+import { buildRealCost } from '../../../utils/real-cost'
+import { myProjectParts } from '../../../usage/my-project-parts'
+import type { RealCostSummary } from '../../../../shared/schemas/my-month'
 
 export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
@@ -23,7 +26,8 @@ export default defineEventHandler(async (event) => {
 
   return withRequestRls(event, async (rtx) => {
     const tx = batchedReads(rtx)
-    const now = new Date(requestClock(event).now)
+    const clock = requestClock(event)
+    const now = new Date(clock.now)
     const nowIso = now.toISOString()
     const mtdWindow = { startIso: monthStartIso(now), endIso: nowIso }
     const mtdGateP = (async () => {
@@ -32,7 +36,7 @@ export default defineEventHandler(async (event) => {
       const [withCopy] = await withLiveCopy(tx, session.teammateId, [gate], [mtdWindow])
       return withCopy ?? null
     })()
-    const readP = timePhase('home-usage', () => readMyUsage(tx, session.teammateId, now, mtdGateP))
+    const readP = timePhase('home-usage', () => readMyUsage(tx, session.teammateId, now, mtdGateP, undefined, false))
     const usageP = readP.then((r) => r.usage)
     const allowanceAskP = readP.then((r) => allowanceAskForUsage(tx, session.teammateId, r))
     const providerMonthP = timePhase('home-provider', () => getMyProviderMonth(tx, session.teammateId, now))
@@ -60,6 +64,13 @@ export default defineEventHandler(async (event) => {
         })),
       ])
     })()
+    const realCostP = (async (): Promise<RealCostSummary> => {
+      const { usedByTool, unpricedTools } = await readP
+      const { differs, total_usd, at_least } = await timePhase('home-real-cost', () =>
+        buildRealCost(tx, { teammateId: session.teammateId, clock, month: clock.today.slice(0, 7), usedByTool, unpricedTools }))
+      return { differs, total_usd, at_least }
+    })()
+    const projectsP = readP.then((r) => timePhase('home-projects', () => myProjectParts(tx, session.teammateId, clock.now, r.usage.buckets)))
     const coverageP = timePhase('home-coverage', () => reportCoverageMeta(tx))
     const attributionStallP = timePhase('home-stall', () => attributionStall(batchedReads(getDb()), { now })).catch((err) => {
       consola.error('[me/home] attribution-stall leg failed', err instanceof Error ? err.name : '')
@@ -74,9 +85,14 @@ export default defineEventHandler(async (event) => {
       coverageP,
       providerMonthP,
     ])
+    const [realCost, projects] = await Promise.all([realCostP, projectsP])
+
+    // why(invariant): only what Home or My usage reads is sent; the rest of the summary is for the headline here, and for the assistant's my_usage.
+    const { tagged_spend, surfaces, note, total_tokens, total_allocation_usd, base_allowance_usd, total_quota_usd, ...sent } = usage
+    void [tagged_spend, surfaces, note, total_tokens, total_allocation_usd, base_allowance_usd, total_quota_usd]
 
     return {
-      ...usage,
+      ...sent,
       total_floor_usd: codexLowerBoundUsd(usedUsd).toFixed(2),
       freshness_minutes_ago: hasEverEmitted ? usage.freshness_minutes_ago : null,
       has_ever_emitted: hasEverEmitted,
@@ -87,6 +103,8 @@ export default defineEventHandler(async (event) => {
       ...(lateFeeds.length ? { late_feeds: lateFeeds } : {}),
       coverage,
       own_copilot_usage: usedCopilotLately(toolsThisMonth, githubLastDay, now),
+      real_cost: realCost,
+      projects,
     }
   },
   { isolationLevel: 'repeatable read' })

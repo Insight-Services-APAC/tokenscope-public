@@ -6,6 +6,8 @@ export interface SourceWriteScope {
   people?: SQL
   days?: { from: SQL; toInclusive: SQL }
   inputsOfRestOfDay?: boolean
+  // why(perf): the ledger's writes alone, on one project when given; asked with a list of people it is an index-only read, and without one the planner cannot judge the lower bound and may read whole months.
+  ledgerOnly?: { projectId?: string }
 }
 
 export function sourceWritesSql(scope: SourceWriteScope): SQL {
@@ -19,6 +21,7 @@ export function sourceWritesSql(scope: SourceWriteScope): SQL {
   const dayRange = (col: SQL) =>
     scope.days ? sql` AND ${col} >= ${scope.days.from} AND ${col} <= ${scope.days.toInclusive}` : sql``
   const lb = scope.since
+  const onProject = scope.ledgerOnly?.projectId ? sql` AND ar.project_id = ${scope.ledgerOnly.projectId}::uuid` : sql``
   // why(perf): bound ts_event itself too: an expression over it cannot use the (teammate_id, ts_event) index or prune the monthly partitions
   const eventRange = scope.days
     ? sql` AND ar.ts_event >= (${scope.days.from})::timestamp AT TIME ZONE 'UTC' AND ar.ts_event < ((${scope.days.toInclusive}) + 1)::timestamp AT TIME ZONE 'UTC'`
@@ -26,8 +29,11 @@ export function sourceWritesSql(scope: SourceWriteScope): SQL {
   return sql`
     SELECT ${who(sql`ar.teammate_id`)}(ar.ts_event AT TIME ZONE 'UTC')::date AS day, ar.tool AS tool, MAX(ar.ts_recorded) AS w
       FROM attribution_record ar
-     WHERE ar.ts_recorded >= ${lb}${mine(sql`ar.teammate_id`)}${dayRange(sql`(ar.ts_event AT TIME ZONE 'UTC')::date`)}${eventRange}
-     GROUP BY ${by}
+     WHERE ar.ts_recorded >= ${lb}${mine(sql`ar.teammate_id`)}${dayRange(sql`(ar.ts_event AT TIME ZONE 'UTC')::date`)}${eventRange}${onProject}
+     GROUP BY ${by}${
+       scope.ledgerOnly
+         ? sql``
+         : sql`
     UNION ALL
     SELECT ${who(sql`a.teammate_id`)}a.date, a.tool, MAX(a.pulled_at) FROM actual_spend a
      WHERE a.pulled_at >= ${lb}${mine(sql`a.teammate_id`)}${dayRange(sql`a.date`)}
@@ -64,6 +70,7 @@ export function sourceWritesSql(scope: SourceWriteScope): SQL {
       FROM unaccounted_usage uu
      WHERE GREATEST(uu.computed_at, COALESCE(uu.tagged_at, uu.computed_at)) >= ${lb}${mine(sql`uu.teammate_id`)}${dayRange(sql`uu.day`)}
      GROUP BY ${by}`
+     }`
      }
   `
 }

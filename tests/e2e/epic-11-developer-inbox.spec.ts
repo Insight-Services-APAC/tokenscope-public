@@ -10,39 +10,37 @@ async function signInAsDeveloper(page) {
 }
 
 test.describe('Developer view', () => {
-  test('renders the Home sentence and projects, and My usage opens the Activity table on request', async ({
+  test('renders the Home sentence and projects, and My usage shows the month and its sessions', async ({
     page,
   }) => {
     await signInAsDeveloper(page)
 
-    await expect(page.locator('[data-testid="hero-summary"]')).toBeVisible()
-    await expect(page.locator('[data-testid="project-bucket-list"]')).toBeVisible()
-    await expect(page.locator('[data-testid="recent-spend"]')).toBeVisible()
+    await expect(page.getByTestId('my-budget')).toBeVisible()
+    await expect(page.getByTestId('my-projects')).toBeVisible()
+    await expect(page.getByTestId('by-tool')).toBeVisible()
     await page.goto(`${baseUrl}/usage`)
     await page.waitForLoadState('networkidle')
-    await page.click('[data-testid="activity-open"]')
-    await expect(page.locator('[data-testid="activity-card"]')).toBeVisible()
+    await expect(page.locator('[data-testid="total"]')).toBeVisible()
+    await expect(page.locator('#my-sessions')).toBeVisible()
     await expect(page.locator('[data-testid="export-csv"]')).toBeVisible()
   })
 
-  test('recent-spend switcher renders rolling 7/30/90-day windows', async ({ page }) => {
+  test('a connect button leads somewhere, and the projects choice survives a reload', async ({ page }) => {
     await signInAsDeveloper(page)
-    const recent = page.getByTestId('recent-spend')
-    const seven = recent.getByTestId('window-7')
-    const thirty = recent.getByTestId('window-30')
-    const ninety = recent.getByTestId('window-90')
-    await expect(seven).toBeVisible()
-    await expect(thirty).toHaveAttribute('aria-pressed', 'true')
-    await expect(ninety).toBeVisible()
-    await seven.click()
-    await expect(seven).toHaveAttribute('aria-pressed', 'true')
+    await page.waitForLoadState('networkidle')
+    await page.getByTestId('connect-buttons').locator('[data-testid^="connect-"]').first().click()
+    await expect(page.locator('[role="dialog"]').or(page.locator('#your-devices, #connect-a-tool')).first()).toBeVisible()
+    await page.goto(`${baseUrl}/`)
+    await page.waitForLoadState('networkidle')
+    await page.getByTestId('my-projects').getByRole('button', { name: 'Summary' }).click()
+    await page.reload()
+    await expect(page.getByTestId('project-rows')).toBeVisible()
   })
 
-  test('Export CSV button triggers a download of the Activity CSV', async ({ page }) => {
+  test('Download gives the sessions of the month as the Activity CSV', async ({ page }) => {
     await signInAsDeveloper(page)
     await page.goto(`${baseUrl}/usage`)
     await page.waitForLoadState('networkidle')
-    await page.click('[data-testid="activity-open"]')
 
     const [download] = await Promise.all([
       page.waitForEvent('download'),
@@ -53,8 +51,7 @@ test.describe('Developer view', () => {
 })
 
 test.describe('Inbox drawer', () => {
-
-  test('drawer routes velocity-warning to the velocity body and untagged-backlog to the untagged body', async ({
+  test('drawer routes velocity-warning to the velocity body', async ({
     page,
   }) => {
     await signInAsDeveloper(page)
@@ -74,18 +71,5 @@ test.describe('Inbox drawer', () => {
     )
     await page.locator('[data-testid="drawer-close"]').click()
     await expect(page.locator('[data-testid="inbox-drawer"]')).toHaveCount(0)
-
-    const respUnt = page.waitForResponse(
-      (r) => r.url().includes('group=data-health') && r.request().method() === 'GET',
-    )
-    await page.click('[data-testid="filter-category-data-health"]')
-    await respUnt
-    const rowUnt = page.locator('[data-testid^="inbox-row-"]', { hasText: 'Usage not recorded' }).first()
-    await rowUnt.locator('button').first().click()
-    await expect(page.locator('[data-testid="inbox-drawer"]')).toHaveAttribute(
-      'data-variant',
-      'sections',
-    )
-    await expect(page.locator('[data-testid="drawer-action-primary"]')).toContainText('Open my devices')
   })
 })

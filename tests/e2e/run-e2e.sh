@@ -17,9 +17,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[e2e] starting dev stack..."
-bash scripts/dev-stack.sh up >/dev/null 2>&1
-sleep 6
+# why(invariant): E2E_SKIP_STACK=1 is for a caller whose Postgres and fake monitor are already running.
+if [ "${E2E_SKIP_STACK:-}" != 1 ]; then
+  echo "[e2e] starting dev stack..."
+  bash scripts/dev-stack.sh up >/dev/null 2>&1
+  sleep 6
+fi
 
 export DATABASE_URL="${DATABASE_URL:-postgresql://tokenscope:tokenscope@${CW_WORKER_NAME:-tokenscope}-postgres:5432/tokenscope}"
 export NUXT_AZURE_MONITOR_ENDPOINT="${NUXT_AZURE_MONITOR_ENDPOINT:-http://${CW_WORKER_NAME:-tokenscope}-fake-azure-monitor:8080}"
@@ -45,7 +48,7 @@ if curl -sf -o /dev/null -m 2 "${URL}/api/v1/auth/me" 2>/dev/null; then
 fi
 
 echo "[e2e] booting Nuxt on ${URL}..."
-npx nuxt dev --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
+./node_modules/.bin/nuxt dev --host 127.0.0.1 --port "$PORT" > "$LOG" 2>&1 &
 SERVER_PID=$!
 
 for i in $(seq 1 90); do

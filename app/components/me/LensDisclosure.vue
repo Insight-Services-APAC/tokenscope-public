@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import InfoDot from '../ui/InfoDot.vue'
-import { CLAUDE_FAMILY_TOOLS } from '#shared/usage/surface'
-import { BILL_PROVIDERS, billProviderOfRow } from '#shared/usage/provider-capabilities'
+import { BILL_PROVIDERS, billProviderOfRow, PERSONAL_PLAN_TOOLS } from '#shared/usage/provider-capabilities'
 import { chargeText } from '../reporting/charge-text'
 
 export interface DeclaredPersonal {
@@ -61,7 +60,7 @@ const missingRecords = computed(() =>
 )
 
 function isDeclarable(tool: string): boolean {
-  return (CLAUDE_FAMILY_TOOLS as readonly string[]).includes(tool)
+  return PERSONAL_PLAN_TOOLS.includes(tool)
 }
 const anyDeclarable = computed(() =>
   [...materialGaps.value, ...missingRecords.value].some((g) => isDeclarable(g.tool)),
@@ -136,13 +135,6 @@ const popoverOpen = ref(false)
           </dd>
         </template>
       </dl>
-      <NuxtLink
-        to="/usage?lane=chargeback"
-        class="inline-block mt-2.5 text-brand-harmony font-semibold hover:underline"
-        data-testid="chargeback-view-link"
-      >
-        Chargeback view →
-      </NuxtLink>
     </div>
   </div>
 

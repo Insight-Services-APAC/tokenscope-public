@@ -133,11 +133,27 @@ export function buildRepoResourceAttrs(sessionId, projectCodeHash, activity = nu
   return parts.join(',')
 }
 
+// why(invariant): TokenScope collects no prompts or tool arguments, so its device settings say so instead of relying on the client default.
+export const CONTENT_OFF_ENV = Object.freeze({ OTEL_LOG_USER_PROMPTS: '0', OTEL_LOG_TOOL_DETAILS: '0' })
+
+// why(invariant): adds to a device enrolled before the keys were written; a value the person put in the file stays theirs.
+export function addContentOff(settings) {
+  const env = settings?.env
+  if (!env || typeof env !== 'object' || !env.TOKENSCOPE_BEARER_ENDPOINT) return false
+  const missing = Object.keys(CONTENT_OFF_ENV).filter((k) => !Object.hasOwn(env, k))
+  for (const k of missing) env[k] = CONTENT_OFF_ENV[k]
+  return missing.length > 0
+}
+
 export function mergeClaudeSettings(existing, helper, envBlock, { replaceEnv = false } = {}) {
   if (typeof helper === 'string') throw new TypeError('mergeClaudeSettings takes { record, scriptsDir }, not a path')
   const settings = existing && typeof existing === 'object' ? { ...existing } : {}
   if (helper) settings.otelHeadersHelper = buildHelperCommand(helper.record, { scriptsDir: helper.scriptsDir })
   settings.env = replaceEnv ? { ...envBlock } : { ...(settings.env ?? {}), ...envBlock }
+  // why(invariant): a person who set content logging themselves keeps their value when setup runs again.
+  for (const k of Object.keys(CONTENT_OFF_ENV)) {
+    if (k in settings.env && typeof existing?.env?.[k] === 'string') settings.env[k] = existing.env[k]
+  }
   return settings
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "tokenscope",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "private": true,
   "type": "module",
   "description": "TokenScope — Usage-Based Token Attribution Platform (Insight). Slogan: Trust the developer. Track every token. Let the budget do the teaching.",
@@ -80,7 +80,7 @@
     "@playwright/cli": "^0.1.25",
     "@playwright/test": "^1.65.2",
     "@testcontainers/postgresql": "^12.2.2",
-    "@types/node": "^24.19.5",
+    "@types/node": "^26.6.12",
     "@types/nodemailer": "^8.0.2",
     "@vitejs/plugin-vue": "^6.1.0",
     "@vue/test-utils": "^2.6.0",

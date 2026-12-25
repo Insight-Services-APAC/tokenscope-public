@@ -26,6 +26,7 @@ export default defineDecisionWritingHandler(async (event) => {
       regionId: body.region_id,
       orgUnitId: body.org_unit_id,
       caller: { teammateId: caller.teammateId },
+      demoReaders: event.context.sharedDemoReaders,
     }),
   )
 

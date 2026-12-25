@@ -52,6 +52,9 @@ export function variantForCategory(category: string): DrawerBodyVariant {
     case 'quota-request-decided':
       return 'budget-request'
     case 'sent-to-you':
+    case 'feedback-new':
+    case 'feedback-github':
+    case 'feedback-answered':
     case 'base-allowance':
     case 'added-to-project':
     case 'assignment-waiting':

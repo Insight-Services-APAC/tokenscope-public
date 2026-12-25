@@ -73,7 +73,7 @@ async function remove(b: RepoBinding) {
     <p class="text-[11px] text-carbon-3 mb-3 leading-relaxed" data-testid="manage-repositories-note">
       A repository belongs to one project at a time. A binding feeds Copilot by repository on the project page, and while the organisation's
       auto-classification is on it places the project members' new work from the repository here. A change applies to new work only. Any member
-      can bind a repository nobody has bound; only a manager or an admin can remove one.
+      can bind a repository nobody has bound, once a session of theirs has reported it; only a manager or an admin can remove one.
     </p>
     <div v-if="loadError" class="flex items-center gap-2" data-testid="manage-repositories-load-error">
       <p class="text-[12px] text-brand-heart" role="alert">Could not load the repositories, so any that are bound are not shown.</p>

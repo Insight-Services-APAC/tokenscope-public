@@ -21,6 +21,8 @@ import { resolveProjectOwnGate } from '../../../../../../usage/rollup-gate'
 import { parseSpendLens } from '../../../../../../../shared/usage/lens'
 import { assignedFreshnessText } from '../../../../../../../shared/usage/assigned-freshness'
 import { fetchProjectChargebackContributors } from '../../../../../../reporting/project-chargeback'
+import { statedAmount } from '../../../../../../../shared/projects/people-list'
+import { UNPRICED_USAGE_NOTE } from '../../../../../../../shared/usage/openai-surface'
 
 const ExportWindowQuery = z.object({
   month: z.string().regex(MONTH_REGEX).optional(),
@@ -106,7 +108,7 @@ export default defineEventHandler(async (event) => {
     const { lines: assigned, other } = await projectAssignedLines(tx, people.assigned, clock.today, () =>
       peopleGrant(event, tx, session),
     )
-    interface AssignedRow { label: string; costUsd: number; tokens: number; lastEvent: string | null }
+    interface AssignedRow { label: string; costUsd: number; tokens: number; lastEvent: string | null; unpriced: boolean }
     const latest = (ls: ReadonlyArray<{ lastEvent: string | null }>) =>
       ls.reduce<string | null>((a, l) => (l.lastEvent && (!a || l.lastEvent > a) ? l.lastEvent : a), null)
     const count = (n: number) => (n === 1 ? '1 assignment' : `${n} assignments`)
@@ -122,6 +124,7 @@ export default defineEventHandler(async (event) => {
                 costUsd: l.costUsd,
                 tokens: l.tokens,
                 lastEvent: l.lastEvent,
+                unpriced: l.unpriced === true,
               })),
               ...(other
                 ? [
@@ -130,6 +133,7 @@ export default defineEventHandler(async (event) => {
                       costUsd: other.costUsd,
                       tokens: other.tokens,
                       lastEvent: other.lastEvent,
+                      unpriced: other.unpriced === true,
                     },
                   ]
                 : []),
@@ -140,21 +144,33 @@ export default defineEventHandler(async (event) => {
                 costUsd: assignedUsd,
                 tokens: assigned.reduce((a, l) => a + l.tokens, 0),
                 lastEvent: latest(assigned),
+                unpriced: assigned.some((l) => l.unpriced),
               },
             ]
     const total = members.reduce((a, m) => a + m.costUsd, 0) + assignedUsd
+    // why(invariant): the close-out CSV's rule: with a price missing anywhere there is no share, a floor is rounded down, and a floor of 0.00 is an empty cell.
+    const noShares = members.some((m) => m.unpriced) || assignedRows.some((r) => r.unpriced)
+    const share = (usd: number) => (noShares ? '' : total > 0 ? ((usd / total) * 100).toFixed(1) : '0.0')
+    const floors: string[] = []
+    const underCent: string[] = []
+    const cost = (name: string, usd: number, unpriced: boolean | undefined) => {
+      const stated = statedAmount({ usd, unpriced }).cost_usd
+      if (unpriced) floors.push(name)
+      else if (usd > 0 && Number(stated) === 0) underCent.push(name)
+      return unpriced && Number(stated) === 0 ? '' : stated
+    }
+    const note = (text: string) => [csvEscape(text), '', '', '', '', '', '', ''].join(',')
 
-    const csvLines = [
-      'member,email,cost_usd,tokens,active_days,cost_per_active_day,share_pct,last_activity',
+    const rowLines = [
       ...members.map((m) =>
         [
           csvEscape(m.displayName ?? m.email),
           csvEscape(m.email),
-          m.costUsd.toFixed(2),
+          cost(m.displayName ?? m.email, m.costUsd, m.unpriced),
           String(m.tokens),
           String(m.activeDays),
-          m.activeDays > 0 ? (m.costUsd / m.activeDays).toFixed(2) : '0.00',
-          total > 0 ? ((m.costUsd / total) * 100).toFixed(1) : '0.0',
+          m.unpriced ? '' : m.activeDays > 0 ? (m.costUsd / m.activeDays).toFixed(2) : '0.00',
+          share(m.costUsd),
           csvEscape(m.lastEvent ?? ''),
         ].join(','),
       ),
@@ -162,17 +178,22 @@ export default defineEventHandler(async (event) => {
         [
           csvEscape(r.label),
           '',
-          r.costUsd.toFixed(2),
+          cost(r.label, r.costUsd, r.unpriced),
           String(r.tokens),
           '',
           '',
-          total > 0 ? ((r.costUsd / total) * 100).toFixed(1) : '0.0',
+          share(r.costUsd),
           csvEscape(r.lastEvent ? new Date(r.lastEvent).toISOString().slice(0, 10) : ''),
         ].join(','),
       ),
-      ...(assignedRows.length === 0 && freshness && freshness.state !== 'current'
-        ? [[csvEscape(`Assigned usage${asOf}`), '', '', '', '', '', '', ''].join(',')]
-        : []),
+    ]
+    const csvLines = [
+      'member,email,cost_usd,tokens,active_days,cost_per_active_day,share_pct,last_activity',
+      ...rowLines,
+      ...(assignedRows.length === 0 && freshness && freshness.state !== 'current' ? [note(`Assigned usage${asOf}`)] : []),
+      ...(floors.length > 0 ? [note(`Lower bounds, or empty when nothing is known (${UNPRICED_USAGE_NOTE}): ${floors.join('; ')}`)] : []),
+      ...(underCent.length > 0 ? [note(`Under one cent, shown as 0.00: ${underCent.join('; ')}`)] : []),
+      ...(noShares ? [note('No shares are given, because some usage has no price')] : []),
     ]
 
     setHeader(

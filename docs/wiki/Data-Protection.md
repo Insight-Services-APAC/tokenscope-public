@@ -65,7 +65,9 @@ What TokenScope holds, ranked by sensitivity.
 
 | Data | Class | Where stored | Retention |
 |---|---|---|---|
-| **Identity** — Entra OID, email (`teammate`, `instance_attestation.principal_email`, `teammate_identity_map`), the device name its owner sets (`instance_attestation.display_name`) | **PII** | Postgres | ~12 mo active, then soft-purge **[Current]** |
+| **Identity** — Entra OID, email (`teammate`, `instance_attestation.principal_email`, `teammate_identity_map`), the device name its owner sets (`instance_attestation.display_name`) | **PII** | Postgres | ~12 mo active, then soft-purge. Device fields: **[Current]**. Name and email of a person who never signed in: built, off by default. Of a person who signed in: **[Planned]** before 22 May 2027 (issue 1331) |
+| **Claude account address** (`attribution_record.emitting_email`): the account signed in to Claude Code, which can be a personal one | **PII** | Postgres, with each Claude usage record; Log Analytics | no automated removal **[Current]** |
+| **Feedback** (`feedback`, `feedback_message`, `feedback_picture`): what a person wrote to the Admins, the answers, and one picture if an Admin allowed pictures. In GitHub as issues too, if an Admin turned that on | Internal; can hold whatever the person typed or showed | Postgres | Sender deletes it at any time; picture 90 days; 90 days after Fixed or Not planned **[Current]** |
 | **Emit handoff code** (`emit_handoff`, one-time device setup) | Secret | Postgres — **hashed** (HMAC-SHA-256, KV service key) | ~5 min, single-use; raw never stored |
 | **OAuth access and refresh tokens** (`oauth_token`, the device's durable credential) | Secret | Postgres — **hashed** (HMAC-SHA-256, KV service key) | access 30 days; refresh 90 days, renewed while the device is in use; raw never stored |
 | **Org / project metadata** — units, project codes, `raw_project_code`, client-facing name | Confidential (business) | Postgres | life of project (soft-retire) |
@@ -88,7 +90,7 @@ What TokenScope holds, ranked by sensitivity.
 2. **Azure Monitor → joiner.** `OTelLogs` keeps every attribute as emitted. The joiner's KQL reads `api_request` rows for one `tokenscope.instance_id` (`server/azure/reader.ts`) and takes the teammate from `instance_attestation`, never from the email.
 3. **Joiner → Postgres.** It writes the ledger row to `attribution_record`, with the email canonicalised into `emitting_email` and the org id into `emitting_org_id` as evidence for the billing lane. Entra identity (OID, email) lives in `teammate`, `instance_attestation.principal_email` and `teammate_identity_map`.
 4. **Postgres → dashboard.** Reads go through Entra OIDC and the application's role and scope checks (`requireRole`, the region and unit clamps). Row-level security policies exist but do not execute: the app connects as the table owner, which RLS does not restrict, and [ADR-0013](Design-Decisions.md#adr-0013--authorization-is-enforced-in-the-application) keeps it that way. This is where names and emails are shown back.
-5. **Not emitted by default.** TokenScope's client settings never set `OTEL_LOG_USER_PROMPTS` or `OTEL_LOG_TOOL_DETAILS`, so Claude Code sends no prompt text or tool parameters. This is a client default, not an enforced boundary: a user who sets either variable would send that content, and the data collection rule stores every log event it receives. The joiner reads only `api_request` events.
+5. **Not emitted by default.** Setup writes `OTEL_LOG_USER_PROMPTS=0` and `OTEL_LOG_TOOL_DETAILS=0` into the Claude Code settings, so Claude Code sends no prompt text or tool parameters, whatever the shell says. A device connected earlier gets both at its next session start, unless its settings file already gives a value. This is a client setting, not an enforced boundary: a person or a repository that sets either variable to `1` in Claude Code settings would send that content, and the data collection rule stores every log event it receives. The joiner reads only `api_request` events.
 
 *With the default client settings content stays on the device; identity does not, as `user.email` when Claude Code supplies it, and it is stored twice before anyone signs in to read it.*
 
@@ -163,7 +165,10 @@ What TokenScope holds, ranked by sensitivity.
 | Emit handoff code | ~5 min, single-use, hashed | **[Current]** |
 | OAuth access / refresh token | 30 days / 90 days renewed in use, hashed | **[Current]** |
 | `instance_attestation` PII | ~12 mo active → soft-purge (PII cleared, row kept) | **[Current]** — column + the nightly `soft-purge` worker |
+| Feedback and its picture | 90 days after it was closed; picture 90 days after sending; at once when its sender deletes it | **[Current]**: the nightly `soft-purge` worker |
 | `attribution_record` | ~7 yr finance-audit horizon | **[Current]** (no automated purge); ~7 yr **[VERIFY w/ finance]** |
+| Vendors' raw per-person usage records | 13 months | `archive-provider-lane` is built and off by default; the copy kept with each spend record (`actual_spend.raw_payload`) is **[Planned]** before 22 May 2027 (issue 1331) |
+| Name and email of a person who has left | ~12 to 13 months | Never signed in: `soft-purge`, off by default. Signed in: **[Planned]** before 22 May 2027 (issue 1331) |
 | `audit_event` | indefinite, append-only (trigger-enforced) | **[Current]** |
 | Log Analytics `OTelLogs` | workspace-configured | **[Current]**, value **[VERIFY]** |
 | Coaching-nudge text | ~30 day purge | **[Planned]** — coach not built |

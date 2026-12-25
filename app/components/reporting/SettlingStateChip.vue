@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import UiBadge from '../ui/Badge.vue'
 import { vendorLabel, type SettlingState } from '#shared/reports/types'
-import { settlingDay, settlingPill } from '#shared/reports/settling-words'
+import { settlingDescriptor, settlingPill } from '#shared/reports/settling-words'
 
 const props = withDefaults(
   defineProps<{
@@ -15,19 +15,7 @@ const props = withDefaults(
 
 const pill = computed(() => settlingPill(props.state))
 
-const descriptor = computed(() => {
-  switch (props.state) {
-    case 'estimated':
-      return 'month in progress'
-    case 'settling': {
-      const until = props.horizonDate ? settlingDay(props.horizonDate) : ''
-      return until ? `provisional until ${until}` : 'provisional'
-    }
-    case 'settled':
-      return 'past settling horizon — provisional (no close run)'
-  }
-  return ''
-})
+const descriptor = computed(() => settlingDescriptor(props.state, props.horizonDate))
 
 const vendorText = computed(() => (props.vendor ? vendorLabel(props.vendor) : ''))
 </script>

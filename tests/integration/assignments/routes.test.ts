@@ -19,7 +19,6 @@ import myAssignmentsGet from '../../../server/api/v1/me/assignments.get'
 import defaultGet from '../../../server/api/v1/me/default-project.get'
 import defaultPut from '../../../server/api/v1/me/default-project.put'
 import projectLinesGet from '../../../server/api/v1/projects/[id]/assignments.get'
-import projectLinesByCodeGet from '../../../server/api/v1/me/projects/[code]/assignments.get'
 import optionsGet from '../../../server/api/v1/assignments/options.get'
 import peopleGet from '../../../server/api/v1/assignments/people.get'
 import projectsGet from '../../../server/api/v1/assignments/projects.get'
@@ -208,7 +207,6 @@ describe('with the switch off', () => {
         [defaultGet, { method: 'GET', session: s }],
         [defaultPut, { method: 'PUT', session: s, body: {} }],
         [projectLinesGet, { method: 'GET', session: s, params: { id: proj.R! } }],
-        [projectLinesByCodeGet, { method: 'GET', session: s, params: { code: 'R' } }],
         [optionsGet, { method: 'GET', session: s }],
         [peopleGet, { method: 'GET', session: s, query: { q: 'f1' } }],
         [projectsGet, { method: 'GET', session: s }],
@@ -828,20 +826,6 @@ describe("the project's lines", () => {
     expect(await status(projectLinesGet, { method: 'GET', session: adminB(), params: { id: proj.R! } })).toBe(403)
     expect(await status(projectLinesGet, { method: 'GET', session: platform(), params: { id: MISSING } })).toBe(404)
     expect(await t.client`SELECT 1 FROM project_assignment WHERE project_id = ${proj.R}::uuid AND teammate_id = ${who.f2}::uuid`).toHaveLength(0)
-    await remove(mgr(), a.id)
-  })
-
-  it('read by code, the project page answers the same as by id, to the same people, and refuses as no such project', async () => {
-    const a = await create(mgr(), { shares: [{ projectId: proj.R!, pct: 100 }], units: [unit.fin!], people: [who.f2!], fromDay: day(-10), toDay: day(10), tools: ['claude-office'] })
-    for (const s of [dev, mgr, owner, platform]) {
-      const byId = await call<Record<string, unknown>>(projectLinesGet, { method: 'GET', session: s(), params: { id: proj.R! } })
-      const byCode = await call<Record<string, unknown>>(projectLinesByCodeGet, { method: 'GET', session: s(), params: { code: 'R' } })
-      expect(byCode).toEqual(byId)
-      expect(byCode.projectId).toBe(proj.R)
-    }
-    expect(await status(projectLinesByCodeGet, { method: 'GET', session: pm(), params: { code: 'R' } })).toBe(404)
-    expect(await status(projectLinesByCodeGet, { method: 'GET', session: adminB(), params: { code: 'R' } })).toBe(404)
-    expect(await status(projectLinesByCodeGet, { method: 'GET', session: platform(), params: { code: 'NO-SUCH-PROJECT' } })).toBe(404)
     await remove(mgr(), a.id)
   })
 })

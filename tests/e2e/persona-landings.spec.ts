@@ -10,14 +10,12 @@ test.describe('Persona landings', () => {
     await signInAs(page, 'developer')
     await expect(page.locator('h1')).toContainText('Hello Priya.')
 
-    const hero = page.locator('[data-testid="hero-summary"]')
-    await expect(hero).toBeVisible()
-    await expect(hero).toContainText("You've used")
-    await expect(page.locator('[data-testid="not-on-a-project"]')).toBeVisible()
+    await expect(page.getByTestId('my-budget')).toBeVisible()
+    await expect(page.getByTestId('without-project')).toBeVisible()
 
-    await expect(page.locator('[data-testid="usage-bucket-CSL-DRP"]')).toBeVisible()
-    await expect(page.locator('[data-testid="usage-bucket-CSL-AII"]')).toBeVisible()
-    await expect(page.locator('[data-testid="usage-bucket-INT-PLT"]')).toBeVisible()
+    await expect(page.getByTestId('project-CSL-DRP')).toBeVisible()
+    await expect(page.getByTestId('project-CSL-AII')).toBeVisible()
+    await expect(page.getByTestId('project-INT-PLT')).toBeVisible()
 
     await expect(page.locator('main')).not.toContainText('vs last month')
 
@@ -37,13 +35,11 @@ test.describe('Persona landings', () => {
     await expect(page.locator('main')).toBeVisible()
   })
 
-  test("manager's homepage (when visited directly) shows CSL-AII Contributed", async ({ page }) => {
+  test("manager's homepage (when visited directly) shows their own projects", async ({ page }) => {
     await signInAs(page, 'manager')
     await page.goto(`${baseUrl}/`)
     await expect(page.locator('h1')).toContainText('Hello Anil.')
-    await expect(page.locator('[data-testid="project-bucket-list"] li')).toHaveCount(3)
-    const aflRow = page.locator('[data-testid="project-bucket-list"] li').filter({ hasText: 'CSL-AII' })
-    await expect(aflRow.locator('[data-testid="contributed-badge"]')).toBeVisible()
+    await expect(page.getByTestId('my-projects')).toBeVisible()
   })
 
   test('admin (lena) lands on the Overview launcher', async ({ page }) => {

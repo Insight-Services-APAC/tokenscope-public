@@ -1,4 +1,4 @@
-import { CODEX_LABEL, OPENAI_LANE } from '../../shared/usage/openai-surface'
+import { CODEX_LABEL, OPENAI_LANE, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 // why(rbac): every read takes one unit id the caller has already clamped to the viewer's units, and writes it into the SQL; no company figure is read.
 // why(perf): the head is three statements (the unit's usage by day, its allocation, and its billable share by month); the detail is at most 4 more, all aggregated in the database.
 import { sql } from 'drizzle-orm'
@@ -33,7 +33,8 @@ import {
 import { assignUnitPeopleHref } from '../../shared/reports/unit-people'
 import { usageOfFamily } from '../../shared/usage/provider-capabilities'
 import { ccRollupClamp, ccRollupFrom } from '../reporting/cost-centres'
-import { m365UnpricedMonthSql, rollupLive } from '../usage/m365-lane'
+import { rollupLive } from '../usage/m365-lane'
+import { rollupUnpriced } from '../usage/spend/unpriced'
 import { loadUnitUsageMonth, usageToolCase } from './unit-usage-forecast'
 import { placedInUnit, unitPeopleNoProject } from './usage-lane'
 import { addMonths } from './forecast-loader'
@@ -54,18 +55,22 @@ export function billableMonths(clock: ServerClock): string[] {
   return Array.from({ length: BILLABLE_MONTHS }, (_, i) => addMonths(cur, i - (BILLABLE_MONTHS - 1)))
 }
 
-// why(invariant): the same unit rows as the head's spend (ccRollupFrom and ccRollupClamp), so the share is of the very dollars the head sentence states; spend on no project stays in the total and counts as not billable. Months are UTC days up to the last settled day; a month with a Microsoft 365 credit that has no price is flagged, not guessed.
+// why(invariant): the same unit rows as the head's spend (ccRollupFrom and ccRollupClamp), so the share is of the very dollars the head sentence states; spend on no project stays in the total and counts as not billable. Months are UTC days up to the last settled day; a month with usage that has no price, on any tool, is flagged, not guessed.
 // why(rbac): one unit id, written into the SQL by the burn's own clamp.
 async function readBillableRows(tx: Tx, unitId: string, w: { from: string; to: string }): Promise<BillableRow[]> {
-  const rows = await tx.execute<{ month: string; total: string; billable: string; unpriced: boolean }>(sql`
+  const rows = await tx.execute<{ month: string; total: string; billable: string; unpriced: boolean; unpriced_tools: UsageToolKey[] | null }>(sql`
     SELECT to_char(u.day, 'YYYY-MM') AS month,
            COALESCE(SUM(u.cost_usd), 0)::text AS total,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE p.type = 'billable'), 0)::text AS billable,
-           COALESCE(bool_or(${m365UnpricedMonthSql(sql`u.day`)} IS NOT NULL), false) AS unpriced
+           COALESCE(bool_or(${rollupUnpriced('u')} > 0), false) AS unpriced,
+           array_agg(DISTINCT ${usageToolCase}) FILTER (WHERE ${rollupUnpriced('u')} > 0) AS unpriced_tools
       FROM ${ccRollupFrom(unitId)} LEFT JOIN project p ON p.id = u.project_id
      WHERE ${ccRollupClamp(unitId)} AND u.day >= ${w.from}::date AND u.day < ${w.to}::date
      GROUP BY 1`)
-  return [...rows].map((r) => ({ month: r.month, totalUsd: round2(Number(r.total)), billableUsd: round2(Number(r.billable)), unpriced: r.unpriced }))
+  return [...rows].map((r) => {
+    const cut = (n: number) => (r.unpriced ? codexLowerBoundUsd(n) : round2(n))
+    return { month: r.month, totalUsd: cut(Number(r.total)), billableUsd: cut(Number(r.billable)), unpriced: r.unpriced, unpricedTools: r.unpriced_tools ?? [] }
+  })
 }
 
 export async function loadUnitOpeningHead(tx: Tx, args: { unitId: string; unitName: string; clock: ServerClock }): Promise<UnitOpeningHead> {
@@ -110,7 +115,7 @@ export async function loadUnitOpeningHead(tx: Tx, args: { unitId: string; unitNa
     passesBudgetOn: m.passesBudgetOn,
     days: m.days,
     lastMonthCumulative: m.lastMonthCumulative,
-    byTool: m.byTool,
+    byTool: m.byTool.map((t) => (billableRows.find((r) => r.month === m.month)?.unpricedTools?.includes(t.tool) ? { ...t, unpriced: true as const } : t)),
     notes: m.notes,
     billable: buildBillableShare({ rows: billableRows, month: m.month, settledThrough: m.settledThrough, months }),
   }
@@ -212,11 +217,12 @@ export interface ToolMoveRow {
   unpriced_months: string[] | null
 }
 
-// why(invariant): a tool's change is a signed dollar figure only when both windows' dollars are complete; Microsoft 365 credits with no price count as $0, so a change over such a window is left out and the reason is said instead.
+// why(invariant): a tool's change is a signed dollar figure only when both windows' dollars are complete; usage with no price counts as $0, so a change over such a window is left out and the reason is said instead.
 export function toolMovers(rows: readonly ToolMoveRow[]): { movers: UnitMover[]; incompleteNote: string | null } {
-  const months = [...new Set(rows.filter((r) => r.tool === 'microsoft').flatMap((r) => r.unpriced_months ?? []))].sort()
+  const unpriced = new Map<UsageToolKey, string[]>()
+  for (const r of rows) if (r.unpriced_months?.length) unpriced.set(r.tool, [...new Set([...(unpriced.get(r.tool) ?? []), ...r.unpriced_months])].sort())
   const movers = rows
-    .filter((r) => !(r.tool === 'microsoft' && months.length > 0))
+    .filter((r) => !unpriced.has(r.tool))
     .map((r): UnitMover => {
       const nowUsd = round2(Number(r.now_usd))
       const thenUsd = round2(Number(r.then_usd))
@@ -225,19 +231,25 @@ export function toolMovers(rows: readonly ToolMoveRow[]): { movers: UnitMover[];
     })
     .filter((m) => Math.abs(m.deltaUsd) >= MIN_MOVE_USD)
     .sort((a, b) => Math.abs(b.deltaUsd) - Math.abs(a.deltaUsd))
-  return { movers, incompleteNote: months.length > 0 ? `Microsoft 365 Copilot is not compared: ${m365IncompleteNote(months)}.` : null }
+  const notes = [...unpriced].map(([tool, months]) =>
+    tool === 'microsoft'
+      ? `Microsoft 365 Copilot is not compared: ${m365IncompleteNote(months)}.`
+      : `${TOOL_LABEL(tool)} is not compared: no price for some usage in ${months.join(', ')}.`,
+  )
+  return { movers, incompleteNote: notes.length > 0 ? notes.join(' ') : null }
 }
 
 // why(invariant): the tool changes read the same usage as the head and the burn (the unit's burn rows, per tool) over the same days of each month, so a tool's amount here is a part of the head's month total.
 async function readUsageTools(tx: Tx, unitId: string, w: ChangeWindow): Promise<{ movers: UnitMover[]; incompleteNote: string | null }> {
+  const inWindows = sql`((u.day >= ${w.from}::date AND u.day < ${w.to}::date) OR (u.day >= ${w.prevFrom}::date AND u.day < ${w.prevTo}::date))`
   const rows = await tx.execute<ToolMoveRow & Record<string, unknown>>(sql`
     SELECT ${usageToolCase} AS tool,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.day >= ${w.from}::date AND u.day < ${w.to}::date), 0)::text AS now_usd,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.day >= ${w.prevFrom}::date AND u.day < ${w.prevTo}::date), 0)::text AS then_usd,
-           array_agg(DISTINCT ${m365UnpricedMonthSql(sql`u.day`)}) FILTER (WHERE ${m365UnpricedMonthSql(sql`u.day`)} IS NOT NULL) AS unpriced_months
+           array_agg(DISTINCT to_char(u.day, 'YYYY-MM')) FILTER (WHERE ${rollupUnpriced('u')} > 0) AS unpriced_months
       FROM ${ccRollupFrom(unitId)}
      WHERE ${ccRollupClamp(unitId)}
-       AND ((u.day >= ${w.from}::date AND u.day < ${w.to}::date) OR (u.day >= ${w.prevFrom}::date AND u.day < ${w.prevTo}::date))
+       AND ${inWindows}
      GROUP BY 1`)
   return toolMovers([...rows])
 }

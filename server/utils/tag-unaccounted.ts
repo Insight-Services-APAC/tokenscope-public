@@ -6,7 +6,7 @@ import { endedProjectExpr } from '../db/project-predicates'
 import { ladderEndedProjectSql, onLadderSql } from '../usage/ladder'
 import { assertDaysNotArchived, lockArchiveFloor } from '../usage/archive-guard'
 import { assertMayTagTo, frozenOnEndedError, rebuildSpanWhereAssigned, releaseDaysToLadder } from '../usage/own-choice'
-import type { TagAxes } from './tag-session'
+import { NO_RECORD_TYPE, type TagAxes } from './tag-session'
 import { m365RowVisibleSql } from '../m365/people'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -45,7 +45,7 @@ export async function tagUnaccountedTx(
   `)
   const row = [...owned][0]
   if (!row) {
-    throw createError({ statusCode: 404, statusMessage: 'Record not found or not yours' })
+    throw createError({ statusCode: 404, statusMessage: 'Record not found or not yours', data: { type: NO_RECORD_TYPE } })
   }
 
   if (setProject) {

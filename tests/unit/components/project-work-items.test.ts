@@ -320,3 +320,23 @@ describe('ProjectWorkItems', () => {
     expect((await mountOpen(report())).text()).not.toContain('—')
   })
 })
+
+describe('a work item with usage that has no price', () => {
+  it('reads "at least" or "Unknown", with no share bar and no amount stated as whole', async () => {
+    const r = report()
+    const w = await mountOpen({
+      ...r,
+      unpriced: true,
+      tiles: { ...r.tiles, unpriced: true, started_unpriced: true, rework_share: null, rework_warn: false },
+      items: [item({ cost_usd: '88.00', unpriced: true, rework_share: null, rework_warn: false }), item({ work_item: 'app#1571', cost_usd: '0.00', unpriced: true, rework_share: null, rework_warn: false })],
+      inferred_share: null,
+    })
+    expect(w.get('[data-testid="work-item-row-app#1566"]').text()).toContain('at least $88.00')
+    expect(w.get('[data-testid="work-item-row-app#1571"]').text()).toContain('Unknown')
+    expect(w.get('[data-testid="wi-tile-completion"]').text()).toContain('at least $12.00 went')
+    expect(w.get('[data-testid="wi-tile-split"]').text()).toContain('n/a')
+    expect(w.get('[data-testid="work-item-not-tied"]').text()).toContain('at least $165.00')
+    expect(w.get('[data-testid="work-items-footnote"]').text()).toContain('no share is given')
+    expect(w.get('[data-testid="work-items-footnote"]').text()).not.toContain('None of it is inferred')
+  })
+})

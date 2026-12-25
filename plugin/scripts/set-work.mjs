@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { isMainModule } from './is-main.mjs'
 import { postWork, resolveCredential } from './work-client.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 const VALUE_FLAGS = {
   '--session': 'session_id',
@@ -46,6 +47,7 @@ export async function runSetWork(argv, { env, dir, fetchImpl } = {}) {
 }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   try {
     const rt = await import('./plugin-runtime.mjs')
     const argv = process.argv.slice(2)

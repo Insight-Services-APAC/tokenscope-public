@@ -137,10 +137,10 @@ describe('GET /api/v1/me/usage/day', () => {
     const reads = sent.filter((s) => s.sql.includes('window_idx'))
     expect(reads).toHaveLength(1)
     expect(reads[0]!.sql).toMatch(/GROUP BY 1, 2/)
-    expect(reads[0]!.sql).toContain('ar.claude_session_id IN')
+    expect(reads[0]!.sql).toContain('ar.claude_session_id = ANY(')
     expect(reads[0]!.params).toContain('2026-12-01T00:00:00.000Z')
     expect(reads[0]!.params).toContain('2026-12-02T00:00:00.000Z')
-    expect(reads[0]!.params).toContain(MINE_SESSION)
+    expect(reads[0]!.params.flat()).toContain(MINE_SESSION)
   })
 
   it('rounds the total once from full precision, not from rounded sessions', async () => {

@@ -10,6 +10,7 @@ import { translatePgConstraintError } from '../utils/pg-constraint-error'
 import { ensureRealIdentity } from '../auth/ensure-real-identity'
 import { assertDirectoryIdentityPickable, provisionDirectoryTeammate } from '../auth/provision-directory-teammate'
 import { loadDirectoryExclusionPatterns } from '../utils/directory-exclusions'
+import { lineOidSql } from '../reporting/engine/reporting-line-axis'
 
 type Tx = PostgresJsDatabase<typeof schema>
 
@@ -131,6 +132,28 @@ export async function assignUnitOwner(
   }
 
   if (!callerIsGlobal && ownerRegionId !== ou.region_id) throw crossRegionOwner()
+
+  // why(rbac): making this person an owner places their unplaced reports from every region into the unit, so only an Admin may when any sit elsewhere.
+  if (!callerIsGlobal) {
+    const [outside] = await tx.execute<{ found: boolean }>(sql`
+      SELECT EXISTS (
+        SELECT 1 FROM teammate boss
+          JOIN reporting_line_chain ch ON ch.ancestor_oid = ${lineOidSql('boss')} AND ch.depth > 0
+          JOIN teammate rep ON ${lineOidSql('rep')} = ch.descendant_oid
+         WHERE boss.id = ${ownerTeammateId}::uuid AND rep.is_active AND rep.region_id <> ${ou.region_id}::uuid) AS found`)
+    if (outside?.found) {
+      throw createError({
+        statusCode: 403,
+        statusMessage: 'Reports in another region',
+        data: {
+          type: 'https://tokenscope.example.com/errors/owner-reports-other-region',
+          title: 'Reports in another region',
+          status: 403,
+          detail: "Someone in this person's reporting line is in another region. Only an Admin can make them a unit owner.",
+        },
+      })
+    }
+  }
 
   await tx.execute(advisoryXactLock('principal', ownerTeammateId))
 

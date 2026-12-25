@@ -13,9 +13,11 @@ function categoriesAfter(marker: string): string[] {
   return [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!).sort()
 }
 
+const DECLARED_LATER = ['feedback-new', 'feedback-github']
+
 describe('migration 0194 closes exactly the kinds kinds.ts says', () => {
   it('every page kind, and nothing about the person', () => {
-    const pageKinds = ALERT_KINDS.filter((k) => k.output === 'page' && !('preview' in k)).map((k) => k.kind).sort()
+    const pageKinds = ALERT_KINDS.filter((k) => k.output === 'page' && !('preview' in k) && !DECLARED_LATER.includes(k.kind)).map((k) => k.kind).sort()
     expect(categoriesAfter('-- 1. Work moved to pages.')).toEqual(pageKinds)
   })
 

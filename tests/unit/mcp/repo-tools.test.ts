@@ -92,7 +92,7 @@ describe('bind_repo and unbind_repo (MCP)', () => {
     const { tools } = setup()
     await tools.get(UNBIND_REPO_TOOL)!.handler({ project: 'ATLAS', repository: 'acme/web-app' }, {})
     expect(state.calls[0]![1]).not.toHaveProperty('allowMember')
-    expect(tools.get(BIND_REPO_TOOL)!.description).toContain('Any member of the project may bind')
+    expect(tools.get(BIND_REPO_TOOL)!.description).toContain('once one of their own sessions has reported it')
   })
 
   it('unbinds through the same authority check', async () => {

@@ -6,7 +6,7 @@ import { endedProjectExpr } from '../db/project-predicates'
 import { ladderEndedProjectSql, onLadderSql } from '../usage/ladder'
 import { assertDaysNotArchived, lockArchiveFloor } from '../usage/archive-guard'
 import { assertMayTagTo, frozenOnEndedError, rebuildSpanWhereAssigned } from '../usage/own-choice'
-import type { TagAxes } from '../utils/tag-session'
+import { NO_RECORD_TYPE, type TagAxes } from '../utils/tag-session'
 import { M365_TOOL } from './people'
 import { m365SessionUsableSql } from './sessions'
 
@@ -32,7 +32,7 @@ export async function tagM365SessionTx(
          AND ${m365SessionUsableSql(sql`s`)}
          FOR UPDATE OF s`)),
   ]
-  if (!row) throw createError({ statusCode: 404, statusMessage: 'Session not found or not yours' })
+  if (!row) throw createError({ statusCode: 404, statusMessage: 'Session not found or not yours', data: { type: NO_RECORD_TYPE } })
 
   if (setProject) {
     const endedCode = row.own_ended ?? row.ladder_ended

@@ -94,7 +94,7 @@ describe('GET /me/recap', () => {
     expect(recap).toMatchObject({ show: true, month: '2026-11', previous_month: '2026-10', first_view: true })
     expect(Number(recap.total_usd)).toBe(60)
     expect(recap.change_pct).toBeCloseTo(0.5, 5)
-    expect(recap).toMatchObject({ thin: true, habits: [], experiments: [], sentence: 'You spent $60 on AI tools.' })
+    expect(recap).toMatchObject({ thin: true, habits: [], experiments: [], sentence: 'I spent $60 on AI tools.' })
   })
 
   it("compares the person's habits with their own month before and offers the closed month's top finding first", async () => {
@@ -125,7 +125,7 @@ describe('GET /me/recap', () => {
       { id: 'right-sized', share: 0.1, previous_share: 0.5 },
     ])
     expect(recap.tone).toBe('plain')
-    expect(recap.sentence).toBe('You spent $100 on AI tools, and one of your three habits improved.')
+    expect(recap.sentence).toBe('I spent $100 on AI tools, and one of my three habits improved.')
     const experiments = recap.experiments as Array<{ id: string; href: string; savings_usd: string | null }>
     expect(experiments[0]).toMatchObject({ id: 'frontier-overreliance', href: '/usage/playbook#R1' })
     expect(Number(experiments[0]!.savings_usd)).toBeGreaterThan(0)

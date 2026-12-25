@@ -1,0 +1,26 @@
+import type { ProjectCard } from '../../shared/schemas/usage'
+
+export const projectCard = (over: Partial<ProjectCard> = {}): ProjectCard => ({
+  id: '9a1e0000-0000-4000-8000-000000000001',
+  code: 'ACME-1',
+  display_name: 'Acme Platform',
+  type: 'billable',
+  wbs_code: null,
+  end_date: null,
+  ended: false,
+  role: 'member',
+  manager_name: 'Sam Lee',
+  member_count: 3,
+  mtd_cost_usd: '60.00',
+  forecast_end_usd: '120.00',
+  assigned_usd: '0.00',
+  assigned_people: 0,
+  allocation_usd: '200.00',
+  utilisation: 0.3,
+  projected_exhaustion_date: null,
+  velocity: { current_week_usd: '20.00', trailing_mean_usd: '15.00', delta_pct: 0.33, is_flagged: false },
+  mine_mtd_usd: '20.00',
+  people_split: { others_usd: [], top: null, more: 0 },
+  spark: [{ day: '2026-08-01', cost_usd: '4.00' }],
+  ...over,
+})

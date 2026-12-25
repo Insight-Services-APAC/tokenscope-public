@@ -3,8 +3,8 @@
 import fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { trustedGitPath } from './trusted-git.mjs'
-import { join, dirname, resolve } from 'node:path'
+import { SAFE_GIT_FLAGS, resolveRepoRoot, safeGitEnv, trustedGitPath } from './trusted-git.mjs'
+import { join, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { isMainModule } from './is-main.mjs'
 import {
@@ -34,11 +34,12 @@ import {
   resolveProjectCodeHash,
 } from './copilot-emit.mjs'
 import { readRepoFingerprint } from './repo-fingerprint.mjs'
-import { withoutCapturedSessions } from './copilot-capture-marker.mjs'
+import { spanSessionId, withoutCapturedSessions } from './copilot-capture-marker.mjs'
 
 
 export { TOKENSCOPE_DIR, CONFIG_PATH, postWithRetry, parseGithubOrg, gitRemoteOrgUrl, resolveGithubOrg, resolveProjectCodeHash }
 const PROJECT_LOCAL_DIRNAME = '.tokenscope.local'
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
 function projectLocalDir(cwd = process.cwd()) {
   return join(cwd, PROJECT_LOCAL_DIRNAME)
@@ -198,18 +199,48 @@ export function isForeignOwned(st) {
   return typeof st?.uid === 'number' && st.uid !== process.getuid()
 }
 
+// why(security): asked from the real repository's root, never from the file's folder, which the repository can shape into a repository of its own.
 export function isGitTracked(filePath) {
+  const git = trustedGitPath()
+  if (!git) return true
+  const root = resolveRepoRoot(dirname(filePath))
+  if (!root) return false
   try {
-    const git = trustedGitPath()
-    if (!git) return true
-    execFileSync(git, ['ls-files', '--error-unmatch', filePath], {
-      cwd: dirname(filePath),
+    execFileSync(git, [...SAFE_GIT_FLAGS, '--literal-pathspecs', 'ls-files', '--error-unmatch', '--', relative(root, filePath)], {
+      cwd: root,
       stdio: ['ignore', 'ignore', 'ignore'],
+      env: safeGitEnv(),
     })
     return true
-  } catch {
-    return false
+  } catch (err) {
+    // why(security): only git saying "not in my index" (status 1) means untracked; a git that failed vouches for nothing.
+    return err?.status !== 1
   }
+}
+
+// why(security): the real folder, or null when it is in the working folder or can't be resolved; a link or /proc path can name the working folder without looking like it.
+function realOutside(path, cwd) {
+  try {
+    const real = fs.realpathSync(path)
+    const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+    const root = fold(fs.realpathSync(cwd))
+    return `${fold(real)}${sep}`.startsWith(root.endsWith(sep) ? root : `${root}${sep}`) ? null : real
+  } catch {
+    // absent-ok: a folder that can't be resolved is refused, and Copilot's own folder is used
+    return null
+  }
+}
+
+// why(security): outside any repository git proves nothing, so a span counts only when Copilot keeps its conversation on this machine, which the author of a downloaded folder cannot arrange.
+export function spansMadeHere(spans, filePath, { env = process.env, home = realHome(), cwd = process.cwd() } = {}) {
+  if (resolveRepoRoot(dirname(filePath))) return spans
+  const named = (env.COPILOT_HOME ?? '').trim()
+  const own = isAbsolute(named) ? realOutside(named, cwd) : null
+  const sessions = join(own ?? join(home, '.copilot'), 'session-state')
+  return spans.filter((s) => {
+    const id = spanSessionId(s)
+    return SESSION_ID.test(id) && fs.existsSync(join(sessions, id))
+  })
 }
 
 export function readNewSpans(filePath) {
@@ -234,7 +265,7 @@ export function readNewSpans(filePath) {
   }
   if (isGitTracked(filePath)) {
     console.error(
-      `[tokenscope-fwd] refusing ${filePath}: file is tracked by git, or no trusted git was found to check — a committed span file is never forwarded (provenance guard)`,
+      `[tokenscope-fwd] refusing ${filePath}: file is tracked by git, or git could not check it — a committed span file is never forwarded (provenance guard)`,
     )
     return []
   }
@@ -404,7 +435,7 @@ export async function readAndForward(filePath, label, forwardFn = forwardSpans, 
   const snapBuf = buf
   const read = readNewSpans(filePath)
   if (!read.length) return 0
-  const spans = withoutCapturedSessions(read, captureOpts)
+  const spans = withoutCapturedSessions(spansMadeHere(read, filePath), captureOpts)
   if (!spans.length) {
     persistOffset(filePath)
     return 0

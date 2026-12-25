@@ -188,6 +188,16 @@ describe('counts towards, on the person\'s own activity list', () => {
     }
   })
 
+  it('says the repository placed a session, as the session list does, and not that the person tagged it', async () => {
+    const REPO = '6c000099-0000-4000-8000-000000000099'
+    await ledgerRow('dev', REPO, -3, '1.00', proj.M!, 'repo-binding')
+    try {
+      expect(shape((await activityOf('dev', true)).get(REPO)?.counts_towards)).toEqual(['100% own-repo M'])
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id = ${REPO}`
+    }
+  })
+
   it('a split says each part with its percentage, and names the ended project that fixes the row', async () => {
     const row = (await activityOf('dev', true)).get(S.partFrozen)
     expect(shape(row?.counts_towards)).toEqual(['60% assigned Q (ended)', '40% none'])

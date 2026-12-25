@@ -78,10 +78,10 @@ test('MVP path: create → members → per-dev split → attribute → visible t
   await devSignIn(page, 'developer')
   await page.goto(`${baseUrl}/`)
   await page.waitForLoadState('networkidle')
-  const bucket = page.locator(`[data-testid="usage-bucket-${CODE}"]`)
+  const bucket = page.getByTestId(`project-${CODE}`)
   await expect(bucket).toBeVisible()
-  await expect(bucket).toContainText('600.00')
-  await expect(bucket).toContainText('42.00')
+  await expect(bucket).toContainText('$600')
+  await expect(bucket).toContainText('$42')
 
   await devSignIn(page, 'manager')
   await page.goto(`${baseUrl}/rollups`)

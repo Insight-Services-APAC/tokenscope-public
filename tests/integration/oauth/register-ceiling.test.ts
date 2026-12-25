@@ -104,6 +104,15 @@ describe('DCR per-source keying', () => {
     expect(fresh.body.client_id).toBeTruthy()
   })
 
+  it('IPv6: addresses in one /64 are one source', async () => {
+    for (let i = 0; i < SOURCE_REGISTRATION_LIMIT; i++) {
+      const r = await register({}, `V6 ${i}`, `2001:db8:5:6::${(i + 1).toString(16)}`)
+      expect(r.status).toBe(201)
+    }
+    expect((await register({}, 'V6 more', '2001:db8:5:6:ffff::1')).status).toBe(429)
+    expect((await register({}, 'V6 next door', '2001:db8:5:7::1')).status).toBe(201)
+  })
+
   it('no Front Door: X-Azure-SocketIP and X-Azure-SocketIP and left-hand X-Forwarded-For entries are caller-supplied and ignored; the last forwarded-for entry is the key', async () => {
     const peer = '203.0.113.20'
     for (let i = 0; i < SOURCE_REGISTRATION_LIMIT; i++) {

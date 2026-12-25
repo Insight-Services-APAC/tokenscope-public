@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { WORK_SOURCES } from '../work/stretch'
 import { CodexPricingSchema } from '../usage/openai-surface'
 import { CountsTowards } from '../usage/counts-towards'
 
@@ -116,6 +117,8 @@ export const VelocityState = z.object({
   trailing_mean_usd: z.string(),
   delta_pct: z.number().nullable(),
   is_flagged: z.boolean(),
+  current_unpriced: z.literal(true).optional(),
+  baseline_unpriced: z.literal(true).optional(),
 })
 export type VelocityState = z.infer<typeof VelocityState>
 
@@ -130,8 +133,13 @@ export const ProjectCard = z.object({
   code: z.string(),
   display_name: z.string(),
   type: z.string(),
+  // why(invariant): the caller's own role on the project; manager_name is the first current manager by name, null when there is none or they have no name.
+  role: z.enum(['manager', 'member']),
+  manager_name: z.string().nullable(),
   wbs_code: z.string().nullable(),
   end_date: z.string().nullable(),
+  // why(invariant): end_date is exclusive, so this is the day a reader is told the project ends.
+  last_day: z.string().nullable().optional(),
   ended: z.boolean(),
   member_count: z.number(),
   mtd_cost_usd: z.string(),
@@ -140,6 +148,13 @@ export const ProjectCard = z.object({
   allocation_usd: z.string(),
   utilisation: z.number().nullable(),
   projected_exhaustion_date: z.string().nullable(),
+  forecast_end_usd: z.string().nullable(),
+  // why(invariant): the other people's amounts, largest first and at most five; top is the largest other person and more counts the others besides them. Mine is mine_mtd_usd.
+  people_split: z.object({
+    others_usd: z.array(z.string()),
+    top: z.object({ name: z.string(), usd: z.string() }).nullable(),
+    more: z.number(),
+  }),
   velocity: VelocityState,
   mine_mtd_usd: z.string(),
   spark: z.array(ProjectSparkDay),
@@ -234,6 +249,14 @@ export const SessionDetail = z.object({
   fidelity: FidelitySplit,
   counts_towards: CountsTowards.optional(),
   typical: SessionTypical.optional(),
+  // why(invariant): the whole session split by kind of work, largest first; `kind` null is what has no label, `by` null a label nobody or nothing is recorded as setting.
+  by_kind: z.array(
+    z.object({
+      kind: z.object({ key: z.string(), label: z.string() }).nullable(),
+      usd: z.string(),
+      by: z.enum(WORK_SOURCES).nullable(),
+    }),
+  ),
 })
 export type SessionDetail = z.infer<typeof SessionDetail>
 
@@ -245,19 +268,6 @@ export const RecentWindowQuery = z.object({
     .default(30),
 })
 export type RecentWindowQuery = z.infer<typeof RecentWindowQuery>
-
-export const RecentUsage = z.object({
-  window_days: z.number(),
-  total_cost_usd: z.string(),
-  total_tokens: z.number(),
-  active_days: z.number(),
-  cost_per_active_day: z.string().nullable(),
-  // why(invariant): present when some of the window's usage has no price, so its amounts are floors.
-  incomplete: z.literal(true).optional(),
-  series: z.array(DaySpend),
-  by_model: z.array(ModelSpend),
-})
-export type RecentUsage = z.infer<typeof RecentUsage>
 
 export const ActivitySession = z.object({
   session_id: z.string(),

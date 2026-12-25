@@ -9,7 +9,6 @@ const WINDOWING_PATHS = [
   'shared/reports/clock.ts',
   'shared/reports/day-axis.ts',
   'app/composables/useChartScale.ts',
-  'app/components/charts/TrendArea.vue',
   'app/components/charts/StackedBars.vue',
   'app/components/reporting/DateRangeControl.vue',
   'app/components/reporting/period-presets.ts',

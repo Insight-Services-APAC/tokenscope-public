@@ -31,7 +31,7 @@
   },
   "copilot-plugin/scripts/copilot-forwarder.mjs": {
     "tokenscope/catch-returns-default": {
-      "count": 7
+      "count": 6
     }
   },
   "copilot-plugin/scripts/copilot-redeem.mjs": {
@@ -131,7 +131,7 @@
   },
   "plugin/scripts/copilot-forwarder.mjs": {
     "tokenscope/catch-returns-default": {
-      "count": 7
+      "count": 6
     }
   },
   "plugin/scripts/copilot-redeem.mjs": {
@@ -410,9 +410,6 @@
     }
   },
   "server/usage/activity-list.ts": {
-    "tokenscope/bounded-array-bind": {
-      "count": 3
-    },
     "tokenscope/catch-returns-default": {
       "count": 1
     }

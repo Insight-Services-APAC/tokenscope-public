@@ -70,7 +70,7 @@ async function mountNotice(props: { withDefault?: boolean } = {}) {
 
 describe('the words of the notice', () => {
   it('one assignment, one project, a closed period', () => {
-    expect(coverageSentence(assignment())).toBe('Mere Tane put your AI usage on Q3 Results Briefing from 1 Sep to 31 Oct 2026.')
+    expect(coverageSentence(assignment())).toBe('Mere Tane put my AI usage on Q3 Results Briefing from 1 Sep to 31 Oct 2026.')
     expect(OWN_TAG_WINS).toBe('Anything you tag yourself goes where you put it.')
   })
 
@@ -80,11 +80,11 @@ describe('the words of the notice', () => {
   })
 
   it('an open end says so', () => {
-    expect(coverageSentence(assignment({ toDay: null }))).toBe('Mere Tane put your AI usage on Q3 Results Briefing from 1 Sep 2026, no end date.')
+    expect(coverageSentence(assignment({ toDay: null }))).toBe('Mere Tane put my AI usage on Q3 Results Briefing from 1 Sep 2026, no end date.')
   })
 
   it('chosen tools are named instead of "AI usage"', () => {
-    expect(coverageSentence(assignment({ tools: ['claude-code'] }))).toContain('put your Claude Code usage on')
+    expect(coverageSentence(assignment({ tools: ['claude-code'] }))).toContain('put my Claude Code usage on')
   })
 
   it('says how the person came in, that a project has ended, and that the assigner has left', () => {
@@ -166,8 +166,8 @@ describe('AssignmentNotice on Home (the notice only)', () => {
     const w = await mountNotice()
     const items = w.findAll('[data-testid^="assignment-notice-item-"]')
     expect(items).toHaveLength(2)
-    expect(items[0]!.text()).toContain('Mere Tane put your AI usage on Q3 Results Briefing from 1 Sep to 31 Oct 2026.')
-    expect(items[1]!.text()).toContain('Aroha Ngata put your AI usage on Q3 Results Briefing from 1 Sep 2026, no end date.')
+    expect(items[0]!.text()).toContain('Mere Tane put my AI usage on Q3 Results Briefing from 1 Sep to 31 Oct 2026.')
+    expect(items[1]!.text()).toContain('Aroha Ngata put my AI usage on Q3 Results Briefing from 1 Sep 2026, no end date.')
     expect(items[1]!.text()).toContain('You are covered as a member of Finance.')
     expect(w.find('[data-testid="assignment-notice-own"]').text()).toBe(OWN_TAG_WINS)
   })

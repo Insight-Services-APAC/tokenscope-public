@@ -98,12 +98,12 @@ async function askToConfirm(db: Db, at: string, today: string, token: PreviewRun
          ORDER BY a.confirm_due, a.id`)),
     ]
     for (const a of due) {
-      const { assignerActive, ids } = await assignmentRecipients(tx, a)
+      const { assignerActs, ids } = await assignmentRecipients(tx, { ...a, status: 'active' })
       for (const to of ids) {
         await reportCondition(
           tx,
           'assignment-confirm',
-          { key: confirmKey(a.id, assignerActive ? null : to), teammateId: to },
+          { key: confirmKey(a.id, assignerActs ? null : to), teammateId: to },
           { line: `Still needed? ${assignmentLine(a.projects ?? [], a.from_day, null)}, no end date`, href: href(a.id) },
         )
       }
@@ -153,7 +153,7 @@ async function tellEndings(db: Db, at: string, today: string, token: PreviewRunT
         a.ending_project === null
           ? `Ends on ${a.ends_on}: ${what}`
           : `Stops counting towards ${a.ending_project} on ${a.ends_on}, when that project ends: ${what}`
-      const { ids } = await assignmentRecipients(tx, a)
+      const { ids } = await assignmentRecipients(tx, { ...a, status: 'active' })
       if (ids.length === 0) return false
       for (const to of ids) {
         await notify(tx, 'assignment-ending', to, `assignment:${a.id}:ends:${a.ends_on}`, {

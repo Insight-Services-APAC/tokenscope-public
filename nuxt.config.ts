@@ -227,6 +227,8 @@ export default defineNuxtConfig({
         'frame-ancestors': ["'none'"],
       },
       crossOriginEmbedderPolicy: 'unsafe-none',
+      // why(security): a person takes a picture of their own tab for feedback; the other features stay refused by default.
+      permissionsPolicy: { 'display-capture': ['self'] },
       strictTransportSecurity: { maxAge: 31_536_000, includeSubdomains: true, preload: false },
     },
     rateLimiter: false,
@@ -245,6 +247,8 @@ export default defineNuxtConfig({
     // matches the path without its query, so this also covers the liveness
     // probe's /api/health?probe=live.
     '/api/health': { security: { rateLimiter: false } },
+    // why(security): nuxt-security answers 400 to any body with a tag in it; feedback is stored and shown as typed, as plain text.
+    '/api/v1/me/feedback/**': { security: { xssValidator: false } },
     // The consent page delivers an approved code to the MCP client's loopback in
     // a popup and closes it once the outcome is known (#478): on redeemed, and on
     // undelivered, where the popup shows a browser error over the paste-back

@@ -5,9 +5,9 @@ import InsightTrials from './InsightTrials.vue'
 import UsageMyCampaigns from './MyCampaigns.vue'
 import RecapNotice from './RecapNotice.vue'
 import { fmtUsd } from '../../composables/useFormat'
-import type { ConsumptionResp } from './types'
+import type { MyInsights } from './use-advice'
 
-defineProps<{ usage: ConsumptionResp; firstName: string }>()
+defineProps<{ usage: MyInsights; firstName: string }>()
 const emit = defineEmits<{ changed: [] }>()
 
 const GROUP_LABEL: Record<string, string> = {

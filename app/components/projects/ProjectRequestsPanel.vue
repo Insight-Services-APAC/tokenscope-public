@@ -20,6 +20,9 @@ interface MyRequest {
   created_project_name: string | null
 }
 
+// why(invariant): My projects puts the button in its heading and the list under the projects; left out, both.
+defineProps<{ part?: 'button' | 'list' }>()
+
 const { isAdmin } = useAdminAccess()
 const { capabilities } = useProjectCapabilities()
 const canCreate = computed(() => isAdmin.value || capabilities.value?.can_create_projects === true)
@@ -61,17 +64,17 @@ const fmtUsd = (v: string) => `$${Number(v).toLocaleString('en-US', { maximumFra
 </script>
 
 <template>
-  <section class="mb-6" data-testid="project-requests-panel">
-    <div class="flex items-center justify-end gap-2">
-      <UiButton v-if="canCreate" to="/projects/new" kind="primary" size="sm" data-testid="projects-new">
+  <section v-if="part !== 'list' || requests.length" data-testid="project-requests-panel">
+    <div v-if="part !== 'list'" class="flex items-center justify-end gap-2">
+      <UiButton v-if="canCreate" to="/projects/new" :kind="part === 'button' ? 'secondary' : 'primary'" size="sm" :class="part === 'button' ? 'border-rule!' : ''" data-testid="projects-new">
         New project
       </UiButton>
-      <UiButton v-else to="/projects/request" kind="primary" size="sm" data-testid="projects-request">
+      <UiButton v-else to="/projects/request" :kind="part === 'button' ? 'secondary' : 'primary'" size="sm" :class="part === 'button' ? 'border-rule!' : ''" data-testid="projects-request">
         Request a project
       </UiButton>
     </div>
 
-    <div v-if="requests.length" class="mt-4 border border-calm-2 rounded-lg bg-white" data-testid="my-project-requests">
+    <div v-if="part !== 'button' && requests.length" class="border border-calm-2 rounded-lg bg-white" :class="part ? '' : 'mt-4'" data-testid="my-project-requests">
       <div class="px-4 py-2.5 border-b border-calm-2 text-sm font-bold text-carbon">Your project requests</div>
       <p v-if="error" class="px-4 pt-2 text-xs text-rag-red" role="alert">{{ error }}</p>
       <ul class="divide-y divide-calm-2">

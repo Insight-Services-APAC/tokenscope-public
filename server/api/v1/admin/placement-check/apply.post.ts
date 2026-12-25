@@ -152,6 +152,7 @@ async function applyOne(sp: Tx, item: PlacementApplyItem, ctx: Ctx): Promise<voi
       regionId: target.regionId,
       orgUnitId: target.orgUnitId ?? undefined,
       caller: { teammateId: ctx.callerId },
+      demoReaders: ctx.event.context.sharedDemoReaders,
       batchId: ctx.batchId,
       auditContext,
       ipAddress: ctx.ip,

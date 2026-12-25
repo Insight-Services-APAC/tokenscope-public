@@ -54,7 +54,7 @@ describe('every inbox kind has a body and a way forward', () => {
   it('the developer kinds go where #573 says', () => {
     expect(primaryAction(withTargets('project-ending-soon'))).toEqual({ label: 'Open project', to: '/projects/ACME-1' })
     expect(primaryAction({ ...withTargets('project-ending-soon'), target_project_code: null })?.to).toBe('/projects')
-    expect(primaryAction(withTargets('project-ended-retag'))).toEqual({ label: 'Re-tag in the worklist', to: '/#worklist' })
+    expect(primaryAction(withTargets('project-ended-retag'))).toEqual({ label: 'Sort my work', to: '/?sort=project' })
     for (const c of ['went-silent', 'untagged-backlog', 'reconciliation-gap']) {
       expect(primaryAction(withTargets(c))).toEqual({ label: 'Open my devices', to: '/account#your-devices' })
     }

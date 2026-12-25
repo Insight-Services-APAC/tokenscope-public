@@ -6,6 +6,7 @@ import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import { NON_CODE_CLAUDE_TOOLS } from '../../../shared/usage/surface'
 import usageHandler from '../../../server/api/v1/me/home.get'
+import { getMyUsage } from '../../../server/utils/me-queries'
 
 let t: TestDb
 let regionId = ''
@@ -109,9 +110,9 @@ afterAll(async () => {
   if (t) await stopTestDb(t)
 }, 30_000)
 
-describe('/me/home surfaces (§B non-Code Claude lanes, #142)', () => {
+describe('the usage summary my_usage sends: surfaces (§B non-Code Claude lanes, #142)', () => {
   it('returns the requester-only per-surface MTD totals + per-day series, canonical order, zero surfaces elided', async () => {
-    const res = await usageHandler(ev(sess(priyaId)))
+    const res = await getMyUsage(t.db as never, priyaId)
 
     expect(res.surfaces.map((s) => s.tool)).toEqual(['claude-ai', 'claude-slack'])
     for (const s of res.surfaces) {
@@ -133,7 +134,7 @@ describe('/me/home surfaces (§B non-Code Claude lanes, #142)', () => {
   })
 
   it('never folds surface spend into the §A totals (claude-code stays out of surfaces; surfaces stay out of buckets)', async () => {
-    const res = await usageHandler(ev(sess(priyaId)))
+    const res = await getMyUsage(t.db as never, priyaId)
     expect(res.surfaces.some((s) => s.tool === 'claude-code' || s.tool === 'copilot-cli')).toBe(false)
     expect(res.surfaces.some((s) => s.tool === 'claude-design')).toBe(false)
   })
@@ -143,11 +144,15 @@ describe('/me/home surfaces (§B non-Code Claude lanes, #142)', () => {
       .insert(schema.teammate)
       .values({ entraOid: 'oid-surf-none', email: 'none@surf.test', regionId, orgUnitId })
       .returning()
-    const res = await usageHandler(ev(sess(tm!.id)))
+    const res = await getMyUsage(t.db as never, tm!.id)
     expect(res.surfaces).toEqual([])
   })
 
-  it('rejects an unauthenticated caller with 401', async () => {
+  it('Home does not send them', async () => {
+    expect(await usageHandler(ev(sess(priyaId)))).not.toHaveProperty('surfaces')
+  })
+
+  it('Home rejects an unauthenticated caller with 401', async () => {
     await expect(usageHandler(ev())).rejects.toMatchObject({ statusCode: 401 })
   })
 })

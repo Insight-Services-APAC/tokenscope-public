@@ -82,6 +82,7 @@ export default defineDecisionWritingHandler(async (event) => {
               teammateId,
               regionId: body.region_id,
               caller: { teammateId: caller.teammateId },
+              demoReaders: event.context.sharedDemoReaders,
               batchId,
               ipAddress: ip,
               userAgent: ua,

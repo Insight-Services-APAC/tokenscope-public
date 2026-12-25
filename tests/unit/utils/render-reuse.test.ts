@@ -46,7 +46,6 @@ describe('every key Home and My usage share is read through SHARED_READ', () => 
   const shared: Record<string, string> = {
     "'server-clock'": 'app/composables/useServerClock.ts',
     "'me-projects'": 'app/composables/useMyProjects.ts',
-    'computed(() => `me-home-recent:': 'app/composables/useRecentSpend.ts',
   }
   for (const [key, file] of Object.entries(shared)) {
     it(`${key} in ${file}`, () => {
@@ -62,21 +61,11 @@ describe('every key Home and My usage share is read through SHARED_READ', () => 
     }
   })
 
-  it('the activity card and the tagging parts read my projects through the one shared key', () => {
-    for (const f of ['app/components/me/ActivityCard.vue', 'app/components/usage/TagDialog.vue', 'app/components/usage/AllowanceAsk.vue']) {
+  it('the tagging parts read my projects through the one shared key', () => {
+    for (const f of ['app/components/usage/TagDialog.vue']) {
       const src = read(f)
       expect(src).toContain('useMyProjects()')
       expect(src).not.toContain("'/api/v1/me/projects'")
     }
   })
-
-  it('Home starts the recent-spend read in its own first wave, before it waits for its main read', () => {
-    const home = read('app/pages/index.vue')
-    const warm = home.indexOf('void useRecentSpend(ref(RECENT_SPEND_DEFAULT_WINDOW))')
-    expect(warm).toBeGreaterThan(-1)
-    expect(warm).toBeLessThan(home.indexOf('await homeFetch'))
-  })
-
-  it('suggestions stay off the server render, so they never hold back the first byte', () => {
-    expect(read('app/composables/useProjectSuggestions.ts')).toContain('server: false')
-  })})
+})

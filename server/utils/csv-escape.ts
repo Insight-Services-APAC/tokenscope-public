@@ -3,7 +3,7 @@ export function csvEscape(v: string): string {
   if (value.length > 0 && /^[=+\-@\t\r]/.test(value)) {
     value = `'${value}`
   }
-  if (/[,"\n\r]/.test(value)) {
+  if (/[,;"\n\r\t]/.test(value)) {
     return `"${value.replace(/"/g, '""')}"`
   }
   return value

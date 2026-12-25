@@ -2,7 +2,6 @@
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ChartsStackedBars from '../../../app/components/charts/StackedBars.vue'
-import ChartsTrendArea from '../../../app/components/charts/TrendArea.vue'
 
 const END = '2026-11-09'
 const TODAY = '2026-11-10'
@@ -57,8 +56,8 @@ describe('ChartsStackedBars: Chart / Table (#584)', () => {
   })
 
   it('a table that spans a new year carries the year on every day (#610)', async () => {
-    const w = mount(ChartsTrendArea, {
-      props: { series: [{ day: '2026-12-31', cost_usd: '1.00' }], windowDays: 2, endDay: '2027-01-01', partialDay: null, offerTable: true },
+    const w = mount(ChartsStackedBars, {
+      props: { rows: [{ day: '2026-12-31', key: 'opus', value: 1 }], windowDays: 2, endDay: '2027-01-01', partialDay: null, offerTable: true },
     })
     await showTable(w)
     expect(w.findAll('tbody th').map((h) => h.text())).toEqual(['31 Dec 2026', '1 Jan 2027'])
@@ -85,45 +84,5 @@ describe('ChartsStackedBars: Chart / Table (#584)', () => {
     await showTable(w)
     expect(rowDays(w)).toEqual(['2026-11-07', '2026-11-08', '2026-11-09'])
     expect(w.find('[data-testid="chart-day-partial"]').exists()).toBe(false)
-  })
-})
-
-describe('ChartsTrendArea: Chart / Table (#584)', () => {
-  const series = [
-    { day: '2026-11-08', cost_usd: '3.10' },
-    { day: END, cost_usd: '1.00' },
-    { day: TODAY, cost_usd: '0.40' },
-  ]
-
-  it('lists the settled run then the partial day, one Spend column, same values', async () => {
-    const w = mount(ChartsTrendArea, {
-      props: { series, windowDays: 3, endDay: END, partialDay: TODAY, offerTable: true },
-    })
-    expect(w.get('[data-testid="chart-view-chart"]').attributes('aria-pressed')).toBe('true')
-    await showTable(w)
-    expect(w.find('svg').exists()).toBe(false)
-    expect(w.findAll('thead th').map((h) => h.text())).toEqual(['Day (UTC)', 'Spend'])
-    expect(rowDays(w)).toEqual(['2026-11-07', '2026-11-08', END, TODAY])
-    const cell = (day: string) => w.get(`[data-testid="chart-day-row-${day}"]`).get('td').text()
-    expect(cell('2026-11-07')).toBe('$0.00')
-    expect(cell('2026-11-08')).toBe('$3.10')
-    expect(cell(TODAY)).toBe('$0.40')
-    expect(w.get(`[data-testid="chart-day-row-${TODAY}"]`).text()).toContain('still filling')
-  })
-
-  it('back to Chart redraws the chart', async () => {
-    const w = mount(ChartsTrendArea, {
-      props: { series, windowDays: 3, endDay: END, partialDay: TODAY, offerTable: true },
-    })
-    await showTable(w)
-    await w.get('[data-testid="chart-view-chart"]').trigger('click')
-    expect(w.find('svg').exists()).toBe(true)
-    expect(w.find('[data-testid="chart-day-table"]').exists()).toBe(false)
-  })
-
-  it('an empty window shows the empty sentence and no switch', () => {
-    const w = mount(ChartsTrendArea, { props: { series: [], windowDays: 3, endDay: END, offerTable: true } })
-    expect(w.find('[data-testid="chart-view-switch"]').exists()).toBe(false)
-    expect(w.find('[data-testid="trend-area-empty"]').exists()).toBe(true)
   })
 })

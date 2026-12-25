@@ -20,6 +20,7 @@ import { timePhase } from '../observability/request-timing'
 import { VENDOR_LABELS, toolToVendor } from '../../shared/usage/vendor'
 import { UNSPECIFIED_USE_CASE } from '../../shared/work/stretch'
 import {
+  amountOf,
   buildClassifiedOnlyReport,
   buildWorkItemsReport,
   isInferredSource,
@@ -186,7 +187,7 @@ async function loadClassifiedOnly(tx: Tx, project: Pick<MemberProject, 'id'>, wi
     buildClassifiedOnlyReport({
       window: { from: window.from, to: window.to },
       projectTotalUsd: byActivity.reduce((sum, a) => sum + a.costUsd, 0),
-      byActivity: byActivity.map((a) => ({ activity: a.activity, costUsd: a.costUsd })),
+      byActivity: byActivity.map((a) => ({ activity: a.activity, costUsd: a.costUsd, ...(a.unpriced ? { unpriced: true } : {}) })),
     }) ?? { has_work_items: false }
   )
 }
@@ -212,6 +213,7 @@ export async function loadProjectWorkItems(
     facts,
     window,
     projectTotalUsd: total.costUsd,
+    projectUnpriced: total.unpricedLeftOut === true || (total.m365?.unpricedMonths.length ?? 0) > 0,
     activityOrder: byActivity.map((a) => a.activity ?? 'untagged'),
     tierOf: tierFor(catalog),
     vendorOf: vendorOfTool,
@@ -243,6 +245,7 @@ export async function loadWorkItemDetail(
     ),
   ])
   const tierOf = tierFor(catalog)
+  const unpriced = rows.some((r) => r.unpriced)
   let total = 0
   let inferred = 0
   let release = 0
@@ -271,13 +274,15 @@ export async function loadWorkItemDetail(
   return {
     work_item: item,
     window: { from: window.from, to: window.to },
-    cost_usd: total.toFixed(2),
+    cost_usd: amountOf(total, unpriced),
+    ...(unpriced ? { unpriced: true as const } : {}),
     delivered: release > 0 || f?.released_stretch === true || f?.marked_delivered === true,
-    inferred_usd: inferred.toFixed(2),
-    by_use_case: [...useCases.values()].sort(byCost).map((u) => ({ activity: u.activity, use_case: u.use_case, cost_usd: u.cost.toFixed(2) })),
-    by_harness: [...harness.entries()].sort((a, b) => b[1] - a[1]).map(([h, c]) => ({ harness: h, cost_usd: c.toFixed(2) })),
-    by_model: [...models.values()].sort(byCost).map((m) => ({ model: m.model, tier: m.tier, cost_usd: m.cost.toFixed(2) })),
-    weeks: weeklyTrend([...dayRows].map((d) => ({ day: String(d.day), cost_usd: num(d.cost_usd) })), settledThrough, window),
+    inferred_usd: amountOf(inferred, unpriced),
+    by_use_case: [...useCases.values()].sort(byCost).map((u) => ({ activity: u.activity, use_case: u.use_case, cost_usd: amountOf(u.cost, unpriced) })),
+    by_harness: [...harness.entries()].sort((a, b) => b[1] - a[1]).map(([h, c]) => ({ harness: h, cost_usd: amountOf(c, unpriced) })),
+    by_model: [...models.values()].sort(byCost).map((m) => ({ model: m.model, tier: m.tier, cost_usd: amountOf(m.cost, unpriced) })),
+    // why(invariant): a week that may be short would read as a fall, so no trend is drawn.
+    weeks: unpriced ? [] : weeklyTrend([...dayRows].map((d) => ({ day: String(d.day), cost_usd: num(d.cost_usd) })), settledThrough, window),
     settled_through: settledThrough,
   }
 }

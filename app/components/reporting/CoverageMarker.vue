@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import UiBadge from '../ui/Badge.vue'
+import { coverageDescriptor } from '#shared/reports/coverage-words'
 import type { ReportCoverageMeta } from '#shared/reports/types'
 
 const props = withDefaults(
@@ -20,14 +21,7 @@ const pill = computed(() => {
   return props.coverage!.stale ? 'Coverage out of date' : 'Coverage unknown'
 })
 
-const descriptor = computed(() => {
-  const c = props.coverage
-  if (!c || !applicable.value) return ''
-  if (known.value) return `Covers ${c.connected} of ${c.denominator} GitHub organisations.`
-  return c.stale
-    ? 'The count of GitHub organisations is out of date. An admin can refresh it under Admin, Providers.'
-    : "We could not count this company's GitHub organisations, so we cannot say how many of them this figure covers."
-})
+const descriptor = computed(() => coverageDescriptor(props.coverage))
 </script>
 
 <template>

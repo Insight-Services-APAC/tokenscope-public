@@ -204,8 +204,8 @@ const centres = computed<CentreVm[]>(() =>
             fillPct: pHasAlloc ? Math.min((project.utilisation ?? 0) * 100, 100) : 0,
             utilLabel: !pHasAlloc ? '' : pLowerBound ? lowerBoundPctText(pBurn, pAlloc) : fmtPct(project.utilisation),
             runRate:
-              velocity && (Number(velocity.current_week_usd) > 0 || delta != null)
-                ? fmtUsd(Number(velocity.current_week_usd))
+              velocity && (Number(velocity.current_week_usd) > 0 || delta != null || velocity.current_unpriced)
+                ? codexUsdText(Number(velocity.current_week_usd), velocity.current_unpriced === true)
                 : null,
             velocityFlagged: velocity?.is_flagged ?? false,
             exhaustion: project.projected_exhaustion_date,

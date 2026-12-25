@@ -82,7 +82,7 @@ export function agentStillFillingDays(a: {
   return [...out].sort((x, y) => x - y).map(dayStr)
 }
 
-// why(invariant): the outlook's rule for the agents' still-filling days, mirrored here (server/projects/outlook.ts buildOutlook and agentPace; a unit test pins the two together): the agents' pace is the mean of their delivered days (up to 14, ending at the earlier of the last delivered day and the last settled day, never before the first tagged day or the frame start), and each still-filling day in the frame is estimated at that pace, less what it already has. Used so no other projection reads a half-delivered day as a slow one.
+// why(invariant): the outlook's rule for the agents' still-filling days, mirrored here (shared/projects/forecast.ts; a unit test pins the two together): the agents' pace is the mean of their delivered days (up to 14, ending at the earlier of the last delivered day and the last settled day, never before the first tagged day or the frame start), and each still-filling day in the frame is estimated at that pace, less what it already has. Used so no other projection reads a half-delivered day as a slow one.
 export const AGENT_PACE_DAYS = 14
 
 export function agentFillingEstimateUsd(a: {

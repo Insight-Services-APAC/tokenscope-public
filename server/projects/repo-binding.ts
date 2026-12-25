@@ -47,12 +47,12 @@ function toBinding(r: BindingRow): RepoBinding {
   }
 }
 
-function problem(status: 400 | 404 | 409, title: string, detail: string) {
+function problem(status: 400 | 403 | 404 | 409, title: string, detail: string) {
   return createError({
     statusCode: status,
     statusMessage: title,
     data: {
-      type: `https://tokenscope.example.com/errors/${status === 409 ? 'conflict' : status === 404 ? 'not-found' : 'validation'}`,
+      type: `https://tokenscope.example.com/errors/${status === 409 ? 'conflict' : status === 404 ? 'not-found' : status === 403 ? 'forbidden' : 'validation'}`,
       title,
       status,
       detail,
@@ -106,10 +106,17 @@ interface BindTarget {
 }
 
 // why(invariant): one live binding per repository across the whole instance; the project that already holds it is named so its manager (or an admin) can remove it first, and nothing is rebound silently. A repeat by the same project returns it unchanged, and fills in the name when the first bind came from Home without one.
-async function bindTarget(tx: Tx, args: { projectId: string; actor: BindingActor; at: string }, target: BindTarget): Promise<BindResult> {
+async function bindTarget(tx: Tx, args: { projectId: string; actor: BindingActor; at: string; memberOnly?: boolean }, target: BindTarget): Promise<BindResult> {
   await lockFingerprint(tx, target.fingerprint)
   const existing = await liveByFingerprint(tx, target.fingerprint)
   if (existing) return await sameOrConflict(tx, existing, args, target)
+  if (args.memberOnly && !(await reportedByOwnSession(tx, args.actor.teammateId, target.fingerprint))) {
+    throw problem(
+      403,
+      'None of your sessions is from this repository',
+      'You can bind a repository once one of your own TokenScope sessions has reported it. Run a session in that repository and try again, or ask a manager of this project or an admin to bind it.',
+    )
+  }
   const startsAt = await startAfterLastEnd(tx, target.fingerprint, args.at)
 
   const code = await projectCodeOf(tx, args.projectId)
@@ -139,9 +146,19 @@ async function bindTarget(tx: Tx, args: { projectId: string; actor: BindingActor
   return { created: true, binding: toBinding({ ...row!, host: target.named?.host ?? hostOf(row!.host) }) }
 }
 
+async function reportedByOwnSession(tx: Tx, teammateId: string, fingerprint: string): Promise<boolean> {
+  const rows = await tx.execute<{ ok: boolean }>(sql`
+    SELECT TRUE AS ok
+      FROM session_instance_report sir
+      JOIN instance_attestation ia ON ia.instance_id = sir.instance_id
+     WHERE ia.teammate_id = ${teammateId}::uuid AND sir.repo_fingerprint = ${fingerprint}
+     LIMIT 1`)
+  return [...rows].length > 0
+}
+
 export async function bindRepository(
   tx: Tx,
-  args: { projectId: string; repository: string; actor: BindingActor; at: string },
+  args: { projectId: string; repository: string; actor: BindingActor; at: string; memberOnly?: boolean },
 ): Promise<BindResult> {
   const ref = parseRepoRef(args.repository)
   if (!ref) {
@@ -254,7 +271,7 @@ export async function isProjectMember(tx: Tx, teammateId: string, projectId: str
 export async function resolveManagedProject(
   tx: Tx,
   args: { teammateId: string; project: string; at: string; allowMember?: boolean },
-): Promise<{ id: string; code: string; at: string }> {
+): Promise<{ id: string; code: string; at: string; memberOnly: boolean }> {
   const refusal = () =>
     problem(
       404,
@@ -272,10 +289,10 @@ export async function resolveManagedProject(
   const row = [...me][0]
   if (!row || !row.is_active) throw refusal()
   const at = await lockProjectRowAt(tx as unknown as Parameters<typeof lockProjectRowAt>[0], project.id, args.at)
-  const ok =
+  const runs =
     isProjectAdmin({ role: row.role, regionId: row.region_id } as Parameters<typeof isProjectAdmin>[0], project.region_id) ||
-    (await isProjectManager(tx as unknown as Parameters<typeof isProjectManager>[0], args.teammateId, project.id, at)) ||
-    (args.allowMember === true && (await isProjectMember(tx, args.teammateId, project.id, at)))
+    (await isProjectManager(tx as unknown as Parameters<typeof isProjectManager>[0], args.teammateId, project.id, at))
+  const ok = runs || (args.allowMember === true && (await isProjectMember(tx, args.teammateId, project.id, at)))
   if (!ok) throw refusal()
-  return { id: project.id, code: project.code, at }
+  return { id: project.id, code: project.code, at, memberOnly: !runs }
 }

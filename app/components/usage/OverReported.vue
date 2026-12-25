@@ -41,7 +41,7 @@ async function resolve(id: string, action: 'quarantine' | 'accept' | 'escalate',
     <UiCard v-if="flags.length" accent="harmony" data-testid="over-emission-section" >
       <UiEyebrow>Needs review · uncorroborated usage</UiEyebrow>
       <p class="text-xs text-carbon-2 mt-2">
-        On these days your tools reported more than the provider's bill confirms. Review the sessions and either flag the one that's wrong, mark it correct, or escalate.
+        On these days my tools reported more than the provider's bill confirms. Review the sessions and either flag the one that's wrong, mark it correct, or escalate.
       </p>
       <p v-if="resolveError" class="text-xs text-rag-red mt-2" role="alert" data-testid="over-emission-error">
         {{ resolveError }}
@@ -58,7 +58,7 @@ async function resolve(id: string, action: 'quarantine' | 'accept' | 'escalate',
             <div class="text-sm text-carbon">
               <Icon :name="clientMeta(f.tool).icon" class="text-base align-middle mr-1" :title="clientMeta(f.tool).name" />
               <span class="font-bold">{{ flagDay(f.day) }}</span>:
-              your tools reported <span class="font-semibold">{{ fmtUsd(f.otel_usd) }}</span>
+              my tools reported <span class="font-semibold">{{ fmtUsd(f.otel_usd) }}</span>
               and the provider bill is <span class="font-semibold">{{ fmtUsd(f.api_usd) }}</span>,
               so <span class="font-bold text-rag-amber">{{ fmtUsd(f.over_usd) }}</span> is uncorroborated.
             </div>

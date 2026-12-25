@@ -27,6 +27,7 @@ const SCOPE_STUBS = {
   UiTabs: true,
   UiEmptyState: true,
   ReportingScopeRegion: { template: '<div data-testid="scope-region-stub" />' },
+  ReportingLineCard: { props: ['endpoint', 'title'], template: '<div data-testid="team-card-stub" :data-endpoint="endpoint">{{ title }}</div>' },
   ReportingScopeCostCentre: { template: '<div data-testid="scope-cost-centre-stub" />' },
   ReportingScopeFinance: { template: '<div data-testid="scope-finance-stub" />' },
 }
@@ -37,6 +38,8 @@ async function mountShell(meta: Meta) {
   vi.stubGlobal('useReportState', (init: { scope?: string } = {}) => ({
     scope: ref(init.scope ?? 'region'),
     month: ref<string | null>(null),
+    from: ref<string | null>(null),
+    to: ref<string | null>(null),
     region: ref<string | null>(null),
     ou: ref<string | null>(null),
     cc: ref<string | null>(null),

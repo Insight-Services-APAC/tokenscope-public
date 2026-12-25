@@ -99,6 +99,9 @@ export function monitorTargets(wsid: string): Array<{ host: string; zone: string
 }
 
 export function buildItReport(records: NetCheckRecord[], vnetHint: string): string {
+  if (records.length > 0 && !records.some((r) => r.expectPrivate)) {
+    return 'This install was deployed without private networking, so no private address is expected.'
+  }
   const byZone = (recs: NetCheckRecord[]) => {
     const m = new Map<string, NetCheckRecord[]>()
     for (const r of recs) {
@@ -147,6 +150,8 @@ export async function runNetworkCheck(
   type Target = Pick<NetCheckRecord, 'service' | 'category' | 'host' | 'port' | 'expectedZone' | 'expectPrivate'> & {
     dial: boolean
   }
+  // why(invariant): only the template's own 'false' relaxes this; an install that does not say stays strict, so a broken private DNS link still alerts.
+  const expectPrivate = env.NUXT_PRIVATE_NETWORKING !== 'false'
   const targets: Target[] = []
 
   for (const s of resolveServices(env)) {
@@ -157,7 +162,7 @@ export async function runNetworkCheck(
       host: s.endpoint.host,
       port: s.endpoint.port,
       expectedZone: DATA_PLANE_ZONE[s.name] ?? '(unknown)',
-      expectPrivate: true,
+      expectPrivate,
       dial: true,
     })
   }
@@ -169,7 +174,7 @@ export async function runNetworkCheck(
       host: t.host,
       port: 443,
       expectedZone: t.zone,
-      expectPrivate: true,
+      expectPrivate,
       dial: t.dial,
     })
   }

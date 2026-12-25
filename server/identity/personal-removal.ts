@@ -4,6 +4,7 @@ import { providerRetentionMonths } from '../usage/provider-retention'
 import { DIRECTORY_SNAPSHOT_KEY } from '../reconciliation/directory-snapshot'
 import { ROSTER_LOCK } from '../reconciliation/roster-lock'
 import { recordAuditEvent } from '../db/audit'
+import { removeFeedbackOfPeople } from '../feedback/remove'
 import { emailKey, normaliseEmailForKey } from './person-key'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
@@ -122,6 +123,7 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
       label: 'Has a session or usage assignment',
       keeps: sql`(
         EXISTS (SELECT 1 FROM session_assignment x WHERE x.teammate_id = t.id)
+        OR EXISTS (SELECT 1 FROM session_review x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM person_default_project x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM copilot_default_project x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM usage_assignment_target x WHERE x.teammate_id = t.id)
@@ -430,6 +432,7 @@ export async function runPersonalFieldRemoval(
 
     await tx.execute(sql`DELETE FROM teammate_identity_map WHERE teammate_id = ANY(${removed})`)
     await tx.execute(sql`DELETE FROM placement_evidence WHERE teammate_id = ANY(${removed})`)
+    await removeFeedbackOfPeople(tx, removedIds)
     await tx.execute(sql`
       UPDATE instance_attestation
          SET principal_email = NULL, claimed_email = NULL, display_name = NULL

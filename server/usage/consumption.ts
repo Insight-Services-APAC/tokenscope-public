@@ -11,6 +11,8 @@ import { rateCardToolsSql } from '../../shared/usage/provider-capabilities'
 import { poolRowsOfWindow } from '../projects/pool-month'
 import { projectLastDaySql } from '../projects/end-date'
 import type { IsoWindow } from '../utils/period'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { projectUnpricedSql } from './spend/unpriced'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -211,6 +213,9 @@ export interface VelocityState {
   trailing_mean_usd: string
   delta_pct: number | null
   is_flagged: boolean
+  // why(invariant): present only when those days hold usage with no price, so the amount beside it is a floor and no change is stated.
+  current_unpriced?: true
+  baseline_unpriced?: true
 }
 
 // why(invariant): the trend compares the last seven SETTLED days with the weekly mean of the 28 settled days before them, so a young calendar week never reads as a drop; it needs five full weeks of history or it says nothing.
@@ -253,7 +258,7 @@ export async function fetchProjectVelocities(
   const currentIso = `${w.currentFrom}T00:00:00.000Z`
   const baselineIso = `${w.baselineFrom}T00:00:00.000Z`
   const historyCutIso = `${shiftUtcDay(w.baselineFrom, 1)}T00:00:00.000Z`
-  const rows = await tx.execute<{ project_id: string; current_usd: string; baseline_usd: string; has_history: boolean }>(sql`
+  const rows = await tx.execute<{ project_id: string; current_usd: string; baseline_usd: string; has_history: boolean; current_unpriced: boolean; baseline_unpriced: boolean }>(sql`
     SELECT ids.id::text AS project_id,
            COALESCE(SUM(a.total_cost_usd) FILTER (WHERE a.period_start >= ${currentIso}::timestamptz), 0)::text AS current_usd,
            COALESCE(SUM(a.total_cost_usd) FILTER (WHERE a.period_start < ${currentIso}::timestamptz), 0)::text AS baseline_usd,
@@ -263,7 +268,9 @@ export async function fetchProjectVelocities(
               WHERE h.scope_type = 'project' AND h.scope_id = ids.id
                 AND h.period_kind = 'day'
                 AND h.period_start < ${historyCutIso}::timestamptz
-           )) AS has_history
+           )) AS has_history,
+           ${projectUnpricedSql(sql`ids.id`, w.currentFrom, w.through)} AS current_unpriced,
+           ${projectUnpricedSql(sql`ids.id`, w.baselineFrom, shiftUtcDay(w.currentFrom, -1))} AS baseline_unpriced
       FROM unnest(ARRAY[${sql.join(
         projectIds.map((id) => sql`${id}::uuid`),
         sql`, `,
@@ -278,7 +285,13 @@ export async function fetchProjectVelocities(
   const byProject = new Map(
     [...rows].map((r) => [
       r.project_id,
-      { current: Number(r.current_usd), baseline: Number(r.baseline_usd), hasHistory: r.has_history === true },
+      {
+        current: Number(r.current_usd),
+        baseline: Number(r.baseline_usd),
+        hasHistory: r.has_history === true,
+        currentUnpriced: r.current_unpriced === true,
+        baselineUnpriced: r.baseline_unpriced === true,
+      },
     ]),
   )
   return new Map(
@@ -290,14 +303,17 @@ export async function fetchProjectVelocities(
 }
 
 export function velocityOf(
-  sums: { current: number; baseline: number; hasHistory: boolean },
+  sums: { current: number; baseline: number; hasHistory: boolean; currentUnpriced?: boolean; baselineUnpriced?: boolean },
   flagThreshold: number,
 ): VelocityState {
   const mean = sums.baseline / VELOCITY_BASELINE_WEEKS
-  const delta = sums.hasHistory && mean > 0 ? (sums.current - mean) / mean : null
+  const comparable = !sums.currentUnpriced && !sums.baselineUnpriced
+  const delta = comparable && sums.hasHistory && mean > 0 ? (sums.current - mean) / mean : null
   return {
-    current_week_usd: sums.current.toFixed(2),
-    trailing_mean_usd: mean.toFixed(2),
+    ...(sums.currentUnpriced ? { current_unpriced: true as const } : {}),
+    ...(sums.baselineUnpriced ? { baseline_unpriced: true as const } : {}),
+    current_week_usd: (sums.currentUnpriced ? codexLowerBoundUsd(sums.current) : sums.current).toFixed(2),
+    trailing_mean_usd: (sums.baselineUnpriced ? codexLowerBoundUsd(mean) : mean).toFixed(2),
     delta_pct: delta === null ? null : Number(delta.toFixed(4)),
     is_flagged: delta !== null && delta >= flagThreshold,
   }
@@ -345,8 +361,8 @@ export async function requireProjectMembership(
             AND pa.effective @> now()
         )
         OR EXISTS (
-          SELECT 1 FROM cou_owner co
-          WHERE co.org_unit_id = p.cost_owning_unit_id
+          SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
+          WHERE co.org_unit_id = p.cost_owning_unit_id AND bu.is_cost_owning_unit AND bu.retired_at IS NULL
             AND co.teammate_id = ${teammateId}::uuid
             AND co.revoked_at IS NULL
         )

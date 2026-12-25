@@ -38,7 +38,7 @@ describe('inlineReadsScript: the head script that starts the reads while the HTM
     const started = runScript(inlineReadsScript(reads)!, fetchImpl)
     expect(Object.keys(started).sort()).toEqual(reads.map((r) => earlyKey(r.url, r.query)).sort())
     expect(fetchImpl).toHaveBeenCalledTimes(reads.length)
-    expect(fetchImpl).toHaveBeenCalledWith('/api/v1/me/instances?limit=500&spend=none', {
+    expect(fetchImpl).toHaveBeenCalledWith('/api/v1/me/reporting-lines?axis=manager', {
       credentials: 'same-origin',
       headers: { accept: 'application/json' },
     })
@@ -126,6 +126,6 @@ describe('the plugins wire it up', () => {
     const client = read('app/plugins/early-fetch.client.ts')
     expect(client).toContain('const inline = store[INLINE_READS_GLOBAL]')
     expect(client).toContain('store[INLINE_READS_GLOBAL] = undefined')
-    expect(client).toContain('startEarlyFetchesFrom(earlyReadsFor(path, signedIn, { search: window.location.search, features: caps?.features ?? [] }), inline, fetcher)')
+    expect(client).toContain('startEarlyFetchesFrom(earlyReadsFor(path, signedIn), inline, fetcher)')
   })
 })

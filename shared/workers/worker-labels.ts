@@ -142,7 +142,7 @@ export const WORKER_LABELS: Readonly<Record<string, WorkerLabel>> = Object.freez
   },
   'alert-mail': {
     title: 'Alert emails',
-    summary: 'Sends the alert emails people opted into. Sends nothing when mail is not set up.',
+    summary: 'Sends the alert emails people opted into, when mail is set up. Also carries feedback to and from GitHub, when that is turned on.',
   },
   'finops-levers': {
     title: 'FinOps savings snapshot',

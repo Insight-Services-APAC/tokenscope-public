@@ -230,6 +230,11 @@ param postgresStorageSizeGB int = 0
 @description('Postgres disk performance tier override (e.g. P20). Empty = the environment\'s own.')
 param postgresStorageTier string = ''
 
+@description('Days of Postgres point-in-time backups, 7 to 35. 0 (default) = the environment\'s own: 35 in production, 7 elsewhere. Deleted data stays in the backups for as long.')
+@minValue(0)
+@maxValue(35)
+param postgresBackupRetentionDays int = 0
+
 @description('Postgres shared_preload_libraries, forwarded to the PG module. STATIC: a change restarts the server. Empty (default) = unmanaged, except dev, which the module manages itself.')
 param postgresSharedPreloadLibraries string = ''
 
@@ -269,6 +274,10 @@ param githubPat3 string = ''
 @description('GitHub App private key (BASE64-encoded PEM) for slot 1, read under the credential name "github-1" (NUXT_GITHUB_APP_KEY_GITHUB_1). Pair with the enterprise\'s GitHub App id in Admin → Reconciliation. Empty = NO-OP.')
 @secure()
 param githubAppKey1 string = ''
+
+@description('GitHub App private key (BASE64-encoded PEM) for sending in-app feedback to GitHub as issues, read as NUXT_GITHUB_APP_KEY_FEEDBACK. Not the App that reads billing. Set the App id in Admin → Settings → Feedback. Empty = NO-OP on a first apply. Pass it on EVERY apply: a later one without it keeps the Key Vault secret but removes the key from the app, and feedback stops reaching GitHub.')
+@secure()
+param githubAppKeyFeedback string = ''
 
 // ── GitHub credential slots (named; superseded by the generic slots above) ──
 // Kept so a deployment that already supplies these keeps working: each still
@@ -510,6 +519,11 @@ param afdOriginResponseTimeoutSeconds int = 240
 @description('Azure Front Door instance ID. Default empty = not enforced. Set it to the `frontDoorInstanceId` output of an apply with Front Door on; the container-app revision then rejects requests without the matching X-Azure-FDID header.')
 param frontDoorId string = ''
 
+@description('Proxies in front of the app that append the address they saw to X-Forwarded-For; the app takes the client address that many entries from the right. 1 = the Container Apps ingress only; 2 = also your own WAF or proxy; 0 = nothing in front. Not used for requests Front Door addresses once frontDoorId is set.')
+@minValue(0)
+@maxValue(5)
+param trustedProxyHops int = 1
+
 @description('Base URL the scheduled worker jobs call. Empty = no worker jobs (nothing joins telemetry or rolls up). With Front Door enforced (frontDoorId set) it must be the Front Door endpoint, because the app rejects direct calls; otherwise the Container App FQDN (https://<containerAppUrl output>), which for internal ingress is the only address the jobs can reach.')
 param workerBaseUrl string = ''
 
@@ -719,6 +733,7 @@ module postgresql 'modules/postgresql.bicep' = {
     skuTierOverride: postgresSkuTier
     storageSizeGBOverride: postgresStorageSizeGB
     storageTierOverride: postgresStorageTier
+    backupRetentionDaysOverride: postgresBackupRetentionDays
     sharedPreloadLibraries: postgresSharedPreloadLibraries
     tags: tags
   }
@@ -842,6 +857,7 @@ module kvSecrets 'modules/keyvault-secrets.bicep' = {
     githubPat2: githubPat2
     githubPat3: githubPat3
     githubAppKey1: githubAppKey1
+    githubAppKeyFeedback: githubAppKeyFeedback
     // F2 GitHub Copilot reconciliation PATs, named slots (superseded; empty = NO-OP).
     githubPatPartnerDemo: githubPatPartnerDemo
     githubPatProduction: githubPatProduction
@@ -886,6 +902,7 @@ module containerApp 'modules/container-app.bicep' = {
     entraRedirectUri: entraIdRedirectUri
     appPublicOrigin: appPublicOrigin
     mcpAllowedHosts: mcpAllowedHosts
+    trustedProxyHops: trustedProxyHops
     allowPersonaOverride: allowPersonaOverride
     bootstrapAdminEmail: bootstrapAdminEmail
     containerAppsSubnetId: enablePrivateNetworking ? networking!.outputs.containerAppsSubnetId : ''
@@ -921,6 +938,7 @@ module containerApp 'modules/container-app.bicep' = {
     hasGithubPat2: !empty(githubPat2)
     hasGithubPat3: !empty(githubPat3)
     hasGithubAppKey1: !empty(githubAppKey1)
+    hasGithubAppKeyFeedback: !empty(githubAppKeyFeedback)
     // F2 GitHub Copilot reconciliation PATs, named slots (superseded; flags false until provided).
     hasGithubPatPartnerDemo: !empty(githubPatPartnerDemo)
     hasGithubPatProduction: !empty(githubPatProduction)

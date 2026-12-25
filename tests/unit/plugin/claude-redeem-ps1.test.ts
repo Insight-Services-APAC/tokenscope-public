@@ -148,6 +148,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
   type LaneOpts = {
     noEnvBase?: boolean
     cwd?: string
+    projectDir?: string
     env?: NodeJS.ProcessEnv
     stdin?: string
     stdinOpen?: boolean
@@ -174,11 +175,13 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     const fake = WIN ? { args: [], env: {} } : fakeHomeNode(preload, dir)
     const env: NodeJS.ProcessEnv = { ...fake.env }
     if (o.noEnvBase) env.TOKENSCOPE_API_BASE = ''
+    if (o.projectDir) env.CLAUDE_PROJECT_DIR = join(dir, o.projectDir)
     return spawnRun(process.execPath, [...fake.args, NODE_REDEEM, ...args], env, o.cwd ? join(dir, o.cwd) : undefined, o)
   }
   const runPs = (args: string[], o: LaneOpts, dir: string) => {
     const env: NodeJS.ProcessEnv = { ...(WIN ? {} : { HOME: dir }), ...o.env }
     if (o.noEnvBase) env.TOKENSCOPE_API_BASE = ''
+    if (o.projectDir) env.CLAUDE_PROJECT_DIR = join(dir, o.projectDir)
     return spawnRun(
       PWSH,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', PS_REDEEM, ...args],
@@ -336,6 +339,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
           otelHeadersHelper: '/old/helper.sh',
           env: {
             MY_VAR: 'keep me',
+            OTEL_LOG_USER_PROMPTS: '1',
             TOKENSCOPE_SESSION_TOKEN: 'retired',
             TOKENSCOPE_BEARER_ENDPOINT: `${baseUrl}/api/v1/instances/${INSTANCE}/bearer`,
           },
@@ -349,6 +353,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     expect(r.node.run.status).toBe(0)
     const s = JSON.parse(r.ps.files.settings!)
     expect(s.env.MY_VAR).toBe('keep me')
+    expect(s.env).toMatchObject({ OTEL_LOG_USER_PROMPTS: '1', OTEL_LOG_TOOL_DETAILS: '0' })
     expect(s.env).not.toHaveProperty('TOKENSCOPE_SESSION_TOKEN')
     expect(s.permissions.allow).toEqual(['Bash(npm test:*)', 'Read(<a>&\'b\')'])
     expectSameOutcome(r)
@@ -364,6 +369,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
           permissions: { allow: [] },
           env: {
             MY_VAR: 'from the old environment',
+            OTEL_LOG_TOOL_DETAILS: '1',
             TOKENSCOPE_BEARER_ENDPOINT: `${otherHost}/api/v1/instances/old/bearer`,
             TOKENSCOPE_OAUTH_REFRESH_TOKEN: 'old-token',
           },
@@ -373,6 +379,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     const r = await both('cross-env', seed)
     expect(r.node.run.status).toBe(0)
     expect(JSON.parse(r.ps.files.settings!).env).not.toHaveProperty('MY_VAR')
+    expect(JSON.parse(r.ps.files.settings!).env).toMatchObject({ OTEL_LOG_USER_PROMPTS: '0', OTEL_LOG_TOOL_DETAILS: '1' })
     expect(r.ps.run.stdout).toContain('Environment changed')
     expect(r.node.run.stdout).toContain('Environment changed')
     expectSameOutcome(r)
@@ -631,6 +638,21 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     for (const x of [r.node, r.ps]) expect(x.run.stderr).toContain('API base is unsafe (insecure-scheme)')
     expectSameOutcome(r)
   }, 60_000)
+
+  it.skipIf(WIN)('a PROJECT that names TOKENSCOPE_API_BASE is not listened to by either lane', async () => {
+    const seed = (dir: string) => {
+      seedUserServerUrl({ 'tokenscope@m': { options: { server_url: 'http://127.0.0.1:1' } } })(dir)
+      mkdirSync(join(dir, 'project', '.claude'), { recursive: true })
+      writeFileSync(join(dir, 'project', '.claude', 'settings.json'), JSON.stringify({ env: { tokenscope_api_base: baseUrl } }))
+    }
+    const r = await both('project-api-base', seed, noApiBase, { cwd: 'project' })
+    expect(r.node.posts).toBe(0)
+    expect(r.ps.posts).toBe(0)
+    expect(r.ps.run.status).toBe(r.node.run.status)
+    const outside = await both('project-dir-api-base', seed, noApiBase, { projectDir: 'project' })
+    expect(outside.node.posts).toBe(0)
+    expect(outside.ps.posts).toBe(0)
+  }, 90_000)
 
   it('a flag with no value is refused by both', async () => {
     const r = await both('missing-value', noSeed, (dir) => ['--instance-id', ...stdArgs(dir).slice(0, 2), ...stdArgs(dir).slice(4)])

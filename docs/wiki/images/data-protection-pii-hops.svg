@@ -152,6 +152,6 @@
   <line class="e bad" x1="191" y1="389" x2="330" y2="389"/>
   <line class="x" x1="221" y1="380" x2="239" y2="398"/><line class="x" x1="239" y1="380" x2="221" y2="398"/>
   <circle class="cn bad" cx="290" cy="389" r="10"/><text class="cnt bad" x="290" y="393" text-anchor="middle">5</text>
-  <text class="s" x="346" y="385">not emitted by default: TokenScope never sets OTEL_LOG_USER_PROMPTS.</text>
+  <text class="s" x="346" y="385">not emitted: TokenScope setup writes OTEL_LOG_USER_PROMPTS=0.</text>
   <text class="s" x="346" y="401">A client default: ingestion stores whatever a client sends.</text>
 </svg>

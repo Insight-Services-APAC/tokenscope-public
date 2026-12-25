@@ -35,7 +35,7 @@ async function ownershipRootFingerprint(tx: Tx): Promise<string> {
       FROM cou_owner co
       JOIN org_unit owned ON owned.id = co.org_unit_id
      WHERE co.teammate_id = NULLIF(current_setting('app.user_teammate_id', true), '')::uuid
-       AND co.revoked_at IS NULL
+       AND co.revoked_at IS NULL AND owned.is_cost_owning_unit
      ORDER BY 1`)
   return [...rows].map((r) => r.fp).join(',')
 }
@@ -65,7 +65,7 @@ export function viewerPeopleScope(
       SELECT 1 FROM cou_owner co
       JOIN org_unit owned ON owned.id = co.org_unit_id
       WHERE co.teammate_id = NULLIF(current_setting('app.user_teammate_id', true), '')::uuid
-        AND co.revoked_at IS NULL
+        AND co.revoked_at IS NULL AND owned.is_cost_owning_unit
         AND ${sql.raw(`${alias}.path`)} <@ owned.path
         AND ${sql.raw(`${alias}.region_id`)} = owned.region_id
     )`

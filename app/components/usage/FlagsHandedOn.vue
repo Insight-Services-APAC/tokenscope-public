@@ -23,7 +23,7 @@ function outcome(f: HandedOnFlag): string {
 
 <template>
   <UiCard v-if="flags.length" data-testid="flags-handed-on" class="mb-4">
-    <UiEyebrow>Usage flags you escalated</UiEyebrow>
+    <UiEyebrow>Usage flags I escalated</UiEyebrow>
     <ul class="mt-3 divide-y divide-calm-2">
       <li
         v-for="f in flags"

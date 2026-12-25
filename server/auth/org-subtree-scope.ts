@@ -20,18 +20,21 @@ export function orgSubtreeScopePredicate(ref: string): SQL {
 }
 
 // why(security): a home is genuine only if the unit is not a holding node, not coded default and has a parent; any one test alone fails open.
-export function placedBelowRegionRootPredicate(): SQL {
-  return sql`EXISTS (SELECT 1 FROM org_unit self WHERE ${callerHomeUnitMatch('self')})`
+// why(rbac): pass `home` when judging someone other than the request's caller; the settings read below are the caller's own.
+export function placedBelowRegionRootPredicate(home?: { regionId: string; orgPath: string }): SQL {
+  return sql`EXISTS (SELECT 1 FROM org_unit self WHERE ${callerHomeUnitMatch('self', home)})`
 }
 
-function callerHomeUnitMatch(ref: string): SQL {
+function callerHomeUnitMatch(ref: string, home?: { regionId: string; orgPath: string }): SQL {
   const regionId = sql.raw(`${ref}.region_id`)
   const path = sql.raw(`${ref}.path`)
   const unitType = sql.raw(`${ref}.unit_type`)
   const parentId = sql.raw(`${ref}.parent_id`)
   const code = sql.raw(`${ref}.code`)
-  return sql`${regionId} = NULLIF(current_setting('app.user_region_id', true), '')::uuid
-      AND ${path} = current_setting('app.user_org_path', true)::ltree
+  const ofRegion = home ? sql`${home.regionId}::uuid` : sql`NULLIF(current_setting('app.user_region_id', true), '')::uuid`
+  const ofPath = home ? sql`${home.orgPath}::ltree` : sql`current_setting('app.user_org_path', true)::ltree`
+  return sql`${regionId} = ${ofRegion}
+      AND ${path} = ${ofPath}
       AND ${unitType} <> ${HOLDING_UNIT_TYPE}
       AND ${parentId} IS NOT NULL
       AND ${code} <> 'default'`

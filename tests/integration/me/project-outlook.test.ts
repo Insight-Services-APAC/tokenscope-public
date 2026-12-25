@@ -7,12 +7,16 @@ import { injectTestSession } from '../../helpers/auth'
 import { resolveServerClock } from '../../../shared/reports/clock'
 import type { Session } from '../../../server/utils/auth'
 import { grantReportAccess } from '../helpers/report-access'
-import { buildUsageRollup } from '../helpers/usage-rollup'
+import { buildUsageRollup, rebuildUsageRollup } from '../helpers/usage-rollup'
 import { createCapturingDb, type CapturingDb } from '../volume/harness'
 import outlookHandler from '../../../server/api/v1/me/projects/[code]/outlook.get'
 import reportsOutlookHandler from '../../../server/api/v1/reports/project/[code]/outlook.get'
+import summaryRoute from '../../../server/api/v1/me/projects/summary.get'
+import type { ProjectCard } from '../../../shared/schemas/usage'
 import type { ProjectOutlookResponse } from '../../../shared/schemas/project-outlook'
 import { fetchProjectFrameBudget } from '../../../server/usage/project-outlook-reads'
+import { resolveProjectOwnGate } from '../../../server/usage/rollup-gate'
+import { REFRESH_DAYS } from '../../../server/workers/usage-rollup'
 
 const hoisted = vi.hoisted(() => ({ db: undefined as unknown }))
 vi.mock('../../../server/db/index', async (importOriginal) => {
@@ -33,6 +37,7 @@ const OTHER_GRANT = U(8)
 const NOW = '2026-08-11T12:00:00Z'
 const INSTANCE = randomUUID()
 
+const summaryHandler = summaryRoute as unknown as (e: never) => Promise<unknown>
 let t: TestDb
 let regionId = ''
 let otherRegionId = ''
@@ -367,6 +372,149 @@ describe('project outlook route', () => {
     expect(o.viewer.can_decide).toBe(false)
     expect(o.by_kind.length).toBe(3)
     expect(o.by_tool[0]!.tool).toBe('claude-code')
+  })
+
+  it('carries the cube of its frame, naming people only as the project page does', async () => {
+    const total = (o: ProjectOutlookResponse) => Math.round(o.cube.cells.reduce((n, c) => n + c[6], 0) * 100) / 100
+    const member = await get(DEV, timed)
+    expect(member.cube.axis).toBe('day')
+    expect(total(member)).toBe(Number(member.used_usd))
+    expect(member.cube.people.map((p) => p.key)).toContain(MATE)
+    const admin = await get(REGION_ADMIN, timed)
+    expect(admin.cube.people).toEqual([])
+    expect(admin.cube.cells.every((c) => c[5] === -1)).toBe(true)
+    expect(total(admin)).toBe(total(member))
+    const reports = await getReports(GRANT_HOLDER, timed)
+    expect(reports.cube.people).toEqual([])
+    expect(total(reports)).toBe(total(member))
+  })
+
+  it('?month=<last month> gives that whole month’s spend and percentage, on the project and the reports route', async () => {
+    const id = await mkProject('OUT-CLOSED', '2026-03-01T08:00:00Z')
+    await assign(id, DEV, 'member')
+    await budget(id, 1000)
+    await spend(id, DEV, '2026-07-01T00:30:00Z', '200.000000', 'Feature work')
+    await spend(id, DEV, '2026-07-31T23:30:00Z', '440.000000', null)
+    await spend(id, DEV, '2026-08-04T10:00:00Z', '90.000000', 'Feature work')
+    await buildUsageRollup(t.db)
+    for (const handler of [outlookHandler, reportsOutlookHandler]) {
+      const e = ev(handler === outlookHandler ? DEV : GRANT_HOLDER, 'OUT-CLOSED') as unknown as { path: string; node: { req: { url: string } } }
+      e.path = e.node.req.url = '/x?month=2026-07'
+      const o = await (handler as (x: never) => Promise<ProjectOutlookResponse>)(e as never)
+      expect(o.frame).toMatchObject({ from: '2026-07-01', to: '2026-07-31', closed_month: '2026-07' })
+      expect(o.used_usd).toBe('640.00')
+      expect(o.used_pct).toBe(64)
+      expect(o.chart.actual.at(-1)).toMatchObject({ x: 31, usd: 640 })
+      expect(o.by_kind.reduce((n, k) => n + Number(k.cost_usd), 0)).toBe(640)
+      expect(o.cube.cells.reduce((n, c) => n + c[6], 0)).toBe(640)
+    }
+  })
+
+  describe('a person’s part of the budget, the month before and a card’s people', () => {
+    const OTHERS = [MATE, BOSS, OUTSIDER, REGION_ADMIN, OTHER_ADMIN, GRANT_HOLDER, OTHER_GRANT]
+    let id = ''
+    beforeAll(async () => {
+      id = await mkProject('OUT-PARTS', '2026-08-01T08:00:00Z')
+      await assign(id, DEV, 'member')
+      await assign(id, MATE, 'member')
+      await assign(id, BOSS, 'manager')
+      await budget(id, 900)
+      await spend(id, DEV, '2026-08-03T10:00:00Z', '100.000000', 'Feature work')
+      for (const [i, who] of OTHERS.entries()) await spend(id, who, '2026-08-04T10:00:00Z', `${70 - i * 10}.000000`, 'Feature work')
+      await spend(id, DEV, '2026-08-11T23:30:00Z', '40.000000', 'Feature work')
+      await rebuildUsageRollup(t.db)
+    })
+    const parts = (o: ProjectOutlookResponse) => Object.fromEntries(o.person_parts.map((x) => [x.person, x.part_usd]))
+
+    it('shows a manager everyone’s part, members only', async () => {
+      expect(parts(await get(BOSS, 'OUT-PARTS'))).toEqual({ [DEV]: '300.00', [MATE]: '300.00', [BOSS]: '300.00' })
+    })
+
+    it('shows a member only their own part', async () => {
+      expect(parts(await get(DEV, 'OUT-PARTS'))).toEqual({ [DEV]: '300.00' })
+    })
+
+    it('shows a decider who is not a member nobody’s part, and the reports route none', async () => {
+      const admin = await get(REGION_ADMIN, 'OUT-PARTS')
+      expect(admin.viewer.can_decide).toBe(true)
+      expect(admin.person_parts).toEqual([])
+      expect((await getReports(GRANT_HOLDER, 'OUT-PARTS')).person_parts).toEqual([])
+    })
+
+    it('does not list a member who has a part but no use this month', async () => {
+      const [quiet] = await t.client<{ id: string }[]>`INSERT INTO teammate (entra_oid, email, region_id, org_unit_id) VALUES ('oid-quiet', 'quiet@x.test', ${regionId}::uuid, ${unitId}::uuid) RETURNING id::text AS id`
+      await assign(id, quiet!.id, 'member')
+      expect(Object.keys(parts(await get(BOSS, 'OUT-PARTS')))).not.toContain(quiet!.id)
+    })
+
+    it('states the whole month before, and none for a project that did not exist then', async () => {
+      expect((await get(DEV, 'OUT-PARTS')).previous_month).toBeNull()
+      expect((await get(DEV, monthly)).previous_month).toEqual({ month: '2026-07', usd: '60.00', at_least: false })
+      expect((await getReports(GRANT_HOLDER, monthly)).previous_month).toEqual({ month: '2026-07', usd: '60.00', at_least: false })
+      expect((await get(DEV, timed)).previous_month).toEqual({ month: '2026-07', usd: '200.00', at_least: false })
+    })
+
+    it('states the month before as "at least" when some of it has no price', async () => {
+      const unpriced = await mkProject('OUT-UNPRICED', '2026-07-01T08:00:00Z')
+      await assign(unpriced, DEV, 'member')
+      await spend(unpriced, DEV, '2026-07-06T10:00:00Z', '10.000000', 'Feature work')
+      await spend(unpriced, DEV, '2026-07-07T10:00:00Z', '0.000000', 'Feature work')
+      await t.client`UPDATE attribution_record SET tool = 'codex', metadata = '{"cost_availability":"rate-unavailable"}'::jsonb
+        WHERE project_id = ${unpriced}::uuid AND cost_usd = 0`
+      await rebuildUsageRollup(t.db)
+      const o = await get(DEV, 'OUT-UNPRICED')
+      expect(o.previous_month).toEqual({ month: '2026-07', usd: '10.00', at_least: true })
+      expect(o.lower_bound).toBeUndefined()
+    })
+
+    it('does not take the month before from a rollup that is behind, though this month is current', async () => {
+      const late = await mkProject('OUT-LATE', '2026-07-01T08:00:00Z')
+      await assign(late, DEV, 'member')
+      await budget(late, 100)
+      await spend(late, DEV, '2026-07-06T10:00:00Z', '10.000000', 'Feature work')
+      await spend(late, DEV, '2026-08-05T10:00:00Z', '5.000000', 'Feature work')
+      await rebuildUsageRollup(t.db)
+      await t.client`INSERT INTO worker_run (worker_name, status, started_at) VALUES ('usage-rollup', 'success', now())`
+      await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'wide-through', ${NOW.slice(0, 10)}), ('usage-rollup', 'wide-days', ${String(REFRESH_DAYS)})
+        ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value`
+      expect(await resolveProjectOwnGate(t.db, NOW, late, ['2026-07-01T00:00:00.000Z']), 'the gate must be open, or this compares live with live').not.toBeNull()
+      await spend(late, DEV, '2026-07-07T10:00:00Z', '7.000000', 'Feature work')
+      const o = await get(DEV, 'OUT-LATE')
+      expect(o.frame.kind).toBe('month')
+      expect(o.previous_month).toEqual({ month: '2026-07', usd: '17.00', at_least: false })
+      expect(o.used_usd).toBe('5.00')
+    })
+
+    it('keeps the month before out of the cube and every other figure of the frame', async () => {
+      const o = await get(DEV, monthly)
+      expect(o.cube.points[0]).toBe('2026-08-01')
+      expect(o.cube.cells.reduce((n, c) => n + c[6], 0)).toBe(400)
+      expect(o.used_usd).toBe('400.00')
+    })
+
+    it('splits a card’s month over the other people, largest first, at most five', async () => {
+      const card = ((await summaryHandler(ev(DEV, 'OUT-PARTS'))) as unknown as { projects: ProjectCard[] }).projects.find((p) => p.code === 'OUT-PARTS')!
+      expect(card.people_split).toEqual({ others_usd: ['70.00', '60.00', '50.00', '40.00', '30.00'], top: { name: `Name ${MATE.slice(-2)}`, usd: '70.00' }, more: 6 })
+      expect(card.mine_mtd_usd).toBe('140.00')
+    })
+
+    it('a card and its page agree on used and on the month end, with usage stamped later today', async () => {
+      const card = ((await summaryHandler(ev(DEV, 'OUT-PARTS'))) as unknown as { projects: ProjectCard[] }).projects.find((p) => p.code === 'OUT-PARTS')!
+      const page = await get(DEV, 'OUT-PARTS')
+      expect(page.used_usd).toBe('420.00')
+      expect(card.mtd_cost_usd).toBe(page.used_usd)
+      expect(page.forecast_end_usd).not.toBeNull()
+      expect(card.forecast_end_usd).toBe(page.forecast_end_usd)
+    })
+  })
+
+  it('My projects states the month end the project page states', async () => {
+    const card = ((await summaryHandler(ev(DEV, monthly))) as unknown as { projects: { code: string; forecast_end_usd: string | null }[] })
+      .projects.find((p) => p.code === monthly)!
+    const page = await get(DEV, monthly)
+    expect(page.frame.kind).toBe('month')
+    expect(page.forecast_end_usd).not.toBeNull()
+    expect(card.forecast_end_usd).toBe(page.forecast_end_usd)
   })
 
   it('a report grant reaches the whole company on the reports route, and a caller with no grant is refused', async () => {

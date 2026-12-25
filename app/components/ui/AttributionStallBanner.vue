@@ -24,7 +24,7 @@ const sinceLabel = computed(() =>
   >
     <span class="inline-block w-2 h-2 rounded-full bg-rag-amber shrink-0" aria-hidden="true" />
     <span v-if="'readFailed' in stall">
-      Couldn't check whether all your usage has arrived. Recent spend may be missing from these figures.
+      Couldn't check whether all my usage has arrived. Recent spend may be missing from these figures.
     </span>
     <span v-else>
       Attribution has not landed data since {{ sinceLabel }}. Recent spend may be missing from

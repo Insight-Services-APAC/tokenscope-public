@@ -1,3 +1,4 @@
+import { isIPv6 } from 'node:net'
 import { getHeader, getRequestIP, type H3Event } from 'h3'
 import { consola } from 'consola'
 
@@ -30,4 +31,19 @@ export function clientAddress(event: H3Event, hops: number = trustedProxyHops): 
   }
   const forwarded = addressFromForwardedFor(getHeader(event, 'x-forwarded-for'), hops)
   return forwarded ?? getRequestIP(event) ?? null
+}
+
+// why(security): one subscriber holds a whole IPv6 /64, so limits count it once; an IPv4 address keeps its full value, and an IPv4-mapped one counts as that IPv4 address.
+export function rateLimitAddress(address: string): string {
+  const bare = address.split('%')[0]!
+  if (!isIPv6(bare)) return address
+  // why(invariant): the URL parser writes every IPv6 form one way, with an embedded IPv4 as two hex groups.
+  const canonical = new URL(`http://[${bare}]`).hostname.slice(1, -1)
+  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical)
+  if (mapped) return [mapped[1]!, mapped[2]!].flatMap((g) => [parseInt(g, 16) >> 8, parseInt(g, 16) & 255]).join('.')
+  const [head = '', tail] = canonical.split('::')
+  const left = head ? head.split(':') : []
+  const right = tail ? tail.split(':') : []
+  const groups = tail === undefined ? left : [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right]
+  return `${groups.slice(0, 4).join(':')}::/64`
 }

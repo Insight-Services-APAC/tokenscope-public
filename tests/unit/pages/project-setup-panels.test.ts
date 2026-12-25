@@ -70,6 +70,7 @@ const payload = (over: Payload = {}): Payload => ({
 })
 
 const STUBS = {
+  teleport: true,
   ProjectAssignmentsCard: true,
   UiCard: { template: '<div><slot /></div>' },
   UiBadge: { template: '<span><slot /></span>' },
@@ -115,6 +116,9 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
   vi.stubGlobal('fmtTokens', fmtTokens)
   vi.stubGlobal('fmtTimeAgo', fmtTimeAgo)
   vi.stubGlobal('fmtUtcDay', fmtUtcDay)
+  // why(invariant): with no observer the lower half of the page counts as seen at once.
+  vi.stubGlobal('IntersectionObserver', undefined)
+  vi.stubGlobal('useCookie', () => ref(null))
   vi.stubGlobal('useRoute', () => ({ params: { code: 'ACME-1' }, query: {}, hash }))
   vi.stubGlobal('useRouter', () => ({ replace: routerReplace }))
   vi.stubGlobal('useSession', () => ({ session: ref({ teammateId: '9a1e0000-0000-4000-8000-000000000101' }), ensure: async () => {} }))
@@ -143,6 +147,10 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
       mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo },
     },
   })
+  await flushPromises()
+  // why(invariant): the people and their sessions are one press away, in a drawer.
+  const people = w.find('[data-testid="open-people"]')
+  if (people.exists()) await people.trigger('click')
   await flushPromises()
   return w
 }
@@ -203,6 +211,7 @@ describe('/projects/[code] budget end alert and getting started strip', () => {
 
   it('the members action on the strip opens the manage panel on its members tab', async () => {
     const w = await mountPage(manager(), { '/setup': { data: SETUP, error: null } })
+    await w.find('[data-testid="getting-started-open"]').trigger('click')
     await w.find('[data-testid="getting-started-see-members"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="project-manage"]').exists()).toBe(true)

@@ -1,9 +1,14 @@
-import type { AiToolClass } from '#shared/usage/me-ai-budget'
+import { aiToolClassOf, type AiToolClass } from '#shared/usage/me-ai-budget'
 
 export const TOOL_LANE_COLOUR: Record<AiToolClass, string> = {
-  codex: 'var(--lane-openai)',
-  claude: 'var(--lane-claude)',
-  'github-copilot': 'var(--lane-copilot)',
-  'm365-copilot': 'var(--lane-m365)',
-  other: 'var(--lane-claude-other)',
+  codex: 'var(--tool-codex)',
+  claude: 'var(--tool-claude)',
+  'github-copilot': 'var(--tool-copilot)',
+  'm365-copilot': 'var(--tool-m365)',
+  other: 'var(--tool-other)',
 }
+
+const isToolClass = (key: string): key is AiToolClass => Object.hasOwn(TOOL_LANE_COLOUR, key)
+
+// why(provider): takes a tool class or a stored tool id; one nobody has given a colour reads as "other".
+export const toolColour = (key: string): string => TOOL_LANE_COLOUR[isToolClass(key) ? key : aiToolClassOf(key)]

@@ -11,8 +11,8 @@ const quiet = (): NeedsYouSources => ({
 const SOURCES = ['inbox', 'ask', 'tools', 'figures', 'flags'] as const
 
 describe('needsYou', () => {
-  it('says "Nothing needs you." only when every source has answered and has nothing', () => {
-    expect(needsYou(quiet())).toEqual({ count: 0, phrase: 'Nothing needs you.' })
+  it('says "Nothing needs me." only when every source has answered and has nothing', () => {
+    expect(needsYou(quiet())).toEqual({ count: 0, phrase: 'Nothing needs me.' })
   })
 
   it.each(SOURCES.flatMap((s) => [[s, 'loading'], [s, 'failed']] as const))('says nothing while %s is %s', (source, state) => {
@@ -41,14 +41,14 @@ describe('needsYou', () => {
   ])('counts %s', (_n, set) => {
     const s = quiet()
     set(s)
-    expect(needsYou(s).phrase).toBe('One thing needs you.')
+    expect(needsYou(s).phrase).toBe('One thing needs me.')
   })
 
   it('adds them up', () => {
     const s = quiet()
     s.inbox.unread = 2
     s.tools.stopped = 1
-    expect(needsYou(s).phrase).toBe('3 things need you.')
+    expect(needsYou(s).phrase).toBe('3 things need me.')
   })
 
   it('still counts what it knows when figures are late or the ask is unanswered', () => {
@@ -56,7 +56,7 @@ describe('needsYou', () => {
     s.inbox.unread = 1
     s.ask.asked = null
     s.figures.late = true
-    expect(needsYou(s).phrase).toBe('One thing needs you.')
+    expect(needsYou(s).phrase).toBe('One thing needs me.')
   })
 })
 

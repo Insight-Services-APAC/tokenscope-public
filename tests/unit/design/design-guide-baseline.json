@@ -1,0 +1,11 @@
+{
+  "hex": {
+    "app/components/usage/DayPanel.vue": 2,
+    "app/components/usage/ModelBadge.vue": 2
+  },
+  "emDash": {
+    "app/components/home/TagSessionDialog.vue": 1
+  },
+  "charts": {
+  }
+}

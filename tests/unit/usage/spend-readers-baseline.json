@@ -605,6 +605,13 @@
         "providerFeedsSql": 2
       }
     },
+    "server/usage/spend/own.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "ownOpenAiBillLines": 1
+      }
+    },
     "server/usage/spend/surface.ts": {
       "class": "module",
       "reason": "the spend read layer itself",
@@ -613,6 +620,37 @@
         "projectId": 1,
         "rows": 1,
         "w": 2
+      }
+    },
+    "server/usage/my-session-changes.ts": {
+      "class": "writer",
+      "reason": "keeps and restores the rows a change from the person list moves",
+      "labels": {
+        "review": 1,
+        "table": 1,
+        "FINGERPRINT": 2,
+        "MOVES_ENDED": 2,
+        "undo": 3
+      }
+    },
+    "server/usage/spend/my-sessions.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "where": 3,
+        "flagged": 1,
+        "tables": 1,
+        "modelsSql": 2,
+        "models": 2,
+        "unpriced": 2
+      }
+    },
+    "server/usage/spend/unpriced.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "personNoProjectSettled": 1,
+        "scopedRollupUnpriced": 1
       }
     },
     "server/usage/spend/work-kind.ts": {
@@ -692,12 +730,11 @@
       "class": "writer",
       "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
       "labels": {
-        "cells": 1,
-        "currentActivity": 1,
-        "m365": 1,
-        "notFrozen": 1,
         "tagSessionTx": 1,
-        "useCase": 1
+        "currentActivity": 1,
+        "only": 1,
+        "m365": 1,
+        "cells": 1
       }
     },
     "server/utils/tag-unaccounted.ts": {

@@ -7,32 +7,19 @@ import UiEyebrow from '../ui/Eyebrow.vue'
 import UiAuxFetchError from '../ui/AuxFetchError.vue'
 import { assignmentWho, peopleCount } from '#shared/usage/assignment-label'
 import { assignmentPeriod, assignmentTools } from '../assignments/assignment-copy'
-import type { EarlyProjectAssignments, ProjectAssignmentLine as Line, ProjectAssignmentsResp as Resp } from './project-assignments'
+import type { ProjectAssignmentLine as Line, ProjectAssignmentsResp as Resp } from './project-assignments'
 
-const props = defineProps<{ projectId: string; early?: EarlyProjectAssignments | null }>()
+const props = defineProps<{ projectId: string }>()
 
-// why(perf): the page's server render reads the card by code beside its own read, so a first load needs no read here; a refusal (403, 404) is the answer too, and any other failure is read again here.
-const earlyFor = (id: string) => {
-  const e = props.early
-  if (!e) return null
-  if (e.data) return e.data.projectId === id ? e : null
-  return e.status === 403 || e.status === 404 ? e : null
-}
-const early = earlyFor(props.projectId)
 const url = computed(() => `/api/v1/projects/${encodeURIComponent(props.projectId)}/assignments`)
-const { data: live, error, refresh } = useLazyFetch<Resp>(url, {
-  server: false,
-  key: `project-assignments:${props.projectId}`,
-  immediate: early === null,
-})
-const data = computed<Resp | null>(() => live.value ?? (error.value ? null : (earlyFor(props.projectId)?.data ?? null)))
+const { data, error, refresh } = useLazyFetch<Resp>(url, { server: false, key: `project-assignments:${props.projectId}` })
 
 const code = computed(() => (error.value as { statusCode?: number } | null)?.statusCode ?? null)
 const failed = computed(() => error.value != null && code.value !== 404 && code.value !== 403)
 const lines = computed(() => data.value?.lines ?? [])
 const mayAssign = computed(() => data.value?.canAssign === true && data.value.projectEnded !== true)
 const mayOpen = computed(() => data.value?.runsProject === true || data.value?.canAssign === true)
-const show = computed(() => failed.value || lines.value.length > 0)
+const show = computed(() => failed.value || lines.value.length > 0 || mayAssign.value)
 const assignTo = computed(() => `/assignments?assign=1&project=${encodeURIComponent(props.projectId)}`)
 
 function stateOf(l: Line): { label: string; note: string } | null {
@@ -67,6 +54,7 @@ function stateOf(l: Line): { label: string; note: string } | null {
       testid="project-assignments-error"
       @retry="refresh()"
     />
+    <p v-else-if="!lines.length" class="text-sm text-carbon-3" data-testid="project-assignments-none">Nobody yet.</p>
     <ul v-else class="divide-y divide-calm-2">
       <li
         v-for="l in lines"
@@ -101,5 +89,4 @@ function stateOf(l: Line): { label: string; note: string } | null {
       <NuxtLink v-if="mayOpen" to="/assignments" class="underline text-brand-harmony">Assignments has them all.</NuxtLink>
     </p>
   </UiCard>
-  <UiButton v-else-if="mayAssign" kind="secondary" size="sm" :to="assignTo" data-testid="project-assign-people">Assign people</UiButton>
 </template>

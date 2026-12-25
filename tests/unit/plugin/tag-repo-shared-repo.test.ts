@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { writeRepoTag, computeCodeHash } from '../../../plugin/scripts/tag-repo.mjs'
 import { buildHelperCommand } from '../../../plugin/scripts/env-builder.mjs'
 import { launchResourceAttrs, localClaudeEnrolments } from '../../../plugin/scripts/plugin-runtime.mjs'
@@ -67,7 +68,8 @@ const desktopDir = () => join(stores, 'claude-config', '0123456789ab')
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'ts-shared-repo-'))
   repo = join(base, 'repo')
-  mkdirSync(join(repo, '.git'), { recursive: true })
+  mkdirSync(repo)
+  execFileSync('git', ['init', '-q'], { cwd: repo })
   stores = join(base, 'tokenscope')
   writeStore(stores, CLI)
   writeStore(desktopDir(), DESKTOP)

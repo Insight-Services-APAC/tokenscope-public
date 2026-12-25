@@ -10,6 +10,7 @@ import {
   unitUsageFloor,
   unitUsageTotal,
 } from '../../../server/usage/usage-unit-daily'
+import { personNoProjectUnpriced, unitsWithUnpricedRateCardSql } from '../../../server/usage/spend/unpriced'
 import { runUsageRollup } from '../../../server/workers/usage-rollup'
 import { fetchUsageFreshness, USAGE_LATE_AFTER_MS } from '../../../server/usage/usage-freshness'
 
@@ -156,6 +157,34 @@ describe('usage_unit_daily', () => {
     expect(before.agg.get(unitA)! - after.agg.get(unitA)!).toBeCloseTo(Number(providerUsd), 6)
 
     expect(await markPlacementMoves(t.db)).toBe(0)
+  })
+
+  it('usage with no price is named under the unit that holds the money, before, during and after a move is summed', async () => {
+    const [{ id }] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM teammate WHERE email = 'a2@u.test'`
+    const named = async () =>
+      [...(await t.db.execute<{ unit_id: string }>(unitsWithUnpricedRateCardSql(sql`ARRAY[${unitA}::uuid, ${unitB}::uuid]`, { from: '2026-07-01', to: '2026-08-01' })))]
+        .map((r) => r.unit_id).sort()
+    const place = (unit: string) => t.client`UPDATE teammate SET org_unit_id = ${unit}::uuid WHERE id = ${id}::uuid`
+    await t.client`UPDATE usage_rollup_daily SET tool = 'codex', unpriced_tokens = 5
+      WHERE teammate_id = ${id}::uuid AND day = '2026-07-02'::date AND tool = 'claude-ai'`
+    await drainUnitDirty(t.db)
+    expect(await named()).toEqual([unitA])
+    const onNoProject = (settledThrough: string) =>
+      personNoProjectUnpriced(t.db as never, id, { startIso: '2026-07-01T00:00:00.000Z', endIso: '2026-07-20T00:00:00.000Z' }, { settledThrough })
+    expect(await onNoProject('2026-07-10')).toBe(true)
+    expect(await onNoProject('2026-07-01')).toBe(false)
+    await place(unitB)
+    expect(await named()).toEqual([unitB])
+    await markPlacementMoves(t.db)
+    expect(await named()).toEqual([unitA, unitB].sort())
+    await drainUnitDirty(t.db)
+    expect(await named()).toEqual([unitB])
+
+    await place(unitA)
+    await t.client`UPDATE usage_rollup_daily SET tool = 'claude-ai', unpriced_tokens = 0
+      WHERE teammate_id = ${id}::uuid AND day = '2026-07-02'::date AND tool = 'codex'`
+    await markPlacementMoves(t.db)
+    await drainUnitDirty(t.db)
   })
 
   it('a slice rebuilt to empty leaves no sum behind', async () => {

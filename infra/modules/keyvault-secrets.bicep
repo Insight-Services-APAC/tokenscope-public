@@ -133,6 +133,10 @@ param githubPat3 string = ''
 @secure()
 param githubAppKey1 string = ''
 
+@description('GitHub App private key (BASE64-encoded PEM) for sending in-app feedback to GitHub as issues. Empty = NO-OP.')
+@secure()
+param githubAppKeyFeedback string = ''
+
 @description('GitHub manage_billing PAT for the NFR/internal enterprise (credential_secret_name "partner-demo"). Empty = NO-OP (F2 stays gated off).')
 @secure()
 param githubPatPartnerDemo string = ''
@@ -389,6 +393,14 @@ resource secretGithubAppKey1 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if
   name: 'github-app-key-github-1'
   properties: {
     value: githubAppKey1
+  }
+}
+
+resource secretGithubAppKeyFeedback 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(githubAppKeyFeedback)) {
+  parent: keyVault
+  name: 'github-app-key-feedback'
+  properties: {
+    value: githubAppKeyFeedback
   }
 }
 

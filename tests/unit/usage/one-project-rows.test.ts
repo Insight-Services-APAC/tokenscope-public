@@ -224,6 +224,35 @@ describe('one project, with the member gate', () => {
     expect(flat).not.toContain('AND NOT (own.teammate_id')
   })
 
+  describe('and the people the rollup may not hold in full', () => {
+    const C = '9a1e0000-0000-4000-8000-0000000000c3'
+    const settled = { startIso: '2026-09-01T00:00:00.000Z', endIso: '2026-09-05T00:00:00.000Z' }
+    const lanes = (flat: string) => flat.split('FROM v_resolved_usage own').length - 1
+
+    it('reads no raw row of a settled window when there is nobody', () => {
+      const { flat } = statement(oneProjectRowsSql(P, settled, 'rollup', { ...gate, unproven: [] }))
+      expect(lanes(flat)).toBe(0)
+      expect(flat).toContain('FROM usage_rollup_daily ro')
+      expect(flat).toContain('FROM usage_rollup_daily rd')
+    })
+
+    it('reads a window running into today live from the first live day only', () => {
+      const { flat, params } = statement(oneProjectRowsSql(P, WINDOW, 'rollup', { ...gate, unproven: [] }))
+      expect(lanes(flat)).toBe(1)
+      expect(params).toContain('2026-09-10T00:00:00.000Z')
+      expect(params).not.toContain('2026-09-01T00:00:00.000Z')
+      expect(flat).not.toContain('AND NOT (own.teammate_id')
+    })
+
+    it('reads their settled days live by person, beside the live days of everybody', () => {
+      const { flat, params } = statement(oneProjectRowsSql(P, WINDOW, 'rollup', { ...gate, unproven: [C] }))
+      expect(lanes(flat)).toBe(2)
+      expect(flat).toMatch(/own\.ts_event >= \$\d+::timestamptz AND own\.ts_event < \$\d+::timestamptz AND own\.teammate_id = ANY\(\$\d+::uuid\[\]\)/)
+      expect(params).toContainEqual([C])
+      expect(lanes(statement(oneProjectRowsSql(P, settled, 'rollup', { ...gate, unproven: [C] })).flat)).toBe(1)
+    })
+  })
+
   it('never splits the live source, whatever the gate says (the budget alert reads it all live)', () => {
     const { flat } = statement(oneProjectRowsSql(P, WINDOW, 'live', gate))
     expect(flat).not.toContain('usage_rollup_daily')

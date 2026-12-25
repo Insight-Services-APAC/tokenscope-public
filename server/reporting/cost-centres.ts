@@ -8,6 +8,8 @@ import { clampedUsage, type UsageScope } from './engine/scope'
 import { unitUsageByUnit, unitM365ByUnit } from '../usage/usage-unit-daily'
 import { m365DisclosureOf, type M365AggregateRow, rollupLive, liveOf } from '../usage/m365-lane'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
+import { CODEX_LABEL, codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { unitsWithUnpricedRateCardSql } from '../usage/spend/unpriced'
 import {
   fetchPeoplePage,
   PEOPLE_FIRST_PAGE,
@@ -237,6 +239,8 @@ export interface CostCentreCard {
   forecast: Forecast | null
   asOfDate: string | null
   burnIncomplete?: string
+  // why(invariant): set when a floor alone already reaches the budget, which stays true with usage left to price.
+  overBudget?: true
   m365?: { indicativeUsd: number; credits: number; dollarsIncomplete?: string }
 }
 
@@ -321,9 +325,12 @@ export async function fetchCostCentreCards(
     sql`, `,
   )}]`
 
-  const burnRows = await tx.execute<{ unit_id: string; usd: string; as_of: string | null }>(
-    unitUsageByUnit(ids, { from: window.startIso.slice(0, 10), to: window.endIso.slice(0, 10) }),
-  )
+  const days = { from: window.startIso.slice(0, 10), to: window.endIso.slice(0, 10) }
+  // why(perf): whether a unit's spend leaves out usage with no price rides the read of that spend, so the page asks no more statements.
+  const burnRows = await tx.execute<{ unit_id: string; usd: string; as_of: string | null; unpriced: boolean }>(sql`
+    SELECT COALESCE(b.unit_id, f.unit_id) AS unit_id, COALESCE(b.usd, '0') AS usd, b.as_of, f.unit_id IS NOT NULL AS unpriced
+      FROM (${unitUsageByUnit(ids, days)}) b
+      FULL JOIN (${unitsWithUnpricedRateCardSql(ids, days)}) f ON f.unit_id = b.unit_id`)
   const burnByCc = new Map<string, { burn: number; asOf: string | null }>()
   for (const r of burnRows) burnByCc.set(r.unit_id, { burn: Number(r.usd), asOf: r.as_of })
 
@@ -340,6 +347,8 @@ export async function fetchCostCentreCards(
     const note = m365IncompleteNote(d.unpricedMonths)
     m365ByCc.set(r.unit_id, { indicativeUsd: Number(r.usd), credits: d.credits, ...(note ? { dollarsIncomplete: note } : {}) })
   }
+
+  const unpricedRate = new Set([...burnRows].filter((r) => r.unpriced === true).map((r) => r.unit_id))
 
   const isMonthAligned = isMonthAlignedWindow(window)
   const chargeByCc = await fetchChargeByCc(tx, ccs.map((c) => c.id), window, opts)
@@ -364,8 +373,13 @@ export async function fetchCostCentreCards(
   let scopeAsOf: string | null = null
   const cards: CostCentreCard[] = ccs.map((cc) => {
     const b = burnByCc.get(cc.id)
-    const burnUsd = b?.burn ?? 0
-    const burnIncomplete = m365ByCc.get(cc.id)?.dollarsIncomplete
+    const credits = m365ByCc.get(cc.id)?.dollarsIncomplete
+    const why = [
+      ...(credits ? [`Microsoft 365 Copilot ${credits}`] : []),
+      ...(unpricedRate.has(cc.id) ? [`${CODEX_LABEL} has no price for some usage`] : []),
+    ]
+    const burnIncomplete = why.length > 0 ? why.join('; ') : undefined
+    const burnUsd = burnIncomplete ? codexLowerBoundUsd(b?.burn ?? 0) : (b?.burn ?? 0)
     const asOfDate = b?.asOf ?? null
     if (asOfDate && (!scopeAsOf || asOfDate > scopeAsOf)) scopeAsOf = asOfDate
     const allocationUsd = allocByCc.get(cc.id) ?? 0
@@ -387,6 +401,7 @@ export async function fetchCostCentreCards(
       ...incompleteFlag(charge),
       allocationUsd,
       utilisation: allocationUsd > 0 && !burnIncomplete ? burnUsd / allocationUsd : null,
+      ...(burnIncomplete && allocationUsd > 0 && burnUsd >= allocationUsd ? { overBudget: true as const } : {}),
       exhaustionDate: exhaustion,
       forecast,
       asOfDate,
@@ -418,7 +433,9 @@ export function summariseCostCentres(
   for (const c of cards) {
     totalBurnUsd += c.burnUsd
     totalAllocationUsd += c.allocationUsd
-    switch (costCentreBudgetState(c.utilisation)) {
+    // why(invariant): a floor under its budget has no standing, so it is counted in none of them.
+    if (c.burnIncomplete && !c.overBudget) continue
+    switch (c.overBudget ? 'over' : costCentreBudgetState(c.utilisation)) {
       case 'over':
         countOverBudget++
         break
@@ -436,8 +453,10 @@ export function summariseCostCentres(
         break
     }
   }
+  const burnLowerBound = cards.some((c) => c.burnIncomplete)
   return {
-    totalBurnUsd,
+    totalBurnUsd: burnLowerBound ? codexLowerBoundUsd(totalBurnUsd) : totalBurnUsd,
+    ...(burnLowerBound ? { burnLowerBound: true as const } : {}),
     totalAllocationUsd,
     countOverBudget,
     countNearBudget,
@@ -1019,11 +1038,13 @@ export function cardsToCsv(
   // why(invariant): the column is there only when an amount lacks a price, so the file is otherwise the one people already import.
   const flagged = cards.some((c) => c.chargeIncomplete)
   const chargeState = (c: CostCentreCard): string => (!c.chargeIncomplete ? 'complete' : c.chargeUsd === null ? UNKNOWN_CHARGE : 'at least')
+  const floors = cards.some((c) => c.burnIncomplete)
+  const burnState = (c: CostCentreCard): string => (!c.burnIncomplete ? 'complete' : c.burnUsd === 0 ? UNKNOWN_CHARGE : 'at least')
   const lines = [
     csvMetaLine(
       `# tokenscope business-units · month=${meta.month} · as_of=${meta.asOfDate ?? 'n/a'}`
     ),
-    `cost_centre,region,burn_usd,charge_usd,allocation_usd,utilisation_pct,exhaustion_date,projected_month_end_usd${flagged ? ',charge_state' : ''}`,
+    `cost_centre,region,burn_usd,charge_usd,allocation_usd,utilisation_pct,exhaustion_date,projected_month_end_usd${flagged ? ',charge_state' : ''}${floors ? ',burn_state' : ''}`,
     ...cards.map((c) =>
       [
         csvEscape(c.displayName),
@@ -1035,6 +1056,7 @@ export function cardsToCsv(
         c.exhaustionDate ?? 'n/a',
         c.forecast ? usd(c.forecast.projectedUsd) : 'n/a',
         ...(flagged ? [chargeState(c)] : []),
+        ...(floors ? [burnState(c)] : []),
       ].join(','),
     ),
   ]

@@ -1,4 +1,5 @@
 import { auditEventLabel } from './event-label'
+import { FEEDBACK_STATE_LABELS, type FeedbackState } from '../schemas/feedback'
 
 export type AuditArea =
   'People' | 'Projects' | 'Usage and spend' | 'Settings' | 'Providers' | 'Access' | 'Operations'
@@ -32,6 +33,11 @@ function str(p: Record<string, unknown>, ...keys: string[]): string | null {
     if (typeof v === 'number' || typeof v === 'boolean') return String(v)
   }
   return null
+}
+
+const feedbackState = (c: AuditSentenceContext): string => {
+  const to = str(c.payload, 'to')
+  return to && to in FEEDBACK_STATE_LABELS ? FEEDBACK_STATE_LABELS[to as FeedbackState] : 'another state'
 }
 
 const who = (c: AuditSentenceContext): string =>
@@ -397,6 +403,7 @@ const CATALOG: Record<string, CatalogEntry> = {
     area: 'Projects',
     text: () => 'assigned a Microsoft 365 session to a project',
   },
+  'session-tag-undone': { area: 'Projects', text: () => 'undid a change to how their own usage was labelled' },
   'session-admin-deleted': { area: 'Projects', text: () => 'deleted a device session' },
   'session-ended': { area: 'Projects', text: () => 'ended a device session' },
   'session-gc-closed': {
@@ -915,6 +922,37 @@ const CATALOG: Record<string, CatalogEntry> = {
   'financial-year-setting-updated': {
     area: 'Settings',
     text: () => 'changed the month the financial year starts in',
+  },
+  'feedback-settings-updated': { area: 'Settings', text: () => 'changed the feedback settings' },
+  'feedback-sent': { area: 'Operations', text: () => 'sent feedback' },
+  'feedback-written-back': { area: 'Operations', text: () => 'wrote back on their feedback' },
+  'feedback-answered': { area: 'Operations', text: () => 'answered a piece of feedback' },
+  'feedback-state-set': {
+    area: 'Operations',
+    text: (c) => `set a piece of feedback to ${feedbackState(c)}`,
+  },
+  'feedback-picture-shown': { area: 'Operations', text: () => 'opened the picture of a piece of feedback' },
+  'feedback-issue-set': {
+    area: 'Operations',
+    text: (c) => `${c.payload.set === false ? 'removed' : 'set'} the GitHub issue of a piece of feedback`,
+  },
+  'feedback-github-on': { area: 'Settings', text: () => 'turned on making a GitHub issue for every piece of feedback, after the connection check passed' },
+  'feedback-issue-made': { area: 'Operations', automatic: true, text: () => 'A GitHub issue was made for a piece of feedback' },
+  'feedback-github-answer': {
+    area: 'Operations',
+    automatic: true,
+    text: (c) => `${str(c.payload, 'login') ?? 'Somebody'} answered a piece of feedback in GitHub`,
+  },
+  'feedback-github-state': {
+    area: 'Operations',
+    automatic: true,
+    text: (c) => `${str(c.payload, 'login') ?? 'Somebody'} set a piece of feedback to ${feedbackState(c)} in GitHub`,
+  },
+  'feedback-deleted': { area: 'Operations', text: () => 'deleted their feedback' },
+  'feedback-purged': {
+    area: 'Operations',
+    automatic: true,
+    text: () => 'Old feedback and feedback pictures were deleted',
   },
   'topup-warning-setting-updated': {
     area: 'Settings',

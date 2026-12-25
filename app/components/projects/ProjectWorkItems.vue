@@ -4,6 +4,7 @@ import type { WorkItemsResponse } from '#shared/work/report'
 import { MODEL_TIER_LABELS } from '#shared/reports/types'
 import { fmtPct, fmtSharePct, fmtUsd } from '../../composables/useFormat'
 import { modelTierColor, seriesColor } from '../../composables/useChartScale'
+import { floorAmount } from '../usage/tool-amount'
 import BrokenDownBar, { type BrokenDownSegment } from '../usage/BrokenDownBar.vue'
 import WorkItemDetailPanel from './WorkItemDetailPanel.vue'
 
@@ -12,6 +13,7 @@ const props = defineProps<{
   base: string
   failed?: boolean
   windowQuery: Record<string, string | undefined>
+  initiallyOpen?: boolean
 }>()
 const emit = defineEmits<{ retry: [] }>()
 
@@ -19,7 +21,7 @@ const emit = defineEmits<{ retry: [] }>()
 const full = computed(() => (props.report && props.report.has_work_items ? props.report : null))
 
 const view = ref<'items' | 'use-cases'>('items')
-const shown = ref(false)
+const shown = ref(props.initiallyOpen === true)
 const medianText = computed(() => {
   const v = full.value?.tiles.median_cost_per_delivered_usd ?? null
   return v === null ? 'n/a' : Number(v) === 0 ? `under ${fmtUsd(0.01)}` : fmtUsd(v)
@@ -68,7 +70,7 @@ const tiles = computed(() => full.value?.tiles)
 const splitText = computed(() => {
   const t = tiles.value
   const total = Number(full.value?.work_item_total_usd ?? 0)
-  if (!t || total <= 0) return 'n/a'
+  if (!t || t.unpriced || total <= 0) return 'n/a'
   return `${fmtPct(Number(t.claude_usd) / total)} / ${fmtPct(Number(t.copilot_usd) / total)}`
 })
 
@@ -142,23 +144,24 @@ const useCaseRows = computed(() =>
         <div class="text-[12px] text-carbon-2">Completion rate</div>
         <div class="text-[22px] font-bold text-carbon tabular-nums">{{ tiles.completion_rate === null ? 'n/a' : fmtPct(tiles.completion_rate) }}</div>
         <div class="text-[12px] text-carbon-2">
-          <template v-if="tiles.started_items > 0">{{ tiles.started_delivered }} of {{ tiles.started_items }} started this period were delivered. {{ fmtUsd(tiles.started_not_delivered_usd) }} went on the ones that were not.</template>
+          <template v-if="tiles.started_items > 0">{{ tiles.started_delivered }} of {{ tiles.started_items }} started this period were delivered. {{ floorAmount(tiles.started_not_delivered_usd, !!tiles.started_unpriced) }} went on the ones that were not.</template>
           <template v-else>No work item started this period.</template>
         </div>
       </div>
       <div class="rounded-lg border border-calm-2 bg-calm-1 px-4 py-3" data-testid="wi-tile-split">
         <div class="text-[12px] text-carbon-2">Claude / Copilot</div>
         <div class="text-[22px] font-bold text-carbon tabular-nums">{{ splitText }}</div>
-        <div v-if="Number(tiles.openai_usd) > 0" class="text-[12px] text-carbon-2" data-testid="wi-tile-split-openai">OpenAI Codex {{ fmtUsd(tiles.openai_usd) }}</div>
-        <div v-if="Number(tiles.other_usd) > 0" class="text-[12px] text-carbon-2">Other tools {{ fmtUsd(tiles.other_usd) }}</div>
+        <div v-if="Number(tiles.openai_usd) > 0" class="text-[12px] text-carbon-2" data-testid="wi-tile-split-openai">OpenAI Codex {{ floorAmount(tiles.openai_usd, !!tiles.unpriced) }}</div>
+        <div v-if="Number(tiles.other_usd) > 0" class="text-[12px] text-carbon-2">Other tools {{ floorAmount(tiles.other_usd, !!tiles.unpriced) }}</div>
       </div>
     </div>
 
     <ul v-if="classifiedOnly" class="list-none p-0 m-0 mt-4 divide-y divide-calm-2" data-testid="work-items-list">
       <li class="grid grid-cols-[minmax(120px,1.2fr)_3fr_auto] items-center gap-3 py-2" data-testid="work-item-not-tied">
         <span class="text-[13px] text-carbon-2">Not tied to a work item</span>
-        <BrokenDownBar :segments="notTiedByActivity" :total="Number(full.not_tied_usd)" label="Not tied to a work item: spend by activity" :legend="classifiedOnly" />
-        <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ fmtUsd(full.not_tied_usd) }}</span>
+        <span v-if="full.unpriced" class="text-[13px] text-carbon-2" data-testid="work-item-not-tied-amounts">{{ (full.not_tied_by_activity ?? []).map((a) => `${a.activity} ${floorAmount(a.cost_usd, true)}`).join(', ') }}</span>
+        <BrokenDownBar v-else :segments="notTiedByActivity" :total="Number(full.not_tied_usd)" label="Not tied to a work item: spend by activity" :legend="classifiedOnly" />
+        <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ floorAmount(full.not_tied_usd, !!full.unpriced) }}</span>
       </li>
     </ul>
 
@@ -178,8 +181,9 @@ const useCaseRows = computed(() =>
               :data-testid="`work-item-open-${r.work_item}`"
               @click="toggle(r.work_item)"
             >{{ r.work_item }}</button>
-            <BrokenDownBar :segments="r.segments" :total="Number(r.cost_usd)" :label="`${r.work_item}: spend by activity`" :legend="false" />
-            <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ fmtUsd(r.cost_usd) }}</span>
+            <span v-if="r.unpriced" />
+            <BrokenDownBar v-else :segments="r.segments" :total="Number(r.cost_usd)" :label="`${r.work_item}: spend by activity`" :legend="false" />
+            <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ floorAmount(r.cost_usd, !!r.unpriced) }}</span>
             <span
               class="text-[13px] tabular-nums text-right min-w-[56px]"
               :class="r.rework_warn ? 'text-rag-amber font-bold' : 'text-carbon-2'"
@@ -193,12 +197,12 @@ const useCaseRows = computed(() =>
           <WorkItemDetailPanel v-if="open === r.work_item" :base="base" :item="r.work_item" :window-query="windowQuery" class="mb-2" />
         </li>
         <li v-if="full.items_hidden > 0" class="py-2 text-[13px] text-carbon-2" data-testid="work-items-hidden">
-          and {{ full.items_hidden }} more work {{ full.items_hidden === 1 ? 'item' : 'items' }}, {{ fmtUsd(full.hidden_usd) }} in total. The tiles count them all.
+          and {{ full.items_hidden }} more work {{ full.items_hidden === 1 ? 'item' : 'items' }}, {{ floorAmount(full.hidden_usd, !!full.hidden_unpriced) }} in total. The tiles count them all.
         </li>
         <li v-if="notTied > 0" class="grid grid-cols-[minmax(120px,1.2fr)_3fr_auto_auto_auto] items-center gap-3 py-2" data-testid="work-item-not-tied">
           <span class="text-[13px] text-carbon-2">Not tied to a work item</span>
           <BrokenDownBar :segments="notTiedSegments" :total="1" label="Not tied to a work item" :legend="false" />
-          <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ fmtUsd(full.not_tied_usd) }}</span>
+          <span class="text-[13px] tabular-nums text-carbon text-right min-w-[72px]">{{ floorAmount(full.not_tied_usd, !!full.unpriced) }}</span>
           <span class="text-[13px] text-carbon-3 text-right min-w-[56px]">n/a</span>
           <span class="min-w-[96px]" />
         </li>
@@ -227,9 +231,9 @@ const useCaseRows = computed(() =>
           <tr v-for="u in useCaseRows" :key="`${u.activity}|${u.use_case}`" class="border-t border-calm-2" :data-testid="`use-case-row-${u.activity}-${u.use_case}`">
             <td class="py-1.5">{{ u.activity }}</td>
             <td>{{ u.use_case }}</td>
-            <td class="text-right tabular-nums">{{ fmtUsd(u.cost_usd) }}</td>
+            <td class="text-right tabular-nums">{{ floorAmount(u.cost_usd, !!u.unpriced) }}</td>
             <td class="text-right tabular-nums">{{ u.work_items }}</td>
-            <td class="pr-3"><BrokenDownBar :segments="u.segments" :total="Number(u.cost_usd)" :label="`${u.activity}, ${u.use_case}: model mix`" :legend="false" /></td>
+            <td class="pr-3"><BrokenDownBar v-if="!u.unpriced" :segments="u.segments" :total="Number(u.cost_usd)" :label="`${u.activity}, ${u.use_case}: model mix`" :legend="false" /></td>
             <td class="text-right tabular-nums" :class="u.mostly_frontier ? 'text-rag-amber font-bold' : ''" :data-warn="u.mostly_frontier ? 'true' : 'false'">
               {{ u.frontier_share === null ? 'n/a' : fmtSharePct(u.frontier_share) }}<span v-if="u.mostly_frontier" class="sr-only"> of the spend, mostly frontier models</span>
             </td>
@@ -239,7 +243,10 @@ const useCaseRows = computed(() =>
     </template>
 
     <p v-if="!classifiedOnly" class="text-[12px] text-carbon-3 mt-3" data-testid="work-items-footnote">
-      <template v-if="full.inferred_share !== null && full.inferred_share > 0">
+      <template v-if="tiles.unpriced">
+        Some usage has no price, so the amounts are lower bounds and no share is given.
+      </template>
+      <template v-else-if="full.inferred_share !== null && full.inferred_share > 0">
         {{ fmtSharePct(full.inferred_share) }} of this spend is inferred: the work item or kind of work came from detection or the assistant, not from a person or an orchestrator.
       </template>
       <template v-else>

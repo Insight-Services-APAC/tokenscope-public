@@ -11,6 +11,8 @@ import { liveOf } from '../usage/m365-lane'
 import { m365SessionCostSql } from '../m365/sessions'
 import { monthToDateWindow } from '../utils/period'
 import { resolveServerClock } from '../../shared/reports/clock'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
+import { personNoProjectUnpriced } from '../usage/spend/unpriced'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -98,14 +100,16 @@ export async function evaluateBaseAllowance(db: Db, now: Date): Promise<BaseAllo
       const key = `${KIND}:${teammateId}:${month}`
       try {
         // why(invariant): the person's gate and the figure it governs are one snapshot, as the candidate read is.
-        const ask = await db.transaction(
+        const { ask, atLeast } = await db.transaction(
           async (tx) => {
             const rdb = tx as unknown as Db
             const gate = await resolveRollupGate(rdb, window, window.endIso, teammateId)
-            const { unallocated, openSpend } = await getUnallocatedSummary(
+            const { unallocated, openSpend, totalUsd } = await getUnallocatedSummary(
               rdb, teammateId, window.startIso, allowance, window.endIso, gate, clock.now,
             )
-            return readAllowanceAsk(rdb, teammateId, { month, allowanceUsd: allowance, totalUsd: unallocated.total_cost_usd, open: openSpend })
+            const short = await personNoProjectUnpriced(rdb, teammateId, window, gate)
+            const total = short ? codexLowerBoundUsd(totalUsd).toFixed(2) : unallocated.total_cost_usd
+            return { ask: await readAllowanceAsk(rdb, teammateId, { month, allowanceUsd: allowance, totalUsd: total, open: openSpend, unpriced: short }), atLeast: short }
           },
           { isolationLevel: 'repeatable read', accessMode: 'read only' },
         )
@@ -116,10 +120,11 @@ export async function evaluateBaseAllowance(db: Db, now: Date): Promise<BaseAllo
           KIND,
           { key, teammateId, regionId },
           {
-            line: allowanceAskLine(ask),
+            line: allowanceAskLine(ask, atLeast),
             href: steps.map((step) => ALLOWANCE_STEP_COPY[step].link?.to).find((to) => to !== undefined),
             month,
             openUsd: Number(ask.open_usd),
+            ...(atLeast ? { atLeast: true } : {}),
             unallocatedUsd: Number(ask.total_usd),
             allowanceUsd: allowance,
             steps,

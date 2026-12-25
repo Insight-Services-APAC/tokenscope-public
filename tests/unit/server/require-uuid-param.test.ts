@@ -29,6 +29,11 @@ describe('requireUuidParam', () => {
     expect(requireUuidParam(makeEvent({ id }), 'id')).toBe(id)
   })
 
+  it('returns it in lower case, as Postgres does', () => {
+    const id = '7B0C2A4E-1D2F-4A5B-9C8D-0E1F2A3B4C5D'
+    expect(requireUuidParam(makeEvent({ id }), 'id')).toBe(id.toLowerCase())
+  })
+
   it('rejects the API-5 trap: 36 hex chars with NO dashes (passed the old regex, 22P02 → 500 in PG)', () => {
     const err = captureError(() =>
       requireUuidParam(makeEvent({ id: 'abcdefabcdefabcdefabcdefabcdefabcdef' }), 'id'),

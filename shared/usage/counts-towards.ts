@@ -4,6 +4,7 @@ import { NOT_BROKEN_DOWN_ROW_LABEL, OWN_NO_PROJECT_LABEL } from '../reports/voca
 
 export const COUNTS_TOWARDS_BASES = [
   'own-tag',
+  'own-repo',
   'before-basis',
   'own-none',
   'own-default',
@@ -34,6 +35,7 @@ export interface CountsTowardsWeighted extends Omit<CountsTowardsPart, 'pct'> {
 
 const ORDER: Record<CountsTowardsBasis, number> = {
   'own-tag': 0,
+  'own-repo': 0,
   'before-basis': 1,
   'own-default': 2,
   assigned: 3,
@@ -70,6 +72,8 @@ export function countsTowardsChip(basis: CountsTowardsBasis): string | null {
   switch (basis) {
     case 'own-tag':
       return 'you tagged'
+    case 'own-repo':
+      return 'from the repo'
     case 'before-basis':
       return 'tagged earlier'
     case 'own-none':
@@ -86,7 +90,9 @@ export function countsTowardsChip(basis: CountsTowardsBasis): string | null {
 export function countsTowardsWhy(basis: CountsTowardsBasis): string {
   switch (basis) {
     case 'own-tag':
-      return 'You put this here yourself: a tag, the project of the repository, or the session you set.'
+      return 'You put this here yourself.'
+    case 'own-repo':
+      return 'The repository, or the project the session was started on, put this here. Anything you tag yourself goes where you put it.'
     case 'before-basis':
       return 'Tagged before TokenScope recorded how usage got its project.'
     case 'own-none':
@@ -116,10 +122,6 @@ export function countsTowardsFrozenReason(ct: CountsTowards | null | undefined):
   return ct.parts.some((p) => p.basis === 'none')
     ? `Part of this counts towards ${name}, which has ended; the rest can't be changed.`
     : `This counts towards ${name}, which has ended, so it can't be changed.`
-}
-
-export function isOwnNoProject(ct: CountsTowards | null | undefined): boolean {
-  return !!ct && ct.parts.length === 1 && ct.parts[0]!.basis === 'own-none'
 }
 
 export interface TagSaveResult {

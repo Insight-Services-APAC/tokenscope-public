@@ -31,6 +31,7 @@ export interface CostCentreCard {
   peopleUsage?: UnitPeopleUsage
   m365?: { indicativeUsd: number; credits: number; dollarsIncomplete?: string }
   burnIncomplete?: string
+  overBudget?: true
 }
 
 export interface CostCentreReport {
@@ -45,6 +46,7 @@ export interface CostCentreDrill {
   meta: ReportMeta
   cc: { id: string; code: string; displayName: string; regionCode: string }
   burnUsd: number
+  burnLowerBound?: true
   chargeUsd: number | null
   chargeIncomplete?: ChargeGap
   copilotChargebackPartialMonth: boolean

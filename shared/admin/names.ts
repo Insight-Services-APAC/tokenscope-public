@@ -85,7 +85,7 @@ export function platformName(clientPlatform: string | null | undefined): string 
   return null
 }
 
-function firstName(displayName: string | null | undefined, email: string): string {
+export function firstName(displayName: string | null | undefined, email: string): string {
   const fromName = (displayName ?? '').trim().split(/\s+/)[0]
   if (fromName) return fromName
   const local = (email.split('@')[0] ?? '').split(/[._-]/)[0] ?? ''

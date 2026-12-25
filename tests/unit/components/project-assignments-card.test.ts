@@ -25,13 +25,13 @@ const line = (id: string, over: Record<string, unknown> = {}) => ({
 let asked: { url: string; opts: Record<string, unknown> } | null = null
 const refresh = vi.fn()
 
-function mountCard(data: unknown, error: unknown = null, early: unknown = undefined) {
+function mountCard(data: unknown, error: unknown = null) {
   vi.stubGlobal('useLazyFetch', (url: { value: string }, opts: Record<string, unknown>) => {
     asked = { url: url.value, opts }
     return { data: ref(data), error: ref(error), refresh }
   })
   return mount(Card, {
-    props: { projectId: PROJECT, ...(early === undefined ? {} : { early }) },
+    props: { projectId: PROJECT },
     global: { stubs: { NuxtLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } } },
   })
 }
@@ -48,7 +48,6 @@ describe('ProjectAssignmentsCard', () => {
     mountCard({ lines: [], canAssign: true, runsProject: true, projectEnded: false })
     expect(asked!.url).toBe(`/api/v1/projects/${PROJECT}/assignments`)
     expect(asked!.opts.server).toBe(false)
-    expect(asked!.opts.immediate).toBe(true)
   })
 
   it('draws one line per assignment: who, how many, the days and the tools, and names nobody', () => {
@@ -90,10 +89,10 @@ describe('ProjectAssignmentsCard', () => {
     expect(text(row)).toContain('Change waiting')
   })
 
-  it('"Assign people" links to the editor on this project, for someone who may assign, with no card while nobody is assigned', () => {
+  it('"Assign people" links to the editor on this project, for someone who may assign, and the card says when nobody is', () => {
     const w = mountCard({ lines: [], canAssign: true, runsProject: false, projectEnded: false })
     expect(w.find('[data-testid="project-assign-people"]').attributes('href')).toBe(`/assignments?assign=1&project=${PROJECT}`)
-    expect(w.find('[data-testid="project-assignments"]').exists()).toBe(false)
+    expect(w.find('[data-testid="project-assignments-none"]').text()).toBe('Nobody yet.')
   })
 
   it('an ended project offers no "Assign people", and still shows its assignments', () => {
@@ -126,51 +125,6 @@ describe('ProjectAssignmentsCard', () => {
       expect(mountCard(null, { statusCode }).html()).toBe('<!--v-if-->')
     }
     expect(mountCard(null).html()).toBe('<!--v-if-->')
-  })
-
-  it("draws the page server render's read and starts none of its own", () => {
-    const w = mountCard(null, null, {
-      data: { projectId: PROJECT, lines: [line(A1)], canAssign: false, runsProject: true, projectEnded: false },
-      status: null,
-    })
-    expect(asked!.opts.immediate).toBe(false)
-    expect(w.findAll('[data-testid="project-assignment-line"]')).toHaveLength(1)
-  })
-
-  it('takes a refusal from the server render as the answer: draws nothing and reads nothing', () => {
-    for (const status of [403, 404]) {
-      const w = mountCard(null, null, { data: null, status })
-      expect(asked!.opts.immediate).toBe(false)
-      expect(w.html()).toBe('<!--v-if-->')
-    }
-  })
-
-  it('reads in the browser when the server render failed, read another project, or read nothing', () => {
-    const other = '9a1e0000-0000-4000-8000-000000000002'
-    for (const early of [
-      { data: null, status: 500 },
-      { data: { projectId: other, lines: [line(A1)], canAssign: false, runsProject: true, projectEnded: false }, status: null },
-      null,
-    ]) {
-      const w = mountCard(null, null, early)
-      expect(asked!.opts.immediate).toBe(true)
-      expect(w.find('[data-testid="project-assignment-line"]').exists()).toBe(false)
-    }
-  })
-
-  it("the browser's own read replaces the server render's once it arrives", () => {
-    const w = mountCard({ projectId: PROJECT, lines: [line(A1), line(A2)], canAssign: false, runsProject: true, projectEnded: false }, null, {
-      data: { projectId: PROJECT, lines: [line(A1)], canAssign: false, runsProject: true, projectEnded: false },
-      status: null,
-    })
-    expect(w.findAll('[data-testid="project-assignment-line"]')).toHaveLength(2)
-  })
-
-  it("a browser read that is refused hides the server render's lines", () => {
-    const early = { data: { projectId: PROJECT, lines: [line(A1)], canAssign: false, runsProject: true, projectEnded: false }, status: null }
-    for (const statusCode of [403, 404]) {
-      expect(mountCard(null, { statusCode }, early).html()).toBe('<!--v-if-->')
-    }
   })
 
   it('a failed read says so and can be tried again', async () => {

@@ -2,12 +2,15 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
 import { recordAuditEvent } from '../db/audit'
+import { purgeFeedback } from '../feedback/remove'
 import { runPersonalFieldRemoval, type PersonalRemovalRun } from '../identity/personal-removal'
 
 const PURGE_AFTER_DAYS = 365
 
 export interface SoftPurgeResult {
   purgedSessionIds: string[]
+  feedbackPicturesDeleted: number
+  feedbackDeleted: number
   personalFieldsEnabled: boolean
   personalFieldsCutoff: string | null
   personalFieldsEligible: number
@@ -55,9 +58,13 @@ export async function runSoftPurge(
     purged.push(row.instance_id)
   }
 
+  const oldFeedback = await purgeFeedback(db, now)
+
   const people = await (removal.run ?? ((d) => runPersonalFieldRemoval(d)))(db)
   return {
     purgedSessionIds: purged,
+    feedbackPicturesDeleted: oldFeedback.pictures,
+    feedbackDeleted: oldFeedback.feedback,
     personalFieldsEnabled: people.enabled,
     personalFieldsCutoff: people.cutoff,
     personalFieldsEligible: people.eligible,

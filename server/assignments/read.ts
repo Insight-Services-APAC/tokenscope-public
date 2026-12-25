@@ -9,12 +9,14 @@ import {
   type AssignmentView,
 } from '../../shared/schemas/usage-assignment'
 import {
+  couldAssignTodayEach,
   coversAllPredicate,
   isAssignAdmin,
   managesProjectPredicate,
   peopleAuthorityPredicate,
   runsProjectPredicate,
   type Caller,
+  type MakerCheck,
 } from './authority'
 import { problem } from './service'
 import type { ProjectAssignedSpend } from '../usage/complete-spend'
@@ -93,7 +95,6 @@ interface Row extends Record<string, unknown> {
   status: AssignmentStatus
   replaces_id: string | null
   change_id: string | null
-  of_assigner_or_admin: boolean
   from_day: string
   to_day: string | null
   tools: string[] | null
@@ -114,16 +115,49 @@ interface Row extends Record<string, unknown> {
   covers_all: boolean
   manages_any: boolean
   rebuild_days: number | null
+  of_by_me: boolean
+  of_admin: boolean
+}
+
+interface Rights {
+  mineActs: boolean
+  mineCouldEdit: boolean
+  assignerActs: boolean
+  ofMineActs: boolean
+}
+
+// why(perf): an admin over all its people may do everything either way, and a stand-in may only answer a due question, so only the other rows are checked.
+function makerChecks(caller: Caller, r: Row, today: string): MakerCheck[] {
+  const admin = isAssignAdmin(caller) && r.covers_all
+  const mine = r.creator_id === caller.teammateId
+  const open = r.status === 'waiting' || r.status === 'active'
+  const standIn = r.status === 'active' && r.to_day === null && r.covers_all && r.creator_active && confirmAsked(r, today)
+  const checks: MakerCheck[] = []
+  if (!admin && ((mine && open) || standIn)) checks.push({ assignmentId: r.id, creatorId: r.creator_id, over: r.status === 'active' ? 'any' : 'all' })
+  if (!r.of_admin && r.of_by_me && r.replaces_id !== null) checks.push({ assignmentId: r.replaces_id, creatorId: caller.teammateId, over: 'any' })
+  return checks
+}
+
+function rightsOf(caller: Caller, r: Row, today: string, able: ReadonlySet<string>): Rights {
+  const mine = r.creator_id === caller.teammateId
+  const could = makerChecks(caller, r, today).every((c) => c.assignmentId !== r.id || able.has(r.id))
+  return {
+    mineActs: mine && (r.status !== 'active' || could),
+    mineCouldEdit: mine && could,
+    assignerActs: r.creator_active && could,
+    ofMineActs: !r.of_admin && r.of_by_me && r.replaces_id !== null && able.has(r.replaces_id),
+  }
 }
 
 export function confirmAsked(r: { confirm_due: string | null; creator_active: boolean }, today: string): boolean {
   return !r.creator_active || (r.confirm_due !== null && r.confirm_due <= today)
 }
 
-function toView(r: Row, caller: Caller, today: string): AssignmentView {
+function toView(r: Row, caller: Caller, today: string, able: ReadonlySet<string>): AssignmentView {
   const open = r.status === 'waiting' || r.status === 'active'
-  const mine = r.creator_id === caller.teammateId
-  const assignerOrAdmin = mine || (isAssignAdmin(caller) && r.covers_all)
+  const admin = isAssignAdmin(caller) && r.covers_all
+  const rights = rightsOf(caller, r, today, able)
+  const assignerOrAdmin = rights.mineActs || admin
   const shares = r.shares ?? []
   const isChange = r.replaces_id !== null
   return {
@@ -151,20 +185,20 @@ function toView(r: Row, caller: Caller, today: string): AssignmentView {
       ? {
           edit: false,
           end: false,
-          delete: r.status === 'waiting' && (assignerOrAdmin || r.of_assigner_or_admin),
+          delete: r.status === 'waiting' && (assignerOrAdmin || rights.ofMineActs || r.of_admin),
           decide: r.status === 'waiting' && shares.some((s) => s.canDecide),
           confirm: false,
         }
       : {
-          edit: open && assignerOrAdmin,
-          end: open && (mine || isPlatformAdmin(caller.role) || r.covers_all || r.manages_any),
+          edit: open && (rights.mineCouldEdit || admin),
+          end: open && (rights.mineActs || isPlatformAdmin(caller.role) || r.covers_all || r.manages_any),
           delete: r.status !== 'deleted' && assignerOrAdmin,
           decide: r.status === 'waiting' && shares.some((s) => s.canDecide),
           confirm:
             r.status === 'active' &&
             r.to_day === null &&
-            (assignerOrAdmin || (!r.creator_active && r.covers_all)) &&
-            confirmAsked(r, today),
+            (assignerOrAdmin || (!rights.assignerActs && r.covers_all)) &&
+            confirmAsked({ confirm_due: r.confirm_due, creator_active: rights.assignerActs }, today),
         },
   }
 }
@@ -176,8 +210,9 @@ function selectAssignments(caller: Caller, at: string, today: string, where: SQL
            (SELECT ch.id::text FROM usage_assignment ch
              WHERE ch.replaces_id = a.id AND ch.status = 'waiting') AS change_id,
            COALESCE((SELECT o.created_by = ${caller.teammateId}::uuid
-                            OR (${isAssignAdmin(caller) ? sql`TRUE` : sql`FALSE`} AND ${coversAllPredicate(caller, sql`o.id`)})
-                       FROM usage_assignment o WHERE o.id = a.replaces_id), FALSE) AS of_assigner_or_admin,
+                       FROM usage_assignment o WHERE o.id = a.replaces_id), FALSE) AS of_by_me,
+           COALESCE((SELECT ${isAssignAdmin(caller) ? sql`TRUE` : sql`FALSE`} AND ${coversAllPredicate(caller, sql`o.id`)}
+                       FROM usage_assignment o WHERE o.id = a.replaces_id), FALSE) AS of_admin,
            a.from_day::text AS from_day, a.to_day::text AS to_day,
            a.tools, a.activity, a.note, a.version,
            ${iso(sql`a.created_at`)} AS created_at, ${iso(sql`a.lapse_at`)} AS lapse_at,
@@ -251,7 +286,8 @@ export async function listAssignments(tx: Tx, caller: Caller, clock: { at: strin
       LIST_PEOPLE,
     ),
   )
-  const all = [...rows].map((r) => toView(r, caller, clock.today))
+  const able = await couldAssignTodayEach(tx, [...rows].flatMap((r) => makerChecks(caller, r, clock.today)))
+  const all = [...rows].map((r) => toView(r, caller, clock.today, able))
   return { assignments: all.slice(0, limit), more: all.length > limit }
 }
 
@@ -261,7 +297,7 @@ export async function getAssignment(tx: Tx, caller: Caller, clock: { at: string;
   )
   const r = [...rows][0]
   if (!r) throw problem(404, 'Assignment not found', 'No assignment matches the supplied id.')
-  return toView(r, caller, clock.today)
+  return toView(r, caller, clock.today, await couldAssignTodayEach(tx, makerChecks(caller, r, clock.today)))
 }
 
 export interface ProjectAssignmentLine {

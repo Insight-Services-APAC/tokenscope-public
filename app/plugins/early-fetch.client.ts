@@ -27,8 +27,7 @@ export default defineNuxtPlugin((nuxtApp) => {
       setTimeout(resolve, HYDRATION_HOLD_MAX_MS)
     }))
   }
-  const caps = nuxtApp.payload.data['me-capabilities'] as { features?: string[] } | null | undefined
-  startEarlyFetchesFrom(earlyReadsFor(path, signedIn, { search: window.location.search, features: caps?.features ?? [] }), inline, fetcher)
+  startEarlyFetchesFrom(earlyReadsFor(path, signedIn), inline, fetcher)
   // why(security): an early answer belongs to the person signed in when it was asked; when that changes in place (acting as someone, or stopping), none is handed on
   watch(() => session.value?.teammateId ?? null, () => dropEarlyFetches())
 })

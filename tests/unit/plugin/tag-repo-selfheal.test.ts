@@ -56,7 +56,7 @@ let cwd: string
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'ts-selfheal-'))
-  mkdirSync(join(cwd, '.git'), { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: cwd })
 })
 afterEach(() => {
   rmSync(cwd, { recursive: true, force: true })
@@ -223,11 +223,20 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag change-detection', () => {
   })
 
   it('S1 fix 4c — a git WORKTREE (.git is a FILE, not a dir) still resolves and tags at the worktree root', () => {
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x', '--allow-empty'], { cwd })
+    const tree = join(cwd, 'wt')
+    execFileSync('git', ['worktree', 'add', '-q', tree], { cwd })
+    const r = writeRepoTag({ cwd: tree, enrolment: enrolment(), codeHash: CODE_HASH })
+    expect(r.changed).toBe(true)
+    expect(existsSync(join(tree, '.claude', 'settings.local.json'))).toBe(true)
+  })
+
+  it('a repository git cannot read is left alone: nothing vouches that the file is untracked', () => {
     rmSync(join(cwd, '.git'), { recursive: true, force: true })
     writeFileSync(join(cwd, '.git'), 'gitdir: /some/other/repo/.git/worktrees/x\n')
     const r = writeRepoTag({ cwd, enrolment: enrolment(), codeHash: CODE_HASH })
-    expect(r.changed).toBe(true)
-    expect(existsSync(join(cwd, '.claude', 'settings.local.json'))).toBe(true)
+    expect(r.trackedRefused).toBe(true)
+    expect(existsSync(join(cwd, '.claude', 'settings.local.json'))).toBe(false)
   })
 
   it('S1 fix 4c — no resolvable repo root (no .git anywhere) → refuses to write, never throws', () => {
@@ -277,8 +286,6 @@ describe.skipIf(POSIX_ONLY)('writeRepoTag — refuses a git-tracked settings.loc
   const savedPluginRoot = process.env.CLAUDE_PLUGIN_ROOT
   beforeEach(() => {
     delete process.env.CLAUDE_PLUGIN_ROOT
-    rmSync(join(cwd, '.git'), { recursive: true, force: true })
-    execFileSync('git', ['init', '-q'], { cwd })
     mkdirSync(join(cwd, '.claude'), { recursive: true })
   })
   afterEach(() => {
@@ -346,7 +353,7 @@ describe.skipIf(POSIX_ONLY)('session-start hook (end-to-end)', () => {
     home = mkdtempSync(join(tmpdir(), 'ts-home-'))
     materialiseInstall(home)
     repo = mkdtempSync(join(tmpdir(), 'ts-repo-'))
-    mkdirSync(join(repo, '.git'), { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: repo })
     writeFileSync(join(repo, '.tokenscope'), `project:\n  code: ${CODE}\n`)
   })
   afterEach(() => {
@@ -369,8 +376,6 @@ describe.skipIf(POSIX_ONLY)('session-start hook (end-to-end)', () => {
 
   it('the real hook leaves a git-tracked repo file untouched and says why', () => {
     writeGlobal(home, {})
-    rmSync(join(repo, '.git'), { recursive: true, force: true })
-    execFileSync('git', ['init', '-q'], { cwd: repo })
     mkdirSync(join(repo, '.claude'), { recursive: true })
     const p = join(repo, '.claude', 'settings.local.json')
     writeFileSync(p, '{}\n')

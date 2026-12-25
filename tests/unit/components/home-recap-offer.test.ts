@@ -36,10 +36,10 @@ const card = (r: Partial<MonthRecapShown> = {}, firstName = 'Alex', error: strin
   mount(RecapCard, { props: { recap: { ...recap, ...r }, firstName, error }, global: { stubs } })
 
 describe('RecapCard: the month review', () => {
-  it('greets by first name, leads with what improved and shows the three habits against the month before', () => {
+  it('names the month, leads with what improved and shows the three habits against the month before', () => {
     const w = card()
-    expect(w.get('[data-testid="recap-title"]').text()).toBe('Hey Alex, November was a good month')
-    expect(w.text()).toContain('Your November')
+    expect(w.get('[data-testid="recap-title"]').text()).toBe('My November: a good month')
+    expect(w.text()).toContain('My November')
     expect(w.get('[data-testid="recap-sentence"]').text()).toBe(recap.sentence)
     const onProject = w.get('[data-testid="recap-habit-on-project"]').text()
     expect(onProject).toContain('Counted on a project')
@@ -53,12 +53,12 @@ describe('RecapCard: the month review', () => {
   it('puts no dollar figure on any habit, and keeps the private footer', () => {
     const w = card()
     expect(w.get('[data-testid="recap-habits"]').text()).not.toContain('$')
-    expect(w.get('[data-testid="recap-footer"]').text()).toBe("Only you see this. It's about value for money, never about using less.")
+    expect(w.get('[data-testid="recap-footer"]').text()).toBe("Only I see this. It's about value for money, never about using less.")
   })
 
   it('offers one experiment with its saving and playbook link, and Another idea swaps in the next one', async () => {
     const w = card()
-    expect(w.get('[data-testid="recap-experiment"]').text()).toContain('Your experiment for December')
+    expect(w.get('[data-testid="recap-experiment"]').text()).toContain('My experiment for December')
     expect(w.get('[data-testid="recap-experiment-text"]').text()).toContain('Worth about $610 a month.')
     expect(w.get('[data-testid="recap-show-how"]').attributes('href')).toBe('/usage/playbook#R1')
     await w.get('[data-testid="recap-another"]').trigger('click')
@@ -68,20 +68,20 @@ describe('RecapCard: the month review', () => {
   })
 
   it('says keep going when there is nothing to change, and has no Another idea with one experiment', () => {
-    expect(card({ experiments: [] }).get('[data-testid="recap-keep-going"]').text()).toBe("Nothing to change. Keep doing what you're doing.")
+    expect(card({ experiments: [] }).get('[data-testid="recap-keep-going"]').text()).toBe("Nothing to change. Keep doing what I'm doing.")
     expect(card({ experiments: [recap.experiments[0]!] }).find('[data-testid="recap-another"]').exists()).toBe(false)
   })
 
-  it('headlines follow the habits: steady with none worse, plain with one worse, and Hey there with no name', () => {
-    expect(card({ tone: 'steady' }, '').get('[data-testid="recap-title"]').text()).toBe('Hey there, November was a steady month')
+  it('headlines follow the habits: steady with none worse, plain with one worse, and no name in any of them', () => {
+    expect(card({ tone: 'steady' }, '').get('[data-testid="recap-title"]').text()).toBe('My November: a steady month')
     const w = card({ tone: 'plain', habits: [{ id: 'on-project', share: 0.61, previous_share: 0.7 }] })
-    expect(w.get('[data-testid="recap-title"]').text()).toBe("Hey Alex, here's your November")
+    expect(w.get('[data-testid="recap-title"]').text()).toBe('My November: my review')
     expect(w.get('[data-testid="recap-trend-on-project"]').text()).toBe('↓')
   })
 
   it('a first month shows habits without arrows; a thin month only the greeting and the sentence', () => {
     const first = card({ tone: 'first', habits: [{ id: 'on-project', share: 0.5, previous_share: null }] })
-    expect(first.get('[data-testid="recap-title"]').text()).toBe("Hey Alex, here's your first month")
+    expect(first.get('[data-testid="recap-title"]').text()).toBe('My November: my first month')
     expect(first.get('[data-testid="recap-habit-on-project"]').text()).toContain('50%')
     expect(first.find('[data-testid="recap-trend-on-project"]').exists()).toBe(false)
     const thin = card({ thin: true, habits: [], experiments: [] })
@@ -102,7 +102,7 @@ describe('RecapCard: the month review', () => {
 describe('RecapLine: later visits', () => {
   it('says the month in one line and offers the review and Dismiss', async () => {
     const w = mount(RecapLine, { props: { recap }, global: { stubs } })
-    expect(w.get('[data-testid="recap-line-text"]').text()).toBe('November: a good month, 2 of 3 habits up')
+    expect(w.get('[data-testid="recap-line-text"]').text()).toBe('My November: a good month, 2 of 3 habits up')
     await w.get('[data-testid="recap-line-expand"]').trigger('click')
     await w.get('[data-testid="recap-line-dismiss"]').trigger('click')
     expect(w.emitted('expand')).toHaveLength(1)
@@ -110,8 +110,8 @@ describe('RecapLine: later visits', () => {
   })
   it('names a first month and a month with nothing up plainly', () => {
     const first = mount(RecapLine, { props: { recap: { ...recap, tone: 'first', habits: [] } }, global: { stubs } })
-    expect(first.get('[data-testid="recap-line-text"]').text()).toBe('November: your first month')
+    expect(first.get('[data-testid="recap-line-text"]').text()).toBe('My November: my first month')
     const steady = mount(RecapLine, { props: { recap: { ...recap, tone: 'steady', habits: [recap.habits[2]!] } }, global: { stubs } })
-    expect(steady.get('[data-testid="recap-line-text"]').text()).toBe('November: a steady month')
+    expect(steady.get('[data-testid="recap-line-text"]').text()).toBe('My November: a steady month')
   })
 })

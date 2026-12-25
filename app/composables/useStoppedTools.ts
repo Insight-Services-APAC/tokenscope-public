@@ -2,7 +2,6 @@ import { computed, ref } from 'vue'
 import type { InstanceState } from '#shared/schemas/device-name'
 import { deviceToolName } from '#shared/schemas/device-name'
 import { sourceState } from '#shared/usage/needs-you'
-import { earlyFetchOption } from '../utils/early-fetch'
 
 interface Instance {
   instance_id: string
@@ -17,9 +16,8 @@ export function useStoppedTools() {
   const { data, status, error, refresh } = useLazyFetch<{ instances: Instance[] }>('/api/v1/me/instances', {
     key: 'home-tool-status',
     query: { limit: 500, spend: 'none' },
-    server: false,
-    $fetch: earlyFetchOption,
   })
+  const devices = computed(() => (data.value ? data.value.instances.filter((i) => !i.revoked) : null))
   const stopped = computed(() =>
     (data.value?.instances ?? [])
       .filter((i) => !i.revoked && i.state === 'cannot-send')
@@ -43,5 +41,5 @@ export function useStoppedTools() {
       checkingAgain.value = false
     }
   }
-  return { stopped, state, checkingAgain, checkAgain, refresh }
+  return { devices, stopped, state, checkingAgain, checkAgain, refresh }
 }

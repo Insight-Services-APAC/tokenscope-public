@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KitPage from '../kit/KitPage.vue'
 
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { consola } from 'consola'
@@ -7,6 +8,10 @@ import { isNavLinkActive, navPathFor } from '#shared/nav/active-link'
 import { roleLabel } from '#shared/auth/roles'
 import { alertMenusForNavLink, countOnlyKeysForNavLink, navLinkTarget } from '#shared/alerts/menus'
 import { useInboxUnread } from '../../composables/useInboxUnread'
+import { useSortMyWork } from '../../composables/useSortMyWork'
+import SortMyWorkHost from '../sort/SortMyWorkHost.vue'
+import FeedbackHost from '../feedback/FeedbackHost.vue'
+import { useFeedbackButton, useFeedbackDrawer } from '../../composables/useFeedback'
 
 const { session, devLogin, logout, stopImpersonating } = useSession()
 const router = useRouter()
@@ -129,6 +134,29 @@ function linkCount(to: string): number {
 }
 const linkTo = (to: string): string => navLinkTarget(to, linkCount(to))
 
+const feedback = useFeedbackDrawer()
+const feedbackButton = useFeedbackButton()
+// why(security): nothing is sent in another person's name, so the button goes while acting as somebody else.
+const feedbackShown = computed(() => Boolean(session.value) && !isImpersonating.value && feedbackButton.value !== 'none')
+function openFeedbackFromMenu(ev: Event) {
+  menuOpen.value = false
+  // why(invariant): the menu line goes with the menu, so focus moves to what opened it and comes back there.
+  ;(ev.currentTarget as HTMLElement).closest('.relative')?.querySelector<HTMLElement>('[data-testid="role-badge"]')?.focus()
+  feedback.open()
+}
+
+const sortWork = useSortMyWork()
+const waiting = computed(() => countOf('sort-my-work'))
+// why(invariant): the server stops counting at 99.
+const waitingText = computed(() => (waiting.value >= 99 ? '99+' : String(waiting.value)))
+const sortLabel = computed(() => (waiting.value ? `Sort my work, ${waitingText.value} waiting for a project` : 'Sort my work'))
+function openSortFromMenu() {
+  navOpen.value = false
+  // why(invariant): the menu entry goes with the menu, so focus moves to what opened the menu and comes back there.
+  navToggleRef.value?.focus()
+  sortWork.open()
+}
+
 watch(() => route.fullPath, () => {
   refreshInboxCount()
   refreshAlertCountsHere()
@@ -174,7 +202,7 @@ const navLinks = computed(() => {
   <header
     class="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-brand-harmony/10 print:hidden"
   >
-    <div class="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center gap-2 sm:gap-4 lg:gap-8">
+    <KitPage class="h-16 flex items-center gap-2 sm:gap-4 xl:gap-8">
       <NuxtLink to="/" class="flex items-center gap-3 group shrink-0">
         <div
           class="w-8 h-8 rounded-lg flex items-center justify-center text-white font-extrabold text-sm tracking-tight shadow-[inset_0_-2px_8px_rgba(0,0,0,0.15)]"
@@ -194,11 +222,11 @@ const navLinks = computed(() => {
         </div>
       </NuxtLink>
 
-      <nav class="hidden md:flex gap-1 flex-1 min-w-0" aria-label="Main">
+      <nav class="hidden lg:flex gap-1 flex-1 min-w-0" aria-label="Main">
         <template v-for="link in navLinks" :key="link.to">
           <span
             v-if="link.disabled"
-            class="px-3.5 py-2 rounded-lg text-sm font-semibold text-carbon-3/50 tracking-tight cursor-not-allowed select-none"
+            class="px-2.5 xl:px-3.5 py-2 rounded-lg text-sm font-semibold text-carbon-3/50 tracking-tight cursor-not-allowed select-none"
             title="Coming soon"
             aria-disabled="true"
           >
@@ -207,7 +235,7 @@ const navLinks = computed(() => {
           <NuxtLink
             v-else
             :to="linkTo(link.to)"
-            class="px-3.5 py-2 rounded-lg text-sm font-semibold tracking-tight whitespace-nowrap hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
+            class="px-2.5 xl:px-3.5 py-2 rounded-lg text-sm font-semibold tracking-tight whitespace-nowrap hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
             :class="isActive(link.to) ? 'bg-brand-harmony-sheer text-brand-harmony' : 'text-carbon-2'"
             :aria-current="isActive(link.to) ? 'page' : undefined"
             active-class=""
@@ -218,11 +246,23 @@ const navLinks = computed(() => {
         </template>
       </nav>
 
-      <div class="flex-1 md:hidden" />
+      <div class="flex-1 lg:hidden" />
+      <button
+        v-if="session"
+        type="button"
+        class="hidden md:inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rule bg-white px-2.5 py-1.5 text-sm font-semibold text-brand-harmony whitespace-nowrap hover:bg-brand-harmony-sheer"
+        :aria-label="sortLabel"
+        aria-haspopup="dialog"
+        data-testid="header-sort-my-work"
+        @click="sortWork.open()"
+      >
+        Sort my work
+        <span v-if="waiting" class="rounded-full bg-brand-harmony-sheer px-1.5 text-[13px]" data-testid="header-sort-count">{{ waitingText }}</span>
+      </button>
       <button
         ref="navToggleRef"
         type="button"
-        class="md:hidden w-9 h-9 inline-flex items-center justify-center rounded-lg text-carbon-2 hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
+        class="lg:hidden w-9 h-9 inline-flex items-center justify-center rounded-lg text-carbon-2 hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors"
         :aria-expanded="navOpen"
         aria-controls="app-nav-mobile"
         aria-label="Menu"
@@ -233,6 +273,17 @@ const navLinks = computed(() => {
           <path v-if="navOpen" d="M6 6l12 12M18 6 6 18" />
           <path v-else d="M4 7h16M4 12h16M4 17h16" />
         </svg>
+      </button>
+
+      <button
+        v-if="feedbackShown"
+        type="button"
+        class="hidden sm:inline-flex shrink-0 items-center rounded-lg px-2 xl:px-2.5 py-1.5 text-sm font-semibold text-carbon-2 whitespace-nowrap hover:bg-brand-harmony-sheer hover:text-brand-harmony transition-colors focus-visible:outline-2 focus-visible:outline-brand-harmony"
+        aria-haspopup="dialog"
+        data-testid="header-feedback"
+        @click="feedback.open()"
+      >
+        Feedback
       </button>
 
       <NuxtLink
@@ -272,7 +323,7 @@ const navLinks = computed(() => {
           >
             {{ userInitials }}
           </div>
-          <div class="hidden sm:block leading-tight text-left">
+          <div class="hidden sm:block lg:hidden xl:block leading-tight text-left">
             <div class="text-[13px] font-bold text-carbon">{{ role }}</div>
             <div
               v-if="isImpersonating"
@@ -305,6 +356,19 @@ const navLinks = computed(() => {
           data-testid="user-menu"
           class="absolute right-0 mt-2 w-64 max-w-[calc(100vw-2rem)] bg-white border border-calm rounded-lg shadow-lg z-50 py-2"
         >
+          <template v-if="feedbackShown">
+            <button
+              type="button"
+              role="menuitem"
+              aria-haspopup="dialog"
+              data-testid="menu-feedback"
+              class="sm:hidden w-full px-3 py-2 text-left text-[13px] font-bold text-carbon hover:bg-brand-harmony-sheer cursor-pointer transition-colors"
+              @click="openFeedbackFromMenu"
+            >
+              Feedback
+            </button>
+            <div class="sm:hidden border-t border-calm-2 my-1" />
+          </template>
           <template v-if="demoCapable">
             <div class="px-3 py-1.5 text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3">
               Switch persona
@@ -375,13 +439,13 @@ const navLinks = computed(() => {
           </button>
         </div>
       </div>
-    </div>
+    </KitPage>
 
     <nav
       v-if="navOpen"
       id="app-nav-mobile"
       aria-label="Main"
-      class="md:hidden border-t border-calm-2 bg-white px-4 py-2 flex flex-col"
+      class="lg:hidden border-t border-calm-2 bg-white px-4 py-2 flex flex-col"
       data-testid="app-nav-mobile"
     >
       <template v-for="link in navLinks" :key="link.to">
@@ -405,6 +469,19 @@ const navLinks = computed(() => {
           {{ link.label }}<AlertsCountBadge :n="linkCount(link.to)" />
         </NuxtLink>
       </template>
+      <button
+        v-if="session"
+        type="button"
+        class="md:hidden px-3 py-2.5 rounded-lg text-left text-sm font-semibold text-brand-harmony hover:bg-brand-harmony-sheer"
+        :aria-label="sortLabel"
+        aria-haspopup="dialog"
+        data-testid="menu-sort-my-work"
+        @click="openSortFromMenu"
+      >
+        Sort my work<span v-if="waiting" class="ml-1.5 rounded-full bg-brand-harmony-sheer px-1.5 text-[13px]">{{ waitingText }}</span>
+      </button>
     </nav>
+    <SortMyWorkHost />
+    <FeedbackHost v-if="session && !isImpersonating" />
   </header>
 </template>

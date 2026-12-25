@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, mkdir, symlink, copyFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PUBLIC_SNAPSHOT } from '../helpers/public-snapshot'
@@ -46,5 +46,45 @@ describe.skipIf(PUBLIC_SNAPSHOT)('publish leak gate', () => {
 
   it('an empty tree is clean and exits 0', async () => {
     expect(await gate({ 'c.txt': 'nothing here\n' })).toEqual([])
+  })
+
+  const NAME = ['vana', 'mo'].join('')
+
+  it('catches a name in a file name, a folder name and a symlink target', async () => {
+    const root = await mkdtemp(join(dir, 'case-'))
+    await mkdir(join(root, `docs-${NAME}`))
+    await writeFile(join(root, `docs-${NAME}`, 'a.md'), 'clean\n')
+    await symlink(`/home/${NAME}/notes`, join(root, 'link'))
+    const { stdout } = await exec('bash', [GATE, root])
+    expect(stdout).toContain(`${root}/docs-${NAME}:name:docs-${NAME}\n`)
+    expect(stdout).toContain(`${root}/link:link:/home/${NAME}/notes\n`)
+  })
+
+  it('catches a name inside a binary file', async () => {
+    const hits = await gate({ 'shot.png': `\u0089PNG\u0000\u0000 author ${NAME} \u0000\n` })
+    expect(hits).toHaveLength(1)
+    expect(hits[0]).toContain('shot.png:1:')
+  })
+
+  it('judges names inside the tree only, never the folder it sits in', async () => {
+    const root = join(await mkdtemp(join(dir, 'case-')), NAME)
+    await mkdir(root)
+    await writeFile(join(root, 'a.md'), 'clean\n')
+    expect((await exec('bash', [GATE, root])).stdout).toBe('')
+  })
+
+  it.each([
+    ['a pattern that does not compile', 'gate-patterns.txt', '(unclosed\n'],
+    ['an allow phrase that does not compile', 'allow-patterns.txt', '(unclosed\n'],
+  ])('fails, rather than passing, on %s', async (_name, file, body) => {
+    const tool = await mkdtemp(join(dir, 'tool-'))
+    for (const f of ['leak-gate.sh', 'gate-patterns.txt', 'allow-patterns.txt']) await copyFile(join(GATE, '..', f), join(tool, f))
+    await writeFile(join(tool, file), body)
+    await writeFile(join(tool, 'tree.md'), FORBIDDEN_EMAIL)
+    await expect(exec('bash', [join(tool, 'leak-gate.sh'), tool])).rejects.toMatchObject({ code: 2 })
+  })
+
+  it('fails on a folder it cannot read', async () => {
+    await expect(exec('bash', [GATE, join(dir, 'not-there')])).rejects.toMatchObject({ code: 2 })
   })
 })

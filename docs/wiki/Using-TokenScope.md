@@ -114,9 +114,9 @@ Your organisation's own rules (Admin, Settings, Classification) are used before 
 2. the repository's committed `.tokenscope` file;
 3. your organisation's binding of the repository to a project (you must be a member of that project);
 4. the project your tool was launched for (`TOKENSCOPE_PROJECT`);
-5. for Copilot days nothing else placed, your default Copilot project (set on Account; Home asks for it when your usage with no project is over your allowance).
+5. for Copilot days nothing else placed, your default Copilot project (set on Account; My usage asks for it when your usage with no project is over your allowance).
 
-Anything still unplaced waits under "Still undecided" on My usage, grouped by repository. A member of a project can bind a repository to it from there, which places their waiting sessions from it and the work of every member after it.
+Anything still unplaced is listed on My usage under "My sessions", filtered by "No project"; in Sort my work it is grouped by repository. A member of a project can bind a repository to it from there, which places their waiting sessions from it and the work of every member after it.
 
 Your tag wins over everything after it in that list. You can turn labelling off for yourself in your tool's status command. Your sessions are then still placed by a binding your organisation made.
 
@@ -130,7 +130,8 @@ now (spend on no project included) and where it goes, and moves nothing until yo
 confirm. That holds for "Not on a project" too. A direct tag from the tool, where
 it names a budget, asks the same; naming no project directly (a null project) is
 taken as your explicit answer and is applied without a question. A new budget request goes to an
-admin as it would from the website. Tools without forms ask the same questions
+admin as it would from the website. The name of a requested project cannot hold a
+web address (`://` or `www.`). Tools without forms ask the same questions
 in the conversation. Ask "how do we attribute here?" to see your region's
 activity types and any guidance your admins have written.
 
@@ -154,9 +155,13 @@ After a day with no recorded usage it reads Idle, and after 30 days it moves und
 
 ### I use a personal subscription
 
-Declare it on My account for the Claude tool you pay for yourself. The usage stays visible in your Usage figures and is not flagged for having no company bill behind it. Declaring does not by itself change Chargeback.
+Declare it on My account for the Claude tool, or Codex on a ChatGPT plan, that you pay for yourself. The usage stays visible in your Usage figures and is not flagged for having no company bill behind it. Declaring does not by itself change Chargeback.
 
 ## On the pages
+
+### Sort my work
+
+**Sort my work**, in the header of every page, holds what has no project, what has no kind of work, and the labels that were set for you. Its number is the sessions and days still waiting for a project. Answer a group once, or open it with "Look inside" and answer one at a time; every answer has Undo. Naming the project of a group that is one repository also places the new work from that repository there. That stays after an Undo. "Already sorted" shows what has an answer, to change it. "Not for a project" and "Dismiss" leave usage with your Business Unit. Nothing is blocked while you decide.
 
 ### The session drawer: "Against your typical session"
 
@@ -172,7 +177,7 @@ A project with no end date is counted over the current month. A project with an 
 
 **More** at the top holds the dates, Print, Export CSV and, for managers, Manage. Members of a running project see "Use in a repo" at the foot of the page, the steps that tag a repo to the project. "Request more budget", under the people, opens with the overshoot rounded up to the next $50 and a sentence with the figures, when a forecast shows one. A project with a Microsoft 365 Copilot month that has no monthly price says "At least" before what is used, gives no forecast, and says why.
 
-When agents or people mark their work with a work item (for example `app#1566`), the project page shows "Cost per work item" for the period. It starts as one line, for example "3 delivered, half cost about $63.00 or less"; open it for the rest. It appears only when some of the period's spend was placed on a work item or given a kind of work by an agent. The tiles are the delivered work items, the median cost per delivered item, the rework share, the completion rate (work items that started in the period and were delivered, with the spend on the ones that were not) and the Claude / Copilot split. Each row is one work item with a bar by kind of work, its cost, its rework share (in the warning colour above 20%) and whether it was delivered. A work item counts as delivered once it has Release spend, a Release stretch, or a call that marked it delivered. "Not tied to a work item" is the project's total for the period less the items above it, including Copilot usage that arrives only as daily totals. Open a row to see the item's spend by kind of work and use case, by harness and by model, and week by week (UTC weeks; the week still filling is dashed and today is left out). "By use case" shows each kind of work and use case with its cost, the number of work items and the model tiers it ran on, and marks a frontier share above half so routine work on frontier models stands out. Spend whose work item or kind of work came from detection or the assistant is inferred, and the footnote gives its share. The list shows the 50 costliest work items and says how many more there are; the tiles count them all.
+When agents or people mark their work with a work item (for example `app#1566`), the project page shows "Cost per work item" for the period. It starts as one line, for example "3 delivered, half cost about $63.00 or less"; open it for the rest. It appears only when some of the period's spend was placed on a work item or given a kind of work by an agent. The tiles are the delivered work items, the median cost per delivered item, the rework share, the completion rate (work items that started in the period and were delivered, with the spend on the ones that were not) and the Claude / Copilot split. Each row is one work item with a bar by kind of work, its cost, its rework share (in the warning colour above 20%) and whether it was delivered. A work item counts as delivered once it has Release spend, a Release stretch, or a call that marked it delivered. "Not tied to a work item" is the project's total for the period less the items above it, including Copilot usage that arrives only as daily totals. Open a row to see the item's spend by kind of work and use case, by harness and by model, and week by week (UTC weeks; the week still filling is dashed and today is left out). "By use case" shows each kind of work and use case with its cost, the number of work items and the model tiers it ran on, and marks a frontier share above half so routine work on frontier models stands out. Spend whose work item or kind of work came from detection or the assistant is inferred, and the footnote gives its share. The list shows the 50 costliest work items and says how many more there are; the tiles count them all. Where some usage has no price, its amounts read "at least" (or "Unknown" when nothing in them is priced), and no rework share, warning, model mix, frontier share or weekly trend is given for it.
 
 On a running project, Manage has a Statement tab. Pick a From and To day (UTC) and you get the same statement as the close-out for those dates, with Print and Export CSV. Only settled days count: today is still filling, so it is left out and the page says so.
 
@@ -204,13 +209,17 @@ The daily or weekly summary opens with your own figures: your usage this month a
 
 ### Home
 
-Home answers three things: what you have used this month, where it went, and whether anything needs you. One sentence gives the total; one list shows each project against your part of its budget, then "Not on a project" against your allowance. "Nothing needs you" appears only when everything behind it has loaded: your inbox, your connected tools, over-reported usage and whether you are asked to place any spend, with no late or unpriced figures. Below, a line shows your daily spend over 7, 30 or 90 days, with the highest finished day labelled and a table if you prefer; choose a day to see what made it.
+Home answers three things: what you have left, what you can do, and where your usage went. At the top, one button for each tool you can connect shows whether it is connected, not connected, or has stopped sending. "My budget" gives this month's total against your budget with where it is heading, "Without a project" sits beside its allowance, and the chart compares the month with the last one. If you pay a flat price for a tool, or are not charged for it, a green line says what your use really cost; point at it to see what it is made of. A "+" beside a figure means some usage has no price or has not all arrived. Such an amount is rounded down and reads "No price yet" when nothing in it is priced; no month end, share or amount left is worked out from it.
+
+"What I can do" offers at most three things, one action each: a budget you are over or heading over, usage without a project, a tool that stopped sending, usage with no kind of work, and unread inbox items. "Sort my work" is always there. "Nothing needs me" appears only when everything behind it has loaded and is clear.
+
+"My projects" shows your part of each project, as cards (Details) or rows (Summary); your choice is remembered. Open one to see your tools, models and kinds of work there, or go to the project page. "By tool" shows each tool's use per day and its models; pick a tool to see where in it the use happened.
 
 On days 1 to 7 of a month Home shows a review of last month. The first time you open Home that month it is in full: how much you spent, three habits against the month before (how much of your usage was counted on a project, how much of your cache spend reused context rather than rebuilding it, and how much of your spend ran on lighter models), and one experiment to try, with a link to the playbook that shows how. After that it folds to one line; "Show the review" opens it again, and Dismiss hides it for the month on every device. Only you see it.
 
 ### My usage: your day, session by session
 
-Pick any day on the daily spend chart on Home or My usage (by keyboard, the arrow keys move between days and Enter opens one) to see why that day cost what it did. The panel draws one lane for each session across the 24 UTC hours, coloured by project, calls out the busiest stretch ("You ran up to 4 sessions at once between 14:10 and 15:40") and offers the same sessions as a table. A session's cost is its cost on that UTC day, the same figure the Activity list sums; a session that ran across midnight shows only its part of the day. Today opens too and is labelled as still filling. Only you see it: it is read for your own account only and appears in no report.
+Pick any day on the daily spend chart on My usage (by keyboard, the arrow keys move between days and Enter opens one) to see why that day cost what it did. The panel draws one lane for each session across the 24 UTC hours, coloured by project, calls out the busiest stretch ("You ran up to 4 sessions at once between 14:10 and 15:40") and offers the same sessions as a table. A session's cost is its cost on that UTC day, the same figure the Activity list sums; a session that ran across midnight shows only its part of the day. Today opens too and is labelled as still filling. Only you see it: it is read for your own account only and appears in no report.
 
 ### My usage: insights and "I'm trying this"
 
@@ -218,7 +227,7 @@ My usage gives one line of advice; open it to see up to three patterns from your
 
 The playbook lists its nine levers with the ones worth most in your own usage first, each with the same monthly figure as its insight on My usage. Levers your usage does not point to keep their usual order after them.
 
-At the foot of Home, "Connect another device" opens the setup steps for another machine or tool.
+To set up another machine or tool, use the tool buttons at the top of Home.
 
 ### My usage: "Campaigns you're part of"
 
@@ -244,7 +253,7 @@ A count on the menu for the project's managers and the owners of its Business Un
 
 Where it is listed: "Projects that need you" for managers, "Projects over budget or nearly used" for owners, "Projects with nobody to tell" for admins.
 
-It stops counting when spend is back within the budget (the budget was raised, or the spend corrected), the project ends, or the month ends.
+It stops counting when spend is back within the budget (the budget was raised, or the spend corrected), the project ends, or the month ends. Where some usage has no price, the figures read "at least": the budget has still been passed.
 
 #### Budget nearly used
 
@@ -252,7 +261,7 @@ A count on the menu for the project's managers and the owners of its Business Un
 
 Where it is listed: "Projects that need you" for managers, "Projects over budget or nearly used" for owners, "Projects with nobody to tell" for admins.
 
-It stops counting when the project goes over (then it counts as over budget), spend falls below 80% of the budget, the project ends, or the month ends.
+It stops counting when the project goes over (then it counts as over budget), spend falls below 80% of the budget, the project ends, or the month ends. Where some usage has no price, the amount used reads "at least" and no month-end figure is worked out.
 
 #### Budget request waiting
 
@@ -350,6 +359,22 @@ Where it is listed: "Data health this week".
 
 It stops counting when the operations check sees the condition healthy.
 
+#### New feedback
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "New feedback".
+
+It stops counting when an admin gives the feedback another state, or it is deleted.
+
+#### Feedback can't reach GitHub
+
+A count on the menu for the administrators of the whole deployment. Nobody gets an inbox item for it.
+
+Where it is listed: "New feedback".
+
+It stops counting when feedback reaches GitHub again, or an admin turns off making issues by itself.
+
 ### In your inbox
 
 #### Your usage is rising
@@ -366,7 +391,7 @@ One item in your inbox, listing each one. A line leaves when the gap closes or t
 
 #### Over your base allowance
 
-One item in your inbox, listing each one. A line leaves when the usage that still needs a project is at the allowance or below, nothing you can do would change it, or the month ends. Usage you gave an activity or said is not for a project needs none, and neither does a tool that a default project or an assignment covers. The allowance is one figure for everyone; an Admin sets it on Admin, Detection thresholds.
+One item in your inbox, listing each one. A line leaves when the usage that still needs a project is at the allowance or below, nothing you can do would change it, or the month ends. Usage you gave an activity or said is not for a project needs none, and neither does a tool that a default project or an assignment covers. The allowance is one figure for everyone; an Admin sets it on Admin, Detection thresholds. Where some of that usage has no price, the amount reads "at least".
 
 #### A device of yours cannot send usage
 
@@ -397,6 +422,10 @@ One item in your inbox, listing each one. It leaves your inbox 7 days after you 
 One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
 
 #### Your budget request was decided
+
+One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
+
+#### Your feedback was answered
 
 One item in your inbox, listing each one. It leaves your inbox 7 days after you read it, or 30 days after it arrived if you never do.
 

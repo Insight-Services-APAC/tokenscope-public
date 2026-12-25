@@ -9,6 +9,7 @@ import { realHome } from './plugin-runtime.mjs'
 import { collectRecords, listTranscriptFiles } from './backfill.mjs'
 import { resolveRepoProjectCode, computeCodeHash } from './tag-repo.mjs'
 import { call, resolveCredential } from './work-client.mjs'
+import { rerunWithCleanEnv } from './clean-node.mjs'
 
 // why(invariant): mirrors server/usage/instance-import.ts IMPORT_MAX_RECORDS; plugins cannot import TypeScript.
 export const BATCH_RECORDS = 500
@@ -212,6 +213,7 @@ export async function runImport(argv, { env, dir, projectsRoot = defaultProjects
 export { renderPlan }
 
 if (isMainModule(import.meta.url)) {
+  rerunWithCleanEnv()
   try {
     const rt = await import('./plugin-runtime.mjs')
     const { mintBearer } = await import('./backfill.mjs')

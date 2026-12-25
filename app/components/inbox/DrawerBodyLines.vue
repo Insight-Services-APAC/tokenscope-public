@@ -9,6 +9,7 @@ interface Line {
   text: string
   to: string | null
   note: string | null
+  wrote: string | null
 }
 
 const lines = computed<Line[]>(() => {
@@ -16,13 +17,13 @@ const lines = computed<Line[]>(() => {
   return raw.map((l, i) => {
     const entry = (l ?? {}) as { conditionId?: string | null; noticeId?: string | null; legacyItemId?: string | null; facts?: Record<string, unknown> }
     const facts = entry.facts ?? {}
-    const text = typeof facts.line === 'string' && facts.line.trim() !== '' ? facts.line : 'Something needs a look'
-    const note = typeof facts.note === 'string' && facts.note.trim() !== '' ? facts.note : null
+    const said = (v: unknown) => (typeof v === 'string' && v.trim() !== '' ? v : null)
     return {
       key: entry.conditionId ?? entry.noticeId ?? entry.legacyItemId ?? String(i),
-      text,
+      text: said(facts.line) ?? 'Something needs a look',
       to: appPath(typeof facts.href === 'string' ? facts.href : typeof facts.actionHref === 'string' ? facts.actionHref : null),
-      note,
+      note: said(facts.note) ?? said(facts.answer),
+      wrote: said(facts.wrote),
     }
   })
 })
@@ -36,6 +37,7 @@ const lines = computed<Line[]>(() => {
       </NuxtLink>
       <span v-else class="font-semibold text-carbon">{{ l.text }}</span>
       <p v-if="l.note" class="mt-1 text-xs text-carbon-2 whitespace-pre-line" data-testid="drawer-line-note">“{{ l.note }}”</p>
+      <p v-if="l.wrote" class="mt-1 break-words text-xs text-carbon-3" data-testid="drawer-line-wrote">You wrote: “{{ l.wrote }}”</p>
     </li>
   </ul>
 </template>

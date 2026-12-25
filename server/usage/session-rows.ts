@@ -38,7 +38,7 @@ export const ABOVE_ARCHIVE = sql`s.day >= COALESCE(
          FROM ledger_archive_state las WHERE las.id = 'singleton'),
       '-infinity'::date)`
 
-function ledgerArm(teammateId: string, fromIso: string, toIso: string, untaggedOnly: boolean): SQL {
+function ledgerArm(teammateId: string, fromIso: string, toIso: string | SQL, untaggedOnly: boolean): SQL {
   return sql`
     SELECT ar.teammate_id,
            COALESCE(ar.claude_session_id, ar.instance_id::text) AS conv,
@@ -85,16 +85,18 @@ export function sessionRowsSql(opts: SessionRowsOptions): SQL {
        ${untaggedOnly ? sql`AND s.project_id IS NULL` : sql``}${live}`
 }
 
-export function untaggedHistoryRowsSql(opts: {
+interface HistoryRowsOptions {
   teammateId: string
   window: { startIso: string; endIso: string }
   gate: RollupGate | null
   olderTrusted: boolean
-}): SQL {
+}
+
+function historyRowsSql(opts: HistoryRowsOptions, untaggedOnly: boolean): SQL {
   const { teammateId, window, gate } = opts
   const b = gate ? splitBounds(gate, window) : null
   if (!b || !opts.olderTrusted) {
-    return ledgerArm(teammateId, '-infinity', window.endIso, true)
+    return ledgerArm(teammateId, '-infinity', window.endIso, untaggedOnly)
   }
   return sql`
     SELECT s.teammate_id, s.session_key AS conv, s.day, s.tool, s.project_id,
@@ -102,11 +104,32 @@ export function untaggedHistoryRowsSql(opts: {
            s.first_event, s.last_event, s.instance_id
       FROM usage_session_daily s
      WHERE s.teammate_id = ${teammateId}::uuid
-       AND s.project_id IS NULL
+       ${untaggedOnly ? sql`AND s.project_id IS NULL` : sql``}
        AND s.day < ${b.rollupFrom}::date
        AND ${ABOVE_ARCHIVE}
     UNION ALL
-    ${sessionRowsSql({ teammateId, window, gate, untaggedOnly: true })}`
+    ${sessionRowsSql({ teammateId, window, gate, untaggedOnly })}`
+}
+
+export const untaggedHistoryRowsSql = (opts: HistoryRowsOptions): SQL => historyRowsSql(opts, true)
+
+// why(invariant): a record that arrived after its day was archived stays in the ledger and is on no daily row the readers take, so it is read beside them.
+const ARCHIVED_THROUGH = sql`(SELECT las.archived_through FROM ledger_archive_state las WHERE las.id = 'singleton')`
+
+// why(perf): whether a session was ever answered is read off its daily rows in one pass; asked of the ledger it reads every record the person has.
+export function unansweredHistoryRowsSql(teammateId: string, history: SessionHistoryGate | null, nowIso: string): SQL {
+  const daily = history?.gate != null && history.olderTrusted && splitBounds(history.gate, history.window) !== null
+  const rows = historyRowsSql({
+    teammateId,
+    window: history?.window ?? { startIso: nowIso, endIso: nowIso },
+    gate: history?.gate ?? null,
+    olderTrusted: history?.olderTrusted ?? false,
+  }, false)
+  return sql`
+    SELECT a.* FROM (
+      SELECT h.*, BOOL_OR(h.project_id IS NOT NULL OR h.project_basis = 'person-none') OVER (PARTITION BY h.conv) AS answered
+        FROM (${rows}${daily ? sql` UNION ALL ${ledgerArm(teammateId, '-infinity', ARCHIVED_THROUGH, false)}` : sql``}) h) a
+     WHERE NOT COALESCE(a.answered, FALSE)`
 }
 
 export interface SessionHistoryGate {

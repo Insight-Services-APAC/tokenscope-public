@@ -10,6 +10,9 @@ const offsetFile = join(dir, 'forwarder-offset')
 process.env.TOKENSCOPE_FWD_PID_FILE = pidFile
 process.env.TOKENSCOPE_FWD_OFFSET_FILE = offsetFile
 process.env.TOKENSCOPE_FORWARD_INTERVAL_MS = '1000'
+const copilotHome = join(dir, 'copilot-home')
+for (const id of ['c', 'sess-a', 'sess-b']) mkdirSync(join(copilotHome, 'session-state', id), { recursive: true })
+process.env.COPILOT_HOME = copilotHome
 
 const {
   isAlreadyRunning, claimSingleton, writeHeartbeat, readPidRecord,
@@ -278,6 +281,7 @@ describe('lane: the forwarder decides by the span file, not the environment', ()
 
       const ch = join(root, 'copilot-home')
       mkdirSync(ch)
+      mkdirSync(join(ch, 'session-state', 'sess-live'), { recursive: true })
       writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
       const span = JSON.stringify({ type: 'span', spanId: 's1', endTime: [1780825137, 0], attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.conversation.id': 'sess-live', 'gen_ai.usage.input_tokens': 1 } }) + '\n'
       writeFileSync(join(project, '.tokenscope.local', 'copilot-otel.jsonl'), span)

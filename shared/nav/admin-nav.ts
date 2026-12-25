@@ -128,11 +128,19 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         label: 'Preview features', testid: 'preview-features', icon: 'sliders',
         items: [{ label: 'Preview features', to: '/admin/policies/preview-features', access: 'platform', requiresOffer: 'preview-features', icon: 'sliders', testid: 'preview-features' }],
       },
+      {
+        label: 'Feedback settings', testid: 'feedback-settings', icon: 'sliders',
+        items: [{ label: 'Feedback settings', to: '/admin/policies/feedback', access: 'platform', icon: 'sliders', testid: 'feedback-settings' }],
+      },
     ],
   },
   {
     label: 'Operations',
     entries: [
+      {
+        label: 'Feedback', testid: 'feedback', icon: 'list',
+        items: [{ label: 'Feedback', to: '/admin/feedback', access: 'platform', icon: 'list', testid: 'feedback' }],
+      },
       {
         label: 'Health', testid: 'health', icon: 'pulse',
         items: [
@@ -208,6 +216,7 @@ const POLICY_TESTIDS = [
   'classification',
   'client-connection',
   'preview-features',
+  'feedback-settings',
 ] as const
 
 export function policyNavItemsFor(

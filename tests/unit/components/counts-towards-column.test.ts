@@ -1,11 +1,8 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
-import { stubActivityCardEnv } from '../../helpers/activity-card-env'
-import ActivityCard from '../../../app/components/me/ActivityCard.vue'
+import { mount } from '@vue/test-utils'
 import CountsTowardsParts from '../../../app/components/usage/CountsTowards.vue'
 import TagSavedNote from '../../../app/components/home/TagSavedNote.vue'
-import type { ActivityListResponse, ActivityRow } from '../../../shared/schemas/activity'
 import type { CountsTowards, CountsTowardsPart } from '../../../shared/usage/counts-towards'
 
 const part = (over: Partial<CountsTowardsPart>): CountsTowardsPart => ({
@@ -18,74 +15,6 @@ const part = (over: Partial<CountsTowardsPart>): CountsTowardsPart => ({
   ...over,
 })
 const NONE = part({ basis: 'none', project_id: null, project_code: null, project_display_name: null })
-const OWN_NONE = part({ basis: 'own-none', project_id: null, project_code: null, project_display_name: null })
-
-const session = (id: string, counts_towards?: CountsTowards, over: Partial<ActivityRow> = {}): ActivityRow =>
-  ({
-    kind: 'session',
-    id,
-    day: '2026-11-10',
-    tool: 'claude-code',
-    project_id: null,
-    project_code: null,
-    project_display_name: null,
-    activity: null,
-    tokens: 1000,
-    cost_usd: '9.12',
-    attributed: false,
-    cursor: `cur-${id}`,
-    ts_last: '2026-11-10T11:00:00.000Z',
-    ts_first: '2026-11-10T10:00:00.000Z',
-    instance_id: 'inst-1',
-    device_name: null,
-    partly_ended: false,
-    ended_project_code: null,
-    ...(counts_towards ? { counts_towards } : {}),
-    ...over,
-  }) as ActivityRow
-
-const day = (id: string, counts_towards: CountsTowards): ActivityRow =>
-  ({
-    kind: 'provider-day',
-    id,
-    day: '2026-11-09',
-    tool: 'copilot-cli',
-    project_id: null,
-    project_code: null,
-    project_display_name: null,
-    activity: null,
-    tokens: 4000,
-    cost_usd: '7.00',
-    attributed: false,
-    cursor: `cur-${id}`,
-    dismissed: false,
-    counts_towards,
-  }) as ActivityRow
-
-const STUBS = {
-  UiCard: { template: '<div><slot /></div>' },
-  UiButton: { template: '<button v-bind="$attrs"><slot /></button>' },
-  UiEmptyState: { props: ['headline', 'sub'], template: '<div><slot /></div>' },
-  NuxtLink: { props: ['to'], template: '<a><slot /></a>' },
-  UiAuxFetchError: true,
-  UiToolPill: true,
-  UsageModelBadge: true,
-  Icon: true,
-}
-const MOCKS = {
-  fmtUsd: (n: number | string) => `$${Number(n).toFixed(2)}`,
-  fmtTokens: (n: number) => String(n),
-  fmtTimeAgo: () => '2 hours ago',
-}
-
-async function mountCard(rows: ActivityRow[]) {
-  const body: ActivityListResponse = { rows, next_cursor: null, has_more: false }
-  vi.stubGlobal('$fetch', vi.fn().mockResolvedValue(body))
-  stubActivityCardEnv({})
-  const w = mount(ActivityCard, { props: {}, global: { stubs: STUBS, mocks: MOCKS } })
-  await flushPromises()
-  return w
-}
 
 beforeEach(() => vi.restoreAllMocks())
 afterEach(() => vi.unstubAllGlobals())
@@ -140,58 +69,6 @@ describe('CountsTowards: one row, its parts', () => {
     expect(w.find('[data-testid="counts-towards-frozen"]').text()).toBe(
       "Part of this counts towards Q3 Results Briefing, which has ended; the rest can't be changed.",
     )
-  })
-})
-
-describe('ActivityCard: the "Counts towards" column', () => {
-  it('with the preview off (no field) the table is what it was', async () => {
-    const w = await mountCard([session('conv-a')])
-    expect(w.find('[data-testid="activity-project-head"]').text()).toBe('Project')
-    expect(w.find('[data-testid="activity-counts-conv-a"]').exists()).toBe(false)
-    expect(w.find('[data-testid="retag-conv-a"]').text()).toBe('Tag')
-  })
-
-  it('with the field, the column says where each row counts and why, and the action is Change', async () => {
-    const w = await mountCard([
-      session('conv-a', { parts: [part({ basis: 'own-default' })], frozen_project: null }),
-      day('22222222-2222-4222-8222-222222222222', { parts: [part({ pct: 60 }), { ...NONE, pct: 40 }], frozen_project: null }),
-    ])
-    expect(w.find('[data-testid="activity-project-head"]').text()).toBe('Counts towards')
-    const a = w.find('[data-testid="activity-counts-conv-a"]')
-    expect(a.text()).toContain('Q3 Results Briefing')
-    expect(a.text()).toContain('your default')
-    const d = w.find('[data-testid="activity-counts-22222222-2222-4222-8222-222222222222"]')
-    expect(d.text()).toContain('60%')
-    expect(d.text()).toContain('assigned')
-    expect(d.text()).toContain('40%')
-    expect(d.text()).toContain('Not broken down yet')
-    expect(w.find('[data-testid="retag-conv-a"]').text()).toBe('Change')
-  })
-
-  it('Change opens the tag dialog, carrying the person\'s own "not on a project"', async () => {
-    const w = await mountCard([
-      session('conv-a', { parts: [OWN_NONE], frozen_project: null }),
-      session('conv-b', { parts: [part({})], frozen_project: null }),
-    ])
-    await w.find('[data-testid="retag-conv-a"]').trigger('click')
-    await w.find('[data-testid="retag-conv-b"]').trigger('click')
-    const sent = w.emitted('retag')!
-    expect(sent[0]![0]).toMatchObject({ session_id: 'conv-a', no_project: true, project_id: null })
-    expect(sent[1]![0]).toMatchObject({ session_id: 'conv-b', no_project: false })
-  })
-
-  it('a row fixed on an ended budget says why and offers no Change', async () => {
-    const w = await mountCard([
-      session('conv-f', {
-        parts: [part({ pct: 60, project_ended: true }), { ...NONE, pct: 40 }],
-        frozen_project: { code: 'Q3-BRIEF', display_name: 'Q3 Results Briefing' },
-      }),
-    ])
-    expect(w.find('[data-testid="activity-counts-conv-f"]').text()).toContain(
-      "Part of this counts towards Q3 Results Briefing, which has ended; the rest can't be changed.",
-    )
-    expect(w.find('[data-testid="retag-conv-f"]').exists()).toBe(false)
-    expect(w.find('[data-testid="details-conv-f"]').exists()).toBe(true)
   })
 })
 

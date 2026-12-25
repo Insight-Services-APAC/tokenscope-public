@@ -148,6 +148,13 @@ describe('submit', () => {
     expect(row!.pm).toBe(requesterId)
   })
 
+  it('a name holding a web address is 400 with a plain message', async () => {
+    for (const name of ['Pay at https://evil.example', 'Visit WWW.evil.example today']) {
+      await expect(newRequest(name)).rejects.toMatchObject({ statusCode: 400, data: expect.anything() })
+      await expect(newRequest(name).catch((e) => JSON.stringify(e.data) + e.statusMessage + e.message)).resolves.toContain('A project name cannot contain a web address.')
+    }
+  })
+
   it('a Business Unit from another region is 422; a missing budget or justification is 400', async () => {
     await expect(newRequest('Wrong BU', { cost_owning_unit_id: buB })).rejects.toMatchObject({ statusCode: 422 })
     await expect(newRequest('No budget', { budget: undefined })).rejects.toMatchObject({ statusCode: 400 })

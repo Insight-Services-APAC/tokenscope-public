@@ -13,3 +13,7 @@ export { tierExposure, codexSourceOf, type CodexSource, type TierExposureQuery, 
 export { spendByTool, spendByToolOverTwo, type SpendByToolResult, type SpendPart, type SpendTool } from './tool'
 export { spendBilled, billRowsSql, billExistsSql, billedUnitDays, NOT_POOLED, type BillHeld, type BilledUnitDay, type BillBasis, type BillDim, type BillScope, type BillQuery, type BillRow } from './billed'
 export { chargeOf, billCharge, addCharges, knownCharge, chargeGap, incompleteFlag, chargeCsv, UNKNOWN_CHARGE, type Charge } from './charge'
+export { spendCube, cubePoints, type CubeNames, type CubeOptions, type CubeRead } from './cube'
+export { spendFirstDay, spendFirstDayEver } from './first'
+export { projectUnpricedSql, unitsWithUnpricedRateCardSql } from './unpriced'
+export { ownOpenAiBillLines, type OwnOpenAiLine } from './own'

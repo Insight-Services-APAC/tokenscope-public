@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { toolLabel } from '../usage/surface'
 import { githubSurfaceAdapter } from '../usage/github-surface'
+import { microsoftSurfaceAdapter } from '../usage/microsoft-surface'
 
 export const DEVICE_NAME_MAX = 40
 
@@ -28,12 +29,12 @@ export const DeviceRenameBody = z.object({
 })
 export type DeviceRenameBody = z.infer<typeof DeviceRenameBody>
 
-const GITHUB_TOOL_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
-  githubSurfaceAdapter.lanes.flatMap((l) => l.tools.map((t) => [t, l.label])),
+const TOOL_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  [...githubSurfaceAdapter.lanes, ...microsoftSurfaceAdapter.lanes].flatMap((l) => l.tools.map((t) => [t, l.label])),
 )
 
 export function deviceToolName(tool: string): string {
-  return GITHUB_TOOL_LABELS[tool] ?? toolLabel(tool)
+  return TOOL_LABELS[tool] ?? toolLabel(tool)
 }
 
 export function deviceFallbackLabel(tool: string | null | undefined, instanceId: string): string {

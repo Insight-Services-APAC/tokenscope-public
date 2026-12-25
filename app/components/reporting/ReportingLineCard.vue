@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import DriversTable from './DriversTable.vue'
 import { gapNote, partialText } from './charge-text'
 import { usePagedPeople } from '../../composables/usePagedPeople'
@@ -69,6 +69,9 @@ const {
 })
 
 const hidden = computed(() => props.wrapped && raw.value != null && !(raw.value as Wrapped).hasReports)
+// why(invariant): only the wrapped answer says whether the reader has a team; the page lays itself out on it.
+const emit = defineEmits<{ team: [hasReports: boolean] }>()
+watch(raw, (v) => v && props.wrapped && emit('team', (v as Wrapped).hasReports), { immediate: true })
 // why(invariant): the table adds plain numbers, so a group with no price adds nothing and says Unknown in words.
 type TableReport = Omit<ReportingLineReport, 'rows'> & { rows: DriverRow[] }
 const forTable = (r: ReportingLineReport): TableReport => ({

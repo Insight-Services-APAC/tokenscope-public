@@ -17,14 +17,12 @@ import { readMyUsage, getUnallocatedSummary } from '../../../utils/me-queries'
 import { buildMeHeadline, buildMeLensDisclosure } from '../../../utils/me-lens'
 import { allowanceAskForUsage } from '../../../usage/allowance-ask'
 import {
-  fetchInsightCellsFromWindow,
   fetchProjectAllocations,
   fetchWindowTotals,
 } from '../../../usage/consumption'
 import { chartWindow, meUsageSpend } from '../../../usage/me-usage-spend'
 import { archivedThroughOnce, centsUsd, getMyProviderFeedFreshness, getMyProviderTruthMtd, partCents, sumCents, usedCopilotLately } from '../../../usage/spend'
 import { runRate } from '../../../usage/projections'
-import { fetchCatalog, fetchRateLines, fetchSignalCells } from '../../../usage/insights'
 import { providerStatesForWindow } from '../../../reports/settling'
 import { reportCoverageMeta } from '../../../reports/coverage-meta'
 import { daysInMonthUtc, monthKeyUtc, monthStartIso, MONTH_REGEX } from '../../../utils/period'
@@ -50,7 +48,7 @@ import {
   type TeammateWindowDaily,
 } from '../../../usage/me-usage-window'
 import { requestClock } from '../../../utils/request-clock'
-import { ackAndTrialRows, composeInsights, insightWindow as insightWindowFor } from '../../../usage/my-insights'
+import { composeInsights, myInsightReads } from '../../../usage/my-insights'
 import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { withLiveCopy } from '../../../usage/me-live-copy'
 import { timePhase } from '../../../observability/request-timing'
@@ -99,7 +97,6 @@ export default defineEventHandler(async (event) => {
         : 'not-current-month'
 
     // why(invariant): the insights read the 28 days before the request's own now, not SQL now(), so one clock windows the whole page.
-    const insightWindow = insightWindowFor(clock)
     const archivedThrough = archivedThroughOnce(tx)
     const rollupCoverageP = resolveRollupCoverage(tx, nowIso, teammateId)
     // why(invariant): the chart reads its own rolling window, so it takes its own gate, and the settled days it shows come from the rollup like every other leg.
@@ -122,11 +119,7 @@ export default defineEventHandler(async (event) => {
     const wave1P = timePhase('u-wave1', () => Promise.all([
       // why(provider): the token-type pivot and the indicative share are facts about telemetry rows alone, which the spend layer holds no counterpart for; no money total on the page reads from here.
       fetchWindowTotals(tx, 'teammate', teammateId, window, { disownedUpTo: clock }),
-      fetchInsightCellsFromWindow(tx, teammateId, insightWindow),
-      fetchSignalCells(tx, teammateId, insightWindow),
-      fetchCatalog(tx),
-      fetchRateLines(tx, { teammateId }),
-      ackAndTrialRows(tx, teammateId, clock),
+      myInsightReads(tx, teammateId, clock),
       // why(perf): whether GitHub reported any Copilot day rides the freshness read: the closed Copilot row needs only that, and its detail is read when the row opens.
       tx.execute<{ minutes: string | null; copilot_reported: boolean }>(sql`
         SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MAX(refresh_at))) / 60)::text AS minutes,
@@ -250,7 +243,7 @@ export default defineEventHandler(async (event) => {
 
     const lensP = (async () => {
       const [usage, wave1, mtdGate] = await Promise.all([usageP, wave1P, mtdGateP])
-      const providerTruthMtd = wave1[7]
+      const providerTruthMtd = wave1[3]
       const totalAttributedUsd = (
         Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)
       ).toFixed(2)
@@ -284,7 +277,7 @@ export default defineEventHandler(async (event) => {
     const [
       { usage, toolsThisMonth, usedUsd, assignedUsd: monthAssignedUsd },
       allowanceAsk,
-      [totals, insightCells, signalCells, catalog, rateLines, acks, aggFresh, providerTruthMtd, { minutes: providerFeedMinutes, lateFeeds, githubLastDay }, coverage],
+      [totals, insightInputs, aggFresh, providerTruthMtd, { minutes: providerFeedMinutes, lateFeeds, githubLastDay }, coverage],
       [mtdGate, rollupGate],
       { byTool, modelMix, chart, daily: currentDaily },
       windowNoProjectResult,
@@ -360,9 +353,7 @@ export default defineEventHandler(async (event) => {
       quotaBasis,
     })
 
-    const { insights, trials } = await composeInsights(tx, teammateId, clock, {
-      cells: insightCells, signals: signalCells, catalog, lines: rateLines, rows: acks, window: insightWindow,
-    })
+    const { insights, trials } = await composeInsights(tx, teammateId, clock, insightInputs)
 
     const aggMinutesRaw = [...aggFresh][0]?.minutes
     const aggregateMinutes = aggMinutesRaw == null ? null : Number(aggMinutesRaw)

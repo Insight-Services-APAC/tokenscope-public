@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { readFolderActivity } from '../../../plugin/scripts/tokenscope-project.mjs'
 import { buildRepoResourceAttrs } from '../../../plugin/scripts/env-builder.mjs'
 import { writeRepoTag } from '../../../plugin/scripts/tag-repo.mjs'
@@ -18,7 +19,7 @@ const local = (body: unknown) => {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ts-folder-activity-'))
-  mkdirSync(join(dir, '.git'))
+  execFileSync('git', ['init', '-q'], { cwd: dir })
 })
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 

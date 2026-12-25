@@ -100,6 +100,18 @@ function currencyDays(coverage: RollupCoverage, window: { startIso: string; endI
   }
 }
 
+// why(invariant): a write `c` (day, tool, w) the rollup has not taken: no rebuild of its slice, nor of that person's cells of the tool, is newer.
+const notRebuiltSinceSql = (teammate: SQL) => sql`NOT EXISTS (
+             SELECT 1 FROM usage_rollup_slice s
+              WHERE s.day = c.day AND s.tool IN (c.tool, '')
+                AND s.sessions_at >= c.w + interval '1 minute'
+           )
+       AND NOT EXISTS (
+             SELECT 1 FROM usage_rollup_daily r
+              WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = ${teammate}
+                AND r.sessions_at >= c.w + interval '1 minute'
+           )`
+
 const olderStaleSql = (teammateId: string, beforeDay: string) => sql`EXISTS (
     SELECT 1
       FROM (
@@ -111,16 +123,7 @@ const olderStaleSql = (teammateId: string, beforeDay: string) => sql`EXISTS (
           })}
         ) w GROUP BY day, tool
       ) c
-     WHERE NOT EXISTS (
-             SELECT 1 FROM usage_rollup_slice s
-              WHERE s.day = c.day AND s.tool IN (c.tool, '')
-                AND s.sessions_at >= c.w + interval '1 minute'
-           )
-       AND NOT EXISTS (
-             SELECT 1 FROM usage_rollup_daily r
-              WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = ${teammateId}::uuid
-                AND r.sessions_at >= c.w + interval '1 minute'
-           )
+     WHERE ${notRebuiltSinceSql(sql`${teammateId}::uuid`)}
   )`
 
 export async function resolveRollupGates(
@@ -396,6 +399,8 @@ export interface ProjectOwnGate {
   readonly todayUtc: string
   readonly spanStart: string
   readonly members: readonly string[]
+  // why(perf): everyone the rollup may not hold in full over the span (a write after the rebuild, a queued refresh or rebuild), whether or not they are known on the project. Nobody else can have a settled row it lacks, so the live read asks for these people only and not for the project's every raw row; left out, that read stays whole.
+  readonly unproven?: readonly string[]
   // why(perf): the archive floor (null: nothing archived) comes from the members statement, so the model readers take it as a plain date and add nothing to their SQL until a month is retired.
   readonly archiveFloor: string | null
 }
@@ -408,6 +413,7 @@ const coveredUntilSql = (fromDay: string, throughDay: string) => sql`COALESCE((
       LEFT JOIN usage_rollup_slice s ON s.day = g.d::date AND s.tool = ''
   ) - interval '1 minute', '-infinity'::timestamptz)`
 
+// why(invariant): days before the sweep horizon are proven by their write signals and rebuild requests alone, as in resolveClosedWindowGates (docs/design/usage-rollup-lane.md, R12 and R13); that serves the month a recent month is compared with, so a request with no window inside the horizon is still read live.
 export async function resolveProjectOwnGate(
   tx: Tx,
   nowIso: string,
@@ -416,96 +422,106 @@ export async function resolveProjectOwnGate(
 ): Promise<ProjectOwnGate | null> {
   const todayUtc = nowIso.slice(0, 10)
   const settledThrough = shiftDay(todayUtc, -1)
+  const horizonDay = shiftDay(todayUtc, -REFRESH_DAYS)
   const startDays = starts.map((s) => new Date(s).toISOString().slice(0, 10))
-  const earliestFrom = (floor: string) =>
-    startDays.filter((d) => d >= floor).reduce<string | null>((a, d) => (a === null || d < a ? d : a), null)
-  const askFrom = earliestFrom(shiftDay(todayUtc, -REFRESH_DAYS))
-  if (askFrom === null) {
+  if (!startDays.some((d) => d >= horizonDay)) {
     noteTiming('gate-members', 'horizon')
     return null
   }
-  const proofTo = askFrom <= settledThrough ? settledThrough : null
-  const rows = [
+  const spanStart = startDays.reduce((a, d) => (d < a ? d : a))
+  const hasSettled = spanStart <= settledThrough
+  const recentFrom = spanStart < horizonDay ? horizonDay : spanStart
+  const settled = hasSettled ? sql`TRUE` : sql`FALSE`
+  const spans = [
+    {
+      since: sql`GREATEST(${rollupLookbackSinceSql()}, ${coveredUntilSql(recentFrom, settledThrough)})`,
+      from: recentFrom,
+      to: settledThrough,
+    },
+    ...(spanStart < recentFrom ? [{ since: rollupLookbackSinceSql(), from: spanStart, to: shiftDay(recentFrom, -1) }] : []),
+  ]
+  const writesOf = (people: SQL, ledgerOnly?: { projectId?: string }) =>
+    sql.join(
+      spans.map((span) =>
+        sourceWritesSql({
+          since: span.since,
+          people: sql`ARRAY(${people})`,
+          days: { from: sql`${span.from}::date`, toInclusive: sql`${span.to}::date` },
+          ledgerOnly,
+        }),
+      ),
+      sql` UNION ALL `,
+    )
+  const staleOf = (writes: SQL) => sql`
+        SELECT c.teammate_id
+          FROM (SELECT teammate_id, day, tool, MAX(w) AS w FROM (${writes}) x GROUP BY teammate_id, day, tool) c
+         WHERE ${notRebuiltSinceSql(sql`c.teammate_id`)}`
+  const [row] = [
     ...(await timePhase('gate-read-members', () =>
       tx.execute<{
         backfilled: boolean
         wide_today: boolean
         run_fresh: boolean
-        wide_days: string | null
         archive_floor: string | null
-        teammate_id: string | null
-        proven: boolean | null
+        candidates: number
+        members: string[]
+        unproven: string[]
       }>(sql`
-      WITH coverage AS (
-        SELECT
-          (SELECT value FROM kv_store WHERE mount = 'usage-rollup' AND key = ${WIDE_DAYS_KEY}) AS wide_days,
-          (SELECT archived_through::text FROM provider_usage_archive_state WHERE id = 'singleton') AS archive_floor,
-          EXISTS (SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS backfilled,
-          EXISTS (SELECT 1 FROM kv_store
-                   WHERE mount = 'usage-rollup' AND key = 'wide-through'
-                     AND value >= (${todayUtc}::date - 1)::text) AS wide_today,
-          EXISTS (SELECT 1 FROM worker_run
-                   WHERE worker_name = 'usage-rollup' AND status = 'success'
-                     AND started_at > now() - (${String(MAX_RUN_AGE_MINUTES)} || ' minutes')::interval) AS run_fresh
-      ), cand AS MATERIALIZED (
+      WITH cand AS MATERIALIZED (
         SELECT DISTINCT rd.teammate_id
           FROM usage_rollup_daily rd
-         WHERE ${proofTo === null ? sql`FALSE` : sql`TRUE`}
+         WHERE ${settled}
            AND rd.project_id = ${projectId}::uuid
            AND rd.basis <> 'assigned'
-           AND rd.day >= ${askFrom}::date AND rd.day <= ${settledThrough}::date
-      ), writes AS (
-        SELECT teammate_id, day, tool, MAX(w) AS w FROM (
-          ${sourceWritesSql({
-            since: sql`GREATEST(${rollupLookbackSinceSql()}, ${coveredUntilSql(askFrom, settledThrough)})`,
-            people: sql`ARRAY(SELECT teammate_id FROM cand)`,
-            days: { from: sql`${askFrom}::date`, toInclusive: sql`${settledThrough}::date` },
-          })}
-        ) x GROUP BY teammate_id, day, tool
-      ), stale AS (
-        SELECT DISTINCT c.teammate_id
-          FROM writes c
-         WHERE NOT EXISTS (
-                 SELECT 1 FROM usage_rollup_slice s
-                  WHERE s.day = c.day AND s.tool IN (c.tool, '')
-                    AND s.sessions_at >= c.w + interval '1 minute')
-           AND NOT EXISTS (
-                 SELECT 1 FROM usage_rollup_daily r
-                  WHERE r.day = c.day AND r.tool = c.tool AND r.teammate_id = c.teammate_id
-                    AND r.sessions_at >= c.w + interval '1 minute')
-      ), proof AS (
-        SELECT cand.teammate_id,
-               NOT (
-                 cand.teammate_id IN (SELECT teammate_id FROM stale)
-                 OR EXISTS (SELECT 1 FROM usage_rollup_refresh f WHERE f.teammate_id = cand.teammate_id)
-                 OR EXISTS (SELECT 1 FROM usage_rollup_rebuild b
-                             WHERE (b.people IS NULL OR cand.teammate_id = ANY(b.people))
-                               AND LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) <= ${settledThrough}::date
-                               AND b.last_day >= ${askFrom}::date)
-               ) AS proven
-          FROM cand
+           AND rd.day >= ${spanStart}::date AND rd.day <= ${settledThrough}::date
+      ), known AS MATERIALIZED (
+        -- why(invariant): everyone who can have own usage here by any road but a ledger row (docs/design/usage-rollup-lane.md, R13): a cell, a default, a rest-of-day row or a Microsoft 365 session.
+        SELECT teammate_id FROM cand
+        UNION
+        SELECT ef.teammate_id FROM usage_effective ef
+         WHERE ${settled} AND ef.shares @> jsonb_build_array(jsonb_build_object('p', ${projectId}::uuid, 'b', 'own-default'))
+        UNION
+        SELECT uu.teammate_id FROM unaccounted_usage uu
+         WHERE uu.project_id = ${projectId}::uuid AND uu.day >= ${spanStart}::date AND uu.day <= ${settledThrough}::date
+        UNION
+        SELECT ms.teammate_id FROM m365_session ms
+         WHERE ms.project_id = ${projectId}::uuid AND ms.day >= ${spanStart}::date AND ms.day <= ${settledThrough}::date
+      ), waiting AS MATERIALIZED (
+        SELECT b.people FROM usage_rollup_rebuild b
+         WHERE LEAST(b.first_day, COALESCE(b.rewind_day, b.first_day)) <= ${settledThrough}::date
+           AND b.last_day >= ${spanStart}::date
+      ), unproven AS MATERIALIZED (
+        ${staleOf(writesOf(sql`SELECT teammate_id FROM known`))}
+        UNION
+        SELECT late.teammate_id FROM (${staleOf(writesOf(sql`SELECT id FROM teammate WHERE ${settled}`, {}))}) late
+         WHERE EXISTS (${writesOf(sql`SELECT late.teammate_id`, { projectId })})
+        UNION
+        SELECT f.teammate_id FROM usage_rollup_refresh f
+        UNION
+        SELECT p FROM waiting CROSS JOIN LATERAL unnest(waiting.people) AS p
       )
-      SELECT cv.backfilled, cv.wide_today, cv.run_fresh, cv.wide_days, cv.archive_floor,
-             p.teammate_id::text AS teammate_id, p.proven
-        FROM coverage cv
-        LEFT JOIN proof p ON TRUE
+      SELECT
+        (SELECT archived_through::text FROM provider_usage_archive_state WHERE id = 'singleton') AS archive_floor,
+        EXISTS (SELECT 1 FROM kv_store WHERE mount = 'usage-rollup' AND key = 'backfill-complete') AS backfilled,
+        EXISTS (SELECT 1 FROM kv_store
+                 WHERE mount = 'usage-rollup' AND key = 'wide-through'
+                   AND value >= (${todayUtc}::date - 1)::text) AS wide_today,
+        EXISTS (SELECT 1 FROM worker_run
+                 WHERE worker_name = 'usage-rollup' AND status = 'success'
+                   AND started_at > now() - (${String(MAX_RUN_AGE_MINUTES)} || ' minutes')::interval) AS run_fresh,
+        (SELECT COUNT(*)::int FROM cand) AS candidates,
+        ARRAY(SELECT cand.teammate_id::text FROM cand
+               WHERE NOT EXISTS (SELECT 1 FROM waiting WHERE waiting.people IS NULL)
+                 AND cand.teammate_id NOT IN (SELECT u.teammate_id FROM unproven u WHERE u.teammate_id IS NOT NULL)) AS members,
+        ARRAY(SELECT u.teammate_id::text FROM unproven u WHERE u.teammate_id IS NOT NULL) AS unproven
     `),
     )),
   ]
-  const cov = rows[0]
-  const closedBy = !cov?.backfilled ? 'no-backfill' : !cov.wide_today ? 'no-sweep' : !cov.run_fresh ? 'run-stale' : null
-  if (closedBy || !cov) {
+  const closedBy = !row?.backfilled ? 'no-backfill' : !row.wide_today ? 'no-sweep' : !row.run_fresh ? 'run-stale' : null
+  if (closedBy || !row) {
     noteTiming('gate-members', closedBy ?? 'closed')
     return null
   }
-  const swept = cov.wide_days != null && /^\d+$/.test(cov.wide_days) ? Number(cov.wide_days) : LEGACY_WIDE_DAYS
-  const spanStart = earliestFrom(shiftDay(todayUtc, -Math.min(REFRESH_DAYS, swept)))
-  if (spanStart === null) {
-    noteTiming('gate-members', 'horizon')
-    return null
-  }
-  const candidates = rows.filter((r) => r.teammate_id !== null)
-  const members = candidates.filter((r) => r.proven === true).map((r) => r.teammate_id!)
-  noteTiming('gate-members', `${members.length}-of-${candidates.length}`)
-  return { settledThrough, todayUtc, spanStart, members, archiveFloor: cov.archive_floor }
+  noteTiming('gate-members', `${row.members.length}-of-${row.candidates}`)
+  return { settledThrough, todayUtc, spanStart, members: row.members, unproven: row.unproven, archiveFloor: row.archive_floor }
 }

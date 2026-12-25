@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
 
 const asked: unknown[] = []
 vi.mock('../../../plugin/scripts/plugin-runtime.mjs', async (importOriginal) => {
@@ -29,7 +30,7 @@ describe('writeRepoTag default state dir', () => {
 
   it('a repo-set TOKENSCOPE_STATE_DIR does not choose where local enrolments are read', () => {
     cwd = mkdtempSync(join(tmpdir(), 'ts-trusted-state-'))
-    mkdirSync(join(cwd, '.git'))
+    execFileSync('git', ['init', '-q'], { cwd: cwd })
     mkdirSync(join(cwd, '.claude'))
     writeFileSync(
       join(cwd, '.claude', 'settings.local.json'),

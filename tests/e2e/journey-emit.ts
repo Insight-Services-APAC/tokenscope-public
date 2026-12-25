@@ -5,6 +5,7 @@ import { sql } from 'drizzle-orm'
 import * as schema from '../../drizzle/schema'
 import { LocalCollectorReader } from '../../server/azure/reader'
 import { runReadJoiner } from '../../server/workers/azure-monitor-reader'
+import { runUsageRollup } from '../../server/workers/usage-rollup'
 
 const DEFAULT_SPANS = [
   { tokens: 4_000_000, tokenType: 'input' },
@@ -52,6 +53,18 @@ interface ResolvedAssignment {
   project_code: string
   project_code_hash: string
   cost_owning_unit_id: string
+}
+
+// why(invariant): reports read a settled day from the rollup, which in a deployment the usage-rollup worker builds.
+export async function rollUp(): Promise<void> {
+  const dbUrl = process.env.DATABASE_URL
+  if (!dbUrl) throw new Error('journey-emit: DATABASE_URL not set')
+  const client = postgres(dbUrl, { max: 1, idle_timeout: 5 })
+  try {
+    await runUsageRollup(drizzle(client, { schema }) as unknown as PostgresJsDatabase<typeof schema>)
+  } finally {
+    await client.end({ timeout: 5 })
+  }
 }
 
 export async function emitSessionForAssignment(opts: {
@@ -125,6 +138,7 @@ export async function emitSessionForAssignment(opts: {
     `)
 
     const joiner = await runReadJoiner(db, reader, { sessionIds: [sessionId] })
+    await rollUp()
 
     return {
       sessionId,

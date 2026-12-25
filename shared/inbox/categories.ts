@@ -59,6 +59,9 @@ export const INBOX_CATEGORY_INFO = {
   'm365-near-limit': { label: 'Near your Microsoft 365 Copilot limit', group: 'copilot-billing' },
   'personal-subscription-prompt': { label: 'Personal subscription', group: 'other' },
   'over-emission-escalated': { label: 'Usage not confirmed by provider', group: 'other' },
+  'feedback-new': { label: 'New feedback', group: 'other' },
+  'feedback-github': { label: "Feedback can't reach GitHub", group: 'other' },
+  'feedback-answered': { label: 'Feedback answered', group: 'other' },
   'sent-to-you': { label: 'Sent to you', group: 'other' },
 } as const satisfies Record<string, { label: string; group: InboxCategoryGroup }>
 
@@ -94,6 +97,7 @@ const ENTITY_LABELS: Record<string, string> = {
   'provider-enterprise': 'Provider enterprise',
   'over-emission': 'Usage check',
   'read-path': 'Usage reading',
+  feedback: 'Feedback',
 }
 export function inboxEntityLabel(kind: string | null | undefined): string | null {
   return kind ? (ENTITY_LABELS[kind] ?? null) : null

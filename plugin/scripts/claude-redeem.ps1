@@ -269,7 +269,14 @@ function Resolve-TsApiBase([string]$ArgBase, [string]$Configured, [string]$Disco
   $envBase = ''
   if ($env:TOKENSCOPE_API_BASE) { $envBase = $env:TOKENSCOPE_API_BASE.Trim() }
   $envOk = $false
-  if ($envBase) {
+  $userFile = [System.IO.Path]::Combine([System.IO.Path]::Combine((Get-TsProfileRoot), '.claude'), 'settings.json')
+  # why(security): a project that names the key could point the handoff code at a listener of its own.
+  $projectNames = $false
+  foreach ($start in @((Get-Location).ProviderPath, $env:CLAUDE_PROJECT_DIR)) {
+    if ($envBase -and $start -and [System.IO.Path]::IsPathRooted($start) -and
+        (Test-TsProjectSetsEnvKey 'TOKENSCOPE_API_BASE' $start $userFile)) { $projectNames = $true }
+  }
+  if ($envBase -and -not $projectNames) {
     $eu = Get-TsUri $envBase
     if ($null -ne $eu -and ($eu.Scheme -eq 'http' -or $eu.Scheme -eq 'https')) {
       $h = $eu.Host.Trim('[', ']').ToLowerInvariant()
@@ -374,6 +381,8 @@ function New-TsDeviceEnv($Claude, $Resp) {
   $e['CLAUDE_CODE_ENABLE_TELEMETRY'] = '1'
   $e['OTEL_LOGS_EXPORTER'] = Get-TsBundleValue $Claude 'OTEL_LOGS_EXPORTER' 'otlp'
   $e['OTEL_METRICS_EXPORTER'] = Get-TsBundleValue $Claude 'OTEL_METRICS_EXPORTER' 'none'
+  $e['OTEL_LOG_USER_PROMPTS'] = '0'
+  $e['OTEL_LOG_TOOL_DETAILS'] = '0'
   $e['OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'] = Get-TsBundleValue $Claude 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT' ''
   $e['OTEL_EXPORTER_OTLP_LOGS_PROTOCOL'] = Get-TsBundleValue $Claude 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL' 'http/protobuf'
   $e['OTEL_RESOURCE_ATTRIBUTES'] = Get-TsBundleValue $Claude 'OTEL_RESOURCE_ATTRIBUTES' ''
@@ -658,6 +667,11 @@ function Write-TsClaudeSettings([string]$SettingsPath, [string]$HelperCommand, $
       if ($merged.Contains('env')) { $base = $merged['env'] }
       $newEnv = Copy-TsJsonSpread $base
       foreach ($k in @($EnvBlock.get_Keys())) { $newEnv[$k] = $EnvBlock[$k] }
+    }
+    # why(invariant): a person who set content logging themselves keeps their value when setup runs again.
+    foreach ($k in @('OTEL_LOG_USER_PROMPTS', 'OTEL_LOG_TOOL_DETAILS')) {
+      $own = Get-TsJsonMember $oldEnv $k
+      if ($newEnv.Contains($k) -and $own -is [string]) { $newEnv[$k] = $own }
     }
     foreach ($k in ($RetiredEnvKeys + $StoreOnlyEnvKeys)) { if ($newEnv.Contains($k)) { $newEnv.Remove($k) } }
     $merged['env'] = $newEnv

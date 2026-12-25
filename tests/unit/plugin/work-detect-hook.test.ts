@@ -23,14 +23,14 @@ describe('hooks.json', () => {
     for (const event of ['PostToolUse', 'PostToolUseFailure']) {
       const h = hooks.hooks[event][0]
       expect(h.hooks[0].command).toContain('hooks/work-detect-hook.mjs')
-      expect(h.hooks[0].command).toBe(hooks.hooks.SessionStart[0].hooks[0].command.replace('session-start', 'work-detect-hook'))
+      expect(h.hooks[0].command).toBe(hooks.hooks.SessionStart[0].hooks[0].command.replaceAll('session-start', 'work-detect-hook'))
       expect(h.hooks[0].timeout).toBeLessThanOrEqual(10)
     }
     expect(hooks.hooks.PostToolUse[0].matcher).toMatch(/^Bash\|Edit\|Write/)
     expect(hooks.hooks.PostToolUseFailure[0].matcher).toBe('Bash')
     expect(hooks.hooks.PostToolUse[0].matcher.split('|')).not.toEqual(expect.arrayContaining(['Read']))
     const end = hooks.hooks.SessionEnd[0].hooks[0]
-    expect(end.command).toBe(hooks.hooks.SessionStart[0].hooks[0].command.replace('session-start', 'work-end-hook'))
+    expect(end.command).toBe(hooks.hooks.SessionStart[0].hooks[0].command.replaceAll('session-start', 'work-end-hook'))
     expect(end.timeout).toBeLessThanOrEqual(10)
   })
 })

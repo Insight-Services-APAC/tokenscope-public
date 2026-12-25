@@ -22,6 +22,7 @@ variables by concern. **Required-to-boot** variables are marked ⛔.
 | `NUXT_HMAC_SESSION_KEY` ⛔                   | HMAC key for session integrity (≥32 chars).                                                                                              |
 | `NUXT_INTERNAL_WORKER_HMAC_KEY` ⛔           | HMAC key the external scheduler signs worker calls with (≥32 chars). Separate from the session key.                                      |
 | `NUXT_DEPLOY_ENV` / `NUXT_PUBLIC_DEPLOY_ENV` | `local` \| `sandbox` \| `dev` \| `staging` \| `production`. Drives the demo-capable allowlist (only `local`/`sandbox` are demo-capable). |
+| `NUXT_PRIVATE_NETWORKING` | Set by the templates from `enablePrivateNetworking`. `false` tells the network check that the database, Key Vault and Azure Monitor have public addresses. Any other value, or none, expects private ones. |
 
 ## Auth / OIDC (Microsoft Entra)
 
@@ -34,7 +35,7 @@ Optional during first bring-up (dev mode); required for real sign-in.
 | `NUXT_OIDC_SESSION_SECRET` / `NUXT_OIDC_AUTH_SESSION_SECRET` / `NUXT_OIDC_TOKEN_KEY`                                                                                     | OIDC module encryption keys — **must stay stable across revisions** or every session breaks on redeploy. Floors: the two session secrets ≥ 48 characters; the token key a base64-encoded 32 bytes (44 characters). A value set below its floor (or with low entropy) logs a warning at boot; it does not stop the app. |
 | `NUXT_ALLOW_PERSONA_OVERRIDE`                                                                                                                                            | Demo persona impersonation gate. **Must be `false` in production.**                                      |
 | `NUXT_BOOTSTRAP_ADMIN_EMAIL`                                                                                                                                             | First Entra sign-in whose mail/UPN the directory confirms for that account becomes `platform-admin` on JIT creation. Unset it once an admin exists. While the directory can't be reached, that first sign-in is refused and creates nothing; a later try succeeds. The check runs only when the row is created: if the first admin signed in as a developer, set their `teammate.role` to `platform-admin` in the database. When exclusion patterns exist, the sign-in token must carry a UPN claim or the sign-in is refused. |
-| `NUXT_ENROLLMENT_SECRET`                                                                                                                                                 | Optional bootstrap secret for the unauthenticated emit-on-install enrol endpoint (`POST /api/v1/setup/enroll`): a plugin presenting it may enrol. Unset = only secrets in the `enrollment_secret` table are accepted. The normal OAuth setup path does not need it. |
+| `NUXT_ENROLLMENT_SECRET`                                                                                                                                                 | Optional bootstrap secret for the unauthenticated emit-on-install enrol endpoint (`POST /api/v1/setup/enroll`): a plugin presenting it may enrol. Unset = only secrets in the `enrollment_secret` table are accepted. The normal OAuth setup path does not need it. The plugin's start-of-session hook does the enrolling: where Claude Code's managed settings set `allowManagedHooksOnly`, force-enable the plugin there (`"enabledPlugins": { "tokenscope@tokenscope": true }`), or no device ever connects. |
 | `NUXT_OAUTH_CLIENT_ID`                                                                                                                                                   | Optional; normally unset. MCP clients register dynamically and the redeem response carries each device's real client id. If set, it is only copied into the Copilot provisioning bundle. |
 
 ## Telemetry read path (Azure Log Analytics)
@@ -200,6 +201,14 @@ first and the choice is written to the audit log. An Admin can change the
 amount in Admin, Settings, Thresholds & lifecycle (the project lifecycle page); that saved value wins over the
 install default. The 1,000,000 maximum for one top-up is not configurable.
 
+**Feedback** needs no environment variable. An Admin sets it in Admin, Settings, Feedback
+settings: whether people can send feedback (on by default), whether they can add a picture
+(off by default; tell your privacy team before you turn it on), and the GitHub repository an
+Admin can open an issue in (none by default, and the button needs one). TokenScope can also make
+an issue for every piece of feedback by itself (off by default). That needs a GitHub App, and its
+private key in `NUXT_GITHUB_APP_KEY_FEEDBACK` (base64 PEM; Bicep parameter
+`githubAppKeyFeedback`): see [Send feedback to GitHub as issues](FEEDBACK-GITHUB.md).
+
 `NUXT_FY_START_MONTH` is the install default for the month the financial year starts in
 (a number from 1 to 12; default `1`, January; Bicep parameter `fyStartMonth`). "This quarter"
 and "Year to date" on every screen follow it, and the quarters are counted from it: a July start
@@ -305,7 +314,8 @@ Front Door overwrites on every request. Otherwise it uses `TRUSTED_PROXY_HOPS`
 the right, since each proxy you trust appends the address it saw and anything to
 the left of those entries is supplied by the caller and never used. If the
 header has fewer entries than that, or the setting is `0`, the socket peer is
-used. An invalid value falls back to `1` and logs a warning at startup.
+used. An invalid value falls back to `1` and logs a warning at startup. The Azure
+templates set it from the Bicep param `trustedProxyHops` (default `1`).
 
 | Setup                                                                            | `TRUSTED_PROXY_HOPS` |
 | -------------------------------------------------------------------------------- | -------------------- |

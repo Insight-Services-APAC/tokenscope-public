@@ -287,6 +287,8 @@ export interface ActiveTrend {
 export interface CostCentreSummary {
   totalBurnUsd: number
   totalAllocationUsd: number
+  // why(invariant): present when a unit's usage leaves some out for want of a price.
+  burnLowerBound?: true
   countOverBudget: number
   countNearBudget: number
   countOnTrack: number

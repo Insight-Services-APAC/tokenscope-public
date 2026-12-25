@@ -120,7 +120,7 @@ export default defineEventHandler(async (event) => {
 
       const asOf = kpis.asOfDate ? new Date(`${kpis.asOfDate}T00:00:00.000Z`) : null
       const forecast =
-        win.isMonth && win.monthStr && !kpis.m365DollarsIncomplete
+        win.isMonth && win.monthStr && !kpis.genuineLowerBound
           ? forecastForMonth({
               requestedMonth: win.monthStr,
               now,
@@ -230,7 +230,7 @@ export default defineEventHandler(async (event) => {
 
     const asOf = kpis.asOfDate ? new Date(`${kpis.asOfDate}T00:00:00.000Z`) : null
     const forecast =
-      win.isMonth && win.monthStr && !kpis.m365DollarsIncomplete
+      win.isMonth && win.monthStr && !kpis.genuineLowerBound
         ? forecastForMonth({ requestedMonth: win.monthStr, now, asOf, meteredMtdUsd: kpis.genuineUsd })
         : null
 

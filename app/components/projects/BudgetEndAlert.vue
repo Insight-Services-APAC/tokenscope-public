@@ -30,6 +30,7 @@ const recentLine = computed(() => {
 })
 const sourceLine = computed(() => [renewSource.value, recentLine.value, 'Budgets report, they block nothing.'].filter(Boolean).join(' '))
 
+const more = ref(false)
 const busy = ref(false)
 const error = ref<string | null>(null)
 const formOpen = ref(false)
@@ -98,23 +99,30 @@ async function meantToEnd() {
 
 <template>
   <section
-    class="rounded-lg border border-rag-amber/40 bg-rag-amber/10 px-4 py-3"
+    class="rounded-lg border border-rag-amber/40 bg-rag-amber/10 px-4 py-2.5"
     aria-labelledby="budget-end-h"
     data-testid="budget-end-alert"
   >
-    <h3 id="budget-end-h" class="text-sm font-bold text-carbon" data-testid="budget-end-title">
-      <span aria-hidden="true">&#9888; </span>
-      {{ past ? 'This budget ended on' : 'This budget ends on' }} {{ fmtUtcDay(alert.last_budget_day) }} (UTC) and nothing follows it.
-    </h3>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+      <h3 id="budget-end-h" class="m-0 mr-auto text-sm font-bold text-carbon" data-testid="budget-end-title">
+        <span aria-hidden="true">&#9888; </span>
+        {{ past ? 'This budget ended on' : 'This budget ends on' }} {{ fmtUtcDay(alert.last_budget_day) }} (UTC) and nothing follows it.
+      </h3>
+      <UiButton v-if="alert.renewal" kind="primary" size="sm" :disabled="busy" data-testid="budget-end-renew" @click="renew">
+        {{ renewLabel }}
+      </UiButton>
+      <button type="button" class="text-[13px] font-semibold text-brand-harmony underline" :aria-expanded="more" data-testid="budget-end-other" @click="more = !more">
+        Other choices
+      </button>
+    </div>
+    <p v-if="error" class="text-[12px] text-brand-heart mt-2" role="alert" data-testid="budget-end-error">{{ error }}</p>
+    <template v-if="more">
     <p class="text-[12px] text-carbon-2 mt-1" data-testid="budget-end-body">
       {{ past ? 'Since' : 'From' }} {{ fmtUtcDay(firstUncovered) }}, usage on {{ projectName }} {{ past ? 'shows' : 'will show' }} as "no budget set" and its budget alerts stop.
       <template v-if="alert.project_last_day">The project itself runs to {{ fmtUtcDay(alert.project_last_day, { year: true }) }}.</template>
       <template v-else>The project has no end date.</template>
     </p>
     <div class="flex items-center gap-3 flex-wrap mt-2">
-      <UiButton v-if="alert.renewal" kind="primary" size="sm" :disabled="busy" data-testid="budget-end-renew" @click="renew">
-        {{ renewLabel }}
-      </UiButton>
       <button
         v-if="alert.renewal"
         type="button"
@@ -161,6 +169,6 @@ async function meantToEnd() {
     <p class="text-[11px] text-carbon-3 mt-2" data-testid="budget-end-source">
       {{ sourceLine }}
     </p>
-    <p v-if="error" class="text-[12px] text-brand-heart mt-2" role="alert" data-testid="budget-end-error">{{ error }}</p>
+    </template>
   </section>
 </template>

@@ -168,6 +168,7 @@ beforeAll(async () => {
       model?: string
       tool?: string
       project?: string
+      metadata?: Record<string, unknown>
     },
   ) =>
     t.db.insert(schema.attributionRecord).values({
@@ -186,6 +187,7 @@ beforeAll(async () => {
       fidelityTier: 'tier-1',
       costBasis: 'estimated',
       tsEvent: new Date(over.at),
+      ...(over.metadata ? { metadata: over.metadata } : {}),
       sourceRunId: randomUUID(),
       activity: over.activity,
       workItem: over.workItem,
@@ -232,6 +234,11 @@ beforeAll(async () => {
   await spend('dev', { at: '2026-12-03T10:00:00Z', cost: '12', activity: 'Testing', workItem: null, project: classifiedProjectId, source: 'detection' })
   await spend('dev', { at: '2026-12-04T10:00:00Z', cost: '8', activity: null, workItem: null, project: classifiedProjectId })
   await spend('dev', { at: '2026-12-04T10:00:00Z', cost: '9', activity: null, workItem: null, project: untaggedOnlyProjectId })
+
+  const noPrice = { tool: 'codex', model: 'codex-x', cost: '0', metadata: { cost_availability: 'rate-unavailable' } }
+  await spend('dev', { at: '2026-09-02T10:00:00Z', cost: '10.999', activity: 'Rework', workItem: 'unp#1' })
+  await spend('dev', { at: '2026-09-03T10:00:00Z', activity: 'Release', workItem: 'unp#1', ...noPrice })
+  await spend('dev', { at: '2026-09-04T10:00:00Z', cost: '5', activity: 'Development', workItem: 'ok#2' })
 }, 300_000)
 
 afterAll(async () => {
@@ -386,6 +393,19 @@ describe('Cost per work item: the project page section (issue 1109)', () => {
     const r = await full()
     const items = r.items.reduce((sum, i) => sum + Number(i.cost_usd), 0)
     expect(items).toBeLessThanOrEqual(Number(r.project_total_usd) + 0.005)
+  })
+
+  it('an item with usage that has no price is a floor: rounded down, with no share, no rework warning and no weeks', async () => {
+    const r = await full(devId, 'month=2026-09')
+    expect(r.items.find((i) => i.work_item === 'unp#1')).toMatchObject({ cost_usd: '10.99', unpriced: true, rework_share: null, rework_warn: false })
+    expect(r.items.find((i) => i.work_item === 'ok#2')).toMatchObject({ cost_usd: '5.00', rework_share: 0 })
+    expect(r.items.find((i) => i.work_item === 'ok#2')).not.toHaveProperty('unpriced')
+    expect(r).toMatchObject({ unpriced: true, work_item_total_usd: '15.99', inferred_share: null })
+    expect(r.tiles).toMatchObject({ unpriced: true, rework_share: null, rework_warn: false })
+    const release = r.use_cases.find((u) => u.activity === 'release')
+    expect(release).toMatchObject({ unpriced: true, frontier_share: null, mostly_frontier: false })
+    const d = await detail('unp#1', devId, CODE, 'month=2026-09')
+    expect(d).toMatchObject({ unpriced: true, cost_usd: '10.99', weeks: [] })
   })
 
   it('an unknown item is a 404', async () => {

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { ProjectCard, VelocityState } from './usage'
 
-export const CostCentreProject = ProjectCard.omit({ mine_mtd_usd: true, spark: true }).extend({
+export const CostCentreProject = ProjectCard.omit({ mine_mtd_usd: true, spark: true, role: true, manager_name: true, forecast_end_usd: true, people_split: true }).extend({
   managers: z.array(z.string()),
   cross_cou_member_count: z.number(),
   assigned_other_unit_people: z.number().int().nonnegative(),

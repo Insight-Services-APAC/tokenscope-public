@@ -81,7 +81,8 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/teammate: export': { requests: 1, statements: 8, reads: 8 },
   // why(perf): the outlook's batched read carries the budget history behind the budget line's steps, one read more in the same statement here and on the close-out and statement below.
   // why(perf): the project page's model, kind-of-work and tool reads go through the spend read layer, one grouped read each over the same lane, so a page makes a few more statements and names the lane's relations in each, instead of one hand-batched read.
-  'reports/project': { requests: 2, statements: 15, reads: 21 },
+  // why(perf): the spend cube reads the names behind its rows as one statement more, here and on my project, the close-out and the statement.
+  'reports/project': { requests: 2, statements: 16, reads: 21 },
   'reports/project: spend lines': { requests: 1, statements: 8, reads: 8 },
   // why(perf): one opened tool row and one opened person row, each read only when it is opened.
   'reports/project: a tool opened': { requests: 1, statements: 7, reads: 8 },
@@ -104,27 +105,32 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'reports/finance: business unit, more people': { requests: 1, statements: 6, reads: 6 },
   // why(perf): the Daily spend chart and its totals now read the spend layer (mix, daily, by-model series and the Copilot surfaces each read the archive floor beside their rows) where they read the aggregate in three reads, and the chart takes a gate of its own: 3 reads more, no statement more.
   'me/usage': { requests: 1, statements: 10, reads: 48 },
+  // why(perf): the page's own read of insights and trials, so /me/usage is read only when a tool is opened.
+  'me/insights': { requests: 1, statements: 2, reads: 6 },
   'me/usage: whole seed range': { requests: 1, statements: 10, reads: 45 },
   // why(perf): one opened tool row, read only when it is opened.
   'me/usage: a tool opened': { requests: 1, statements: 7, reads: 11 },
   // why(perf): the owner's cards for the seed's whole range: 12 reads and the request's setting statement, counted from the route.
   'me/cost-centres: whole seed range': { requests: 1, statements: 13, reads: 13 },
-  // why(perf): the worklist reads its repo groups and the detection switch in its last wave (issue 1119), two reads more and no statement.
-  // why(perf): Home makes My usage's live copy of today's rows (the copy and its check), two statements and reads more, so its gated readers stop each reading the view; its daily chart reads the spend layer, as My usage's does, and checks that the rollup is current, one statement and read more.
-  // why(perf): Home reads Copilot coverage, so it never claims "Nothing needs you" over incomplete figures, and takes "has this person ever sent usage" from the summary's own last-event read, so its reads do not rise.
-  home: { requests: 5, statements: 23, reads: 41 },
+  // why(perf): Home waits for two reads, its own and the month, and makes today's live copy once, so its gated readers stop each reading the view; the rest of the page is read after it shows.
+  home: { requests: 2, statements: 13, reads: 30 },
+  'my activity': { requests: 1, statements: 7, reads: 8 },
+  'my devices': { requests: 1, statements: 1, reads: 1 },
+  'sort my work: no project tab': { requests: 1, statements: 4, reads: 11 },
+  'me/usage: all months': { requests: 1, statements: 5, reads: 7 },
+  'me/usage: real cost': { requests: 1, statements: 6, reads: 11 },
   'me/activity: export': { requests: 1, statements: 42, reads: 42 },
   'me/project team: export': { requests: 1, statements: 5, reads: 5 },
   // why(perf): the project page loads its detail and its outlook, 4 and 5 statements over 18 and 12 reads; who and what is behind a row is read when the row is opened.
-  'my project': { requests: 2, statements: 9, reads: 30 },
+  'my project': { requests: 2, statements: 10, reads: 31 },
   // why(perf): the recap is held to the 12-statement ceiling; its reads include the disowned-session ledger read that keeps the habit cells equal to the totals.
   'me/recap': { requests: 1, statements: 12, reads: 13 },
   // why(perf): measured by CI: 6 statements and 16 reads for the close-out and the same for its export.
-  'project close-out': { requests: 1, statements: 6, reads: 22 },
-  'project close-out: export': { requests: 1, statements: 6, reads: 22 },
+  'project close-out': { requests: 1, statements: 7, reads: 22 },
+  'project close-out: export': { requests: 1, statements: 7, reads: 22 },
   // why(perf): measured by CI: 7 statements and 16 reads for the statement and its export, one statement more than the close-out on its range frame.
-  'project statement': { requests: 1, statements: 7, reads: 19 },
-  'project statement: export': { requests: 1, statements: 7, reads: 19 },
+  'project statement': { requests: 1, statements: 8, reads: 19 },
+  'project statement: export': { requests: 1, statements: 8, reads: 19 },
   'admin/users': { requests: 1, statements: 3, reads: 3 },
   'admin/teammates': { requests: 1, statements: 2, reads: 2 },
   'admin/placement-check': { requests: 1, statements: 8, reads: 8 },
@@ -140,8 +146,12 @@ export const PAGE_FIRST_LOAD: Record<string, { requests: number; statements: num
   'finops: campaign form': { requests: 1, statements: 12, reads: 12 },
   // why(perf): My usage's campaign card reads the caller's campaigns and their stored results in one statement and never works a result out.
   'me/campaigns': { requests: 1, statements: 4, reads: 4 },
-  'chrome: alert counts, platform admin': { requests: 1, statements: 2, reads: 2 },
-  'chrome: alert counts, manager': { requests: 1, statements: 2, reads: 2 },
+  // why(perf): the header counts what waits to be sorted, capped, without building the groups; two of its three statements prove the daily totals are current, so the count never reads a person's whole history.
+  'chrome: alert counts, platform admin': { requests: 1, statements: 6, reads: 6 },
+  'chrome: alert counts, manager': { requests: 1, statements: 5, reads: 5 },
+  'my sessions': { requests: 1, statements: 11, reads: 11 },
+  // why(perf): the list's reads over the month and the usage still waiting from before it, then the repository groups and the suggestions the groups are built from.
+  'sort my work': { requests: 1, statements: 19, reads: 19 },
   'my-projects: alert list': { requests: 1, statements: 2, reads: 2 },
   // why(perf): one statement over the cards. The fixture's cards price none of its usage, so a question to the whole ledger about each card shows up here (issue 1314).
   'admin/rate-cards': { requests: 1, statements: 1, reads: 1 },
@@ -634,6 +644,45 @@ export const GATE_ROUTES: GateRoute[] = [
     explainReads: true,
   },
   {
+    id: 'me/insights',
+    family: 'my-usage',
+    page: 'me/insights',
+    file: 'server/api/v1/me/insights.get.ts',
+    load: () => import('../../server/api/v1/me/insights.get'),
+    request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+  },
+  {
+    id: 'me/month',
+    family: 'my-usage',
+    page: 'home',
+    file: 'server/api/v1/me/month.get.ts',
+    load: () => import('../../server/api/v1/me/month.get'),
+    request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+    timeCeilingMs: 1_000,
+  },
+  {
+    id: 'me/months',
+    family: 'my-usage',
+    page: 'me/usage: all months',
+    file: 'server/api/v1/me/months.get.ts',
+    load: () => import('../../server/api/v1/me/months.get'),
+    request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+    timeCeilingMs: 1_000,
+  },
+  {
+    id: 'me/real-cost',
+    family: 'my-usage',
+    page: 'me/usage: real cost',
+    file: 'server/api/v1/me/real-cost.get.ts',
+    load: () => import('../../server/api/v1/me/real-cost.get'),
+    request: (fx) => ({ session: fx.sessions.heavy, query: { month: fx.params.anchorDay.slice(0, 7) } }),
+    explainReads: true,
+    timeCeilingMs: 1_000,
+  },
+  {
     id: 'me/usage/tool',
     family: 'my-usage',
     page: 'me/usage: a tool opened',
@@ -691,17 +740,28 @@ export const GATE_ROUTES: GateRoute[] = [
     explainReads: true,
   },
   {
-    id: 'me/home/recent',
+    id: 'me/sessions (month list)',
     family: 'my-usage',
-    page: 'home',
-    file: 'server/api/v1/me/home/recent.get.ts',
-    load: () => import('../../server/api/v1/me/home/recent.get'),
+    page: 'my sessions',
+    file: 'server/api/v1/me/sessions/index.get.ts',
+    load: () => import('../../server/api/v1/me/sessions/index.get'),
     request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+  },
+  {
+    id: 'me/sort',
+    statementRatchet: 19,
+    family: 'my-usage',
+    page: 'sort my work',
+    file: 'server/api/v1/me/sort.get.ts',
+    load: () => import('../../server/api/v1/me/sort.get'),
+    request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
   },
   {
     id: 'me/activity',
     family: 'my-usage',
-    page: 'home',
+    page: 'my activity',
     file: 'server/api/v1/me/activity.get.ts',
     load: () => import('../../server/api/v1/me/activity.get'),
     request: (fx) => ({ session: fx.sessions.heavy, query: { limit: '25' } }),
@@ -710,7 +770,7 @@ export const GATE_ROUTES: GateRoute[] = [
   {
     id: 'me/instances',
     family: 'my-usage',
-    page: 'home',
+    page: 'my devices',
     file: 'server/api/v1/me/instances.get.ts',
     load: () => import('../../server/api/v1/me/instances.get'),
     request: (fx) => ({ session: fx.sessions.heavy, query: { limit: '500', spend: 'none' } }),
@@ -719,7 +779,7 @@ export const GATE_ROUTES: GateRoute[] = [
   {
     id: 'me/sessions/untagged',
     family: 'my-usage',
-    page: 'home',
+    page: 'sort my work: no project tab',
     file: 'server/api/v1/me/sessions/untagged.get.ts',
     load: () => import('../../server/api/v1/me/sessions/untagged.get'),
     request: (fx) => ({ session: fx.sessions.heavy }),
@@ -1277,6 +1337,48 @@ export const TODAY_HEAVY_GATE_ROUTES: GateRoute[] = [
     explainReads: true,
     timeCeilingMs: 800,
   },
+  // why(perf): the header asks for the count on every page; run only as an admin and a manager, it hid a read of the person's whole history (45 s on Dev, 24 Dec).
+  {
+    id: 'me/alert-counts (heavy person)',
+    family: 'my-usage',
+    page: 'chrome: alert counts, heavy person',
+    file: 'server/api/v1/me/alert-counts.get.ts',
+    load: () => import('../../server/api/v1/me/alert-counts.get'),
+    request: (fx) => ({ session: fx.sessions.heavy }),
+    explainReads: true,
+    timeCeilingMs: 800,
+  },
+  {
+    id: 'me/alert-counts (heavy live day)',
+    family: 'my-usage',
+    page: 'chrome: alert counts, heavy live day',
+    file: 'server/api/v1/me/alert-counts.get.ts',
+    load: () => import('../../server/api/v1/me/alert-counts.get'),
+    request: (fx) => ({ session: todayHeavy(fx) }),
+    explainReads: true,
+    timeCeilingMs: 800,
+  },
+  {
+    id: 'me/sessions (heavy live day)',
+    family: 'my-usage',
+    page: 'my sessions: heavy live day',
+    file: 'server/api/v1/me/sessions/index.get.ts',
+    load: () => import('../../server/api/v1/me/sessions/index.get'),
+    request: (fx) => ({ session: todayHeavy(fx) }),
+    explainReads: true,
+    timeCeilingMs: 800,
+  },
+  {
+    id: 'me/sort (heavy live day)',
+    statementRatchet: 19,
+    family: 'my-usage',
+    page: 'sort my work: heavy live day',
+    file: 'server/api/v1/me/sort.get.ts',
+    load: () => import('../../server/api/v1/me/sort.get'),
+    request: (fx) => ({ session: todayHeavy(fx) }),
+    explainReads: true,
+    timeCeilingMs: 800,
+  },
   {
     id: 'me/sessions/untagged (heavy live day)',
     family: 'my-usage',
@@ -1433,17 +1535,6 @@ export const PREVIEW_GATE_ROUTES: GateRoute[] = [
     request: (fx) => ({ session: fx.sessions.heavy, params: { id: assignedOf(fx).projectId } }),
   },
   {
-    id: 'me/projects/[code]/assignments',
-    family: 'my-usage',
-    page: 'me/project: assignments',
-    file: 'server/api/v1/me/projects/[code]/assignments.get.ts',
-    load: () => import('../../server/api/v1/me/projects/[code]/assignments.get'),
-    request: (fx) => {
-      assignedOf(fx)
-      return { session: fx.sessions.heavy, params: { code: fx.people.heavy.projectCode ?? '' } }
-    },
-  },
-  {
     id: 'ai-budget/summary (overview)',
     family: 'budget',
     page: 'ai-budget: overview',
@@ -1557,7 +1648,6 @@ export const PREVIEW_FIRST_LOAD: Record<string, { requests: number; statements: 
   'my usage: your AI': { requests: 1, statements: 7, reads: 7 },
   // why(perf): a range other than the month reads its projects once more than the month view.
   'my usage: your AI, whole seed range': { requests: 1, statements: 8, reads: 8 },
-  'me/project: assignments': { requests: 1, statements: 5, reads: 5 },
   'me/project: assignments, read again': { requests: 1, statements: 5, reads: 5 },
   'ai-budget: overview': { requests: 1, statements: 20, reads: 20 },
   'ai-budget: by tool': { requests: 1, statements: 20, reads: 20 },
@@ -1735,8 +1825,10 @@ export const M365_GATE_ROUTES: GateRoute[] = [
 export const GATED_FILES = [
   'server/api/v1/me/usage.get.ts',
   'server/api/v1/me/usage/tool.get.ts',
+  'server/api/v1/me/month.get.ts',
+  'server/api/v1/me/months.get.ts',
+  'server/api/v1/me/real-cost.get.ts',
   'server/api/v1/me/home.get.ts',
-  'server/api/v1/me/home/recent.get.ts',
   'server/api/v1/me/sessions/untagged.get.ts',
   'server/api/v1/me/activity/export.get.ts',
   'server/api/v1/me/projects/[code]/team/export.get.ts',

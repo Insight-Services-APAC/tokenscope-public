@@ -103,8 +103,8 @@ export default defineEventHandler(async (event) => {
                  AND pa.effective @> now()
              )
              OR EXISTS (
-               SELECT 1 FROM cou_owner co
-               WHERE co.org_unit_id = p.cost_owning_unit_id
+               SELECT 1 FROM cou_owner co JOIN org_unit bu ON bu.id = co.org_unit_id
+               WHERE co.org_unit_id = p.cost_owning_unit_id AND bu.is_cost_owning_unit AND bu.retired_at IS NULL
                  AND co.teammate_id = ${session.teammateId}::uuid
                  AND co.revoked_at IS NULL
              )

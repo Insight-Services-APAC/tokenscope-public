@@ -205,7 +205,7 @@ interface RepoGroupRow extends Record<string, unknown> {
 }
 
 // why(rbac): the person's own waiting sessions only (the ids come from their own worklist and the reports are joined to their own instances); a group carries a fingerprint and a count, never a repository name, and the bound project's name only to the person whose work waits on it.
-async function loadRepoGroups(
+export async function loadRepoGroups(
   tx: Tx,
   teammateId: string,
   sessionIds: readonly string[],

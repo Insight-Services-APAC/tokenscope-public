@@ -1,11 +1,9 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, ref } from 'vue'
 import UsageDayPanel from '../../../app/components/usage/DayPanel.vue'
-import ChartsTrendArea from '../../../app/components/charts/TrendArea.vue'
 import ChartsStackedBars from '../../../app/components/charts/StackedBars.vue'
-import { useDayPanel } from '../../../app/composables/useDayPanel'
 import DayHits from '../../../app/components/charts/DayHits.vue'
 import type { UsageDayProjectPart, UsageDayResponse, UsageDaySession, UsageDayWindow } from '../../../shared/schemas/usage-day'
 
@@ -385,30 +383,14 @@ describe('day panel', () => {
 })
 
 const END = '2026-12-02'
-const series = [
-  { day: '2026-12-01', cost_usd: '63.20' },
-  { day: END, cost_usd: '4.00' },
-]
-
+const bars = { rows: [{ day: '2026-12-01', key: 'opus', value: 63.2 }], windowDays: 2, endDay: END }
 const Harness = defineComponent({
-  props: { stacked: Boolean },
-  setup(props) {
-    const { openDay, chartEl, open, close } = useDayPanel()
+  setup() {
+    const openDay = ref<string | null>(null)
     return () =>
       h('div', [
-        h('div', { ref: chartEl }, [
-          props.stacked
-            ? h(ChartsStackedBars, {
-                rows: [{ day: '2026-12-01', key: 'opus', value: 63.2 }],
-                windowDays: 2,
-                endDay: END,
-                selectable: true,
-                openDay: openDay.value,
-                onSelectDay: open,
-              })
-            : h(ChartsTrendArea, { series, windowDays: 2, endDay: END, selectable: true, openDay: openDay.value, onSelectDay: open }),
-        ]),
-        openDay.value ? h(UsageDayPanel, { day: openDay.value, onClose: close }) : null,
+        h(ChartsStackedBars, { ...bars, selectable: true, openDay: openDay.value, onSelectDay: (day: string) => (openDay.value = day) }),
+        openDay.value ? h(UsageDayPanel, { day: openDay.value, onClose: () => (openDay.value = null) }) : null,
       ])
   },
 })
@@ -422,12 +404,9 @@ async function clickDay(w: ReturnType<typeof mount>, day: string) {
   await svg.trigger('click', { clientX: 100 + x })
 }
 
-describe.each([
-  ['the area chart', false],
-  ['the by-model bars', true],
-])('opening a day from %s', (_name, stacked) => {
+describe('opening a day from the by-model bars', () => {
   const mountIt = async () => {
-    const w = mount(Harness, { props: { stacked }, global: { stubs: STUBS }, attachTo: document.body })
+    const w = mount(Harness, { global: { stubs: STUBS }, attachTo: document.body })
     await flushPromises()
     return w
   }
@@ -443,25 +422,10 @@ describe.each([
     expect(w.get('svg').attributes('role')).toBe('group')
   })
 
-  it('gridlines and axis labels take no clicks, so a click on one still opens its day column', async () => {
-    const w = await mountIt()
-    if (!stacked) {
-      const furniture = w.findAll('svg line, svg text')
-      expect(furniture.length).toBeGreaterThan(0)
-      for (const el of furniture) expect(el.attributes('pointer-events')).toBe('none')
-      const svg = w.get('svg')
-      vi.spyOn(svg.element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 720, top: 0, height: 100, right: 820, bottom: 100, x: 100, y: 0, toJSON: () => ({}) })
-      const rect = w.get('[data-testid="day-hit-2026-12-01"]')
-      const x = Number(rect.attributes('x')) + Number(rect.attributes('width')) / 2
-      await w.get('svg line').trigger('click', { clientX: 100 + x })
-      expect(w.find('[data-testid="day-panel"]').exists()).toBe(true)
-    }
-  })
-
   it('the hit rects ignore the pointer so a segment keeps its hover title', async () => {
     const w = await mountIt()
     for (const r of w.findAll('[data-testid^="day-hit-"]')) expect(r.attributes('style')).toContain('pointer-events: none')
-    if (stacked) expect(w.find('svg rect:not([data-day]) title').text()).toContain('opus')
+    expect(w.find('svg rect:not([data-day]) title').text()).toContain('opus')
   })
 
   it('a click on the chart opens the day under the pointer', async () => {
@@ -498,7 +462,7 @@ describe.each([
     expect(Number(first.attributes('x')) + Number(first.attributes('width'))).toBeLessThanOrEqual(mid + 0.001)
   })
 
-  it('Enter opens the day, and closing puts focus back on that day', async () => {
+  it('Enter opens the day, and Close closes it', async () => {
     const w = await mountIt()
     const hit = w.get('[data-testid="day-hit-2026-12-01"]')
     ;(hit.element as unknown as HTMLElement).focus()
@@ -509,7 +473,6 @@ describe.each([
     await w.get('[data-testid="day-panel-close"]').trigger('click')
     await flushPromises()
     expect(w.find('[data-testid="day-panel"]').exists()).toBe(false)
-    expect(document.activeElement?.getAttribute('data-day')).toBe('2026-12-01')
   })
 
   it('Escape closes it and a click opens another day; the arrow keys move between days', async () => {
@@ -529,32 +492,23 @@ describe.each([
   })
 })
 
-describe('charts that are not selectable', () => {
-  it('stay a plain image with no day buttons', () => {
-    const w = mount(ChartsTrendArea, { props: { series, windowDays: 2, endDay: END } })
+describe('the by-model bars and their table', () => {
+  it('stay a plain image with no day buttons when not selectable', async () => {
+    const w = mount(ChartsStackedBars, { props: { ...bars, offerTable: true } })
     expect(w.find('[data-testid^="day-hit-"]').exists()).toBe(false)
     expect(w.get('svg').attributes('role')).toBe('img')
+    await w.get('[data-testid="chart-view-table"]').trigger('click')
+    expect(w.find('[data-testid^="chart-day-open-"]').exists()).toBe(false)
   })
-})
 
-describe('the chart table view', () => {
-  it.each([
-    ['area chart', ChartsTrendArea, { series, windowDays: 2, endDay: END }],
-    ['by-model bars', ChartsStackedBars, { rows: [{ day: '2026-12-01', key: 'opus', value: 63.2 }], windowDays: 2, endDay: END }],
-  ])('opens a day from a button in the day cell of the %s', async (_n, comp, props) => {
-    const w = mount(comp as typeof ChartsTrendArea, { props: { ...props, selectable: true, offerTable: true } as never })
+  it('opens a day from a button in the day cell', async () => {
+    const w = mount(ChartsStackedBars, { props: { ...bars, selectable: true, offerTable: true } })
     await w.get('[data-testid="chart-view-table"]').trigger('click')
     const open = w.get('[data-testid="chart-day-open-2026-12-01"]')
     expect(open.element.tagName).toBe('BUTTON')
     expect(open.attributes('aria-label')).toContain('(UTC)')
     await open.trigger('click')
     expect(w.emitted('select-day')).toEqual([['2026-12-01']])
-  })
-
-  it('keeps plain day labels when the chart is not selectable', async () => {
-    const w = mount(ChartsTrendArea, { props: { series, windowDays: 2, endDay: END, offerTable: true } })
-    await w.get('[data-testid="chart-view-table"]').trigger('click')
-    expect(w.find('[data-testid^="chart-day-open-"]').exists()).toBe(false)
   })
 })
 
@@ -567,5 +521,17 @@ describe('day buttons when the window changes', () => {
     expect(w.findAll('[tabindex="0"]').map((x) => x.attributes('data-day'))).toEqual(['2026-11-01'])
     await w.setProps({ hits: [hit('2026-11-02', 0), hit('2026-11-03', 10)] })
     expect(w.findAll('[tabindex="0"]').map((x) => x.attributes('data-day'))).toEqual(['2026-11-03'])
+  })
+})
+
+describe('a part of the day worth less than a cent', () => {
+  it('reads "under $0.01" in the legend, not $0.00', async () => {
+    fetchMock.mockResolvedValue({
+      ...RESPONSE, total_usd: '5.00', day_usd: '5.00',
+      sessions: [one(1, 'Work laptop', '14:10', '15:40', [part('HARBOUR', 'Harbour Portal', '5.000000'), part('ATLAS', 'Atlas Migration', '0.000400')])],
+    })
+    const w = await panel()
+    expect(w.get('[data-testid="day-legend"]').text()).toContain('Atlas Migration under $0.01')
+    expect(w.get('[data-testid="day-legend"]').text()).not.toContain('$0.00')
   })
 })

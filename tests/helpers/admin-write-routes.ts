@@ -47,6 +47,11 @@ export const ADMIN_ONLY = 'Only an Admin can call it: a region admin is refused 
 
 // why(security): the unit test calls every ADMIN_ONLY route as a region admin; the integration test calls all the others against another region's rows.
 export const NO_REGION_CHECK: Record<string, string> = {
+  'feedback/[id].patch.ts': ADMIN_ONLY,
+  'feedback/[id]/issue.put.ts': ADMIN_ONLY,
+  'feedback/[id]/picture.post.ts': ADMIN_ONLY,
+  'settings/feedback.put.ts': ADMIN_ONLY,
+  'settings/feedback/check.post.ts': ADMIN_ONLY,
   ...Object.fromEntries(
     [
       'base-allowance.delete.ts',

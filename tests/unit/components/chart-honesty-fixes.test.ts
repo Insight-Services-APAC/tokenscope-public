@@ -2,7 +2,6 @@
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import StackedBars from '../../../app/components/charts/StackedBars.vue'
-import TrendArea from '../../../app/components/charts/TrendArea.vue'
 import MonthSpark from '../../../app/components/charts/MonthSpark.vue'
 
 const END = '2026-08-10'
@@ -67,29 +66,5 @@ describe('MonthSpark — the endpoint marker is the CALLER\'s claim, never the f
   it('UNSTATED draws no marker on a complete frame either — silence, not a guess', () => {
     const w = mount(MonthSpark, { props: { data: [1, 2, 3], span: 3 } })
     expect(w.find('[data-testid="month-spark-endpoint"]').exists()).toBe(false)
-  })
-})
-
-describe('TrendArea — the axis covers EVERYTHING it draws, partial day included', () => {
-  it('a partial day larger than every settled day still lands INSIDE the box', () => {
-    const w = mount(TrendArea, {
-      props: {
-        series: [
-          { day: '2026-08-09', cost_usd: '10.00' },
-          { day: '2026-08-10', cost_usd: '400.00' },
-        ],
-        windowDays: 7,
-        endDay: '2026-08-09',
-        partialDay: '2026-08-10',
-        height: 160,
-      },
-    })
-    const marker = w.find('[data-testid="trend-area-partial"]')
-    expect(marker.exists()).toBe(true)
-    const tick = marker.find('line')
-    const y1 = Number(tick.attributes('y1'))
-    const y2 = Number(tick.attributes('y2'))
-    expect(y1).toBeGreaterThanOrEqual(0)
-    expect(y2).toBeLessThanOrEqual(160)
   })
 })

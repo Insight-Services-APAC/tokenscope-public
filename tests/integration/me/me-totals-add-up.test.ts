@@ -6,7 +6,6 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { routeEvent } from '../helpers/route-event'
 import type { Session } from '../../../server/utils/auth'
 import homeHandler from '../../../server/api/v1/me/home.get'
-import recentHandler from '../../../server/api/v1/me/home/recent.get'
 import usageHandler from '../../../server/api/v1/me/usage.get'
 import toolHandler from '../../../server/api/v1/me/usage/tool.get'
 import dayHandler from '../../../server/api/v1/me/usage/day.get'
@@ -36,7 +35,6 @@ const call = <T>(handler: (e: never) => unknown, who: string, query: Record<stri
 
 type Usage = Awaited<ReturnType<typeof usageHandler>>
 type Home = Awaited<ReturnType<typeof homeHandler>>
-type Recent = Awaited<ReturnType<typeof recentHandler>>
 type Activity = Awaited<ReturnType<typeof activityHandler>>
 type AiBudget = Awaited<ReturnType<typeof aiBudgetHandler>>
 const range = { window: '30', from: d(29), to: d(0) }
@@ -147,14 +145,11 @@ describe.each([
     expect(usage.fidelity.advisory_cost_usd, 'a disowned session is not indicative spend').toBe('0.00')
   })
 
-  it('a day: its sessions, the rest of it, and the same amount on both charts', async () => {
+  it('a day: its sessions, the rest of it, and the same amount as on the chart', async () => {
     const usage = await call<Usage>(usageHandler, who, range)
-    const recent = await call<Recent>(recentHandler, who, { window: '30' })
-    expect(recent.series).toEqual(usage.series)
-    if (!floor) addsUp('recent days', recent.series.map((x) => x.cost_usd), recent.total_cost_usd)
     for (const [ago, rest] of [[0, 0], [3, 0], [4, 0], [5, 4.5]] as const) {
       const day = await call<UsageDayResponse>(dayHandler, who, { day: d(ago) })
-      expect(day.day_usd, `day ${ago}`).toBe(recent.series.find((x) => x.day === d(ago))!.cost_usd)
+      expect(day.day_usd, `day ${ago}`).toBe(usage.series.find((x) => x.day === d(ago))!.cost_usd)
       const sessions = day.sessions.reduce((a, s) => a + cents(s.cost_usd), 0)
       if (day.day_incomplete) expect(sessions).toBeLessThanOrEqual(cents(day.total_usd))
       else expect(sessions).toBe(cents(day.total_usd))

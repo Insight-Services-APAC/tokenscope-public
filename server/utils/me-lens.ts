@@ -1,3 +1,4 @@
+import { centsUsd, partCentsNear } from '../usage/spend'
 import { sql } from 'drizzle-orm'
 import { settledArm, splitBounds, type RollupGate } from '../usage/rollup-gate'
 import { liveRows } from '../usage/me-live-copy'
@@ -353,6 +354,13 @@ export async function getMyBilling(
   const [rows, declared] = await Promise.all([rowsP, declaredIn])
   const all = [...rows]
   const total = all.find((r) => r.state === 'total')
+  const charge = myChargeOf(total?.usd, total?.complete)
+  // why(invariant): the charged lines take the total's cents, so they add up to the amount above them.
+  const cut = new Map(
+    charge.complete && charge.usd !== null
+      ? partCentsNear(all.flatMap((r) => (r.state === 'charged' && r.tool !== null ? [{ tool: r.tool, usd: Number(r.usd) }] : [])), (r) => r.tool, Math.round(Number(charge.usd) * 100), false).map((r) => [r.tool, centsUsd(r.cents)])
+      : [],
+  )
   const provider = all.flatMap((r): MeBillingState[] => {
     if (r.tool === null) return []
     const c = myChargeOf(r.usd, r.complete)
@@ -360,7 +368,7 @@ export async function getMyBilling(
       tool: r.tool,
       label: toolLabel(r.tool),
       state: r.state === 'exempt' ? 'exempt' : 'charged',
-      usd: c.usd,
+      usd: r.state === 'charged' ? (cut.get(r.tool) ?? c.usd) : c.usd,
       ...(c.complete ? {} : { charge_incomplete: true as const }),
       subscription_type: null,
     }]
@@ -378,7 +386,7 @@ export async function getMyBilling(
     )
   return {
     states: [...personal, ...provider.filter((p) => p.state === 'exempt'), ...provider.filter((p) => p.state === 'charged')],
-    charge: myChargeOf(total?.usd, total?.complete),
+    charge,
   }
 }
 

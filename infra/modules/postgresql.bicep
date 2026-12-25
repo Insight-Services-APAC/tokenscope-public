@@ -71,6 +71,11 @@ param storageSizeGBOverride int = 0
 @description('Disk performance tier override, e.g. P20. Empty (default) = the environment\'s own tier.')
 param storageTierOverride string = ''
 
+@description('Days of point-in-time backups, 7 to 35. 0 (default) = the environment\'s own: 35 in production, 7 elsewhere.')
+@minValue(0)
+@maxValue(35)
+param backupRetentionDaysOverride int = 0
+
 var skuName = !empty(skuNameOverride) ? skuNameOverride : (environment == 'production' ? 'Standard_D2ds_v4' : 'Standard_B2s')
 var skuTier = !empty(skuTierOverride) ? skuTierOverride : (environment == 'production' ? 'GeneralPurpose' : 'Burstable')
 var storageSizeGB = storageSizeGBOverride > 0 ? storageSizeGBOverride : (environment == 'production' ? 128 : 64)
@@ -99,7 +104,7 @@ resource postgresql 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
       storageTier == null ? {} : { tier: storageTier }
     )
     backup: {
-      backupRetentionDays: environment == 'production' ? 35 : 7
+      backupRetentionDays: backupRetentionDaysOverride > 0 ? backupRetentionDaysOverride : (environment == 'production' ? 35 : 7)
       geoRedundantBackup: environment == 'production' ? 'Enabled' : 'Disabled'
     }
     highAvailability: {

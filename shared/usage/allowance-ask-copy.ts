@@ -28,8 +28,8 @@ export const ALLOWANCE_STEP_COPY: Record<AllowanceStep, AllowanceStepCopy> = {
     link: { label: 'Open My projects', to: '/projects' },
   },
   'tag-items': {
-    text: 'tag what is left in the worklist, or say it is not for a project',
-    link: { label: 'Tag in the worklist', to: '/#worklist' },
+    text: 'tag what is left in Sort my work, or say it is not for a project',
+    link: { label: 'Sort my work', to: '/?sort=project' },
   },
 }
 
@@ -61,7 +61,8 @@ export function allowanceStepSentences(steps: readonly AllowanceStep[]): string[
 
 const usd = (v: string) => Number(v).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
 
-export function allowanceAskLine(ask: Pick<AllowanceAsk, 'open_usd' | 'allowance_usd' | 'steps'>): string {
+// why(invariant): `atLeast` when some of the person's usage on no project has no price, so the open amount is a floor.
+export function allowanceAskLine(ask: Pick<AllowanceAsk, 'open_usd' | 'allowance_usd' | 'steps'>, atLeast = false): string {
   const steps = allowanceStepSentences(allowanceItemSteps(ask.steps)).join(' ')
-  return `${usd(ask.open_usd)} of your usage this month still needs a project, over the ${usd(ask.allowance_usd)} base allowance. Nothing is blocked. ${steps}`
+  return `${atLeast ? 'At least ' : ''}${usd(ask.open_usd)} of your usage this month still needs a project, over the ${usd(ask.allowance_usd)} base allowance. Nothing is blocked. ${steps}`
 }

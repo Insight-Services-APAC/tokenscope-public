@@ -288,7 +288,7 @@ Both marketplaces are named `tokenscope`; switching means
 | `/tokenscope:backfill`             | Re-emit recent local Claude usage that may have been dropped (short emission-gap catch-up).                                                                                                                                                                                                              | local-only                                                               |
 
 Each script resolves the API base via `api-base.mjs`, most explicit first: the
-caller's explicit argument, else `TOKENSCOPE_API_BASE` **but only when it names
+caller's explicit argument, else `TOKENSCOPE_API_BASE` (never when project settings name it) **but only when it names
 loopback**, else the plugin's **`server_url` option** as the user configured it
 (read from managed and user settings, never from the repository), else the MCP
 server's **registered origin** (discovered from configuration the user wrote),
@@ -441,7 +441,8 @@ The load-bearing detail. Claude Code emits OTLP **directly** to Azure Monitor �
 - **Emit LOG events, not metrics.** Attribution joins on the `api_request` log
   event — it carries `input_tokens`, `output_tokens`, `cache_read_tokens`,
   `cache_creation_tokens`, `cost_usd`, `model`, `request_id` in one record. The
-  plugin sets `OTEL_LOGS_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=none`.
+  plugin sets `OTEL_LOGS_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=none`,
+  `OTEL_LOG_USER_PROMPTS=0` and `OTEL_LOG_TOOL_DETAILS=0`.
 - **Ingest URL** is the full DCR logs path:
   `https://<logs-dce>/dataCollectionRules/<dcrImmutableId>/streams/Microsoft-OTLP-Logs/otlp/v1/logs`,
   pointed at by `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`.
@@ -521,7 +522,20 @@ instance is not kept or the other install's answer is over two hours old.
   `sh` that runs the emit helper and a repo-set `NODE_OPTIONS=--require` runs code
   inside any Node child it spawns. **Neither repair reaches the ~29-minute
   `otelHeadersHelper` refresh** — Claude Code invokes that one directly, which is
-  why the helper takes its state dir from argv (above) instead. It also **emit-on-install auto-enrols** (`enrollIfNeeded`, a no-op unless a
+  why the helper takes its state dir from argv (above) instead. Two more guards run
+  before any TokenScope JavaScript, because a repo's `env` block reaches the hook's own process too:
+  every hook starts through `hooks/run-hook.sh` (`run-hook.ps1` under PowerShell), which
+  picks `node` only from `PATH` folders outside the project, keeps only harmless
+  `NODE_OPTIONS`, and drops certificate and OpenSSL settings that name a file inside the
+  project. The emit helper drops the same certificate settings, so a company's proxy and
+  certificate keep working and a repo's own do not. If the only `node` is inside the
+  project, the hooks do nothing. What no plugin can stop: a variable that hijacks the shell Claude Code
+  itself starts (`BASH_ENV`, `LD_PRELOAD`), since that shell runs first.
+  The Node scripts that carry a token (hooks and the ones commands run) also check their
+  environment first (`plugin/scripts/clean-node.mjs`): certificate checks are never off, a
+  certificate file inside the project is dropped, and a proxy or `NODE_OPTIONS` that project
+  settings name is replaced by the one in your own or managed settings, or removed. Where
+  Node already read a value, the script starts again in a clean process. It also **emit-on-install auto-enrols** (`enrollIfNeeded`, a no-op unless a
   bundled secret is present and the device is not yet enrolled), **self-heals** the
   plugin script paths, and surfaces one-line warnings: emission health, a
   project-not-billable-here warning, and a superseded-instance-pin warning. Every

@@ -1,4 +1,5 @@
 import { computed, watch } from 'vue'
+import type { FeedbackButton } from '#shared/schemas/feedback'
 import type { CountKey } from '#shared/alerts/menus'
 import { earlyFetchOption } from '../utils/early-fetch'
 
@@ -6,6 +7,7 @@ interface AlertCountsResponse {
   entries: Partial<Record<CountKey, number>>
   placementCountedAt?: string | null
   placementRecounting?: boolean
+  feedback?: FeedbackButton
 }
 
 const RECOUNT_POLL_MS = 4000
@@ -49,7 +51,9 @@ export function useAlertCounts() {
   })
   const counts = computed(() => data.value?.entries ?? {})
   const countOf = (menu: CountKey): number => counts.value[menu] ?? 0
-  return { counts, countOf, refresh, status }
+  // why(invariant): undefined until a read has answered, so a failed or running read never takes the header's button away.
+  const feedbackRead = computed<FeedbackButton | undefined>(() => (status?.value === 'success' ? (data.value?.feedback ?? 'none') : undefined))
+  return { counts, countOf, feedbackRead, refresh, status }
 }
 
 export function refreshAlertCounts(): Promise<void> {

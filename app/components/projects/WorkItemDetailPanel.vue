@@ -2,7 +2,7 @@
 import { onMounted, ref, watch } from 'vue'
 import type { WorkItemDetail } from '#shared/work/report'
 import { MODEL_TIER_LABELS } from '#shared/reports/types'
-import { fmtUsd } from '../../composables/useFormat'
+import { floorAmount } from '../usage/tool-amount'
 import { modelTierColor } from '../../composables/useChartScale'
 import WorkItemTrend from './WorkItemTrend.vue'
 
@@ -50,7 +50,7 @@ watch(() => [props.base, props.item, JSON.stringify(props.windowQuery)], () => v
           <tbody>
             <tr v-for="u in detail.by_use_case" :key="`${u.activity}|${u.use_case}`">
               <th scope="row" class="text-left font-normal py-0.5">{{ u.activity }}, {{ u.use_case }}</th>
-              <td class="text-right tabular-nums">{{ fmtUsd(u.cost_usd) }}</td>
+              <td class="text-right tabular-nums">{{ floorAmount(u.cost_usd, !!detail.unpriced) }}</td>
             </tr>
           </tbody>
         </table>
@@ -61,7 +61,7 @@ watch(() => [props.base, props.item, JSON.stringify(props.windowQuery)], () => v
           <tbody>
             <tr v-for="h in detail.by_harness" :key="h.harness">
               <th scope="row" class="text-left font-normal py-0.5">{{ h.harness }}</th>
-              <td class="text-right tabular-nums">{{ fmtUsd(h.cost_usd) }}</td>
+              <td class="text-right tabular-nums">{{ floorAmount(h.cost_usd, !!detail.unpriced) }}</td>
             </tr>
           </tbody>
         </table>
@@ -75,7 +75,7 @@ watch(() => [props.base, props.item, JSON.stringify(props.windowQuery)], () => v
                 <span class="inline-block w-2 h-2 rounded-sm mr-1.5" :style="{ background: modelTierColor(m.tier) }" aria-hidden="true" />
                 {{ m.model }}<span class="text-carbon-3">, {{ MODEL_TIER_LABELS[m.tier] }}</span>
               </th>
-              <td class="text-right tabular-nums">{{ fmtUsd(m.cost_usd) }}</td>
+              <td class="text-right tabular-nums">{{ floorAmount(m.cost_usd, !!detail.unpriced) }}</td>
             </tr>
           </tbody>
         </table>
@@ -83,7 +83,7 @@ watch(() => [props.base, props.item, JSON.stringify(props.windowQuery)], () => v
       <section aria-label="Weekly spend">
         <h4 class="text-[12px] font-bold uppercase tracking-[1px] text-carbon-3 mb-1">Week by week</h4>
         <WorkItemTrend v-if="detail.weeks.length" :weeks="detail.weeks" />
-        <p v-else class="text-[13px] text-carbon-2" data-testid="work-item-no-weeks">No settled days yet.</p>
+        <p v-else class="text-[13px] text-carbon-2" data-testid="work-item-no-weeks">{{ detail.unpriced ? 'No weekly trend, because some usage has no price.' : 'No settled days yet.' }}</p>
       </section>
     </div>
   </div>

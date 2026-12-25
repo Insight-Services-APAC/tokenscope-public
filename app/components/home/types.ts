@@ -1,9 +1,9 @@
 import type { ReportCoverageMeta } from '#shared/reports/types'
-import type { LensDisclosureData } from '../me/LensDisclosure.vue'
 import type { LateFeed } from '#shared/usage/late-feeds'
 import type { AttributionStallNote } from '#shared/usage/needs-you'
 import type { AllowanceAsk } from '#shared/usage/allowance-ask'
 import type { CodexPricing, CodexProviderRemainder } from '#shared/usage/openai-surface'
+import type { MyProjectPart, RealCostSummary } from '#shared/schemas/my-month'
 
 export interface HomeBucket {
   project_code: string
@@ -35,8 +35,9 @@ export interface HomeUsage {
     needs_tagging_days?: number
     soft_cap_usd: string
   }
-  headline: { month: string; run_rate: { days_elapsed: number; days_in_month: number } }
-  disclosure: LensDisclosureData
+  headline: { month: string; run_rate: { days_elapsed: number; days_in_month: number }; quota?: { total_usd: string } | null }
+  projects?: MyProjectPart[]
+  real_cost?: RealCostSummary
   freshness_minutes_ago: number | null
   has_ever_emitted?: boolean
   attribution_stall?: AttributionStallNote | null

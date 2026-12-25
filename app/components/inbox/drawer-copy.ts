@@ -76,6 +76,9 @@ export const PRIMARY_DESTINATION: Record<KnownInboxCategory, 'footer' | 'in-body
   'personal-subscription-prompt': 'in-body',
   'over-emission-escalated': 'in-body',
   'sent-to-you': 'in-body',
+  'feedback-new': 'in-body',
+  'feedback-github': 'in-body',
+  'feedback-answered': 'in-body',
   'assignment-waiting': 'in-body',
   'assignment-decided': 'in-body',
   'assignment-confirm': 'in-body',
@@ -99,10 +102,12 @@ export const ADMIN_ROUTED_KINDS: ReadonlySet<string> = new Set<KnownInboxCategor
   'm365-report-changed',
   'project-request',
   'over-emission-escalated',
+  'feedback-new',
+  'feedback-github',
 ])
 
 const DEVICES = '/account#your-devices'
-const WORKLIST = '/#worklist'
+const SORT_PROJECT = '/?sort=project'
 const MY_USAGE = '/usage'
 const DIAGNOSTICS = '/admin/diagnostics'
 const PROVIDERS = '/admin/reconciliation?tab=providers'
@@ -212,14 +217,14 @@ export function drawerCopy(
       const cap = num(b, 'allowanceUsd')
       const steps = allowanceItemSteps(knownAllowanceSteps(b.steps))
       const answered = open !== null && total !== null && total > open
-        ? ` You used ${usd(total)} on no project in all; the rest needs nothing from you.`
+        ? ` You used ${b.atLeast === true ? 'at least ' : ''}${usd(total)} on no project in all; the rest needs nothing from you.`
         : ''
       return {
         sections: [
           {
             heading: 'What happened',
             // why(invariant): an item from before the open part existed knows only the total, so it does not say how much needs a project.
-            text: `${open === null ? `You used ${usd(total)} on no project in ${utcMonth(str(b, 'month'))}` : `${usd(open)} of your usage in ${utcMonth(str(b, 'month'))} still needs a project`}. Your base allowance is ${usd(cap)}.${answered}`,
+            text: `${open === null ? `You used ${usd(total)} on no project in ${utcMonth(str(b, 'month'))}` : `${b.atLeast === true ? 'At least ' : ''}${usd(open)} of your usage in ${utcMonth(str(b, 'month'))} still needs a project`}. Your base allowance is ${usd(cap)}.${answered}`,
           },
           {
             heading: 'What it means',
@@ -257,7 +262,7 @@ export function drawerCopy(
         sections: [
           { heading: 'What happened', text: `Project ${str(b, 'project') ?? MISSING} has ended, and some of your usage was recorded against it after it ended.` },
           { heading: 'What it means', text: 'That usage is not charged to any project until you tag it.' },
-          { heading: 'What to do', text: 'Tag those sessions to the project they belong to, in the worklist on your Home page.' },
+          { heading: 'What to do', text: 'Tag those sessions to the project they belong to, in Sort my work.' },
         ],
       }
     case 'untagged-backlog':
@@ -281,6 +286,35 @@ export function drawerCopy(
           { heading: 'What it means', text: `Usually one of your devices is not sending usage; it can also be usage TokenScope does not record per session. ${STILL_COUNTED}` },
           { heading: 'What to do', steps: STATUS_STEPS },
         ],
+      }
+    case 'feedback-answered': {
+      const to = appPath(str(b, 'href'))
+      return {
+        sections: [
+          { heading: 'What happened', text: str(b, 'answer') ?? str(b, 'line') ?? 'Your feedback has an answer.' },
+          {
+            heading: 'What it means',
+            text: str(b, 'wrote') ? `You wrote: “${str(b, 'wrote')}”` : 'It is about feedback you sent.',
+          },
+        ],
+        ...(to ? { link: { label: 'Open my feedback', to } } : {}),
+      }
+    }
+    case 'feedback-new':
+      return {
+        sections: [
+          { heading: 'What happened', text: str(b, 'line') ?? 'New feedback is waiting.' },
+          { heading: 'What to do', text: 'Read it, then answer it or give it another state.' },
+        ],
+        link: { label: 'Open Feedback', to: appPath(str(b, 'href')) ?? '/admin/feedback' },
+      }
+    case 'feedback-github':
+      return {
+        sections: [
+          { heading: 'What happened', text: str(b, 'line') ?? "Feedback can't reach GitHub." },
+          { heading: 'What to do', text: 'Press "Check the connection" in the feedback settings. Nothing is lost: what waits is sent when the connection works.' },
+        ],
+        link: { label: 'Open Feedback settings', to: appPath(str(b, 'href')) ?? '/admin/policies/feedback' },
       }
     case 'sent-to-you': {
       const to = appPath(str(b, 'href'))
@@ -589,7 +623,7 @@ export function primaryAction(
     case 'budget-ending':
       return project ? { label: 'Open project', to: project } : { label: 'Open My projects', to: '/projects' }
     case 'project-ended-retag':
-      return { label: 'Re-tag in the worklist', to: WORKLIST }
+      return { label: 'Sort my work', to: SORT_PROJECT }
     case 'untagged-backlog':
     case 'reconciliation-gap':
     case 'went-silent':
